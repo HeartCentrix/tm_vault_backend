@@ -10493,7 +10493,12 @@ class BackupWorker:
                         )
                     )
                     # TM finding G: after an unusable attempt, read every chat
-                    # from the last usable snapshot's start, not the shared cursor.
+                    # from the last usable snapshot's start, not the shared cursor,
+                    # and give every chat its whole stored inventory (no sparse
+                    # skip), so what the failed run read is in this snapshot even
+                    # when the claim is lost or the re-read fails.
+                    # ponytail: O(chat set) pointer write on gap runs of the
+                    # legacy (fallback) writer only; normal runs stay sparse.
                     _chat_gap, _chat_gap_since = (
                         await self._chat_resource_gap_since(resource.id, snapshot.id)
                         if snapshot is not None else (False, None)
@@ -11363,7 +11368,7 @@ class BackupWorker:
                             # pointer rows for THIS snapshot only.
                             _pointer_ok = True
                             if not self._chat_sparse_skip_writes(
-                                settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap,
+                                settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap and not _chat_gap,
                             ):
                                 try:
                                     # Bounded for the same reason as the
@@ -11621,7 +11626,7 @@ class BackupWorker:
                                 # connections at a time for bookkeeping.
                                 _pointer_ok = True
                                 if not self._chat_sparse_skip_writes(
-                                    settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap,
+                                    settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap and not _chat_gap,
                                 ):
                                     try:
                                         # Retried on transient DB faults for the
@@ -12274,6 +12279,43 @@ class BackupWorker:
                                 f"checkpoint failed: {_ck_err}"
                             )
 
+                        # Gap run (TM finding G): what this read returned is not the
+                        # chat's whole inventory, and nothing if the re-read failed.
+                        _inventory_ok = True
+                        if _chat_gap:
+                            try:
+                                async with _chat_pointer_db_gate():
+                                    _pts = await _db_retry(lambda: _load_chat_thread_messages_for_pointer(thread_id=thread_id), label="chat_pointer_source")
+                                    _r, _b = _build_chat_pointer_rows(cid, _pts, full_messages=False)
+                                    await _persist_chat_snapshot_items(_r)
+                                _persisted_total += len(_r)
+                                _persisted_bytes += _b
+                            except Exception as _ge:
+                                _inventory_ok = False
+                                print(
+                                    f"[{self.worker_id}] [USER_CHATS] "
+                                    f"chat {cid[:8]} gap-run stored inventory "
+                                    f"write failed: {type(_ge).__name__}: {_ge} "
+                                    f"(counted as a FAILED drain)"
+                                )
+                            try:
+                                _att_copied = await _copy_chat_attachment_rows_to_snapshot(
+                                    tenant_id=str(tenant.id),
+                                    target_snapshot_id=str(snapshot.id),
+                                    chat_id=cid,
+                                )
+                                if isinstance(_att_copied, int) and _att_copied:
+                                    _persisted_total += _att_copied
+                            except Exception as _ae:
+                                _chat_att_copy["failed"] += 1
+                                print(
+                                    f"[{self.worker_id}] [USER_CHATS] "
+                                    f"chat {cid[:8]} att-copy on gap run "
+                                    f"failed: {type(_ae).__name__}: {_ae} "
+                                    f"(attachment rows missing from "
+                                    f"this snapshot)"
+                                )
+
                         # Fire hostedContent fetch for this chat's msgs
                         # as a background task — runs in parallel with
                         # remaining drains. No-op when flag is off.
@@ -12323,7 +12365,7 @@ class BackupWorker:
                             # stores {} rather than leaving the old
                             # JSON behind.
                             new_failures[cid] = {}
-                        if drain_succeeded:
+                        if drain_succeeded and _inventory_ok:
                             _chat_outcomes["ok"] += 1
                         else:
                             _chat_outcomes["failed"] += 1
