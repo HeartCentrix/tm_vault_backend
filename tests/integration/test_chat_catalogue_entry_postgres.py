@@ -296,35 +296,20 @@ async def _protected_scope(store, values):
     return scope
 
 
-@pytest.mark.parametrize("values,reason", [({"legal_hold_enabled": True}, "legal_hold"),
-    ({"immutability_mode": "Locked"}, "immutability"), ({"encryption_mode": "CUSTOMER_KEY"}, "customer_key")])
-async def test_native_protection_routes_unadopted_chats_to_legacy_writer(store, values, reason, caplog):
+PROTECTIONS = [{}, {"legal_hold_enabled": True}, {"immutability_mode": "Locked"}, {"encryption_mode": "CUSTOMER_KEY"}]
+
+
+@pytest.mark.parametrize("values", PROTECTIONS)
+async def test_policy_protection_adopts_catalogue_like_any_other_resource(store, values):
+    """Neither writer gives chats per-policy WORM or CMK storage, and the legacy writer overwrites
+    held bodies; a protected resource takes one full catalogue capture, then incrementals."""
     scope = await _protected_scope(store, values)
-    with caplog.at_level("WARNING", logger="shared.chat_catalogue_entry"):
-        assert await prepare(store, scope, True) is False
-    assert [r.getMessage() for r in caplog.records if "chat_catalogue_legacy_fallback" in r.getMessage()] == [
-        f"chat_catalogue_legacy_fallback resource={scope.resource_id} snapshot={scope.snapshot_id} reason={reason}"]
-    async with store.factory.begin() as session:
-        assert (await session.get(models.Resource, scope.resource_id)).extra_data.get("chat_inventory_format") is None
-        snapshot = await session.get(models.Snapshot, scope.snapshot_id)
-        assert snapshot.extra_data.get("chat_inventory_format") is None
-        assert snapshot.extra_data["chat_legacy_writer_entered"] is True
-
-
-async def test_unprotected_policy_still_adopts_catalogue(store):
-    scope = await _protected_scope(store, {})
     assert await prepare(store, scope, True) is True
     async with store.factory.begin() as session:
         assert (await session.get(models.Resource, scope.resource_id)).extra_data["chat_inventory_format"] == 1
-
-
-async def test_native_protection_on_adopted_resource_still_refuses(store):
-    scope = await _protected_scope(store, {"legal_hold_enabled": True})
-    async with store.factory.begin() as session:
-        await session.execute(update(models.Resource).where(models.Resource.id == scope.resource_id)
-            .values(extra_data={"user_id": scope.principal_id, "chat_inventory_format": 1}))
-    with pytest.raises(api().ChatCatalogueProtectionUnsupported):
-        await prepare(store, scope, True)
+        snapshot = await session.get(models.Snapshot, scope.snapshot_id)
+        assert snapshot.extra_data["chat_inventory_format"] == 1 and snapshot.type == models.SnapshotType.FULL
+        assert "chat_legacy_writer_entered" not in snapshot.extra_data
 
 
 async def test_partition_capture_preserves_allowlist_and_original_fence(store, source_adapter):
@@ -401,6 +386,32 @@ async def test_worker_publishes_and_settles_full_then_reused_incremental_with_ho
         (await session.get(models.Snapshot, scope.snapshot_id)).status = models.SnapshotStatus.PENDING_DELETION
     resumed = await worker_entry.run(second)
     assert resumed["resumed_terminal"] and resumed["new_item_count"] == 0 and resumed["bytes_added"] == 0
+
+
+@pytest.mark.parametrize("protection", PROTECTIONS[1:])
+async def test_adopted_resource_whose_policy_gains_protection_keeps_capturing(
+        store, source_adapter, worker_entry, protection):
+    """TM 5b00dad: adoption refused a policy that later gained legal hold or a customer key, the
+    worker swallowed the refusal, and every later chat backup settled COMPLETED with 0 items."""
+    first = await _protected_scope(store, {})
+    assert (await worker_entry.run(first))["status"] == "COMPLETED"
+    async with store.factory.begin() as session:
+        policy_id = (await session.get(models.Resource, first.resource_id)).sla_policy_id
+        await session.execute(update(models.SlaPolicy).where(models.SlaPolicy.id == policy_id).values(**protection))
+        worker_entry.worker.get_sla_policy.return_value = await session.get(models.SlaPolicy, policy_id)
+    source_adapter.source.messages["chat-alpha"].append(
+        {"id": "message-beta", "body": {"content": "written after the hold"}, "attachments": []})
+    second = await store.new_scope()
+    async with store.factory.begin() as session:
+        (await session.get(models.Snapshot, second.snapshot_id)).extra_data = {}
+    result = await worker_entry.run(second)
+    assert result["status"] == "COMPLETED" and result["item_count"] == 2 and result["new_item_count"] == 1
+    async with store.factory() as session:
+        snapshot = await session.get(models.Snapshot, second.snapshot_id)
+        assert snapshot.extra_data["chat_inventory_format"] == 1 and snapshot.type == models.SnapshotType.INCREMENTAL
+        assert snapshot.item_count == 2
+        assert sorted((await session.scalars(select(models.ChatItemVersion.graph_id))).all()) == [
+            "message-alpha", "message-beta"]
 
 
 async def test_chat_hosted_in_another_tenant_is_listed_not_partial(store, source_adapter):

@@ -17,7 +17,7 @@ from shared.chat_catalogue import ChatCatalogueConflict, ChatCatalogueIntegrityE
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.db_retry import run_catalogue_transaction
 from shared.models import (ChatCaptureAttempt, ChatInventory, ChatInventoryItem, ChatItemVersion, Job, JobStatus,
-    Resource, ResourceType, SlaPolicy, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
+    Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
 
@@ -27,10 +27,6 @@ class ChatCatalogueAdoptionError(RuntimeError):
 
 
 class ChatCatalogueSuspended(ChatCatalogueAdoptionError):
-    retryable = False
-
-
-class ChatCatalogueProtectionUnsupported(ChatCatalogueAdoptionError):
     retryable = False
 
 
@@ -66,7 +62,7 @@ async def lock_chat_catalogue_snapshot(session, *, snapshot_id, snapshot_lease_t
 
 
 async def adopt_chat_catalogue(session, *, resource_id, snapshot_id, writer_enabled,
-                               backend_id=None, partition_id=None, policy_id=None,
+                               backend_id=None, partition_id=None,
                                snapshot_lease_token=None, partition_lease_token=None, job_lease_token=None):
     """Fence every chat entry, including disabled legacy callers, before I/O."""
     hint = await session.get(Snapshot, snapshot_id)
@@ -85,19 +81,6 @@ async def adopt_chat_catalogue(session, *, resource_id, snapshot_id, writer_enab
     snapshot_format = (snapshot.extra_data or {}).get("chat_inventory_format")
     if snapshot_format == 1 and snapshot.status in {SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL, SnapshotStatus.FAILED}:
         return True
-    effective_policy = policy_id or resource.sla_policy_id
-    policy = await session.scalar(select(SlaPolicy).where(SlaPolicy.id == effective_policy)
-        .with_for_update(read=True)) if writer_enabled and effective_policy else None
-    protection = policy is not None and next((name for name, on in (("legal_hold", policy.legal_hold_enabled),
-        ("immutability", str(policy.immutability_mode or "None").lower() != "none"),
-        ("customer_key", str(policy.encryption_mode or "VAULT_MANAGED").upper() == "CUSTOMER_KEY")) if on), None)
-    if protection and resource_format != 1 and snapshot_format != 1:
-        # The catalogue writes every chat into one deduplicated tenant store
-        # (chat-catalogue-<tenant>) that gets no per-policy WORM, legal hold or
-        # CMK scope, so keep never-adopted resources on the legacy writer.
-        logging.getLogger(__name__).warning("chat_catalogue_legacy_fallback resource=%s snapshot=%s reason=%s",
-            resource_id, snapshot_id, protection)
-        writer_enabled = False
     if not writer_enabled:
         if resource_format == 1 or snapshot_format == 1:
             raise ChatCatalogueSuspended("catalogue writer is disabled for an adopted chat resource")
@@ -113,8 +96,6 @@ async def adopt_chat_catalogue(session, *, resource_id, snapshot_id, writer_enab
             snapshot.status != SnapshotStatus.IN_PROGRESS or resource.archived_at is not None or
             resource.deletion_queued_at is not None or str(getattr(resource.status, "value", resource.status)) == "PENDING_DELETION"):
         raise ChatCatalogueAdoptionError("capture snapshot, job or resource is no longer eligible")
-    if protection:
-        raise ChatCatalogueProtectionUnsupported("catalogue capture does not yet support native legal hold, immutability or CUSTOMER_KEY policy")
     if snapshot_format != 1:
         other = await session.scalar(select(Snapshot.id).where(Snapshot.resource_id == resource_id,
             Snapshot.id != snapshot_id, Snapshot.status == SnapshotStatus.IN_PROGRESS,
@@ -490,7 +471,7 @@ async def _chat_list(source):
 
 
 async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enabled, graph_client,
-        session_factory, storage, partition_filter=None, partition_id=None, policy_id=None,
+        session_factory, storage, partition_filter=None, partition_id=None,
         exclude_message=None, scope_filter_hash=None, check_cancelled=None, concurrency=1,
         snapshot_lease_token=None, partition_lease_token=None, job_lease_token=None, full_backup=False):
     """Return None only for an eligible disabled legacy path; never downgrade.
@@ -514,7 +495,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     async def prepare(session):
         return await adopt_chat_catalogue(session, resource_id=resource_id, snapshot_id=snapshot_id,
             writer_enabled=writer_enabled, backend_id=storage.active_backend_id(),
-            partition_id=partition_id, policy_id=policy_id, snapshot_lease_token=snapshot_lease_token,
+            partition_id=partition_id, snapshot_lease_token=snapshot_lease_token,
             partition_lease_token=partition_lease_token, job_lease_token=job_lease_token)
     if not await run_catalogue_transaction(session_factory, prepare):
         return None
