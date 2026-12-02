@@ -605,7 +605,7 @@ def test_i3_default_load_prev_executes_sql(monkeypatch):
     assert mapping == {"ext-a": "CKA", "ext-c": "CKC"}
     # The prior-snapshot query ran with the right binds and item_type filter.
     snap_sql = [(s, b) for (s, b) in stub.executed if "FROM snapshots" in s][0]
-    assert snap_sql[1] == {"rid": "res-1", "csid": "cur-snap", "days": 30}
+    assert snap_sql[1] == {"rid": "res-1", "tsid": "cur-snap", "days": 30}
     item_sql = [s for (s, _b) in stub.executed if s.startswith("SELECT external_id")][0]
     assert "item_type = 'ARCHIVE_ITEM'" in item_sql
     assert "COALESCE(metadata->>'changeKey', metadata->>'change_key')" in item_sql

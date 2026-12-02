@@ -212,7 +212,12 @@ async def _pin_or_fail(session, task):
                 await pin_intent_sources(session, task)
             return
         except CopySourceUnavailable as exc:
-            error = exc.error  # retrying cannot restore a source or shrink the set
+            error = exc.error
+            # A P8 candidate claimed by retention mid-statement drops out of the next statement's
+            # candidates. Other kinds would fall back to an older source, and a retry never
+            # restores a source or shrinks the set past the pin cap.
+            if task.kind == 'LEGACY_CHAT_ATTACHMENTS' and error['code'] == 'copy_source_unavailable' and attempt < 2:
+                continue
             break
         except DBAPIError as exc:
             state = first_db_sqlstate(exc)

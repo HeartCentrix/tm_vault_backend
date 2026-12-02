@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import delete, func, select, text
 
 from test_chat_catalogue_postgres import store
+from test_archive_receipt_regressions import worker_module
 from shared import copy_executor, copy_work, copy_workflow, models
 from shared.retention_cleanup import _delete_snapshots
 
@@ -309,3 +310,83 @@ def test_default_source_lookup_budget_is_sixty_seconds(monkeypatch):
     monkeypatch.delenv('COPY_INTENT_SOURCE_STATEMENT_MS', raising=False)
     import inspect
     assert "'COPY_INTENT_SOURCE_STATEMENT_MS', '60000'" in inspect.getsource(copy_executor.pin_intent_sources)
+
+
+async def test_p8_retention_claim_during_the_pin_statement_falls_back_to_the_live_candidate(store):
+    """Same end state as test_p8_candidate_being_deleted_is_not_a_source, but the claim commits
+    while the pin waits on the doomed row: the retry no longer sees it as a candidate."""
+    await chat_membership(store)
+    kept = await source(store, day=1, kind='CHAT_ATTACHMENT', external='m1::attachment', parent='m1',
+                        metadata={'chat_id': 'chat-a'})
+    doomed = await source(store, day=2, kind='CHAT_ATTACHMENT', external='m1::attachment', parent='m1',
+                          metadata={'chat_id': 'chat-a'}, name='being deleted')
+    sid = await target(store)
+    async with store.factory() as holder:
+        snapshot = await holder.get(models.Snapshot, doomed, with_for_update=True)
+        snapshot.status = models.SnapshotStatus.PENDING_DELETION
+        await holder.flush()
+        operation = asyncio.create_task(enqueue(store, sid, 'LEGACY_CHAT_ATTACHMENTS', chat_id='chat-a'))
+        try:
+            await wait_for_row_lock(store, operation)
+            await holder.commit()
+            task = await operation
+        finally:
+            if not operation.done():
+                operation.cancel()
+            await asyncio.gather(operation, return_exceptions=True)
+    assert task.state == 'READY' and task.params['_copy_p8_source_count'] == 1, (task.state, task.error)
+    async with store.factory() as db:
+        assert list(await db.scalars(select(models.CopyWorkItem.source_snapshot_id)
+            .where(models.CopyWorkItem.task_id == task.id, models.CopyWorkItem.ordinal < 0))) == [kept]
+
+
+async def failed_copy(store, snapshot_id):
+    async with store.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, snapshot_id)
+        snapshot.status = models.SnapshotStatus.PARTIAL
+        snapshot.extra_data = {**(snapshot.extra_data or {}), 'copy_required_failed': True}
+
+
+async def test_file_versions_prior_is_one_the_copy_pin_accepts(store, monkeypatch, worker_module):
+    """The worker took the newest COMPLETED/PARTIAL snapshot as its prior even when a copy in it
+    had failed. The pin refuses that source, so every FILE_VERSIONS carry failed and the new
+    snapshot became the next run's failed prior: one failed copy made every later backup PARTIAL.
+    Later files must keep the prior the first file chose, so maps and carries share one snapshot."""
+    from types import SimpleNamespace
+    good = await source(store, day=1, kind='FILE', external='f1', metadata={'source_etag': 'e1'})
+    await failed_copy(store, await source(store, day=2, kind='FILE', external='f1', metadata={'source_etag': 'e2'}))
+    sid = await target(store)
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    snapshot = SimpleNamespace(id=sid, resource_id=store.resource)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'file-versions-prior'
+    await worker._load_prior_file_version_state(snapshot, 'f1')
+    assert snapshot._prior_snap_id == str(good) and snapshot._prior_etag_by_file == {'f1': 'e1'}
+    task = await enqueue(store, sid, 'FILE_VERSIONS', prior_snap_id=snapshot._prior_snap_id, file_ids=['f1'])
+    assert task.state == 'READY', task.error
+    await source(store, day=3, kind='FILE', external='f2', metadata={'source_etag': 'newer prior'})
+    await worker._load_prior_file_version_state(snapshot, 'f2')
+    assert snapshot._prior_snap_id == str(good) and 'f2' not in snapshot._prior_etag_by_file
+
+
+async def test_archive_baseline_is_a_prior_the_copy_pin_accepts(store, monkeypatch):
+    """The richest recent archive snapshot won even when a copy in it had failed; carrying from it
+    then failed, and it stayed the richest, so every later run hit the same failed prior."""
+    from test_archive_capture_postgres import capture, content_row
+    from test_archive_runner_postgres import archive
+    from shared import database
+    good, failed = await capture(store), await capture(store)
+    async with store.factory.begin() as db:
+        for ledger, count in ((good, 1), (failed, 2)):
+            snapshot = await db.get(models.Snapshot, ledger.fence.snapshot_id)
+            snapshot.status, snapshot.item_count = models.SnapshotStatus.COMPLETED, count
+            for n in range(count):
+                row = content_row(store, ledger, iid=f'i{n}')
+                row['extra_data'] = row.pop('metadata')
+                db.add(models.SnapshotItem(**row))
+    await failed_copy(store, failed.fence.snapshot_id)
+    current = await capture(store)
+    monkeypatch.setattr(database, 'async_session_factory', store.factory)
+    legacy, _ = await archive._default_load_prev(str(store.resource), str(current.fence.snapshot_id))
+    chosen, _ = await current.baseline()
+    assert chosen == good.fence.snapshot_id and legacy == str(good.fence.snapshot_id)

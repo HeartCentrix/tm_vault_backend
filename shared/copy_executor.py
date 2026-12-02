@@ -23,6 +23,21 @@ class CopySourceUnavailable(ValueError):
         self.error = error
 
 
+# A snapshot s that copies may read from: finished, not cancelled, no failed copy into it, its
+# own copy work settled, older than the target :tsid. Code that picks a prior for a copy uses
+# this same predicate, so the prior it reads maps from is one the pin accepts.
+COPY_SOURCE_ELIGIBLE = """s.status::text IN ('COMPLETED','PARTIAL')
+           AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)
+           AND s.extra_data->>'cancelled_at' IS NULL
+           AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
+           AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
+           AND NOT EXISTS (
+               SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id=s.id
+                 AND (cw.state IS DISTINCT FROM 'COMPLETED' OR cw.parent_settle_pending OR EXISTS (
+                     SELECT 1 FROM copy_work_tasks ct WHERE ct.workflow_id=cw.id AND ct.capture_attempt=cw.capture_attempt
+                       AND ct.state IS DISTINCT FROM 'COMPLETED')))"""
+
+
 KINDS = frozenset({"CHAT_CARRY", "MAIL_CARRY", "FILE_VERSIONS",
                    "LEGACY_CHAT_ATTACHMENTS", "CHAT_RENAME", "CHAT_LABELS", "CHAT_PRESENTATION", "ARCHIVE_CARRY"})
 _CHAT_TYPES = "('TEAMS_CHAT_MESSAGE','TEAMS_MESSAGE','TEAMS_MESSAGE_REPLY','CHAT_MESSAGE','CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT')"
@@ -101,19 +116,9 @@ def _selection(kind, params):
          ORDER BY id LIMIT 1
     ), source_choice AS MATERIALIZED (
         SELECT s.id FROM snapshots s
-         WHERE s.resource_id=:rid AND s.id<>:tsid
-           AND s.status::text IN ('COMPLETED','PARTIAL')
-           AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)
-           AND s.extra_data->>'cancelled_at' IS NULL
-           AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
-           AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
+         WHERE s.resource_id=:rid AND s.id<>:tsid AND """ + COPY_SOURCE_ELIGIBLE + """
            AND (NOT EXISTS (SELECT 1 FROM frozen_source)
                 OR s.id=CAST((SELECT id FROM frozen_source) AS uuid))
-           AND NOT EXISTS (
-               SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id=s.id
-                 AND (cw.state IS DISTINCT FROM 'COMPLETED' OR cw.parent_settle_pending OR EXISTS (
-                     SELECT 1 FROM copy_work_tasks ct WHERE ct.workflow_id=cw.id AND ct.capture_attempt=cw.capture_attempt
-                       AND ct.state IS DISTINCT FROM 'COMPLETED')))
            AND """ + source_where
     if kind == "CHAT_CARRY":
         prior += " AND EXISTS (SELECT 1 FROM snapshot_items x WHERE x.snapshot_id=s.id AND x.item_type IN " + _CHAT_TYPES + ")"
