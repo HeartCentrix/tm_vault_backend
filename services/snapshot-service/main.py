@@ -1499,7 +1499,6 @@ async def list_resources_with_backups(
             "items": [],
         }
 
-    resource_ids = [r.id for r in all_resources]
 
     stats_stmt = (
         select(
@@ -1511,7 +1510,13 @@ async def list_resources_with_backups(
         # "does this resource have restorable data / how much". PARTIAL
         # counts; the 0-item skipped_concurrent placeholder does not.
         .where(_real_restore_point())
-        .where(Snapshot.resource_id.in_(resource_ids))
+        # Subquery, not a bound list: asyncpg caps a statement at 32,767
+        # parameters and TM has 36,755 resources (finding B).
+        .where(Snapshot.resource_id.in_(
+            select(Resource.id)
+            .where(Resource.tenant_id == UUID(tenantId))
+            .where(Resource.status != ResourceStatus.ARCHIVED)
+        ))
         .group_by(Snapshot.resource_id)
     )
     stats_result = await db.execute(stats_stmt)
