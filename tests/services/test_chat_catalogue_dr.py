@@ -44,6 +44,7 @@ class DiskTarget:
         self.on_upload = None
         self.max_chunk = 0
         self.encryption = {"mode": "azure_server_side", "scope": None, "key_uri": None}
+        self.read, self.held = set(), []
 
     def local(self, container, path):
         return self.directory / container / path
@@ -65,6 +66,7 @@ class DiskTarget:
     async def download_stream(self, container, path, chunk_size=1024 * 1024):
         if self.delay_reads:
             return
+        self.read.add(path)
         with self.local(container, path).open("rb") as source:
             while chunk := source.read(chunk_size):
                 self.max_chunk = max(self.max_chunk, len(chunk))
@@ -73,6 +75,10 @@ class DiskTarget:
     async def verify_encryption(self, container, path, expected):
         if self.encryption != expected:
             raise RuntimeError("DR encryption mapping does not match required policy")
+
+    async def apply_legal_hold(self, container, path):
+        assert path in self.read, "legal hold applied before the replica was verified"
+        self.held.append((container, path))
 
     async def close(self):
         pass
@@ -769,3 +775,20 @@ async def test_superseded_dr_writer_cannot_attach_its_receipt_or_overwrite_new_o
         assert row.dr_replication_status == "in_progress"
         assert not row.extra_data.get("chat_catalogue_dr_archive")
         assert not row.extra_data.get("chat_catalogue_dr_nonretryable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legal_hold", [True, False])
+async def test_tenant_legal_hold_is_applied_to_every_verified_catalogue_dr_object(store, monkeypatch, tmp_path, legal_hold):
+    scope, _, _, router, _ = await capture_binary(store, monkeypatch)
+    target = DiskTarget(tmp_path)
+    module = await configure_dr_worker(store, scope, router, target, monkeypatch)
+    async with store.factory.begin() as session:
+        (await session.get(Tenant, scope.tenant_id)).extra_data = {"legal_hold_enabled": legal_hold}
+    async with store.factory() as session:
+        await module.replicate_snapshot(await session.get(Snapshot, scope.snapshot_id),
+                                        await session.get(Tenant, scope.tenant_id), session)
+    async with store.factory() as session:
+        receipt = (await session.get(Snapshot, scope.snapshot_id)).extra_data["chat_catalogue_dr_archive"]
+    assert receipt["verified"] and receipt["object_count"] and receipt["path"] in target.written
+    assert target.held == ([(receipt["container"], path) for path in target.written] if legal_hold else [])

@@ -620,6 +620,7 @@ async def _replicate_catalogue_snapshot(snapshot, tenant, session):
     owner_id = uuid4()
     tenant_config = SimpleNamespace(**{name: getattr(tenant, name) for name in
         ("dr_region_enabled", "dr_storage_account_name", "dr_storage_account_key_encrypted")})
+    legal_hold = bool((tenant.extra_data or {}).get("legal_hold_enabled"))
     # Release the scanner's read transaction before pins or external storage I/O.
     await session.commit()
     fields = ("dr_replication_status", "dr_replication_attempts", "dr_error", "dr_blob_path", "dr_replicated_at", "extra_data")
@@ -683,7 +684,8 @@ async def _replicate_catalogue_snapshot(snapshot, tenant, session):
             target, encryption = await _catalogue_dr_target(tenant_config, container)
             result = await replicate_catalogue_snapshot(session_factory=async_session_factory,
                 snapshot_id=snapshot_id, tenant_id=tenant_id, source_router=router,
-                target=target, target_container=container, encryption=encryption, owner_id=owner_id)
+                target=target, target_container=container, encryption=encryption, owner_id=owner_id,
+                legal_hold=legal_hold)
             archived = {**asdict(result), "format": FORMAT, "verified": True,
                         "verified_at": datetime.now(timezone.utc).isoformat()}
         error = "Catalogue DR archive verified; automatic restore routing is unsupported"

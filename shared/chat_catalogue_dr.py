@@ -233,7 +233,8 @@ async def _source_encryption(store, container, encryption):
 
 
 async def replicate_catalogue_snapshot(*, session_factory, snapshot_id, tenant_id, source_router,
-                                       target, target_container, encryption, owner_id=None) -> CatalogueDRArchive:
+                                       target, target_container, encryption, owner_id=None,
+                                       legal_hold=False) -> CatalogueDRArchive:
     if target.kind != "azure_blob" or not callable(getattr(target, "verify_encryption", None)):
         raise ChatCatalogueIntegrityError("DR target has no supported encryption verification")
     snapshot_id, tenant_id = UUID(str(snapshot_id)), UUID(str(tenant_id))
@@ -276,6 +277,8 @@ async def replicate_catalogue_snapshot(*, session_factory, snapshot_id, tenant_i
                         await target.upload_from_file(target_container, path, str(spool), data["size"], overwrite=False)
                         lease.assert_valid()
                         await _verify_target(target, target_container, path, data["size"], data["sha256"], encryption)
+                        if legal_hold:
+                            await target.apply_legal_hold(target_container, path)
                         writer.record("replica", {"object_id": data["id"], "backend_id": target.backend_id,
                             "container": target_container, "path": path, "sha256": data["sha256"],
                             "size": data["size"], "representation": "plaintext", "encryption": encryption})
@@ -295,6 +298,8 @@ async def replicate_catalogue_snapshot(*, session_factory, snapshot_id, tenant_i
             lease.assert_valid()
             await target.upload_from_file(target_container, path, str(manifest), manifest.stat().st_size, overwrite=False)
             await _verify_target(target, target_container, path, manifest.stat().st_size, sha256, encryption)
+            if legal_hold:
+                await target.apply_legal_hold(target_container, path)
             async with load_catalogue_dr_manifest(target=target, container=target_container, path=path,
                 expected_sha256=sha256, tenant_id=tenant_id, snapshot_id=snapshot_id) as recovered:
                 # The artifact is usable without SQL/cache/source objects, not merely uploaded JSON.
