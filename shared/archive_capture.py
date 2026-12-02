@@ -516,12 +516,13 @@ class ArchiveCapture:
             context = dict(snap.extra_data['archive_capture'])
             if 'baseline_count' in context:
                 return (UUID(context['prior_snapshot_id']) if context.get('prior_snapshot_id') else None, context['baseline_count'])
+            from shared.copy_executor import COPY_SOURCE_ELIGIBLE  # a failed-copy prior fails every carry from it
             result = (await db.execute(text('''SELECT s.id, s.item_count FROM snapshots s
-                WHERE s.resource_id=:rid AND s.id<>:sid AND s.status IN ('COMPLETED','PARTIAL')
+                WHERE s.resource_id=:rid AND s.id<>:tsid AND ''' + COPY_SOURCE_ELIGIBLE + '''
                 AND (s.overlay_base_id IS NOT NULL
                      OR EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id=s.id AND i.item_type='ARCHIVE_ITEM'))
                 ORDER BY (s.created_at > NOW()-make_interval(days=>:days)) DESC,s.item_count DESC NULLS LAST,s.created_at DESC LIMIT 1'''),
-                {'rid': self.fence.resource_id, 'sid': self.fence.snapshot_id, 'days': days})).first()
+                {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id, 'days': days})).first()
             chosen = (result[0], int(result[1] or 0)) if result else (None, 0)
             if chosen[0]:
                 retained = await db.scalar(text('''SELECT count(DISTINCT external_id) FROM

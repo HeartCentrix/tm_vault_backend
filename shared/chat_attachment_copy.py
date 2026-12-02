@@ -8,6 +8,8 @@ class LegacyChatProvenanceGap(RuntimeError):
 
 # Resolve payload provenance only for the newest candidate of each key. Older
 # candidates are inspected only when the newer row belongs to another chat.
+# A snapshot under teardown (PENDING_DELETION) is never a candidate: its rows
+# are going away, and copy pins refuse it, so it must not fail the intent.
 _SOURCE_CHAT = """COALESCE(
     NULLIF(src.metadata->>'chat_id', ''), NULLIF(src.metadata->>'chatId', ''),
     (SELECT CASE WHEN min(msg.parent_external_id) = max(msg.parent_external_id)
@@ -33,6 +35,7 @@ WITH RECURSIVE target_scope AS MATERIALIZED (
       JOIN snapshots owner_s ON owner_s.id = src.snapshot_id
       JOIN resources owner_r ON owner_r.id = owner_s.resource_id
      WHERE owner_r.tenant_id = :tid
+       AND owner_s.status::text <> 'PENDING_DELETION'
        AND (src.tenant_id = :tid OR src.tenant_id IS NULL)
        AND src.snapshot_id <> :tsid
        AND src.item_type IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')
@@ -50,6 +53,7 @@ WITH RECURSIVE target_scope AS MATERIALIZED (
       JOIN snapshots owner_s ON owner_s.id = src.snapshot_id
       JOIN resources owner_r ON owner_r.id = owner_s.resource_id
      WHERE owner_r.tenant_id = :tid
+       AND owner_s.status::text <> 'PENDING_DELETION'
        AND (src.tenant_id = :tid OR src.tenant_id IS NULL)
        AND src.snapshot_id <> :tsid
        AND src.item_type IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')

@@ -1950,9 +1950,10 @@ async def _fetch_prior_file_etag_map(
     resource_id: str,
     current_snapshot_id: str,
     file_ids: List[str],
+    prior_snap_id: Optional[str] = None,
 ) -> Tuple[Optional[str], Dict[str, str], Dict[str, set]]:
-    """Look up the immediate prior COMPLETED snapshot for this resource and
-    return:
+    """Look up the newest prior snapshot a copy may read from (the copy pin's
+    COPY_SOURCE_ELIGIBLE), or read the given ``prior_snap_id``, and return:
 
     - prior_snap_id (str or None)
     - prior_etag_by_file: {file_id → source_etag} from that snapshot's FILE rows
@@ -1966,19 +1967,19 @@ async def _fetch_prior_file_etag_map(
     """
     if not (resource_id and current_snapshot_id and file_ids):
         return None, {}, {}
+    from shared.copy_executor import COPY_SOURCE_ELIGIBLE
     async with async_session_factory() as s:
-        prior_row = (await s.execute(
-            text(
-                "SELECT id FROM snapshots "
-                " WHERE resource_id = :rid AND id <> :csid "
-                "   AND status IN ('COMPLETED', 'PARTIAL') "
-                " ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"rid": resource_id, "csid": current_snapshot_id},
-        )).first()
-        if prior_row is None:
-            return None, {}, {}
-        prior_snap_id = str(prior_row[0])
+        # A prior holding a failed copy is refused by the FILE_VERSIONS pin: picking it failed
+        # every carry, and the new snapshot became the next run's failed prior.
+        if prior_snap_id is None:
+            prior_row = (await s.execute(
+                text("SELECT s.id FROM snapshots s WHERE s.resource_id = :rid AND s.id <> :tsid AND "
+                     + COPY_SOURCE_ELIGIBLE + " ORDER BY s.created_at DESC LIMIT 1"),
+                {"rid": resource_id, "tsid": current_snapshot_id},
+            )).first()
+            if prior_row is None:
+                return None, {}, {}
+            prior_snap_id = str(prior_row[0])
 
         # Pull both FILE and FILE_VERSION rows in one query (still narrowly
         # filtered by snapshot_id + file_id set so the planner uses the
@@ -23396,6 +23397,7 @@ class BackupWorker:
                         resource_id=str(snapshot.resource_id),
                         current_snapshot_id=str(snapshot.id),
                         file_ids=[file_id],
+                        prior_snap_id=snapshot._prior_snap_id,  # maps and carries: one prior
                     )
                     snapshot._prior_etag_by_file.update(etag_map2)
                     for k, v in ver_map2.items():

@@ -15,6 +15,29 @@ from shared.chat_attachment_copy import (
 )
 
 
+class CopySourceUnavailable(ValueError):
+    """The intent's sources cannot be pinned (gone, being deleted, or over the pin cap)."""
+
+    def __init__(self, error):
+        super().__init__('copy source intent is unavailable, being deleted, or exceeds its pin limit')
+        self.error = error
+
+
+# A snapshot s that copies may read from: finished, not cancelled, no failed copy into it, its
+# own copy work settled, older than the target :tsid. Code that picks a prior for a copy uses
+# this same predicate, so the prior it reads maps from is one the pin accepts.
+COPY_SOURCE_ELIGIBLE = """s.status::text IN ('COMPLETED','PARTIAL')
+           AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)
+           AND s.extra_data->>'cancelled_at' IS NULL
+           AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
+           AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
+           AND NOT EXISTS (
+               SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id=s.id
+                 AND (cw.state IS DISTINCT FROM 'COMPLETED' OR cw.parent_settle_pending OR EXISTS (
+                     SELECT 1 FROM copy_work_tasks ct WHERE ct.workflow_id=cw.id AND ct.capture_attempt=cw.capture_attempt
+                       AND ct.state IS DISTINCT FROM 'COMPLETED')))"""
+
+
 KINDS = frozenset({"CHAT_CARRY", "MAIL_CARRY", "FILE_VERSIONS",
                    "LEGACY_CHAT_ATTACHMENTS", "CHAT_RENAME", "CHAT_LABELS", "CHAT_PRESENTATION", "ARCHIVE_CARRY"})
 _CHAT_TYPES = "('TEAMS_CHAT_MESSAGE','TEAMS_MESSAGE','TEAMS_MESSAGE_REPLY','CHAT_MESSAGE','CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT')"
@@ -93,19 +116,9 @@ def _selection(kind, params):
          ORDER BY id LIMIT 1
     ), source_choice AS MATERIALIZED (
         SELECT s.id FROM snapshots s
-         WHERE s.resource_id=:rid AND s.id<>:tsid
-           AND s.status::text IN ('COMPLETED','PARTIAL')
-           AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)
-           AND s.extra_data->>'cancelled_at' IS NULL
-           AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
-           AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
+         WHERE s.resource_id=:rid AND s.id<>:tsid AND """ + COPY_SOURCE_ELIGIBLE + """
            AND (NOT EXISTS (SELECT 1 FROM frozen_source)
                 OR s.id=CAST((SELECT id FROM frozen_source) AS uuid))
-           AND NOT EXISTS (
-               SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id=s.id
-                 AND (cw.state IS DISTINCT FROM 'COMPLETED' OR cw.parent_settle_pending OR EXISTS (
-                     SELECT 1 FROM copy_work_tasks ct WHERE ct.workflow_id=cw.id AND ct.capture_attempt=cw.capture_attempt
-                       AND ct.state IS DISTINCT FROM 'COMPLETED')))
            AND """ + source_where
     if kind == "CHAT_CARRY":
         prior += " AND EXISTS (SELECT 1 FROM snapshot_items x WHERE x.snapshot_id=s.id AND x.item_type IN " + _CHAT_TYPES + ")"
@@ -238,11 +251,17 @@ async def pin_intent_sources(session, task) -> None:
             UPDATE copy_work_tasks SET params=(COALESCE(params::jsonb,'{}'::jsonb) || """ + patch + """)::json
              WHERE id=:task_id AND (SELECT ok FROM intent_valid) RETURNING params
         ) SELECT (SELECT ok FROM intent_valid) AS ok,(SELECT params FROM fixed_intent) AS params,
-                 (SELECT count(*) FROM intent_pins) AS pins
+                 (SELECT count(*) FROM intent_pins) AS pins,
+                 (SELECT count(*) FROM intent_source_ids) AS sources,
+                 (SELECT count(*) FROM intent_locked_sources) AS locked
     """), dict(_bindings(task, scope, params), pin_probe=cap + 1, pin_cap=cap,
                allow_active=p8, implicit=not bool(params.get('prior_snapshot_id') or params.get('prior_snap_id'))))).mappings().one()
     if not row['ok']:
-        raise ValueError('copy source intent is unavailable, being deleted, or exceeds its pin limit')
+        if row['sources'] > cap:  # the probe stops at cap + 1
+            raise CopySourceUnavailable({'code': 'copy_source_pin_limit', 'limit': cap,
+                                         'sources_at_least': row['sources']})
+        raise CopySourceUnavailable({'code': 'copy_source_unavailable', 'sources': row['sources'],
+                                     'pinnable': row['locked']})
     task.params = dict(row['params'])
 
 

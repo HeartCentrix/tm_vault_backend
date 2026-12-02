@@ -35,7 +35,7 @@ async def store():
         await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
         for ddl in (
             "CREATE TABLE resources (id uuid PRIMARY KEY, tenant_id uuid NOT NULL)",
-            "CREATE TABLE snapshots (id uuid PRIMARY KEY, resource_id uuid NOT NULL)",
+            "CREATE TABLE snapshots (id uuid PRIMARY KEY, resource_id uuid NOT NULL, status text NOT NULL DEFAULT 'COMPLETED')",
             "CREATE TABLE chat_threads (id uuid PRIMARY KEY, tenant_id uuid, chat_id text)",
             "CREATE TABLE chat_thread_messages (chat_thread_id uuid, message_external_id text)",
             "CREATE TABLE snapshot_items (id uuid PRIMARY KEY, snapshot_id uuid NOT NULL, "

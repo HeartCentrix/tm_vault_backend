@@ -200,24 +200,34 @@ _PIN_TIMEOUTS = {'57014', '55P03'}  # statement_timeout, lock_timeout
 
 async def _pin_or_fail(session, task):
     """A cold-cache lookup can time out once and take 22 ms next try (TM finding F), so retry.
-    Still timing out: register the task FAILED. Raising here was kept as the capture's error and
-    failed the whole resource at seal, hours later, leaving it IN_PROGRESS; a FAILED task settles
-    the snapshot through the normal copy_required_failed -> PARTIAL path."""
-    from shared.copy_executor import pin_intent_sources
+    Still timing out, or a source that cannot be pinned (gone, being deleted, over the pin cap):
+    register the task FAILED. Raising here was kept as the capture's error and failed the whole
+    resource at seal, hours later, leaving it IN_PROGRESS; a FAILED task settles the snapshot
+    through the normal copy_required_failed -> PARTIAL path."""
+    from shared.copy_executor import CopySourceUnavailable, pin_intent_sources
     from shared.db_retry import first_db_sqlstate
     for attempt in range(3):
         try:
             async with session.begin_nested():
                 await pin_intent_sources(session, task)
             return
+        except CopySourceUnavailable as exc:
+            error = exc.error
+            # A P8 candidate claimed by retention mid-statement drops out of the next statement's
+            # candidates. Other kinds would fall back to an older source, and a retry never
+            # restores a source or shrinks the set past the pin cap.
+            if task.kind == 'LEGACY_CHAT_ATTACHMENTS' and error['code'] == 'copy_source_unavailable' and attempt < 2:
+                continue
+            break
         except DBAPIError as exc:
             state = first_db_sqlstate(exc)
             if state not in _PIN_TIMEOUTS:
                 raise
+            error = {'code': 'copy_source_pin_timeout', 'sqlstate': state}
         if attempt < 2:
             await asyncio.sleep(PIN_RETRY_BASE_S * 2 ** attempt)
     await session.refresh(task)
-    task.state, task.error = 'FAILED', {'code': 'copy_source_pin_timeout', 'sqlstate': state}
+    task.state, task.error = 'FAILED', error
     await session.flush()
 
 

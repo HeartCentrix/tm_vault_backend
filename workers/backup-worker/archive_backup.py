@@ -923,14 +923,15 @@ async def _default_load_prev(
     modified item's changeKey differs (→ export), a deleted item is not
     enumerated (→ neither carried nor exported)."""
     from sqlalchemy import text
+    from shared.copy_executor import COPY_SOURCE_ELIGIBLE
     from shared.database import async_session_factory
 
     async with async_session_factory() as s:
         prior = (await s.execute(
             text(
                 "SELECT id FROM snapshots s "
-                " WHERE s.resource_id = :rid AND s.id <> :csid "
-                "   AND s.status IN ('COMPLETED', 'PARTIAL') "
+                " WHERE s.resource_id = :rid AND s.id <> :tsid AND "
+                + COPY_SOURCE_ELIGIBLE +
                 # Gold dispatch mints 13ms COMPLETED "skip snapshots"
                 # (0 items) for a resource whose run is already in
                 # flight. Picking one as the baseline makes prev={} and
@@ -946,7 +947,7 @@ async def _default_load_prev(
                 "   s.created_at DESC "
                 " LIMIT 1"
             ),
-            {"rid": resource_id, "csid": current_snapshot_id,
+            {"rid": resource_id, "tsid": current_snapshot_id,
              "days": int(lookback_days)},
         )).first()
         if prior is None:
