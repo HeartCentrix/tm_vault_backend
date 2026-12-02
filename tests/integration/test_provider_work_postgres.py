@@ -527,3 +527,38 @@ async def test_lease_renewal_and_a_work_row_first_counter_flush_both_finish(stor
         await asyncio.sleep(0.5)
         await a.execute(update(models.Snapshot).where(models.Snapshot.id == owner.snapshot_id).values(item_count=7))
     await asyncio.wait_for(renewal, 5)
+
+
+@pytest.mark.parametrize('message_type,list_key,payload_key', [
+    ('BACKUP_CHATS_PARTITION', 'chatIds', 'chat_ids'),
+    ('BACKUP_MAIL_PARTITION', 'folderIds', 'folder_ids'),
+    ('BACKUP_SHAREPOINT_PARTITION', 'driveIds', 'drive_ids'),
+    ('BACKUP_GROUPS_PARTITION', 'channelIds', 'channel_ids'),
+    ('BACKUP_ENTRA_PARTITION', 'categoryIds', 'category_ids')])
+async def test_tm_scale_partition_intake_stays_bounded(store, monkeypatch, worker_module,
+                                                        message_type, list_key, payload_key):
+    """TM finding A: a shard of 50,000 ids (TM sent 15-73 KB lists) is accepted.
+    The shard reads its ids from snapshot_partitions.payload, so the work row keeps none."""
+    scope = await store.new_scope()
+    ids = [f'19:{uuid4()}_{uuid4()}@unq.gbl.spaces' for _ in range(50_000)]
+    async with store.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+        part = models.SnapshotPartition(snapshot_id=snapshot.id, tenant_id=scope.tenant_id,
+            resource_id=scope.resource_id, job_id=snapshot.job_id, partition_type='CHATS',
+            partition_index=0, payload={payload_key: ids})
+        db.add(part)
+    monkeypatch.setenv('PROVIDER_WORK_ENABLED', 'true')
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'provider-intake'
+    message = {'messageType': message_type, 'partitionId': str(part.id), 'snapshotId': str(snapshot.id),
+               'jobId': str(snapshot.job_id), 'tenantId': str(scope.tenant_id),
+               'resourceId': str(scope.resource_id), list_key: ids, 'partitionIndex': 0}
+    assert await worker._enqueue_provider_message(message)
+    async with store.factory() as db:
+        row = (await db.execute(select(models.ProviderWork).where(
+            models.ProviderWork.partition_id == part.id))).scalar_one()
+    stored = row.continuation['message']
+    assert list_key not in stored and stored['partitionId'] == str(part.id)
+    import json
+    assert len(json.dumps(row.continuation).encode()) < 1024

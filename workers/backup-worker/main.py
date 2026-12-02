@@ -5456,10 +5456,14 @@ class BackupWorker:
                 job = await session.get(Job, part.job_id)
                 if job is None or job.status in (JobStatus.CANCELLED, JobStatus.CANCELLING):
                     return True
+                # A shard reads its id list from snapshot_partitions.payload when it
+                # claims the row, so the work row keeps the envelope only: a 6,205-chat
+                # user's 15-73 KB lists overflowed the 8 KB continuation (TM finding A).
+                envelope = {k: v for k, v in message.items() if not isinstance(v, list)}
                 await provider_work.ensure_work(session, snapshot_id=snap.id,
                     snapshot_token=snap.lease_token, job_token=job.lease_token,
                     partition_id=part.id, partition_token=part.lease_token,
-                    continuation={'message': dict(message)})
+                    continuation={'message': envelope})
         else:
             ids = message.get('resourceIds') or ([message['resourceId']] if message.get('resourceId') else [])
             if not ids or not message.get('jobId'):
