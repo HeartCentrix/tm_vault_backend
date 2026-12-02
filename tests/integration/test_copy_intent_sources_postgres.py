@@ -1,6 +1,7 @@
 """Required sources are fixed and pinned before a copy intent can wait."""
 import asyncio
 from datetime import datetime
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, func, select, text
@@ -167,14 +168,27 @@ async def test_p8_initial_empty_candidate_set_does_not_expand_after_wait(store):
             .where(models.SnapshotItem.snapshot_id == sid)) == 0
 
 
-async def test_p8_intent_refuses_candidate_already_claimed_for_deletion(store):
+async def test_p8_candidate_being_deleted_is_not_a_source(store):
+    """TM finding F: a retention teardown of any snapshot holding one of the chat's attachments
+    failed the intent, and the backup sat IN_PROGRESS. The doomed snapshot is simply not a
+    candidate: the task pins the live copy and prepare ranks the same candidate set."""
     await chat_membership(store)
-    doomed = await source(store, kind='CHAT_ATTACHMENT', external='m1::attachment', parent='m1', metadata={'chat_id': 'chat-a'})
+    kept = await source(store, day=1, kind='CHAT_ATTACHMENT', external='m1::attachment', parent='m1',
+                        metadata={'chat_id': 'chat-a'})
+    doomed = await source(store, day=2, kind='CHAT_ATTACHMENT', external='m1::attachment', parent='m1',
+                          metadata={'chat_id': 'chat-a'}, name='being deleted')
     sid = await target(store)
     async with store.factory.begin() as db:
         (await db.get(models.Snapshot, doomed)).status = models.SnapshotStatus.PENDING_DELETION
-    with pytest.raises(ValueError, match='source'):
-        await enqueue(store, sid, 'LEGACY_CHAT_ATTACHMENTS', chat_id='chat-a')
+    task = await enqueue(store, sid, 'LEGACY_CHAT_ATTACHMENTS', chat_id='chat-a')
+    assert task.state == 'READY' and task.params['_copy_p8_source_count'] == 1
+    async with store.factory() as db:
+        assert list(await db.scalars(select(models.CopyWorkItem.source_snapshot_id)
+            .where(models.CopyWorkItem.task_id == task.id, models.CopyWorkItem.ordinal < 0))) == [kept]
+    await apply(store, task.id)
+    async with store.factory() as db:
+        assert list(await db.scalars(select(models.SnapshotItem.name)
+            .where(models.SnapshotItem.snapshot_id == sid))) == ['selected']
 
 
 async def wait_for_row_lock(store, operation):
@@ -200,14 +214,17 @@ async def test_retention_claim_racing_source_registration_never_causes_older_fal
         try:
             await wait_for_row_lock(store, operation)
             await holder.commit()
-            with pytest.raises(ValueError, match='source'):
-                await operation
+            task = await operation
         finally:
             if not operation.done():
                 operation.cancel()
             await asyncio.gather(operation, return_exceptions=True)
+    assert task.state == 'FAILED'
+    assert task.error == {'code': 'copy_source_unavailable', 'sources': 1, 'pinnable': 0}
     async with store.factory() as db:
-        assert await db.scalar(select(func.count()).select_from(models.CopyWorkTask)) == 0
+        stored = await db.get(models.CopyWorkTask, task.id)
+        assert stored.state == 'FAILED' and not stored.params.get('_copy_source_fixed')
+        assert await db.scalar(select(func.count()).select_from(models.CopyWorkItem)) == 0
 
 
 async def test_concurrent_workflow_intents_inherit_first_committed_source_selection(store):
@@ -229,17 +246,30 @@ async def test_concurrent_workflow_intents_inherit_first_committed_source_select
     assert original.params['prior_snapshot_id'] == later.params['prior_snapshot_id'] == str(chosen)
 
 
-async def test_p8_pin_budget_fails_intent_atomically_instead_of_truncating_candidates(store, monkeypatch):
+async def test_p8_pin_budget_fails_only_its_task_and_the_backup_settles_partial(store, monkeypatch):
     await chat_membership(store)
     await source(store, day=1, kind='CHAT_ATTACHMENT', external='m1::one', parent='m1', metadata={'chat_id': 'chat-a'})
     await source(store, day=2, kind='CHAT_ATTACHMENT', external='m1::two', parent='m1', metadata={'chat_id': 'chat-a'})
     sid = await target(store)
     monkeypatch.setenv('COPY_INTENT_SOURCE_PIN_MAX', '1')
-    with pytest.raises(ValueError, match='pin limit'):
-        await enqueue(store, sid, 'LEGACY_CHAT_ATTACHMENTS', chat_id='chat-a')
+    monkeypatch.setenv('COPY_WORK_ENABLED', 'true')
+    monkeypatch.setattr(copy_workflow, '_COPY_GUARDS_ACTIVE', False)
+    monkeypatch.setattr(copy_workflow, 'async_session_factory', store.factory)
+    # TM finding F: this raised at registration, was kept as the capture's error and failed
+    # seal ('required copy intent persistence failed'), leaving the backup IN_PROGRESS.
+    with copy_workflow.copy_collection(sid):
+        deferred = await copy_workflow.defer_current_copy(
+            'LEGACY_CHAT_ATTACHMENTS', {'target_snapshot_id': str(sid), 'chat_id': 'chat-a'}, lane='micro')
+        assert (await copy_workflow.seal_current_copy({'resume_kind': 'user_content'}))['copy_waiting']
     async with store.factory() as db:
-        assert await db.scalar(select(func.count()).select_from(models.CopyWorkTask)) == 0
+        task = await db.get(models.CopyWorkTask, deferred.task_id)
+        assert task.state == 'FAILED'
+        assert task.error == {'code': 'copy_source_pin_limit', 'limit': 1, 'sources_at_least': 2}
+        assert not task.params.get('_copy_p8_sources_fixed')
         assert await db.scalar(select(func.count()).select_from(models.CopyWorkItem)) == 0
+    assert await copy_workflow.begin_resume(store.factory, deferred.workflow_id, uuid4()) is not None
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, sid)).extra_data['copy_required_failed'] is True
 
 
 async def test_source_lookup_that_keeps_timing_out_fails_the_copy_task_not_the_backup(store, monkeypatch):

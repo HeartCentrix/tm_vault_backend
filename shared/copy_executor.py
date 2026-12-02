@@ -15,6 +15,14 @@ from shared.chat_attachment_copy import (
 )
 
 
+class CopySourceUnavailable(ValueError):
+    """The intent's sources cannot be pinned (gone, being deleted, or over the pin cap)."""
+
+    def __init__(self, error):
+        super().__init__('copy source intent is unavailable, being deleted, or exceeds its pin limit')
+        self.error = error
+
+
 KINDS = frozenset({"CHAT_CARRY", "MAIL_CARRY", "FILE_VERSIONS",
                    "LEGACY_CHAT_ATTACHMENTS", "CHAT_RENAME", "CHAT_LABELS", "CHAT_PRESENTATION", "ARCHIVE_CARRY"})
 _CHAT_TYPES = "('TEAMS_CHAT_MESSAGE','TEAMS_MESSAGE','TEAMS_MESSAGE_REPLY','CHAT_MESSAGE','CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT')"
@@ -238,11 +246,17 @@ async def pin_intent_sources(session, task) -> None:
             UPDATE copy_work_tasks SET params=(COALESCE(params::jsonb,'{}'::jsonb) || """ + patch + """)::json
              WHERE id=:task_id AND (SELECT ok FROM intent_valid) RETURNING params
         ) SELECT (SELECT ok FROM intent_valid) AS ok,(SELECT params FROM fixed_intent) AS params,
-                 (SELECT count(*) FROM intent_pins) AS pins
+                 (SELECT count(*) FROM intent_pins) AS pins,
+                 (SELECT count(*) FROM intent_source_ids) AS sources,
+                 (SELECT count(*) FROM intent_locked_sources) AS locked
     """), dict(_bindings(task, scope, params), pin_probe=cap + 1, pin_cap=cap,
                allow_active=p8, implicit=not bool(params.get('prior_snapshot_id') or params.get('prior_snap_id'))))).mappings().one()
     if not row['ok']:
-        raise ValueError('copy source intent is unavailable, being deleted, or exceeds its pin limit')
+        if row['sources'] > cap:  # the probe stops at cap + 1
+            raise CopySourceUnavailable({'code': 'copy_source_pin_limit', 'limit': cap,
+                                         'sources_at_least': row['sources']})
+        raise CopySourceUnavailable({'code': 'copy_source_unavailable', 'sources': row['sources'],
+                                     'pinnable': row['locked']})
     task.params = dict(row['params'])
 
 
