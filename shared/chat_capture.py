@@ -1561,7 +1561,10 @@ async def capture_chat_inventory(*, scope, graph_client, storage, session_factor
             raise ValueError('chat capture concurrency must be between 1 and 64')
         _CAPTURE_SLOTS[loop] = asyncio.Semaphore(capacity)
     unit = current_unit()
-    remaining = max(0, (unit.deadline_at - datetime.now(timezone.utc)).total_seconds()) if unit else 1800
+    # Without a provider unit (PROVIDER_WORK_ENABLED=false) the chat gets one budget per run;
+    # a fixed 1,800 s cut TM's 361 MB chat off every cycle (finding D).
+    remaining = (max(0, (unit.deadline_at - datetime.now(timezone.utc)).total_seconds()) if unit
+                 else float(os.getenv('CHAT_CAPTURE_DEADLINE_S', '7200')))
     deadline = asyncio.timeout(remaining)
     try:
         async with deadline, provider_live_wait_scope(), _CAPTURE_SLOTS[loop]:
