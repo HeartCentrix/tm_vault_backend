@@ -581,6 +581,13 @@ async def cancel_copy_work(session, *, snapshot_id=None, job_id=None, workflow_i
             and leaf.lease_token==workflow.parent_lease_token and snapshot.status.value=='IN_PROGRESS'):
             snapshot.extra_data={**(snapshot.extra_data or {}),'copy_required_failed':True,
                 'degraded_reason':'required database copy did not complete','copy_phase':'FAILED'}
+            if any(task.kind=='CHAT_PRESENTATION' and task.state!='COMPLETED' for task in tasks):
+                # As in begin_resume: the plan's only publisher is gone, so the receipt aborts.
+                from shared.models import ChatPresentationPlan, ChatPresentationDraft
+                plan=await session.get(ChatPresentationPlan, snapshot.id)
+                if plan is not None and plan.state!='PUBLISHED':
+                    plan.state='ABORTED'
+                    await session.execute(delete(ChatPresentationDraft).where(ChatPresentationDraft.snapshot_id==snapshot.id))
         if job is not None:
             job.result={**(job.result or {}),'copy_work_last_failure':{
                 'workflow_id':str(workflow.id),'code':'copy_abandoned' if terminal_state=='FAILED' else 'copy_cancelled',

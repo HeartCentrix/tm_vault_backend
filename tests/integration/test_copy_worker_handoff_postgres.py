@@ -485,3 +485,59 @@ async def test_failed_shard_fails_only_its_own_unsealed_copy(store, monkeypatch,
             assert (settled, partition.status, workflow.state) == (False, "IN_PROGRESS", "DRAINING")
         else:
             assert (settled, partition.status, workflow.state) == (True, "FAILED", "FAILED")
+
+
+async def test_dropped_connection_failing_the_unsealed_copy_is_retried_with_the_terminal_write(store, monkeypatch, bw):
+    monkeypatch.setenv("PROVIDER_WORK_ENABLED", "false")
+    scope, _ = await prepare(store, monkeypatch, bw)
+    async with store.factory.begin() as session:
+        snapshot = await session.get(models.Snapshot, scope.snapshot_id)
+        snapshot.started_at = datetime.utcnow() - timedelta(hours=1)
+        job_id = snapshot.job_id
+    real, hits = copy_workflow.fail_unsealed_copy, []
+
+    async def drops_once(session, **kwargs):  # one pgbouncer connection drop
+        hits.append(1)
+        if len(hits) == 1:
+            raise ConnectionResetError("server closed the connection unexpectedly")
+        return await real(session, **kwargs)
+
+    monkeypatch.setattr(copy_workflow, "fail_unsealed_copy", drops_once)
+    with pytest.raises(RuntimeError):
+        await failing_capture_worker(bw, [])._process_single_backup(
+            job_id, {"jobId": str(job_id), "resourceId": str(store.resource)}, str(store.resource))
+    assert len(hits) == 2
+    await assert_failed_and_settled(store, job_id, scope.snapshot_id)
+
+
+async def test_union_seal_failing_after_registration_fails_its_drain_and_settles(store, monkeypatch, bw):
+    scope, pid = await prepare(store, monkeypatch, bw, partition=True)
+    async with store.factory.begin() as session:
+        (await session.get(models.Resource, store.resource)).type = models.ResourceType.USER_MAIL
+        partition = await session.get(models.SnapshotPartition, pid)
+        partition.status, partition.partition_type = "COMPLETED", "MAIL_FOLDERS"
+        partition.payload = {"carry_forward": {"resumed_any": True, "excluded_paths": [],
+            "tombstoned_ids": [], "drained_keys": ["inbox"], "all_folders_fallback": False}}
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id = "failed-union-worker"
+    worker.flush_version_rows = AsyncMock(return_value=0)
+    worker.audit_logger = SimpleNamespace(log=AsyncMock())
+    worker._check_snapshot_anomaly = AsyncMock()
+    worker._stamp_resource_from_snapshot_row = AsyncMock()
+    carry = worker._carry_forward_partitioned_user_mail
+
+    async def carry_then_latch(snapshot_id):  # a later intent hits e.g. the 4,096-source cap
+        copied = await carry(snapshot_id)
+        with pytest.raises(ValueError):
+            await copy_workflow.defer_current_copy("NOT_A_COPY_KIND", {})
+        return copied
+
+    monkeypatch.setattr(worker, "_carry_forward_partitioned_user_mail", carry_then_latch)
+    assert await worker._finalize_partitioned_snapshot(scope.snapshot_id) == "FAILED"
+    async with store.factory() as session:
+        snapshot = await session.get(models.Snapshot, scope.snapshot_id)
+        workflow = await session.scalar(select(models.CopyWorkflow))
+        assert (snapshot.status, workflow.state) == (models.SnapshotStatus.FAILED, "FAILED")
+        assert snapshot.extra_data["mail_carry_forward_failed"] is True
+        assert snapshot.extra_data["mail_carry_forward_pending"] is False
+        assert not await copy_workflow.has_pending_copy(session, snapshot_id=scope.snapshot_id)
