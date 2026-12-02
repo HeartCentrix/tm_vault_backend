@@ -514,7 +514,7 @@ async def test_partition_resume_preserves_source_loss_after_successful_copy(
     snapshot = types.SimpleNamespace(id=sid, extra_data={}, status=worker_module.SnapshotStatus.IN_PROGRESS)
     resource = types.SimpleNamespace(id=rid, type=worker_module.ResourceType.SHAREPOINT_SITE)
     partition = types.SimpleNamespace(id=pid, lease_owner_id=owner, lease_token=2, partition_type='SHAREPOINT_DRIVES')
-    persisted = types.SimpleNamespace(target_snapshot_id=sid, partition_id=pid, job_id=jid,
+    persisted = types.SimpleNamespace(id=wid, capture_attempt=0, target_snapshot_id=sid, partition_id=pid, job_id=jid,
         resource_id=rid, tenant_id=tid, continuation={'resume_kind':'partition', 'result':source_result})
     workflow.begin_resume = AsyncMock(return_value=persisted)
     workflow.finish_resume = AsyncMock(return_value=True)
@@ -526,6 +526,7 @@ async def test_partition_resume_preserves_source_loss_after_successful_copy(
             return {'Snapshot':snapshot,'Resource':resource,'Tenant':types.SimpleNamespace(id=tid),
                     'Job':types.SimpleNamespace(id=jid),'SnapshotPartition':partition}.get(model.__name__)
         async def execute(self, *args, **kwargs): return types.SimpleNamespace(one=lambda:(1,7))
+        async def scalar(self, *args, **kwargs): return None  # this shard's copy tasks all COMPLETED
     monkeypatch.setattr(worker_module, 'async_session_factory', Session)
     worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
     worker.worker_id = 'test-worker'

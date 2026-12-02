@@ -20,7 +20,12 @@ WITH attempts AS (
            s.status::text IN ('COMPLETED','PARTIAL')
            AND s.extra_data->>'cancelled_at' IS NULL
            AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
-           AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true' AS usable
+           AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
+           -- Older code erased this flag when a sibling shard's copy finished cleanly.
+           AND NOT EXISTS (SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id = s.id
+                 AND (cw.state IN ('PARTIAL','FAILED') OR EXISTS (SELECT 1 FROM copy_work_tasks ct
+                      WHERE ct.workflow_id = cw.id AND ct.capture_attempt = cw.capture_attempt
+                        AND ct.state IN ('FAILED','CANCELLED')))) AS usable
       FROM snapshots s JOIN resources r ON r.id = s.resource_id
      WHERE r.type::text = 'USER_CHATS'
        AND s.status::text NOT IN ('SKIPPED','PENDING_DELETION')
