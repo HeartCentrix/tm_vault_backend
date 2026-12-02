@@ -17262,7 +17262,7 @@ class BackupWorker:
         The UPDATE is idempotent by construction (the ``status NOT IN
         ('COMPLETED','FAILED')`` guard), so replay is free.
         """
-        from shared.copy_workflow import pending_copy_sql, verify_copy_resume
+        from shared.copy_workflow import fail_unsealed_copy, pending_copy_sql, verify_copy_resume
         _copy_guard = pending_copy_sql(partition_expr="snapshot_partitions.id")
         from shared.db_retry import run_with_db_retry as _db_retry
 
@@ -17278,6 +17278,11 @@ class BackupWorker:
             async with async_session_factory() as session:
                 if not await verify_copy_resume(session):
                     raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before partition settlement")
+                if status == "FAILED" and _lease_record is not None:
+                    # The shard's own unsealed drain fails with it, in this
+                    # transaction, or _copy_guard keeps the row IN_PROGRESS.
+                    await fail_unsealed_copy(session, partition_id=partition_id,
+                                             lease_token=_lease_record["lease"].token)
                 _res = await session.execute(
                     text(
                         f"""
@@ -18978,19 +18983,36 @@ class BackupWorker:
                 if not counts or not counts[0] or counts[1] or copy_snapshot is None:
                     return None
                 preempted = copy_snapshot.status != SnapshotStatus.IN_PROGRESS
-                if (not preempted and int(counts[2] or 0) > 0
-                    and not (copy_snapshot.extra_data or {}).get("mail_union_carry_claimed")):
-                    await self._carry_forward_partitioned_user_mail(snapshot_id)
-                    waiting = await self._seal_copy_handoff(copy_snapshot, {"resume_kind": "partition_union"})
-                    if waiting is not None:
-                        return None
-                elif (not preempted and _presentation_plan is not None
-                      and _presentation_plan.state == "PENDING"):
-                    # Failed source shards still need a terminal presentation
-                    # receipt; publishing their labels cannot promote content.
-                    waiting = await self._seal_copy_handoff(copy_snapshot, {"resume_kind": "partition_union"})
-                    if waiting is not None:
-                        return None
+                try:
+                    if (not preempted and int(counts[2] or 0) > 0
+                        and not (copy_snapshot.extra_data or {}).get("mail_union_carry_claimed")):
+                        await self._carry_forward_partitioned_user_mail(snapshot_id)
+                        waiting = await self._seal_copy_handoff(copy_snapshot, {"resume_kind": "partition_union"})
+                        if waiting is not None:
+                            return None
+                    elif (not preempted and _presentation_plan is not None
+                          and _presentation_plan.state == "PENDING"):
+                        # Failed source shards still need a terminal presentation
+                        # receipt; publishing their labels cannot promote content.
+                        waiting = await self._seal_copy_handoff(copy_snapshot, {"resume_kind": "partition_union"})
+                        if waiting is not None:
+                            return None
+                except Exception as _union_exc:
+                    # Settle like a failed union resume: this step's own
+                    # unsealed drain fails, or pending_copy_sql holds the
+                    # snapshot IN_PROGRESS while this process lives (TM F).
+                    from shared.copy_workflow import fail_unsealed_copy
+                    from shared.db_retry import run_db_transaction, run_with_db_retry
+                    if not await run_with_db_retry(lambda: run_db_transaction(
+                            async_session_factory, lambda s: fail_unsealed_copy(
+                                s, snapshot_id=snapshot_id, lease_token=copy_snapshot.lease_token)),
+                            attempts=8, label=f"union_copy_fail:{str(snapshot_id)[:8]}"):
+                        raise
+                    print(f"[{self.worker_id}] [PARTITION FINALIZE] union copy of {snapshot_id} "
+                          f"failed: {type(_union_exc).__name__}: {_union_exc}", flush=True)
+                    await self._publish_copy_mail_state(copy_snapshot, failed=True)
+                    if not await self._rewind_failed_partitioned_user_mail(snapshot_id):
+                        raise RuntimeError("failed union cursor rewind did not complete")
         async with async_session_factory() as receipt_session:
             if not await presentation_ready(receipt_session, snapshot_id):
                 return None
@@ -33031,6 +33053,7 @@ class BackupWorker:
         # session gets a chance.
         _sid = snapshot.id
         _intended = snapshot.status
+        _token = getattr(snapshot, "lease_token", None)
         _vals = {
             "status": snapshot.status,
             # Power BI escalates INCREMENTAL->FULL mid-run; merge()
@@ -33051,13 +33074,18 @@ class BackupWorker:
         }
         _incoming_extra = dict(snapshot.extra_data or {})
 
-        from shared.copy_workflow import has_pending_copy
+        from shared.copy_workflow import fail_unsealed_copy, has_pending_copy
         from shared.db_retry import run_with_db_retry as _db_retry
 
         async def _attempt() -> bool:
             async with async_session_factory() as s:
                 if not await self._lock_snapshot_settlement_parent(s, _sid):
                     return False
+                if _intended == SnapshotStatus.FAILED:
+                    # A failed run's own unsealed drain fails in this retried
+                    # transaction, or the guard below holds the row IN_PROGRESS
+                    # (and its job RUNNING) while this worker lives (TM F).
+                    await fail_unsealed_copy(s, snapshot_id=_sid, lease_token=_token)
                 if await has_pending_copy(s, snapshot_id=_sid):
                     return False
                 row = (await s.execute(

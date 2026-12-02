@@ -545,6 +545,25 @@ async def finish_parent_settlement(factory, workflow_id):
         return True
 
 
+async def fail_unsealed_copy(session, *, lease_token, snapshot_id=None, partition_id=None):
+    """Fail the never-sealed drain a failed capture owns, so its leaf can settle FAILED.
+
+    Otherwise the pending-copy guard holds the leaf IN_PROGRESS (and its job RUNNING)
+    while the owner's heartbeat lives. Only a DRAINING workflow at the caller's own leaf
+    generation: a sealed one owns its settlement, a replacement owner's has a newer token."""
+    if lease_token is None or not copy_work_guards_enabled(): return 0
+    leaf_key=('partition:'+str(partition_id)) if partition_id else ('snapshot:'+str(snapshot_id))
+    workflow=await session.scalar(select(CopyWorkflow).where(CopyWorkflow.leaf_key==leaf_key,CopyWorkflow.state=='DRAINING'))
+    if workflow is None: return 0
+    job,snapshot,partition=await _lock_parents(session,workflow)
+    workflow=await session.scalar(select(CopyWorkflow).where(CopyWorkflow.id==workflow.id)
+        .with_for_update().execution_options(populate_existing=True))
+    leaf=partition or snapshot
+    if workflow.state!='DRAINING' or leaf is None or not leaf.lease_token==workflow.parent_lease_token==lease_token:
+        return 0
+    return await cancel_copy_work(session, workflow_id=workflow.id, reason='capture_failed', terminal_state='FAILED')
+
+
 async def cancel_copy_work(session, *, snapshot_id=None, job_id=None, workflow_id=None, reason='cancelled', terminal_state='CANCELLED'):
     from shared.provider_work import guards_enabled, cancel_provider_work
     provider_count = 0
@@ -572,6 +591,13 @@ async def cancel_copy_work(session, *, snapshot_id=None, job_id=None, workflow_i
             and leaf.lease_token==workflow.parent_lease_token and snapshot.status.value=='IN_PROGRESS'):
             snapshot.extra_data={**(snapshot.extra_data or {}),'copy_required_failed':True,
                 'degraded_reason':'required database copy did not complete','copy_phase':'FAILED'}
+            if any(task.kind=='CHAT_PRESENTATION' and task.state!='COMPLETED' for task in tasks):
+                # As in begin_resume: the plan's only publisher is gone, so the receipt aborts.
+                from shared.models import ChatPresentationPlan, ChatPresentationDraft
+                plan=await session.get(ChatPresentationPlan, snapshot.id)
+                if plan is not None and plan.state!='PUBLISHED':
+                    plan.state='ABORTED'
+                    await session.execute(delete(ChatPresentationDraft).where(ChatPresentationDraft.snapshot_id==snapshot.id))
         if job is not None:
             job.result={**(job.result or {}),'copy_work_last_failure':{
                 'workflow_id':str(workflow.id),'code':'copy_abandoned' if terminal_state=='FAILED' else 'copy_cancelled',

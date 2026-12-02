@@ -113,3 +113,37 @@ async def test_partition_parent_queues_one_publication_after_source_settlement(s
         snapshot = await db.get(models.Snapshot, scope.snapshot_id)
         assert snapshot.status == (models.SnapshotStatus.FAILED if source_failed else models.SnapshotStatus.COMPLETED)
         assert snapshot.extra_data['chat_presentation_format'] == 1
+
+
+async def test_presentation_seal_failing_after_registration_aborts_the_plan_and_settles(store, monkeypatch, bw):
+    from shared import copy_work
+    scope, pid = await prepare(store, monkeypatch, bw, partition=True)
+    async with store.factory.begin() as db:
+        (await db.get(models.SnapshotPartition, pid)).payload = {'chat_ids': ['chat-a']}
+        db.add(models.SnapshotItem(snapshot_id=scope.snapshot_id, tenant_id=scope.tenant_id,
+            backend_id=scope.backend_id, external_id='m', parent_external_id='chat-a',
+            item_type='TEAMS_CHAT_MESSAGE', name='Message', folder_path='chats/Fallback'))
+    with copy_workflow.copy_collection(scope.snapshot_id, pid, expected_partition_token=1):
+        deferred = await copy_workflow.defer_current_copy('CHAT_LABELS', {'labels': [
+            {'chat_id': 'chat-a', 'folder_path': 'chats/Frozen', 'quality': 3, 'provenance': 'current_topic'}]}, lane='micro')
+        await copy_workflow.seal_current_copy({'resume_kind': 'partition', 'partition_id': str(pid)})
+    async with store.factory() as db:
+        task = await db.get(models.CopyWorkTask, deferred.task_id)
+    await drain_labels(store, task)
+    async with store.factory.begin() as db:
+        (await db.get(models.SnapshotPartition, pid)).status = 'COMPLETED'
+
+    async def seal_transaction_fails(*args, **kwargs):
+        raise ValueError('non-transient seal failure')
+
+    monkeypatch.setattr(copy_work, 'align_ready_workflow', seal_transaction_fails)
+    instance = worker(bw)
+    instance._carry_forward_partitioned_user_mail = AsyncMock(return_value=0)
+    assert await instance._finalize_partitioned_snapshot(scope.snapshot_id) == 'PARTIAL'
+    async with store.factory() as db:
+        snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+        union = await db.scalar(select(models.CopyWorkflow).where(models.CopyWorkflow.partition_id.is_(None)))
+        assert (snapshot.status, union.state) == (models.SnapshotStatus.PARTIAL, 'FAILED')
+        assert (await db.get(models.ChatPresentationPlan, scope.snapshot_id)).state == 'ABORTED'
+        assert snapshot.extra_data['copy_required_failed'] is True
+        assert not await copy_workflow.has_pending_copy(db, snapshot_id=scope.snapshot_id)
