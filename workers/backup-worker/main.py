@@ -1516,6 +1516,9 @@ async def _carry_forward_prior_chat_snapshot_items(
                         "          WHERE s2.resource_id = :rid "
                         "            AND s2.id <> :tsid "
                         "            AND s2.status IN ('COMPLETED', 'PARTIAL') "
+                        # an incomplete inventory, as in the CHAT_CARRY copy source
+                        "            AND COALESCE(s2.extra_data->>'copy_required_failed', 'false') <> 'true' "
+                        "            AND COALESCE(s2.extra_data->>'chat_carry_forward_failed', 'false') <> 'true' "
                         "            AND s2.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :tsid) "
                         # 2026-10-16: the predecessor must hold chat rows. A 0-row
                         # COMPLETED placeholder (scheduler skipped_concurrent, or a
@@ -1972,6 +1975,8 @@ async def _fetch_prior_file_etag_map(
                 "SELECT id FROM snapshots "
                 " WHERE resource_id = :rid AND id <> :csid "
                 "   AND status IN ('COMPLETED', 'PARTIAL') "
+                # its version copy failed: FILE_VERSIONS refuses it as a source
+                "   AND COALESCE(extra_data->>'copy_required_failed', 'false') <> 'true' "
                 " ORDER BY created_at DESC LIMIT 1"
             ),
             {"rid": resource_id, "csid": current_snapshot_id},

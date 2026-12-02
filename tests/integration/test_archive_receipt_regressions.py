@@ -251,3 +251,25 @@ async def test_pending_carry_resolution_does_not_rescan_prior_batches(store, mon
     # Four128-ID batches each perform at most one ready-copy query while SQL
     # copies are DRAINING. A scan of the whole growing backlog used fourteen.
     assert len(page_queries) <= 4
+
+async def test_review_baseline_skips_a_prior_whose_required_copy_failed(store, monkeypatch):
+    """Its incomplete inventory is no carry source: the copy executor and _carry reject it, so a
+    baseline naming it either fails the carry or carries nothing for the unchanged items."""
+    from test_archive_runner_postgres import archive
+    from shared import database
+    good, flagged = await capture(store), await capture(store)
+    async with store.factory.begin() as db:
+        for ledger, status, extra, n in ((good, models.SnapshotStatus.COMPLETED, {}, 1),
+                                         (flagged, models.SnapshotStatus.PARTIAL, {'copy_required_failed': True}, 2)):
+            snap = await db.get(models.Snapshot, ledger.fence.snapshot_id)
+            snap.status, snap.item_count = status, n
+            snap.extra_data = {**snap.extra_data, **extra}
+            for i in range(n):
+                row = content_row(store, ledger, iid=f'{n}-{i}')
+                row['extra_data'] = row.pop('metadata')
+                db.add(models.SnapshotItem(**row))
+    current = await capture(store)
+    monkeypatch.setattr(database, 'async_session_factory', store.factory)
+    chosen, _ = await archive._default_load_prev(str(store.resource), str(current.fence.snapshot_id))
+    new_id, _ = await current.baseline()
+    assert chosen == str(new_id) == str(good.fence.snapshot_id)

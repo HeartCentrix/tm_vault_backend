@@ -518,6 +518,7 @@ class ArchiveCapture:
                 return (UUID(context['prior_snapshot_id']) if context.get('prior_snapshot_id') else None, context['baseline_count'])
             result = (await db.execute(text('''SELECT s.id, s.item_count FROM snapshots s
                 WHERE s.resource_id=:rid AND s.id<>:sid AND s.status IN ('COMPLETED','PARTIAL')
+                AND COALESCE(s.extra_data->>'copy_required_failed','false')<>'true'
                 AND (s.overlay_base_id IS NOT NULL
                      OR EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id=s.id AND i.item_type='ARCHIVE_ITEM'))
                 ORDER BY (s.created_at > NOW()-make_interval(days=>:days)) DESC,s.item_count DESC NULLS LAST,s.created_at DESC LIMIT 1'''),

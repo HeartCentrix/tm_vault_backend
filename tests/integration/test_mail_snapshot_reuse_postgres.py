@@ -250,3 +250,22 @@ async def test_folder_whitelisted_reuse_requires_every_prior_row_in_a_kept_folde
                 target_snapshot_id=target, current_job_id=job, keep_folder_ids=keep)
     assert await reuse(["archive"]) is None
     assert await reuse(["inbox", "archive"]) == prior
+
+
+async def test_reuse_and_carry_name_the_same_prior_when_the_newest_copy_failed(mail):
+    """MAIL_CARRY's source already skips a snapshot whose required copy failed (its inventory is
+    incomplete); the reuse / overlay / inline-attachment prior must name the same snapshot."""
+    from shared.copy_executor import _selection
+    from shared.mail_snapshot_reuse import MAIL_PRIOR_SNAPSHOT_SQL
+    good, _ = await mail.snapshot(models.SnapshotStatus.COMPLETED, rows=3, item_count=3)
+    await mail.snapshot(models.SnapshotStatus.PARTIAL, rows=4, item_count=4,
+                        extra={"copy_required_failed": True, "degraded_reason": "required database copy did not complete"})
+    target, job = await mail.snapshot()
+    params = {"rid": str((await mail.row(target)).resource_id), "tsid": str(target), "jid": str(job)}
+    ctes, _ = _selection("MAIL_CARRY", {})
+    async with mail.factory() as session:
+        prior = await session.scalar(text(f"SELECT {MAIL_PRIOR_SNAPSHOT_SQL}"), params)
+        carry = await session.scalar(text(ctes + " SELECT id FROM source_choice"), {
+            **params, "workflow_id": uuid4(), "kind": "MAIL_CARRY", "task_id": uuid4(), "excluded_paths": [],
+            "tombstoned_ids": [], "whitelist": False, "keep_folder_ids": [], "exclude_pathless": False})
+    assert prior == carry == good

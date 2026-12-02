@@ -12,7 +12,7 @@ from sqlalchemy import text
 # Prior = newest COMPLETED/PARTIAL snapshot of a DIFFERENT job that actually holds mail rows (a
 # 0-row run - fingerprint-skip, empty delta - must not restart the chain empty; an overlay holds
 # its base's rows even when it owns none), is not a reuse-chain pointer, and did not itself fail
-# its carry-forward (its inventory is known-incomplete).
+# its carry-forward or a required copy (its inventory is known-incomplete).
 # Shared by the carry-forward (its copy source) and the reuse (its pointer target), so both always
 # name the same snapshot. Binds :rid, :tsid, :jid.
 MAIL_PRIOR_SNAPSHOT_SQL = (
@@ -24,6 +24,7 @@ MAIL_PRIOR_SNAPSHOT_SQL = (
     "    AND s2.reuse_of_snapshot_id IS NULL "
     "    AND s2.reuse_chain_root_id IS NULL "
     "    AND COALESCE(s2.extra_data->>'mail_carry_forward_failed', 'false') <> 'true' "
+    "    AND COALESCE(s2.extra_data->>'copy_required_failed', 'false') <> 'true' "
     "    AND COALESCE(s2.extra_data->>'mail_delta_only', 'false') <> 'true' "
     "    AND COALESCE(s2.extra_data->>'mail_carry_forward_pending', 'false') <> 'true' "
     "    AND s2.extra_data->>'cancelled_at' IS NULL "

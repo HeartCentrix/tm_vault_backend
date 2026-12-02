@@ -560,10 +560,14 @@ async def startup():
     # shows a permanently-spinning row and downstream consumers (SLA,
     # dashboard, dr-replication) skip these rows forever.
     #
-    # Runs every 5 min. Snapshots with items already persisted get
-    # promoted to COMPLETED with the true item_count; snapshots with
-    # zero items get FAILED. Mirrors the same COMPLETED-vs-FAILED
-    # logic the job-service cancel path uses.
+    # Runs every 5 min. Same derivation as the reconciler's STEP B: a
+    # handler settles its own row, so an orphaned non-partitioned run
+    # never reached its finalization and is FAILED (its rows hold only
+    # what it drained before dying; carry/overlay/reuse must never build
+    # on it). The one exception is a run whose capture was sealed into a
+    # copy handoff by the current attempt and whose required copy then
+    # failed: PARTIAL, never a carry source (copy_required_failed). A
+    # partitioned run derives from its finished shards.
     async def _sweep_stale_snapshots():
         try:
             async with async_session_factory() as session:
@@ -649,6 +653,23 @@ async def startup():
                         -- the sweep for every other snapshot.
                         status = (CASE
                             WHEN c.n_items = 0 THEN 'FAILED'
+                            -- Non-partitioned: PARTIAL only when the current
+                            -- attempt sealed its capture (copy continuation
+                            -- written, leaf token not re-claimed since) and
+                            -- the required copy then failed; else FAILED.
+                            WHEN NOT EXISTS (
+                                SELECT 1 FROM snapshot_partitions sp
+                                 WHERE sp.snapshot_id = s.id
+                            ) THEN (CASE
+                                WHEN COALESCE(s.extra_data::jsonb ->> 'copy_required_failed', 'false') = 'true'
+                                 AND EXISTS (
+                                    SELECT 1 FROM copy_workflows cw
+                                     WHERE cw.target_snapshot_id = s.id
+                                       AND cw.partition_id IS NULL
+                                       AND cw.parent_lease_token = s.lease_token
+                                       AND cw.continuation::jsonb <> '{{}}'::jsonb
+                                ) THEN 'PARTIAL'
+                                ELSE 'FAILED' END)
                             WHEN EXISTS (
                                 SELECT 1 FROM snapshot_partitions sp
                                  WHERE sp.snapshot_id = s.id
@@ -657,7 +678,16 @@ async def startup():
                                        ) = 'number'
                                    AND (sp.failure_state::jsonb ->> 'files_failed')::bigint > 0
                             ) THEN 'PARTIAL'
-                            ELSE 'COMPLETED' END)::snapshotstatus,
+                            WHEN COALESCE(s.extra_data::jsonb ->> 'degraded_reason', '') <> ''
+                              OR COALESCE(s.extra_data::jsonb ->> 'copy_required_failed', 'false') = 'true'
+                                THEN 'PARTIAL'
+                            WHEN (SELECT bool_and(sp.status = 'COMPLETED') FROM snapshot_partitions sp
+                                   WHERE sp.snapshot_id = s.id) THEN 'COMPLETED'
+                            WHEN (SELECT bool_and(sp.status = 'FAILED') FROM snapshot_partitions sp
+                                   WHERE sp.snapshot_id = s.id) THEN 'FAILED'
+                            WHEN (SELECT bool_or(sp.status = 'FAILED') FROM snapshot_partitions sp
+                                   WHERE sp.snapshot_id = s.id) THEN 'PARTIAL'
+                            ELSE 'FAILED' END)::snapshotstatus,
                         item_count = c.n_items,
                         new_item_count = COALESCE(s.new_item_count, c.n_items),
                         completed_at = NOW(),
@@ -682,10 +712,9 @@ async def startup():
                         f"({len(failed_rows)} FAILED → enqueue retry)",
                     )
 
-            # Resumable: a sweep-FAILED snapshot has zero persisted items —
-            # the handler died before writing anything useful. Enqueue a
-            # retry message so the operator never has to re-trigger by hand.
-            # Sweep-COMPLETED rows already have data, no retry needed.
+            # Resumable: a sweep-FAILED snapshot is a run that died before
+            # it produced a restore point. Enqueue a retry message so the
+            # operator never has to re-trigger by hand.
             if failed_rows and settings.RABBITMQ_ENABLED:
                 from shared.message_bus import (
                     message_bus as _mb,

@@ -931,6 +931,9 @@ async def _default_load_prev(
                 "SELECT id FROM snapshots s "
                 " WHERE s.resource_id = :rid AND s.id <> :csid "
                 "   AND s.status IN ('COMPLETED', 'PARTIAL') "
+                # Its required copy failed: an incomplete inventory the
+                # ARCHIVE_CARRY source choice refuses to copy from.
+                "   AND COALESCE(s.extra_data->>'copy_required_failed', 'false') <> 'true' "
                 # Gold dispatch mints 13ms COMPLETED "skip snapshots"
                 # (0 items) for a resource whose run is already in
                 # flight. Picking one as the baseline makes prev={} and
