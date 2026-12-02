@@ -5459,7 +5459,10 @@ class BackupWorker:
                 # A shard reads its id list from snapshot_partitions.payload when it
                 # claims the row, so the work row keeps the envelope only: a 6,205-chat
                 # user's 15-73 KB lists overflowed the 8 KB continuation (TM finding A).
-                envelope = {k: v for k, v in message.items() if not isinstance(v, list)}
+                # Scalars only: the reconciler's re-send nests the list in a 'payload'
+                # dict. Shard consumers read only partitionId/priority/_job_lease_token.
+                envelope = {k: v for k, v in message.items()
+                            if v is None or isinstance(v, (str, int, float, bool))}
                 await provider_work.ensure_work(session, snapshot_id=snap.id,
                     snapshot_token=snap.lease_token, job_token=job.lease_token,
                     partition_id=part.id, partition_token=part.lease_token,

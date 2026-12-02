@@ -562,3 +562,45 @@ async def test_tm_scale_partition_intake_stays_bounded(store, monkeypatch, worke
     assert list_key not in stored and stored['partitionId'] == str(part.id)
     import json
     assert len(json.dumps(row.continuation).encode()) < 1024
+
+
+@pytest.mark.parametrize('partition_type,payload_key,ids', [
+    ('CHATS', 'chat_ids', [f'19:{uuid4()}_{uuid4()}@unq.gbl.spaces' for _ in range(776)]),
+    ('CHATS', 'chat_ids', [f'19:{uuid4()}_{uuid4()}@unq.gbl.spaces' for _ in range(50_000)]),
+    ('MAIL_FOLDERS', 'folder_ids', [f'AAMkAD{uuid4().hex}{uuid4().hex}{uuid4().hex}AAA=' for _ in range(400)])])
+async def test_reconciler_republished_shard_intake_stays_bounded(store, monkeypatch, worker_module,
+                                                                 partition_type, payload_key, ids):
+    """A shard the scheduler re-sends carries its id list in a 'payload' dict, not a list
+    field; intake must still keep only the envelope (TM finding A, re-send path)."""
+    import json
+    from types import SimpleNamespace
+    from shared import reconciler
+    scope = await store.new_scope()
+    payload = {payload_key: ids, 'resource_type': 'USER_MAIL'} if partition_type == 'MAIL_FOLDERS' else {payload_key: ids}
+    async with store.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+        part = models.SnapshotPartition(snapshot_id=snapshot.id, tenant_id=scope.tenant_id,
+            resource_id=scope.resource_id, job_id=snapshot.job_id, partition_type=partition_type,
+            partition_index=0, payload=payload)
+        db.add(part)
+    published = []
+    class Bus:
+        async def publish(self, queue, message, **kw):
+            published.append(message)
+    stats = reconciler.SweepStats()
+    stats.requeue_payloads.append(reconciler._partition_envelope(SimpleNamespace(
+        id=part.id, snapshot_id=snapshot.id, partition_type=partition_type, partition_index=0,
+        drive_id=None, file_ids=None, payload=payload)))
+    assert await reconciler.republish_partition_messages(stats, message_bus=Bus()) == 1
+    monkeypatch.setenv('PROVIDER_WORK_ENABLED', 'true')
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'provider-intake'
+    assert await worker._enqueue_provider_message(published[0])
+    async with store.factory() as db:
+        row = (await db.execute(select(models.ProviderWork).where(
+            models.ProviderWork.partition_id == part.id))).scalar_one()
+    stored = row.continuation['message']
+    assert stored['partitionId'] == str(part.id) and stored['messageType'] == published[0]['messageType']
+    assert all(not isinstance(v, (dict, list)) for v in stored.values())
+    assert len(json.dumps(row.continuation).encode()) < 1024
