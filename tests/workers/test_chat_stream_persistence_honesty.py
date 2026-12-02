@@ -31,7 +31,7 @@ def streaming_drain(drain_code, *, cursor, failure=None):
         "user_label": "Synthetic chats",
         "settings": SimpleNamespace(CHAT_SPARSE_INCREMENTAL_ENABLED=False, CHAT_INCREMENTAL_FILTER_ENABLED=True),
         "_chat_fanout_cancelled": False, "_persisted_total": 0, "_persisted_bytes": 0,
-        "_chat_has_prior_snap": cursor is not None, "chat_meta": {"chat": {"topic": "test"}},
+        "_chat_has_prior_snap": cursor is not None, "_chat_gap": False, "_chat_gap_since": None, "chat_meta": {"chat": {"topic": "test"}},
         "tenant": SimpleNamespace(id="tenant"), "snapshot": SimpleNamespace(id="snapshot"),
         "chat_last_updated_map": {"chat": "2026-11-02T10:00:00Z"},
         "_claim_or_load_chat_thread": AsyncMock(return_value={"thread_id": "thread", "claimed": True,
@@ -83,3 +83,16 @@ async def test_lost_stream_target_stops_fanout_before_success_checkpoint(drain_c
     assert namespace["_chat_fanout_cancelled"] is True
     assert checkpoint.await_count == 0
     assert namespace["_chat_outcomes"]["ok"] == 0
+
+
+async def test_after_unusable_attempt_chat_is_read_from_last_good_snapshot(drain_code):
+    """TM finding G: the failed run moved the shared cursor to 10:00; the chat's last message
+    (10:00) is not after it, so the chat used to be skipped and its messages never reached a
+    restore point. With the gap, the chat is read again from the last good snapshot's start."""
+    namespace, checkpoint, _, page_calls = streaming_drain(drain_code, cursor="2026-11-02T10:00:00Z")
+    namespace.update({"_chat_gap": True, "_chat_gap_since": "2026-11-01T08:55:00.000Z"})
+    await namespace["_drain_one_chat"]("chat")
+    assert len(page_calls) == 1
+    url, kwargs = page_calls[0]
+    assert "2026-11-01T08:55:00.000Z" in url + str(kwargs)
+    assert "2026-11-02T10:00:00Z" not in url + str(kwargs)

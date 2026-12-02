@@ -46,7 +46,7 @@ async def test_sparse_paths_skip_copy_only_with_prior_inventory(drain_code, clai
     ns.update({
         "self": worker, "settings": SimpleNamespace(CHAT_SPARSE_INCREMENTAL_ENABLED=sparse, CHAT_INCREMENTAL_FILTER_ENABLED=True),
         "_chat_fanout_cancelled": False, "_persisted_total": 0, "_persisted_bytes": 0,
-        "_chat_has_prior_snap": prior, "chat_meta": {"chat": {"topic": "test"}},
+        "_chat_has_prior_snap": prior, "_chat_gap": False, "_chat_gap_since": None, "chat_meta": {"chat": {"topic": "test"}},
         "tenant": SimpleNamespace(id="tenant"), "snapshot": SimpleNamespace(id="snapshot"),
         "chat_last_updated_map": {"chat": cursor}, "_claim_or_load_chat_thread": claim,
         "_load_chat_thread_messages_for_pointer": load, "_chat_pointer_db_gate": gate,

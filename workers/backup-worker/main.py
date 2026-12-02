@@ -10474,6 +10474,18 @@ class BackupWorker:
                             resource.id,
                         )
                     )
+                    # TM finding G: after an unusable attempt, read every chat
+                    # from the last usable snapshot's start, not the shared cursor.
+                    _chat_gap, _chat_gap_since = (
+                        await self._chat_resource_gap_since(resource.id, snapshot.id)
+                        if snapshot is not None else (False, None)
+                    )
+                    if _chat_gap:
+                        print(
+                            f"[{self.worker_id}] [USER_CHATS] {user_label}: "
+                            f"earlier attempt is not a usable restore point — "
+                            f"reading chats from {_chat_gap_since or 'the start'}"
+                        )
                     # Activity signal = the chat's LAST MESSAGE time
                     # (lastMessagePreview.createdDateTime), NOT
                     # chat.lastUpdatedDateTime — Graph does NOT bump
@@ -10515,6 +10527,7 @@ class BackupWorker:
                         ).get("chatIds")
                         and chat_ids_to_drain
                         and _chat_has_prior_snap
+                        and not _chat_gap
                         and await self._chat_user_all_unchanged(
                             tenant_id=str(tenant.id),
                             chat_last_updated_map=chat_last_updated_map,
@@ -11319,7 +11332,9 @@ class BackupWorker:
                         # Cursor + failure state are now sourced from
                         # chat_threads (tenant-singleton) — they survive
                         # across users and across worker restarts.
-                        saved_cursor = _claim["drain_cursor"]
+                        saved_cursor = _chat_rewound_cursor(
+                            _claim["drain_cursor"], _chat_gap, _chat_gap_since,
+                        )
                         _thread_failure_state = (
                             _claim["drain_failure_state"] or {}
                         )
@@ -33699,6 +33714,36 @@ class BackupWorker:
         return bool(enabled) and bool(has_prior_snapshot)
 
 
+    async def _chat_resource_gap_since(self, resource_id, snapshot_id):
+        """(gap, since): ``gap`` when the newest earlier attempt of this resource is not a
+        usable carry-forward source (failed, abandoned IN_PROGRESS, cancelled, or a failed
+        required copy) — the shared chat cursors may then have moved past messages no
+        usable snapshot holds. ``since`` is the newest usable snapshot's start minus 5 min
+        (Graph/DB clock skew) as a cursor string, or None when there is no usable snapshot."""
+        async with async_session_factory() as session:
+            row = (await session.execute(text("""
+                WITH attempts AS (
+                    SELECT created_at, COALESCE(started_at, created_at) AS began,
+                           status::text IN ('COMPLETED','PARTIAL')
+                           AND extra_data->>'cancelled_at' IS NULL
+                           AND COALESCE(extra_data->>'copy_required_failed','false') <> 'true'
+                           AND COALESCE(extra_data->>'chat_carry_forward_failed','false') <> 'true'
+                           AS usable
+                      FROM snapshots
+                     WHERE resource_id = :rid AND id <> :sid
+                       AND created_at < (SELECT created_at FROM snapshots WHERE id = :sid)
+                       AND status::text NOT IN ('SKIPPED','PENDING_DELETION')
+                       AND COALESCE(extra_data->>'skipped_concurrent','false') <> 'true')
+                SELECT (SELECT usable FROM attempts ORDER BY created_at DESC LIMIT 1) AS latest_usable,
+                       (SELECT began FROM attempts WHERE usable ORDER BY created_at DESC LIMIT 1) AS since
+            """), {"rid": str(resource_id), "sid": str(snapshot_id)})).one()
+        if row.latest_usable is None or row.latest_usable:
+            return False, None
+        if row.since is None:
+            return True, None
+        since = row.since.replace(tzinfo=None) - timedelta(minutes=5)
+        return True, since.strftime("%Y-%m-%dT%H:%M:%S.") + f"{since.microsecond // 1000:03d}Z"
+
     async def _chat_resource_has_completed_snapshot(
         self, resource_id: uuid.UUID,
     ) -> bool:
@@ -34227,6 +34272,18 @@ def _chat_should_skip_message_query(saved_cursor, chat_lu):
         and not str(saved_cursor).startswith("http")
         and chat_lu <= saved_cursor
     )
+
+
+def _chat_rewound_cursor(saved_cursor, gap, gap_since):
+    """The cursor this run reads a chat from. chat_threads.drain_cursor is shared and moves
+    as soon as any run reads the chat, even a run whose snapshot then fails, so after such a
+    run (``gap``) read from the last usable snapshot's start instead (None: from the start).
+    TM finding G: 12,183 messages read by a failed run were in no later restore point."""
+    if not gap:
+        return saved_cursor
+    if not saved_cursor or not gap_since or str(saved_cursor).startswith("http"):
+        return None
+    return min(saved_cursor, gap_since)
 
 
 def _chat_next_cursor(message_max, chat_lu):
