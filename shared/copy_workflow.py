@@ -475,10 +475,12 @@ async def begin_resume(factory, workflow_id, owner_id):
         workflow.lease_owner_id=_uuid(owner_id);workflow.lease_expires_at=now+timedelta(seconds=90)
         failed=await session.scalar(select(exists(select(CopyWorkTask.id).where(CopyWorkTask.workflow_id==workflow.id,CopyWorkTask.capture_attempt==workflow.capture_attempt,CopyWorkTask.state!='COMPLETED'))))
         # The flag is per snapshot but each shard has its own workflow: a clean sibling
-        # must not erase it while any workflow on this snapshot lost a required copy.
+        # must not erase it while any workflow on this snapshot lost a required copy. A
+        # PARTIAL sibling may only have lost source files; only an abandoned (FAILED)
+        # workflow or a FAILED/CANCELLED task is a lost copy, as for `failed` above.
         snapshot_failed=failed or await session.scalar(select(exists(select(CopyWorkflow.id).where(
             CopyWorkflow.target_snapshot_id==snapshot.id,CopyWorkflow.id!=workflow.id,
-            CopyWorkflow.state.in_(('PARTIAL','FAILED'))|exists(select(CopyWorkTask.id).where(
+            (CopyWorkflow.state=='FAILED')|exists(select(CopyWorkTask.id).where(
                 CopyWorkTask.workflow_id==CopyWorkflow.id,CopyWorkTask.capture_attempt==CopyWorkflow.capture_attempt,
                 CopyWorkTask.state.in_(('FAILED','CANCELLED'))))))))
         if snapshot_failed:
