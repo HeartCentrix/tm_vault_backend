@@ -2,8 +2,10 @@
 chat run captured messages that the chat set's latest good restore point lacks; the repair copies
 those pointer rows into it (no Graph call, no cursor change). The preflight and the G count must
 also run on TM's production schema (alembic 0006, tests/fixtures/tm_0006_bootstrap_schema.sql)."""
+import importlib.util
 import os
 import shutil
+import sys
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +20,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from shared import models
+from shared.chat_presentation import list_chat_presentations
 from shared.models import Base
 
 pytestmark = pytest.mark.integration
@@ -124,7 +127,7 @@ async def seed_chat_set(factory):
     base = await seed_resource(factory)
     tenant, resource, run = base.tenant, base.resource, base.run
     C = models.SnapshotStatus
-    await run(1, C.COMPLETED, [(MESSAGE, "m1", "chat-a", 10, None)], item_count=1, bytes_total=10)
+    _, first = await run(1, C.COMPLETED, [(MESSAGE, "m1", "chat-a", 10, None)], item_count=1, bytes_total=10)
     _, unusable = await run(2, C.FAILED, [
         (MESSAGE, "m1", "chat-a", 10, None),
         (MESSAGE, "m2", "chat-a", 100, None),
@@ -139,7 +142,7 @@ async def seed_chat_set(factory):
         session.add(models.CopyWorkflow(tenant_id=tenant, resource_id=resource, job_id=failed_copy_job,
                                         target_snapshot_id=failed_copy, leaf_key=f"snapshot:{failed_copy}",
                                         state="FAILED"))
-    return SimpleNamespace(unusable=str(unusable), good=str(good))
+    return SimpleNamespace(first=first, unusable=str(unusable), good=str(good))
 
 
 async def good_counters(factory, good):
@@ -185,6 +188,56 @@ async def test_find_counts_missing_rows_and_repair_copies_them_into_the_latest_g
 
     again = table(repair(commit=True), "messages_added")[0]
     assert (again["messages_added"], again["item_count"]) == ("0", "6")
+
+
+def snapshot_api():
+    if "tm_findings_snapshot_api" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("tm_findings_snapshot_api",
+                                                      ROOT / "services/snapshot-service/main.py")
+        sys.modules[spec.name] = module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return sys.modules["tm_findings_snapshot_api"]
+
+
+async def test_repair_keeps_the_published_chat_presentation_of_the_latest_good_snapshot_readable(db):
+    """5b00dad publishes a label per chat with message rows (chat_presentation_format=1); both chat
+    readers refuse a chat without one. The repair labels the chats it adds: an earlier published
+    label when one exists, else the stored folder path."""
+    ids = await seed_chat_set(db.factory)
+    published = '{"chat_presentation_format": 1}'
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET extra_data = CAST(:p AS jsonb) WHERE id IN (:a, :b)"),
+                              {"p": published, "a": ids.first, "b": ids.good})
+        session.add(models.ChatPresentationPlan(snapshot_id=ids.first, state="PUBLISHED",
+                                                expected_count=1, published_count=1))
+        session.add(models.SnapshotChatPresentation(snapshot_id=ids.first, chat_id="chat-b",
+                                                    folder_path="chats/Bob", quality=3, provenance="current_topic"))
+        session.add(models.ChatPresentationPlan(snapshot_id=ids.good, state="PUBLISHED",
+                                                expected_count=2, published_count=2))
+        for chat in ("chat-a", "chat-c"):
+            session.add(models.SnapshotChatPresentation(snapshot_id=ids.good, chat_id=chat,
+                folder_path=f"chats/{chat.upper()}", quality=3, provenance="current_topic"))
+        # A chat created during the gap, never labelled anywhere.
+        await session.execute(text(
+            "INSERT INTO snapshot_items (id, snapshot_id, tenant_id, backend_id, item_type, external_id, "
+            "parent_external_id, name, folder_path, blob_path, content_size, metadata) "
+            "SELECT gen_random_uuid(), snapshot_id, tenant_id, backend_id, item_type, 'm5', 'chat-d', 'n', "
+            "'chats/Dana', 'blobs/m5', 1, '{}' FROM snapshot_items WHERE snapshot_id = :s AND external_id = 'm3'"),
+            {"s": ids.unusable})
+
+    result = psql(db.dsn, "g_repair_chat_set.sql", schema=db.schema, commit=True,
+                  unusable_snapshot_id=ids.unusable, latest_good_id=ids.good)
+
+    api = snapshot_api()
+    async with db.factory() as session:
+        messages = await api.list_snapshot_messages(ids.good, page=1, size=100, chatId=None, folder=None,
+                                                    search=None, presentation=False, db=session)
+        assert messages["totalElements"] == 5
+        chats = {c["chatId"]: c for c in await list_chat_presentations(session, ids.good)}
+    assert {chat: (c["folderPath"], c["presentationSource"]) for chat, c in chats.items()} == {
+        "chat-a": ("chats/CHAT-A", "captured"), "chat-b": ("chats/Bob", "captured"),
+        "chat-c": ("chats/CHAT-C", "captured"), "chat-d": ("chats/Dana", "captured")}
+    assert table(result, "chat_labels_added") == [{"chat_labels_added": "2", "chat_labels_total": "4"}]
 
 
 async def test_stuck_list_holds_only_runs_that_no_live_work_holds(db):

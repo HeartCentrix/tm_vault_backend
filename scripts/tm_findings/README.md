@@ -9,7 +9,7 @@ message content.
 | `tm_preflight.sql` | Shows the settings that decide how the new build writes chats: tenant legal hold and DR flags, SLA policies with legal hold, immutability or a customer key (and how many chat users each covers), how many chat users are already on the catalogue format, and the Postgres version. | Upgrade check | No |
 | `f_list_stuck_backups.sql` | Lists backups that are stuck: still running, with no live worker, provider work, shard or catalogue capture behind them. | F | No |
 | `g_find_affected_chat_sets.sql` | Lists failed or abandoned chat runs whose messages, attachments or hosted contents are missing from the chat set's latest good restore point. The last row, `TOTAL`, adds them up. | G | No |
-| `g_repair_chat_set.sql` | Repairs one row of the list above: copies the missing rows into the latest good restore point. It does not call Microsoft, does not move any read position and deletes nothing. | G | Yes |
+| `g_repair_chat_set.sql` | Repairs one row of the list above: copies the missing rows into the latest good restore point and gives each chat it adds a name there, so that restore point's chat list keeps opening. It does not call Microsoft, does not move any read position and deletes nothing. | G | Yes |
 
 ## Steps, in this order
 
