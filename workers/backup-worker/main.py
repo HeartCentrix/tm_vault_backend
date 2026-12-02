@@ -17254,7 +17254,7 @@ class BackupWorker:
         The UPDATE is idempotent by construction (the ``status NOT IN
         ('COMPLETED','FAILED')`` guard), so replay is free.
         """
-        from shared.copy_workflow import pending_copy_sql, verify_copy_resume
+        from shared.copy_workflow import fail_unsealed_copy, pending_copy_sql, verify_copy_resume
         _copy_guard = pending_copy_sql(partition_expr="snapshot_partitions.id")
         from shared.db_retry import run_with_db_retry as _db_retry
 
@@ -17270,6 +17270,11 @@ class BackupWorker:
             async with async_session_factory() as session:
                 if not await verify_copy_resume(session):
                     raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before partition settlement")
+                if status == "FAILED" and _lease_record is not None:
+                    # The shard's own unsealed drain fails with it, in this
+                    # transaction, or _copy_guard keeps the row IN_PROGRESS.
+                    await fail_unsealed_copy(session, partition_id=partition_id,
+                                             lease_token=_lease_record["lease"].token)
                 _res = await session.execute(
                     text(
                         f"""
@@ -33183,6 +33188,18 @@ class BackupWorker:
             existing["cancelled_at"] = now.isoformat() + "Z"
             existing["cancel_phase"] = "worker_self_flip"
         snapshot.extra_data = existing
+        # This run's own unsealed copy drain fails with it; otherwise the
+        # pending-copy guard in the terminal write keeps the snapshot
+        # IN_PROGRESS and the job RUNNING while this worker lives (TM F).
+        _sid, _token = snapshot.id, getattr(snapshot, "lease_token", None)
+        try:
+            from shared.copy_workflow import fail_unsealed_copy
+            from shared.db_retry import run_db_transaction
+            await run_db_transaction(async_session_factory, lambda s: fail_unsealed_copy(
+                s, snapshot_id=_sid, lease_token=_token))
+        except Exception as _cw_exc:
+            print(f"[{self.worker_id}] unsealed copy of snapshot {_sid} not failed: "
+                  f"{type(_cw_exc).__name__}: {_cw_exc}")
         # UPDATE-only. FAILED->FAILED re-fail is allowed on purpose: the
         # reconciler can flip a lease-lapsed row FAILED before the worker
         # gets here, and this write must still land the cancelled_at

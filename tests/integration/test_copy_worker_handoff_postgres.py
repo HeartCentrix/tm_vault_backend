@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -380,3 +381,107 @@ async def test_stale_source_capture_cannot_attach_first_intent_to_replacement_wo
         assert leaf.lease_token == captured_leaf_token + 1 and leaf.lease_owner_id == replacement_owner
         if pid:
             assert snapshot.lease_token == captured_token
+
+
+def failing_capture_worker(bw, calls, *, latched=False):
+    """A USER_CHATS capture that registers a required copy, then fails."""
+    async def handler(graph_client, resource, snapshot, tenant, message):
+        calls.append(snapshot.lease_token)
+        await copy_workflow.defer_current_copy("CHAT_CARRY", {})
+        if not latched:
+            raise RuntimeError("capture failed after its copy drain registered")
+        # A non-timeout registration error is latched, so the run fails at seal.
+        with pytest.raises(ValueError):
+            await copy_workflow.defer_current_copy("NOT_A_COPY_KIND", {})
+        return {}
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id = "failed-capture-worker"
+    worker._heartbeat = SimpleNamespace(worker_uuid=uuid4())
+    worker.get_graph_client = AsyncMock(return_value=object())
+    worker.audit_logger = SimpleNamespace(log=AsyncMock())
+    worker.flush_version_rows = AsyncMock(return_value=0)
+    worker._backup_user_content_single = handler
+    return worker
+
+
+async def assert_failed_and_settled(store, job_id, snapshot_id):
+    async with store.factory() as session:
+        snapshot = await session.get(models.Snapshot, snapshot_id)
+        job = await session.get(models.Job, job_id)
+        workflow = await session.scalar(select(models.CopyWorkflow))
+        tasks = list((await session.scalars(select(models.CopyWorkTask))).all())
+        assert (snapshot.status, job.status, workflow.state) == (
+            models.SnapshotStatus.FAILED, models.JobStatus.FAILED, "FAILED")
+        assert tasks and {task.state for task in tasks} == {"CANCELLED"}
+        assert not await copy_workflow.has_pending_copy(session, job_id=job_id)
+
+
+@pytest.mark.parametrize("latched", [False, True])
+async def test_capture_failing_after_copy_registration_settles_failed_not_stuck(store, monkeypatch, bw, latched):
+    monkeypatch.setenv("PROVIDER_WORK_ENABLED", "false")
+    scope, _ = await prepare(store, monkeypatch, bw)
+    async with store.factory.begin() as session:
+        snapshot = await session.get(models.Snapshot, scope.snapshot_id)
+        snapshot.started_at = datetime.utcnow() - timedelta(hours=1)  # a lapsed earlier delivery
+        job_id = snapshot.job_id
+    calls = []
+    worker = failing_capture_worker(bw, calls, latched=latched)
+    with pytest.raises(RuntimeError):
+        await worker._process_single_backup(
+            job_id, {"jobId": str(job_id), "resourceId": str(store.resource)}, str(store.resource))
+    assert len(calls) == 1
+    await assert_failed_and_settled(store, job_id, scope.snapshot_id)
+
+
+async def test_provider_turn_failing_after_copy_registration_settles_without_another_turn(store, monkeypatch, bw):
+    from shared.provider_runtime import ProviderWorkRunner
+    monkeypatch.setenv("PROVIDER_WORK_ENABLED", "true")
+    scope, _ = await prepare(store, monkeypatch, bw)
+    async with store.factory() as session:
+        job_id = (await session.get(models.Snapshot, scope.snapshot_id)).job_id
+    calls = []
+    worker = failing_capture_worker(bw, calls)
+    message = {"jobId": str(job_id), "resourceId": str(store.resource)}
+    assert (await worker.process_backup_message(message))["provider_waiting"]
+    runner = ProviderWorkRunner(store.factory, worker.resume_provider_work,
+                                worker._settle_provider_parent, concurrency=1)
+    with pytest.raises(RuntimeError):
+        await runner.run_once()
+    async with store.factory.begin() as session:  # the failed turn's provider lease lapses
+        await session.execute(update(models.ProviderWork).values(
+            lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+    assert await runner.run_once() is None  # no second capture turn for a failed leaf
+    assert await runner.settle_once()
+    assert len(calls) == 1
+    await assert_failed_and_settled(store, job_id, scope.snapshot_id)
+    async with store.factory() as session:
+        provider = await session.scalar(select(models.ProviderWork))
+        assert provider.state == "FAILED" and not provider.parent_settle_pending
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_failed_shard_fails_only_its_own_unsealed_copy(store, monkeypatch, bw, replaced):
+    scope, pid = await prepare(store, monkeypatch, bw, partition=True)
+    owner = uuid4()
+    async with store.factory.begin() as session:
+        (await session.get(models.SnapshotPartition, pid)).lease_owner_id = owner
+    with copy_workflow.copy_collection(scope.snapshot_id, pid):
+        deferred = await copy_workflow.defer_current_copy("CHAT_CARRY", {})
+    if replaced:  # another worker re-claimed the shard and drains it now
+        async with store.factory.begin() as session:
+            (await session.get(models.SnapshotPartition, pid)).lease_token = 2
+            (await session.get(models.CopyWorkflow, deferred.workflow_id)).parent_lease_token = 2
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id = "failed-shard-worker"
+    bw._bind_partition_lease(pid, {"snapshot_id": scope.snapshot_id, "lease_owner_id": owner, "lease_token": 1})
+    try:
+        settled = await worker._mark_partition_terminal(pid, status="FAILED", failure_state={"reason": "RuntimeError"})
+    finally:
+        bw._bind_partition_lease(pid, None)
+    async with store.factory() as session:
+        partition = await session.get(models.SnapshotPartition, pid)
+        workflow = await session.get(models.CopyWorkflow, deferred.workflow_id)
+        if replaced:
+            assert (settled, partition.status, workflow.state) == (False, "IN_PROGRESS", "DRAINING")
+        else:
+            assert (settled, partition.status, workflow.state) == (True, "FAILED", "FAILED")
