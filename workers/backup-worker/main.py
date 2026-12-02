@@ -13357,10 +13357,12 @@ class BackupWorker:
                 # via a fresh DB write, and returned []. We refresh the
                 # snapshot row + short-circuit. The partition consumers
                 # drain the shards; the last shard's finalize flips the
-                # snapshot to COMPLETED.
+                # snapshot to COMPLETED. A shard with nothing new is not
+                # the coordinator: it must reach _seal_copy_handoff to release
+                # the CHAT_LABELS task it deferred, or it never settles.
                 if resource.type.value in (
                     "USER_CHATS", "USER_MAIL",
-                ) and not items_data:
+                ) and not items_data and not message.get("partitionId"):
                     try:
                         async with async_session_factory() as _refresh:
                             _fresh = await _refresh.get(Snapshot, snapshot.id)
