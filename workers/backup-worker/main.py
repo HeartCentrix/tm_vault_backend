@@ -13328,14 +13328,15 @@ class BackupWorker:
             return []
 
         # resource.id -> snapshot.id, populated inside _backup_one so the
-        # outer gather-result loop can emit BACKUP_FAILED / BACKUP_COMPLETED
-        # with the right snapshot reference without reindenting 190 lines.
-        _snap_by_resource: Dict[str, str] = {}
+        # outer gather-result loop can settle an exception that escaped
+        # _backup_one against the right snapshot.
+        _snap_by_resource: Dict[str, uuid.UUID] = {}
 
         async def _backup_one(resource: Resource) -> Dict:
             async with semaphore:
                 await _raise_if_job_cancelled(job_id)
                 snapshot = await self.create_snapshot(resource, message, job_id)
+                _snap_by_resource[str(resource.id)] = snapshot.id
                 if resource.type == ResourceType.USER_CHATS:
                     catalogue_result = await self._maybe_backup_chat_catalogue(
                         resource, snapshot, tenant, graph_client, message, job_id)
@@ -13363,7 +13364,6 @@ class BackupWorker:
 
         async def _capture_one(resource: Resource, snapshot: Snapshot) -> Dict:
             async with semaphore:
-                _snap_by_resource[str(resource.id)] = str(snapshot.id)
                 try:
                     items_data = await _fetch_for(resource, snapshot)
                 except EnumerationFailed as enum_exc:
@@ -14145,6 +14145,22 @@ class BackupWorker:
                                ProviderDeferred, ProviderBudgetExhausted,
                                ProviderTurnDeferred, asyncio.CancelledError)):
                 raise _r
+        # Any other exception is that resource's failure, settled the way
+        # _capture_one settles EnumerationFailed. Dropping it let a catalogue
+        # EnumerationFailed raised in _backup_one finish COMPLETED / 0 items.
+        for _i, (_res, _r) in enumerate(zip(resources, results)):
+            if not isinstance(_r, BaseException):
+                continue
+            _label = f"[{_res.type.value}] {_res.display_name or _res.id}"
+            _reason = f"backup failed: {type(_r).__name__}: {_r}"
+            if str(_res.id) in _snap_by_resource:
+                await self._record_enumeration_failure(
+                    snapshot_id=_snap_by_resource[str(_res.id)], reason=_reason,
+                    partition_id=message.get("partitionId"), resource_label=_label,
+                )
+            else:
+                print(f"[{self.worker_id}] {_label}: {_reason} (no snapshot)")
+            results[_i] = {"item_count": 0, "bytes_added": 0, "failed": True}
 
         # Per-resource BACKUP_COMPLETED / BACKUP_FAILED used to fire
         # here, but for the individual / fanout-mass paths the outer
