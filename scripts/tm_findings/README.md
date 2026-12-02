@@ -1,73 +1,105 @@
-# Taylor Morrison findings A–G: scripts to run
+# Taylor Morrison findings: scripts and upgrade steps
 
-All scripts are plain `psql` files. Run them on the **clone** first. Every script except
-`g_repair_chat_set.sql` is read-only (it runs inside `BEGIN READ ONLY … ROLLBACK`).
-The output contains ids, states, counts and query plans only — no message content.
+These are plain `psql` files. Only `g_repair_chat_set.sql` changes data. The others only read
+(each runs inside `BEGIN READ ONLY … ROLLBACK`). The output holds ids, states and counts, never
+message content.
 
-| Step | Script | Finding | Writes? | Send us |
-|---|---|---|---|---|
-| 1 | `f_attachment_lookup_explain.sql` | F | No | `f_explain.txt` |
-| 2 | `g_find_affected_chat_sets.sql` | G | No | `g_affected.txt` |
-| 3 | `f_list_stuck_backups.sql` | F | No | `f_stuck.txt` |
-| 4 | `g_repair_chat_set.sql` | G | Yes (`chat_threads.drain_cursor`), after the new release is deployed | the counts it prints |
+| Script | What it is for | Finding | Changes data? |
+|---|---|---|---|
+| `tm_preflight.sql` | Shows the settings that decide how the new build writes chats: tenant legal hold and DR flags, SLA policies with legal hold, immutability or a customer key (and how many chat users each covers), how many chat users are already on the catalogue format, and the Postgres version. | Upgrade check | No |
+| `f_list_stuck_backups.sql` | Lists backups that are stuck: still running, with no live worker, provider work, shard or catalogue capture behind them. | F | No |
+| `g_find_affected_chat_sets.sql` | Lists failed or abandoned chat runs whose messages, attachments or hosted contents are missing from the chat set's latest good restore point. The last row, `TOTAL`, adds them up. | G | No |
+| `g_repair_chat_set.sql` | Repairs one row of the list above: copies the missing rows into the latest good restore point. It does not call Microsoft, does not move any read position and deletes nothing. | G | Yes |
 
-## 1. Slow attachment lookup (F)
+## Steps, in this order
+
+### a. Now, on the clone (old build still deployed)
 
 ```sh
-psql "$DATABASE_URL" -v tid=<tenant id> -v tsid=<snapshot id> -v cid='<graph chat id>' \
-     -f f_attachment_lookup_explain.sql > f_explain.txt 2>&1
+psql "$DATABASE_URL" -f tm_preflight.sql               > preflight.txt 2>&1
+psql "$DATABASE_URL" -f f_list_stuck_backups.sql       > f_stuck.txt   2>&1
+psql "$DATABASE_URL" -f g_find_affected_chat_sets.sql  > g_before.txt  2>&1
 ```
 
-Use the chat from your finding F case 2 (37,475 messages) and that run's snapshot. Section 0 of
-the script lists the largest chats if you need to find it. The script prints server settings,
-`snapshot_items` table and index sizes, `\d+ snapshot_items`, then the lookup's plan twice
-(cold, then warm). It runs for at most 20 minutes per plan. Please also tell us the database
-server's RAM, which SQL cannot read.
+Send us all three files. Do not cancel anything yet.
 
-## 2. Chat sets missing messages after a failed run (G)
+### b. Deploy the new build with default settings
 
-```sh
-psql "$DATABASE_URL" -f g_find_affected_chat_sets.sql > g_affected.txt 2>&1
-```
+Remove every test override, so each setting goes back to its default:
 
-One row per failed or abandoned chat run that was followed by a good run, with how many of its
-messages, attachments and hosted contents are missing from the chat set's latest good snapshot.
+- `PROVIDER_WORK_ENABLED`
+- `CHAT_CATALOGUE_WRITER_ENABLED`
+- `CHATS_PARTITION_ENABLED`
+- `CHAT_SPARSE_INCREMENTAL_ENABLED`
+- `COPY_INTENT_SOURCE_STATEMENT_MS=600000`
 
-## 3. Backups left stuck (F)
+Do not set anything else. Run the release's normal migration step. Keep the scheduler off.
 
-```sh
-psql "$DATABASE_URL" -f f_list_stuck_backups.sql > f_stuck.txt 2>&1
-```
+### c. Repair the affected chat sets, then count again
 
-To clear one, cancel its job: `POST /api/v1/jobs/{job_id}/cancel`. Do not edit the rows by hand.
-
-## 4. Repair an affected chat set (G) — after the new release is deployed
-
-For each row of step 2:
+For each row of `g_before.txt` except `TOTAL`:
 
 ```sh
-psql "$DATABASE_URL" -v unusable_snapshot_id=<from step 2> -v latest_good_id=<from step 2> \
+psql "$DATABASE_URL" -v unusable_snapshot_id=<from the row> -v latest_good_id=<from the row> \
      -f g_repair_chat_set.sql
 ```
 
-It moves the read position of the affected chats back to the start of the last good backup
-before the failed run. The next backup of that chat set reads those chats again from Microsoft,
-so its restore point is complete. Nothing is deleted. The script ends with `ROLLBACK`: check the
-printed counts, change the last line to `COMMIT`, and run it again.
+The script ends with `ROLLBACK`, so the first run changes nothing. Check the counts it prints,
+change the last line to `COMMIT` and run it again. Running it twice is safe; the second run adds 0.
+If it prints `REFUSED`, stop and send us the message.
+
+Then count again:
+
+```sh
+psql "$DATABASE_URL" -f g_find_affected_chat_sets.sql > g_after.txt 2>&1
+```
+
+Every repaired row is gone and `TOTAL` is 0.
+
+This step must come **before** step d. Cancelling a job lets the scheduler delete that run's
+snapshot, and with it the rows the repair copies from.
+
+### d. Cancel the stuck jobs
+
+Run `f_list_stuck_backups.sql` again. For each `job_id` it lists, cancel the job through the API:
+
+```
+POST /api/v1/jobs/{job_id}/cancel
+```
+
+The cancel also stops the job's copy and provider work. Do not edit these rows by hand.
+
+### e. Turn the scheduler on and test again
+
+Include at least one chat user whose SLA policy has legal hold, and one chat shared between two
+users. The legal-hold user's first chat backup on the new build reads all of their chats once
+(see the settings below).
+
+### Also check the bucket object lock
+
+Legacy chat files and catalogue chat files go to different buckets. A legacy bucket may have a
+default object lock (for example, the runbook's 30-day GOVERNANCE retention on `tmvault-shard-0`).
+The catalogue bucket (`chat-catalogue-<first 8 characters of the tenant id>`) is created without
+one. For each backup bucket:
+
+```sh
+aws s3api get-object-lock-configuration --bucket <bucket> --endpoint-url <storage endpoint>
+```
+
+Send us the output. If the legacy buckets have a lock and the catalogue bucket does not, chats
+moving to the catalogue no longer get that lock.
 
 ## Settings in this release
 
-| Setting | Default | Finding |
+| Setting | Default | What changed |
 |---|---|---|
-| `COPY_INTENT_SOURCE_STATEMENT_MS` | `60000` (was `5000`) | F. A timed-out lookup is retried twice, then its copy task fails and the backup ends PARTIAL instead of stuck. |
-| `CHAT_CAPTURE_DEADLINE_S` | `7200` (was a fixed 1,800 s) | D. Applies only with `PROVIDER_WORK_ENABLED=false`. |
-
-No other setting needs to change. Keep `PROVIDER_WORK_ENABLED` at its default (`true`):
-finding A is fixed, so partition messages of any size are accepted.
+| `COPY_INTENT_SOURCE_STATEMENT_MS` | `60000` (was `5000`) | F. The slow attachment lookup now runs only in the emergency fallback (catalogue writer switched off). A timed-out lookup is retried twice; then its copy fails and the backup ends PARTIAL instead of stuck. Remove the `600000` override. |
+| `CHAT_CAPTURE_DEADLINE_S` | `7200` (was a fixed 1,800 s) | D. Used only when `PROVIDER_WORK_ENABLED=false`. |
+| Chat users with legal hold, immutability or a customer key | catalogue writer | These users now use the catalogue writer like everyone else. Their first backup on this build is one full chat capture. The legacy writer is used only if `CHAT_CATALOGUE_WRITER_ENABLED=false` (emergency switch), and only for users never moved to the catalogue. |
 
 ## Data change in this release
 
-Database migration `0030` (it runs with the release's normal migration step) flags backups that
-the old stuck-backup cleanup marked COMPLETED although the worker died before finishing them.
-They keep their status and still restore what they hold, but no later backup builds on them.
-Step 2 already lists them, so they can be repaired like any other failed chat run.
+Migration `0030` (part of the normal migration step) flags backups that the old stuck-backup
+cleanup marked COMPLETED although the worker died before finishing them. They keep their status
+and still restore what they hold, but no later backup builds on them. `g_find_affected_chat_sets.sql`
+already lists them, before and after the migration.
