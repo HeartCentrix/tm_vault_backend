@@ -64,3 +64,10 @@ printed counts, change the last line to `COMMIT`, and run it again.
 
 No other setting needs to change. Keep `PROVIDER_WORK_ENABLED` at its default (`true`):
 finding A is fixed, so partition messages of any size are accepted.
+
+## Data change in this release
+
+Database migration `0030` (it runs with the release's normal migration step) flags backups that
+the old stuck-backup cleanup marked COMPLETED although the worker died before finishing them.
+They keep their status and still restore what they hold, but no later backup builds on them.
+Step 2 already lists them, so they can be repaired like any other failed chat run.

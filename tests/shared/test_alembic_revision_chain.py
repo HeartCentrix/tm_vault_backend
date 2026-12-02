@@ -76,6 +76,7 @@ EXPECTED_CHAIN = [
     ('0027', '0026'),            # protected-size identity ledger (anchored winners)
     ('0028', '0027'),            # SharePoint overlay snapshots
     ('0029', '0028'),            # tenant_dek + encryption_config
+    ('0030', '0029'),            # old stale-sweep restore points never a prior
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -104,6 +105,7 @@ PENDING_SUBJECTS = {
     "0027": "Protected-size identity ledger",
     "0028": "SharePoint overlay snapshots",
     "0029": "tenant_dek and encryption_config",
+    "0030": "Old stale-sweep restore points",
 }
 
 

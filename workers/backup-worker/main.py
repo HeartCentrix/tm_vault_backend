@@ -1516,6 +1516,9 @@ async def _carry_forward_prior_chat_snapshot_items(
                         "          WHERE s2.resource_id = :rid "
                         "            AND s2.id <> :tsid "
                         "            AND s2.status IN ('COMPLETED', 'PARTIAL') "
+                        # an incomplete inventory, as in the CHAT_CARRY copy source
+                        "            AND COALESCE(s2.extra_data->>'copy_required_failed', 'false') <> 'true' "
+                        "            AND COALESCE(s2.extra_data->>'chat_carry_forward_failed', 'false') <> 'true' "
                         "            AND s2.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :tsid) "
                         # 2026-10-16: the predecessor must hold chat rows. A 0-row
                         # COMPLETED placeholder (scheduler skipped_concurrent, or a
@@ -8654,7 +8657,14 @@ class BackupWorker:
                         # re-drain, idempotent via the UNIQUE
                         # (snapshot_id, external_id, item_type)
                         # constraint on EMAIL rows.
-                        if delta_out and _folder_walk_ok and _folder_persisted_ok:
+                        # Only a shard (a failed shard's payload folders are
+                        # rewound) or a copy capture (staged on the snapshot):
+                        # a whole-resource run with copy work off that dies is
+                        # never a prior, so a cursor moved here would skip its
+                        # rows next run. Its final gate persists the cursors.
+                        if delta_out and _folder_walk_ok and _folder_persisted_ok and (
+                            _running_as_mail_shard or _COPY_CAPTURE_LEAF.get() is not None
+                        ):
                             # Atomic per-row UPSERT — the safe write
                             # under concurrent folder drains AND
                             # cross-replica mail partitions. Replaces

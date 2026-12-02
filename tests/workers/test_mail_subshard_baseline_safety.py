@@ -64,7 +64,7 @@ class Graph:
         return _message(mid, "updated " + mid)
 
 
-async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fail_replay=False):
+async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fail_replay=False, shard=True):
     worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
     worker.worker_id = "test"
     checkpoints, writes, deletes, stored = [], [], [], {}
@@ -118,7 +118,7 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
         "test_stored": stored, "test_deletes": deletes,
         "resource": SimpleNamespace(id=uuid.uuid4()), "snapshot": SimpleNamespace(id=uuid.uuid4()),
         "mail_progress": {"folders_done": 0, "msgs": 0}, "mail_folder_ids": ["folder"],
-        "user_label_mail": "user", "_mail_folders_drained_ok": set(),
+        "user_label_mail": "user", "_mail_folders_drained_ok": set(), "_running_as_mail_shard": shard,
         "_mail_folders_token_evicted": set(), "mail_tombstoned_ids": set(),
         "settings": SimpleNamespace(MAIL_INTRA_FOLDER_SUBSHARD_ENABLED=True,
             MAIL_INTRA_FOLDER_MIN_BYTES=128, MAIL_INTRA_FOLDER_INCREMENTAL_JUMP_BYTES=128,
@@ -252,3 +252,24 @@ def test_replay_replaces_only_current_email_rows_in_same_transaction():
     assert calls[0][1] is calls[1][1]
     assert "snapshot_id = :sid" in calls[0][2] and "item_type = 'EMAIL'" in calls[0][2]
     assert calls[0][3] == {"sid": sid, "ids": ["changed"]}
+
+
+@pytest.mark.parametrize("shard,copy_capture,checkpointed", [
+    (False, False, False),  # COPY_WORK_ENABLED=false whole-resource run: final gate only
+    (False, True, True),    # copy capture: the checkpoint is staged on the snapshot
+    (True, False, True),    # shard: a failed shard's payload folders are rewound
+])
+def test_mid_drain_cursor_checkpoint_only_where_a_dead_run_is_rewound(shard, copy_capture, checkpointed):
+    """Copy work off: a whole-resource run wrote each drained folder's deltaLink straight into
+    mail_folder_delta mid-drain. If it then dies it is FAILED (stale sweep) or never-a-prior
+    (provider budget), so the next run carries from the older prior but resumes from the moved
+    cursor: the dead run's messages reach no later restore point."""
+    leaf = _bw._COPY_CAPTURE_LEAF.set({"snapshot_id": "s", "partition_id": None, "resource_id": "r"}
+                                      if copy_capture else None)
+    try:
+        _, env, checkpoints, _ = asyncio.run(_run(Graph(), saved="saved", shard=shard))
+    finally:
+        _bw._COPY_CAPTURE_LEAF.reset(leaf)
+    assert bool(checkpoints) is checkpointed
+    assert env["mail_new_tokens"] == {"folder": "final"}, "the final gate still gets the cursor"
+    assert env["_mail_folders_drained_ok"] == {"folder"}
