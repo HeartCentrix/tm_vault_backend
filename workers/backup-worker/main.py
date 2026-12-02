@@ -5573,7 +5573,14 @@ class BackupWorker:
                 ).where(SnapshotItem.snapshot_id == snapshot.id))).one()
                 total_items, total_bytes = int(row[0] or 0), int(row[1] or 0)
                 partition = await session.get(SnapshotPartition, workflow.partition_id) if workflow.partition_id else None
-            failed = bool((snapshot.extra_data or {}).get("copy_required_failed"))
+                failed = bool((snapshot.extra_data or {}).get("copy_required_failed"))
+                if partition is not None:
+                    # That flag covers every shard of the snapshot; a shard reports only its own copies.
+                    from shared.models import CopyWorkTask
+                    failed = await session.scalar(select(CopyWorkTask.id).where(
+                        CopyWorkTask.workflow_id == workflow.id,
+                        CopyWorkTask.capture_attempt == workflow.capture_attempt,
+                        CopyWorkTask.state != "COMPLETED").limit(1)) is not None
             result = {**(continuation.get("result") or {}),
                       "item_count": total_items, "bytes_total": total_bytes}
             result.setdefault("bytes_added", total_bytes)

@@ -474,9 +474,19 @@ async def begin_resume(factory, workflow_id, owner_id):
         workflow.state='RESUMING';workflow.generation+=1
         workflow.lease_owner_id=_uuid(owner_id);workflow.lease_expires_at=now+timedelta(seconds=90)
         failed=await session.scalar(select(exists(select(CopyWorkTask.id).where(CopyWorkTask.workflow_id==workflow.id,CopyWorkTask.capture_attempt==workflow.capture_attempt,CopyWorkTask.state!='COMPLETED'))))
-        if failed:
+        # The flag is per snapshot but each shard has its own workflow: a clean sibling
+        # must not erase it while any workflow on this snapshot lost a required copy. A
+        # PARTIAL sibling may only have lost source files; only an abandoned (FAILED)
+        # workflow or a FAILED/CANCELLED task is a lost copy, as for `failed` above.
+        snapshot_failed=failed or await session.scalar(select(exists(select(CopyWorkflow.id).where(
+            CopyWorkflow.target_snapshot_id==snapshot.id,CopyWorkflow.id!=workflow.id,
+            (CopyWorkflow.state=='FAILED')|exists(select(CopyWorkTask.id).where(
+                CopyWorkTask.workflow_id==CopyWorkflow.id,CopyWorkTask.capture_attempt==CopyWorkflow.capture_attempt,
+                CopyWorkTask.state.in_(('FAILED','CANCELLED'))))))))
+        if snapshot_failed:
             snapshot.extra_data={**(snapshot.extra_data or {}),'copy_required_failed':True,'copy_phase':'FAILED',
                 'degraded_reason':'required database copy did not complete'}
+        if failed:
             failed_presentation = await session.scalar(select(exists(select(CopyWorkTask.id).where(
                 CopyWorkTask.workflow_id == workflow.id, CopyWorkTask.capture_attempt == workflow.capture_attempt,
                 CopyWorkTask.kind == 'CHAT_PRESENTATION', CopyWorkTask.state != 'COMPLETED'))))
@@ -487,7 +497,7 @@ async def begin_resume(factory, workflow_id, owner_id):
                     plan.state = 'ABORTED'
                     await session.execute(delete(ChatPresentationDraft).where(
                         ChatPresentationDraft.snapshot_id == snapshot.id))
-        else:
+        elif not snapshot_failed:
             data={**(snapshot.extra_data or {}),'copy_phase':'COMPLETE'}
             data.pop('copy_required_failed',None)
             if data.get('degraded_reason')=='required database copy did not complete': data.pop('degraded_reason',None)

@@ -380,3 +380,61 @@ async def test_stale_source_capture_cannot_attach_first_intent_to_replacement_wo
         assert leaf.lease_token == captured_leaf_token + 1 and leaf.lease_owner_id == replacement_owner
         if pid:
             assert snapshot.lease_token == captured_token
+
+
+async def _seal_chat_shard(store, bw, snapshot_id, pid, chat_id, result=None):
+    with copy_workflow.copy_collection(snapshot_id, pid):
+        deferred = await bw._copy_chat_attachment_rows_to_snapshot(
+            tenant_id=str(store.tenant), target_snapshot_id=str(snapshot_id), chat_id=chat_id)
+        await copy_workflow.seal_current_copy({"resume_kind": "partition", "partition_id": str(pid),
+                                               "result": result or {}})
+    return deferred
+
+
+@pytest.mark.parametrize("failed_first", [True, False])
+@pytest.mark.parametrize("loss", [None, "copy", "source"])
+async def test_snapshot_copy_flag_reflects_every_shard_workflow(store, monkeypatch, bw, failed_first, loss):
+    """TM F: each chat shard has its own copy workflow but copy_required_failed is per
+    snapshot. A clean sibling's resume used to erase a failed shard's flag, so G's gap
+    check took the snapshot as usable and the next run did not rewind. A shard that only
+    lost a source file ends PARTIAL with every copy done: that is not a lost copy."""
+    scope, first = await prepare(store, monkeypatch, bw, partition=True)
+    second = uuid4()
+    async with store.factory.begin() as session:
+        snapshot = await session.get(models.Snapshot, scope.snapshot_id)
+        session.add(models.SnapshotPartition(id=second, snapshot_id=snapshot.id,
+            tenant_id=store.tenant, resource_id=store.resource, job_id=snapshot.job_id,
+            drive_id="", file_ids=[], partition_index=1, total_files=0, total_bytes_est=0,
+            partition_type="CHATS", status="IN_PROGRESS", lease_token=1))
+        session.add(models.SnapshotItem(snapshot_id=snapshot.id, tenant_id=store.tenant, external_id="captured",
+            item_type="TEAMS_CHAT_MESSAGE", name="captured", content_size=7, backend_id=store.backend))
+    bad = await _seal_chat_shard(store, bw, scope.snapshot_id, first, "chat-alpha",
+                                 {"files_failed": 1} if loss == "source" else None)
+    good = await _seal_chat_shard(store, bw, scope.snapshot_id, second, "chat-beta")
+    async with store.factory.begin() as session:
+        await session.execute(update(models.CopyWorkTask).values(state="COMPLETED"))
+        if loss == "copy":
+            await session.execute(update(models.CopyWorkTask).where(models.CopyWorkTask.id == bad.task_id)
+                                  .values(state="FAILED"))
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id = "shard-flag-worker"
+    worker._heartbeat = SimpleNamespace(worker_uuid=uuid4())
+    worker.flush_version_rows = AsyncMock(return_value=0)
+    worker._stamp_resource_from_snapshot_row = AsyncMock()
+    worker._check_snapshot_anomaly = AsyncMock()
+    worker.audit_logger = SimpleNamespace(log=AsyncMock())
+    for deferred in ((bad, good) if failed_first else (good, bad)):
+        assert await worker.resume_copy_workflow(deferred.workflow_id)
+    for deferred in (bad, good):
+        await worker._settle_copy_parent(deferred.workflow_id)
+    async with store.factory() as session:
+        snapshot = await session.get(models.Snapshot, scope.snapshot_id)
+        shard = {pid: await session.get(models.SnapshotPartition, pid) for pid in (first, second)}
+    copy_lost = loss == "copy"
+    assert bool(snapshot.extra_data.get("copy_required_failed")) is copy_lost
+    assert snapshot.status == (models.SnapshotStatus.COMPLETED if loss is None else models.SnapshotStatus.PARTIAL)
+    # Each shard reports only its own copy loss, whatever order the shards resumed in.
+    assert bool((shard[first].failure_state or {}).get("copy_required_failed")) is copy_lost
+    assert not (shard[second].failure_state or {}).get("copy_required_failed")
+    later = await store.new_scope()
+    assert await worker._chat_resource_gap_since(store.resource, later.snapshot_id) == (copy_lost, None)

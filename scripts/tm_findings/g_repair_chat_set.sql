@@ -29,6 +29,13 @@ WITH target AS (
                AND p.extra_data->>'cancelled_at' IS NULL
                AND COALESCE(p.extra_data->>'copy_required_failed','false') <> 'true'
                AND COALESCE(p.extra_data->>'chat_carry_forward_failed','false') <> 'true'
+               -- Older code erased this flag when a sibling shard's copy finished cleanly; the abandoned
+               -- workflow or its FAILED/CANCELLED task is still there. A PARTIAL workflow alone may
+               -- only have lost source files, which does not make the run unusable.
+               AND NOT EXISTS (SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id = p.id
+                     AND (cw.state = 'FAILED' OR EXISTS (SELECT 1 FROM copy_work_tasks ct
+                          WHERE ct.workflow_id = cw.id AND ct.capture_attempt = cw.capture_attempt
+                            AND ct.state IN ('FAILED','CANCELLED'))))
              ORDER BY p.created_at DESC LIMIT 1) AS since
 ), missing_chats AS (
     SELECT DISTINCT si.parent_external_id AS chat_id
