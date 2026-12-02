@@ -165,3 +165,54 @@ async def test_the_inline_chat_carry_never_copies_from_an_incomplete_prior(store
         carried = set((await session.scalars(select(models.SnapshotItem.external_id)
                                              .where(models.SnapshotItem.snapshot_id == target))).all())
     assert carried == {"m1", "m2"}
+
+
+async def test_a_run_whose_provider_budget_ran_out_mid_drain_is_never_carried_from(store):
+    """Defaults (provider work on): the sweep never sees this run. fail_exhausted_work keeps its rows
+    as PARTIAL, but with no copy workflow yet (the legacy chat writer defers CHAT_CARRY only after the
+    drain) nothing marked it incomplete, so the G check and every carry built on its delta."""
+    from shared import provider_work as work
+    good = await snapshot(store, 0, models.SnapshotStatus.COMPLETED, rows=["m1", "m2"])
+    exhausted = await snapshot(store, 1, rows=["m3"])
+    async with store.factory.begin() as session:
+        await work.ensure_work(session, snapshot_id=exhausted, snapshot_token=0, job_token=0)
+    async with store.factory.begin() as session:
+        owner = await work.claim_due_work(session, owner_id=uuid4())
+    with work.work_scope(owner):
+        async with store.factory.begin() as session:
+            await work.fail_exhausted_work(session, owner)
+    async with store.factory() as session:
+        assert (await session.get(models.Snapshot, exhausted)).status == models.SnapshotStatus.PARTIAL
+    assert await chat_carry_source(store, await snapshot(store, 2)) == good
+
+
+def stale_sweep_repair():
+    [path] = (ROOT / "alembic" / "versions").glob("*_stale_sweep_unsealed_priors.py")
+    spec = importlib.util.spec_from_file_location("migration_stale_sweep_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_rows_the_old_sweep_promoted_are_never_carried_from_after_the_upgrade(store):
+    """The old sweep's COMPLETED non-partitioned rows are delta-only; new sweeps never write one,
+    but the existing ones stay carry / G / reuse sources until they are flagged. A partitioned row
+    the old sweep derived from finished shards is a real restore point and is left alone."""
+    swept = {"stale_sweep": True, "reason": "handler orphaned by worker restart"}
+    await snapshot(store, 0, models.SnapshotStatus.COMPLETED, rows=["m1", "m2"])
+    sharded = await snapshot(store, 1, models.SnapshotStatus.COMPLETED, rows=["m1", "m2", "m3"], extra=swept)
+    async with store.factory.begin() as session:
+        session.add(models.SnapshotPartition(snapshot_id=sharded, tenant_id=store.tenant, resource_id=store.resource,
+            job_id=(await session.get(models.Snapshot, sharded)).job_id, drive_id="", file_ids=[], partition_index=0,
+            total_files=0, total_bytes_est=0, partition_type="CHATS", status="COMPLETED", lease_token=1))
+    promoted = await snapshot(store, 2, models.SnapshotStatus.COMPLETED, rows=["m4"], extra=swept)
+    migration = stale_sweep_repair()
+    async with store.factory.begin() as session:
+        await session.execute(text(migration.UPGRADE_SQL))
+    assert await chat_carry_source(store, await snapshot(store, 3)) == sharded
+    async with store.factory() as session:
+        row = await session.get(models.Snapshot, promoted)
+        assert row.status == models.SnapshotStatus.COMPLETED and row.extra_data["copy_required_failed"] is True
+    async with store.factory.begin() as session:
+        await session.execute(text(migration.DOWNGRADE_SQL))
+    assert await chat_carry_source(store, await snapshot(store, 4)) == promoted

@@ -527,6 +527,9 @@ async def fail_exhausted_work(session, claim):
             .select_from(effective))).one()
         snapshot.item_count, snapshot.bytes_total = count, size
         snapshot.status = SnapshotStatus.PARTIAL if count else SnapshotStatus.FAILED
+        # The run never reached its carry-forward/seal: its rows are a delta, never a prior
+        # (G check, CHAT/MAIL carry and the mail reuse all skip this flag).
+        snapshot.extra_data = {**snapshot.extra_data, 'copy_required_failed': True}
         snapshot.completed_at = now.replace(tzinfo=None)
     await session.flush()
     await finish_work(session, claim, state='FAILED')

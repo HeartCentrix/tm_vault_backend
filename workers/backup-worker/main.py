@@ -8651,7 +8651,14 @@ class BackupWorker:
                         # re-drain, idempotent via the UNIQUE
                         # (snapshot_id, external_id, item_type)
                         # constraint on EMAIL rows.
-                        if delta_out and _folder_walk_ok and _folder_persisted_ok:
+                        # Only a shard (a failed shard's payload folders are
+                        # rewound) or a copy capture (staged on the snapshot):
+                        # a whole-resource run with copy work off that dies is
+                        # never a prior, so a cursor moved here would skip its
+                        # rows next run. Its final gate persists the cursors.
+                        if delta_out and _folder_walk_ok and _folder_persisted_ok and (
+                            _running_as_mail_shard or _COPY_CAPTURE_LEAF.get() is not None
+                        ):
                             # Atomic per-row UPSERT — the safe write
                             # under concurrent folder drains AND
                             # cross-replica mail partitions. Replaces

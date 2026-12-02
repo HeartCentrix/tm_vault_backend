@@ -19,6 +19,9 @@ WITH attempts AS (
            COALESCE(s.started_at, s.created_at) AS began,
            s.status::text IN ('COMPLETED','PARTIAL')
            AND s.extra_data->>'cancelled_at' IS NULL
+           -- The old stale sweep set COMPLETED on dead non-partitioned runs: their rows are a delta.
+           AND NOT (s.status::text = 'COMPLETED' AND COALESCE(s.extra_data->>'stale_sweep','false') = 'true'
+                    AND NOT EXISTS (SELECT 1 FROM snapshot_partitions sp WHERE sp.snapshot_id = s.id))
            AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
            AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true' AS usable
       FROM snapshots s JOIN resources r ON r.id = s.resource_id
