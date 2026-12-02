@@ -240,3 +240,42 @@ async def test_p8_pin_budget_fails_intent_atomically_instead_of_truncating_candi
     async with store.factory() as db:
         assert await db.scalar(select(func.count()).select_from(models.CopyWorkTask)) == 0
         assert await db.scalar(select(func.count()).select_from(models.CopyWorkItem)) == 0
+
+
+async def test_source_lookup_that_keeps_timing_out_fails_the_copy_task_not_the_backup(store, monkeypatch):
+    """TM finding F: one timed-out source lookup raised at registration, was kept as the
+    capture's error and failed the whole resource at seal hours later, leaving it IN_PROGRESS.
+    It now retries, then registers the task FAILED so the snapshot settles through the
+    existing copy_required_failed -> PARTIAL path."""
+    chosen = await source(store)
+    sid = await target(store)
+    monkeypatch.setenv('COPY_INTENT_SOURCE_LOCK_MS', '50')
+    monkeypatch.setattr(copy_work, 'PIN_RETRY_BASE_S', 0.01)
+    async with store.factory() as holder:
+        await holder.get(models.Snapshot, chosen, with_for_update=True)
+        task = await enqueue(store, sid)
+    assert task.state == 'FAILED' and task.error['code'] == 'copy_source_pin_timeout'
+    async with store.factory() as db:
+        stored = await db.get(models.CopyWorkTask, task.id)
+        assert stored.state == 'FAILED' and not stored.params.get('_copy_source_fixed')
+
+
+async def test_source_lookup_that_times_out_once_is_retried_and_pinned(store, monkeypatch):
+    """TM case 1: the lookup took over 120 s cold and 22 ms on the next try."""
+    chosen = await source(store)
+    sid = await target(store)
+    monkeypatch.setenv('COPY_INTENT_SOURCE_LOCK_MS', '50')
+    monkeypatch.setattr(copy_work, 'PIN_RETRY_BASE_S', 0.3)
+    async with store.factory() as holder:
+        await holder.get(models.Snapshot, chosen, with_for_update=True)
+        operation = asyncio.create_task(enqueue(store, sid))
+        await asyncio.sleep(0.15)
+        await holder.rollback()
+    task = await operation
+    assert task.state == 'READY' and task.params['prior_snapshot_id'] == str(chosen)
+
+
+def test_default_source_lookup_budget_is_sixty_seconds(monkeypatch):
+    monkeypatch.delenv('COPY_INTENT_SOURCE_STATEMENT_MS', raising=False)
+    import inspect
+    assert "'COPY_INTENT_SOURCE_STATEMENT_MS', '60000'" in inspect.getsource(copy_executor.pin_intent_sources)

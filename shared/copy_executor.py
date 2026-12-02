@@ -196,7 +196,7 @@ async def pin_intent_sources(session, task) -> None:
             params.get('prior_snapshot_id') or params.get('prior_snap_id')):
         raise ValueError('copy source snapshot must be fixed explicitly')
     cap = int(os.getenv('COPY_INTENT_SOURCE_PIN_MAX', '4096'))
-    statement_ms = int(os.getenv('COPY_INTENT_SOURCE_STATEMENT_MS', '5000'))
+    statement_ms = int(os.getenv('COPY_INTENT_SOURCE_STATEMENT_MS', '60000'))
     lock_ms = int(os.getenv('COPY_INTENT_SOURCE_LOCK_MS', '1000'))
     if min(cap, statement_ms, lock_ms) < 1:
         raise ValueError('copy source pin limits and timeouts must be positive')

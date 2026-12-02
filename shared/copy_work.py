@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import asyncio
 from datetime import timedelta
 import hashlib
 import json
 from uuid import UUID, uuid4
 
 from sqlalchemy import exists, func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased
 from sqlalchemy.dialects.postgresql import insert
 
@@ -184,13 +186,39 @@ async def enqueue(session, request: CopyRequest) -> CopyWorkTask:
                 {'task_id':task.id,'input_key':key,'ordinal':i,'payload':{'value':values[i]}}
                 for i in range(start,min(start+128,len(values)))])
                 .on_conflict_do_nothing(index_elements=['task_id','input_key','ordinal']))
-    from shared.copy_executor import pin_intent_sources
-    await pin_intent_sources(session, task)
+    await _pin_or_fail(session, task)
     if (request.kind == 'MAIL_CARRY' and task.state == 'READY' and resource.type == ResourceType.USER_MAIL
         and (snapshot.extra_data or {}).get('mail_union_carry_claimed') is True
         and task.params.get('_copy_source_fixed') is True and task.params.get('prior_snapshot_id') is None):
         await _complete_bootstrap_mail_noop(session, task, snapshot)
     return task
+
+
+PIN_RETRY_BASE_S = 1.0
+_PIN_TIMEOUTS = {'57014', '55P03'}  # statement_timeout, lock_timeout
+
+
+async def _pin_or_fail(session, task):
+    """A cold-cache lookup can time out once and take 22 ms next try (TM finding F), so retry.
+    Still timing out: register the task FAILED. Raising here was kept as the capture's error and
+    failed the whole resource at seal, hours later, leaving it IN_PROGRESS; a FAILED task settles
+    the snapshot through the normal copy_required_failed -> PARTIAL path."""
+    from shared.copy_executor import pin_intent_sources
+    from shared.db_retry import first_db_sqlstate
+    for attempt in range(3):
+        try:
+            async with session.begin_nested():
+                await pin_intent_sources(session, task)
+            return
+        except DBAPIError as exc:
+            state = first_db_sqlstate(exc)
+            if state not in _PIN_TIMEOUTS:
+                raise
+        if attempt < 2:
+            await asyncio.sleep(PIN_RETRY_BASE_S * 2 ** attempt)
+    await session.refresh(task)
+    task.state, task.error = 'FAILED', {'code': 'copy_source_pin_timeout', 'sqlstate': state}
+    await session.flush()
 
 
 async def _complete_bootstrap_mail_noop(session, task, snapshot):
