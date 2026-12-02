@@ -7695,11 +7695,8 @@ class BackupWorker:
                     await self.update_resource_backup_info(session, live_resource, job_id, live.id,
                         result, status=status, terminal=terminal)
             return result
-        except ChatCatalogueWorkLeaseMoved:
-            if partition_id:
-                _note_partition_lease_stolen(self.worker_id, partition_id)
-            raise
-        except JobCancelledMidFlight:
+        except (ChatCatalogueWorkLeaseMoved, JobCancelledMidFlight):
+            # The shard handler decides whether a refusal means the lease moved.
             raise
         except ChatCatalogueAdoptionError as exc:
             raise EnumerationFailed(str(exc)) from exc
@@ -18057,7 +18054,8 @@ class BackupWorker:
         started_at: float,
     ) -> str:
         """Terminal-FAILED vs one-more-attempt for an exception that
-        escaped a shard handler. Returns "QUEUED" or "FAILED".
+        escaped a shard handler. Returns "QUEUED", "FAILED", or "STOLEN"
+        (the lease moved to another owner, so nothing was written).
 
         Before 2026-08-11 every escape was terminal FAILED, and FAILED is
         the one partition status no sweep in the system recovers (see
@@ -18075,14 +18073,22 @@ class BackupWorker:
         "claim refused; ack-drop" branch, so neither outcome loops.
         """
         from shared.db_retry import db_error_label, is_transient_db_error
+        from shared.provider_work import current_claim
 
         reason = type(exc).__name__
         message = str(exc)[:500]
         _duration = round(time.monotonic() - started_at, 2)
-        if is_transient_db_error(exc):
+        # A refused ownership check says nothing against the shard either.
+        # Without provider work (which retries its own turns) nothing else
+        # re-runs it, so hand it back. The requeue is fenced: a lease that
+        # truly moved falls through to the fenced terminal write below,
+        # which reports the steal and writes nothing.
+        refused = isinstance(exc, ChatCatalogueWorkLeaseMoved) and current_claim() is None
+        if refused or is_transient_db_error(exc):
+            why = "lease_refused" if refused else "transient_db_error"
             retry_count = await self._requeue_partition_for_retry(
                 partition_id,
-                reason=f"transient_db_error_{phase}",
+                reason=f"{why}_{phase}",
                 message=db_error_label(exc),
             )
             if retry_count is not None:
@@ -18095,7 +18101,7 @@ class BackupWorker:
                 self._shard_failure_ledger().pop(str(partition_id), None)
                 print(
                     f"[{self.worker_id}] [PARTITION] {partition_id} "
-                    f"{phase} hit a transient DB error "
+                    f"{phase} hit {why} "
                     f"({db_error_label(exc)}) — requeued for attempt "
                     f"{retry_count + 1} instead of terminal FAILED"
                 )
@@ -18116,13 +18122,14 @@ class BackupWorker:
                 return "QUEUED"
             print(
                 f"[{self.worker_id}] [PARTITION] {partition_id} "
-                f"{phase} hit a transient DB error but the retry budget "
-                f"(PARTITION_MAX_RETRIES) is spent — failing terminally"
+                f"{phase} hit {why} but the retry budget "
+                f"(PARTITION_MAX_RETRIES) is spent or the lease moved"
             )
-        await self._mark_partition_terminal(
+        if await self._mark_partition_terminal(
             partition_id, status="FAILED",
             failure_state={"reason": reason, "message": message},
-        )
+        ) is False:
+            return "STOLEN"  # the new owner settles and audits this shard
         await self._emit_partition_audit(
             "PARTITION_FAILED", "FAILURE",
             tenant_id=tenant_id, resource_id=resource_id,
@@ -20235,8 +20242,24 @@ class BackupWorker:
             if (copy_result or {}).get("copy_waiting"):
                 copy_handoff = True
                 return copy_result
-        except ChatCatalogueWorkLeaseMoved:
-            _note_partition_lease_stolen(self.worker_id, partition_id)
+        except ChatCatalogueWorkLeaseMoved as e:
+            from shared.provider_work import current_claim
+            if current_claim() is not None:
+                # Provider work owns retries of its own turns.
+                _note_partition_lease_stolen(self.worker_id, partition_id)
+                return
+            # Ack only when the lease really moved (or the shard went FAILED);
+            # a refused attempt that is still ours is requeued and redelivered,
+            # never left IN_PROGRESS under a lease this process keeps renewing.
+            if await self._partition_retry_or_fail(
+                partition_id,
+                tenant_id=str(tenant_id), resource_id=str(resource_id),
+                snapshot_id=snapshot_id, job_id=job_id,
+                partition_type=partition_type,
+                exc=e, phase="chats drain",
+                started_at=started_at,
+            ) == "QUEUED":
+                raise
             return
         except Exception as e:
             print(
@@ -32766,7 +32789,10 @@ class BackupWorker:
             prior = existing.scalar_one_or_none()
             if prior is not None:
                 from shared.copy_workflow import has_pending_copy
-                if await has_pending_copy(session, snapshot_id=prior.id):
+                # Copy work is keyed per leaf. A shard re-entering checks only its
+                # own partition's: a sibling shard's pending copy must not drop it.
+                if await has_pending_copy(session, snapshot_id=prior.id,
+                                          partition_id=(message or {}).get("partitionId")):
                     raise ChatCatalogueWorkLeaseMoved("snapshot is suspended for required database copy")
                 # Post-restart resume: the redelivered message lands on a
                 # worker whose LeaseExtender bumps rows by OWNER id — a
