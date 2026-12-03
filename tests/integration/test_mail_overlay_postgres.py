@@ -533,6 +533,24 @@ async def test_random_histories_match_the_full_copy(twin, monkeypatch):
         assert made > 5, f"seed {seed} built only {made} overlays"
 
 
+async def test_a_nul_escape_in_prior_mail_metadata_points_overlays_and_carries_byte_identically(twin):
+    """json keeps a \\u0000 escape that jsonb and json ->/->> refuse: one such message must not fail
+    (or silently reshape) the pointer, the overlay or the full copy of its mailbox."""
+    import json
+    t = await twin(tier1=True)
+    for box in (t.overlay, t.full):
+        async with box.db.factory.begin() as session:
+            await session.execute(text(
+                "UPDATE snapshot_items SET metadata = CAST(:m AS json) WHERE external_id IN ('m000', 'm001::0')"),
+                {"m": json.dumps({"raw": {"parentFolderId": "fid-inbox", "subject": "a\x00b"}, "inline_b64": "aGk="})})
+    await t.run()
+    assert (await t.overlay.shape())[1] is not None     # unchanged: whitelisted pointer
+    await t.run(add=[("n1", "Inbox", 1)])
+    assert (await t.overlay.shape())[0] is not None     # an overlay, not a fallback full copy
+    await t.run(delete=["m003"])
+    assert sum("\\u0000" in r[7] for r in await t.full.inventory()) == 2
+
+
 async def test_whitelisted_pointer_checks_the_overlays_inherited_rows(db):
     """A shared/room mailbox may point at its prior only if every prior message sits in a kept
     folder; for an overlay prior that includes the base rows it inherits."""

@@ -227,7 +227,7 @@ def test_carry_forward_skips_secondary_tier_rows():
     start = _SRC.index("async def _carry_forward_prior_mail_snapshot_items(")
     body = _SRC[start: _SRC.find("\nclass ", start)]
     flat = re.sub(r"\s+", " ", body)
-    assert "COALESCE(src.metadata->>'source_mailbox', 'primary') = 'primary'" in flat, (
+    assert """COALESCE(" + nul_safe_metadata("src") + "->>'source_mailbox', 'primary') = 'primary'""" in flat, (
         "archive/recoverable rows are re-listed in full every run and must not be carried"
     )
 

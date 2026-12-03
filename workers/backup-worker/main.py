@@ -1698,8 +1698,9 @@ async def _carry_forward_prior_mail_snapshot_items(
         "            AND dst.item_type = src.item_type"
         "       )"
     )
+    from shared.copy_executor import nul_safe_metadata
     whitelist_sql = (
-        "   AND (src.metadata->'raw'->>'parentFolderId') = ANY(CAST(:keep_fids AS TEXT[])) "
+        "   AND (" + nul_safe_metadata("src") + "->'raw'->>'parentFolderId') = ANY(CAST(:keep_fids AS TEXT[])) "
         if keep_fids is not None else ""
     )
     pathless_sql = "   AND COALESCE(src.folder_path, '') <> '' " if exclude_pathless else ""
@@ -1713,7 +1714,7 @@ async def _carry_forward_prior_mail_snapshot_items(
         # (no delta on those roots), so their rows are always fresh and a
         # carried copy would resurrect server-side deletions. USER_MAIL rows
         # carry no source_mailbox key and fall through as 'primary'.
-        + "   AND COALESCE(src.metadata->>'source_mailbox', 'primary') = 'primary' "
+        + "   AND COALESCE(" + nul_safe_metadata("src") + "->>'source_mailbox', 'primary') = 'primary' "
         + "   AND NOT (COALESCE(src.folder_path, '') = ANY(CAST(:excl_paths AS TEXT[]))) "
         + "   AND NOT (src.external_id = ANY(CAST(:excl_ids AS TEXT[]))) "
         + not_exists_sql

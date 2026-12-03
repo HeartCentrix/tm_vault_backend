@@ -13,6 +13,7 @@ from typing import Optional
 
 from sqlalchemy import text
 
+from shared.copy_executor import nul_safe_metadata
 from shared.mail_snapshot_reuse import MAIL_PRIOR_SNAPSHOT_SQL
 
 
@@ -31,10 +32,10 @@ def _env_float(name, default):
 
 # A row the carry would NOT copy forward this run (alias {a}). Mirrors the EMAIL filter of
 # workers/backup-worker _carry_forward_prior_mail_snapshot_items and copy_executor MAIL_CARRY.
-_DROPPED = """(COALESCE({a}.metadata->>'source_mailbox', 'primary') <> 'primary'
+_DROPPED = """(COALESCE({m}->>'source_mailbox', 'primary') <> 'primary'
     OR COALESCE({a}.folder_path, '') = ANY(CAST(:excl_paths AS TEXT[]))
     OR {a}.external_id = ANY(CAST(:excl_ids AS TEXT[]))
-    OR (:whitelist AND NOT COALESCE(({a}.metadata->'raw'->>'parentFolderId') = ANY(CAST(:keep_fids AS TEXT[])), false))
+    OR (:whitelist AND NOT COALESCE(({m}->'raw'->>'parentFolderId') = ANY(CAST(:keep_fids AS TEXT[])), false))
     OR (:exclude_pathless AND COALESCE({a}.folder_path, '') = ''))"""
 
 _OWNED = """EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = :tsid
@@ -89,7 +90,7 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
     if from_overlay:
         # The prior overlay's own messages, filtered as the full copy filters the prior inventory.
         carried += (await session.execute(text(
-            _COPY_INTO_TARGET + "AND src.item_type = 'EMAIL' AND NOT " + _DROPPED.format(a="src")
+            _COPY_INTO_TARGET + "AND src.item_type = 'EMAIL' AND NOT " + _DROPPED.format(a="src", m=nul_safe_metadata("src"))
             + " AND NOT " + _OWNED.format(a="src")
             + " ON CONFLICT (snapshot_id, external_id, item_type) DO NOTHING"), p)).rowcount or 0
     # Hide every base row the full copy would not carry: not in the prior's inventory (removed or
@@ -102,7 +103,7 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
         "AND NOT " + _OWNED.format(a="b") + " AND ("
         + ("b.id NOT IN (SELECT e.id FROM snapshot_items_effective(CAST(:prior AS uuid)) e "
            "WHERE e.snapshot_id = CAST(:base AS uuid)) OR " if from_overlay else "")
-        + "(b.item_type = 'EMAIL' AND " + _DROPPED.format(a="b") + ")) ON CONFLICT DO NOTHING"), p)
+        + "(b.item_type = 'EMAIL' AND " + _DROPPED.format(a="b", m=nul_safe_metadata("b")) + ")) ON CONFLICT DO NOTHING"), p)
     if from_overlay:
         # The prior overlay's own attachments whose message this snapshot still holds.
         carried += (await session.execute(text(
