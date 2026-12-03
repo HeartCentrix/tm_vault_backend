@@ -1064,7 +1064,7 @@ async def _overlay_unchanged(session, params, expected) -> bool:
                 "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = :source) "
                 "+ (SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id = :source)"), p)
         if prior_diff > ratio * base_rows:
-            logger.info("chat_overlay_compaction snapshot=%s base=%s prior_diff=%s base_rows=%s",
+            logger.info("chat_overlay_diff_declined snapshot=%s base=%s prior_diff=%s base_rows=%s",
                         p["snapshot"], p["base"], prior_diff, base_rows)
             return False
     nested = await session.begin_nested()
@@ -1147,13 +1147,14 @@ async def compact_chat_overlay(session, snapshot_id) -> int:
         "DELETE FROM snapshot_overlay_removals r USING dup "
         "WHERE r.snapshot_id = :s AND r.item_type = dup.item_type AND r.external_id = dup.external_id"),
         {"s": str(snapshot_id), "base": str(base), "types": _CHAT_ROW_TYPES})).rowcount
-    # What the point keeps against its base (O(diff) counts): the changed rows per run, which sizes the base age.
-    own, removals, base_rows = (await session.execute(text(
-        "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = :s), "
-        "(SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id = :s), " + _BASE_ROWS),
-        {"s": str(snapshot_id), "base": str(base)})).one()
-    logger.info("chat_overlay_compacted snapshot=%s base=%s own=%s removals=%s base_rows=%s",
-                snapshot_id, base, own, removals, base_rows)
+    if chat_overlay_diff_rule():
+        # What the point keeps against its base (O(diff) counts): the changed rows per run, which sizes the base age.
+        own, removals, base_rows = (await session.execute(text(
+            "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = :s), "
+            "(SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id = :s), " + _BASE_ROWS),
+            {"s": str(snapshot_id), "base": str(base)})).one()
+        logger.info("chat_overlay_compacted snapshot=%s base=%s own=%s removals=%s base_rows=%s",
+                    snapshot_id, base, own, removals, base_rows)
     return dropped
 
 
