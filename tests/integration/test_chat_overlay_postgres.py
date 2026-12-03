@@ -398,3 +398,21 @@ async def test_overlay_of_a_base_with_a_stuck_capture_stays_exact(store):
     target = await store.new_scope()
     assert await link(store, target, base.snapshot_id, ["chat-a"])
     assert await effective(store, target.snapshot_id) == await expected_rows(store, target.snapshot_id)
+
+
+async def test_overlay_of_a_base_with_an_unresumed_capture_stays_exact(store, monkeypatch):
+    """CHAT_CAPTURE_RESUME: a suspended capture no turn resumed before the base ended (requeue cap, stale
+    sweep, terminal admit) keeps its staged rows; no published chat owns them, so they are not inherited."""
+    from dataclasses import replace
+    monkeypatch.setenv("CHAT_CAPTURE_RESUME", "true")
+    base = await store.new_scope()
+    await store.capture(items("chat-a"), scope=replace(base, chat_id="chat-a"))
+    lease = await store.begin(replace(base, chat_id="chat-s"))
+    await store.stage(lease, items("chat-s"))
+    async with store.factory.begin() as session:
+        attempt = await session.get(models.ChatCaptureAttempt, lease.attempt_id)
+        attempt.state, attempt.failure_reason = "SUPERSEDED", chat_catalogue.RESUMABLE
+    await settle(store, base.snapshot_id)
+    target = await store.new_scope()
+    assert await link(store, target, base.snapshot_id, ["chat-a"])
+    assert await effective(store, target.snapshot_id) == await expected_rows(store, target.snapshot_id)

@@ -1238,3 +1238,24 @@ async def test_chat_making_progress_outlives_the_idle_budget_within_one_turn(sto
     attempts, association, keys, inventory = await _published(store, scope)
     assert [a.state for a in attempts] == ['PUBLISHED']
     assert association.coverage_status == 'COMPLETE' and inventory.item_count == 300
+
+
+async def test_suspended_capture_skips_fast_paths_that_would_drop_it(store, source_adapter, resume_enabled, monkeypatch):
+    """A fast path begins its own capture (dropping the suspended one) and may then reject: the full read
+    would restart from page 1 every turn, so a big chat whose fast path keeps failing never finished."""
+    from shared import chat_capture
+    pager = _Pager(source_adapter.source)
+    fast = []
+
+    async def rejecting_fast_path(*, scope, session_factory, folder_path=None, **_):
+        fast.append(scope.chat_id)
+        lease = await chat_capture.run_catalogue_transaction(session_factory, lambda db: chat_capture.catalogue.begin_capture(
+            db, scope=scope, folder_path=folder_path, observation_hash_version=2))
+        return await chat_capture._reject(scope, session_factory, lease, "test_fast_path", {})
+    def install():
+        monkeypatch.setattr(chat_capture, 'reuse_unchanged_chat', rejecting_fast_path)
+        monkeypatch.setattr(chat_capture, 'reconcile_unchanged_chat', rejecting_fast_path)
+    await _deferred_then_resumed(store, source_adapter, pager, between=install)
+    boundary = datetime.fromisoformat(_created(149)[:19]).replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+    assert pager.calls[1][0] == boundary   # resumed from the cursor, not page 1
+    assert fast == []

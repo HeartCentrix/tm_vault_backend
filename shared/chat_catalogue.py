@@ -1024,10 +1024,12 @@ async def _overlay_unchanged(session, params, expected) -> bool:
     max_age = _env_float("CHAT_OVERLAY_MAX_AGE_DAYS", 7.0)
     if base is None or (target.created_at - base.created_at).total_seconds() > max_age * 86400:
         return False
-    # Every base row must be a published chat's (which publish checks): a base capture still ACTIVE may hold
-    # staged rows no association owns, which an overlay would inherit. Only a copy is exact then.
+    # Every base row must be a published chat's (which publish checks): a base capture still ACTIVE, or one
+    # suspended and never resumed (CHAT_CAPTURE_RESUME), may hold staged rows no association owns, which an
+    # overlay would inherit. Only a copy is exact then.
     if await session.scalar(text("SELECT EXISTS (SELECT 1 FROM chat_capture_attempts WHERE snapshot_id = :base "
-                                 "AND state = ANY(CAST(:active AS text[])))"), p) or await session.scalar(text(
+                                 "AND (state = ANY(CAST(:active AS text[])) OR (state = 'SUPERSEDED' "
+                                 "AND failure_reason = 'resumable')))"), p) or await session.scalar(text(
                                  "SELECT " + _OTHER_TYPES), p):
         return False
     nested = await session.begin_nested()
