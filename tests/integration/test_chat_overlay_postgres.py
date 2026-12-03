@@ -78,7 +78,7 @@ def small_tenant(monkeypatch):
     monkeypatch.delenv("CHAT_OVERLAY_ENABLED", raising=False)   # default on
 
 
-async def test_incremental_with_one_changed_chat_owns_only_that_chats_rows(store, source_adapter):
+async def test_incremental_with_one_changed_chat_owns_only_that_chats_rows(store, source_adapter, caplog):
     source = source_adapter.source
     chats(source, "chat-beta", "chat-gamma", "chat-delta")
     feed, rounds, checks = [], [], []
@@ -93,10 +93,12 @@ async def test_incremental_with_one_changed_chat_owns_only_that_chats_rows(store
     changed_only(source, "chat-beta")
     feed.append({"chat-beta"})
     second = await store.new_scope()
+    caplog.set_level("INFO")
     assert (await source_adapter.run(second))["outcome"] == "complete"
     async with store.factory() as session:
         snapshot = await session.get(models.Snapshot, second.snapshot_id)
     assert snapshot.overlay_base_id == first.snapshot_id
+    assert "chat_overlay_compacted" not in caplog.text   # CHAT_OVERLAY_DIFF_RULE off: no extra counts
     own = await own_rows(store, second.snapshot_id)
     # Only beta's edited message is owned; its two unchanged messages are inherited from the base.
     assert [chat for chat, *_ in own] == ["chat-beta"]
@@ -416,3 +418,294 @@ async def test_overlay_of_a_base_with_an_unresumed_capture_stays_exact(store, mo
     target = await store.new_scope()
     assert await link(store, target, base.snapshot_id, ["chat-a"])
     assert await effective(store, target.snapshot_id) == await expected_rows(store, target.snapshot_id)
+
+
+# ---- P2.1 CHAT_OVERLAY_DIFF_RULE: decide on the source's compacted diff; overlay on zero-link runs. ----
+
+async def overlay_base(store, snapshot_id):
+    async with store.factory() as session:
+        return (await session.get(models.Snapshot, snapshot_id)).overlay_base_id
+
+
+@pytest.fixture
+def diff_rule(monkeypatch):
+    monkeypatch.setenv("CHAT_OVERLAY_DIFF_RULE", "true")
+    monkeypatch.setenv("CHAT_OVERLAY_MAX_RATIO", "0.25")
+
+
+async def full_base(store, source_adapter, extra_beta=0):
+    """chat-alpha (1 row), chat-beta (3 + extra_beta rows), chat-gamma (3 rows), settled COMPLETED."""
+    from shared.chat_capture_graph import ChatGraphError  # noqa: F401
+    source = source_adapter.source
+    chats(source, "chat-beta", "chat-gamma")
+    source.messages["chat-beta"] += [{"id": f"chat-beta-x{i}", "body": {"content": f"x {i}"}, "attachments": []}
+                                     for i in range(extra_beta)]
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks, latest_at=OLD)
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+    return first, feed
+
+
+async def test_zero_link_run_builds_an_overlay_owning_only_changed_rows(store, source_adapter, diff_rule, caplog):
+    """No cursor (the feed failed): nothing bulk links, yet the run is still an overlay of the full base,
+    and after compaction it owns only the edited message (today: a full copy of every chat)."""
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+    first, feed = await full_base(store, source_adapter)
+    source.messages["chat-beta"][1]["body"] = {"content": "edited"}
+    changed_only(source, "chat-beta")
+    feed.append(ChatGraphError("gone", status_code=410))
+    second = await store.new_scope()
+    caplog.set_level("INFO")
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert await overlay_base(store, second.snapshot_id) == first.snapshot_id
+    assert "chat_overlay_compacted" in caplog.text and "own=1 removals=1 base_rows=7" in caplog.text
+    own = await own_rows(store, second.snapshot_id)
+    assert [chat for chat, *_ in own] == ["chat-beta"]                  # the edited message only
+    assert await removals(store, second.snapshot_id) == {key for _, key, _ in own}
+    assert await effective(store, second.snapshot_id) == await expected_rows(store, second.snapshot_id)
+
+
+async def test_one_edit_in_a_big_chat_keeps_the_overlay(store, source_adapter, diff_rule):
+    """chat-beta holds 60% of the rows; one edited message is 1 own row + 1 removal, under the 25% ratio.
+    Today the ratio counts the whole changed chat before compaction and writes a full copy."""
+    source = source_adapter.source
+    first, feed = await full_base(store, source_adapter, extra_beta=3)
+    source.messages["chat-beta"][1]["body"] = {"content": "edited"}
+    changed_only(source, "chat-beta")
+    feed.append({"chat-beta"})
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert await overlay_base(store, second.snapshot_id) == first.snapshot_id
+    own = await own_rows(store, second.snapshot_id)
+    assert [chat for chat, *_ in own] == ["chat-beta"]
+    assert await removals(store, second.snapshot_id) == {key for _, key, _ in own}
+    assert await effective(store, second.snapshot_id) == await expected_rows(store, second.snapshot_id)
+
+
+async def test_source_diff_over_the_ratio_rebases_the_next_run(store, source_adapter, diff_rule, caplog):
+    source = source_adapter.source
+    first, feed = await full_base(store, source_adapter, extra_beta=3)
+    for message in source.messages["chat-beta"][:3]:
+        message["body"] = {"content": "rewritten"}
+    changed_only(source, "chat-beta")
+    feed.append({"chat-beta"})
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert await overlay_base(store, second.snapshot_id) == first.snapshot_id   # decided on the base: diff 0
+    await settle(store, second.snapshot_id)
+    before = await effective(store, second.snapshot_id)
+
+    # second's compacted diff: 3 own + 3 removals > 0.25 x 10 rows, so the next point is a new full base.
+    source.messages["chat-gamma"][0]["body"] = {"content": "edited"}
+    changed_only(source, "chat-gamma")
+    feed.append({"chat-gamma"})
+    third = await store.new_scope()
+    caplog.set_level("INFO")
+    assert (await source_adapter.run(third))["outcome"] == "complete"
+    assert await overlay_base(store, third.snapshot_id) is None
+    assert "chat_overlay_diff_declined" in caplog.text
+    assert await effective(store, third.snapshot_id) == await expected_rows(store, third.snapshot_id)
+    assert await effective(store, second.snapshot_id) == before
+
+
+@pytest.mark.parametrize("dirt", ["legacy", "stray"])
+async def test_only_a_clean_catalogue_base_is_used(store, source_adapter, diff_rule, monkeypatch, caplog, dirt):
+    """A base not in catalogue format, or holding a row no association owns, would leak rows into the
+    overlay (nothing records their removal): such a run writes a full copy instead."""
+    monkeypatch.setenv("CHAT_OVERLAY_MAX_RATIO", "1")
+    source = source_adapter.source
+    first, feed = await full_base(store, source_adapter)
+    async with store.factory.begin() as session:
+        if dirt == "legacy":
+            await session.execute(text("UPDATE snapshots SET extra_data = (extra_data::jsonb - 'chat_inventory_format')::json "
+                                       "WHERE id = :s"), {"s": first.snapshot_id})
+        else:
+            await session.execute(text(
+                "INSERT INTO snapshot_items (id, snapshot_id, tenant_id, external_id, parent_external_id, item_type, name, "
+                "folder_path, content_hash, content_checksum, content_size, blob_path, encryption_key_id, backup_version, "
+                "metadata, is_deleted, backend_id, chat_version_id, created_at) "
+                "SELECT gen_random_uuid(), snapshot_id, tenant_id, 'stray', parent_external_id, item_type, name, folder_path, "
+                "content_hash, content_checksum, content_size, blob_path, encryption_key_id, backup_version, metadata, "
+                "is_deleted, backend_id, chat_version_id, created_at FROM snapshot_items WHERE snapshot_id = :s "
+                "AND metadata->>'chat_id' = 'chat-gamma' LIMIT 1"), {"s": first.snapshot_id})
+    source.messages["chat-beta"][1]["body"] = {"content": "edited"}
+    changed_only(source, "chat-beta")
+    feed.append({"chat-beta"})
+    second = await store.new_scope()
+    caplog.set_level("INFO")
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert await overlay_base(store, second.snapshot_id) is None
+    assert await effective(store, second.snapshot_id) == await expected_rows(store, second.snapshot_id)
+    if dirt == "stray":
+        assert "chat_overlay_base_mismatch" in caplog.text
+
+
+async def test_failed_chat_after_a_zero_link_overlay_is_absent(store, source_adapter, diff_rule):
+    """The overlay is built before any chat is read: a chat whose capture then fails stays removed
+    (its base rows hidden, its staged rows dropped), exactly as in a full copy."""
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+    first, feed = await full_base(store, source_adapter)
+    changed_only(source, "chat-beta")
+    original = source.iter_message_pages
+
+    async def denied(chat_id):
+        if chat_id == "chat-beta":
+            yield [{"id": "chat-beta-m0", "body": {"content": "partial page"}, "attachments": []}]
+            raise ChatGraphError("Graph capture metadata failed with HTTP 403", status_code=403)
+        async for page in original(chat_id):
+            yield page
+    source.iter_message_pages = denied
+    feed.append(ChatGraphError("gone", status_code=410))
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "partial"
+    assert await overlay_base(store, second.snapshot_id) == first.snapshot_id
+    expected = await expected_rows(store, second.snapshot_id)
+    assert not {key for key, _ in expected if key.startswith("chat-beta")}
+    assert await effective(store, second.snapshot_id) == expected
+
+
+async def test_full_backup_stays_a_full_copy(store, source_adapter, diff_rule):
+    from shared.chat_capture_graph import ChatGraphError
+    first, feed = await full_base(store, source_adapter)
+    changed_only(source_adapter.source)
+    feed.append(ChatGraphError("gone", status_code=410))
+    second = await store.new_scope()
+    assert (await source_adapter.run(second, full_backup=True))["outcome"] == "complete"
+    assert await overlay_base(store, second.snapshot_id) is None
+
+
+@pytest.mark.parametrize("case", ["kill_switch", "resumed_turn"])
+async def test_zero_link_overlay_is_a_no_op(store, source_adapter, diff_rule, monkeypatch, case):
+    """CHAT_OVERLAY_ENABLED=false keeps the full copy; a resumed turn of an overlay leaves it as it is."""
+    from shared.chat_capture_graph import ChatGraphError
+    first, feed = await full_base(store, source_adapter)
+    changed_only(source_adapter.source)
+    if case == "kill_switch":
+        monkeypatch.setenv("CHAT_OVERLAY_ENABLED", "false")
+    feed.append(ChatGraphError("gone", status_code=410))
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    if case == "kill_switch":
+        assert await overlay_base(store, second.snapshot_id) is None
+    else:
+        before = (await own_rows(store, second.snapshot_id), await removals(store, second.snapshot_id))
+        assert await overlay_base(store, second.snapshot_id) == first.snapshot_id
+        assert (await source_adapter.run(second))["outcome"] == "complete"   # a resumed turn of the same snapshot
+        assert await overlay_base(store, second.snapshot_id) == first.snapshot_id
+        assert (await own_rows(store, second.snapshot_id), await removals(store, second.snapshot_id)) == before
+    assert await effective(store, second.snapshot_id) == await expected_rows(store, second.snapshot_id)
+
+
+# ---- Oracle: CHAT_OVERLAY_DIFF_RULE + CHAT_DELTA_PROMOTE_ON_PARTIAL off vs on over ten runs. ----
+
+async def mark(store, snapshot_id, status):
+    async with store.factory.begin() as session:
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == snapshot_id).values(status=status))
+
+
+async def point_content(store, snapshot_id):
+    """(chat, message id, body) of every effective message, and the chats the point publishes."""
+    async with store.factory() as session:
+        rows = (await session.execute(text(
+            "SELECT e.metadata->>'chat_id', v.graph_id, (v.payload::jsonb)->'body'->>'content' "
+            "FROM snapshot_items_effective(:s) e JOIN chat_item_versions v ON v.id = e.chat_version_id "
+            "WHERE e.item_type = 'TEAMS_CHAT_MESSAGE'"), {"s": snapshot_id})).all()
+        published = set(await session.scalars(text(
+            "SELECT chat_id FROM snapshot_chat_inventories WHERE snapshot_id = "
+            "(SELECT COALESCE(reuse_chain_root_id, id) FROM snapshots WHERE id = :s)"), {"s": snapshot_id}))
+    return sorted(tuple(r) for r in rows), published
+
+
+@pytest.mark.parametrize("flag", ["false", "true"])
+async def test_ten_runs_hold_the_source_state_with_and_without_the_p2_flags(store, source_adapter, monkeypatch, flag):
+    """Every point's messages equal the source's for its published chats, and earlier points never
+    change: zero-link runs, a chat leaving, a hard delete, a PARTIAL run, every chat changed, no change,
+    a new chat. Same answers with the P2 flags off and on."""
+    from shared.chat_capture_graph import ChatGraphError
+    from shared.chat_catalogue_entry import _graph_time
+    monkeypatch.setenv("CHAT_OVERLAY_DIFF_RULE", flag)
+    monkeypatch.setenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", flag)
+    monkeypatch.setenv("CHAT_OVERLAY_MAX_RATIO", "0.25")
+    source = source_adapter.source
+    names = ("chat-beta", "chat-gamma", "chat-delta", "chat-eps")
+    chats(source, *names)
+    for name in names:
+        source.messages[name] += [{"id": f"{name}-x{i}", "body": {"content": f"x{i}"}, "attachments": []} for i in range(5)]
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks, latest_at=OLD)
+    original = source.iter_message_pages
+    touched = {}
+
+    def now():
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    async def latest(chat_id):   # the chat's newest change, hard deletes included
+        times = [_graph_time(m["lastModifiedDateTime"]) for m in source.messages.get(chat_id, [])
+                 if m.get("lastModifiedDateTime")]
+        return max([OLD, *times, *([touched[chat_id]] if chat_id in touched else [])])
+    source.latest_message_change = latest
+
+    def edit(chat, i, body):
+        source.messages[chat][i]["body"] = {"content": body}
+        source.messages[chat][i]["lastModifiedDateTime"] = now()
+
+    history = []
+
+    async def run(outcome, status=models.SnapshotStatus.COMPLETED, scope=None):
+        scope = scope or await store.new_scope()
+        assert (await source_adapter.run(scope))["outcome"] == outcome, len(history)
+        await mark(store, scope.snapshot_id, status)
+        rows, published = await point_content(store, scope.snapshot_id)
+        assert rows == sorted((c, m["id"], m["body"]["content"]) for c in published for m in source.messages[c]), len(history)
+        async with store.factory() as session:
+            root = await session.scalar(text("SELECT COALESCE(reuse_chain_root_id, id) FROM snapshots WHERE id = :s"),
+                                        {"s": scope.snapshot_id})
+        assert await effective(store, scope.snapshot_id) == await expected_rows(store, root)
+        for earlier, before in history:
+            assert (await point_content(store, earlier))[0] == before
+        history.append((scope.snapshot_id, rows))
+
+    await run("complete", scope=await legacy_scope(store))                                      # 0 base
+    edit("chat-beta", 1, "e1")
+    feed.append(ChatGraphError("gone", status_code=410))
+    await run("complete")                                                                       # 1 zero-link
+    source.messages["chat-gamma"].append({"id": "g-new", "body": {"content": "n"}, "attachments": [],
+                                          "lastModifiedDateTime": now()})
+    feed.append({"chat-gamma"})
+    await run("complete")                                                                       # 2 cursor
+    source.chats = [c for c in source.chats if c["id"] != "chat-delta"]
+    del source.messages["chat-beta"][2]
+    touched["chat-beta"] = datetime.now(timezone.utc)
+    feed.append(ChatGraphError("gone", status_code=410))
+    await run("complete")                                                       # 3 chat left + hard delete
+
+    async def denied(chat_id):
+        if chat_id == "chat-gamma":
+            raise ChatGraphError("Graph capture metadata failed with HTTP 403", status_code=403)
+        async for page in original(chat_id):
+            yield page
+    source.iter_message_pages = denied
+    edit("chat-gamma", 0, "gx")
+    feed.append({"chat-gamma"})
+    await run("partial", models.SnapshotStatus.PARTIAL)                                         # 4 PARTIAL
+    source.iter_message_pages = original
+    edit("chat-alpha", 0, "a2")
+    feed.append({"chat-alpha"})
+    await run("complete")                                                                       # 5 after PARTIAL
+    for name in ("chat-alpha", "chat-beta", "chat-gamma", "chat-eps"):
+        edit(name, 0, f"all-{name}")
+    feed.append({"chat-alpha", "chat-beta", "chat-gamma", "chat-eps"})
+    await run("complete")                                                                       # 6 every chat changed
+    feed.append(set())
+    await run("complete")                                                                       # 7 no change
+    source.chats.append({"id": "chat-new", "topic": "new"})
+    source.messages["chat-new"] = [{"id": "nn", "body": {"content": "nn"}, "attachments": []}]
+    feed.append({"chat-new"})
+    await run("complete")                                                                       # 8 new chat
+    edit("chat-eps", 3, "late")
+    feed.append(ChatGraphError("gone", status_code=410))
+    await run("complete")                                                                       # 9 zero-link again

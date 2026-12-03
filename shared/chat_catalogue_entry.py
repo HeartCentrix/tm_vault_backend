@@ -14,7 +14,8 @@ from sqlalchemy import Text, any_, bindparam, cast, func, or_, select, text
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
 from shared.chat_catalogue import (_ACTIVE, RESUMABLE, ChatCatalogueConflict, ChatCatalogueIntegrityError,
-    ChatCatalogueWorkLeaseMoved, compact_chat_overlay, drop_unresumed_captures, resume_enabled)
+    ChatCatalogueWorkLeaseMoved, _overlay_unchanged, chat_overlay_diff_rule, chat_overlay_enabled,
+    compact_chat_overlay, drop_unresumed_captures, resume_enabled)
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
@@ -808,6 +809,21 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                                 lambda session: refresh_catalogue_progress(session, chat_scope(next(iter(linked))), sweep=True))
                         except Exception as exc:
                             logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
+            if partition_id is None and allowed is None and not full_backup and chat_overlay_enabled() \
+                    and chat_overlay_diff_rule():
+                # Nothing linked (no cursor, every chat changed or due) still makes an overlay, not a full copy:
+                # every base row is removed now, each chat captured below re-adds its rows, and compaction at
+                # finish turns the identical ones back into inherited rows. No-op when the bulk link built it,
+                # on a resumed turn, for a pointer, or when the rule declines. full_backup is the re-base lever.
+                async def overlay_nothing_linked(session):
+                    from shared.snapshot_reuse import items_snapshot_id
+                    snapshot = await lock_chat_catalogue_snapshot(session, snapshot_id=snapshot_id,
+                        snapshot_lease_token=snapshot_lease_token, job_lease_token=job_lease_token)
+                    prior = since_snapshot or await _prior_snapshot_id(session, snapshot)
+                    if prior is not None:
+                        await _overlay_unchanged(session, {"snapshot": snapshot_id, "chats": [], "inventories": [],
+                            "folders": [], "source": await items_snapshot_id(session, prior)}, 0)
+                await run_catalogue_transaction(session_factory, overlay_nothing_linked)
             lap("link")
             settled, left = set(), published & set(keys)
             if left:
@@ -954,8 +970,13 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         complete = not errors and completed == planned
         if partition_id is None and allowed is None and _delta_enabled():
             pending = ((await session.get(Resource, resource_id)).extra_data or {}).get("chat_delta_pending") or {}
+            # CHAT_DELTA_PROMOTE_ON_PARTIAL (off by default): a PARTIAL run keeps the cursor too. Its readers (bulk
+            # link, changed-only) use only chats with a COMPLETE publication in it; a chat that failed takes the
+            # per-chat path, as every chat does today after a PARTIAL run. A FAILED run (nothing published) drops it.
+            promote = complete or (known > 0 and os.getenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "false").strip().lower()
+                                   in ("1", "true", "yes", "on"))
             cursor = ({"link": pending["link"], "snapshot_id": str(snapshot_id), "principal": pending["principal"],
-                       "scope": pending["scope"]} if complete and pending.get("snapshot_id") == str(snapshot_id)
+                       "scope": pending["scope"]} if promote and pending.get("snapshot_id") == str(snapshot_id)
                       and pending.get("link") else None)
             await _merge_resource_metadata(session, resource_id, {"chat_delta_cursor": cursor} if cursor else {},
                                            drop=("chat_delta_pending", "chat_delta_cursor"))

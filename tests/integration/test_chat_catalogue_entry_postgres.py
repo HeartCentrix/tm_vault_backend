@@ -938,3 +938,60 @@ async def test_delta_run_skips_known_hosted_elsewhere_chats_and_already_linked_c
     monkeypatch.setattr(chat_catalogue_entry, "_published_chat", counted)
     assert (await source_adapter.run(second))["outcome"] == "complete"   # a resumed turn of the same snapshot
     assert walked == [] and checks.count("external-meeting") == 1
+
+
+async def test_partial_run_keeps_the_delta_cursor_with_promote_on_partial(store, source_adapter, monkeypatch):
+    """CHAT_DELTA_PROMOTE_ON_PARTIAL: after a PARTIAL run the next run still links from it. The chat that
+    failed has no COMPLETE publication there, so it is not linked: it is read again and its message kept."""
+    from shared.chat_capture_graph import ChatGraphError
+    monkeypatch.setenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "true")
+    source = source_adapter.source
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks, latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    source.chats.append({"id": "chat-denied", "topic": "Ours"})
+    source.messages["chat-denied"] = [{"id": "message-denied", "body": {"content": "d"}, "attachments": []}]
+    original = source.iter_message_pages
+    async def denied(chat_id):
+        if chat_id == "chat-denied":
+            raise ChatGraphError("Graph capture metadata failed with HTTP 403", status_code=403)
+        async for page in original(chat_id):
+            yield page
+    source.iter_message_pages = denied
+    feed.append(set())
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "partial"
+    assert await delta_cursor(store, first.resource_id) == {"link": "link-2", "snapshot_id": str(second.snapshot_id),
+        "principal": source.principal_id, "scope": source.permission_scope_hash}
+
+    source.iter_message_pages = original
+    feed.append(set())
+    third = await store.new_scope()
+    assert (await source_adapter.run(third))["outcome"] == "complete"
+    assert rounds[-1] == "link-2"
+    async with store.factory() as session:
+        history = dict((await session.execute(select(models.ChatCaptureAttempt.chat_id, models.ChatCaptureAttempt.evidence_history)
+            .where(models.ChatCaptureAttempt.snapshot_id == third.snapshot_id,
+                   models.ChatCaptureAttempt.state == "PUBLISHED"))).all())
+    assert {h.get("delta_unchanged_since_snapshot") for h in history["chat-alpha"]} >= {str(second.snapshot_id)}
+    assert "delta_unchanged_since_snapshot" not in str(history["chat-denied"])
+    links, rows = await chat_state(store, third.snapshot_id)
+    assert {chat for chat, _ in links} == {"chat-alpha", "chat-denied"} and len(rows) == 2
+
+
+async def test_failed_run_drops_the_delta_cursor_even_with_promote_on_partial(store, source_adapter, monkeypatch):
+    from shared.chat_capture_graph import ChatGraphError
+    monkeypatch.setenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "true")
+    source = source_adapter.source
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks)
+    first = await legacy_scope(store)
+    await source_adapter.run(first)
+    async def denied(chat_id):
+        raise ChatGraphError("Graph capture metadata failed with HTTP 403", status_code=403)
+        yield []
+    source.iter_message_pages = denied
+    feed.append(set())
+    assert (await source_adapter.run(await store.new_scope()))["outcome"] == "failed"
+    assert await delta_cursor(store, first.resource_id) is None
