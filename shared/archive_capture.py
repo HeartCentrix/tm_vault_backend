@@ -1055,17 +1055,19 @@ async def prune_settled_census(factory, *, hours, batch=5000, deadline=None, ski
     extra_data.archive_capture.failed_folders. Legal hold, retention, restore and the UI read
     snapshot_items, never the census.
 
-    A run that errors is added to `skip` (pass one set per tick) and the walk moves past it, so one
-    bad run cannot stall every later run; the scheduler's next tick retries it."""
+    A run that errors is added to `skip` and the walk moves past it, so one bad run cannot stall
+    every later run. Pass the same set every tick: a walk that finds no run left empties it, so the
+    tick after a full pass retries the runs that failed."""
     from shared.copy_workflow import pending_copy_sql
     from shared.db_retry import first_db_sqlstate
     settled = _SETTLED.format(pending=pending_copy_sql(snapshot_expr='s.id'))
     skip = set() if skip is None else skip
-    while len(skip) < 10:   # ponytail: bounded skips per tick; past that the tick ends and the next retries
+    for _ in range(10):   # ponytail: bounded failures per call; past that the tick ends and the next moves on
         p = {'hours': hours, 'batch': batch, 'gen': UUID(int=0), 'after': '', 'skip': list(skip)}
         async with factory.begin() as db:
             p['sid'] = await db.scalar(text(_SETTLED_RUN.format(settled=settled)), p)
         if p['sid'] is None:
+            skip.clear()
             return 0
         try:
             return await _prune_run(factory, p, settled, deadline)

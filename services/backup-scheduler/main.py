@@ -4484,6 +4484,10 @@ def _not_skipped_concurrent():
     ).notin_(("true", "t", "1"))
 
 
+# Census runs whose prune failed; kept across ticks so they cannot stall later runs (prune_settled_census).
+_ARCHIVE_PRUNE_SKIP: set = set()
+
+
 async def run_archive_census_prune():
     """Delete archive census of captures settled ARCHIVE_CENSUS_KEEP_HOURS ago (0 or less disables).
 
@@ -4495,10 +4499,10 @@ async def run_archive_census_prune():
     hours = int(os.getenv("ARCHIVE_CENSUS_KEEP_HOURS", "24"))
     if hours <= 0:
         return
-    deadline, deleted, skipped = time.monotonic() + 60, 0, set()
+    deadline, deleted = time.monotonic() + 60, 0
     try:
         while time.monotonic() < deadline and (count := await prune_settled_census(
-                async_session_factory, hours=hours, deadline=deadline, skip=skipped)):
+                async_session_factory, hours=hours, deadline=deadline, skip=_ARCHIVE_PRUNE_SKIP)):
             deleted += count
     except Exception as exc:
         print(f"[ARCHIVE_CENSUS_PRUNE] deferred: {type(exc).__name__}")

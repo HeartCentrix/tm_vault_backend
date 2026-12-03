@@ -564,6 +564,34 @@ async def test_census_prune_skips_a_failing_run_instead_of_stalling(store, monke
     assert await _census_runs(store) & {l.fence.snapshot_id for l in runs} == {runs[0].fence.snapshot_id}
 
 
+async def test_census_prune_skips_persist_across_ticks(store, monkeypatch):
+    """Eleven always-failing runs ahead of a good one: with the scheduler's skip set kept across
+    ticks the good run is pruned on the next tick; the failing ones are retried after a full pass."""
+    from shared import archive_capture
+    runs = sorted([await _settle(store, await _partial_prior(store), models.SnapshotStatus.PARTIAL) for _ in range(12)],
+                  key=lambda l: str(l.fence.snapshot_id))
+    bad = {l.fence.snapshot_id for l in runs[:11]}
+    real = ArchiveCapture._failed_folders
+
+    async def failing(db, sid, generation):
+        if sid in bad:
+            raise RuntimeError('boom')
+        return await real(db, sid, generation)
+    monkeypatch.setattr(archive_capture.ArchiveCapture, '_failed_folders', staticmethod(failing))
+    skip = set()
+
+    async def tick():
+        while await archive_capture.prune_settled_census(store.factory, hours=24, batch=1, skip=skip):
+            pass
+    for _ in range(2):
+        await tick()
+    assert await _census_runs(store) & {l.fence.snapshot_id for l in runs} == bad
+    monkeypatch.setattr(archive_capture.ArchiveCapture, '_failed_folders', staticmethod(real))
+    for _ in range(3):
+        await tick()
+    assert not await _census_runs(store) & bad
+
+
 async def test_census_prune_reads_only_the_settled_run_not_the_table(store):
     """Plans, not timings: the walk and each batch go through snapshot_id-led indexes, so a batch
     costs the same with 4x more census in the table (other runs' rows are never read)."""
