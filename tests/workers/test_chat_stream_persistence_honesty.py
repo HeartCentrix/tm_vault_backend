@@ -90,7 +90,11 @@ async def test_after_unusable_attempt_chat_is_read_from_last_good_snapshot(drain
     (10:00) is not after it, so the chat used to be skipped and its messages never reached a
     restore point. With the gap, the chat is read again from the last good snapshot's start."""
     namespace, checkpoint, _, page_calls = streaming_drain(drain_code, cursor="2026-11-02T10:00:00Z")
-    namespace.update({"_chat_gap": True, "_chat_gap_since": "2026-11-01T08:55:00.000Z"})
+    namespace.update({"_chat_gap": True, "_chat_gap_since": "2026-11-01T08:55:00.000Z",
+                      "_load_chat_thread_messages_for_pointer": AsyncMock(return_value=[]),
+                      "_build_chat_pointer_rows": lambda cid, rows, full_messages: ([], 0),
+                      "_persist_chat_snapshot_items": AsyncMock(), "_chat_att_copy": {"failed": 0},
+                      "_copy_chat_attachment_rows_to_snapshot": AsyncMock(return_value=0)})
     await namespace["_drain_one_chat"]("chat")
     assert len(page_calls) == 1
     url, kwargs = page_calls[0]

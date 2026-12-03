@@ -10492,7 +10492,12 @@ class BackupWorker:
                         )
                     )
                     # TM finding G: after an unusable attempt, read every chat
-                    # from the last usable snapshot's start, not the shared cursor.
+                    # from the last usable snapshot's start, not the shared cursor,
+                    # and give every chat its whole stored inventory (no sparse
+                    # skip), so what the failed run read is in this snapshot even
+                    # when the claim is lost or the re-read fails.
+                    # ponytail: O(chat set) pointer write on gap runs of the
+                    # legacy (fallback) writer only; normal runs stay sparse.
                     _chat_gap, _chat_gap_since = (
                         await self._chat_resource_gap_since(resource.id, snapshot.id)
                         if snapshot is not None else (False, None)
@@ -10668,6 +10673,10 @@ class BackupWorker:
                     # CHAT_ATTACHMENT / CHAT_HOSTED_CONTENT rows are missing
                     # — folded into the honesty verdict at the gate below.
                     _chat_att_copy = {"failed": 0}
+                    # Gap runs (TM finding G): failed re-reads whose stored
+                    # inventory still landed in this snapshot ("failed" in
+                    # _chat_outcomes). See the gap stamp at the gate below.
+                    _chat_gap_stored_only = {"n": 0}
 
                     # Multi-app sharding: spread chat drains across all
                     # healthy app registrations so 145 chats use 12 RPS
@@ -11362,7 +11371,7 @@ class BackupWorker:
                             # pointer rows for THIS snapshot only.
                             _pointer_ok = True
                             if not self._chat_sparse_skip_writes(
-                                settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap,
+                                settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap and not _chat_gap,
                             ):
                                 try:
                                     # Bounded for the same reason as the
@@ -11620,7 +11629,7 @@ class BackupWorker:
                                 # connections at a time for bookkeeping.
                                 _pointer_ok = True
                                 if not self._chat_sparse_skip_writes(
-                                    settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap,
+                                    settings.CHAT_SPARSE_INCREMENTAL_ENABLED, _chat_has_prior_snap and not _chat_gap,
                                 ):
                                     try:
                                         # Retried on transient DB faults for the
@@ -12273,6 +12282,43 @@ class BackupWorker:
                                 f"checkpoint failed: {_ck_err}"
                             )
 
+                        # Gap run (TM finding G): what this read returned is not the
+                        # chat's whole inventory, and nothing if the re-read failed.
+                        _inventory_ok = True
+                        if _chat_gap:
+                            try:
+                                async with _chat_pointer_db_gate():
+                                    _pts = await _db_retry(lambda: _load_chat_thread_messages_for_pointer(thread_id=thread_id), label="chat_pointer_source")
+                                    _r, _b = _build_chat_pointer_rows(cid, _pts, full_messages=False)
+                                    await _persist_chat_snapshot_items(_r)
+                                _persisted_total += len(_r)
+                                _persisted_bytes += _b
+                            except Exception as _ge:
+                                _inventory_ok = False
+                                print(
+                                    f"[{self.worker_id}] [USER_CHATS] "
+                                    f"chat {cid[:8]} gap-run stored inventory "
+                                    f"write failed: {type(_ge).__name__}: {_ge} "
+                                    f"(counted as a FAILED drain)"
+                                )
+                            try:
+                                _att_copied = await _copy_chat_attachment_rows_to_snapshot(
+                                    tenant_id=str(tenant.id),
+                                    target_snapshot_id=str(snapshot.id),
+                                    chat_id=cid,
+                                )
+                                if isinstance(_att_copied, int) and _att_copied:
+                                    _persisted_total += _att_copied
+                            except Exception as _ae:
+                                _chat_att_copy["failed"] += 1
+                                print(
+                                    f"[{self.worker_id}] [USER_CHATS] "
+                                    f"chat {cid[:8]} att-copy on gap run "
+                                    f"failed: {type(_ae).__name__}: {_ae} "
+                                    f"(attachment rows missing from "
+                                    f"this snapshot)"
+                                )
+
                         # Fire hostedContent fetch for this chat's msgs
                         # as a background task — runs in parallel with
                         # remaining drains. No-op when flag is off.
@@ -12322,10 +12368,12 @@ class BackupWorker:
                             # stores {} rather than leaving the old
                             # JSON behind.
                             new_failures[cid] = {}
-                        if drain_succeeded:
+                        if drain_succeeded and _inventory_ok:
                             _chat_outcomes["ok"] += 1
                         else:
                             _chat_outcomes["failed"] += 1
+                            if _chat_gap and _inventory_ok:
+                                _chat_gap_stored_only["n"] += 1
                         # Return None as the new cursor when the drain
                         # failed so the end-of-drain merge does not write
                         # new_tokens[cid]; existing saved_cursor stays
@@ -12492,6 +12540,22 @@ class BackupWorker:
                             _chat_att_copy["failed"],
                         )
                     )
+                    # TM finding G: a gap run is a usable restore point only
+                    # once every planned chat's stored inventory is in it. A
+                    # failed write, a dead coroutine or a chat the timeout
+                    # never ran keeps the next run a gap run.
+                    # ponytail: fail closed; a chat that misses every gap run
+                    # keeps the resource in gap mode (re-read window grows),
+                    # add a per-chat gap record if that shows up.
+                    if _chat_gap and (
+                        _chat_outcomes["ok"] + _chat_gap_stored_only["n"]
+                        + _chat_outcomes["suppressed"] < len(chat_ids_to_drain)
+                        or _chat_att_copy["failed"]
+                    ):
+                        if not await self._patch_snapshot_extra_data(
+                            snapshot.id, {"chat_carry_forward_failed": True},
+                        ):
+                            raise RuntimeError("incomplete chat gap run not recorded")
                     if _chat_honesty_status is SnapshotStatus.FAILED:
                         # EnumerationFailed routes to _backup_one, which
                         # marks the snapshot FAILED with failure_reason in
@@ -33810,7 +33874,10 @@ class BackupWorker:
         usable carry-forward source (failed, abandoned IN_PROGRESS, cancelled, or a failed
         required copy) — the shared chat cursors may then have moved past messages no
         usable snapshot holds. ``since`` is the newest usable snapshot's start minus 5 min
-        (Graph/DB clock skew) as a cursor string, or None when there is no usable snapshot."""
+        (Graph/DB clock skew) as a cursor string, or None when there is no usable snapshot.
+        A gap is recorded on ``snapshot_id`` (chat_gap_run): such a run is usable only once
+        every chat partition COMPLETED, since a shard that never finished never wrote its
+        chats' stored inventory (a shard's own shortfall stamps chat_carry_forward_failed)."""
         async with async_session_factory() as session:
             row = (await session.execute(text("""
                 WITH attempts AS (
@@ -33819,6 +33886,10 @@ class BackupWorker:
                            AND extra_data->>'cancelled_at' IS NULL
                            AND COALESCE(extra_data->>'copy_required_failed','false') <> 'true'
                            AND COALESCE(extra_data->>'chat_carry_forward_failed','false') <> 'true'
+                           AND NOT (COALESCE(extra_data->>'chat_gap_run','false') = 'true'
+                                    AND EXISTS (SELECT 1 FROM snapshot_partitions p
+                                                 WHERE p.snapshot_id = snapshots.id
+                                                   AND p.status <> 'COMPLETED'))
                            AS usable
                       FROM snapshots
                      WHERE resource_id = :rid AND id <> :sid
@@ -33830,6 +33901,8 @@ class BackupWorker:
             """), {"rid": str(resource_id), "sid": str(snapshot_id)})).one()
         if row.latest_usable is None or row.latest_usable:
             return False, None
+        if not await self._patch_snapshot_extra_data(snapshot_id, {"chat_gap_run": True}):
+            raise RuntimeError(f"chat gap run {snapshot_id} not recorded")
         if row.since is None:
             return True, None
         since = row.since.replace(tzinfo=None) - timedelta(minutes=5)
