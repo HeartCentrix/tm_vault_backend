@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import logging
 import os
@@ -101,15 +102,24 @@ async def _s3_create_only(client, operation, *, overwrite, **kwargs):
     if meta is None or 'IfNoneMatch' in meta.service_model.operation_model(name).input_shape.members:
         return await method(IfNoneMatch='*', **kwargs)
     event = 'before-call.s3.' + name
-    def conditional(params, **_):
-        params['headers']['If-None-Match'] = '*'
-    # A client belongs to this upload. Register only its final write, before
-    # SigV4 signing, then remove the hook even when the service rejects it.
-    meta.events.register_first(event, conditional)
+    # The client is shared by concurrent calls (one per loop and endpoint), so the hook stays
+    # registered once per client and adds the header only inside this call's own context: a
+    # concurrent overwrite on the same client, in another task, never sees it. Botocore's
+    # retries of this write run in the same context and keep it. Runs before SigV4 signing.
+    meta.events.register_first(event, _create_only_header, unique_id='tmv-create-only-' + name)
+    token = _CREATE_ONLY_EVENT.set(event)
     try:
         return await method(**kwargs)
     finally:
-        meta.events.unregister(event, conditional)
+        _CREATE_ONLY_EVENT.reset(token)
+
+
+_CREATE_ONLY_EVENT: contextvars.ContextVar = contextvars.ContextVar('s3_create_only_event', default=None)
+
+
+def _create_only_header(params, event_name=None, **_):
+    if event_name is not None and _CREATE_ONLY_EVENT.get() == event_name:
+        params['headers']['If-None-Match'] = '*'
 
 
 # event loop -> {(endpoint, credentials, region, tls): (client, its context manager)}
@@ -606,9 +616,19 @@ class SeaweedStore:
         try:
             async with self._client_ctx() as s3:
                 obj = await s3.get_object(Bucket=bucket, Key=key)
+                body = obj["Body"]
+                try:
+                    data = await body.read()
+                except BaseException:
+                    # Cut off (e.g. the Recovery open's timeout): close the response so the
+                    # shared client's connection pool gets the slot back.
+                    close = getattr(body, "close", None)
+                    if close:
+                        close()
+                    raise
                 # Auto-decrypt TMVE-framed blobs (key_id in the envelope
                 # resolves the DEK); legacy plaintext passes through unchanged.
-                return await _crypto_runtime.maybe_decrypt(await obj["Body"].read())
+                return await _crypto_runtime.maybe_decrypt(data)
         except ClientError as e:
             if e.response["Error"]["Code"] in ("NoSuchKey", "404", "NoSuchBucket"):
                 return None

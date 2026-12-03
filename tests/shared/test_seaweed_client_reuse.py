@@ -52,3 +52,40 @@ async def test_shard_clones_share_one_session_and_one_open_client(monkeypatch):
         assert await shard.download("backup-email-x", f"{resource}/msg") == b"payload"
         assert await shard.download("backup-email-x", f"{resource}/msg2") == b"payload"
     assert counts == {"sessions": 1, "opened": 1, "closed": 0}
+
+
+async def test_a_read_cut_off_by_the_open_timeout_releases_its_response(monkeypatch):
+    """The Recovery open stops a slow body read after 5 s; the response must be closed so the
+    shared client's connection pool does not keep a slot per abandoned read."""
+    import asyncio
+    import pytest
+    import shared.storage.seaweedfs as seaweed
+
+    class _SlowBody:
+        closed = False
+
+        async def read(self):
+            await asyncio.sleep(30)
+
+        def close(self):
+            _SlowBody.closed = True
+
+    class _SlowClient:
+        async def get_object(self, Bucket, Key):
+            return {"Body": _SlowBody()}
+
+    class _SlowSession:
+        def client(self, *args, **kwargs):
+            class Ctx:
+                async def __aenter__(self):
+                    return _SlowClient()
+
+                async def __aexit__(self, *exc):
+                    pass
+            return Ctx()
+
+    monkeypatch.setattr(seaweed.aioboto3, "Session", _SlowSession)
+    store = SeaweedStore("b", "n", "https://slow-read.invalid", "ak", "sk", ["bucket"])
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(store.download("backup-email-x", "slow/msg"), 0.05)
+    assert _SlowBody.closed
