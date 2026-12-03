@@ -155,3 +155,36 @@ async def test_partial_batch_and_job_rows_in_the_activity_list_say_why(store, mo
     batch_rows, job_rows = await rows("batch"), await rows("job")
     assert batch_rows[str(batch_id)].endswith("· Mail — Han Kim: MS 500 on 4 folders"), batch_rows
     assert job_rows[str(single_id)] == "Completed · Mail — Han Kim: MS 500 on 4 folders", job_rows
+
+
+async def test_batch_activity_lists_restore_and_export_jobs(store, monkeypatch):
+    """Azure 32-user rehearsal: the default (batch) feed hid a COMPLETED restore
+    that group=job showed, so the UI's Restore filter had zero rows."""
+    scope = await store.new_scope()
+    restore_id, export_id, bulk_id = uuid4(), uuid4(), uuid4()
+    async with store.factory.begin() as session:
+        tenant_id = await session.scalar(text("SELECT tenant_id FROM resources WHERE id=:id"), {"id": scope.resource_id})
+        name = await session.scalar(text("SELECT display_name FROM resources WHERE id=:id"), {"id": scope.resource_id})
+        session.add(models.Job(id=restore_id, type=models.JobType.RESTORE, tenant_id=tenant_id,
+                               resource_id=scope.resource_id, status=models.JobStatus.COMPLETED, spec={}))
+        session.add(models.Job(id=export_id, type=models.JobType.EXPORT, tenant_id=tenant_id,
+                               resource_id=scope.resource_id, status=models.JobStatus.PARTIAL, spec={}))
+        session.add(models.Job(id=bulk_id, type=models.JobType.RESTORE, tenant_id=tenant_id,
+                               resource_id=None, status=models.JobStatus.RUNNING, spec={}))
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+    monkeypatch.setattr(_as.settings, "BATCH_ROW_REDESIGN_ENABLED", True)  # production default
+
+    async def rows(operation, status=None):
+        body = await _as.list_activities(tenantId=str(tenant_id), serviceType=None, start_date=None, end_date=None,
+                                         operation=operation, status=status, page=1, size=50, group="batch")
+        assert body["total"] == len(body["items"])
+        return {item["id"]: (item["operation"], item["status"], item["object"]) for item in body["items"]}
+
+    everything = await rows(None)
+    assert everything[str(restore_id)] == ("RESTORE", "Done", name or "Bulk Operation")
+    assert everything[str(export_id)][:2] == ("EXPORT", "Partial")
+    assert everything[str(bulk_id)] == ("RESTORE", "In Progress", "Bulk Operation")
+    assert set(await rows("RESTORE")) == {str(restore_id), str(bulk_id)}
+    assert set(await rows("restore", "Done")) == {str(restore_id)}
+    assert set(await rows("EXPORT")) == {str(export_id)}
+    assert not {str(restore_id), str(export_id)} & set(await rows("BACKUP"))

@@ -76,11 +76,11 @@ def test_warning_messages_preserve_saved_evidence_and_zero_counts(audit, details
 
 
 @pytest.mark.parametrize("operation,status,sources", [
-    (None, None, ["batch", "warning", "discovery"]),
+    (None, None, ["batch", "warning", "discovery", "jobs"]),
     ("backup", "Warning", ["warning"]),
     ("discovery", None, ["discovery"]),
-    (None, "Done", ["batch", "discovery"]),
-    ("RESTORE", None, []),
+    (None, "Done", ["batch", "discovery", "jobs"]),
+    ("RESTORE", None, ["jobs"]),
 ])
 @pytest.mark.asyncio
 async def test_batch_feed_keeps_source_filters_and_fixed_scan_scope(audit, monkeypatch, operation, status, sources):
@@ -118,6 +118,11 @@ async def test_batch_feed_keeps_source_filters_and_fixed_scan_scope(audit, monke
             compiled = stmt.compile()
             params = compiled.params
             assert params["tenant_id_1"] == _TENANT
+            if "FROM jobs" in str(stmt):
+                queries.append("jobs")
+                assert params["created_at_1"] == _START
+                assert params["param_1"] == audit.ACTIVITY_SCAN_CAP
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
             assert params["occurred_at_1"] == _START
             assert params["occurred_at_2"] == _START + timedelta(days=1)
             assert params["param_1"] == audit.ACTIVITY_SCAN_CAP
@@ -151,3 +156,62 @@ async def test_batch_feed_keeps_source_filters_and_fixed_scan_scope(audit, monke
     assert first["has_more"] == (first["total"] > 1)
     if status:
         assert all(row["status"] == status for row in full["items"])
+
+
+@pytest.mark.parametrize("operation", [None, "RESTORE"])
+@pytest.mark.asyncio
+async def test_batch_feed_lists_completed_restore_jobs(audit, monkeypatch, operation):
+    """Azure 32-user rehearsal: a COMPLETED restore was missing from the default
+    (batch) Activity view and the Restore filter showed zero rows, because the
+    batch feed only read backup rollups. Per-job mode showed it."""
+    from shared import batch_rollup
+    from shared.models import JobStatus, JobType
+
+    restore = SimpleNamespace(
+        id=UUID("00000000-0000-0000-0000-0000000000aa"), type=JobType.RESTORE,
+        status=JobStatus.COMPLETED, resource_id=UUID("00000000-0000-0000-0000-0000000000bb"),
+        tenant_id=_TENANT, created_at=_START + timedelta(minutes=5),
+        completed_at=_START + timedelta(minutes=6), error_message=None,
+        bytes_processed=2966, result={"total_bytes": 2966}, spec={}, progress_pct=100,
+        items_processed=1, items_total=1,
+    )
+    backup_stmt = object()
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def begin_nested(self):
+            return self
+
+        async def execute(self, stmt, *args):
+            sql = str(stmt)
+            if "statement_timeout" in sql:
+                return None
+            if stmt is backup_stmt:
+                return SimpleNamespace(all=lambda: [
+                    {"id": "b1", "operation": "BACKUP", "status": "Done", "start_time": "2026-11-01T00:01:00"},
+                ])
+            if "FROM jobs" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [restore]))
+            if "FROM resources" in sql:
+                return SimpleNamespace(all=lambda: [(restore.resource_id, "Alex Mailbox")])
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    monkeypatch.setattr(batch_rollup, "build_batch_rollup_query", lambda **kw: backup_stmt)
+    monkeypatch.setattr(batch_rollup, "shape_batch_row", dict)
+    monkeypatch.setattr(audit, "async_session_factory", Session)
+    out = await audit._list_activities_batch(
+        tenantId=str(_TENANT), serviceType=None, start_date=None, end_date=None,
+        operation=operation, status=None, page=1, size=50,
+    )
+    restores = [row for row in out["items"] if row["operation"] == "RESTORE"]
+    assert [(r["id"], r["status"], r["object"]) for r in restores] == [
+        (str(restore.id), "Done", "Alex Mailbox"),
+    ]
+    assert out["total"] == len(out["items"])
+    if operation is None:
+        assert any(row["operation"] == "BACKUP" for row in out["items"])

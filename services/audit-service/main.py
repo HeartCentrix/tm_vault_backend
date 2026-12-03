@@ -960,17 +960,75 @@ async def health():
     return {"status": "healthy", "service": "audit-log"}
 
 
+# Job types the batch feed lists one row per Job (no backup rollup exists for them).
+_PER_JOB_ACTIVITY_TYPES = ("RESTORE", "EXPORT")
+
+_JOB_STATUS_LABELS = {
+    JobStatus.COMPLETED: "Done",
+    JobStatus.RUNNING: "In Progress",
+    JobStatus.FAILED: "Failed",
+    JobStatus.CANCELLED: "Canceled",
+    JobStatus.PARTIAL: "Partial",
+    JobStatus.QUEUED: "In Progress",
+    JobStatus.RETRYING: "In Progress",
+}
+
+
 def _batch_activity_sources(operation, status):
     op_upper = operation.upper() if operation else None
     include_backup = op_upper is None or op_upper == "BACKUP"
     include_discovery = op_upper is None or op_upper == "DISCOVERY"
+    include_jobs = op_upper is None or op_upper in _PER_JOB_ACTIVITY_TYPES
     include_warnings = include_backup
     if status == "Warning":
         include_backup = False
         include_discovery = False
+        include_jobs = False
     elif status in ("Done", "Partial", "In Progress", "Failed", "Canceled"):
         include_warnings = False
-    return include_backup, include_discovery, include_warnings
+    return include_backup, include_discovery, include_warnings, include_jobs
+
+
+def _job_activity_row(job, resource_name, issue=""):
+    cached = _running_job_cache.get(str(job.id), {})
+    return {
+        "id": str(job.id),
+        "start_time": job.created_at.isoformat() if job.created_at else "",
+        "operation": job.type.value if hasattr(job.type, 'value') else str(job.type),
+        "object": resource_name,
+        "status": _JOB_STATUS_LABELS.get(job.status, "In Progress"),
+        "finish_time": job.completed_at.isoformat() if job.completed_at else "",
+        "details": _compute_details(job, issue),
+        "data_backed_up": cached.get("data_backed_up", job.bytes_processed or 0),
+        "total_data": cached.get("total_data") or (job.result.get("total_bytes", 0) if job.result else 0),
+    }
+
+
+async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, operation, limit, status):
+    """RESTORE/EXPORT rows for the batch feed: one row per Job, as group=job shows them."""
+    types = [operation.upper()] if operation else list(_PER_JOB_ACTIVITY_TYPES)
+    filters = [Job.type.in_(types)]
+    if tenant_id:
+        filters.append(Job.tenant_id == uuid.UUID(tenant_id))
+    if start_date:
+        filters.append(Job.created_at >= datetime.fromisoformat(start_date))
+    if end_date:
+        filters.append(Job.created_at <= datetime.fromisoformat(end_date))
+    jobs = (await db.execute(
+        select(Job).where(and_(*filters)).order_by(desc(Job.created_at)).limit(limit)
+    )).scalars().all()
+    names: Dict[Any, str] = {}
+    resource_ids = list({j.resource_id for j in jobs if j.resource_id is not None})
+    if resource_ids:
+        names = dict((await db.execute(select(Resource.id, Resource.display_name).where(
+            Resource.id == any_(bindparam(None, resource_ids, type_=ARRAY(PGUUID(as_uuid=True)))),
+        ))).all())
+    issues = await _job_issue_texts(db, jobs)
+    rows = [
+        _job_activity_row(j, names.get(j.resource_id) or "Bulk Operation", issues.get(str(j.id), ""))
+        for j in jobs
+    ]
+    return [r for r in rows if not status or r["status"] == status]
 
 
 def _activity_event_query(actions, *, tenant_id, start_date, end_date, limit,
@@ -1205,7 +1263,7 @@ async def _list_activities_batch(
         {rt.value if hasattr(rt, "value") else str(rt) for rt in service_resource_types}
         if service_resource_types else None
     )
-    include_backup, include_discovery, include_warnings = _batch_activity_sources(operation, status)
+    include_backup, include_discovery, include_warnings, include_jobs = _batch_activity_sources(operation, status)
 
     # Scan window is a FIXED cap, deliberately not derived from page/size.
     #
@@ -1262,6 +1320,11 @@ async def _list_activities_batch(
             )
             events = (await activity_phase("discovery_db_including_pool", db.execute(stmt))).scalars().all()
             items.extend(_discovery_activity_rows(events, status))
+        if include_jobs:
+            items.extend(await _batch_job_activity_rows(
+                db, tenant_id=tenantId, start_date=start_date, end_date=end_date,
+                operation=operation, limit=fetch_limit, status=status,
+            ))
 
     # Merge + sort + paginate.
     items.sort(key=lambda it: it.get("start_time") or "", reverse=True)
@@ -1670,15 +1733,7 @@ async def list_activities(
             discovery_events = discovery_result.scalars().all()
 
         # Map jobs to ActivityItem format
-        status_reverse_map = {
-            JobStatus.COMPLETED: "Done",
-            JobStatus.RUNNING: "In Progress",
-            JobStatus.FAILED: "Failed",
-            JobStatus.CANCELLED: "Canceled",
-            JobStatus.PARTIAL: "Partial",
-            JobStatus.QUEUED: "In Progress",
-            JobStatus.RETRYING: "In Progress",
-        }
+        status_reverse_map = _JOB_STATUS_LABELS
 
         items = []
         single_jobs = [j for j in jobs if j.resource_id is not None]
@@ -1690,21 +1745,7 @@ async def list_activities(
             resource = await db.get(Resource, job.resource_id)
             if resource:
                 resource_name = resource.display_name
-
-            cached = _running_job_cache.get(str(job.id), {})
-            data_backed_up = cached.get("data_backed_up", job.bytes_processed or 0)
-            total_data = cached.get("total_data") or (job.result.get("total_bytes", 0) if job.result else 0)
-            items.append({
-                "id": str(job.id),
-                "start_time": job.created_at.isoformat() if job.created_at else "",
-                "operation": job.type.value if hasattr(job.type, 'value') else str(job.type),
-                "object": resource_name,
-                "status": status_reverse_map.get(job.status, "In Progress"),
-                "finish_time": job.completed_at.isoformat() if job.completed_at else "",
-                "details": _compute_details(job, issues.get(str(job.id), "")),
-                "data_backed_up": data_backed_up,
-                "total_data": total_data,
-            })
+            items.append(_job_activity_row(job, resource_name, issues.get(str(job.id), "")))
 
         # Batch Jobs: a single "Backup all" click partitions resources by
         # (tenant, routing_key) and creates one Job row per partition. The
