@@ -4563,11 +4563,7 @@ class GraphClient:
     ) -> bytes:
         """Download a fileAttachment's binary content via /$value."""
         url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}/attachments/{attachment_id}/$value"
-        token = await self._get_token()
-        async with self._http_session() as client:
-            resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
-            resp.raise_for_status()
-            return resp.content
+        return await self._get_bytes_retrying(url, "graph_message_attachment")
 
     async def get_message_mime_source(
         self, user_id: str, message_id: str
@@ -4595,8 +4591,13 @@ class GraphClient:
         that email; at TM scale (heavy mailboxes + tenant-wide throttle)
         that meant most enterprise inline logos/signatures vanished.
         """
-        from shared.graph_rate_limiter import graph_rate_limiter
         url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}/$value"
+        return await self._get_bytes_retrying(url, "graph_mime_single")
+
+    async def _get_bytes_retrying(self, url: str, reason: str) -> bytes:
+        """Binary Graph GET with the retry contract documented on
+        get_message_mime_source (Retry-After on 429/503, bounded attempts)."""
+        from shared.graph_rate_limiter import graph_rate_limiter
         token = await self._get_token()
         max_attempts = 5
         backoff_s = 2.0
@@ -4604,7 +4605,7 @@ class GraphClient:
         for attempt in range(max_attempts):
             try:
                 async with self._http_session() as client:
-                    await graph_rate_limiter.acquire(reason="graph_mime_single")
+                    await graph_rate_limiter.acquire(reason=reason)
                     resp = await client.get(
                         url, headers={"Authorization": f"Bearer {token}"},
                     )
@@ -4663,7 +4664,7 @@ class GraphClient:
         # Should be unreachable — loop always returns or raises.
         if last_err is not None:
             raise last_err
-        raise RuntimeError("get_message_mime_source: exhausted retries")
+        raise RuntimeError(f"{reason}: exhausted retries")
 
     async def get_messages_mime_concurrent(
         self,
@@ -5419,11 +5420,7 @@ class GraphClient:
     ) -> bytes:
         """Download a calendar event fileAttachment's binary content via /$value."""
         url = f"{self.GRAPH_URL}/users/{user_id}/events/{event_id}/attachments/{attachment_id}/$value"
-        token = await self._get_token()
-        async with self._http_session() as client:
-            resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
-            resp.raise_for_status()
-            return resp.content
+        return await self._get_bytes_retrying(url, "graph_event_attachment")
 
     # ── File version endpoints ──────────────────────────────────────────────
     # OneDrive/SharePoint files retain a version history when versioning is
