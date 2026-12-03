@@ -1322,7 +1322,7 @@ def _sliceable(source):
 
 async def _prior_rows(session_factory, inventory_id, *, created=False):
     """A COMPLETE inventory's rows as narrow columns (no payloads), with each message's createdDateTime
-    when ``created``."""
+    when ``created`` (that reads every payload: json is detoasted and parsed, O(chat); see _sweep)."""
     columns = [ChatInventoryItem.version_id]
     if created:
         columns.append(ChatItemVersion.payload["createdDateTime"].as_string().label("created"))
@@ -1421,8 +1421,8 @@ async def _rebuild(*, scope, source, storage, session_factory, version, attempt,
 async def _link_staged(*, scope, session_factory, keeper, attempt, inventory):
     """Publish ``inventory`` (published by ``attempt``) for this capture after all, dropping what it staged."""
     # ponytail: like reuse_unchanged_chat's link this still copies the chat's S snapshot rows in SQL
-    # (compacted away at finish when the run has an overlay), every due run of a chat mid-sweep; the
-    # ceiling is a per-chat overlay link (with delta inventories, open scale item).
+    # (compacted away at finish when the run has an overlay), every due run of a chat mid-sweep: per cycle
+    # S x ceil(P/N) rows (see _sweep); the ceiling is a per-chat overlay link (with delta inventories).
     now = datetime.now(timezone.utc).isoformat()
 
     async def link(session):
@@ -1489,9 +1489,16 @@ async def _sweep(*, scope, source, storage, session_factory, version, attempt, i
     """The due full check, one slice per run instead of every page: the slice's window (_reconcile_slice) is
     re-read with ``feed`` (records of messages the feed changed; for one message the newer record wins)
     and the rest is kept from ``inventory`` (_rebuild; linked when nothing changed). The cursor rides in
-    the provenance; when the listing ends the cycle's start becomes the last full check. Per run this costs
+    the provenance; when the listing ends the cycle's start becomes the last full check. Graph per run is
     the slice's pages plus its files, whatever the chat's size; a chat of P pages is fully checked every
     ceil(P / CHAT_RECONCILE_SLICE_PAGES) due runs. (result, None, reused) or (None, reason, None)."""
+    # ponytail: the DATABASE side is still O(chat) per due run: _prior_rows parses every message payload
+    # (json, detoasted) for createdDateTime, and the publish copies the chat's S snapshot rows (quiet window,
+    # _link_staged) or S inventory + snapshot rows (changed window, _rebuild). A chat of P pages stays due
+    # ceil(P/N) runs in a row, so a cycle costs ~S*P/N rows: quadratic in chat size (TM's biggest chat at 10x:
+    # ~75 due runs a cycle, i.e. always mid-sweep). Upgrade path: delta inventories (parent pointer + window
+    # rows, the CHATPATH3 item) with a per-chat overlay link, and message created time in an indexed column.
+    # Knob: CHAT_RECONCILE_SLICE_PAGES (bigger = fewer due runs a cycle, more Graph a run; 0 = whole read).
     from shared.chat_catalogue_entry import _graph_time
     prior = await _prior_rows(session_factory, inventory.id, created=True)
     try:
