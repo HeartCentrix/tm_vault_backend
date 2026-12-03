@@ -74,6 +74,34 @@ _SIBLING_EXCLUDED_STATES = (
 )
 
 
+async def _point_read(session, picked):
+    """The Recovery anchor read of restore point ``picked`` - the same restore point, row source, dedup key
+    and live rule as browse (shared.snapshot_reuse.restore_point) - as ``(entity, key, family types,
+    sibling ids)``; None when it has no anchor (today's sibling union)."""
+    from sqlalchemy import String, cast, func
+    from shared.snapshot_reuse import point_entity, resource_item_types, restore_point
+    point = await restore_point(session, picked.id, None)
+    if point is None:
+        return None
+    sibling_ids = list((await session.execute(select(Snapshot.id).where(
+        Snapshot.resource_id == picked.resource_id, Snapshot.created_at <= picked.created_at,
+        Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES)))).scalars().all())
+    other = sorted(await resource_item_types(session, sibling_ids) - set(point.fam))
+    entity = point_entity(point, sibling_ids, other)
+    return entity, func.coalesce(entity.external_id, cast(entity.id, String)), point.fam, sibling_ids
+
+
+def _point_latest(entity, key, *columns):
+    """Newest row per (item type, item) of a point read."""
+    return (select(*(columns or (entity,))).order_by(entity.item_type, key, entity.created_at.desc(), entity.id.desc())
+            .distinct(entity.item_type, key))
+
+
+def _point_live(item, fam) -> bool:
+    """Browse's live rule: an item whose newest row is a deletion is gone at this point."""
+    return not (getattr(item, "is_deleted", False) and (item.item_type in fam or item.item_type in _FILE_TOMBSTONE_TYPES))
+
+
 def _selection_clause(entity, item_ids, folder_paths):
     """OR of picked ids, folder prefixes and exact folders on ``entity`` (SnapshotItem or a
     chat_rows alias); None when nothing narrows the snapshot."""
@@ -1090,12 +1118,25 @@ class RestoreWorker:
         #   - item_ids-filtered exports when combined with folder_paths
         sibling_ids: set = set()
         catalogue_ids = set()
+        point_rows: list = []
+        point_picked = False
         if picked_rows:
             for picked in picked_rows:
                 if (picked.extra_data or {}).get("chat_inventory_format") == 1:
                     self._require_catalogue_restore_point(picked)
                     # A backup whose every chat was unchanged reuses a full backup's rows.
                     catalogue_ids.add(picked.reuse_chain_root_id or picked.id)
+                    continue
+                read = await _point_read(session, picked)
+                if read is not None:
+                    # A stamped restore point restores exactly what browse shows of it.
+                    entity, key, fam, _ = read
+                    stmt = _point_latest(entity, key).execution_options(populate_existing=True)
+                    selection = _selection_clause(entity, item_ids, folder_paths)
+                    if selection is not None:
+                        stmt = stmt.where(selection)
+                    point_rows += [r for r in (await session.execute(stmt)).scalars().all() if _point_live(r, fam)]
+                    point_picked = True
                     continue
                 rows = (
                     await session.execute(
@@ -1107,7 +1148,7 @@ class RestoreWorker:
                     )
                 ).all()
                 sibling_ids.update(r[0] for r in rows)
-        if not sibling_ids and not catalogue_ids:
+        if not sibling_ids and not catalogue_ids and not point_picked:
             sibling_ids = set(picked_uuids)
 
         # Build the newest-wins base query over all siblings.
@@ -1126,7 +1167,7 @@ class RestoreWorker:
 
         rows = list((await session.execute(base_stmt)).scalars().all()) if sibling_ids else []
         # Newest-wins first, then drop items whose newest row is a deletion (a file deleted by then).
-        rows = [r for r in rows if not _is_file_tombstone(r)]
+        rows = [r for r in rows if not _is_file_tombstone(r)] + point_rows
         if catalogue_ids:
             # A chat overlay's unchanged chats are its base's rows (snapshot_items_effective).
             from shared.snapshot_reuse import chat_rows
@@ -1246,11 +1287,26 @@ class RestoreWorker:
 
         sibling_ids: set = set()
         catalogue_ids = set()
+        point_total = 0
+        point_picked = False
         if picked_rows:
             for picked in picked_rows:
                 if (picked.extra_data or {}).get("chat_inventory_format") == 1:
                     # Exact, like fetch_snapshot_items: the snapshot's effective rows (overlay-aware).
                     catalogue_ids.add(picked.reuse_chain_root_id or picked.id)
+                    continue
+                read = await _point_read(session, picked)
+                if read is not None:
+                    entity, key, fam, _ = read
+                    inner = _point_latest(entity, key, entity.id, entity.item_type, entity.is_deleted)
+                    selection = _selection_clause(entity, item_ids, folder_paths)
+                    if selection is not None:
+                        inner = inner.where(selection)
+                    latest = inner.subquery()
+                    point_total += int((await session.execute(select(func.count()).select_from(latest).where(
+                        ~(latest.c.is_deleted.is_(True)
+                          & latest.c.item_type.in_(sorted(set(fam) | set(_FILE_TOMBSTONE_TYPES))))))).scalar_one() or 0)
+                    point_picked = True
                     continue
                 rows = (await session.execute(
                     select(Snapshot.id).where(
@@ -1260,9 +1316,9 @@ class RestoreWorker:
                     )
                 )).all()
                 sibling_ids.update(r[0] for r in rows)
-        if not sibling_ids and not catalogue_ids:
+        if not sibling_ids and not catalogue_ids and not point_picked:
             sibling_ids = set(picked_uuids)
-        total = 0
+        total = point_total
         if catalogue_ids:
             from shared.snapshot_reuse import chat_rows
             SI, scope = await chat_rows(session, catalogue_ids)
@@ -1340,6 +1396,9 @@ class RestoreWorker:
                     sibling_ids.update(r[0] for r in rows)
             if not sibling_ids:
                 sibling_ids = set(picked_uuids)
+            # One stamped restore point: stream exactly what browse shows of it (the entity is plain SQL
+            # with bound values, reusable across the per-batch sessions below).
+            point_read = await _point_read(session, picked_rows[0]) if len(picked_rows) == 1 else None
 
         excluded_uuids = (
             {uuid.UUID(iid) for iid in (excluded_item_ids or [])}
@@ -1410,32 +1469,41 @@ class RestoreWorker:
         from shared.folder_resolver import LIKE_ESCAPE, _prefix_and_exact_for
         prefixes, exacts = _prefix_and_exact_for(folder_paths or [])
 
+        from sqlalchemy import tuple_ as _tuple
         last_ext = ""
+        last_point = ("", "")
         while True:
             async with session_factory() as session:
-                inner = (
-                    select(SnapshotItem)
-                    .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-                    .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
-                    .where(SnapshotItem.external_id > last_ext)
-                    .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
-                    .distinct(SnapshotItem.external_id)
-                    .limit(batch_size)
-                )
+                if point_read is not None:
+                    E, point_key, point_fam, _ = point_read
+                    inner = (_point_latest(E, point_key)
+                             .where(_tuple(E.item_type, point_key) > _tuple(*last_point))
+                             .limit(batch_size).execution_options(populate_existing=True))
+                else:
+                    E = SnapshotItem
+                    inner = (
+                        select(SnapshotItem)
+                        .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
+                        .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
+                        .where(SnapshotItem.external_id > last_ext)
+                        .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
+                        .distinct(SnapshotItem.external_id)
+                        .limit(batch_size)
+                    )
 
                 clauses = []
                 if item_ids:
-                    clauses.append(SnapshotItem.id.in_([uuid.UUID(i) for i in item_ids]))
+                    clauses.append(E.id.in_([uuid.UUID(i) for i in item_ids]))
                 for prefix in prefixes:
                     # Escaped pattern — declare the ESCAPE char so a
                     # folder like /HR_2026 can't sweep in /HRX2026.
-                    clauses.append(SnapshotItem.folder_path.like(prefix, escape=LIKE_ESCAPE))
+                    clauses.append(E.folder_path.like(prefix, escape=LIKE_ESCAPE))
                 if exacts:
-                    clauses.append(SnapshotItem.folder_path.in_(exacts))
+                    clauses.append(E.folder_path.in_(exacts))
                 if clauses:
                     inner = inner.where(_or(*clauses))
                 if item_types:
-                    inner = inner.where(SnapshotItem.item_type.in_(item_types))
+                    inner = inner.where(E.item_type.in_(item_types))
 
                 batch = (await session.execute(inner)).scalars().all()
                 # Detach so caller can safely use after session close.
@@ -1446,7 +1514,11 @@ class RestoreWorker:
                 break
             # Cursor from the unfiltered batch: a wholly excluded batch kept the old cursor and re-read it forever.
             last_ext = batch[-1].external_id
-            batch = [r for r in batch if r.id not in excluded_uuids and not _is_file_tombstone(r)]
+            if point_read is not None:
+                last_point = (batch[-1].item_type, batch[-1].external_id or str(batch[-1].id))
+                batch = [r for r in batch if r.id not in excluded_uuids and _point_live(r, point_read[2])]
+            else:
+                batch = [r for r in batch if r.id not in excluded_uuids and not _is_file_tombstone(r)]
             if batch:
                 yield batch
 
