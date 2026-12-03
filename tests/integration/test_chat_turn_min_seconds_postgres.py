@@ -136,3 +136,22 @@ async def test_resumed_turn_still_walks_a_published_chat_whose_unit_never_closed
         assert (await db.scalar(select(models.ProviderWork.state))) == "COMPLETED"
         assert not (await db.scalars(select(models.ProviderWorkUnit.unit_key)
             .where(models.ProviderWorkUnit.state != "COMPLETED"))).all()
+
+
+async def test_resumed_turn_with_nothing_left_to_capture_notices_a_cancel_before_the_final_listing(
+        store, source_adapter):
+    """With every chat settled from the database no capture runs, so nothing checked for a
+    cancel until after the final full re-list (about 2 minutes for 6,205 chats)."""
+    source = source_adapter.source
+    source.chats = [{"id": c} for c in "ab"]
+    scope = await store.new_scope()
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    lists = source.list_calls
+    class Cancelled(Exception):
+        pass
+    async def cancelled():
+        if source.list_calls > lists:
+            raise Cancelled()
+    with pytest.raises(Cancelled):
+        await source_adapter.run(scope, check_cancelled=cancelled)
+    assert source.list_calls == lists + 1  # the turn's listing, no final re-list
