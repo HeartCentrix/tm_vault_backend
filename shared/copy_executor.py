@@ -38,6 +38,32 @@ COPY_SOURCE_ELIGIBLE = """s.status::text IN ('COMPLETED','PARTIAL')
                        AND ct.state IS DISTINCT FROM 'COMPLETED')))"""
 
 
+# The cheap, indexable part of COPY_SOURCE_ELIGIBLE (0031 index, newest first). Literal status, no
+# ::text cast, so the partial indexes of 0034 stay usable too.
+COPY_SOURCE_WALK = """s.resource_id=:rid AND s.id<>:tsid AND s.status IN ('COMPLETED','PARTIAL')
+           AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)"""
+
+
+def newest_first(columns, walk, where, order, window=64):
+    """``SELECT columns FROM snapshots s WHERE walk AND where ORDER BY order LIMIT 1``, as one
+    parenthesized statement that reads O(window) of the resource's history, not all of it.
+
+    ``walk`` is the cheap, indexable part of the predicate (``where`` holds the rest: json flags,
+    EXISTS probes). The planner misestimates those, so the plain statement bitmap-scans and sorts
+    every snapshot of the resource. Here the newest ``window`` walk rows are checked first, in
+    order, stopping at the first match; that prefix's first match is the global first match. Only
+    when none of them matches does the plain statement run, so the answer is the same row either way.
+    """
+    # ponytail: the fallback still reads the whole history, every run, when the newest `window`
+    # walk rows never match: a resource whose mail runs are all delta-only (mail carry-forward kill
+    # switch), Planner/To Do resources that never owned rows, a chat resource never adopted by the
+    # catalogue. Same cost as before; a per-resource pointer to the last match if that matters.
+    full = f"SELECT {columns} FROM snapshots s WHERE {walk} AND {where} ORDER BY {order} LIMIT 1"
+    recent = (f"SELECT {columns} FROM (SELECT * FROM snapshots s WHERE {walk} ORDER BY {order} LIMIT {int(window)}) s"
+              f" WHERE {where} ORDER BY {order} LIMIT 1")
+    return f"(({recent}) UNION ALL ({full}) LIMIT 1)"
+
+
 KINDS = frozenset({"CHAT_CARRY", "MAIL_CARRY", "FILE_VERSIONS",
                    "LEGACY_CHAT_ATTACHMENTS", "CHAT_RENAME", "CHAT_LABELS", "CHAT_PRESENTATION", "ARCHIVE_CARRY"})
 _CHAT_TYPES = "('TEAMS_CHAT_MESSAGE','TEAMS_MESSAGE','TEAMS_MESSAGE_REPLY','CHAT_MESSAGE','CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT')"
@@ -107,23 +133,17 @@ def _selection(kind, params):
     explicit = params.get("prior_snapshot_id") or params.get("prior_snap_id")
     source_where = "s.id=CAST(:prior AS uuid)" if explicit else (
         "false" if params.get('_copy_source_fixed') else "true")
-    prior = """WITH frozen_source AS MATERIALIZED (
-        SELECT params->>'prior_snapshot_id' AS id FROM copy_work_tasks
-         WHERE workflow_id=:workflow_id AND kind=:kind AND id<>:task_id
-           AND capture_attempt=(SELECT capture_attempt FROM copy_work_tasks WHERE id=:task_id)
-           AND (prepared OR COALESCE(params->>'_copy_source_fixed','false')='true')
-           AND (params::jsonb) ? 'prior_snapshot_id'
-         ORDER BY id LIMIT 1
-    ), source_choice AS MATERIALIZED (
-        SELECT s.id FROM snapshots s
-         WHERE s.resource_id=:rid AND s.id<>:tsid AND """ + COPY_SOURCE_ELIGIBLE + """
+    # The walk also takes the explicit prior (a primary-key probe) and MAIL_CARRY's reuse filter
+    # (0034's full-snapshot index skips a quiet mailbox's pointers).
+    walk = COPY_SOURCE_WALK + " AND " + source_where
+    where = COPY_SOURCE_ELIGIBLE + """
            AND (NOT EXISTS (SELECT 1 FROM frozen_source)
-                OR s.id=CAST((SELECT id FROM frozen_source) AS uuid))
-           AND """ + source_where
+                OR s.id=CAST((SELECT id FROM frozen_source) AS uuid))"""
     if kind == "CHAT_CARRY":
-        prior += " AND EXISTS (SELECT 1 FROM snapshot_items x WHERE x.snapshot_id=s.id AND x.item_type IN " + _CHAT_TYPES + ")"
+        where += " AND EXISTS (SELECT 1 FROM snapshot_items x WHERE x.snapshot_id=s.id AND x.item_type IN " + _CHAT_TYPES + ")"
     if kind == "MAIL_CARRY":
-        prior += """
+        walk += " AND s.reuse_of_snapshot_id IS NULL AND s.reuse_chain_root_id IS NULL"
+        where += """
            AND s.job_id IS DISTINCT FROM CAST(:jid AS uuid)
            AND s.reuse_of_snapshot_id IS NULL AND s.reuse_chain_root_id IS NULL
            AND COALESCE(s.extra_data->>'mail_carry_forward_failed','false') <> 'true'
@@ -136,7 +156,14 @@ def _selection(kind, params):
            AND (s.overlay_base_id IS NOT NULL OR EXISTS (SELECT 1 FROM snapshot_items x WHERE x.snapshot_id=s.id
                         AND x.item_type IN ('EMAIL','EMAIL_ATTACHMENT')))
         """
-    prior += " ORDER BY s.created_at DESC,s.id DESC LIMIT 1)"
+    prior = """WITH frozen_source AS MATERIALIZED (
+        SELECT params->>'prior_snapshot_id' AS id FROM copy_work_tasks
+         WHERE workflow_id=:workflow_id AND kind=:kind AND id<>:task_id
+           AND capture_attempt=(SELECT capture_attempt FROM copy_work_tasks WHERE id=:task_id)
+           AND (prepared OR COALESCE(params->>'_copy_source_fixed','false')='true')
+           AND (params::jsonb) ? 'prior_snapshot_id'
+         ORDER BY id LIMIT 1
+    ), source_choice AS MATERIALIZED """ + newest_first("s.id", walk, where, "s.created_at DESC,s.id DESC")
     if kind == "MAIL_CARRY":
         # The prior's inventory: an overlay prior is its base + its own rows (docs/mail-overlay-snapshots.md).
         return (prior + """,

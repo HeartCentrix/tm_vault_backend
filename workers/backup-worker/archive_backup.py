@@ -927,25 +927,35 @@ async def _default_load_prev(
     from shared.database import async_session_factory
 
     async with async_session_factory() as s:
+        eligible = (
+            " s.resource_id = :rid AND s.id <> :tsid AND "
+            + COPY_SOURCE_ELIGIBLE +
+            # Gold dispatch mints 13ms COMPLETED "skip snapshots"
+            # (0 items) for a resource whose run is already in
+            # flight. Picking one as the baseline makes prev={} and
+            # forces a FULL re-export of the whole archive on the
+            # next run. The baseline must be a snapshot that
+            # actually carries archive rows.
+            "   AND EXISTS (SELECT 1 FROM snapshot_items si "
+            "                WHERE si.snapshot_id = s.id "
+            "                  AND si.item_type = 'ARCHIVE_ITEM') "
+        )
+        # Recent snapshots sort first, so the richest one inside the
+        # lookback is read from that range alone (0031 index); the
+        # whole-history statement runs only when it has none. Same row.
+        # ponytail: a resource with no eligible snapshot in the lookback
+        # (young, or failing that long) still reads its whole history.
         prior = (await s.execute(
             text(
-                "SELECT id FROM snapshots s "
-                " WHERE s.resource_id = :rid AND s.id <> :tsid AND "
-                + COPY_SOURCE_ELIGIBLE +
-                # Gold dispatch mints 13ms COMPLETED "skip snapshots"
-                # (0 items) for a resource whose run is already in
-                # flight. Picking one as the baseline makes prev={} and
-                # forces a FULL re-export of the whole archive on the
-                # next run. The baseline must be a snapshot that
-                # actually carries archive rows.
-                "   AND EXISTS (SELECT 1 FROM snapshot_items si "
-                "                WHERE si.snapshot_id = s.id "
-                "                  AND si.item_type = 'ARCHIVE_ITEM') "
+                "(SELECT id FROM snapshots s WHERE" + eligible +
+                "   AND s.created_at > NOW() - make_interval(days => :days) "
+                " ORDER BY s.item_count DESC NULLS LAST, s.created_at DESC LIMIT 1) "
+                "UNION ALL (SELECT id FROM snapshots s WHERE" + eligible +
                 " ORDER BY "
                 "   (s.created_at > NOW() - make_interval(days => :days)) DESC, "
                 "   s.item_count DESC NULLS LAST, "
                 "   s.created_at DESC "
-                " LIMIT 1"
+                " LIMIT 1) LIMIT 1"
             ),
             {"rid": resource_id, "tsid": current_snapshot_id,
              "days": int(lookback_days)},

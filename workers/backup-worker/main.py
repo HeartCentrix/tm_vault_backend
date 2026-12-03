@@ -1970,14 +1970,14 @@ async def _fetch_prior_file_etag_map(
     """
     if not (resource_id and current_snapshot_id and file_ids):
         return None, {}, {}
-    from shared.copy_executor import COPY_SOURCE_ELIGIBLE
+    from shared.copy_executor import COPY_SOURCE_ELIGIBLE, COPY_SOURCE_WALK, newest_first
     async with async_session_factory() as s:
         # A prior holding a failed copy is refused by the FILE_VERSIONS pin: picking it failed
         # every carry, and the new snapshot became the next run's failed prior.
         if prior_snap_id is None:
             prior_row = (await s.execute(
-                text("SELECT s.id FROM snapshots s WHERE s.resource_id = :rid AND s.id <> :tsid AND "
-                     + COPY_SOURCE_ELIGIBLE + " ORDER BY s.created_at DESC LIMIT 1"),
+                text("SELECT * FROM " + newest_first("s.id", COPY_SOURCE_WALK, COPY_SOURCE_ELIGIBLE,
+                                                     "s.created_at DESC") + " prior"),
                 {"rid": resource_id, "tsid": current_snapshot_id},
             )).first()
             if prior_row is None:
@@ -31192,9 +31192,11 @@ class BackupWorker:
         filters = [
             Snapshot.resource_id == resource_id,
             Snapshot.id != snapshot_id,
-            Snapshot.status.in_(
-                [SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]
-            ),
+            # COMPLETED/PARTIAL and not a ghost (below), spelled as ix_snapshots_resource_prior's
+            # literal predicate so even a generic plan walks that index newest-first and stops at
+            # the first row: O(1) of the resource's history (bind parameters fall back to a
+            # bitmap scan + sort of every snapshot of the resource).
+            #
             # Skip ghost prior snapshots — empty COMPLETED rows from
             # partition coordinators, aborted handlers, or chat-fanout
             # outer snapshots that flipped terminal before any work
@@ -31208,7 +31210,8 @@ class BackupWorker:
             # number was a display bug. By requiring the prior to have
             # actually persisted something, we pick the next-most-recent
             # snapshot that holds real inventory.
-            or_(Snapshot.item_count > 0, Snapshot.bytes_total > 0),
+            text("snapshots.status IN ('COMPLETED','PARTIAL') "
+                 "AND (snapshots.item_count > 0 OR snapshots.bytes_total > 0)"),
         ]
         if current_job_id is not None:
             filters.append(Snapshot.job_id != current_job_id)
@@ -31996,23 +31999,11 @@ class BackupWorker:
         on their workload must persist a deletion count."""
         from shared.models import Alert
         async with async_session_factory() as session:
-            stmt = (
-                select(Snapshot)
-                .where(
-                    Snapshot.resource_id == snapshot.resource_id,
-                    Snapshot.id != snapshot.id,
-                    Snapshot.status == SnapshotStatus.COMPLETED,
-                )
-                .order_by(Snapshot.completed_at.desc())
-                .limit(5)
-            )
-            prior = (await session.execute(stmt)).scalars().all()
-            if len(prior) < self.ANOMALY_MIN_PRIOR_SNAPSHOTS:
-                return  # not enough history to judge
-
             # v2: deletion-evidence first. Bail with no alert when the
             # snapshot didn't record any deletion — no signal, no
-            # alarm. See class docstring for the rationale.
+            # alarm. See class docstring for the rationale. It runs before
+            # the prior lookup below so a run without a mass deletion never
+            # reads the resource's history (every check here is a no-op return).
             extra = snapshot.extra_data or {}
             deleted_items = int(extra.get("deleted_item_count") or 0)
             if deleted_items <= 0:
@@ -32027,12 +32018,29 @@ class BackupWorker:
                     deleted_items = 0
             if deleted_items <= 0:
                 return
+            if deleted_items < self.ANOMALY_MIN_DELETED_ITEMS:
+                return  # absolute floor
+
+            # ponytail: O(resource history) (bitmap + sort on completed_at), but only on runs with
+            # ANOMALY_MIN_DELETED_ITEMS+ deletions; add a (resource_id, completed_at) WHERE
+            # status='COMPLETED' index if such runs become common.
+            stmt = (
+                select(Snapshot)
+                .where(
+                    Snapshot.resource_id == snapshot.resource_id,
+                    Snapshot.id != snapshot.id,
+                    Snapshot.status == SnapshotStatus.COMPLETED,
+                )
+                .order_by(Snapshot.completed_at.desc())
+                .limit(5)
+            )
+            prior = (await session.execute(stmt)).scalars().all()
+            if len(prior) < self.ANOMALY_MIN_PRIOR_SNAPSHOTS:
+                return  # not enough history to judge
 
             avg_prior = sum((p.item_count or 0) for p in prior) / len(prior)
             if avg_prior < self.ANOMALY_MIN_AVG_ITEMS:
                 return  # resource too small to be meaningful
-            if deleted_items < self.ANOMALY_MIN_DELETED_ITEMS:
-                return  # absolute floor
             deletion_fraction = deleted_items / avg_prior if avg_prior else 0.0
             if deletion_fraction < self.ANOMALY_DELETION_FRACTION:
                 return  # relative floor
@@ -33879,26 +33887,8 @@ class BackupWorker:
         every chat partition COMPLETED, since a shard that never finished never wrote its
         chats' stored inventory (a shard's own shortfall stamps chat_carry_forward_failed)."""
         async with async_session_factory() as session:
-            row = (await session.execute(text("""
-                WITH attempts AS (
-                    SELECT created_at, COALESCE(started_at, created_at) AS began,
-                           status::text IN ('COMPLETED','PARTIAL')
-                           AND extra_data->>'cancelled_at' IS NULL
-                           AND COALESCE(extra_data->>'copy_required_failed','false') <> 'true'
-                           AND COALESCE(extra_data->>'chat_carry_forward_failed','false') <> 'true'
-                           AND NOT (COALESCE(extra_data->>'chat_gap_run','false') = 'true'
-                                    AND EXISTS (SELECT 1 FROM snapshot_partitions p
-                                                 WHERE p.snapshot_id = snapshots.id
-                                                   AND p.status <> 'COMPLETED'))
-                           AS usable
-                      FROM snapshots
-                     WHERE resource_id = :rid AND id <> :sid
-                       AND created_at < (SELECT created_at FROM snapshots WHERE id = :sid)
-                       AND status::text NOT IN ('SKIPPED','PENDING_DELETION')
-                       AND COALESCE(extra_data->>'skipped_concurrent','false') <> 'true')
-                SELECT (SELECT usable FROM attempts ORDER BY created_at DESC LIMIT 1) AS latest_usable,
-                       (SELECT began FROM attempts WHERE usable ORDER BY created_at DESC LIMIT 1) AS since
-            """), {"rid": str(resource_id), "sid": str(snapshot_id)})).one()
+            row = (await session.execute(text(_CHAT_GAP_SQL),
+                                         {"rid": str(resource_id), "sid": str(snapshot_id)})).one()
         if row.latest_usable is None or row.latest_usable:
             return False, None
         if not await self._patch_snapshot_extra_data(snapshot_id, {"chat_gap_run": True}):
@@ -34436,6 +34426,36 @@ def _chat_should_skip_message_query(saved_cursor, chat_lu):
         and not str(saved_cursor).startswith("http")
         and chat_lu <= saved_cursor
     )
+
+
+# BackupWorker._chat_resource_gap_since: is the newest earlier attempt usable, and the newest usable
+# one's start. Both come from the newest 64 attempts (0031 index, newest first); only when none of
+# them is usable does ``since`` fall back to every attempt (exact, same answer). attempts must stay
+# NOT MATERIALIZED, or it reads and json-parses the resource's whole history again.
+# ponytail: 64+ consecutive unusable attempts still read every attempt (as before the window);
+# a per-resource "last usable snapshot" pointer if failure streaks get that long.
+_CHAT_GAP_SQL = """
+    WITH attempts AS NOT MATERIALIZED (
+        SELECT created_at, COALESCE(started_at, created_at) AS began,
+               status::text IN ('COMPLETED','PARTIAL')
+               AND extra_data->>'cancelled_at' IS NULL
+               AND COALESCE(extra_data->>'copy_required_failed','false') <> 'true'
+               AND COALESCE(extra_data->>'chat_carry_forward_failed','false') <> 'true'
+               AND NOT (COALESCE(extra_data->>'chat_gap_run','false') = 'true'
+                        AND EXISTS (SELECT 1 FROM snapshot_partitions p
+                                     WHERE p.snapshot_id = snapshots.id
+                                       AND p.status <> 'COMPLETED'))
+               AS usable
+          FROM snapshots
+         WHERE resource_id = :rid AND id <> :sid
+           AND created_at < (SELECT created_at FROM snapshots WHERE id = :sid)
+           AND status::text NOT IN ('SKIPPED','PENDING_DELETION')
+           AND COALESCE(extra_data->>'skipped_concurrent','false') <> 'true'
+    ), recent AS MATERIALIZED (SELECT * FROM attempts ORDER BY created_at DESC LIMIT 64)
+    SELECT (SELECT usable FROM recent ORDER BY created_at DESC LIMIT 1) AS latest_usable,
+           COALESCE((SELECT began FROM recent WHERE usable ORDER BY created_at DESC LIMIT 1),
+                    (SELECT began FROM attempts WHERE usable ORDER BY created_at DESC LIMIT 1)) AS since
+"""
 
 
 def _chat_rewound_cursor(saved_cursor, gap, gap_since):

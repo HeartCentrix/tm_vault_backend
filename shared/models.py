@@ -636,6 +636,13 @@ class Snapshot(Base):
         ),
         # Every prior/source lookup: resource_id = :rid, created_at < target, newest first (0031).
         Index("ix_snapshots_resource_created", "resource_id", "created_at"),
+        # Newest usable backup of a resource in O(1) of its history (0034); queries must spell the
+        # predicate as literal SQL or the planner cannot use them.
+        Index("ix_snapshots_resource_prior", "resource_id", "completed_at",
+              postgresql_where=sql_text("status IN ('COMPLETED','PARTIAL') AND (item_count > 0 OR bytes_total > 0)")),
+        Index("ix_snapshots_resource_full", "resource_id", "created_at",
+              postgresql_where=sql_text("status IN ('COMPLETED','PARTIAL') AND reuse_of_snapshot_id IS NULL "
+                                       "AND reuse_chain_root_id IS NULL")),
     )
 
 
@@ -1700,6 +1707,10 @@ class ChatCaptureAttempt(Base):
         UniqueConstraint("snapshot_id", "chat_id", "generation", name="uq_chat_attempt_generation"),
         CheckConstraint("generation >= 0", name="ck_chat_attempt_generation"),
         CheckConstraint("state IN ('CREATED','ENUMERATING','CONTENT_PENDING','VERIFYING','READY','PUBLISHED','PARTIAL','FAILED','SUPERSEDED')", name="ck_chat_attempt_state"),
+        # Shared-capture donor / incremental-reuse lookups per chat per run, and the staged
+        # inventory's foreign-key check when a reused chat deletes it (0034).
+        Index("ix_chat_capture_attempts_chat", "tenant_id", "chat_id", "created_at"),
+        Index("ix_chat_capture_attempts_staged_inventory", "staged_inventory_id"),
     )
 
 
@@ -1799,7 +1810,9 @@ class SnapshotChatInventory(Base):
     finished_at = Column(DateTime(timezone=True), nullable=False)
     failure_reason = Column(Text)
     uploaded_bytes = Column(BigInteger, nullable=False, default=0)
-    __table_args__ = (CheckConstraint("coverage_status IN ('PARTIAL','COMPLETE')", name="ck_snapshot_chat_coverage"),)
+    __table_args__ = (CheckConstraint("coverage_status IN ('PARTIAL','COMPLETE')", name="ck_snapshot_chat_coverage"),
+                      # Catalogue GC's attempt deletes check it (0034).
+                      Index("ix_snapshot_chat_inventories_attempt", "capture_attempt_id"))
 
 
 class ChatPresentationPlan(Base):
@@ -2042,6 +2055,10 @@ class ArchiveItemWork(Base):
     __table_args__ = (
         Index('ix_archive_item_identity', 'snapshot_id', 'capture_generation', 'external_id'),
         Index('ix_archive_item_pending', 'snapshot_id', 'capture_generation', 'state', 'external_id'),
+        # ON DELETE SET NULL targets: without them every deleted snapshot_items row / copy task
+        # scanned the whole census (0034).
+        Index('ix_archive_item_receipt', 'receipt_item_id', postgresql_where=sql_text('receipt_item_id IS NOT NULL')),
+        Index('ix_archive_item_copy_task', 'copy_task_id', postgresql_where=sql_text('copy_task_id IS NOT NULL')),
     )
 
 

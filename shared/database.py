@@ -1867,6 +1867,19 @@ async def init_db() -> None:
         "ON jobs ((COALESCE((spec)::jsonb ->> 'batch_id', '')));",
         # Per-resource prior/source lookups; existing databases get it from alembic 0031.
         "CREATE INDEX IF NOT EXISTS ix_snapshots_resource_created ON snapshots (resource_id, created_at);",
+        # Newest usable / full backup of a resource; existing databases get them from alembic 0034.
+        "CREATE INDEX IF NOT EXISTS ix_snapshots_resource_prior ON snapshots (resource_id, completed_at) "
+        "WHERE status IN ('COMPLETED','PARTIAL') AND (item_count > 0 OR bytes_total > 0);",
+        "CREATE INDEX IF NOT EXISTS ix_snapshots_resource_full ON snapshots (resource_id, created_at) "
+        "WHERE status IN ('COMPLETED','PARTIAL') AND reuse_of_snapshot_id IS NULL AND reuse_chain_root_id IS NULL;",
+        # Foreign keys / per-chat lookups on tables that grow every run (0034).
+        "CREATE INDEX IF NOT EXISTS ix_archive_item_receipt ON archive_item_work (receipt_item_id) "
+        "WHERE receipt_item_id IS NOT NULL;",
+        "CREATE INDEX IF NOT EXISTS ix_archive_item_copy_task ON archive_item_work (copy_task_id) "
+        "WHERE copy_task_id IS NOT NULL;",
+        "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_chat ON chat_capture_attempts (tenant_id, chat_id, created_at);",
+        "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_staged_inventory ON chat_capture_attempts (staged_inventory_id);",
+        "CREATE INDEX IF NOT EXISTS ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id);",
         "CREATE INDEX IF NOT EXISTS ix_worker_heartbeats_last_seen "
         "ON worker_heartbeats (last_seen_at);",
         "CREATE INDEX IF NOT EXISTS ix_work_dead_letter_kind_created "

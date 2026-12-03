@@ -12,14 +12,19 @@ import logging
 
 from sqlalchemy import text
 
-# Newest COMPLETED full snapshot of the resource, older than the target, that owns rows.
-_PRIOR_SQL = text("""
-    SELECT p.id, p.item_count, p.bytes_total FROM snapshots p
-     WHERE p.resource_id = :rid AND p.id <> :sid AND p.status = 'COMPLETED'
-       AND p.reuse_of_snapshot_id IS NULL AND p.reuse_chain_root_id IS NULL AND p.overlay_base_id IS NULL
-       AND p.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :sid)
-       AND EXISTS (SELECT 1 FROM snapshot_items x WHERE x.snapshot_id = p.id)
-     ORDER BY p.created_at DESC LIMIT 1""")
+from shared.copy_executor import newest_first
+
+# Newest COMPLETED full snapshot of the resource, older than the target, that owns rows. Newest-first
+# through 0034's full-snapshot index, so an unchanged resource's pointer runs are never read.
+# ponytail: a resource that never owned rows reads its whole history every run (newest_first's
+# fallback), as before.
+_PRIOR_SQL = text("SELECT * FROM " + newest_first(
+    "s.id, s.item_count, s.bytes_total",
+    "s.resource_id = :rid AND s.id <> :sid AND s.status = 'COMPLETED' "
+    "AND s.reuse_of_snapshot_id IS NULL AND s.reuse_chain_root_id IS NULL AND s.overlay_base_id IS NULL "
+    "AND s.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :sid)",
+    "EXISTS (SELECT 1 FROM snapshot_items x WHERE x.snapshot_id = s.id)",
+    "s.created_at DESC") + " prior")
 
 
 class PriorItems:

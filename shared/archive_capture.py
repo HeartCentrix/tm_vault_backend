@@ -517,11 +517,19 @@ class ArchiveCapture:
             if 'baseline_count' in context:
                 return (UUID(context['prior_snapshot_id']) if context.get('prior_snapshot_id') else None, context['baseline_count'])
             from shared.copy_executor import COPY_SOURCE_ELIGIBLE  # a failed-copy prior fails every carry from it
-            result = (await db.execute(text('''SELECT s.id, s.item_count FROM snapshots s
-                WHERE s.resource_id=:rid AND s.id<>:tsid AND ''' + COPY_SOURCE_ELIGIBLE + '''
+            eligible = '''s.resource_id=:rid AND s.id<>:tsid AND ''' + COPY_SOURCE_ELIGIBLE + '''
                 AND (s.overlay_base_id IS NOT NULL
-                     OR EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id=s.id AND i.item_type='ARCHIVE_ITEM'))
-                ORDER BY (s.created_at > NOW()-make_interval(days=>:days)) DESC,s.item_count DESC NULLS LAST,s.created_at DESC LIMIT 1'''),
+                     OR EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id=s.id AND i.item_type='ARCHIVE_ITEM'))'''
+            # Recent snapshots sort first, so the richest one of the last :days is read from that range
+            # alone (0031 index); the whole-history statement runs only when it has none. Same row.
+            # ponytail: a resource with no eligible snapshot in :days (young, or failing that long)
+            # still reads its whole history.
+            result = (await db.execute(text('''(SELECT s.id, s.item_count FROM snapshots s WHERE ''' + eligible + '''
+                AND s.created_at > NOW()-make_interval(days=>:days)
+                ORDER BY s.item_count DESC NULLS LAST,s.created_at DESC LIMIT 1)
+                UNION ALL (SELECT s.id, s.item_count FROM snapshots s WHERE ''' + eligible + '''
+                ORDER BY (s.created_at > NOW()-make_interval(days=>:days)) DESC,s.item_count DESC NULLS LAST,s.created_at DESC LIMIT 1)
+                LIMIT 1'''),
                 {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id, 'days': days})).first()
             chosen = (result[0], int(result[1] or 0)) if result else (None, 0)
             if chosen[0]:

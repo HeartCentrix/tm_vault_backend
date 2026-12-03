@@ -176,3 +176,71 @@ async def test_stale_attempt_does_not_keep_an_inactive_policy_backlogged(store):
     arrival = await request(store, identity=old.sla_policy_id, weight=8)
     await activate(store, arrival)
     assert await score(store, arrival, 'POLICY') == 50.125
+
+
+async def _align_statements(store, task):
+    """The per-scope queue statements align_ready_workflow sends for ``task`` (rolled back)."""
+    from sqlalchemy import event
+    seen = {}
+
+    def listen(conn, cursor, statement, parameters, context, executemany):
+        if 'virtual_finish' in statement and 'FROM copy_work_queues' in statement and 'WHERE' in statement:
+            seen[next(p for p in parameters if p in QUEUE_COLUMNS)] = (statement, tuple(parameters))
+    event.listen(store.engine.sync_engine, 'before_cursor_execute', listen)
+    try:
+        async with store.factory() as session:
+            await copy_work.align_ready_workflow(session, task.workflow_id)
+            await session.rollback()
+    finally:
+        event.remove(store.engine.sync_engine, 'before_cursor_execute', listen)
+    return seen
+
+
+async def _grow_backlog(store, task, rows):
+    """``rows`` more leaves like ``task``'s: each its own workflow (same state) with one copy of
+    the task, on the same queues."""
+    from sqlalchemy import text
+    flows = [c.name for c in models.CopyWorkflow.__table__.columns if c.name not in ('id', 'leaf_key')]
+    tasks = [c.name for c in models.CopyWorkTask.__table__.columns
+             if c.name not in ('id', 'workflow_id', 'idempotency_key')]
+    async with store.engine.begin() as conn:
+        await conn.execute(text(f"""
+            WITH g AS (SELECT gen_random_uuid() AS wf, gen_random_uuid() AS id, md5(random()::text || n) AS k
+                         FROM generate_series(1, :rows) n),
+                 w AS (INSERT INTO copy_workflows (id, leaf_key, {', '.join(flows)})
+                       SELECT g.wf, g.k, {', '.join('w0.' + c for c in flows)}
+                         FROM g, copy_workflows w0 WHERE w0.id = :wf)
+            INSERT INTO copy_work_tasks (id, workflow_id, idempotency_key, {', '.join(tasks)})
+            SELECT g.id, g.wf, g.k, {', '.join('t0.' + c for c in tasks)}
+              FROM g, copy_work_tasks t0 WHERE t0.id = :id"""), {'rows': rows, 'id': task.id, 'wf': task.workflow_id})
+        await conn.execute(text('ANALYZE copy_workflows, copy_work_tasks'))
+
+
+async def test_align_reads_no_backlog_for_queues_already_active(store):
+    """TM scale E[4]: align holds the global copy lock. A leaf whose tenant and policy queues are
+    already backlogged never uses their siblings' minimum, so computing it (O(live backlog)) only
+    lengthened the lock hold. Their statements read the same buffers at 1k and 10k backlog."""
+    import json
+    from sqlalchemy import text
+    sibling_tenant = await request(store, 'TENANT')
+    sibling_policy = await request(store)
+    own = await request(store)
+    for task in (sibling_tenant, sibling_policy, own):
+        await activate(store, task)
+    leaf = await request(store, identity=own.sla_policy_id)
+
+    async def buffers():
+        out = {}
+        for scope, (statement, parameters) in (await _align_statements(store, leaf)).items():
+            async with store.engine.connect() as conn:
+                plan = (await conn.exec_driver_sql('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + statement,
+                                                   parameters)).scalar()
+            node = (json.loads(plan) if isinstance(plan, str) else plan)[0]['Plan']
+            out[scope] = node['Shared Hit Blocks'] + node['Shared Read Blocks']
+        return out
+    await _grow_backlog(store, own, 1000)
+    small = await buffers()
+    await _grow_backlog(store, own, 9000)
+    big = await buffers()
+    for scope in ('TENANT', 'POLICY'):
+        assert big[scope] <= small[scope] + 10, (scope, small, big)

@@ -75,6 +75,25 @@ async def test_failed_first_backup_reads_everything_again(store, monkeypatch, wo
     assert await gap(store, monkeypatch, worker_module, current) == (True, None)
 
 
+async def test_failure_streak_longer_than_the_window_still_rewinds_to_the_last_good_start(store, monkeypatch, worker_module):
+    """The check reads the newest 64 attempts; 70 failures since the good one take its fallback."""
+    await snapshot(store, day=1, status=models.SnapshotStatus.COMPLETED)
+    for n in range(70):
+        await snapshot(store, status=models.SnapshotStatus.FAILED, at=datetime(2026, 11, 2, 9, 0) + timedelta(minutes=n))
+    current = await snapshot(store, day=4, status=models.SnapshotStatus.IN_PROGRESS)
+    assert await gap(store, monkeypatch, worker_module, current) == (True, '2026-11-01T08:55:00.000Z')
+
+
+async def test_skipped_runs_after_a_good_one_are_no_gap_however_many(store, monkeypatch, worker_module):
+    await snapshot(store, day=1, status=models.SnapshotStatus.COMPLETED)
+    for n in range(70):
+        await snapshot(store, at=datetime(2026, 11, 2, 9, 0) + timedelta(minutes=n),
+                       **(dict(status=models.SnapshotStatus.SKIPPED) if n % 2 else
+                          dict(status=models.SnapshotStatus.COMPLETED, extra={'skipped_concurrent': True})))
+    current = await snapshot(store, day=4, status=models.SnapshotStatus.IN_PROGRESS)
+    assert await gap(store, monkeypatch, worker_module, current) == (False, None)
+
+
 def test_rewound_cursor(worker_module):
     rewind = worker_module._chat_rewound_cursor
     assert rewind('2026-11-03T00:00:00.000Z', False, None) == '2026-11-03T00:00:00.000Z'

@@ -8,7 +8,7 @@ import hashlib
 import json
 from uuid import UUID, uuid4
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import case, exists, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased
 from sqlalchemy.dialects.postgresql import insert
@@ -289,9 +289,14 @@ async def align_ready_workflow(session, workflow_id) -> None:
         ).correlate(CopyWorkQueue).scalar_subquery()
         keys = select(column).where(CopyWorkTask.workflow_id == workflow.id,
             CopyWorkTask.capture_attempt == workflow.capture_attempt, CopyWorkTask.state.in_(('READY', 'RUNNING')))
-        rows = await session.execute(select(CopyWorkQueue,
-            exists(backlog.where(column == CopyWorkQueue.key)).correlate(CopyWorkQueue), minimum,
-        ).where(CopyWorkQueue.scope == scope, CopyWorkQueue.key.in_(keys)))
+        active = exists(backlog.where(column == CopyWorkQueue.key)).correlate(CopyWorkQueue)
+        # The siblings' minimum is read only for a queue that is not already active, the one case
+        # that uses it: TENANT/POLICY queues of a busy tenant never scan the backlog under the lock.
+        # ponytail: an idle queue's minimum is still O(live backlog) under the global lock (RESOURCE
+        # scope: every new resource); a per-parent virtual clock advanced by claim makes it O(1),
+        # but changes the fair-queue rule. Do it when lock-busy time matters (~25-35x TM).
+        rows = await session.execute(select(CopyWorkQueue, active, case((~active, minimum)))
+            .where(CopyWorkQueue.scope == scope, CopyWorkQueue.key.in_(keys)))
         for queue, already_active, sibling_min in rows:
             if not already_active and sibling_min is not None:
                 # A full positive quantum also prevents smaller-key new queues

@@ -9,37 +9,37 @@ from __future__ import annotations
 
 from sqlalchemy import text
 
+from shared.copy_executor import newest_first
+
 # Prior = newest COMPLETED/PARTIAL snapshot of a DIFFERENT job that actually holds mail rows (a
 # 0-row run - fingerprint-skip, empty delta - must not restart the chain empty; an overlay holds
 # its base's rows even when it owns none), is not a reuse-chain pointer, and did not itself fail
 # its carry-forward or a required copy (its inventory is known-incomplete).
 # Shared by the carry-forward (its copy source) and the reuse (its pointer target), so both always
 # name the same snapshot. Binds :rid, :tsid, :jid.
-MAIL_PRIOR_SNAPSHOT_SQL = (
-    "(SELECT s2.id FROM snapshots s2 "
-    "  WHERE s2.resource_id = :rid "
-    "    AND s2.id <> :tsid "
-    "    AND s2.status IN ('COMPLETED', 'PARTIAL') "
-    "    AND s2.job_id IS DISTINCT FROM CAST(:jid AS UUID) "
-    "    AND s2.reuse_of_snapshot_id IS NULL "
-    "    AND s2.reuse_chain_root_id IS NULL "
-    "    AND COALESCE(s2.extra_data->>'mail_carry_forward_failed', 'false') <> 'true' "
-    "    AND COALESCE(s2.extra_data->>'copy_required_failed', 'false') <> 'true' "
-    "    AND COALESCE(s2.extra_data->>'mail_delta_only', 'false') <> 'true' "
-    "    AND COALESCE(s2.extra_data->>'mail_carry_forward_pending', 'false') <> 'true' "
-    "    AND s2.extra_data->>'cancelled_at' IS NULL "
-    "    AND s2.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :tsid) "
-    "    AND (COALESCE(s2.extra_data->>'mail_union_carry_claimed', 'false') = 'true' "
+# Read newest-first through 0034's full-snapshot index (reuse pointers skipped), so a quiet mailbox's
+# run costs O(1) of its history, not O(quiet period).
+MAIL_PRIOR_SNAPSHOT_SQL = newest_first(
+    "s.id",
+    "s.resource_id = :rid AND s.id <> :tsid AND s.status IN ('COMPLETED', 'PARTIAL') "
+    "AND s.reuse_of_snapshot_id IS NULL AND s.reuse_chain_root_id IS NULL "
+    "AND s.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :tsid)",
+    "s.job_id IS DISTINCT FROM CAST(:jid AS UUID) "
+    "    AND COALESCE(s.extra_data->>'mail_carry_forward_failed', 'false') <> 'true' "
+    "    AND COALESCE(s.extra_data->>'copy_required_failed', 'false') <> 'true' "
+    "    AND COALESCE(s.extra_data->>'mail_delta_only', 'false') <> 'true' "
+    "    AND COALESCE(s.extra_data->>'mail_carry_forward_pending', 'false') <> 'true' "
+    "    AND s.extra_data->>'cancelled_at' IS NULL "
+    "    AND (COALESCE(s.extra_data->>'mail_union_carry_claimed', 'false') = 'true' "
     "         OR NOT EXISTS (SELECT 1 FROM snapshot_partitions sp "
-    "                         WHERE sp.snapshot_id = s2.id "
+    "                         WHERE sp.snapshot_id = s.id "
     "                           AND sp.partition_type = 'MAIL_FOLDERS' "
     "                           AND (sp.payload::jsonb) ? 'carry_forward')) "
-    "    AND (s2.overlay_base_id IS NOT NULL "
+    "    AND (s.overlay_base_id IS NOT NULL "
     "         OR EXISTS (SELECT 1 FROM snapshot_items x "
-    "                     WHERE x.snapshot_id = s2.id "
-    "                       AND x.item_type IN ('EMAIL', 'EMAIL_ATTACHMENT'))) "
-    "  ORDER BY s2.created_at DESC "
-    "  LIMIT 1)"
+    "                     WHERE x.snapshot_id = s.id "
+    "                       AND x.item_type IN ('EMAIL', 'EMAIL_ATTACHMENT')))",
+    "s.created_at DESC",
 )
 
 

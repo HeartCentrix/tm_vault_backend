@@ -78,6 +78,7 @@ EXPECTED_CHAIN = [
     ('0029', '0028'),            # tenant_dek + encryption_config
     ('0030', '0029'),            # old stale-sweep restore points never a prior
     ('0031', '0030'),            # snapshots (resource_id, created_at) index
+    ('0034', '0031'),            # history lookup + FK indexes (re-chain after 0032/0033 at merge)
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -108,6 +109,7 @@ PENDING_SUBJECTS = {
     "0029": "tenant_dek and encryption_config",
     "0030": "Old stale-sweep restore points",
     "0031": "Snapshots per-resource history index",
+    "0034": "History lookup and foreign-key indexes",
 }
 
 
