@@ -10,8 +10,8 @@ import os
 import time
 from uuid import UUID
 
-from sqlalchemy import Text, cast, func, or_, select, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Text, any_, bindparam, cast, func, or_, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
 from shared.chat_catalogue import ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved, compact_chat_overlay
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
@@ -719,13 +719,14 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         except Exception as exc:
                             logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
             lap("link")
-            settled = set()
-            if published:
+            settled, left = set(), published & set(keys)
+            if left:
                 # A resumed turn settles the chats this snapshot already published from one query. Walking
                 # each again refreshed progress over all its inventories under the snapshot lock: chats x turns.
                 execution = current_execution()
                 async with session_factory() as session:
-                    rows = {row[0].chat_id: row for row in (await session.execute(_published_query(snapshot_id))).all()}
+                    rows = {row[0].chat_id: row for row in (await session.execute(_published_query(snapshot_id)
+                        .where(SnapshotChatInventory.chat_id == any_(bindparam(None, sorted(left), type_=ARRAY(Text)))))).all()}
                     closed = set() if execution is None else set((await session.scalars(select(ProviderWorkUnit.unit_key)
                         .where(ProviderWorkUnit.work_id == execution.claim.work_id,
                                ProviderWorkUnit.state.in_(("COMPLETED", "FAILED"))))).all())
@@ -753,6 +754,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                             lambda session: refresh_catalogue_progress(session, chat_scope(min(settled))))
                     except Exception as exc:
                         logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
+                await cancel_check()  # with nothing left to capture, no worker checks before the final re-list
             remaining, postponed = iter(keys), []
             yield_requested, processed = False, 0
             # A turn handed back for fairness still waits for captures already running. Free
