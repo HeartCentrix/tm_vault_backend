@@ -68,7 +68,8 @@ class ChatObservationLedger:
                         "graph_id TEXT, parent_graph_id TEXT, file_payload TEXT, PRIMARY KEY(pass,key))")
         self.db.execute("CREATE TABLE expected (pass INTEGER, key TEXT, required INTEGER, PRIMARY KEY(pass,key))")
         self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT)")
-        self.db.execute("CREATE TABLE source_messages (pass INTEGER, message_id TEXT, source_sha256 TEXT NOT NULL, PRIMARY KEY(pass,message_id))")
+        self.db.execute("CREATE TABLE source_messages (pass INTEGER, message_id TEXT, source_sha256 TEXT NOT NULL, created TEXT, "
+                        "PRIMARY KEY(pass,message_id))")
 
     def __enter__(self):
         return self
@@ -82,7 +83,7 @@ class ChatObservationLedger:
         self.db.execute("INSERT INTO expected VALUES (?,?,?) ON CONFLICT(pass,key) DO UPDATE SET required=MAX(required,excluded.required)",
                         (observation, key, int(required)))
 
-    def observe_message(self, observation, message):
+    def observe_message(self, observation, message, created=None):
         # Overlapping pages need one observation per message, independently in each pass.
         identifier = message.get("id")
         if not isinstance(identifier, str) or not identifier:
@@ -94,7 +95,8 @@ class ChatObservationLedger:
         if previous is not None and previous[0] == source:
             return False
         # A refreshed signed URL needs normal verification, not a forced reconciliation.
-        self.db.execute("INSERT OR REPLACE INTO source_messages VALUES (?,?,?)", (observation, identifier, source))
+        self.db.execute("INSERT OR REPLACE INTO source_messages VALUES (?,?,?,?)", (observation, identifier, source,
+                        _instant(created) if created is not None else None))
         return True
 
     def record(self, observation, item):
@@ -131,6 +133,21 @@ class ChatObservationLedger:
         self.db.execute("INSERT INTO observed SELECT ?, key, semantic, binary, item_type, graph_id, parent_graph_id, file_payload "
                         "FROM observed WHERE pass=?", (target, source))
         self.db.execute("INSERT INTO expected SELECT ?, key, required FROM expected WHERE pass=?", (target, source))
+
+    def reset(self, observation):
+        for table in ("observed", "expected"):
+            self.db.execute(f"DELETE FROM {table} WHERE pass=?", (observation,))
+
+    def unchecked(self, observation, after):
+        """[(rowid, key, semantic)] recorded after ``after`` (a rowid), in recording order."""
+        return self.db.execute("SELECT rowid, key, semantic FROM observed WHERE pass=? AND rowid>? ORDER BY rowid",
+                               (observation, after)).fetchall()
+
+    def count_from(self, observation, boundary):
+        """Items (messages and their children) of messages created at or after ``boundary``."""
+        return self.db.execute("SELECT COUNT(*) FROM observed o JOIN source_messages m ON m.pass=o.pass "
+            "AND m.message_id=COALESCE(o.parent_graph_id, o.graph_id) WHERE o.pass=? AND m.created>=?",
+            (observation, _instant(boundary))).fetchone()[0]
 
     def changed_files(self, limit=20):
         """The two passes saw the same items and differ only in file attachments (a file edited while
@@ -605,7 +622,7 @@ class _BinaryPool:
 
 
 async def _observe(*, scope, keeper, factory, storage, source, ledger, observation,
-                   exclude_message=None, folder_path=None):
+                   exclude_message=None, folder_path=None, before=None, cutoff=None, advance=None, before_children=None):
     stats = _Pass()
     file_versions, file_inflight = OrderedDict(), {}
     home_tenant = getattr(source, "home_tenant_id", None)
@@ -646,7 +663,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
         await _observe_pages(scope=scope, keeper=keeper, factory=factory, source=source, ledger=ledger,
             observation=observation, exclude_message=exclude_message, folder_path=folder_path,
             stats=stats, home_tenant=home_tenant, pool=pool, pending=pending, flush=flush,
-            capture_binary=capture_binary)
+            capture_binary=capture_binary, before=before, cutoff=cutoff, advance=advance, before_children=before_children)
     finally:
         await pool.cancel()
     return stats
@@ -721,20 +738,33 @@ async def _known_unavailable(factory, scope) -> set:
 
 
 async def _observe_pages(*, scope, keeper, factory, source, ledger, observation, exclude_message, folder_path,
-                         stats, home_tenant, pool, pending, flush, capture_binary):
+                         stats, home_tenant, pool, pending, flush, capture_binary, before=None, cutoff=None, advance=None,
+                         before_children=None):
+    """``before``: list only messages created before it (newer ones were read in earlier turns).
+    ``cutoff``: messages created after it belong to the next backup. ``advance(boundary)``: called
+    once every message created at or after ``boundary`` is staged (pass 1) or observed (pass 2) with
+    its children. ``before_children(prepared)``: awaited before a page's children are read."""
     gone = None   # read once, at the chat's first hosted content
+    frozen, advance_at = False, 0.0
+    listing = (source.iter_message_pages(scope.chat_id, before=before) if before is not None
+               else source.iter_message_pages(scope.chat_id))
     try:
-        async for page in _prefetched(source.iter_message_pages(scope.chat_id)):
+        async for page in _prefetched(listing):
             keeper.check()
             prepared, parents = [], []
             known = await _known_hosted(factory, scope, [raw for raw in page if isinstance(raw, dict)
                                                            and message_references_hosted_content(raw)])
+            created = [_when(raw.get("createdDateTime")) if isinstance(raw, dict) and raw.get("createdDateTime") else None
+                       for raw in page]
             try:
-                for raw in page:
+                for raw, when in zip(page, created):
+                    # Graph ignores the filter outside its one supported ordering: skip newer rows here too.
+                    if when is not None and ((before is not None and when >= before) or (cutoff is not None and when > cutoff)):
+                        continue
                     parent = _without_home_tenant(stable_attachment_references(dict(raw)), home_tenant)
                     if exclude_message is not None and exclude_message({**parent, "_chat_folder_path": folder_path}):
                         continue
-                    if not ledger.observe_message(observation, raw):
+                    if not ledger.observe_message(observation, raw, created=when):
                         stats.duplicate_messages += 1
                         continue
                     identifier = parent.get("id")
@@ -780,6 +810,8 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                     began = time.monotonic()
                     await _stage(factory, keeper, batch)
                     stats.stage_s += time.monotonic() - began
+            if before_children is not None and prepared:
+                await before_children(prepared)
             for identifier, attachments, hosted, marker in prepared:
                 for kind, values in (("CHAT_ATTACHMENT", attachments), ("CHAT_HOSTED_CONTENT", hosted)):
                     for child in values:
@@ -802,6 +834,17 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                             await pool.submit(capture_binary(kind, child, identifier, marker))
                         await flush(200)
             stats.pages += 1
+            if advance is not None and page:
+                frozen = frozen or None in created or bool(stats.unresolved)
+                if not frozen and time.monotonic() >= advance_at:
+                    # ponytail: drains the binary pool at each cursor move (every CHAT_RESUME_CHECKPOINT_S);
+                    # track per-page tasks if that stall ever shows in chat throughput.
+                    await pool.drain()
+                    await flush()
+                    frozen = bool(stats.unresolved)
+                    if not frozen:
+                        await advance(min(created).replace(microsecond=0) + timedelta(seconds=1))
+                        advance_at = time.monotonic() + float(os.getenv("CHAT_RESUME_CHECKPOINT_S", "60"))
             logger.info(
                 "chat_capture_progress attempt_id=%s observation=%s pages=%s messages_observed=%s "
                 "hosted_enumerations=%s duplicate_messages_skipped=%s verified_binary=%s unresolved=%s stage_s=%.1f hosted_reused=%s",
@@ -818,6 +861,12 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
         # Children already started still land (as before, when they ran inline).
         await pool.drain()
         await flush()
+
+
+def _second_pass_resume_enabled():
+    """CHAT_CAPTURE_RESUME_SECOND_PASS (with CHAT_CAPTURE_RESUME): pass 2 keeps a cursor too. Off by
+    default, with resume, until a tenant probe confirms the `createdDateTime lt` listing."""
+    return os.getenv("CHAT_CAPTURE_RESUME_SECOND_PASS", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _single_pass_enabled():
@@ -838,13 +887,75 @@ async def _discard_attempt(session, lease, scope, reason):
     """Drop an unpublished attempt's snapshot links so a fresh attempt can stage the chat."""
     if await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id)) is not None:
         raise catalogue.ChatCatalogueConflict("terminal inventory cannot restart")
-    matching = exists(select(ChatInventoryItem.logical_key).where(
-        ChatInventoryItem.inventory_id == lease.staged_inventory_id,
-        ChatInventoryItem.logical_key == SnapshotItem.external_id,
-        ChatInventoryItem.version_id == SnapshotItem.chat_version_id))
-    await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == scope.snapshot_id, matching))
+    await catalogue.drop_attempt_links(session, scope.snapshot_id, lease.staged_inventory_id)
     attempt = await session.get(ChatCaptureAttempt, lease.attempt_id)
     attempt.state, attempt.failure_reason = "FAILED", reason
+
+
+async def _rebuild_first_pass(factory, ledger, inventory_id):
+    """An adopted capture's pass 1 spans several turns: all its staged rows are pass 1's observation,
+    recorded as a live pass records them, so publish validates exactly what pass 2 is compared with.
+    One streamed read of the chat's rows per adopted attempt, not per turn."""
+    async def load(session):
+        ledger.reset(0)
+        unavailable = []
+        rows = await session.stream_scalars(select(ChatItemVersion).join(ChatInventoryItem,
+            ChatInventoryItem.version_id == ChatItemVersion.id).where(ChatInventoryItem.inventory_id == inventory_id)
+            .execution_options(yield_per=1000))
+        async for version in rows:
+            item = catalogue._captured(version)
+            ledger.record(0, item)
+            if item.item_type in catalogue._MESSAGE_TYPES:
+                for entry in (item.payload.get("chat_catalogue_expected_children") or {}).get("items") or ():
+                    ledger.expect(0, entry["item_type"], entry["graph_id"], item.graph_id, required=entry["requires_content"])
+            elif item.payload.get(SOURCE_UNAVAILABLE_FIELD) is True:
+                unavailable.append((item.item_type, item.graph_id, item.parent_graph_id))
+        for child in unavailable:
+            ledger.unavailable(0, *child)
+    await run_catalogue_transaction(factory, load)
+
+
+async def _matches_staged(factory, ledger, inventory_id, rows):
+    """Each (key, semantic) equals the staged row of that key: a pass 2 spread over several turns is
+    proven against what pass 1 staged. One keyed read per 500 rows."""
+    for start in range(0, len(rows), 500):
+        batch = dict(rows[start:start + 500])
+
+        async def load(session, keys=list(batch)):
+            return (await session.execute(select(ChatInventoryItem.logical_key, ChatItemVersion)
+                .join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id)
+                .where(ChatInventoryItem.inventory_id == inventory_id, ChatInventoryItem.logical_key.in_(keys)))).all()
+        staged = {key: observation_semantic(catalogue._captured(version), ledger.observation_hash_version)
+                  for key, version in await run_catalogue_transaction(factory, load)}
+        if staged != batch:
+            return False
+    return True
+
+
+async def _staged_count(factory, inventory_id):
+    async def count(session):
+        return await session.scalar(select(func.count()).select_from(ChatInventoryItem)
+                                    .where(ChatInventoryItem.inventory_id == inventory_id))
+    return await run_catalogue_transaction(factory, count)
+
+
+async def _first_pass_unavailable(factory, ledger, scope, inventory_id, prepared):
+    """This page's children that pass 1 (an earlier turn) recorded unavailable, from their staged rows:
+    a resumed pass 2 does not ask Microsoft again for bytes it could not serve."""
+    children = {qualified_chat_item_key(scope.chat_id, kind, child["id"], identifier): (kind, child["id"], identifier)
+                for identifier, attachments, hosted, _ in prepared
+                for kind, values in (("CHAT_ATTACHMENT", attachments), ("CHAT_HOSTED_CONTENT", hosted)) for child in values}
+    if not children:
+        return
+
+    async def find(session):
+        return (await session.execute(select(ChatInventoryItem.logical_key, ChatItemVersion.payload)
+            .join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id)
+            .where(ChatInventoryItem.inventory_id == inventory_id, ChatInventoryItem.logical_key.in_(list(children)),
+                   ChatItemVersion.object_id.is_(None)))).all()
+    for key, payload in await run_catalogue_transaction(factory, find):
+        if isinstance(payload, dict) and payload.get(SOURCE_UNAVAILABLE_FIELD) is True:
+            ledger.expect(0, *children[key], required=False)
 
 
 async def _restart(factory, keeper, scope):
@@ -862,6 +973,11 @@ def _recorded_filter(attempt):
         if isinstance(entry, dict) and "source_filter_sha256" in entry:
             return entry["source_filter_sha256"]
     return None
+
+
+def _instant(value):
+    """A comparable UTC text form of an aware datetime."""
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
 
 
 def _when(value):
@@ -1560,19 +1676,21 @@ async def capture_chat_inventory(*, scope, graph_client, storage, session_factor
         if not 1 <= capacity <= 64:
             raise ValueError('chat capture concurrency must be between 1 and 64')
         _CAPTURE_SLOTS[loop] = asyncio.Semaphore(capacity)
-    unit = current_unit()
-    # Without a provider unit (PROVIDER_WORK_ENABLED=false) the chat gets one budget per run;
-    # a fixed 1,800 s cut TM's 361 MB chat off every cycle (finding D).
-    remaining = (max(0, (unit.deadline_at - datetime.now(timezone.utc)).total_seconds()) if unit
-                 else float(os.getenv('CHAT_CAPTURE_DEADLINE_S', '7200')))
-    deadline = asyncio.timeout(remaining)
+    unit, deadline = current_unit(), None
     try:
-        async with deadline, provider_live_wait_scope(), _CAPTURE_SLOTS[loop]:
-            return await _capture_chat_inventory(scope=scope, graph_client=graph_client, storage=storage,
-                session_factory=session_factory, folder_path=folder_path,
-                exclude_message=exclude_message, scope_filter_hash=scope_filter_hash)
+        # The budget starts once a slot is held: time queued behind other chats is not this chat's.
+        async with _CAPTURE_SLOTS[loop]:
+            # Without a provider unit (PROVIDER_WORK_ENABLED=false) the chat gets one budget per run;
+            # a fixed 1,800 s cut TM's 361 MB chat off every cycle (finding D).
+            remaining = (max(0, (unit.deadline_at - datetime.now(timezone.utc)).total_seconds()) if unit
+                         else float(os.getenv('CHAT_CAPTURE_DEADLINE_S', '7200')))
+            deadline = asyncio.timeout(remaining)
+            async with deadline, provider_live_wait_scope(remaining=None if unit else remaining):
+                return await _capture_chat_inventory(scope=scope, graph_client=graph_client, storage=storage,
+                    session_factory=session_factory, folder_path=folder_path,
+                    exclude_message=exclude_message, scope_filter_hash=scope_filter_hash)
     except TimeoutError:
-        if not deadline.expired():
+        if deadline is None or not deadline.expired():
             raise
         raise ProviderBudgetExhausted('chat capture original deadline exhausted') from None
 
@@ -1587,28 +1705,90 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
     started = unit.created_at if unit else datetime.now(timezone.utc)
     if exclude_message is not None and not scope_filter_hash:
         raise ValueError("source exclusions require a stable configured filter hash")
+    # Resume (finding D[6]): pass 1 records a createdDateTime cursor in the chat's provider unit; a later
+    # turn re-fences the same attempt and lists only older messages. Pass 2 is a full listing compared
+    # with every staged row, or (CHAT_CAPTURE_RESUME_SECOND_PASS) keeps a cursor too and proves each
+    # item and the total against the staged rows. Messages created after the unit began belong to the
+    # next backup (evidence started_at is the unit's start), so a capture spread over many turns is
+    # not restarted by every new message.
+    resume = catalogue.resume_enabled() and unit is not None
+    second_resume = resume and _second_pass_resume_enabled()
+    saved = ((unit.checkpoint or {}).get("chat_resume") or {}) if resume else {}
+    cutoff = started if resume else None
     async with _source(graph_client, scope.principal_id) as source:
         if effective_capture_scope_hash(source.permission_scope_hash, scope_filter_hash) != scope.permission_scope_hash:
             raise ValueError("capture scope differs from pinned source configuration")
         for retry in range(unit.reconciliations if unit else 0, 3):
-            async def begin(session):
+            async def begin(session, saved=saved):
+                if saved.get("v") == 1:
+                    lease = await catalogue.resume_capture(session, scope=scope, attempt_id=UUID(saved["attempt"]),
+                        observation_hash_version=observation_version)
+                    if lease is not None:
+                        return lease, True
                 lease = await catalogue.begin_capture(session, scope=scope, folder_path=folder_path,
                     observation_hash_version=observation_version)
                 if scope_filter_hash is not None:
                     attempt = await session.get(ChatCaptureAttempt, lease.attempt_id)
                     attempt.evidence_history = [{"source_filter_sha256": scope_filter_hash}]
-                return lease
-            lease = await run_catalogue_transaction(session_factory, begin)
+                return lease, False
+            lease, adopted = await run_catalogue_transaction(session_factory, begin)
+            resumed = saved if adopted else {}
+            saved = {}
             keeper = _CaptureLeaseKeeper(session_factory, lease)
             renewer = asyncio.create_task(keeper.run())
+            pass_two = resumed.get("pass") == 1
+            # Part B: a pass 2 that began in an earlier turn is proven against the staged rows themselves.
+            verify = pass_two and second_resume
+            cursor = [datetime.fromisoformat(resumed["before"]) if resumed.get("before") and not pass_two else None]
+            second_cursor = {"before": datetime.fromisoformat(resumed["before"]) if verify and resumed.get("before") else None,
+                             "base": int(resumed.get("matched") or 0) if verify else 0, "checked": 0, "equal": True}
+
+            async def save(state):
+                try:
+                    await checkpoint_unit(state="PENDING", extend=True, checkpoint={"chat_resume": {
+                        "v": 1, "attempt": str(keeper.lease.attempt_id), **state}})
+                except Exception as exc:
+                    # The cursor only lags: the next turn re-lists from the last saved one.
+                    logger.warning("chat_resume_checkpoint_failed attempt_id=%s error=%s", keeper.lease.attempt_id, type(exc).__name__)
+
+            async def advance(boundary):
+                if cursor[0] is None or boundary < cursor[0]:
+                    cursor[0] = boundary
+                    await save({"pass": 0, "before": boundary.isoformat()})
+
+            async def checked():
+                """Every pass-2 item so far equals its staged row."""
+                rows = ledger.unchecked(1, second_cursor["checked"])
+                if rows and second_cursor["equal"]:
+                    second_cursor["equal"] = await _matches_staged(session_factory, ledger, lease.staged_inventory_id,
+                                                                   [(key, semantic) for _, key, semantic in rows])
+                    second_cursor["checked"] = rows[-1][0]
+                return second_cursor["equal"]
+
+            async def advance_second(boundary):
+                # matched: the items of messages created at or after the cursor, each equal to its staged
+                # row. This turn lists only older messages, so earlier turns' count carries over.
+                if (second_cursor["before"] is None or boundary < second_cursor["before"]) and await checked():
+                    second_cursor["before"] = boundary
+                    await save({"pass": 1, "before": boundary.isoformat(),
+                                "matched": second_cursor["base"] + ledger.count_from(1, boundary)})
             try:
                 with ChatObservationLedger(scope, observation_hash_version=lease.observation_hash_version) as ledger:
                     first, second = _Pass(), _Pass()
                     movement, movement_reason = False, "observation fingerprints differ"
                     try:
-                        first = await _observe(scope=scope, keeper=keeper, factory=session_factory, storage=storage,
-                            source=source, ledger=ledger, observation=0, exclude_message=exclude_message, folder_path=folder_path)
-                        if (first.complete and not first.unresolved and _single_pass_enabled() and
+                        if pass_two:
+                            first = _Pass(complete=True)   # pass 1 finished in an earlier turn
+                        else:
+                            first = await _observe(scope=scope, keeper=keeper, factory=session_factory, storage=storage,
+                                source=source, ledger=ledger, observation=0, exclude_message=exclude_message,
+                                folder_path=folder_path, before=cursor[0] if adopted else None, cutoff=cutoff,
+                                advance=advance if resume else None)
+                        if adopted and not verify:
+                            await _rebuild_first_pass(session_factory, ledger, keeper.lease.staged_inventory_id)
+                        if resume and first.complete and not first.unresolved and not pass_two:
+                            await save({"pass": 1})
+                        if (not verify and first.complete and not first.unresolved and _single_pass_enabled() and
                                 await _verified_state(session_factory, scope, ledger.fingerprint(0), lease.observation_hash_version)):
                             # Pass 1 reproduced a state two passes already verified COMPLETE:
                             # that is a consistent observation, so the second listing is skipped.
@@ -1618,13 +1798,34 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                                         lease.attempt_id, scope.chat_id, first.messages)
                         else:
                             second = await _observe(scope=scope, keeper=keeper, factory=session_factory, storage=storage,
-                                source=source, ledger=ledger, observation=1, exclude_message=exclude_message, folder_path=folder_path)
-                        movement = (first.complete and second.complete and not first.unresolved and not second.unresolved and
-                                    ledger.fingerprint(0) != ledger.fingerprint(1))
-                        if movement:
+                                source=source, ledger=ledger, observation=1, exclude_message=exclude_message,
+                                folder_path=folder_path, cutoff=cutoff, before=second_cursor["before"],
+                                advance=advance_second if second_resume else None,
+                                before_children=(lambda prepared: _first_pass_unavailable(session_factory, ledger, scope,
+                                    lease.staged_inventory_id, prepared)) if verify else None)
+                        if verify:
+                            # Every pass-2 item equals its staged row, and those of earlier turns (matched)
+                            # plus this turn's are as many as the staged rows: the two sets are equal.
+                            settled = second.complete and not second.unresolved
+                            proven = settled and await checked() and (second_cursor["base"] + ledger.item_count(1)
+                                == await _staged_count(session_factory, lease.staged_inventory_id))
+                            movement = settled and not proven
+                            if movement:
+                                movement_reason = "resumed second pass differs from the staged rows"
+                            else:
+                                await _rebuild_first_pass(session_factory, ledger, lease.staged_inventory_id)
+                                if proven:
+                                    ledger.mirror(0, 1)
+                        else:
+                            movement = (first.complete and second.complete and not first.unresolved and not second.unresolved and
+                                        ledger.fingerprint(0) != ledger.fingerprint(1))
+                        if movement and not verify:
                             movement = not await _refetch_changed_files(scope=scope, keeper=keeper, factory=session_factory,
                                 storage=storage, source=source, ledger=ledger, observation_hash_version=lease.observation_hash_version)
-                    except ChatSourceMovement as exc:
+                    except (ChatSourceMovement, catalogue.ChatStagedVersionChanged) as exc:
+                        # A resumed attempt re-reads messages it staged in an earlier turn: a new version is movement.
+                        if not isinstance(exc, ChatSourceMovement) and not adopted:
+                            raise
                         movement, first.conflicts, movement_reason = True, 1, str(exc)
                     if movement:
                         mismatch = {**ledger.difference_details(), "movement_reason": movement_reason}
@@ -1637,7 +1838,7 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                         await run_catalogue_transaction(session_factory, save_mismatch)
                     if movement and retry < 2:
                         await _restart(session_factory, keeper, scope)
-                        await checkpoint_unit(state="PENDING", reconciliations=1)
+                        await checkpoint_unit(state="PENDING", reconciliations=1, checkpoint={} if resume else None)
                         continue
                     evidence = CaptureEvidence(first.complete, second.complete,
                         ledger.fingerprint(0), ledger.fingerprint(1), first.conflicts + int(movement),

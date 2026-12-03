@@ -10,6 +10,7 @@ import asyncio
 import re
 import base64
 from contextlib import asynccontextmanager
+from datetime import timezone
 import hashlib
 import json
 import logging
@@ -318,14 +319,19 @@ class StrictChatGraphSource:
             for chat in page:
                 yield chat
 
-    async def iter_message_pages(self, chat_id: str) -> AsyncIterator[list[dict]]:
+    async def iter_message_pages(self, chat_id: str, *, before=None) -> AsyncIterator[list[dict]]:
         # Membership comes from the principal-scoped chat list; message reads use the
         # direct chat route. On a real tenant the user-nested route returned inconsistent
         # subsets (364 vs 11 messages) while /chats/{id}/messages was stable.
         # Creation order: the default (lastModifiedDateTime) listing returned 139 of a meeting
         # chat's 4,689 messages on a real tenant; createdDateTime desc returned all of them.
+        # ``before`` (aware datetime) resumes a listing: Graph honours `createdDateTime lt` only together
+        # with this $orderby (otherwise it ignores the filter; callers also skip newer rows themselves).
         path = f"/chats/{_component(chat_id)}/messages"
-        async for page in self._pages(path, params={"$top": "50", "$orderby": "createdDateTime desc"}):
+        params = {"$top": "50", "$orderby": "createdDateTime desc"}
+        if before is not None:
+            params["$filter"] = f"createdDateTime lt {before.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%S.000Z}"
+        async for page in self._pages(path, params=params):
             if len(page) > 50 or any(row.get("chatId", chat_id) != chat_id for row in page):
                 raise ChatGraphError("Graph message page changed collection scope")
             yield page

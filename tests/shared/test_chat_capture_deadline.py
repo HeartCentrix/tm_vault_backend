@@ -27,3 +27,38 @@ async def test_capture_deadline_without_provider_unit_is_configurable(monkeypatc
     result = await chat_capture.capture_chat_inventory(scope=None, graph_client=None, storage=None,
                                                        session_factory=None)
     assert result == "captured" and seen == [expected]
+
+
+async def test_fallback_deadline_starts_after_capture_slot(monkeypatch):
+    """Finding D[1]: the per-chat budget counted time queued behind other chats' slots."""
+    from weakref import WeakKeyDictionary
+    monkeypatch.setattr(chat_capture, "_CAPTURE_SLOTS", WeakKeyDictionary())
+    monkeypatch.setenv("CHAT_CAPTURE_CONCURRENCY", "1")
+    monkeypatch.setenv("CHAT_CAPTURE_DEADLINE_S", "0.2")
+
+    async def work(**_):
+        await asyncio.sleep(0.15)
+        return "captured"
+
+    monkeypatch.setattr(chat_capture, "_capture_chat_inventory", work)
+    results = await asyncio.gather(*(chat_capture.capture_chat_inventory(scope=None, graph_client=None,
+        storage=None, session_factory=None) for _ in range(2)))
+    assert results == ["captured", "captured"]
+
+
+async def test_no_unit_live_wait_uses_capture_deadline(monkeypatch):
+    """Finding D[0]: without a provider unit the live-wait marker expired at a fixed 1,800 s."""
+    import time
+    from types import SimpleNamespace
+    from shared import provider_runtime
+    monkeypatch.setenv("CHAT_CAPTURE_DEADLINE_S", "7200")
+    real = time.monotonic
+
+    async def work(**_):
+        monkeypatch.setattr(provider_runtime, "time", SimpleNamespace(monotonic=lambda: real() + 1801))
+        provider_runtime.check_provider_turn()
+        return "captured"
+
+    monkeypatch.setattr(chat_capture, "_capture_chat_inventory", work)
+    assert await chat_capture.capture_chat_inventory(scope=None, graph_client=None, storage=None,
+                                                     session_factory=None) == "captured"

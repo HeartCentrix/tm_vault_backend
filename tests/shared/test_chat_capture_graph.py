@@ -895,3 +895,23 @@ async def test_hosted_video_bytes_are_tried_once_not_retried(source_factory, mon
                     pass
         assert raised.value.status_code == 500
         assert sum(r.url.path.endswith("/$value") for r in requests) == sent, view
+
+
+async def test_resumed_message_listing_filters_created_before_with_desc_order(source_factory):
+    """Finding D[6]: a resumed chat lists only messages older than its cursor; Graph applies
+    `createdDateTime lt` only with `$orderby=createdDateTime desc`."""
+    from datetime import datetime, timedelta, timezone
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json={'value': []})
+
+    make, *_ = source_factory
+    before = datetime(2026, 1, 1, 7, 31, 1, tzinfo=timezone(timedelta(hours=5)))
+    async with make(handler) as source:
+        assert [page async for page in source.iter_message_pages('chat', before=before)] == [[]]
+        assert [page async for page in source.iter_message_pages('chat')] == [[]]
+    assert seen[0]['$filter'] == 'createdDateTime lt 2026-01-01T02:31:01.000Z'
+    assert seen[0]['$orderby'] == 'createdDateTime desc'
+    assert '$filter' not in seen[1]

@@ -1455,6 +1455,23 @@ async def test_renamed_chat_folder_copies_rows_instead_of_pointing(store, adapte
     assert {row[5] for row in await chat_rows(store, scope.snapshot_id)} == {"chats/Renamed", "chats/chat-beta"}
 
 
+async def test_backup_holding_a_suspended_capture_does_not_point_at_the_prior(store, adapters, monkeypatch):
+    """A resumable capture keeps its staged rows in the backup (finding D[6]); a pointer would hide them."""
+    from shared.models import ChatCaptureAttempt, Snapshot
+    monkeypatch.setenv("CHAT_INCREMENTAL_REUSE", "true")
+    first = await _two_chat_backup(store, adapters)
+    scope = await store.new_scope()
+    from test_chat_catalogue_postgres import message as staged_message
+    lease = await store.begin(replace(scope, chat_id="chat-gamma"))
+    await store.stage(lease, [staged_message()])
+    async with store.factory.begin() as session:
+        attempt = await session.get(ChatCaptureAttempt, lease.attempt_id)
+        attempt.state, attempt.failure_reason = "SUPERSEDED", "resumable"
+    assert await _link_all(adapters, store, first, scope) == {"chat-alpha", "chat-beta"}
+    async with store.factory() as session:
+        assert (await session.get(Snapshot, scope.snapshot_id)).reuse_of_snapshot_id is None
+
+
 async def test_new_counts_after_a_pointer_backup_count_only_new_versions(store, adapters, monkeypatch):
     """Railway 2026-11-06 change incremental: after a no-change run whose backups pointed at their prior
     (no rows of their own), the next backup compared its rows with the pointer's zero rows, so every

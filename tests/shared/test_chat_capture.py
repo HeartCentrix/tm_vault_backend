@@ -192,7 +192,7 @@ async def cancelled_capture(monkeypatch, request):
     selected = scope()
     lease = SimpleNamespace(observation_hash_version=1)
     execution = SimpleNamespace(claim=object(), deferred=None) if request.param else None
-    unit = SimpleNamespace(created_at=datetime.now(timezone.utc), deadline_at=datetime.now(timezone.utc)+timedelta(minutes=5), reconciliations=0, key="chat") if request.param else None
+    unit = SimpleNamespace(created_at=datetime.now(timezone.utc), deadline_at=datetime.now(timezone.utc)+timedelta(minutes=5), reconciliations=0, key="chat", checkpoint=None) if request.param else None
     state = SimpleNamespace(entered=asyncio.Event(), started=asyncio.Event(), release=asyncio.Event(),
         cancelled=asyncio.Event(), finished=asyncio.Event(), committed=[], rolled_back=[], errors=[],
         failure=None, late_failure=None, capture=capture)

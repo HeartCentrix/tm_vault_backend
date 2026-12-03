@@ -11,9 +11,9 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import delete, exists, func, or_, select, text, union_all
 
-from shared.chat_catalogue import ChatCatalogueIntegrityError
+from shared.chat_catalogue import RESUMABLE, ChatCatalogueIntegrityError, drop_attempt_links
 from shared.models import (ChatBlobObject, ChatCataloguePin, ChatCaptureAttempt, ChatInventory,
-                           ChatInventoryItem, ChatItemVersion, Snapshot,
+                           ChatInventoryItem, ChatItemVersion, Snapshot, SnapshotStatus,
                            SnapshotChatInventory, SnapshotItem)
 
 log = logging.getLogger(__name__)
@@ -194,7 +194,12 @@ async def _retire_unused_inventories(session, limit):
         ~exists().where(SnapshotChatInventory.inventory_id == ChatInventory.id),
         ~exists().where(ChatCataloguePin.inventory_id == ChatInventory.id),
         ~exists().where(ChatCaptureAttempt.staged_inventory_id == ChatInventory.id,
-            ChatCaptureAttempt.state.in_(_ACTIVE_CAPTURE), ChatCaptureAttempt.expires_at > now))
+            ChatCaptureAttempt.state.in_(_ACTIVE_CAPTURE), ChatCaptureAttempt.expires_at > now),
+        # A running backup's captures stay: a suspended one resumes, a crashed one's rows are
+        # dropped by the chat's next capture. Collected here they left orphan rows that failed
+        # every later staging of that chat in the backup.
+        ~exists().where(ChatCaptureAttempt.id == ChatInventory.capture_attempt_id,   # primary-key probes
+            Snapshot.id == ChatCaptureAttempt.snapshot_id, Snapshot.status == SnapshotStatus.IN_PROGRESS))
         .order_by(ChatInventory.created_at, ChatInventory.id).limit(limit))).all())
     count = 0
     for inventory_id in candidates:
@@ -223,6 +228,10 @@ async def _retire_unused_inventories(session, limit):
             continue
         if await session.scalar(select(exists().where(SnapshotChatInventory.capture_attempt_id.in_(ids)))):
             continue
+        for attempt in attempts:
+            if attempt.failure_reason == RESUMABLE and attempt.snapshot_id is not None:
+                # Never resumed (the job was cancelled): its rows go, as a suspension dropped them before.
+                await drop_attempt_links(session, attempt.snapshot_id, inventory_id)
         await session.execute(delete(ChatInventory).where(ChatInventory.id == inventory_id))
         await session.execute(delete(ChatCaptureAttempt).where(ChatCaptureAttempt.id.in_(ids)))
         count += 1
