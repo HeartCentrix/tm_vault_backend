@@ -217,14 +217,23 @@ async def claim_due_work(session, *, owner_id, lease_seconds=120):
     owner_id = _uuid(owner_id)
     # The cluster-wide control lock covers only capacity, the fair choice and a committed
     # reservation (it counts as running at once); validation runs in the caller's transaction.
-    async with AsyncSession(session.bind, expire_on_commit=False) as reserving:
-        async with reserving.begin():
-            reserved = await _reserve_due_work(reserving, owner_id=owner_id, lease_seconds=lease_seconds)
+    for _ in range(64):
+        async with AsyncSession(session.bind, expire_on_commit=False) as reserving:
+            async with reserving.begin():
+                reserved = await _reserve_due_work(reserving, owner_id=owner_id, lease_seconds=lease_seconds)
+        if reserved is not _RESORT:
+            break
+    else:
+        return None
     if reserved is None:
         return None
     # ponytail: if this transaction aborts, the reservation holds its slot until the lease
     # expires (lease_seconds), like a worker that crashed right after claiming.
     return await _admit_reserved(session, reserved, owner_id=owner_id)
+
+
+# A cooled queue was re-floored and committed; choose again in a fresh transaction.
+_RESORT = object()
 
 
 @dataclass(frozen=True)
@@ -297,8 +306,10 @@ async def _reserve_due_work(session, *, owner_id, lease_seconds):
                     queue.virtual_finish = max(queue.virtual_finish, floor or 0)
             row.continuation = {**row.continuation, 'queue_was_cooling': False}
             await session.flush()
-            # Re-sort after changing service clocks; do not use the stale order.
-            continue
+            # Re-sort after changing service clocks, in a new transaction: charging the next pick
+            # here would lock its tenant queue while holding this resource queue, the reverse of
+            # ensure_work's tenant -> policy -> resource order (rehearsal deadlock 2026-12-03).
+            return _RESORT
         prior = (row.state, row.lease_owner_id, row.lease_expires_at)
         row.state, row.lease_owner_id = 'RESUMING', owner_id
         row.lease_expires_at = now + timedelta(seconds=lease_seconds)

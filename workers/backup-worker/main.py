@@ -5451,10 +5451,13 @@ class BackupWorker:
     async def _enqueue_provider_message(self, message):
         """Persist intake before acknowledging; polling survives broker loss."""
         from shared import provider_work
+        from shared.db_retry import run_db_transaction
         from shared.models import ProviderWork
         partition_id = uuid.UUID(str(message['partitionId'])) if message.get('partitionId') else None
         if partition_id:
-            async with async_session_factory.begin() as session:
+            # Intake transactions replay on deadlock/serialization aborts (ensure_work is idempotent),
+            # so a lock-cycle victim still persists its work instead of failing the message.
+            async def intake_partition(session):
                 part = await session.get(SnapshotPartition, partition_id)
                 if part is None or part.status in ('COMPLETED', 'FAILED'):
                     return True
@@ -5473,6 +5476,8 @@ class BackupWorker:
                     snapshot_token=snap.lease_token, job_token=job.lease_token,
                     partition_id=part.id, partition_token=part.lease_token,
                     continuation={'message': envelope})
+            if await run_db_transaction(async_session_factory, intake_partition):
+                return True
         else:
             ids = message.get('resourceIds') or ([message['resourceId']] if message.get('resourceId') else [])
             if not ids or not message.get('jobId'):
@@ -5502,10 +5507,9 @@ class BackupWorker:
                     await session.execute(sa_update(Job).where(Job.id == job_id,
                         Job.status.in_((JobStatus.QUEUED, JobStatus.PENDING)),
                         Job.lease_token == original_job_token).values(status=JobStatus.RUNNING))
-                async with async_session_factory.begin() as session:
-                    await provider_work.ensure_work(session, snapshot_id=snapshot.id,
-                        snapshot_token=snapshot.lease_token, job_token=original_job_token,
-                        continuation={'message': leaf_message})
+                await run_db_transaction(async_session_factory, lambda session: provider_work.ensure_work(
+                    session, snapshot_id=snapshot.id, snapshot_token=snapshot.lease_token,
+                    job_token=original_job_token, continuation={'message': leaf_message}))
                 lease_unregister('snapshots', snapshot.id)
         runner = getattr(self, '_provider_work_runner', None)
         if runner:
