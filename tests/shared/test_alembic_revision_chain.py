@@ -82,6 +82,7 @@ EXPECTED_CHAIN = [
     ('0033', '0032'),            # chat live progress counted once per chat
     ('0034', '0033'),            # history lookup + FK indexes
     ('0035', '0034'),            # work-history prune indexes
+    ('0036', '0035'),            # SLA Teams chats default on
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -116,6 +117,7 @@ PENDING_SUBJECTS = {
     "0033": "Chat live progress counts each published chat once",
     "0034": "History lookup and foreign-key indexes",
     "0035": "Work-history prune indexes",
+    "0036": "SLA Teams chats default on",
 }
 
 
