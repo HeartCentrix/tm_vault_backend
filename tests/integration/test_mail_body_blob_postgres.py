@@ -615,3 +615,19 @@ async def test_restore_to_mailbox_reads_from_the_items_own_backend(vault, monkey
     worker.worker_id = "t"
     async with vault.factory() as session:
         await worker._restore_email_to_mailbox(Graph(), target, rows["AAMk-1"], session)
+
+
+async def test_content_for_rows_without_the_marker_is_unchanged_when_no_azure_shards(vault, monkeypatch):
+    """Only body-in-blob rows read through the router without Azure shards; a row-held message
+    that also has a blob (Tier-1) keeps today's /content answer from the row."""
+    from shared.azure_storage import azure_storage_manager
+    monkeypatch.setattr(azure_storage_manager, "shards", [])
+    sid, _ = await vault.snapshot(OK)
+    await vault.capture(sid, [MESSAGES[0]])
+    row = (await vault.items(sid))["AAMk-1"]
+    async with vault.factory.begin() as session:
+        await session.execute(text("UPDATE snapshot_items SET blob_path = 'tier1/m1' WHERE id = :i"), {"i": row.id})
+    vault.store.blobs[(vault.container, "tier1/m1")] = json.dumps({"from": "blob"}).encode()
+    async with vault.factory() as db:
+        content = await _api().get_item_content(str(sid), str(row.id), download=False, db=db)
+    assert content == {"source": "metadata", "content": MESSAGES[0]}

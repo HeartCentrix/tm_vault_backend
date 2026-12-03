@@ -2072,7 +2072,7 @@ async def _load_mail_raw_or_502(db: AsyncSession, snapshot_id: str, item: Snapsh
     """The full message of a body-in-blob EMAIL row, read from the email container only, within
     MAIL_OPEN_TIMEOUT_S. Anything else is a 502 MAIL_BODY_UNAVAILABLE: the Recovery page shows its
     "Couldn't load" state and never a slim or empty body."""
-    shard, tenant_id, _ = await _load_blob_context(db, snapshot_id)
+    shard, tenant_id, _ = await _load_blob_context(db, snapshot_id, require_azure_shards=False)
     try:
         if shard is None:
             raise MailRawUnavailable(item.id, "unreachable")
@@ -2085,7 +2085,7 @@ async def _load_mail_raw_or_502(db: AsyncSession, snapshot_id: str, item: Snapsh
 # ==================== Content-Type-Specific Endpoints ====================
 
 
-async def _load_blob_context(db: AsyncSession, snapshot_id: str):
+async def _load_blob_context(db: AsyncSession, snapshot_id: str, *, require_azure_shards: bool = True):
     """Load the snapshot + resource + prepared shard/workload hints needed to read blobs
     for every item in this snapshot. Returns (shard, tenant_id, candidates) or (None, None, ()).
 
@@ -2095,11 +2095,12 @@ async def _load_blob_context(db: AsyncSession, snapshot_id: str):
     if not snapshot:
         return None, None, ()
     resource = await db.get(Resource, snapshot.resource_id)
-    if not resource:
-        return None, None, ()
+    if not resource or (require_azure_shards and not azure_storage_manager.shards):
+        return None, str(resource.tenant_id) if resource else None, ()
     resource_type = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
     # Router-aware (SeaweedFS/Wasabi included); it raises only when there is no router and no
-    # Azure shard at all. The old `.shards` gate skipped every non-Azure deployment.
+    # Azure shard at all. Body-in-blob mail skips the `.shards` gate (require_azure_shards=False),
+    # which would otherwise refuse every non-Azure deployment; other callers keep it unchanged.
     try:
         shard = azure_storage_manager.get_shard_for_resource(
             str(resource.id), str(resource.tenant_id)
@@ -4603,7 +4604,7 @@ async def get_item_content(
         # Same response as a row-held message; a miss is a 502, never the slim row raw.
         return {"source": "metadata", "content": await _load_mail_raw_or_502(db, snapshot_id, item)}
 
-    if data is None and item.blob_path:
+    if data is None and item.blob_path and azure_storage_manager.shards:
         shard, tenant_id, candidates = await _load_blob_context(db, snapshot_id)
         try:
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
