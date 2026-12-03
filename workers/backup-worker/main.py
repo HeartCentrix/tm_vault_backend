@@ -1584,6 +1584,22 @@ async def _externalize_prior_mail_attachments(tenant_id, resource_id, target_sna
     except Exception as exc:
         print(f"[MAIL-CARRY] resource {resource_id}: inline attachments left in place: "
               f"{type(exc).__name__}: {exc}")
+    # P3: and the prior's message bodies (MAIL_BODY_INLINE_MAX_BYTES; unset = nothing moves).
+    if _mail_raw.inline_max_bytes() is None:
+        return
+    try:
+        from shared.mail_inline_attachments import externalize_prior_mail_bodies
+        moved = await externalize_prior_mail_bodies(
+            async_session_factory, tenant_id=tenant_id, resource_id=resource_id,
+            target_snapshot_id=target_snapshot_id, current_job_id=current_job_id,
+            shard=azure_storage_manager.get_shard_for_resource(str(resource_id), str(tenant_id)),
+            container=azure_storage_manager.get_container_name(str(tenant_id), "email"))
+        if moved:
+            print(f"[MAIL-CARRY] resource {resource_id}: moved {moved} message bod(ies) "
+                  f"of the prior snapshot to blob storage")
+    except Exception as exc:
+        print(f"[MAIL-CARRY] resource {resource_id}: message bodies left in place: "
+              f"{type(exc).__name__}: {exc}")
 
 
 async def _carry_forward_prior_mail_snapshot_items(
@@ -4008,8 +4024,15 @@ from shared.azure_storage import (
     upload_blob_with_retry_from_file,
 )
 from shared.entra_fingerprint import fingerprint_object as _entra_fp
+from shared import mail_raw as _mail_raw
 
 logger = logging.getLogger(__name__)
+
+
+def _mail_body_snapshot_stamp(snapshot) -> str:
+    """Body blob keys use the snapshot's own creation time, so a replayed page builds the same key."""
+    created = getattr(snapshot, "created_at", None) or getattr(snapshot, "started_at", None)
+    return created.strftime("%Y%m%dT%H%M%S") if created else "00000000T000000"
 
 
 class _CachedAttachmentResult:
@@ -8091,6 +8114,13 @@ class BackupWorker:
                     # snapshot.item_count increments live so the UI shows
                     # progress instead of 0 until the final commit.
                     _mail_streaming_enabled = snapshot is not None
+                    if _mail_streaming_enabled:
+                        # Resolved only when the flag is set: flag off touches no storage at all.
+                        _mail_body_shard = (azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
+                                            if _mail_raw.inline_max_bytes() is not None else None)
+                        _mail_body_container = azure_storage_manager.get_container_name(str(tenant.id), "email")
+                        _mail_body_stamp = _mail_body_snapshot_stamp(snapshot)
+                        _mail_body_breaker = _mail_raw.UploadBreaker()
                     _mail_persisted_total = 0
                     _mail_persisted_bytes = 0
                     # Lock removed: _bulk_upsert_snapshot_items opens its own
@@ -8138,6 +8168,12 @@ class BackupWorker:
                                 "extra_data": ext,
                                 "content_checksum": None,
                             })
+                        # P3: bodies over MAIL_BODY_INLINE_MAX_BYTES (unset = off) go to the
+                        # email container first; the row then keeps the list fields only.
+                        rows = await _mail_raw.externalize_rows(
+                            rows, dumps=_json_dumps_bytes, tenant_id=tenant.id, resource_id=resource.id,
+                            snapshot_id=snapshot.id, stamp=_mail_body_stamp, shard=_mail_body_shard,
+                            container=_mail_body_container, breaker=_mail_body_breaker)
                         # Bounded + retried. Unbounded, one oversized folder
                         # could open a page-persist session per Graph page
                         # and take the whole pool; unretried, a page lost to
@@ -24769,6 +24805,10 @@ class BackupWorker:
 
                     mbx_sem = asyncio.Semaphore(max(1, mbx_fanout))
                     persist_lock = asyncio.Lock()
+                    _mbx_body_shard = (azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
+                                       if _mail_raw.inline_max_bytes() is not None else None)
+                    _mbx_body_container = azure_storage_manager.get_container_name(str(tenant.id), "email")
+                    _mbx_body_breaker = _mail_raw.UploadBreaker()
                     totals = {"items": 0, "bytes": 0, "folders_done": 0}
                     # Accumulate messages flagged hasAttachments so the
                     # post-drain pass can list+download attachment binaries
@@ -24829,6 +24869,11 @@ class BackupWorker:
                                 "extra_data": {"raw": m},
                                 "content_checksum": None,
                             })
+                        # P3: same body-to-blob step as USER_MAIL (flag off = unchanged rows).
+                        rows = await _mail_raw.externalize_rows(
+                            rows, dumps=_json_dumps_bytes, tenant_id=tenant.id, resource_id=resource.id,
+                            snapshot_id=snapshot.id, stamp=_mail_body_snapshot_stamp(snapshot),
+                            shard=_mbx_body_shard, container=_mbx_body_container, breaker=_mbx_body_breaker)
                         async with persist_lock:
                             async with async_session_factory() as _sess:
                                 await _bulk_upsert_snapshot_items(_sess, rows)
@@ -25234,53 +25279,6 @@ class BackupWorker:
             "item_count": sum(r.get("item_count", 0) for r in results if isinstance(r, dict)),
             "bytes_added": sum(r.get("bytes_added", 0) for r in results if isinstance(r, dict)),
         }
-
-    async def backup_message_batch(self, resource: Resource, tenant: Tenant, snapshot: Snapshot,
-                                   messages: List[Dict], job_id: uuid.UUID) -> Dict:
-        """Backup a batch of messages — parallel uploads, single bulk DB insert."""
-        shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
-        container = azure_storage_manager.get_container_name(str(tenant.id), "mailbox")
-
-        # Prepare all upload tasks in parallel
-        upload_tasks = []
-        item_metas = []
-        for msg in messages:
-            msg_id = msg.get("id", str(uuid.uuid4()))
-            content_bytes = json.dumps(msg, sort_keys=True).encode('utf-8')
-            content_hash = hashlib.sha256(content_bytes).hexdigest()
-            blob_path = azure_storage_manager.build_blob_path(
-                str(tenant.id), str(resource.id), str(snapshot.id), msg_id
-            )
-            upload_tasks.append(upload_blob_with_retry(
-                container, blob_path, content_bytes, shard,
-                max_retries=3, metadata={"content-hash": content_hash}
-            ))
-            item_metas.append((msg_id, msg, content_bytes, content_hash, blob_path))
-
-        upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
-
-        db_items = []
-        bytes_added = 0
-        for (msg_id, msg, content_bytes, content_hash, blob_path), result in zip(item_metas, upload_results):
-            if isinstance(result, dict) and result.get("success"):
-                db_items.append(SnapshotItem(
-                    snapshot_id=snapshot.id, tenant_id=tenant.id,
-                    external_id=msg_id, item_type="EMAIL",
-                    name=_email_item_name(msg, msg_id),
-                    # Full hierarchical path resolved in
-                    # _backup_mailboxes_parallel via the folder tree.
-                    folder_path=msg.get("_full_folder_path") or None,
-                    content_hash=content_hash, content_size=len(content_bytes),
-                    blob_path=blob_path, extra_data={"raw": msg}, content_checksum=content_hash,
-                ))
-                bytes_added += len(content_bytes)
-
-        if db_items:
-            async with async_session_factory() as session:
-                session.add_all(db_items)
-                await session.commit()
-
-        return {"item_count": len(db_items), "bytes_added": bytes_added}
 
     # ==================== Generic Backup (Parallel) ====================
 
@@ -29523,6 +29521,7 @@ class BackupWorker:
         # silent attachment-download failures (download_returned=None)
         # even though the bytes were uploaded successfully.
         container = azure_storage_manager.get_container_name(str(tenant.id), "email")
+        _body_keep = _mail_raw.inline_max_bytes()
 
         # Upload ALL messages in parallel, batch DB insert per 50-msg chunk
         batch_size = 50
@@ -29561,6 +29560,11 @@ class BackupWorker:
                         },
                         "content_checksum": content_hash,
                     })
+                    # P3: the blob above already holds this exact message; over the threshold the
+                    # row keeps only the list fields instead of a second copy of the body.
+                    if (_body_keep is not None and len(content_bytes) > _body_keep
+                            and _mail_raw.externalize_allowed(shard)):
+                        db_items[-1] = _mail_raw.marker_row(db_items[-1], blob_path, content_hash)
                     b_bytes += len(content_bytes)
                 else:
                     failed_msg_ids.add(str(msg_id))

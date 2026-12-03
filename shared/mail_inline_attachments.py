@@ -144,3 +144,87 @@ async def _rewrite(factory, done, shard) -> int:
             {"rows": json.dumps(done),
              "backend": str(shard.backend_id) if getattr(shard, "backend_id", None) else None})
         return result.rowcount or 0
+
+
+async def externalize_prior_mail_bodies(factory, *, tenant_id, resource_id, target_snapshot_id,
+                                        current_job_id, shard, container, batch_rows=32, budget_s=None) -> int:
+    """P3 lazy move: before the carry copies its prior, that prior's effective-inventory EMAIL rows
+    still holding a body over MAIL_BODY_INLINE_MAX_BYTES move it to the email container and become
+    body-in-blob rows (shared/mail_raw.py), so the copy and every later compaction carries slim rows.
+
+    Same contract as the attachment pass: blob first, then a conditional update of a row that is
+    still exactly as read (``blob_path IS NULL`` and unchanged metadata text), in id order. The blob
+    is the row's ``raw`` re-serialized, which reads back as the identical dict. Metadata is read and
+    written as json text only, never through PostgreSQL's json operators, so a ``\\u0000`` escape
+    is harmless. Off when the flag is unset or the backend is azure_blob. Bounded by
+    MAIL_BODY_EXTERNALIZE_BUDGET_S (default 600): what is left moves at a later carry."""
+    import time
+    from shared import mail_raw
+
+    keep = mail_raw.inline_max_bytes()
+    if keep is None or not mail_raw.externalize_allowed(shard):
+        return 0
+    budget = float(os.getenv("MAIL_BODY_EXTERNALIZE_BUDGET_S", "600")) if budget_s is None else budget_s
+    async with factory() as session:
+        prior = (await session.execute(text("SELECT p.id FROM snapshots p WHERE p.id = " + MAIL_PRIOR_SNAPSHOT_SQL),
+            {"rid": str(resource_id), "tsid": str(target_snapshot_id),
+             "jid": str(current_job_id) if current_job_id else None})).first()
+        if prior is None:
+            return 0
+        candidates = (await session.execute(text(
+            "SELECT si.id, si.snapshot_id, s.created_at FROM snapshot_items_effective(CAST(:sid AS uuid)) si "
+            "JOIN snapshots s ON s.id = si.snapshot_id "
+            "WHERE si.item_type = 'EMAIL' AND si.blob_path IS NULL "
+            "AND COALESCE(si.content_size, 0) > :keep ORDER BY si.id"), {"sid": str(prior.id), "keep": keep})).all()
+    stamps = {sid: at.strftime("%Y%m%dT%H%M%S") for _, sid, at in candidates}
+    ids = [row[0] for row in candidates]
+    backend = str(shard.backend_id) if getattr(shard, "backend_id", None) else None
+
+    async def move(chunk):
+        """One batch: returns (rows moved, every upload failed)."""
+        async with factory() as session:
+            rows = (await session.execute(text(
+                "SELECT si.id, si.snapshot_id, si.metadata::text FROM snapshot_items si "
+                "WHERE si.id = ANY(CAST(:ids AS uuid[])) AND si.blob_path IS NULL"),
+                {"ids": [str(i) for i in chunk]})).all()
+        work = []
+        for item_id, sid, meta_text in rows:
+            meta = json.loads(meta_text) if meta_text else {}
+            if not isinstance(meta.get("raw"), dict) or meta.get(mail_raw.MARKER):
+                continue
+            blob = json.dumps(meta["raw"]).encode()
+            sha = hashlib.sha256(blob).hexdigest()
+            work.append((item_id, sid, meta_text, meta, blob, sha))
+        paths = await asyncio.gather(*(mail_raw.store_body(
+            shard, container, mail_raw.body_blob_path(tenant_id, resource_id, sid, sha, stamps[sid]), blob,
+            tenant_id=tenant_id, sha=sha) for _, sid, _, _, blob, sha in work))
+        done = sorted(((w, p) for w, p in zip(work, paths) if p), key=lambda wp: str(wp[0][0]))
+        moved = 0
+        if done:
+            async with factory.begin() as session:
+                for (item_id, sid, meta_text, meta, _, sha), path in done:
+                    result = await session.execute(text(
+                        "UPDATE snapshot_items SET blob_path = :path, content_checksum = :sha, "
+                        "  backend_id = COALESCE(CAST(:backend AS uuid), backend_id), "
+                        "  metadata = CAST(:meta AS json) "
+                        "WHERE id = :id AND snapshot_id = :sid AND blob_path IS NULL AND metadata::text = :old"),
+                        {"path": path, "sha": sha, "backend": backend, "id": item_id, "sid": sid,
+                         "meta": json.dumps(mail_raw.marker_meta(meta)), "old": meta_text})
+                    moved += result.rowcount or 0
+        return moved, bool(work) and not done
+
+    moved, started = 0, time.monotonic()
+    for start in range(0, len(ids), batch_rows):
+        if start and time.monotonic() - started > budget:
+            print(f"[MAIL-BODY] snapshot {prior.id}: time budget spent; the next carry resumes")
+            break
+        try:
+            count, outage = await move(ids[start:start + batch_rows])
+        except Exception as exc:
+            print(f"[MAIL-BODY] batch at {start} left inline: {type(exc).__name__}: {exc}")
+            continue
+        moved += count
+        if outage:
+            print(f"[MAIL-BODY] snapshot {prior.id}: every upload in a batch failed; stopping, the next carry resumes")
+            break
+    return moved

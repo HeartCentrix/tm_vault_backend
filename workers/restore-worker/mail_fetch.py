@@ -73,6 +73,7 @@ if os.path.isdir(_SHARED) and os.path.dirname(_SHARED) not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))
 
 from shared.mime_builder import AttachmentRef  # noqa: E402
+from shared.mail_raw import email_blob_reader, load_mail_raw  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +97,9 @@ async def fetch_message(item, shard, source_container: ContainerCandidates) -> O
     # directly on the SnapshotItem row in extra_data.raw; no Azure blob is
     # written for the message body (only attachments go to Azure). Use the
     # inline payload when it's present to skip Azure entirely.
-    meta = getattr(item, "extra_data", None) or getattr(item, "metadata", None) or {}
-    raw_inline = meta.get("raw") if isinstance(meta, dict) else None
+    # Body-in-blob rows (shared/mail_raw.py) read the email container only and raise
+    # MailRawUnavailable on any miss, so the item counts as failed instead of exporting a slim body.
+    raw_inline = await load_mail_raw(item, email_blob_reader(shard, getattr(item, "tenant_id", None)))
     if raw_inline:
         ext_id = getattr(item, "external_id", "") or ""
         logger.debug(

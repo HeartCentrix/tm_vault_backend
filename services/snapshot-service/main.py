@@ -31,6 +31,8 @@ except Exception:  # noqa: BLE001
     message_bus = None
 from shared.power_bi_snapshot import assemble_power_bi_items
 from shared.azure_storage import azure_storage_manager, workload_candidates_for_resource_type
+from shared.mail_raw import (HEAVY_RAW_KEYS, MARKER as MAIL_RAW_MARKER, MailRawUnavailable, email_blob_reader,
+                             load_mail_raw, raw_in_blob)
 from shared.schemas import (
     SnapshotListResponse, SnapshotResponse, SnapshotItemListResponse, SnapshotItemResponse, SnapshotDiff
 )
@@ -2042,18 +2044,48 @@ async def get_snapshot_item_detail(snapshot_id: str, item_id: str, db: AsyncSess
 
     # Row X "in snapshot S": S's own row, the row of the snapshot a pointer names, or a base row
     # an overlay inherits.
+    started = _time.monotonic()
     item = await db.get(SnapshotItem, UUID(item_id))
     if not item or not await item_in_snapshot(db, item.id, snapshot_id):
         raise HTTPException(status_code=404, detail="Snapshot item not found")
     if item.chat_version_id is not None or (await _catalogue_snapshot(db, snapshot_id)) is not None:
         item = (await materialize_chat_items(db, [item]))[0]
-    return _item_to_response(item)
+    response = _item_to_response(item)
+    if item.item_type == "EMAIL":
+        db_done = _time.monotonic()
+        style = "blob" if raw_in_blob(item) else "row"
+        if style == "blob":
+            # Built on a copy: the ORM row is never touched (get_db commits after the request).
+            metadata = {k: v for k, v in (item.extra_data or {}).items() if k != MAIL_RAW_MARKER}
+            metadata["raw"] = await _load_mail_raw_or_502(db, snapshot_id, item)
+            response.metadata = metadata
+        end = _time.monotonic()
+        logger.info("[MAIL_OPEN] item=%s style=%s db_ms=%d blob_ms=%d total_ms=%d outcome=ok", item.id, style,
+                    (db_done - started) * 1000, (end - db_done) * 1000, (end - started) * 1000)
+    return response
+
+
+MAIL_OPEN_TIMEOUT_S = 5.0
+
+
+async def _load_mail_raw_or_502(db: AsyncSession, snapshot_id: str, item: SnapshotItem) -> dict:
+    """The full message of a body-in-blob EMAIL row, read from the email container only, within
+    MAIL_OPEN_TIMEOUT_S. Anything else is a 502 MAIL_BODY_UNAVAILABLE: the Recovery page shows its
+    "Couldn't load" state and never a slim or empty body."""
+    shard, tenant_id, _ = await _load_blob_context(db, snapshot_id, require_azure_shards=False)
+    try:
+        if shard is None:
+            raise MailRawUnavailable(item.id, "unreachable")
+        return await load_mail_raw(item, email_blob_reader(shard, tenant_id), timeout=MAIL_OPEN_TIMEOUT_S)
+    except MailRawUnavailable as exc:
+        logger.error("[MAIL_OPEN] item=%s style=blob outcome=%s", item.id, exc.reason)
+        raise HTTPException(status_code=502, detail={"error": "MAIL_BODY_UNAVAILABLE", "reason": exc.reason})
 
 
 # ==================== Content-Type-Specific Endpoints ====================
 
 
-async def _load_blob_context(db: AsyncSession, snapshot_id: str):
+async def _load_blob_context(db: AsyncSession, snapshot_id: str, *, require_azure_shards: bool = True):
     """Load the snapshot + resource + prepared shard/workload hints needed to read blobs
     for every item in this snapshot. Returns (shard, tenant_id, candidates) or (None, None, ()).
 
@@ -2063,12 +2095,19 @@ async def _load_blob_context(db: AsyncSession, snapshot_id: str):
     if not snapshot:
         return None, None, ()
     resource = await db.get(Resource, snapshot.resource_id)
-    if not resource or not azure_storage_manager.shards:
+    if not resource or (require_azure_shards and not azure_storage_manager.shards):
         return None, str(resource.tenant_id) if resource else None, ()
     resource_type = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
-    shard = azure_storage_manager.get_shard_for_resource(
-        str(resource.id), str(resource.tenant_id)
-    )
+    # Router-aware (SeaweedFS/Wasabi included); it raises only when there is no router and no
+    # Azure shard at all. Body-in-blob mail skips the `.shards` gate (require_azure_shards=False),
+    # which would otherwise refuse every non-Azure deployment; other callers keep it unchanged.
+    try:
+        shard = azure_storage_manager.get_shard_for_resource(
+            str(resource.id), str(resource.tenant_id)
+        )
+    except Exception as exc:
+        logger.warning("no storage shard for resource %s: %s", resource.id, exc)
+        return None, str(resource.tenant_id), ()
     candidates = workload_candidates_for_resource_type(resource_type)
     return shard, str(resource.tenant_id), candidates
 
@@ -2712,13 +2751,14 @@ async def list_snapshot_emails(
     # made tab-in latency payload-bound. The preview pane lazily fetches
     # the selected email via GET .../items/{item_id}, whose metadata.raw
     # still carries the full body.
-    _HEAVY_RAW_KEYS = ("body", "uniqueBody", "attachments", "internetMessageHeaders")
+    # Body-in-blob rows (shared/mail_raw.py) hold this slim raw already, so they return it in
+    # either mode; only the item detail and /content read the full message.
     slim = bodies == "none"
 
     def fmt(i):
         raw = _raw(i)
         if slim:
-            raw = {k: v for k, v in raw.items() if k not in _HEAVY_RAW_KEYS}
+            raw = {k: v for k, v in raw.items() if k not in HEAVY_RAW_KEYS}
         from_addr = raw.get("from", {}).get("emailAddress", {})
         to_list = [r.get("emailAddress", {}) for r in raw.get("toRecipients", [])]
         cc_list = [r.get("emailAddress", {}) for r in raw.get("ccRecipients", [])]
@@ -4559,6 +4599,10 @@ async def get_item_content(
             source = "inline"
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Inline decode failed: {e}")
+
+    if data is None and raw_in_blob(item):
+        # Same response as a row-held message; a miss is a 502, never the slim row raw.
+        return {"source": "metadata", "content": await _load_mail_raw_or_502(db, snapshot_id, item)}
 
     if data is None and item.blob_path and azure_storage_manager.shards:
         shard, tenant_id, candidates = await _load_blob_context(db, snapshot_id)

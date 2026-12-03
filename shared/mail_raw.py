@@ -1,0 +1,185 @@
+"""Mail message JSON in the row or in the email blob container (P3).
+
+An EMAIL row keeps the whole Graph message in ``metadata.raw`` (old rows, and rows at or under
+``MAIL_BODY_INLINE_MAX_BYTES``), or keeps only the list fields there and marks itself
+``raw_in_blob``: the full message JSON then lives in the tenant's ``email`` container at
+``blob_path``, and ``content_checksum`` is the sha256 of those bytes.
+
+``load_mail_raw`` is the one way to read a message for showing, restoring or exporting it. It
+returns exactly the dict the row would have held, and raises ``MailRawUnavailable`` when the blob
+is missing, unreachable, fails its checksum or is not JSON: never a slim or empty body.
+
+Once any marker row exists, readers must never be rolled back below this module (see
+scripts/tm_findings/README.md). Rolling back the writers means unsetting the flag only.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+
+HEAVY_RAW_KEYS = ("body", "uniqueBody", "attachments", "internetMessageHeaders")
+MAIL_BODY_WORKLOAD = "email"
+MARKER = "raw_in_blob"
+
+
+class MailRawUnavailable(Exception):
+    """reason: missing | unreachable | checksum | corrupt"""
+
+    def __init__(self, item_id, reason):
+        super().__init__(f"mail body {item_id}: {reason}")
+        self.reason = reason
+
+
+def _meta(item) -> dict:
+    # Restore paths sometimes carry ``metadata`` instead of ``extra_data``; on an ORM row
+    # ``metadata`` is SQLAlchemy's MetaData, hence the dict check.
+    meta = getattr(item, "extra_data", None) or getattr(item, "metadata", None) or {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def raw_in_blob(item) -> bool:
+    return bool(_meta(item).get(MARKER))
+
+
+def slim_raw(raw: dict) -> dict:
+    """The row copy of a message: every key the list, sort, search, folder and carry code reads."""
+    return {k: v for k, v in raw.items() if k not in HEAVY_RAW_KEYS}
+
+
+def email_container(tenant_id) -> str:
+    from shared.azure_storage import azure_storage_manager
+    return azure_storage_manager.get_container_name(str(tenant_id), MAIL_BODY_WORKLOAD)
+
+
+def email_blob_reader(shard, tenant_id):
+    """read_blob over the email container only: None on not-found, any other error raises.
+    ``shard`` may be a zero-argument callable, so rows that never touch storage never resolve one."""
+    async def read(path):
+        store = shard() if callable(shard) else shard
+        return await store.download_blob(email_container(tenant_id), path)
+    return read
+
+
+async def load_mail_raw(item, read_blob, timeout=None) -> dict:
+    meta = _meta(item)
+    if not meta.get(MARKER):
+        return meta.get("raw") or {}  # old rows and small rows: exactly as before
+    try:
+        data = await asyncio.wait_for(read_blob(item.blob_path), timeout)
+    except Exception as exc:
+        raise MailRawUnavailable(item.id, "unreachable") from exc
+    if data is None:
+        raise MailRawUnavailable(item.id, "missing")
+    if hashlib.sha256(data).hexdigest() != item.content_checksum:
+        raise MailRawUnavailable(item.id, "checksum")
+    try:
+        return json.loads(data)
+    except ValueError as exc:
+        raise MailRawUnavailable(item.id, "corrupt") from exc
+
+
+# ------------------------------------------------------------------ writers (flag, default off)
+
+
+def inline_max_bytes():
+    """MAIL_BODY_INLINE_MAX_BYTES: unset = off (every body stays in the row, as before); N = a
+    message whose JSON is over N bytes keeps only its list fields in the row."""
+    value = os.getenv("MAIL_BODY_INLINE_MAX_BYTES", "").strip()
+    return int(value) if value else None
+
+
+def externalize_allowed(shard) -> bool:
+    # ponytail: Azure's `{container}_expire` lifecycle rule deletes blobs by age, which would take
+    # bodies current snapshots still point at; bodies stay inline on azure_blob until that rule
+    # follows the retention keep set. A raw Azure shard has no `kind`.
+    return getattr(shard, "kind", "azure_blob") != "azure_blob"
+
+
+class UploadBreaker:
+    """Per backup run: after LIMIT body uploads fail in a row, the rest of the run stays inline."""
+    LIMIT = 20
+
+    def __init__(self):
+        self.failures = 0
+
+    @property
+    def open(self) -> bool:
+        return self.failures >= self.LIMIT
+
+    def record(self, ok: bool) -> None:
+        was_open = self.open
+        self.failures = 0 if ok else self.failures + 1
+        if self.open and not was_open:
+            print(f"[MAIL-BODY] breaker open after {self.LIMIT} failed uploads; "
+                  f"the rest of this run stays inline")
+
+
+def body_blob_path(tenant_id, resource_id, snapshot_id, sha: str, stamp: str) -> str:
+    from shared.azure_storage import azure_storage_manager
+    return azure_storage_manager.build_blob_path(
+        str(tenant_id), str(resource_id), str(snapshot_id), f"msg_{sha[:40]}", timestamp=stamp)
+
+
+async def store_body(shard, container, path, data: bytes, *, tenant_id, sha: str):
+    """Blob first: returns the blob path the row may point at, or None (row stays inline).
+
+    The key is a function of the snapshot and the sha256, so a replay finds its own blob with a
+    HEAD and never PUTs over it; otherwise the tenant dedupe reuses a committed blob, else PUT."""
+    from shared.azure_storage import upload_blob_with_dedup
+    try:
+        props = await shard.get_blob_properties(container, path)
+    except Exception:
+        props = None
+    if props and (props.get("size") if isinstance(props, dict) else getattr(props, "size", 0)):
+        return path
+    try:
+        result = await upload_blob_with_dedup(
+            tenant_id, sha, container, path, data, shard, max_retries=3,
+            min_size_bytes=int(os.getenv("BLOB_DEDUP_MIN_SIZE_BYTES", "1024")))
+    except Exception as exc:
+        print(f"[MAIL-BODY] upload {sha[:12]} failed: {type(exc).__name__}: {exc}")
+        return None
+    return result.get("blob_path") if result.get("success") else None
+
+
+def marker_meta(meta: dict) -> dict:
+    """The row metadata of a body-in-blob message: same keys and order, slim raw, plus the marker."""
+    out = dict(meta)
+    out["raw"] = slim_raw(meta["raw"])
+    out[MARKER] = True
+    return out
+
+
+def marker_row(row: dict, blob_path: str, sha: str) -> dict:
+    return {**row, "blob_path": blob_path, "content_checksum": sha,
+            "extra_data": marker_meta(row["extra_data"])}
+
+
+async def externalize_rows(rows, *, dumps, tenant_id, resource_id, snapshot_id, stamp, shard, container,
+                           breaker, concurrency=None):
+    """Writer step before a page of EMAIL rows is inserted. ``dumps`` is the serializer the
+    row's content_size/content_hash came from; only rows over the threshold are serialized
+    again, so no copy of the page's bodies is kept. Those rows get their body blob written first,
+    then become marker rows; anything that fails stays exactly as it was. The message dicts are
+    never modified."""
+    keep = inline_max_bytes()
+    if keep is None or not externalize_allowed(shard):
+        return rows
+    sem = asyncio.Semaphore(concurrency or max(1, int(os.getenv("USER_MAIL_UPLOAD_CONCURRENCY", "32"))))
+
+    async def one(row):
+        if (row.get("content_size") or 0) <= keep or not isinstance((row.get("extra_data") or {}).get("raw"), dict):
+            return row
+        body = dumps(row["extra_data"]["raw"])
+        sha = hashlib.sha256(body).hexdigest()
+        async with sem:
+            if breaker.open:
+                return row
+            stored = await store_body(shard, container, body_blob_path(tenant_id, resource_id, snapshot_id, sha, stamp),
+                                      body, tenant_id=tenant_id, sha=sha)
+            breaker.record(bool(stored))
+        return marker_row(row, stored, sha) if stored else row
+
+    return list(await asyncio.gather(*(one(row) for row in rows)))

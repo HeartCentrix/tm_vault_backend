@@ -10,9 +10,12 @@ not possible.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import logging
 import os
+import weakref
 from datetime import datetime
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -99,15 +102,28 @@ async def _s3_create_only(client, operation, *, overwrite, **kwargs):
     if meta is None or 'IfNoneMatch' in meta.service_model.operation_model(name).input_shape.members:
         return await method(IfNoneMatch='*', **kwargs)
     event = 'before-call.s3.' + name
-    def conditional(params, **_):
-        params['headers']['If-None-Match'] = '*'
-    # A client belongs to this upload. Register only its final write, before
-    # SigV4 signing, then remove the hook even when the service rejects it.
-    meta.events.register_first(event, conditional)
+    # The client is shared by concurrent calls (one per loop and endpoint), so the hook stays
+    # registered once per client and adds the header only inside this call's own context: a
+    # concurrent overwrite on the same client, in another task, never sees it. Botocore's
+    # retries of this write run in the same context and keep it. Runs before SigV4 signing.
+    meta.events.register_first(event, _create_only_header, unique_id='tmv-create-only-' + name)
+    token = _CREATE_ONLY_EVENT.set(event)
     try:
         return await method(**kwargs)
     finally:
-        meta.events.unregister(event, conditional)
+        _CREATE_ONLY_EVENT.reset(token)
+
+
+_CREATE_ONLY_EVENT: contextvars.ContextVar = contextvars.ContextVar('s3_create_only_event', default=None)
+
+
+def _create_only_header(params, event_name=None, **_):
+    if event_name is not None and _CREATE_ONLY_EVENT.get() == event_name:
+        params['headers']['If-None-Match'] = '*'
+
+
+# event loop -> {(endpoint, credentials, region, tls): (client, its context manager)}
+_OPEN_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" = weakref.WeakKeyDictionary()
 
 
 class SeaweedStore:
@@ -127,6 +143,7 @@ class SeaweedStore:
         upload_concurrency: int = 8,
         multipart_threshold_mb: int = 100,
         public_endpoint: Optional[str] = None,
+        session=None,
     ):
         self.backend_id = backend_id
         self.name = name
@@ -143,7 +160,8 @@ class SeaweedStore:
         self._buckets = buckets
         self._region = region
         self._verify = ca_bundle if ca_bundle else verify_tls
-        self._session = aioboto3.Session()
+        # Shard clones reuse the parent's session (one aioboto3.Session per process, not per call).
+        self._session = session or aioboto3.Session()
         self._upload_concurrency = upload_concurrency
         self._multipart_threshold = multipart_threshold_mb * 1024 * 1024
         self._forced_bucket: Optional[str] = None
@@ -201,21 +219,37 @@ class SeaweedStore:
             # self._endpoint when public_endpoint is None, which would
             # hand the browser the docker-internal hostname.
             public_endpoint=self._public_endpoint,
+            session=self._session,
         )
         clone._forced_bucket = chosen
         clone._tenant_id = tenant_id
         return clone
 
-    def _client_ctx(self):
-        return self._session.client(
-            "s3",
-            endpoint_url=self._endpoint,
-            aws_access_key_id=self._access,
-            aws_secret_access_key=self._secret,
-            region_name=self._region,
-            verify=self._verify,
-            config=_SEAWEED_BOTO_CONFIG,
-        )
+    @contextlib.asynccontextmanager
+    async def _client_ctx(self):
+        """Yield this process's S3 client for (event loop, endpoint, credentials). It is opened once
+        and kept, so calls reuse warm connections instead of paying a new session plus a TCP and TLS
+        handshake each time (P3: ~48 ms median, ~108 ms p95 per call, before any network).
+        ponytail: process-lifetime client, never closed; add a close hook if a service needs a
+        clean shutdown."""
+        clients = _OPEN_CLIENTS.setdefault(asyncio.get_running_loop(), {})
+        key = (self._endpoint, self._access, self._secret, self._region, str(self._verify))
+        entry = clients.get(key)
+        if entry is None:
+            ctx = self._session.client(
+                "s3",
+                endpoint_url=self._endpoint,
+                aws_access_key_id=self._access,
+                aws_secret_access_key=self._secret,
+                region_name=self._region,
+                verify=self._verify,
+                config=_SEAWEED_BOTO_CONFIG,
+            )
+            client = await ctx.__aenter__()
+            entry = clients.setdefault(key, (client, ctx))
+            if entry[0] is not client:  # lost an opening race: keep the winner's client
+                await ctx.__aexit__(None, None, None)
+        yield entry[0]
 
     def _bucket(self, container: str) -> str:
         if container.startswith("chat-catalogue-"):
@@ -582,9 +616,19 @@ class SeaweedStore:
         try:
             async with self._client_ctx() as s3:
                 obj = await s3.get_object(Bucket=bucket, Key=key)
+                body = obj["Body"]
+                try:
+                    data = await body.read()
+                except BaseException:
+                    # Cut off (e.g. the Recovery open's timeout): close the response so the
+                    # shared client's connection pool gets the slot back.
+                    close = getattr(body, "close", None)
+                    if close:
+                        close()
+                    raise
                 # Auto-decrypt TMVE-framed blobs (key_id in the envelope
                 # resolves the DEK); legacy plaintext passes through unchanged.
-                return await _crypto_runtime.maybe_decrypt(await obj["Body"].read())
+                return await _crypto_runtime.maybe_decrypt(data)
         except ClientError as e:
             if e.response["Error"]["Code"] in ("NoSuchKey", "404", "NoSuchBucket"):
                 return None

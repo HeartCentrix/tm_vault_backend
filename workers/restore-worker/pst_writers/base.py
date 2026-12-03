@@ -77,6 +77,7 @@ class PstWriterBase:
 
     item_type: str = ""        # "EMAIL" | "CALENDAR_EVENT" | "USER_CONTACT"
     cli_kind: str = ""         # "mail" | "calendar" | "contacts"
+    collect_batch: int = 1     # items collected concurrently
 
     # Per-item byte cost used to decide chunk boundaries when ``split_gb``
     # would otherwise produce a single huge PST. Cheap heuristic — the
@@ -127,12 +128,26 @@ class PstWriterBase:
         collected: list[dict] = []
         per_item_bytes: list[int] = []
 
-        for item in group.items:
+        async def _collect(item):
+            try:
+                return await self._collect_graph_item(item, shard, source_container), None
+            except Exception as exc:
+                return None, exc
+
+        # A batch at a time only for groups holding body-in-blob mail rows (one body GET per
+        # message); every other group collects one by one exactly as before. Results are handled
+        # in item order either way.
+        from shared.mail_raw import raw_in_blob
+        outcomes: list = []
+        step = max(1, self.collect_batch) if any(raw_in_blob(i) for i in group.items) else 1
+        for start in range(0, len(group.items), step):
+            outcomes += await asyncio.gather(*(_collect(i) for i in group.items[start:start + step]))
+
+        for item, (graph_obj, error) in zip(group.items, outcomes):
             ext_id = getattr(item, "external_id", "?")
             try:
-                graph_obj = await self._collect_graph_item(
-                    item, shard, source_container,
-                )
+                if error is not None:
+                    raise error
             except IntentionalSkip as exc:
                 # Subclass deliberately dropped this item (e.g. calendar
                 # series occurrence whose master is in scope). Not a
