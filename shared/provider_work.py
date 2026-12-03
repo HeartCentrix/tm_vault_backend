@@ -162,11 +162,12 @@ async def ensure_work(session, *, snapshot_id, snapshot_token, job_token, partit
     tenant_key = _key('tenant', resource.tenant_id)
     # Effective weight is immutable, including the no-policy priority fallback.
     policy_key = _key('policy', tenant_key, policy_id, weight)
-    resource_key = _key('resource', policy_key, resource.id, job.id)
+    # One clock per resource, not per job: rows stay bounded by resources, not by run history.
+    resource_key = _key('resource', policy_key, resource.id)
     for key, scope, parent, share in ((tenant_key, 'TENANT', None, 1),
             (policy_key, 'POLICY', tenant_key, weight), (resource_key, 'RESOURCE', policy_key, 1)):
         floor = await session.scalar(select(func.coalesce(func.max(ProviderWorkQueue.virtual_finish), 0))
-            .where(ProviderWorkQueue.parent_key.is_not_distinct_from(parent)))
+            .where(ProviderWorkQueue.parent_key == parent))  # == None renders IS NULL; both use the index
         column = {'TENANT': ProviderWork.tenant_queue_key, 'POLICY': ProviderWork.policy_queue_key,
             'RESOURCE': ProviderWork.resource_queue_key}[scope]
         idle = ~exists(select(ProviderWork.id).where(column == key,
@@ -291,7 +292,7 @@ async def _reserve_due_work(session, *, owner_id, lease_seconds):
                 if not ready_peer:
                     queue = await session.get(ProviderWorkQueue, key)
                     floor = await session.scalar(select(func.max(ProviderWorkQueue.virtual_finish))
-                        .where(ProviderWorkQueue.parent_key.is_not_distinct_from(queue.parent_key)))
+                        .where(ProviderWorkQueue.parent_key == queue.parent_key))
                     queue.virtual_finish = max(queue.virtual_finish, floor or 0)
             row.continuation = {**row.continuation, 'queue_was_cooling': False}
             await session.flush()
