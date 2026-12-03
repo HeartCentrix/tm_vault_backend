@@ -157,20 +157,22 @@ def marker_row(row: dict, blob_path: str, sha: str) -> dict:
             "extra_data": marker_meta(row["extra_data"])}
 
 
-async def externalize_rows(pairs, *, tenant_id, resource_id, snapshot_id, stamp, shard, container,
+async def externalize_rows(rows, *, dumps, tenant_id, resource_id, snapshot_id, stamp, shard, container,
                            breaker, concurrency=None):
-    """Writer step before a page of EMAIL rows is inserted. ``pairs`` are (row, the exact bytes
-    content_size/content_hash were computed from). Rows over the threshold get their body blob
-    written first, then become marker rows; anything that fails stays exactly as it was. The
-    message dicts are never modified."""
+    """Writer step before a page of EMAIL rows is inserted. ``dumps`` is the serializer the
+    row's content_size/content_hash came from; only rows over the threshold are serialized
+    again, so no copy of the page's bodies is kept. Those rows get their body blob written first,
+    then become marker rows; anything that fails stays exactly as it was. The message dicts are
+    never modified."""
     keep = inline_max_bytes()
     if keep is None or not externalize_allowed(shard):
-        return [row for row, _ in pairs]
+        return rows
     sem = asyncio.Semaphore(concurrency or max(1, int(os.getenv("USER_MAIL_UPLOAD_CONCURRENCY", "32"))))
 
-    async def one(row, body):
+    async def one(row):
         if (row.get("content_size") or 0) <= keep or not isinstance((row.get("extra_data") or {}).get("raw"), dict):
             return row
+        body = dumps(row["extra_data"]["raw"])
         sha = hashlib.sha256(body).hexdigest()
         async with sem:
             if breaker.open:
@@ -180,4 +182,4 @@ async def externalize_rows(pairs, *, tenant_id, resource_id, snapshot_id, stamp,
             breaker.record(bool(stored))
         return marker_row(row, stored, sha) if stored else row
 
-    return list(await asyncio.gather(*(one(row, body) for row, body in pairs)))
+    return list(await asyncio.gather(*(one(row) for row in rows)))

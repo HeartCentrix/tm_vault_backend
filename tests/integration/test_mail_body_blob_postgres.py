@@ -71,6 +71,7 @@ MESSAGES = [
 BIG = [m["id"] for m in MESSAGES if len(json.dumps(m).encode()) > KEEP]
 # The mail list sorts with ->> on metadata, which PostgreSQL refuses for a row holding a \u0000
 # escape anywhere in it (true before P3 as well); a body-in-blob row no longer holds the body.
+DUMPS = lambda m: json.dumps(m).encode()   # stands in for the writer's _json_dumps_bytes
 NO_NUL = [m for m in MESSAGES if "\\u0000" not in json.dumps(m)]
 
 
@@ -163,7 +164,7 @@ async def vault(monkeypatch):
     async def capture(sid, messages=MESSAGES, *, breaker=None, shard=None):
         """Write one mailbox page the way the backup writer does; returns the inserted rows."""
         rows = await mail_raw.externalize_rows(
-            rows_for(sid, messages), tenant_id=tenant, resource_id=resource, snapshot_id=sid,
+            [r for r, _ in rows_for(sid, messages)], dumps=DUMPS, tenant_id=tenant, resource_id=resource, snapshot_id=sid,
             stamp="20261106T101000", shard=shard or store, container=container,
             breaker=breaker or mail_raw.UploadBreaker())
         async with factory.begin() as session:
@@ -244,13 +245,13 @@ async def test_twenty_failures_in_a_row_open_the_breaker(vault, monkeypatch):
     breaker = mail_raw.UploadBreaker()
     many = [_message(1, id=f"AAMk-x{i}") for i in range(40)]
     rows = await mail_raw.externalize_rows(
-        vault.rows_for(sid, many), tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
+        [r for r, _ in vault.rows_for(sid, many)], dumps=DUMPS, tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
         stamp="20261106T101000", shard=vault.store, container=vault.container, breaker=breaker, concurrency=1)
     assert breaker.open and all(r["extra_data"] == {"raw": m} for r, m in zip(rows, many))
     puts = len(vault.store.puts)
     assert puts == 20 * 3                                  # 20 messages x 3 tries, then nothing
     await mail_raw.externalize_rows(
-        vault.rows_for(sid, many[:5]), tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
+        [r for r, _ in vault.rows_for(sid, many[:5])], dumps=DUMPS, tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
         stamp="20261106T101000", shard=vault.store, container=vault.container, breaker=breaker)
     assert len(vault.store.puts) == puts
 
@@ -259,11 +260,11 @@ async def test_a_replayed_page_reuses_the_same_key_without_a_second_put(vault, m
     monkeypatch.setenv("MAIL_BODY_INLINE_MAX_BYTES", str(KEEP))
     sid, _ = await vault.snapshot(OK)
     first = await mail_raw.externalize_rows(
-        vault.rows_for(sid), tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
+        [r for r, _ in vault.rows_for(sid)], dumps=DUMPS, tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
         stamp="20261106T101000", shard=vault.store, container=vault.container, breaker=mail_raw.UploadBreaker())
     puts = list(vault.store.puts)
     again = await mail_raw.externalize_rows(
-        vault.rows_for(sid), tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
+        [r for r, _ in vault.rows_for(sid)], dumps=DUMPS, tenant_id=vault.tenant, resource_id=vault.resource, snapshot_id=sid,
         stamp="20261106T101000", shard=vault.store, container=vault.container, breaker=mail_raw.UploadBreaker())
     assert vault.store.puts == puts and len(puts) == len(BIG)
     assert [r.get("blob_path") for r in again] == [r.get("blob_path") for r in first]
@@ -287,6 +288,12 @@ def test_both_mail_writers_and_tier1_externalize():
              and any(isinstance(n, ast.Attribute) and n.attr in ("externalize_rows", "marker_row")
                      for n in ast.walk(fn))}
     assert {"_backup_user_content_parallel", "_backup_mailboxes_parallel", "_persist_tier1_mail_items"} <= calls
+    # The writers hand over rows only: no per-page copy of every body is kept (flag off or on);
+    # externalize_rows re-serializes just the rows it moves.
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name in (
+                "_backup_user_content_parallel", "_backup_mailboxes_parallel"):
+            assert not any(isinstance(n, ast.Name) and n.id == "bodies" for n in ast.walk(fn)), fn.name
     assert "backup_message_batch" not in {fn.name for fn in ast.walk(tree) if isinstance(fn, ast.AsyncFunctionDef)}
 
 

@@ -8143,11 +8143,9 @@ class BackupWorker:
                             return 0, 0
                         rows: List[Dict[str, Any]] = []
                         local_bytes = 0
-                        bodies: List[bytes] = []
                         for m in folder_msgs:
                             ext = {"raw": m}
                             body = _json_dumps_bytes(m)
-                            bodies.append(body)
                             local_bytes += len(body)
                             rows.append({
                                 "id": uuid.uuid4(),
@@ -8169,10 +8167,9 @@ class BackupWorker:
                         # P3: bodies over MAIL_BODY_INLINE_MAX_BYTES (unset = off) go to the
                         # email container first; the row then keeps the list fields only.
                         rows = await _mail_raw.externalize_rows(
-                            list(zip(rows, bodies)), tenant_id=tenant.id, resource_id=resource.id,
+                            rows, dumps=_json_dumps_bytes, tenant_id=tenant.id, resource_id=resource.id,
                             snapshot_id=snapshot.id, stamp=_mail_body_stamp, shard=_mail_body_shard,
                             container=_mail_body_container, breaker=_mail_body_breaker)
-                        del bodies
                         # Bounded + retried. Unbounded, one oversized folder
                         # could open a page-persist session per Graph page
                         # and take the whole pool; unretried, a page lost to
@@ -24834,10 +24831,8 @@ class BackupWorker:
                             return 0, 0
                         rows: List[Dict[str, Any]] = []
                         local_bytes = 0
-                        bodies: List[bytes] = []
                         for m in msgs:
                             body = _json_dumps_bytes(m)
-                            bodies.append(body)
                             local_bytes += len(body)
                             # Folder-path fallback: when the top-down
                             # /mailFolders tree returned nothing (shared
@@ -24872,10 +24867,9 @@ class BackupWorker:
                             })
                         # P3: same body-to-blob step as USER_MAIL (flag off = unchanged rows).
                         rows = await _mail_raw.externalize_rows(
-                            list(zip(rows, bodies)), tenant_id=tenant.id, resource_id=resource.id,
+                            rows, dumps=_json_dumps_bytes, tenant_id=tenant.id, resource_id=resource.id,
                             snapshot_id=snapshot.id, stamp=_mail_body_snapshot_stamp(snapshot),
                             shard=_mbx_body_shard, container=_mbx_body_container, breaker=_mbx_body_breaker)
-                        del bodies
                         async with persist_lock:
                             async with async_session_factory() as _sess:
                                 await _bulk_upsert_snapshot_items(_sess, rows)
