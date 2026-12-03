@@ -7,6 +7,10 @@ from every point after it was detected - in browse, the search box, folders, cou
 whole-point restore and export alike. Legacy (unstamped) history keeps today's union."""
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")   # runnable alone: shared.config checks at import
+
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -16,7 +20,8 @@ import pytest
 from sqlalchemy import select, text
 
 import shared.models as models
-from test_mail_overlay_postgres import Mailbox, _load, _worker_module, carry, db  # noqa: F401  (fixtures)
+from test_chat_catalogue_postgres import store  # noqa: F401,E402  (fixture)
+from test_mail_overlay_postgres import Mailbox, _load, _worker_module, carry, db  # noqa: F401,E402  (fixtures)
 
 pytestmark = pytest.mark.integration
 
@@ -374,35 +379,61 @@ async def test_archive_item_is_categorised_by_its_newest_version_and_pages_cover
 
 # ── Phase 2b: nightly re-baseline of legacy mailboxes (default off) ─────────────────────────────
 
-async def test_rebaseline_queues_only_unstamped_mailboxes_with_cursors_once(db):
-    from shared.mail_rebaseline import queue_rebaseline, rebaseline_per_night
+async def test_rebaseline_queues_only_eligible_unstamped_mailboxes_with_cursors_and_stops_after_two(db):
+    from shared.mail_rebaseline import queue_rebaseline, rebaseline_hour_utc, rebaseline_per_night
     assert rebaseline_per_night({}) == 0                                   # off unless configured
-    legacy = await db.resource()
-    stamped = await db.resource()
-    shared_box = await db.resource(models.ResourceType.SHARED_MAILBOX)
-    no_cursor = await db.resource()
-    await db.snapshot(legacy, models.SnapshotStatus.COMPLETED)
-    await db.snapshot(stamped, models.SnapshotStatus.COMPLETED, inventory_stamp=1)
-    await db.snapshot(shared_box, models.SnapshotStatus.COMPLETED)
-    await db.snapshot(no_cursor, models.SnapshotStatus.COMPLETED)
+    assert rebaseline_hour_utc({"MAIL_REBASELINE_HOUR_UTC": "2am"}) == 2   # a bad value never stops the scheduler
+    assert rebaseline_hour_utc({"MAIL_REBASELINE_HOUR_UTC": "4"}) == 4
+    on, off, no_mail = uuid4(), uuid4(), uuid4()
     async with db.factory.begin() as session:
-        for rid, folder in ((legacy, "f1"), (legacy, "f2"), (stamped, "f1"), (shared_box, "s1")):
-            session.add(models.MailFolderDelta(resource_id=rid, folder_id=folder, delta_token="t"))
-        await session.execute(text(
-            "UPDATE resources SET metadata = CAST('{\"mail_delta_tokens_by_folder\": {\"f3\": \"t\"}}' AS json) "
-            "WHERE id = :r"), {"r": legacy})
+        await session.execute(text("UPDATE tenants SET status = 'ACTIVE' WHERE id = :t"), {"t": db.tenant})
+        session.add(models.SlaPolicy(id=on, tenant_id=db.tenant, name=uuid4().hex, enabled=True))
+        session.add(models.SlaPolicy(id=off, tenant_id=db.tenant, name=uuid4().hex, enabled=False))
+        session.add(models.SlaPolicy(id=no_mail, tenant_id=db.tenant, name=uuid4().hex, enabled=True,
+                                     backup_exchange=False))
+    boxes = {}
+    for name, kind, policy, meta in (
+            ("legacy", models.ResourceType.USER_MAIL, on, {"mail_delta_tokens_by_folder": {"f3": "t"}}),
+            ("stamped", models.ResourceType.USER_MAIL, on, {}),
+            ("shared", models.ResourceType.SHARED_MAILBOX, on, {}),
+            ("no_cursor", models.ResourceType.USER_MAIL, on, {}),
+            ("unprotected", models.ResourceType.USER_MAIL, None, {}),
+            ("policy_off", models.ResourceType.USER_MAIL, off, {}),
+            ("mail_off", models.ResourceType.USER_MAIL, no_mail, {}),
+            ("unlicensed", models.ResourceType.USER_MAIL, on, {"license_missing": True}),
+            ("gave_up", models.ResourceType.USER_MAIL, on, {"mail_rebaseline_attempts": 2})):
+        rid = boxes[name] = await db.resource(kind)
+        await db.snapshot(rid, models.SnapshotStatus.COMPLETED, inventory_stamp=1 if name == "stamped" else None)
+        async with db.factory.begin() as session:
+            await session.execute(text("UPDATE resources SET sla_policy_id = :p, status = 'ACTIVE', "
+                                       "metadata = CAST(:m AS json) WHERE id = :r"),
+                                  {"p": policy, "m": __import__("json").dumps(meta), "r": rid})
+            for folder in (() if name == "no_cursor" else ("f1", "f2")):
+                session.add(models.MailFolderDelta(resource_id=rid, folder_id=folder, delta_token="t"))
     async with db.factory.begin() as session:
         assert await queue_rebaseline(session, limit=0) == []
         queued = await queue_rebaseline(session, limit=10)
-    assert set(queued) == {legacy, shared_box}
+    assert set(queued) == {boxes["legacy"], boxes["shared"]}
     async with db.factory() as session:
         meta = {r.id: r.metadata for r in (await session.execute(text(
             "SELECT id, metadata::jsonb AS metadata FROM resources WHERE id = ANY(:ids)"),
-            {"ids": [legacy, shared_box]})).all()}
-    assert sorted(meta[legacy]["mail_pending_evictions"]) == ["f1", "f2", "f3"]
-    assert "mail_pending_evictions" not in meta[shared_box] and meta[shared_box]["mail_rebaseline_at"]
+            {"ids": [boxes["legacy"], boxes["shared"]]})).all()}
+    assert sorted(meta[boxes["legacy"]]["mail_pending_evictions"]) == ["f1", "f2", "f3"]
+    assert meta[boxes["legacy"]]["mail_rebaseline_attempts"] == 1
+    assert "mail_pending_evictions" not in meta[boxes["shared"]] and meta[boxes["shared"]]["mail_rebaseline_at"]
     async with db.factory.begin() as session:
         assert await queue_rebaseline(session, limit=10) == []          # not again inside the retry window
+        # Later: the evictions drained, the retry window passed, still unstamped -> one more try, then never.
+        await session.execute(text(
+            "UPDATE resources SET metadata = (metadata::jsonb - 'mail_pending_evictions' "
+            "|| '{\"mail_rebaseline_at\": \"2000-01-01T00:00:00\"}'::jsonb)::json WHERE id = ANY(:ids)"),
+            {"ids": list(queued)})
+        assert set(await queue_rebaseline(session, limit=10)) == {boxes["legacy"], boxes["shared"]}
+        await session.execute(text(
+            "UPDATE resources SET metadata = (metadata::jsonb - 'mail_pending_evictions' "
+            "|| '{\"mail_rebaseline_at\": \"2000-01-01T00:00:00\"}'::jsonb)::json WHERE id = ANY(:ids)"),
+            {"ids": list(queued)})
+        assert await queue_rebaseline(session, limit=10) == []
 
 
 # ── Where a complete enumeration really finishes (worker origin sites) ──────────────────────────
@@ -431,3 +462,116 @@ def test_tier1_secondary_gap_flags_only_archive_or_recoverable_losses():
     assert gap(["__archive_tree__"], tree)
     assert gap(["__recoverable_folder__:x"], tree)
     assert gap(["archive-folder-id"], tree)                              # a secondary folder's persist failed
+
+
+
+# ── Review fixes ────────────────────────────────────────────────────────────────────────────────
+
+async def test_multi_snapshot_export_reads_each_restore_point(db, carry, monkeypatch, api, restore):
+    """A PST export of two mailboxes' restore points streams each point as browse shows it."""
+    points = []
+    for _ in range(2):
+        box = _mailbox(db, carry, monkeypatch, await db.resource(), overlay=False)
+        first = await box.run(add=[("m1", "Inbox", 1), ("m2", "Inbox", 0)])
+        await _stamp_origin(db, first)
+        points.append(await box.run(delete=["m2"]))
+    streamed = [i async for b in restore.stream_snapshot_items_by_group(db.factory, [str(p) for p in points], [])
+                for i in b]
+    async with db.factory() as session:
+        counted = await restore.count_snapshot_items(session, [str(p) for p in points], [])
+        fetched = await restore.fetch_snapshot_items(session, [str(p) for p in points], [])
+    for sid in points:
+        browse = (await _views(api, restore, db, sid)).browse
+        exported = {i.external_id for i in streamed if i.item_type == "EMAIL" and i.snapshot_id in (
+            await _inventory_owners(db, sid))}
+        assert browse == exported == {"m1"}
+    assert counted == len(streamed) == len(fetched)
+    assert not [i for i in streamed if i.external_id.startswith("m2")]
+
+
+async def _inventory_owners(db, sid):
+    """Snapshot ids whose rows make up ``sid``'s inventory (itself, its base or pointer root)."""
+    async with db.factory() as session:
+        return set((await session.execute(text(
+            "SELECT DISTINCT snapshot_id FROM snapshot_items_effective(:s)"), {"s": sid})).scalars().all())
+
+
+async def test_inherit_skips_a_delta_only_point_between_prior_and_target(db):
+    from shared.snapshot_reuse import stamp_from_prior
+    rid = await db.resource()
+    prior, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, inventory_stamp=1)
+    between, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED)
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET extra_data = CAST('{\"mail_delta_only\": true}' AS json) "
+                                   "WHERE id = :s"), {"s": between})
+    target, _ = await db.snapshot(rid)
+    async with db.factory.begin() as session:
+        await stamp_from_prior(session, target, prior)
+    assert await _stamp(db, target) is None
+
+
+@pytest.mark.parametrize("gap", [False, True], ids=["clean", "secondary-gap"])
+async def test_deferred_mail_carry_stamps_on_resume_and_a_persisted_gap_is_never_an_anchor(store, monkeypatch, gap):
+    """begin_resume inherits the pinned prior's stamp. A tier-1 secondary-tier gap persisted in the row
+    (not only in the worker's memory) survives the seal and resume, so that point is never read alone."""
+    import importlib
+    from sqlalchemy import update
+    from shared.snapshot_reuse import restore_point
+    module = importlib.import_module("shared.copy_workflow")
+    monkeypatch.setattr(module, "_COPY_GUARDS_ACTIVE", False)
+    monkeypatch.setenv("COPY_WORK_ENABLED", "true")
+    monkeypatch.setattr(module, "async_session_factory", store.factory)
+    scope = await store.new_scope()
+    async with store.factory.begin() as session:
+        target = await session.get(models.Snapshot, scope.snapshot_id)
+        prior = uuid4()
+        session.add(models.Snapshot(id=prior, resource_id=target.resource_id, job_id=target.job_id,
+                                    backend_id=target.backend_id, status=models.SnapshotStatus.COMPLETED,
+                                    inventory_stamp=1, extra_data={},
+                                    created_at=target.created_at - timedelta(hours=1)))
+    if gap:   # what the tier-1 handler now writes next to its in-memory flag
+        async with store.factory.begin() as session:
+            await session.execute(text("UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+                                       "|| '{\"mail_secondary_gap\": true}'::jsonb)::json WHERE id = :s"),
+                                  {"s": scope.snapshot_id})
+    with module.copy_collection(scope.snapshot_id):
+        delegated = await module.defer_current_copy("MAIL_CARRY", {
+            "target_snapshot_id": str(scope.snapshot_id), "resource_id": str(scope.resource_id),
+            "prior_snapshot_id": str(prior)})
+        await module.seal_current_copy({"resume_kind": "user_content", "result": {"item_count": 0}})
+    async with store.factory.begin() as session:
+        await session.execute(update(models.CopyWorkTask).where(models.CopyWorkTask.id == delegated.task_id)
+                              .values(state="COMPLETED"))
+    assert await module.begin_resume(store.factory, delegated.workflow_id, uuid4()) is not None
+    async with store.factory.begin() as session:
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
+                              .values(status=models.SnapshotStatus.COMPLETED))
+    async with store.factory() as session:
+        stamp = await session.scalar(text("SELECT inventory_stamp FROM snapshots WHERE id = :s"),
+                                     {"s": scope.snapshot_id})
+        point = await restore_point(session, scope.snapshot_id, ["EMAIL"])
+    assert stamp == 1
+    assert point.anchor == (prior if gap else scope.snapshot_id)
+
+
+@pytest.mark.parametrize("drained, stamp", [(["f1", "f2", "f3"], 2), (["f1", "f3"], None)])
+async def test_partitioned_all_bootstrapped_finalizer_stamps_only_a_complete_run(db, carry, drained, stamp):
+    worker = _worker_module()
+    rid = await db.resource()
+    await db.snapshot(rid, models.SnapshotStatus.COMPLETED)          # not the first run
+    sid, job = await db.snapshot(rid)
+    async with db.factory.begin() as session:
+        for idx, (fids, keys) in enumerate(((["f1", "f2"], [k for k in drained if k != "f3"]),
+                                            (["f3"], [k for k in drained if k == "f3"]))):
+            session.add(models.SnapshotPartition(
+                snapshot_id=sid, tenant_id=db.tenant, resource_id=rid, job_id=job, partition_type="MAIL_FOLDERS",
+                partition_index=idx, payload={"folder_ids": fids, "carry_forward": {
+                    "resumed_any": False, "drained_keys": keys, "excluded_paths": [], "tombstoned_ids": []}}))
+
+    async def nothing(*args, **kwargs):
+        return None
+    fake = SimpleNamespace(worker_id="test", _patch_snapshot_extra_data=nothing,
+                           _rewind_if_superseded_by_newer_prior=nothing,
+                           _rewind_failed_partitioned_user_mail=nothing)
+    assert await worker.BackupWorker._carry_forward_partitioned_user_mail_inner(fake, sid) == 0
+    assert await _stamp(db, sid) == stamp
