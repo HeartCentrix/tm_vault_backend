@@ -20,7 +20,9 @@ from sqlalchemy.orm import aliased
 from shared.database import get_db, init_db, close_db, AsyncSession, async_session_factory
 from shared.models import Snapshot, SnapshotItem, Resource, SnapshotType, SnapshotStatus, ResourceType, ResourceStatus, Job, ChatItemVersion, SnapshotChatInventory, ChatCaptureAttempt, ChatThread, ChatThreadMessage, SnapshotChatPresentation
 from shared.chat_catalogue import materialize_chat_items, ChatCatalogueIntegrityError
-from shared.snapshot_reuse import SnapshotNotFound, chat_rows, items_snapshot_id, items_scope, item_in_snapshot
+from shared.snapshot_reuse import (SnapshotNotFound, chat_rows, items_snapshot_id, items_scope, item_in_snapshot,
+                                   CHAT_FAMILY_TYPES, anchor_families, point_params, point_rows_sql,
+                                   restore_point)
 from shared.audit import internal_audit_headers
 from shared.config import settings
 # Producer-only; on-demand archive enrichment nudge. Defensive so this read API
@@ -1086,10 +1088,15 @@ async def get_snapshot_folders(
     # of the matching type. Without this, the mail folders tab was
     # empty even when the USER_MAIL snapshot had 39 folders + 967 items.
     target_child = FOLDER_ITEM_TYPE_TO_CHILD.get(item_type or "")
-    sibling_ids = await _resolve_sibling_snapshot_ids(
-        db, snapshot_id, target_child_type=target_child,
-    )
-    if not sibling_ids:
+    point = None
+    if item_type and item_type not in ("TEAMS_CHAT_MESSAGE", "TEAMS_MESSAGE", "TEAMS_MESSAGE_REPLY"):
+        # Typed folders of a stamped restore point read its own inventory (shared.snapshot_reuse).
+        sibling_ids, point = await _resolve_point(db, snapshot_id, [item_type], target_child_type=target_child)
+    else:
+        sibling_ids = await _resolve_sibling_snapshot_ids(
+            db, snapshot_id, target_child_type=target_child,
+        )
+    if not sibling_ids and point is None:
         sibling_ids = [UUID(snapshot_id)]
     filters = [SnapshotItem.snapshot_id.in_(sibling_ids)]
     if item_type:
@@ -1117,7 +1124,7 @@ async def get_snapshot_folders(
     # GROUP BY its folder_path to get per-bucket counts.
     from sqlalchemy import text as _text
     _sibling_uuids = list(sibling_ids)
-    if not _sibling_uuids:
+    if not _sibling_uuids and point is None:
         all_sorted: list = []
     else:
         # _sibling_uuids are uuid.UUID objects. Psycopg binds them fine
@@ -1180,7 +1187,7 @@ async def get_snapshot_folders(
             # which flips a sibling status or adds/removes an id, both of
             # which change the fingerprint key. Non-settled sibling sets
             # (streaming backup / pending deletion) are never cached.
-            _state_fp, _cacheable = await _sibling_state_fingerprint(db, _sibling_uuids)
+            _state_fp, _cacheable = await _source_fingerprint(db, _sibling_uuids, point)
             _fkey = (_state_fp, item_type)
             _now = _time.monotonic()
             _fhit = _folder_agg_cache.get(_fkey) if _cacheable else None
@@ -1190,27 +1197,22 @@ async def get_snapshot_folders(
                 # _sibling_uuids are uuid.UUID objects. Psycopg binds them fine
                 # through the `snapshots` param when we use ANY(:snaps).
                 exclude_types = [] if item_type else ["EMAIL_ATTACHMENT", "CHAT_ATTACHMENT"]
+                source, where, params = _row_source(_sibling_uuids, [item_type] if item_type else [], point)
                 sql = _text("""
                     WITH latest AS (
-                      SELECT DISTINCT ON (external_id)
-                             external_id, COALESCE(folder_path, '') AS path, is_deleted
-                      FROM snapshot_items
-                      WHERE snapshot_id = ANY(:snaps)
-                        {type_filter}
-                      ORDER BY external_id, created_at DESC
+                      SELECT DISTINCT ON (COALESCE(si.external_id, si.id::text))
+                             COALESCE(si.folder_path, '') AS path, si.is_deleted
+                      FROM {source}
+                      WHERE {where}
+                      ORDER BY COALESCE(si.external_id, si.id::text), si.created_at DESC, si.id DESC
                     )
                     -- newest row decides: a deletion (tombstone) hides the item from then on
                     SELECT path, COUNT(*) AS cnt
                     FROM latest WHERE is_deleted IS NOT TRUE
                     GROUP BY path
                     ORDER BY path
-                """.format(
-                    type_filter=(
-                        "AND item_type = :itype" if item_type
-                        else "AND item_type <> ALL(:excluded)"
-                    )
-                ))
-                params: Dict[str, Any] = {"snaps": _sibling_uuids}
+                """.format(source=source, where=" AND ".join(where + [
+                    "si.item_type = :itype" if item_type else "si.item_type <> ALL(:excluded)"])))
                 if item_type:
                     params["itype"] = item_type
                 else:
@@ -1636,8 +1638,8 @@ _CONTENT_ROLLUP_SQL = """
     FROM (
       SELECT (array_agg(si.content_size ORDER BY si.created_at DESC))[1] AS size,
              (array_agg(COALESCE(si.is_deleted, false) ORDER BY si.created_at DESC))[1] AS deleted
-      FROM snapshot_items si
-      WHERE si.snapshot_id = ANY(:snaps)
+      FROM {source}
+      WHERE {scope}
         {type_filter}
       GROUP BY COALESCE(si.external_id, si.id::text)
     ) latest WHERE NOT latest.deleted
@@ -1658,18 +1660,34 @@ async def _rollup_latest_items(
     latest_snapshot_id,
     sibling_ids: list,
     count_types: Optional[list] = None,
+    point=None,
+    source_sql: Optional[str] = None,
 ) -> tuple:
     """count_types=None rolls up EVERY item type — used by
-    /storage-summary for the protected-data headline."""
+    /storage-summary for the protected-data headline. ``point`` rolls up a
+    stamped restore point's own inventory (shared.snapshot_reuse.restore_point);
+    ``source_sql`` a FROM clause (aliased si) binding :src, e.g. one chat
+    catalogue point's effective rows."""
     types_key = tuple(sorted(count_types)) if count_types else ("*",)
     key = (str(child_resource_id), str(latest_snapshot_id), types_key)
+    if point is not None:
+        key += ("point", str(point.anchor), tuple(map(str, point.tail)))
+    elif source_sql:
+        key += ("source", source_sql)
     hit = _content_rollup_cache.get(key)
     if hit is not None:
         return hit
-    sql = _CONTENT_ROLLUP_SQL.format(
-        type_filter="AND si.item_type = ANY(:types)" if count_types else ""
-    )
-    params: Dict[str, Any] = {"snaps": list(sibling_ids)}
+    type_filter = "AND si.item_type = ANY(:types)" if count_types else ""
+    if point is not None:
+        source, where, params = _row_source(sibling_ids, count_types, point)
+        sql = _CONTENT_ROLLUP_SQL.format(source=source, scope=" AND ".join(where) or "true", type_filter=type_filter)
+    elif source_sql:
+        sql = _CONTENT_ROLLUP_SQL.format(source=source_sql, scope="true", type_filter=type_filter)
+        params = {"src": str(latest_snapshot_id)}
+    else:
+        sql = _CONTENT_ROLLUP_SQL.format(source="snapshot_items si", scope="si.snapshot_id = ANY(:snaps)",
+                                         type_filter=type_filter)
+        params = {"snaps": list(sibling_ids)}
     if count_types:
         params["types"] = list(count_types)
     # Same rationale as _set_local_work_mem's own comment: this GROUP BY
@@ -1730,6 +1748,16 @@ async def _content_snapshot_totals(db, child, snap, count_types):
     agg_count = int(snap.item_count or 0)
     agg_bytes = int(snap.bytes_total or 0)
     if count_types:
+        # A stamped restore point counts its own inventory (what its tab lists), not every sibling.
+        point = await restore_point(db, snap.id, count_types)
+        if point is not None and set(count_types) <= set(point.fam):
+            return await _rollup_latest_items(db, child.id, snap.id, [], count_types, point=point)
+        # A chat catalogue point already is the whole chat inventory: count it alone.
+        if ("chat" in anchor_families() and set(count_types) <= set(CHAT_FAMILY_TYPES)
+                and (getattr(snap, "extra_data", None) or {}).get("chat_inventory_format") == 1):
+            return await _rollup_latest_items(
+                db, child.id, snap.id, [], count_types,
+                source_sql="snapshot_items_effective(CAST(:src AS uuid)) si")
         sib_ids = [
             row[0] for row in (await db.execute(
                 select(Snapshot.id).where(
@@ -2146,6 +2174,64 @@ async def _read_blob_json(shard, tenant_id: str, candidates: tuple, blob_path: s
         return {}
 
 
+async def _swap_resource(db: AsyncSession, row, target_child_type: Optional[ResourceType]):
+    """(resource id to read, whether it is a cross-resource swap) for snapshot ``row``; see
+    _resolve_sibling_snapshot_ids."""
+    resource_id_for_siblings = row.resource_id
+    cross_resource_swap = False
+
+    # Cross-resource auto-resolve — if caller requested a specific
+    # child type and this snapshot's resource doesn't match, swap to
+    # the sibling resource of the requested type under the same
+    # parent user. Best-effort: falls back to the passed snapshot's
+    # own resource on any lookup failure.
+    if target_child_type is not None:
+        try:
+            src_res = (await db.execute(
+                select(Resource).where(Resource.id == row.resource_id)
+            )).scalar_one_or_none()
+            if src_res is not None and src_res.type != target_child_type:
+                # Find the user root: either src itself (if ENTRA_USER)
+                # or src.parent_resource_id (if one of the Tier-2 kids).
+                parent_id = (
+                    src_res.id if src_res.type == ResourceType.ENTRA_USER
+                    else src_res.parent_resource_id
+                )
+                if parent_id is not None:
+                    sibling = (await db.execute(
+                        select(Resource).where(
+                            Resource.parent_resource_id == parent_id,
+                            Resource.type == target_child_type,
+                        )
+                    )).scalar_one_or_none()
+                    if sibling is not None:
+                        resource_id_for_siblings = sibling.id
+                        cross_resource_swap = True
+        except Exception:
+            # Auto-resolve is advisory; fall back to the literal resource.
+            pass
+    return resource_id_for_siblings, cross_resource_swap
+
+
+async def _resolve_point(db: AsyncSession, snapshot_id: str, item_types,
+                         target_child_type: Optional[ResourceType] = None):
+    """(sibling_ids, point) for reading ``item_types`` at restore point ``snapshot_id``. ``point`` is the
+    Recovery anchor read (shared.snapshot_reuse.restore_point) of the family types, or None for today's
+    union. The sibling list is read only when the union is needed (no anchor, or non-family types)."""
+    point = None
+    try:
+        row = (await db.execute(select(Snapshot).where(Snapshot.id == UUID(snapshot_id)))).scalar_one_or_none()
+    except Exception:
+        row = None
+    if row is not None:
+        rid, _swap = await _swap_resource(db, row, target_child_type)
+        point = await restore_point(db, row.id, list(item_types), resource_id=rid)
+    if point is not None and set(item_types) <= set(point.fam):
+        return [], point
+    sibling_ids = await _resolve_sibling_snapshot_ids(db, snapshot_id, target_child_type=target_child_type)
+    return sibling_ids, point
+
+
 async def _resolve_sibling_snapshot_ids(
     db: AsyncSession,
     snapshot_id: str,
@@ -2183,39 +2269,7 @@ async def _resolve_sibling_snapshot_ids(
     if not row:
         return [snap_uuid]
 
-    resource_id_for_siblings = row.resource_id
-    cross_resource_swap = False
-
-    # Cross-resource auto-resolve — if caller requested a specific
-    # child type and this snapshot's resource doesn't match, swap to
-    # the sibling resource of the requested type under the same
-    # parent user. Best-effort: falls back to the passed snapshot's
-    # own resource on any lookup failure.
-    if target_child_type is not None:
-        try:
-            src_res = (await db.execute(
-                select(Resource).where(Resource.id == row.resource_id)
-            )).scalar_one_or_none()
-            if src_res is not None and src_res.type != target_child_type:
-                # Find the user root: either src itself (if ENTRA_USER)
-                # or src.parent_resource_id (if one of the Tier-2 kids).
-                parent_id = (
-                    src_res.id if src_res.type == ResourceType.ENTRA_USER
-                    else src_res.parent_resource_id
-                )
-                if parent_id is not None:
-                    sibling = (await db.execute(
-                        select(Resource).where(
-                            Resource.parent_resource_id == parent_id,
-                            Resource.type == target_child_type,
-                        )
-                    )).scalar_one_or_none()
-                    if sibling is not None:
-                        resource_id_for_siblings = sibling.id
-                        cross_resource_swap = True
-        except Exception:
-            # Auto-resolve is advisory; fall back to the literal resource.
-            pass
+    resource_id_for_siblings, cross_resource_swap = await _swap_resource(db, row, target_child_type)
 
     # For same-resource sibling aggregation (delta runs of the same
     # resource): cap at source.created_at so "state as of snapshot X"
@@ -2384,6 +2438,27 @@ def _cache_put(cache: Dict[tuple, tuple], bound: int, key: tuple, value: tuple) 
     cache[key] = value
 
 
+def _row_source(sibling_ids, item_types, point=None):
+    """(FROM clause aliased ``si``, its WHERE parts, params) for the rows of a restore point: today's
+    sibling union, or the anchor read (effective(anchor) + tail for the family types, the union for
+    the rest). Callers dedupe newest-per-item and apply their own live rule either way."""
+    if point is None:
+        return "snapshot_items si", ["si.snapshot_id = ANY(:sids)"], {"sids": [str(s) for s in sibling_ids]}
+    other = [t for t in (item_types or []) if t not in point.fam]
+    return (f"({point_rows_sql(point, other=bool(other))}) si", [],
+            point_params(point, sibling_ids if other else (), other))
+
+
+async def _source_fingerprint(db, sibling_ids, point=None):
+    """Cache-version token of a row source: the anchor + tail (+ the union siblings when the point
+    also reads non-family types) and their statuses, never every sibling of a stamped resource."""
+    if point is None:
+        fp, cacheable = await _sibling_state_fingerprint(db, sibling_ids)
+        return ("union",) + fp, cacheable
+    fp, cacheable = await _sibling_state_fingerprint(db, [point.anchor, *point.tail, *sibling_ids])
+    return ("point", str(point.anchor)) + fp, cacheable
+
+
 async def _sibling_state_fingerprint(db: AsyncSession, sibling_ids) -> Tuple[tuple, bool]:
     """((id, status) per sibling, sorted) + whether the set is cacheable.
 
@@ -2460,8 +2535,14 @@ async def _paged_latest_items(
     extra_params: Optional[Dict[str, Any]] = None,
     page: int = 1,
     size: int = 500,
+    point=None,
+    post_where: Optional[str] = None,
 ):
     """Newest-wins dedup + display sort + pagination, all database-side.
+
+    ``point`` (a shared.snapshot_reuse.RestorePoint) reads the restore point's own inventory for the
+    family types instead of the sibling union. ``post_where`` filters the newest row of each item
+    after the dedup (archive category), like the live rule.
 
     The Tier-2 list endpoints aggregate across every sibling snapshot
     (delta backups split content over many snapshots), which for heavy
@@ -2490,14 +2571,9 @@ async def _paged_latest_items(
     NULLS handling); default is capture order (`si.created_at`).
     """
     dedup_key = "COALESCE(si.external_id, si.id::text)"
-    where_parts = [
-        "si.snapshot_id = ANY(:sids)",
-        "si.item_type = ANY(:types)",
-    ]
-    params: Dict[str, Any] = {
-        "sids": [str(s) for s in sibling_ids],
-        "types": list(item_types),
-    }
+    source, where_parts, params = _row_source(sibling_ids, item_types, point)
+    where_parts.append("si.item_type = ANY(:types)")
+    params["types"] = list(item_types)
     if folder is not None:
         where_parts.append("si.folder_path = :folder")
         params["folder"] = folder
@@ -2525,10 +2601,10 @@ async def _paged_latest_items(
     # above): the COUNT depends only on the sibling set + row filters,
     # the page ids additionally on sort/page/size. A user paging or
     # re-sorting therefore re-pays the page query only.
-    state_fp, cacheable = await _sibling_state_fingerprint(db, sibling_ids)
+    state_fp, cacheable = await _source_fingerprint(db, sibling_ids, point)
     filter_key = (
         state_fp, tuple(item_types), folder, search, exclude_deleted,
-        extra_where, tuple(sorted((extra_params or {}).items())),
+        extra_where, tuple(sorted((extra_params or {}).items())), post_where,
     )
     page_key = filter_key + (sort_expr, sort_dir, page, size)
     now = _time.monotonic()
@@ -2555,12 +2631,18 @@ async def _paged_latest_items(
         # session instead (no extra pooled connection).
         count_sql = (
             f"SELECT COUNT(*) AS n FROM ("
-            f"  SELECT 1 FROM snapshot_items si WHERE {where_sql}"
+            f"  SELECT 1 FROM {source} WHERE {where_sql}"
             f"  GROUP BY {dedup_key}"
             # newest row live: no deletion at or after the newest live capture
             + (" HAVING max(si.created_at) FILTER (WHERE si.is_deleted IS NOT TRUE)"
                " > COALESCE(max(si.created_at) FILTER (WHERE si.is_deleted), '-infinity')" if exclude_deleted else "")
             + ") dedup"
+        ) if not post_where else (
+            # the filter is on the newest row: dedup first, then read only the winners' rows
+            f"SELECT COUNT(*) AS n FROM ("
+            f"  SELECT DISTINCT ON ({dedup_key}) si.id FROM {source} WHERE {where_sql}"
+            f"  ORDER BY {dedup_key}, si.created_at DESC, si.id DESC"
+            f") latest JOIN snapshot_items si ON si.id = latest.id WHERE {live} AND ({post_where})"
         )
 
         async def _run_count_on(count_db) -> int:
@@ -2613,13 +2695,13 @@ async def _paged_latest_items(
             # si.id / latest.id tiebreaks equal sort keys either way so
             # pages never overlap. Pinned by
             # test_plain_sort_key_skips_self_join.
-            if "metadata" in sort_expr.lower():
+            if "metadata" in sort_expr.lower() or post_where:
                 page_sql = (
                     f"SELECT si.id FROM ("
                     f"  SELECT DISTINCT ON ({dedup_key}) si.id"
-                    f"  FROM snapshot_items si WHERE {where_sql}"
-                    f"  ORDER BY {dedup_key}, si.created_at DESC"
-                    f") latest JOIN snapshot_items si ON si.id = latest.id WHERE {live} "
+                    f"  FROM {source} WHERE {where_sql}"
+                    f"  ORDER BY {dedup_key}, si.created_at DESC, si.id DESC"
+                    f") latest JOIN snapshot_items si ON si.id = latest.id WHERE {live} AND ({post_where or 'true'}) "
                     f"ORDER BY ({sort_expr}) {sort_dir}, si.id "
                     f"LIMIT :limit OFFSET :offset"
                 )
@@ -2627,8 +2709,8 @@ async def _paged_latest_items(
                 page_sql = (
                     f"SELECT latest.id FROM ("
                     f"  SELECT DISTINCT ON ({dedup_key}) si.id, ({sort_expr}) AS _sk, ({live}) AS _live"
-                    f"  FROM snapshot_items si WHERE {where_sql}"
-                    f"  ORDER BY {dedup_key}, si.created_at DESC"
+                    f"  FROM {source} WHERE {where_sql}"
+                    f"  ORDER BY {dedup_key}, si.created_at DESC, si.id DESC"
                     f") latest WHERE latest._live "
                     f"ORDER BY latest._sk {sort_dir}, latest.id "
                     f"LIMIT :limit OFFSET :offset"
@@ -2716,10 +2798,11 @@ async def list_snapshot_emails(
     # the messages captured in the most recent delta.
     # Auto-resolve to USER_MAIL sibling if caller passed a non-mail
     # snapshot id — otherwise the endpoint returned 0 silently.
-    sibling_ids = await _resolve_sibling_snapshot_ids(
-        db, snapshot_id, target_child_type=ResourceType.USER_MAIL,
+    # A stamped restore point reads its own inventory instead (shared.snapshot_reuse.restore_point).
+    sibling_ids, point = await _resolve_point(
+        db, snapshot_id, ["EMAIL"], target_child_type=ResourceType.USER_MAIL,
     )
-    if not sibling_ids:
+    if not sibling_ids and point is None:
         sibling_ids = [UUID(snapshot_id)]
     # Dedup + sort + paginate in SQL (see _paged_latest_items). Page 1 =
     # newest emails: receivedDateTime is the inbox-arrival timestamp
@@ -2742,7 +2825,7 @@ async def list_snapshot_emails(
             "si.metadata->'raw'->>'sentDateTime', "
             "to_char(si.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), '')"
         ),
-        sort_dir="DESC", page=page, size=size,
+        sort_dir="DESC", page=page, size=size, point=point,
     )
 
     # Heavy per-message payloads dropped when bodies == "none". The list
@@ -2797,12 +2880,51 @@ _ARCHIVE_CATEGORY_MATCH = {
 }
 
 
+# _ARCHIVE_CATEGORY_MATCH as SQL over the newest row ``si`` of an item.
+_ARCH_MT = "COALESCE(si.metadata->>'mapi_type', '')"
+_ARCH_KIND = "COALESCE(si.metadata->>'kind', '')"
+_ARCHIVE_CATEGORY_SQL = {
+    "mail": f"({_ARCH_MT} LIKE 'IPM.Note%' OR {_ARCH_KIND} = 'Email' OR ({_ARCH_MT} = '' AND {_ARCH_KIND} = ''))",
+    "contacts": f"({_ARCH_MT} LIKE 'IPM.Contact%' OR {_ARCH_KIND} = 'Contact')",
+    "calendar": f"({_ARCH_MT} LIKE 'IPM.Appointment%' OR {_ARCH_MT} LIKE 'IPM.Schedule%' "
+                f"OR strpos({_ARCH_KIND}, 'Calendar') > 0)",
+}
+# _arch_sort_key as SQL: enriched raw dates, the census' received date, else capture time.
+_ARCHIVE_SORT_SQL = ("COALESCE(NULLIF(si.metadata->'raw'->>'receivedDateTime', ''), "
+                     "NULLIF(si.metadata->'raw'->>'sentDateTime', ''), NULLIF(si.metadata->>'received', ''), "
+                     "to_char(si.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), '')")
+
+
+def _archive_browse_sql() -> bool:
+    """``ARCHIVE_BROWSE_SQL`` = 0/false/no/off serves archive items/folders through the old in-memory
+    path (loads every archive row of the union into Python). Default on; kept for one release."""
+    return os.getenv("ARCHIVE_BROWSE_SQL", "").strip().lower() not in ("0", "false", "no", "off")
+
+
 async def _serve_archive_folders(db: AsyncSession, snapshot_id: str, category: str):
     """Per-category archive folder list + counts for the left panel. Mirrors
-    `_serve_archive_items`' sibling-resolution, first-seen dedup, and MAPI-kind
+    `_serve_archive_items`' sibling-resolution, newest-wins dedup, and MAPI-kind
     match so each folder's count equals exactly what opening it (same folder +
     category) would show — no kind-agnostic over-count leaking mail totals onto
     the Contacts/Calendar tabs. Shape matches `get_snapshot_folders`."""
+    if _archive_browse_sql():
+        sibling_ids, point = await _resolve_point(db, snapshot_id, ["ARCHIVE_ITEM"],
+                                                  target_child_type=ResourceType.USER_ARCHIVE)
+        if not sibling_ids and point is None:
+            sibling_ids = [UUID(snapshot_id)]
+        source, where, params = _row_source(sibling_ids, ["ARCHIVE_ITEM"], point)
+        post = _ARCHIVE_CATEGORY_SQL.get((category or "").lower(), "true")
+        key = "COALESCE(si.external_id, si.id::text)"
+        await _set_local_work_mem(db)
+        rows = (await db.execute(text(
+            f"SELECT COALESCE(si.folder_path, '') AS path, count(*) AS n FROM ("
+            f"  SELECT DISTINCT ON ({key}) si.id FROM {source} WHERE "
+            + " AND ".join(where + ["si.item_type = 'ARCHIVE_ITEM'"])
+            + f"  ORDER BY {key}, si.created_at DESC, si.id DESC"
+            f") latest JOIN snapshot_items si ON si.id = latest.id WHERE {post} GROUP BY 1 ORDER BY 1"),
+            params)).all()
+        content = [{"path": r.path, "count": int(r.n)} for r in rows]
+        return {"content": content, "total": len(content), "page": 1, "size": len(content), "hasMore": False}
     sibling_ids = await _resolve_sibling_snapshot_ids(
         db, snapshot_id, target_child_type=ResourceType.USER_ARCHIVE,
     )
@@ -2841,6 +2963,19 @@ async def _serve_archive_items(db: AsyncSession, snapshot_id: str, page: int = 1
 
     Browsing the tab also NUDGES on-demand enrichment (enrich.priority) for any
     rows still pending — so opening your archive processes it first."""
+    if _archive_browse_sql():
+        # Newest version of each item wins (its category too), paged in SQL: memory is one page,
+        # not every archive row of the history.
+        sibling_ids, point = await _resolve_point(db, snapshot_id, ["ARCHIVE_ITEM"],
+                                                  target_child_type=ResourceType.USER_ARCHIVE)
+        if not sibling_ids and point is None:
+            sibling_ids = [UUID(snapshot_id)]
+        items, total = await _paged_latest_items(
+            db, sibling_ids, ["ARCHIVE_ITEM"], folder=folder, search=search, sort_sql=_ARCHIVE_SORT_SQL,
+            sort_dir="DESC", page=page, size=size, point=point,
+            post_where=_ARCHIVE_CATEGORY_SQL.get((category or "").lower()),
+        )
+        return await _archive_items_response(db, items, total, page, size)
     sibling_ids = await _resolve_sibling_snapshot_ids(
         db, snapshot_id, target_child_type=ResourceType.USER_ARCHIVE,
     )
@@ -2881,7 +3016,10 @@ async def _serve_archive_items(db: AsyncSession, snapshot_id: str, page: int = 1
     total = len(deduped)
     offset = (page - 1) * size
     items = deduped[offset: offset + size]
+    return await _archive_items_response(db, items, total, page, size)
 
+
+async def _archive_items_response(db: AsyncSession, items, total: int, page: int, size: int):
     # Fire on-demand enrichment for any un-enriched rows in scope (idempotent).
     await _maybe_trigger_archive_enrichment(db, items)
 

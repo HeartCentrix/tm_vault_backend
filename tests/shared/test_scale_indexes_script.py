@@ -28,3 +28,15 @@ def test_script_creates_exactly_the_migrations_indexes():
         r"^CREATE INDEX CONCURRENTLY IF NOT EXISTS (\w+) ON (.+?);$", sql, re.M)}
     assert script == _migration_indexes()
     assert "ALTER TABLE sla_policies ALTER COLUMN backup_teams_chats SET DEFAULT true;" in sql
+
+
+def test_inventory_stamp_script_matches_migration_0039():
+    [path] = (ROOT / "alembic" / "versions").glob("0039_*.py")
+    spec = importlib.util.spec_from_file_location("migration_0039", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sql = (ROOT / "scripts" / "2026_12_04_inventory_stamp.sql").read_text()
+    script = {name: _norm(target) for name, target in re.findall(
+        r"^CREATE INDEX CONCURRENTLY IF NOT EXISTS (\w+) ON (.+?);$", sql, re.M)}
+    assert script == {name: _norm(target) for name, target in module.INDEXES.items()}
+    assert "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS inventory_stamp SMALLINT;" in sql

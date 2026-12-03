@@ -75,3 +75,23 @@ None of them lose data.
 - Worker tier-1 secondary reuse: inside a try/except; failure means a fresh refetch.
 - SharePoint paths (`shared/sp_overlay.py`, backup-worker SharePoint list and rest_complete updates): need their own task.
 - `shared/onedrive_rescue_settle.py`: Graph file names cannot contain NUL.
+
+## 5. Shared and room mailboxes: rows the tier-1 carry drops
+
+A shared or room mailbox (tier-1) carries its prior backup's mail with two filters: only messages
+whose folder id is still in the mailbox's folder list, and only messages with a folder path. Rows
+that fail either filter (old rows written before folder paths were stored, or messages in a folder
+deleted at the source) are not in the next restore point. Recovery reads a marked restore point
+(P4, `RECOVERY_ANCHOR_FAMILIES`) as that backup's own inventory, so those rows show only in restore
+points up to the last one that held them, not in later ones, where the older full-history view
+showed them everywhere. Nothing is deleted: every earlier restore point still has them.
+`RECOVERY_ANCHOR_FAMILIES=''` restores the older view.
+
+## 6. Recovery anchors: what still reads the whole history
+
+P4 reads a marked mail or archive restore point alone in the mail list and search box, typed folders,
+tab badges, archive items and folders, and whole-point restore and export. Still read through every
+earlier backup: backups taken before this release (until re-baselined: `MAIL_REBASELINE_PER_NIGHT`),
+OneDrive, calendar, contacts and SharePoint files (P5), the storage summary headline, archive
+enrichment, and `/snapshots/search` without a restore point. Exporting two restore points of the same
+mailbox in one job returns each point's items; an item in both appears twice.

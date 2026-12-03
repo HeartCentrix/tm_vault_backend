@@ -5,7 +5,7 @@ from typing import Optional, Tuple
 from sqlalchemy import (
     Column, String, DateTime, Boolean, Integer, BigInteger,
     Text, ForeignKey, Enum as SAEnum, JSON, ARRAY, func, LargeBinary,
-    Index, UniqueConstraint, Float, text as sql_text,
+    Index, UniqueConstraint, Float, SmallInteger, text as sql_text,
 )
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import deferred, relationship, synonym
@@ -623,6 +623,11 @@ class Snapshot(Base):
     #   "COMPLETE"       — every kicked task settled with no exception
     #   "FAILED"         — at least one task raised; restore disallowed
     hc_drain_status = Column(String(16), nullable=False, default="NOT_APPLICABLE")
+    # Recovery anchor (alembic 0039, shared/snapshot_reuse.restore_point): this restore point's own
+    # inventory holds every mail/archive item the sibling union shows, minus observed deletions.
+    # 1 = inherited from a stamped prior or a first run, 2 = a complete enumeration (COMPLETED only).
+    # NULL = read through the union, as before. Validity is re-checked on every read.
+    inventory_stamp = Column(SmallInteger, nullable=True)
     created_at = Column(DateTime, default=utcnow)
 
     __table_args__ = (
@@ -652,6 +657,9 @@ class Snapshot(Base):
         Index("ix_snapshots_resource_full", "resource_id", "created_at",
               postgresql_where=sql_text("status IN ('COMPLETED','PARTIAL') AND reuse_of_snapshot_id IS NULL "
                                        "AND reuse_chain_root_id IS NULL")),
+        # Newest stamped restore point at or before X (0039).
+        Index("ix_snapshots_inventory_stamp", "resource_id", "created_at",
+              postgresql_where=sql_text("inventory_stamp IS NOT NULL")),
     )
 
 

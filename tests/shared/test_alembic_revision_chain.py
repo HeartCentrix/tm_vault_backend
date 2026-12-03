@@ -83,6 +83,7 @@ EXPECTED_CHAIN = [
     ('0034', '0033'),            # history lookup + FK indexes
     ('0035', '0034'),            # work-history prune indexes
     ('0036', '0035'),            # SLA Teams chats default on
+    ('0039', '0036'),            # snapshots inventory stamp (Recovery anchor)
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -118,6 +119,7 @@ PENDING_SUBJECTS = {
     "0034": "History lookup and foreign-key indexes",
     "0035": "Work-history prune indexes",
     "0036": "SLA Teams chats default on",
+    "0039": "Snapshots inventory stamp",
 }
 
 

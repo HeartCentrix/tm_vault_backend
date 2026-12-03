@@ -2163,6 +2163,13 @@ async def startup():
     # R3.2 — daily backup integrity sample (random snapshots, hash check).
     scheduler.add_job(run_backup_verification, "interval", hours=24)
 
+    # P4 Phase 2b: re-baseline legacy mailboxes onto Recovery anchors in a quiet hour (off unless
+    # MAIL_REBASELINE_PER_NIGHT > 0; see shared/mail_rebaseline.py).
+    from shared.mail_rebaseline import rebaseline_hour_utc
+    scheduler.add_job(run_mail_rebaseline, "cron", hour=rebaseline_hour_utc(),
+                      minute=17, timezone="UTC", id="mail_rebaseline", max_instances=1, coalesce=True,
+                      replace_existing=True)
+
     # Settled archive capture census (one row per archive item per run) goes once read.
     scheduler.add_job(run_archive_census_prune, "interval", minutes=5,
                       id="archive_census_prune", max_instances=1, coalesce=True,
@@ -4497,6 +4504,38 @@ async def run_archive_census_prune():
         print(f"[ARCHIVE_CENSUS_PRUNE] deferred: {type(exc).__name__}")
     if deleted:
         print(f"[ARCHIVE_CENSUS_PRUNE] deleted={deleted}")
+
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, "") or default)
+    except ValueError:
+        print(f"[MAIL_REBASELINE] {name}={os.getenv(name)!r} is not a number; using {default}")
+        return default
+
+
+async def run_mail_rebaseline():
+    """Nightly: queue at most MAIL_REBASELINE_PER_NIGHT legacy mailboxes (no stamped restore point) for one
+    full re-enumeration and dispatch it now, inside the quiet hour. Default 0 = off."""
+    from shared.mail_rebaseline import queue_rebaseline, rebaseline_per_night
+    limit = rebaseline_per_night()
+    if not limit:
+        return
+    try:
+        async with async_session_factory() as session:
+            ids = await queue_rebaseline(session, limit=limit,
+                                         retry_days=_env_int("MAIL_REBASELINE_RETRY_DAYS", 7),
+                                         max_attempts=_env_int("MAIL_REBASELINE_MAX_ATTEMPTS", 2))
+            await session.commit()
+    except Exception as exc:
+        print(f"[MAIL_REBASELINE] deferred: {type(exc).__name__}: {exc}")
+        return
+    for rid in ids:
+        try:
+            await trigger_single_backup(str(rid), full_backup=True)
+        except Exception as exc:
+            print(f"[MAIL_REBASELINE] dispatch {rid} failed: {type(exc).__name__}: {exc}")
+    print(f"[MAIL_REBASELINE] queued={len(ids)}")
 
 
 async def retry_failed_snapshots():
