@@ -953,6 +953,13 @@ def chat_overlay_enabled(env=None) -> bool:
     return flag not in ("0", "false", "no", "off")
 
 
+def chat_overlay_diff_rule() -> bool:
+    """CHAT_OVERLAY_DIFF_RULE (P2.1, off by default): decide on the source's compacted diff before writing,
+    only on a clean catalogue base, and build an overlay on runs that link nothing (no cursor, every chat
+    changed or due). Off: the post-write ratio over whole changed chats, and zero-link runs copy."""
+    return os.getenv("CHAT_OVERLAY_DIFF_RULE", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _env_float(name, default):
     try:
         return float(os.environ.get(name) or default)
@@ -982,6 +989,9 @@ _COPY_LINKED = ("""INSERT INTO snapshot_items (id, snapshot_id, tenant_id, exter
 # _SOURCE_ROW: one (snapshot_id, external_id) probe per entry, never a scan of the base's rows.
 _INHERITED = ("(SELECT 1 FROM (SELECT b.chat_version_id, b.folder_path FROM snapshot_items b WHERE b.snapshot_id = :base "
               "AND b.external_id = ii.logical_key OFFSET 0) b WHERE b.chat_version_id = ii.version_id AND b.folder_path = c.folder)")
+# The base's chat rows: one per entry of each published chat's inventory.
+_BASE_ROWS = ("(SELECT COALESCE(sum(ci.item_count), 0) FROM snapshot_chat_inventories b JOIN chat_inventories ci "
+              "ON ci.id = b.inventory_id WHERE b.snapshot_id = :base)")
 # Rows of types the overlay function would not inherit, found by four index probes of (snapshot_id, item_type)
 # around the chat types rather than by reading the base's range.
 _OTHER_TYPES = " OR ".join(f"EXISTS (SELECT 1 FROM snapshot_items WHERE snapshot_id = :base AND {gap})" for gap in (
@@ -1018,7 +1028,8 @@ async def _overlay_unchanged(session, params, expected) -> bool:
     p["base"] = str(source.overlay_base_id or source.id)
     # KEY SHARE: retention's DELETE of the base waits for this transaction, then sees the dependent.
     base = (await session.execute(text(
-        "SELECT created_at FROM snapshots WHERE id = :base AND status IN ('COMPLETED', 'PARTIAL') "
+        "SELECT created_at, extra_data->>'chat_inventory_format' AS format FROM snapshots "
+        "WHERE id = :base AND status IN ('COMPLETED', 'PARTIAL') "
         "AND reuse_of_snapshot_id IS NULL AND overlay_base_id IS NULL AND extra_data->>'cancelled_at' IS NULL "
         "FOR KEY SHARE"), p)).first()
     max_age = _env_float("CHAT_OVERLAY_MAX_AGE_DAYS", 7.0)
@@ -1032,6 +1043,30 @@ async def _overlay_unchanged(session, params, expected) -> bool:
                                  "AND failure_reason = 'resumable')))"), p) or await session.scalar(text(
                                  "SELECT " + _OTHER_TYPES), p):
         return False
+    ratio, diff_rule = _env_float("CHAT_OVERLAY_MAX_RATIO", 0.25), chat_overlay_diff_rule()
+    if diff_rule:
+        # A legacy base has no associations, so no removal would hide its rows. Every row must be an
+        # association's (Σ item_count, by the uq index): counted once per base, when it is the source; a later
+        # overlay's source was built on this base by the same check. Then the decision is the source's own
+        # compacted diff against the base, O(that diff), before anything is written.
+        # ponytail: an overlay source built before the flag vouches for its base unchecked (as today); such
+        # bases age out within CHAT_OVERLAY_MAX_AGE_DAYS. A per-base marker would close it if ever needed.
+        base_rows = int(await session.scalar(text("SELECT " + _BASE_ROWS), p))
+        if base.format != "1" or not base_rows:
+            return False
+        if p["base"] == str(source.id):
+            prior_diff = 0
+            if await session.scalar(text("SELECT count(*) FROM snapshot_items WHERE snapshot_id = :base"), p) != base_rows:
+                logger.info("chat_overlay_base_mismatch snapshot=%s base=%s base_rows=%s", p["snapshot"], p["base"], base_rows)
+                return False
+        else:
+            prior_diff = await session.scalar(text(
+                "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = :source) "
+                "+ (SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id = :source)"), p)
+        if prior_diff > ratio * base_rows:
+            logger.info("chat_overlay_compaction snapshot=%s base=%s prior_diff=%s base_rows=%s",
+                        p["snapshot"], p["base"], prior_diff, base_rows)
+            return False
     nested = await session.begin_nested()
     await session.execute(text("UPDATE snapshots SET overlay_base_id = :base WHERE id = :snapshot"), p)
     # A linked chat whose base association has the same inventory and folder is inherited whole, without
@@ -1074,10 +1109,8 @@ async def _overlay_unchanged(session, params, expected) -> bool:
         "ON CONFLICT DO NOTHING"), q)).rowcount
     own, base_rows = (await session.execute(text(
         "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = :snapshot), "
-        "(SELECT COALESCE(sum(ci.item_count), 0) FROM snapshot_chat_inventories b JOIN chat_inventories ci "
-        " ON ci.id = b.inventory_id WHERE b.snapshot_id = :base)"), p)).one()
-    ratio = _env_float("CHAT_OVERLAY_MAX_RATIO", 0.25)
-    if own + removed > ratio * int(base_rows):
+        + _BASE_ROWS), p)).one()
+    if not diff_rule and own + removed > ratio * int(base_rows):
         await nested.rollback()
         logger.info("chat_overlay_compaction snapshot=%s base=%s own=%s removed=%s base_rows=%s",
                     p["snapshot"], p["base"], own, removed, base_rows)
@@ -1101,7 +1134,7 @@ async def compact_chat_overlay(session, snapshot_id) -> int:
     base = await session.scalar(text("SELECT overlay_base_id FROM snapshots WHERE id = :s"), {"s": snapshot_id})
     if base is None:
         return 0
-    return (await session.execute(text(
+    dropped = (await session.execute(text(
         "WITH dup AS (DELETE FROM snapshot_items own "
         "  WHERE own.snapshot_id = :s AND own.item_type = ANY(CAST(:types AS text[])) "
         # OFFSET 0: one base probe per own row, never a join over every base row.
@@ -1114,6 +1147,14 @@ async def compact_chat_overlay(session, snapshot_id) -> int:
         "DELETE FROM snapshot_overlay_removals r USING dup "
         "WHERE r.snapshot_id = :s AND r.item_type = dup.item_type AND r.external_id = dup.external_id"),
         {"s": str(snapshot_id), "base": str(base), "types": _CHAT_ROW_TYPES})).rowcount
+    # What the point keeps against its base (O(diff) counts): the changed rows per run, which sizes the base age.
+    own, removals, base_rows = (await session.execute(text(
+        "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = :s), "
+        "(SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id = :s), " + _BASE_ROWS),
+        {"s": str(snapshot_id), "base": str(base)})).one()
+    logger.info("chat_overlay_compacted snapshot=%s base=%s own=%s removals=%s base_rows=%s",
+                snapshot_id, base, own, removals, base_rows)
+    return dropped
 
 
 async def publish_unchanged_inventories(session, *, scopes, links, folders, source_snapshot_id) -> set:
