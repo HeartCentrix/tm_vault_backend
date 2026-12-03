@@ -34,12 +34,9 @@ import uuid
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
-import pytest
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 os.environ.setdefault("JWT_SECRET", "unit-test-only-not-a-real-secret")
-
-PG_URL = os.getenv("RECONCILER_TEST_PG_URL", "").strip()
 
 _TENANT = "11111111-1111-1111-1111-111111111111"
 _RESOURCE = "22222222-2222-2222-2222-222222222222"
@@ -250,218 +247,101 @@ def test_poison_branch_returns_the_columns_the_envelope_needs():
         )
 
 
-# ── behaviour against a real Postgres ───────────────────────────────────
-
-pg_only = pytest.mark.skipif(
-    not PG_URL,
-    reason="RECONCILER_TEST_PG_URL not set (needs a throwaway Postgres)",
-)
-
-_SCHEMA = [
-    "DROP TABLE IF EXISTS snapshot_partitions, worker_heartbeats, "
-    "work_dead_letter, snapshot_items, snapshots, jobs, alerts, "
-    "tenants CASCADE",
-    "DROP TYPE IF EXISTS snapshotstatus, jobstatus CASCADE",
-    "CREATE TYPE snapshotstatus AS ENUM ('IN_PROGRESS','COMPLETED','FAILED',"
-    "'PARTIAL','PENDING_DELETION')",
-    "CREATE TYPE jobstatus AS ENUM ('QUEUED','PENDING','RUNNING','COMPLETED',"
-    "'PARTIAL','FAILED','CANCELLED','CANCELLING','RETRYING')",
-    """CREATE TABLE snapshot_partitions (
-        id               uuid PRIMARY KEY,
-        snapshot_id      uuid NOT NULL,
-        tenant_id        uuid,
-        resource_id      uuid,
-        job_id           uuid,
-        partition_type   text NOT NULL DEFAULT 'CHATS',
-        drive_id         text,
-        partition_index  int  NOT NULL,
-        file_ids         json,
-        payload          json,
-        status           text NOT NULL DEFAULT 'QUEUED',
-        worker_id        text,
-        retry_count      int  NOT NULL DEFAULT 0,
-        enqueued_at      timestamptz NOT NULL DEFAULT NOW(),
-        started_at       timestamptz,
-        completed_at     timestamptz,
-        failure_state    json,
-        lease_owner_id   uuid,
-        lease_expires_at timestamptz,
-        lease_token      bigint NOT NULL DEFAULT 0,
-        requeue_count    int  NOT NULL DEFAULT 0
-    )""",
-    """CREATE TABLE worker_heartbeats (
-        worker_id    uuid PRIMARY KEY,
-        last_seen_at timestamptz NOT NULL DEFAULT NOW()
-    )""",
-    """CREATE TABLE work_dead_letter (
-        id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        work_kind    text NOT NULL,
-        work_id      uuid NOT NULL,
-        reason       text NOT NULL,
-        last_payload json,
-        created_at   timestamptz NOT NULL DEFAULT NOW()
-    )""",
-    """CREATE TABLE snapshots (
-        id               uuid PRIMARY KEY,
-        job_id           uuid,
-        status           snapshotstatus NOT NULL DEFAULT 'IN_PROGRESS',
-        started_at       timestamptz DEFAULT NOW(),
-        completed_at     timestamptz,
-        item_count       int,
-        bytes_total      bigint,
-        lease_owner_id   uuid,
-        lease_expires_at timestamptz,
-        lease_token      bigint NOT NULL DEFAULT 0
-    )""",
-    """CREATE TABLE snapshot_items (
-        id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        snapshot_id  uuid NOT NULL,
-        content_size bigint
-    )""",
-    """CREATE TABLE jobs (
-        id               uuid PRIMARY KEY,
-        status           jobstatus NOT NULL DEFAULT 'RUNNING',
-        completed_at     timestamptz,
-        lease_owner_id   uuid,
-        lease_expires_at timestamptz,
-        lease_token      bigint NOT NULL DEFAULT 0
-    )""",
-    "CREATE TABLE tenants (id uuid PRIMARY KEY)",
-    """CREATE TABLE alerts (
-        id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id     uuid REFERENCES tenants(id),
-        type          text NOT NULL,
-        severity      text NOT NULL DEFAULT 'MEDIUM',
-        message       text NOT NULL,
-        resource_id   uuid,
-        triggered_by  text,
-        details       json DEFAULT '{}',
-        created_at    timestamptz NOT NULL DEFAULT NOW()
-    )""",
-]
+# ── behaviour against a real Postgres (reconciler_pg in tests/shared/conftest.py) ──
 
 
-async def _fresh_db():
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-    engine = create_async_engine(PG_URL, poolclass=None)
-    async with engine.begin() as conn:
-        for stmt in _SCHEMA:
-            await conn.execute(text(stmt))
-    return engine, async_sessionmaker(engine, expire_on_commit=False)
-
-
-async def _insert_poison_shard(session, *, tenant_exists: bool):
+async def _insert_poison_shard(pg, session, *, tenant_exists: bool):
     """A CHATS shard a worker claimed and abandoned at the requeue cap —
     the population the poison branch dead-letters."""
     from sqlalchemy import text
     from shared.reconciler import RECONCILER_MAX_REQUEUE
 
-    if tenant_exists:
-        await session.execute(
-            text("INSERT INTO tenants (id) VALUES (:t)"), {"t": _TENANT},
-        )
+    import shared.models as models
+
+    job_id, sid = await pg.snapshot(session)
     pid = uuid.uuid4()
+    session.add(models.SnapshotPartition(
+        id=pid, snapshot_id=sid,
+        # A tenant deleted since the shard was enqueued.
+        tenant_id=pg.tenant_id if tenant_exists else uuid.uuid4(),
+        resource_id=pg.resource_id, job_id=job_id, partition_type="CHATS",
+        partition_index=3, payload={"chat_ids": ["19:aaa"]},
+        status="IN_PROGRESS", worker_id="worker-dead-1",
+        requeue_count=RECONCILER_MAX_REQUEUE,
+    ))
+    await session.flush()
     await session.execute(
         text(
-            """
-            INSERT INTO snapshot_partitions
-                (id, snapshot_id, tenant_id, resource_id, job_id,
-                 partition_type, partition_index, payload, status,
-                 worker_id, requeue_count, enqueued_at, started_at)
-            VALUES (:id, :sid, :tid, :rid, :jid, 'CHATS', 3,
-                    :payload, 'IN_PROGRESS', 'worker-dead-1', :rq,
-                    NOW() - INTERVAL '90 minutes',
-                    NOW() - INTERVAL '60 minutes')
-            """
+            "UPDATE snapshot_partitions "
+            "SET enqueued_at = NOW() - INTERVAL '90 minutes', "
+            "started_at = NOW() - INTERVAL '60 minutes' WHERE id = :id"
         ),
-        {
-            "id": str(pid),
-            "sid": _SNAPSHOT,
-            "tid": _TENANT,
-            "rid": _RESOURCE,
-            "jid": str(uuid.uuid4()),
-            "payload": json.dumps({"chat_ids": ["19:aaa"]}),
-            "rq": RECONCILER_MAX_REQUEUE,
-        },
+        {"id": pid},
     )
     return pid
 
 
-@pg_only
-def test_dead_letter_row_and_alert_land_in_postgres():
-    from shared.reconciler import sweep_orphans
+async def test_dead_letter_row_and_alert_land_in_postgres(reconciler_pg, monkeypatch):
+    import shared.reconciler as reconciler
     from sqlalchemy import text
 
-    async def _body():
-        engine, factory = await _fresh_db()
-        try:
-            async with factory() as session:
-                pid = await _insert_poison_shard(session, tenant_exists=True)
-                await session.commit()
-                await sweep_orphans(session)
+    # Dead-letter now, not after the automatic replay budget
+    # (tests/integration/test_reconciler_dlq_auto_replay_postgres.py).
+    monkeypatch.setattr(reconciler, "RECONCILER_DLQ_REPLAY_MAX", 0)
+    async with reconciler_pg.factory() as session:
+        pid = await _insert_poison_shard(reconciler_pg, session, tenant_exists=True)
+        await session.commit()
+        await reconciler.sweep_orphans(session)
 
-                dlq = (await session.execute(
-                    text("SELECT reason, last_payload FROM work_dead_letter "
-                         "WHERE work_id = :id"),
-                    {"id": str(pid)},
-                )).first()
-                alert = (await session.execute(
-                    text("SELECT type, severity, tenant_id::text, "
-                         "resource_id::text, details FROM alerts"),
-                )).first()
-        finally:
-            await engine.dispose()
+        dlq = (await session.execute(
+            text("SELECT reason, last_payload FROM work_dead_letter "
+                 "WHERE work_id = :id"),
+            {"id": str(pid)},
+        )).first()
+        alert = (await session.execute(
+            text("SELECT type, severity, tenant_id, "
+                 "resource_id, details FROM alerts"),
+        )).first()
 
-        assert dlq is not None and dlq.reason == "poison_pill"
-        payload = dlq.last_payload
-        if isinstance(payload, str):
-            payload = json.loads(payload)
-        assert payload and payload["id"] == str(pid), (
-            "last_payload is NULL/unusable — same unreplayable DLQ row as the "
-            "12 already in prod"
-        )
-        assert payload["payload"] == {"chat_ids": ["19:aaa"]}
-        assert alert is not None, "no alert row — abandonment is invisible"
-        assert (alert.type, alert.severity) == ("WORK_DEAD_LETTER", "HIGH")
-        assert alert.tenant_id == _TENANT
-        assert alert.resource_id == _RESOURCE
-
-    _run(_body())
+    assert dlq is not None and dlq.reason == "poison_pill"
+    payload = dlq.last_payload
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    assert payload and payload["id"] == str(pid), (
+        "last_payload is NULL/unusable — same unreplayable DLQ row as the "
+        "12 already in prod"
+    )
+    assert payload["payload"] == {"chat_ids": ["19:aaa"]}
+    assert alert is not None, "no alert row — abandonment is invisible"
+    assert (alert.type, alert.severity) == ("WORK_DEAD_LETTER", "HIGH")
+    assert alert.tenant_id == reconciler_pg.tenant_id
+    assert alert.resource_id == reconciler_pg.resource_id
 
 
-@pg_only
-def test_dead_letter_alert_survives_a_missing_tenant():
+async def test_dead_letter_alert_survives_a_missing_tenant(reconciler_pg, monkeypatch):
     """alerts.tenant_id is an FK. Binding a since-deleted tenant would abort
     the sweep transaction — killing every snapshot/job finalization in the
     tick — and repeat every 60 s. The subselect degrades to NULL instead."""
-    from shared.reconciler import sweep_orphans
+    import shared.reconciler as reconciler
     from sqlalchemy import text
 
-    async def _body():
-        engine, factory = await _fresh_db()
-        try:
-            async with factory() as session:
-                pid = await _insert_poison_shard(session, tenant_exists=False)
-                await session.commit()
-                stats = await sweep_orphans(session)
-                row = (await session.execute(
-                    text("SELECT status FROM snapshot_partitions "
-                         "WHERE id = :id"),
-                    {"id": str(pid)},
-                )).first()
-                alert = (await session.execute(
-                    text("SELECT tenant_id, message FROM alerts"),
-                )).first()
-        finally:
-            await engine.dispose()
+    monkeypatch.setattr(reconciler, "RECONCILER_DLQ_REPLAY_MAX", 0)
+    async with reconciler_pg.factory() as session:
+        pid = await _insert_poison_shard(reconciler_pg, session, tenant_exists=False)
+        await session.commit()
+        stats = await reconciler.sweep_orphans(session)
+        row = (await session.execute(
+            text("SELECT status FROM snapshot_partitions "
+                 "WHERE id = :id"),
+            {"id": str(pid)},
+        )).first()
+        alert = (await session.execute(
+            text("SELECT tenant_id, message FROM alerts"),
+        )).first()
 
-        assert stats.partitions_dlq == 1
-        assert row.status == "FAILED", (
-            "the sweep rolled back — one orphaned tenant row now blocks "
-            "every finalization the reconciler performs"
-        )
-        assert alert is not None and alert.tenant_id is None
-
-    _run(_body())
+    assert stats.partitions_dlq == 1
+    assert row.status == "FAILED", (
+        "the sweep rolled back — one orphaned tenant row now blocks "
+        "every finalization the reconciler performs"
+    )
+    assert alert is not None and alert.tenant_id is None
