@@ -17,7 +17,7 @@ from shared.chat_catalogue import ChatCatalogueConflict, ChatCatalogueIntegrityE
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.db_retry import run_catalogue_transaction
 from shared.models import (ChatCaptureAttempt, ChatInventory, ChatInventoryItem, ChatItemVersion, Job, JobStatus,
-    Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
+    ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
 
@@ -244,15 +244,24 @@ async def refresh_catalogue_progress(session, scope):
     await session.flush()
 
 
-async def _published_chat(session, scope):
-    row = (await session.execute(select(SnapshotChatInventory, ChatInventory, ChatCaptureAttempt)
+def _published_query(snapshot_id):
+    return (select(SnapshotChatInventory, ChatInventory, ChatCaptureAttempt)
         .join(ChatInventory, ChatInventory.id == SnapshotChatInventory.inventory_id)
         .join(ChatCaptureAttempt, ChatCaptureAttempt.id == SnapshotChatInventory.capture_attempt_id)
-        .where(SnapshotChatInventory.snapshot_id == scope.snapshot_id,
-            SnapshotChatInventory.chat_id == scope.chat_id))).one_or_none()
-    if row is None:
-        return None
-    association, inventory, attempt = row
+        .where(SnapshotChatInventory.snapshot_id == snapshot_id))
+
+
+def _chat_unit_key(chat_id):
+    return 'chat:' + hashlib.sha256(chat_id.encode()).hexdigest()
+
+
+async def _published_chat(session, scope):
+    row = (await session.execute(_published_query(scope.snapshot_id)
+        .where(SnapshotChatInventory.chat_id == scope.chat_id))).one_or_none()
+    return None if row is None else _published_result(scope, *row)
+
+
+def _published_result(scope, association, inventory, attempt):
     if inventory.authentication_context_sha256 != authentication_context_fingerprint(scope):
         raise ChatCatalogueConflict("capture configuration changed after a chat inventory was published")
     return CaptureResult("complete" if association.coverage_status == "COMPLETE" else "partial",
@@ -543,7 +552,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 raise ChatCatalogueAdoptionError("chat partition allowlist differs from its claimed scope")
     started = datetime.now(timezone.utc)
     # Yielding costs a re-claim and a full chat re-list; keep a fresh turn
-    # productive for at least this long before fair checkpoints apply.
+    # productive for at least this long after its listing before fair checkpoints apply.
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
     errors, completed, planned, selected, external = [], 0, 0, set(), []
     laps, lap_at, processed = {}, [turn_started], 0
@@ -554,6 +563,10 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         async with pinned_chat_source(graph_client, principal_id=principal) as source:
             chats = await _chat_list(source)
             lap("list")
+            # The next turn lists every chat again (1 request/s per user), so a turn works for at
+            # least 4x its own listing time: listing stays under 1/5 of the run instead of growing
+            # with chats x turns. ponytail: a stored per-run chat list would drop re-lists entirely.
+            turn_started, min_turn_s = time.monotonic(), max(min_turn_s, 4 * laps["list"])
             selected = set(chats) if allowed is None else set(chats) & allowed
             planned = len(chats) if allowed is None else len(allowed)
             if allowed is not None and allowed - set(chats):
@@ -634,7 +647,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     if current_execution() is not None:
                         # Hand the turn back; on resume this chat derives from the finished capture.
                         defer_provider(ProviderDeferred(None, 15 if busy else 60, stage="shared_chat_wait"))
-                async with unit_scope('chat:' + hashlib.sha256(cid.encode()).hexdigest(), 'chat'):
+                async with unit_scope(_chat_unit_key(cid), 'chat'):
                     result = previous
                     if result is None and cid in changed_chats and not full_backup:
                         # The feed's records of this chat replace only the messages they name.
@@ -706,6 +719,40 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         except Exception as exc:
                             logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
             lap("link")
+            settled = set()
+            if published:
+                # A resumed turn settles the chats this snapshot already published from one query. Walking
+                # each again refreshed progress over all its inventories under the snapshot lock: chats x turns.
+                execution = current_execution()
+                async with session_factory() as session:
+                    rows = {row[0].chat_id: row for row in (await session.execute(_published_query(snapshot_id))).all()}
+                    closed = set() if execution is None else set((await session.scalars(select(ProviderWorkUnit.unit_key)
+                        .where(ProviderWorkUnit.work_id == execution.claim.work_id,
+                               ProviderWorkUnit.state.in_(("COMPLETED", "FAILED"))))).all())
+                for cid in keys:
+                    # A unit left open (worker died after publishing) keeps the work from finishing: walk it.
+                    if cid not in rows or (execution is not None and _chat_unit_key(cid) not in closed):
+                        continue
+                    try:
+                        result = _published_result(chat_scope(cid), *rows[cid])
+                    except ChatCatalogueConflict:
+                        continue  # the walk reports it
+                    if result.outcome == "complete":
+                        completed += 1
+                    elif _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result):
+                        completed += 1
+                        external.append(cid)
+                    else:
+                        errors.append(result.failure_reason or "chat capture has incomplete coverage")
+                    settled.add(cid)
+                keys = [cid for cid in keys if cid not in settled]
+                if settled:
+                    # One replayed refresh re-sums the snapshot's totals, repairing a refresh that failed.
+                    try:
+                        await run_catalogue_transaction(session_factory,
+                            lambda session: refresh_catalogue_progress(session, chat_scope(min(settled))))
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
             remaining, postponed = iter(keys), []
             yield_requested, processed = False, 0
             # A turn handed back for fairness still waits for captures already running. Free
@@ -785,7 +832,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 yield_provider_turn()
             # No chat read this turn: nothing to re-check, and a full re-list costs pages at 1 request/s per user.
             # An empty listing is still confirmed: an empty backup must not rest on one answer.
-            if processed or allowed is not None or not chats:
+            if processed or settled or allowed is not None or not chats:
                 final_chats = set(await _chat_list(source))
                 if (allowed is None and final_chats != set(chats)) or (allowed is not None and allowed - final_chats):
                     errors.append("chat visibility changed during resource capture")
