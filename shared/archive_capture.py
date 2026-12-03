@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import time
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
@@ -598,8 +599,11 @@ class ArchiveCapture:
                 if prior.status.value != 'PARTIAL':
                     return False
                 gaps = await self._failed_folders(db, self.fence.snapshot_id, self.generation)
-                prior_generation = ((prior.extra_data or {}).get('archive_capture') or {}).get('generation')
-                if not gaps or not prior_generation or gaps != await self._failed_folders(db, prior_id, prior_generation):
+                context = (prior.extra_data or {}).get('archive_capture') or {}
+                prior_generation, kept = context.get('generation'), context.get('failed_folders')
+                # A pruned prior's census left its failed folders on the snapshot (prune_settled_census).
+                if not gaps or not prior_generation or gaps != ([tuple(g) for g in kept] if kept
+                        else await self._failed_folders(db, prior_id, prior_generation)):
                     return False
             counts = (await db.execute(text('''SELECT count(DISTINCT i.external_id) AS items,
                     count(*) FILTER (WHERE i.state<>'copy_pending') AS changed
@@ -733,11 +737,8 @@ class ArchiveCapture:
     @staticmethod
     async def _failed_folders(db, snapshot_id, generation):
         """Sorted (phase, path, gap) of a capture's unreadable folder scopes, as summary() counts them."""
-        rows = await db.execute(text('''SELECT phase, COALESCE(display_path,''), COALESCE(gap_kind,'') FROM archive_folder_work
-            WHERE snapshot_id=:sid AND capture_generation=:gen AND phase NOT IN ('receipt','membership') AND state<>'excluded'
-              AND (state<>'complete' OR NOT terminal_page OR (evidence->'count_reconciliation' IS NOT NULL AND
-                   COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true'))'''),
-            {'sid': snapshot_id, 'gen': generation})
+        rows = await db.execute(text("SELECT phase, COALESCE(display_path,''), COALESCE(gap_kind,'') FROM archive_folder_work "
+            'WHERE snapshot_id=:sid AND capture_generation=:gen AND ' + _FAILED_SCOPE), {'sid': snapshot_id, 'gen': generation})
         return sorted(tuple(r) for r in rows)
 
     async def fail_items(self, ids, kind):
@@ -998,3 +999,85 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     summary = await ledger.summary(db)
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), **summary}
     return summary
+
+
+# A folder scope summary() counts as failed; _point_at_prior compares a PARTIAL prior's by (phase, path, gap).
+_FAILED_SCOPE = ("phase NOT IN ('receipt','membership') AND state<>'excluded' AND (state<>'complete' OR NOT terminal_page"
+    " OR (evidence->'count_reconciliation' IS NOT NULL AND COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true'))")
+
+
+# A run is settled once its snapshot has been terminal for :hours with no pending copy or provider work.
+_SETTLED = ("s.status <> 'IN_PROGRESS' AND COALESCE(s.completed_at, s.created_at)"
+            " < (now() AT TIME ZONE 'UTC') - make_interval(hours => :hours) AND {pending}")
+# Every run has folder rows (begin() writes its root scope), so a skip scan of archive_folder_work's
+# primary key visits only runs still holding a census - in flight or inside the floor - never pruned
+# history. The snapshot is locked KEY SHARE, SKIP LOCKED, by the walk and again by every batch: a
+# snapshot DELETE cascading into the same rows waits for the batch instead of deadlocking with it.
+_SETTLED_RUN = """WITH RECURSIVE runs(sid) AS (
+        (SELECT snapshot_id FROM archive_folder_work ORDER BY snapshot_id LIMIT 1)
+      UNION ALL
+        SELECT (SELECT f.snapshot_id FROM archive_folder_work f WHERE f.snapshot_id > runs.sid
+                ORDER BY f.snapshot_id LIMIT 1) FROM runs WHERE runs.sid IS NOT NULL)
+    SELECT sid FROM runs WHERE sid IS NOT NULL AND (SELECT true FROM snapshots s WHERE s.id = runs.sid
+        AND {settled} FOR KEY SHARE SKIP LOCKED) LIMIT 1"""
+# One batch of a run's items in ix_archive_item_identity order, resuming after the last batch so no
+# batch re-reads the entries the earlier ones deleted. ORDER BY keeps the planner off a LIMIT seq
+# scan, which would read every row stored before the run's. Rows another statement holds (a copy
+# prune nulling copy_task_id) are skipped, never waited on.
+_DELETE_ITEMS = """WITH gone AS (DELETE FROM archive_item_work WHERE ctid = ANY(ARRAY(
+        SELECT ctid FROM archive_item_work WHERE snapshot_id=:sid AND (capture_generation, external_id) >= (:gen, :after)
+        ORDER BY capture_generation, external_id LIMIT :batch FOR UPDATE SKIP LOCKED))
+      RETURNING capture_generation, external_id)
+    SELECT capture_generation, external_id, (SELECT count(*) FROM gone) FROM gone
+    ORDER BY capture_generation DESC, external_id DESC LIMIT 1"""
+# Folder rows are few per run (scopes and page receipts); failed scopes stay until the last step.
+_DELETE_FOLDERS = ("DELETE FROM archive_folder_work WHERE ctid = ANY(ARRAY(SELECT ctid FROM archive_folder_work"
+    " WHERE snapshot_id=:sid AND NOT COALESCE(" + _FAILED_SCOPE + ", false)"
+    " ORDER BY capture_generation, scope_key LIMIT :batch FOR UPDATE SKIP LOCKED))")
+
+
+async def prune_settled_census(factory, *, hours, batch=5000, deadline=None):
+    """Delete one settled archive capture's census, `batch` rows per transaction, until done or
+    `deadline` (time.monotonic()); returns the rows deleted, 0 when no run is due.
+
+    Snapshots never return to IN_PROGRESS. A run's census is read by its own capture, whose writes
+    and terminal publication need the snapshot IN_PROGRESS, and by its copy resume, which pending
+    copy work keeps unsettled. A pointer run's per-row 'stored' rewrite is read by its own final gate,
+    so it stays. The one later reader is a run reusing a PARTIAL prior, which compares failed
+    folders: those scopes go last, in one transaction that first copies them to
+    extra_data.archive_capture.failed_folders. Legal hold, retention, restore and the UI read
+    snapshot_items, never the census."""
+    from shared.copy_workflow import pending_copy_sql
+    settled = _SETTLED.format(pending=pending_copy_sql(snapshot_expr='s.id'))
+    p = {'hours': hours, 'batch': batch, 'gen': UUID(int=0), 'after': ''}
+    async with factory.begin() as db:
+        p['sid'] = await db.scalar(text(_SETTLED_RUN.format(settled=settled)), p)
+    if p['sid'] is None:
+        return 0
+    total = 0
+    while deadline is None or time.monotonic() < deadline:
+        async with factory.begin() as db:
+            if not await db.scalar(text('SELECT true FROM snapshots s WHERE s.id=:sid AND ' + settled
+                                        + ' FOR KEY SHARE SKIP LOCKED'), p):
+                return total
+            last = (await db.execute(text(_DELETE_ITEMS), p)).first()
+            if last:
+                p['gen'], p['after'], deleted = last
+                total += deleted
+                continue
+            # Items first: the walk finds a run by its folder rows. Held items: a later pass.
+            if await db.scalar(text('SELECT EXISTS (SELECT 1 FROM archive_item_work WHERE snapshot_id=:sid)'), p):
+                return total
+            deleted = (await db.execute(text(_DELETE_FOLDERS), p)).rowcount
+            total += deleted
+            if deleted:
+                continue
+            # Only failed scopes are left, never deleted before now, so this reads exactly what the run had.
+            generation = await db.scalar(text("SELECT extra_data->'archive_capture'->>'generation' FROM snapshots WHERE id=:sid"), p)
+            gaps = await ArchiveCapture._failed_folders(db, p['sid'], generation) if generation else []
+            # ponytail: past 100 folders none are kept, so reusing that prior declines (it copies instead).
+            if 0 < len(gaps) <= 100:
+                await db.execute(text("UPDATE snapshots SET extra_data = jsonb_set(extra_data::jsonb, "
+                    "'{archive_capture,failed_folders}', CAST(:gaps AS jsonb))::json WHERE id=:sid"), {**p, 'gaps': json.dumps(gaps)})
+            return total + (await db.execute(text('DELETE FROM archive_folder_work WHERE snapshot_id=:sid'), p)).rowcount
+    return total
