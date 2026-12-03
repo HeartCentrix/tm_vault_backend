@@ -353,8 +353,6 @@ async def test_single_chat_link_and_copy_versions_read_only_that_chat(store):
                 models.SnapshotChatInventory.inventory_id, models.ChatCaptureAttempt.evidence).join(models.ChatCaptureAttempt,
                 models.ChatCaptureAttempt.id == models.SnapshotChatInventory.capture_attempt_id).where(
                 models.SnapshotChatInventory.snapshot_id == source.snapshot_id))).all()}
-            keys = list(await session.scalars(select(models.ChatInventoryItem.logical_key).where(
-                models.ChatInventoryItem.inventory_id == published[names[1]].inventory_id)))
         unchanged = await store.begin(replace(target, chat_id=names[0]))
         copying = await store.begin(replace(target, chat_id=names[1]))
         async with store.factory.begin() as session:
@@ -364,7 +362,7 @@ async def test_single_chat_link_and_copy_versions_read_only_that_chat(store):
                 inventory_id=published[names[0]].inventory_id, source_snapshot_id=source.snapshot_id,
                 evidence=published[names[0]].evidence, history=[])).outcome == "complete"
             assert await chat_catalogue.copy_versions(session, lease=copying, inventory_id=published[names[1]].inventory_id,
-                                              source_snapshot_id=source.snapshot_id, keys=keys)
+                                              source_snapshot_id=source.snapshot_id)
             reads[k] = await snapshot_items_read(session) - before
     assert reads[10] == reads[40] <= 4 * 2 * 5, reads
 

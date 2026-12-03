@@ -644,7 +644,22 @@ async def test_publisher_waiting_on_object_lock_rechecks_retirement_state(store)
         await publishing
 
 
-async def test_publisher_rechecks_lease_expiry_after_waiting_for_an_object_lock(store):
+async def _wait_for_lock(store, table):
+    # Prove the caller reached PostgreSQL's row-lock wait, not a sleep race.
+    for _ in range(100):
+        async with store.engine.connect() as observer:
+            waiting = await observer.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                                                 "AND wait_event_type='Lock' AND query LIKE :table"), {"table": f"%{table}%"})
+        if waiting:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"nothing waited on {table}")
+
+
+async def test_publish_that_outlives_its_lease_holds_the_fence_and_still_publishes(store):
+    """A publish entered inside its lease holds the attempt row lock: nothing can supersede it or
+    collect its rows, so it must not throw the capture away when the lease lapses mid-publish (a
+    long chat's validation outran the ~300 s lease and every run restarted the chat)."""
     scope = await store.new_scope()
     lease = await store.begin(scope)
     binary = await store.binary(lease)
@@ -656,16 +671,68 @@ async def test_publisher_rechecks_lease_expiry_after_waiting_for_an_object_lock(
     async with store.factory.begin() as blocker:
         await blocker.scalar(select(models.ChatBlobObject).where(models.ChatBlobObject.id == binary.content.object_id).with_for_update())
         publishing = asyncio.create_task(store.publish(lease))
-        for _ in range(100):
-            async with store.engine.connect() as observer:
-                waiting = await observer.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%chat_blob_objects%'"))
-            if waiting:
-                break
-            await asyncio.sleep(0.01)
-        assert waiting
-        await asyncio.sleep(max(0, (expires - datetime.now(timezone.utc)).total_seconds()) + 0.03)
-    with pytest.raises(api().ChatCatalogueConflict):
-        await publishing
+        await _wait_for_lock(store, "chat_blob_objects")
+        await asyncio.sleep(max(0, (expires - datetime.now(timezone.utc)).total_seconds()) + 0.05)
+        rival = asyncio.create_task(store.begin(scope))
+        await _wait_for_lock(store, "chat_capture_attempts")
+        from shared.chat_catalogue_gc import collect_chat_catalogue
+        await collect_chat_catalogue(session_factory=store.factory, storage=None)
+    result = await publishing
+    assert result.outcome == "complete" and result.item_count == 2
+    with pytest.raises(api().ChatCatalogueConflict, match="already terminal"):
+        await rival
+    async with store.factory() as session:
+        attempts = list((await session.scalars(select(models.ChatCaptureAttempt).where(
+            models.ChatCaptureAttempt.snapshot_id == scope.snapshot_id))).all())
+        assert [(a.generation, a.state) for a in attempts] == [(1, "PUBLISHED")]
+        assert await session.get(models.ChatInventory, result.inventory_id) is not None
+        assert (await session.get(models.ChatBlobObject, binary.content.object_id)).state == "LIVE"
+
+
+async def test_staging_that_waits_past_its_lease_on_a_shared_object_still_stages(store):
+    """Objects are shared across captures (one file in many members' chats): a stage that entered
+    inside its lease and then waited on another transaction's object lock keeps the attempt fence."""
+    scope = await store.new_scope()
+    lease = await store.begin(scope)
+    binary = await store.binary(lease)
+    expires = datetime.now(timezone.utc) + timedelta(seconds=1)
+    async with store.factory.begin() as session:
+        await session.execute(update(models.ChatCaptureAttempt).where(models.ChatCaptureAttempt.id == lease.attempt_id).values(expires_at=expires))
+    async with store.factory.begin() as blocker:
+        await blocker.scalar(select(models.ChatBlobObject).where(models.ChatBlobObject.id == binary.content.object_id).with_for_update())
+        staging = asyncio.create_task(store.stage(lease, [parent_for(binary), binary]))
+        await _wait_for_lock(store, "chat_blob_objects")
+        await asyncio.sleep(max(0, (expires - datetime.now(timezone.utc)).total_seconds()) + 0.05)
+    assert (await staging).staged_items == 2
+    # Its commit left a live lease: the next batch (and the keeper's renew) still enter the fence.
+    assert (await store.stage(lease, [message(graph_id="message-beta")])).staged_items == 1
+
+
+async def test_copy_that_outlives_its_lease_leaves_the_capture_live(store):
+    """copy_versions is O(chat) INSERT...SELECTs under the attempt row lock (~2.2M items outran the
+    ~300 s lease): its commit must leave a live lease, or the keeper's next renew and the publish
+    throw away every changed-only and member-copy run of the largest chat."""
+    source, _, published = await store.capture([message()])
+    scope = await store.new_scope()
+    lease = await store.begin(scope)
+    expires = datetime.now(timezone.utc) + timedelta(seconds=1)
+    async with store.factory.begin() as session:
+        await session.execute(update(models.ChatCaptureAttempt).where(models.ChatCaptureAttempt.id == lease.attempt_id).values(expires_at=expires))
+
+    async def copy():
+        async with store.factory.begin() as session:
+            return await api().copy_versions(session, lease=lease, inventory_id=published.inventory_id,
+                                             source_snapshot_id=source.snapshot_id)
+    async with store.factory.begin() as blocker:
+        await blocker.scalar(select(models.ChatInventory).where(models.ChatInventory.id == published.inventory_id).with_for_update())
+        copying = asyncio.create_task(copy())
+        await _wait_for_lock(store, "chat_inventories")
+        await asyncio.sleep(max(0, (expires - datetime.now(timezone.utc)).total_seconds()) + 0.05)
+    assert await copying == 1
+    async with store.factory.begin() as session:
+        await api().renew_capture(session, lease=lease)
+        result = await api().publish_inventory(session, lease=lease, copy_evidence=(datetime.now(timezone.utc), None))
+    assert result.outcome == "complete" and result.item_count == 1
 
 
 async def test_migration_upgrade_preserves_legacy_rows_and_readiness_requires_catalogue(store, monkeypatch):
@@ -930,3 +997,136 @@ async def test_observation_migration_preserves_existing_v1_inventory(store):
     async with store.factory() as session:
         inventory = await session.get(models.ChatInventory, result.inventory_id)
         assert inventory.state == "COMPLETE" and inventory.observation_hash_version == 1
+
+
+async def _rows_read(session, table):
+    """Rows this transaction read from ``table`` (sequential reads plus index and bitmap heap fetches)."""
+    return await session.scalar(text(
+        "SELECT coalesce(sum(seq_tup_read + coalesce(idx_tup_fetch, 0)), 0) FROM pg_stat_xact_user_tables "
+        "WHERE schemaname = current_schema() AND relname = :table"), {"table": table})
+
+
+async def test_staging_looks_up_only_the_batch_versions_not_the_chats_history(store):
+    """Every staged page looked up its versions among all of the chat's versions (114-278 ms per
+    page at 400k versions); (logical key, version hash) pairs hit the unique index exactly."""
+    existing = [message(f"kept {i}", graph_id=f"kept-{i}") for i in range(50)]
+    await store.capture(existing)
+    async with store.factory.begin() as session:
+        await session.execute(text("""INSERT INTO chat_item_versions (id, tenant_id, chat_id, logical_key, item_type,
+            graph_id, payload_sha256, version_sha256, payload)
+            SELECT gen_random_uuid(), :tenant, CASE WHEN g <= 5000 THEN 'chat-alpha' ELSE 'chat-' || g % 900 END,
+                   md5('k' || g) || md5('l' || g), 'TEAMS_CHAT_MESSAGE', 'history-' || g, repeat('0', 64),
+                   md5('v' || g) || md5('w' || g), '{}'
+            FROM generate_series(1, 50000) g"""), {"tenant": store.tenant})   # 5,000 of this chat among other chats
+        await session.execute(text("ANALYZE chat_item_versions"))
+    scope = await store.new_scope()
+    lease = await store.begin(scope)
+    added = [message(f"new {i}", graph_id=f"new-{i}") for i in range(50)]
+    async with store.factory.begin() as session:
+        before = await _rows_read(session, "chat_item_versions")
+        result = await api().stage_versions(session, lease=lease, items=[*existing, *added])
+        read = await _rows_read(session, "chat_item_versions") - before
+    assert (result.staged_items, result.new_versions) == (100, 50)
+    assert read <= 500, f"staging 100 items read {read} chat versions"
+
+
+async def test_publish_counts_only_this_chats_links_not_the_whole_snapshot(store):
+    """The link count scanned every row of the snapshot for each chat published into it, so a FULL
+    run cost O(chats x snapshot rows)."""
+    scope = await store.new_scope()
+    async with store.factory.begin() as session:
+        await session.execute(text("""INSERT INTO snapshot_items (id, snapshot_id, tenant_id, external_id, item_type,
+            name, metadata, backend_id) SELECT gen_random_uuid(), :snapshot, :tenant, md5('other' || g) || md5('x' || g),
+            'TEAMS_CHAT_MESSAGE', 'other', '{"chat_id": "chat-other"}', :backend FROM generate_series(1, 5000) g"""),
+            {"snapshot": scope.snapshot_id, "tenant": store.tenant, "backend": store.backend})
+        await session.execute(text("ANALYZE snapshot_items"))
+    lease = await store.begin(scope)
+    await store.stage(lease, [message()])
+    await store.observe(scope, lease, [message()])
+    async with store.factory.begin() as session:
+        before = await _rows_read(session, "snapshot_items")
+        result = await api().publish_inventory(session, lease=lease)
+        read = await _rows_read(session, "snapshot_items") - before
+    assert result.outcome == "complete" and result.item_count == 1
+    assert read < 200, f"publishing a one-item chat read {read} snapshot rows"
+
+
+async def _publish_peak(store, count):
+    import gc
+    import tracemalloc
+    scope = await store.new_scope()
+    lease = await store.begin(scope)
+    items = [message(f"m{i}", graph_id=f"scale-{i}") for i in range(count)]
+    for start in range(0, count, 200):
+        await store.stage(lease, items[start:start + 200])
+    await store.observe(scope, lease, items)
+    del items
+    gc.collect()
+    tracemalloc.start()
+    try:
+        result = await store.publish(lease)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result.outcome == "complete" and result.item_count == count
+    return peak
+
+
+async def test_publish_memory_does_not_grow_with_the_chat(store):
+    """Publication held every item's observation, representation and coverage record (~2.6 KB per
+    item: ~1.2 GB at 10x, 24 GB at 200x) and the whole chat's objects."""
+    small, large = await _publish_peak(store, 1000), await _publish_peak(store, 4000)
+    assert large < 1.5 * small, f"peak {small / 1024:.0f} KiB for 1k items, {large / 1024:.0f} KiB for 4k"
+
+
+async def test_publish_fingerprints_and_coverage_gaps_are_unchanged(store):
+    """Golden: streaming validation must produce byte-identical membership/representation hashes
+    (dedup against existing COMPLETE inventories) and the same counts and gap list."""
+    from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD, _digest, canonical_version_fingerprint
+    scope = await store.new_scope()
+    lease = await store.begin(scope, observation_hash_version=2)
+    binary = await store.binary(lease, parent="golden-1", child="file-1")
+    unavailable = CapturedChatItem("CHAT_HOSTED_CONTENT", "image-1", "golden-1", {SOURCE_UNAVAILABLE_FIELD: True}, None)
+    card = CapturedChatItem("CHAT_ATTACHMENT", "card-x", "conflict",
+                            {"content_type": "application/vnd.microsoft.card.adaptive"}, None)
+    conflict = replace(message(graph_id="conflict"), payload={"id": "conflict", "body": {"content": "c"},
+        "attachments": [{"id": "card-x", "content_type": "application/vnd.microsoft.card.adaptive"}],
+        "chat_catalogue_expected_children": {"complete": True, "items": [
+            {"item_type": "CHAT_ATTACHMENT", "graph_id": "card-x", "requires_content": False}]}})
+    root = replace(message(graph_id="thread-root"), item_type="TEAMS_MESSAGE")
+    reply = CapturedChatItem("TEAMS_MESSAGE_REPLY", "reply-1", "thread-root", dict(message(graph_id="reply-1").payload), None)
+    orphan_manifest = replace(message(graph_id="ghost-parent"), payload=message(graph_id="ghost-parent").payload | {
+        "chat_catalogue_expected_children": {"complete": True, "items": [
+            {"item_type": "CHAT_ATTACHMENT", "graph_id": "ghost", "requires_content": True}]}})
+    unmanifested = CapturedChatItem("CHAT_ATTACHMENT", "stray", "plain", {"contentType": "messageReference"}, None)
+    items = [parent_for(binary, unavailable), binary, unavailable, conflict, card, root, reply,
+             replace(message(graph_id="nulls"), payload=message(graph_id="nulls").payload | {"attachments": None}),
+             replace(message(graph_id="bare"), payload={"id": "bare", "body": {"content": "no manifest"}}),
+             message(graph_id="dup"), replace(message(graph_id="dup"), item_type="TEAMS_MESSAGE"),
+             orphan_manifest, message(graph_id="plain"), unmanifested]
+    await store.stage(lease, items)
+    fingerprint = source_inventory_fingerprint(scope=scope, items=items, observation_hash_version=2)
+    await store.observe(scope, lease, items, observation_hash_version=2,
+        membership_sha256=fingerprint, reconciliation_sha256=fingerprint)
+    result = await store.publish(lease)
+    assert result.outcome == "partial" and result.item_count == len(items)
+    async with store.factory() as session:
+        inventory = await session.get(models.ChatInventory, result.inventory_id)
+    key = lambda item: qualified_chat_item_key(scope.chat_id, item.item_type, item.graph_id, item.parent_graph_id)
+    assert inventory.membership_sha256 == fingerprint
+    assert inventory.representation_sha256 == _digest(sorted(
+        (key(item), canonical_version_fingerprint(tenant_id=scope.tenant_id, chat_id=scope.chat_id, item=item)) for item in items))
+    assert (inventory.item_count, inventory.evidence["persisted_required_content_count"],
+            inventory.evidence["persisted_durable_content_count"], inventory.evidence["primary_item_count"]) == GOLDEN_COUNTS
+    assert inventory.evidence["validation_gaps"] == GOLDEN_GAPS
+
+
+GOLDEN_COUNTS = (14, 3, 1, 10)
+GOLDEN_GAPS = [
+    {"kind": "conflicting_child_manifest", "logical_key": "7f3545325d3338ead397bd02e93abace788903d4d3aa35ba7e16584a53abbf95"},
+    {"kind": "conflicting_child_manifest", "logical_key": "ffb0fa311ab99f1d95f5b0f4f1661af10421156fdcd0f0c0439ff121beebd281"},
+    {"kind": "invalid_child_manifest", "parent_graph_id": "nulls"},
+    {"kind": "incomplete_child_manifest", "parent_graph_id": "bare"},
+    {"kind": "missing_child", "logical_key": "78e24640422578a464f64fdd7d87217da401f4e6570924a986affd0532ea2611"},
+    {"kind": "unmanifested_child", "logical_key": "13224d061d118f1b3646696ed705043f0d662b81e0b49212e95084efbff90852"},
+]

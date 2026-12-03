@@ -179,10 +179,36 @@ def _freeze_json(value: Any) -> Any:
     return value
 
 
+def _json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 def _digest(value: Any) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"),
-                         ensure_ascii=False, allow_nan=False).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(_json(value)).hexdigest()
+
+
+class InventoryDigest:
+    """``source_inventory_fingerprint`` and the representation hash of an inventory, fed one entry
+    at a time in logical-key order, so validating a chat never holds the chat."""
+
+    def __init__(self, authentication_context_sha256: str, observation_hash_version: int):
+        self.count = 0
+        self._source = hashlib.sha256(b"[" + _json(f"chat-source-inventory-v{observation_hash_version}") + b"," +
+                                      _json(authentication_context_sha256) + b",[")
+        self._representation = hashlib.sha256(b"[")
+
+    def add(self, logical_key: str, semantic: str, version_sha256: str) -> None:
+        separator = b"," if self.count else b""
+        self._source.update(separator + _json([logical_key, semantic]))
+        self._representation.update(separator + _json([logical_key, version_sha256]))
+        self.count += 1
+
+    def hexdigests(self) -> tuple[str, str]:
+        source, representation = self._source.copy(), self._representation.copy()
+        source.update(b"]]")
+        representation.update(b"]")
+        return source.hexdigest(), representation.hexdigest()
 
 
 def qualified_chat_item_key(chat_id: str, item_type: str, graph_id: str,

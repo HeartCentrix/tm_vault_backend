@@ -24,7 +24,7 @@ from sqlalchemy import select
 from shared.chat_catalogue import ChatCatalogueIntegrityError
 from shared.chat_catalogue_gc import catalogue_read_pin
 from shared.chat_catalogue_identity import (
-    CapturedChatItem, ChatCaptureScope, ChatContentDescriptor, _payload,
+    CapturedChatItem, ChatCaptureScope, ChatContentDescriptor, InventoryDigest, _json, _payload,
     authentication_context_fingerprint, canonical_payload_sha256,
     canonical_version_fingerprint, qualified_chat_item_key,
     observation_semantic, validate_observation_hash_version,
@@ -50,11 +50,6 @@ class CatalogueDRArchive:
     item_count: int
     object_count: int
     automatic_restore_supported: bool = False
-
-
-def _json(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                      allow_nan=False).encode("utf-8")
 
 
 def _plain(value):
@@ -453,21 +448,17 @@ class _Index:
             if attempt["tenant_id"] != tenant or attempt["chat_id"] != chat or owner["tenant_id"] != tenant or owner["chat_id"] != chat or attempt["authentication_context_sha256"] != auth or owner["authentication_context_sha256"] != auth:
                 raise ChatCatalogueIntegrityError("DR capture authentication scope differs")
             observation_version = validate_observation_hash_version(inventory.get('observation_hash_version', 1))
-            source = hashlib.sha256(b'[' + _json(f'chat-source-inventory-v{observation_version}') + b',' + _json(auth) + b",[")
-            representation, first, count, size = hashlib.sha256(b"["), True, 0, 0
+            digest, size = InventoryDigest(auth, observation_version), 0
             for entry in self.records("inventory_item", parent=inventory["id"]):
                 version = self.get("version", entry["version_id"])
                 item = _captured(version)
                 if version["chat_id"] != chat or entry["logical_key"] != version["logical_key"]:
                     raise ChatCatalogueIntegrityError("DR inventory item scope differs")
-                separator = b"" if first else b","
-                source.update(separator + _json([entry["logical_key"], observation_semantic(item, observation_version)]))
-                representation.update(separator + _json([entry["logical_key"], version["version_sha256"]]))
-                first, count, size = False, count + 1, size + _logical_size(item)
-            source.update(b"]]")
-            representation.update(b"]")
-            if (inventory["authentication_context_sha256"] != auth or inventory["membership_sha256"] != source.hexdigest() or
-                inventory["representation_sha256"] != representation.hexdigest() or inventory["item_count"] != count or inventory["logical_bytes"] != size):
+                digest.add(entry["logical_key"], observation_semantic(item, observation_version), version["version_sha256"])
+                size += _logical_size(item)
+            source, representation = digest.hexdigests()
+            if (inventory["authentication_context_sha256"] != auth or inventory["membership_sha256"] != source or
+                inventory["representation_sha256"] != representation or inventory["item_count"] != digest.count or inventory["logical_bytes"] != size):
                 raise ChatCatalogueIntegrityError("DR inventory source/representation fingerprint or counters differ")
             for left, right in (("inventory_item", "link"), ("link", "inventory_item")):
                 parents = (inventory["id"], chat) if left == "inventory_item" else (chat, inventory["id"])
