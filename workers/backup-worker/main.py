@@ -7649,8 +7649,7 @@ class BackupWorker:
                 await _raise_if_job_cancelled(job_id)
             result = await run_chat_catalogue_resource(resource_id=resource.id, snapshot_id=snapshot.id,
                 writer_enabled=enabled, graph_client=graph_client, session_factory=async_session_factory,
-                storage=router, partition_filter=(message or {}).get("partitionFilter"),
-                partition_id=partition_id, policy_id=policy.id if policy is not None else None,
+                storage=router, partition_filter=(message or {}).get("partitionFilter"), partition_id=partition_id,
                 exclude_message=predicate, scope_filter_hash=filter_hash, check_cancelled=cancel_check,
                 concurrency=max(1, int(os.getenv("USER_CHATS_PARALLEL_CHATS", "8"))),
                 snapshot_lease_token=getattr(snapshot, "lease_token", None), partition_lease_token=token,

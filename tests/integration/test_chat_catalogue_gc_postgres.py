@@ -6,9 +6,10 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import delete, select, update
 
-from test_chat_catalogue_postgres import store, parent_for
+from test_chat_catalogue_postgres import store, parent_for, message
 from shared.models import (ChatBlobObject, ChatCataloguePin, ChatCaptureAttempt,
-                           ChatInventory, ChatItemVersion, Snapshot, SnapshotItem)
+                           ChatInventory, ChatItemVersion, Resource, SlaPolicy, Snapshot, SnapshotItem,
+                           SnapshotStatus)
 from shared.chat_catalogue_gc import catalogue_read_pin
 
 pytestmark = pytest.mark.integration
@@ -223,3 +224,41 @@ async def test_bounded_expired_pin_cleanup_does_not_abort_inventory_reclamation(
     assert first.objects_deleted == 0
     second = await collect(store, storage, limit=1)
     assert second.objects_deleted == 1
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_retention_keeps_a_held_catalogue_snapshot_and_gc_keeps_its_content(store, monkeypatch, held):
+    """Protected chats now use the catalogue: the policy hold must keep its snapshots out of
+    retention, which leaves their inventories referenced so catalogue GC keeps the content.
+    Unheld, the same snapshot ages out and its content is reclaimed."""
+    from shared import retention_cleanup
+    monkeypatch.setattr(retention_cleanup.settings, "RETENTION_DELETE_ENABLED", True)
+    anchor, _, _ = await store.capture([message("anchor", "anchor")])
+    aged = await capture(store)
+    latest, _, _ = await store.capture([message("latest", "latest")])
+    now = datetime.utcnow()
+    async with store.factory.begin() as session:
+        policy = SlaPolicy(tenant_id=store.tenant, name="Chats", retention_mode="FLAT", retention_days=30,
+                           legal_hold_enabled=held)
+        session.add(policy)
+        await session.flush()
+        await session.execute(update(Resource).where(Resource.id == store.resource).values(sla_policy_id=policy.id))
+        for scope, days, count in ((anchor, 400, 10), (aged.scope, 200, 2), (latest, 0, 1)):
+            await session.execute(update(Snapshot).where(Snapshot.id == scope.snapshot_id).values(
+                status=SnapshotStatus.COMPLETED, started_at=now - timedelta(days=days),
+                item_count=count, bytes_total=count * 100))
+    async with store.factory() as session:
+        stats = await retention_cleanup.enforce_retention_for_tenant(session, store.tenant)
+    storage = Storage()
+    result = await collect(store, storage)
+    async with store.factory() as session:
+        kept = await session.get(Snapshot, aged.scope.snapshot_id)
+        inventory = await session.get(ChatInventory, aged.result.inventory_id)
+        blob = await session.get(ChatBlobObject, aged.child.content.object_id)
+    if held:
+        assert stats["held"] == 1 and stats["deleted_snapshots"] == 0
+        assert kept is not None and inventory is not None and blob.state == "LIVE"
+        assert result.objects_deleted == 0 and storage.deleted == []
+    else:
+        assert stats["deleted_snapshots"] == 1 and kept is None and inventory is None
+        assert result.objects_deleted == 1 and blob.state == "DELETED"
