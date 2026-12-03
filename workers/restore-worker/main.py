@@ -84,8 +84,10 @@ async def _point_read(session, picked):
     if point is None:
         return None
     sibling_ids = list((await session.execute(select(Snapshot.id).where(
-        Snapshot.resource_id == picked.resource_id, Snapshot.created_at <= picked.created_at,
-        Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES)))).scalars().all())
+        Snapshot.resource_id == picked.resource_id,
+        Snapshot.created_at <= picked.created_at,
+        Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES),
+    ))).scalars().all())
     other = sorted(await resource_item_types(session, sibling_ids) - set(point.fam))
     entity = point_entity(point, sibling_ids, other)
     return entity, func.coalesce(entity.external_id, cast(entity.id, String)), point.fam, sibling_ids

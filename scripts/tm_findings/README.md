@@ -100,6 +100,12 @@ moving to the catalogue no longer get that lock.
 | `CHAT_RESUME_CHECKPOINT_S` | `60` (new) | How often a chat's resume cursor is saved. |
 | `PROVIDER_UNIT_MAX_AGE_S` | `604800` | Now counted from the last progress (a saved chat cursor or a finished chat), not from when the work started. Progress also moves the deadline of the turn that is running. |
 | `PROVIDER_UNIT_MAX_TOTAL_S` | `2592000` (new) | Absolute ceiling on that extension, from when the unit was created (30 days). |
+| `RECOVERY_ANCHOR_FAMILIES` | `mail,archive,chat` (new) | P4. Recovery reads a stamped mail / archive restore point as that backup's own inventory instead of unioning every earlier backup: browse, mail search box, folders, tab badges, whole-point restore and export all show the mailbox as captured at that backup, so mail deleted at the source is absent from points after the deletion was detected and still restorable from earlier points. The chats badge counts the newest catalogue backup alone. Backups taken before this release have no stamp and read exactly as before. `''` (empty) is the rollback: every reader uses the old union. Nothing is deleted from backups. |
+| `INVENTORY_STAMP_ENABLED` | `true` (new) | P4. Backups mark the restore points Recovery may read alone. `false` stops new marks (existing ones still count). |
+| `ARCHIVE_BROWSE_SQL` | `true` (new) | P4. The Online Archive tab (items and folders) is deduplicated and paged in Postgres; the newest version of an item decides its tab. `false` is the old path that loads every archive row of the history into the snapshot service (out of memory on large archives); kept for one release. |
+| `MAIL_REBASELINE_PER_NIGHT` | `0` = off (new) | P4 Phase 2b. Mailboxes backed up before this release keep the old (slower, history-long) Recovery read until one backup re-reads them in full. With a value N > 0 the backup scheduler picks at most N such mailboxes each night (no stamped restore point, saved folder cursors, no backup running), drops their saved mail cursors and starts a full backup of each right away. Cost: Graph traffic of about one initial backup per mailbox. A mailbox is picked again only if its newest backup is still unmarked `MAIL_REBASELINE_RETRY_DAYS` later. These runs show as manual backups. Set it back to `0` to stop at any time; nothing else changes. Suggested start: `20`. |
+| `MAIL_REBASELINE_HOUR_UTC` | `2` (new) | The quiet hour (UTC) the re-baseline runs start in. |
+| `MAIL_REBASELINE_RETRY_DAYS` | `7` (new) | See `MAIL_REBASELINE_PER_NIGHT`. |
 | Chat users with legal hold, immutability or a customer key | catalogue writer | These users now use the catalogue writer like everyone else. Their first backup on this build is one full chat capture. The legacy writer is used only if `CHAT_CATALOGUE_WRITER_ENABLED=false` (emergency switch), and only for users never moved to the catalogue. |
 
 ## Data change in this release
@@ -122,12 +128,13 @@ none builds an index on `snapshot_items`, so none is as slow as the earlier `sna
 | `0034` | Two more `snapshots` indexes for history lookups, plus indexes on `archive_item_work`, `chat_capture_attempts`, `snapshot_chat_inventories` and `copy_work_tasks`. | Minutes. The two `snapshots` indexes are the longest. |
 | `0035` | Index on `copy_workflows` for the old-work cleanup. | Seconds. |
 | `0036` | New SLA policies back up Teams chats unless told not to (column default changes to true). Existing policies are not changed. | Under a second once it gets its lock. |
+| `0039` | Adds an empty `snapshots.inventory_stamp` column and an index over the (initially no) rows that have it: which restore points Recovery may read alone. Railway: `scripts/2026_12_04_inventory_stamp.sql`, applied before the new build starts. | Under a second for the column once it gets its lock; seconds for the index. |
 
 The index steps (`0031`, `0032`, `0034`, `0035`) build online: backups keep writing. Each build
 first waits for every transaction already open on its table. A long backup transaction, or a
 session left idle in a transaction, makes the step wait that long. It does not fail; it waits.
 
-`0033` and `0036` need a short table lock. If they cannot get it within `MIGRATION_LOCK_TIMEOUT`
+`0033`, `0036` and `0039` (its column) need a short table lock. If they cannot get it within `MIGRATION_LOCK_TIMEOUT`
 (10 s), they stop and change nothing. Just run the migration again, in a quieter moment if needed.
 
 If an index step is stopped part way (job killed, pod restarted, connection lost), Postgres keeps
