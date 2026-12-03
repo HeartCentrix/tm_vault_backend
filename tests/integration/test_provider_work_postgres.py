@@ -1259,3 +1259,91 @@ async def test_suspended_capture_skips_fast_paths_that_would_drop_it(store, sour
     boundary = datetime.fromisoformat(_created(149)[:19]).replace(tzinfo=timezone.utc) + timedelta(seconds=1)
     assert pager.calls[1][0] == boundary   # resumed from the cursor, not page 1
     assert fast == []
+
+
+async def test_cooled_resume_and_intake_take_queue_rows_in_one_order(store):
+    """Azure rehearsal 2026-12-03 20:25:15 deadlock on provider_work_queues. A cooled resume
+    re-floored its RESOURCE queue, then (same transaction) charged the next pick tenant ->
+    policy -> resource. An intake for that resource holds tenant and policy and waits on the
+    resource queue, so the two waited on each other."""
+    cooled = await enqueue(store)
+    owner = await claim(store)
+    async with store.factory.begin() as db:
+        await work.suspend_current_work(db, owner, next_eligible_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            reason='throttled')
+        await db.execute(update(models.ProviderWork).where(models.ProviderWork.id == cooled.work_id)
+            .values(next_eligible_at=datetime.now(timezone.utc)))
+        # A ready sibling on the same tenant and policy, on another resource.
+        sibling = await store.new_scope()
+        mine = await db.get(models.Resource, sibling.resource_id)
+        other = models.Resource(id=uuid4(), tenant_id=store.tenant, type=models.ResourceType.USER_MAIL,
+            external_id=str(uuid4()), display_name='Sibling', sla_policy_id=mine.sla_policy_id)
+        db.add(other)
+        await db.flush()
+        await db.execute(update(models.Snapshot).where(models.Snapshot.id == sibling.snapshot_id)
+            .values(resource_id=other.id))
+        ready = await work.ensure_work(db, snapshot_id=sibling.snapshot_id, snapshot_token=0, job_token=0,
+            continuation={'kind': 'single'})
+        row = await db.get(models.ProviderWork, ready.work_id)
+        await db.execute(update(models.ProviderWorkQueue).where(models.ProviderWorkQueue.key == row.resource_queue_key)
+            .values(virtual_finish=50))  # the cooled receipt is picked first
+        policy_key = row.policy_queue_key
+        assert (await db.get(models.ProviderWork, cooled.work_id)).policy_queue_key == policy_key
+    fresh = await store.new_scope()  # a new run of the cooled receipt's resource
+
+    async def waiting(count):
+        for _ in range(200):
+            async with store.engine.connect() as conn:  # pg_stat_activity is a per-transaction snapshot
+                if await conn.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                        " AND wait_event_type = 'Lock'")) >= count:
+                    return
+            await asyncio.sleep(0.02)
+        raise AssertionError(f'expected {count} lock waiters')
+
+    async def intake():
+        async with store.factory.begin() as db:
+            await work.ensure_work(db, snapshot_id=fresh.snapshot_id, snapshot_token=0, job_token=0,
+                continuation={'kind': 'single'})
+
+    async with store.factory.begin() as holder:
+        # Hold the policy queue so the intake stops between its tenant and resource queues.
+        await holder.execute(select(models.ProviderWorkQueue.key).where(models.ProviderWorkQueue.key == policy_key)
+            .with_for_update())
+        intake_task = asyncio.create_task(intake())
+        await waiting(1)
+        claim_task = asyncio.create_task(claim(store))
+        await waiting(2)
+    results = await asyncio.wait_for(asyncio.gather(intake_task, claim_task, return_exceptions=True), 30)
+    assert not [r for r in results if isinstance(r, BaseException)], results
+    assert results[1] is not None
+
+
+async def test_deadlock_aborted_intake_is_replayed_not_lost(store, monkeypatch, worker_module):
+    """A deadlock victim's intake must commit on replay, not fail the message after its
+    snapshot was already created."""
+    scope = await store.new_scope()
+    async with store.factory() as db:
+        snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+    monkeypatch.setenv('PROVIDER_WORK_ENABLED', 'true')
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'provider-intake'
+    worker._heartbeat = None
+    real, calls = work.ensure_work, []
+
+    class Deadlock(Exception):
+        sqlstate = '40P01'
+
+    async def ensure_once_deadlocked(session, **kwargs):
+        calls.append(kwargs['snapshot_id'])
+        if len(calls) == 1:
+            await real(session, **kwargs)  # the aborted attempt's writes must roll back
+            raise Deadlock('deadlock detected')
+        return await real(session, **kwargs)
+
+    monkeypatch.setattr(work, 'ensure_work', ensure_once_deadlocked)
+    first = await worker.process_backup_message({'jobId': str(snapshot.job_id), 'resourceId': str(scope.resource_id)})
+    assert first['provider_waiting'] and len(calls) == 2
+    async with store.factory() as db:
+        rows = (await db.scalars(select(models.ProviderWork).where(models.ProviderWork.job_id == snapshot.job_id))).all()
+    assert len(rows) == 1 and rows[0].state == 'WAITING'
