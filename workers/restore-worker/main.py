@@ -1386,8 +1386,16 @@ class RestoreWorker:
             )).scalars().all()
 
             sibling_ids: set = set()
+            # Each stamped restore point streams exactly what browse shows of it (the entity is plain
+            # SQL with bound values, reusable across the per-batch sessions below); only unstamped
+            # picks share today's sibling union.
+            point_reads: list = []
             if picked_rows:
                 for picked in picked_rows:
+                    read = await _point_read(session, picked)
+                    if read is not None:
+                        point_reads.append(read)
+                        continue
                     rows = (await session.execute(
                         select(Snapshot.id).where(
                             Snapshot.resource_id == picked.resource_id,
@@ -1396,11 +1404,10 @@ class RestoreWorker:
                         )
                     )).all()
                     sibling_ids.update(r[0] for r in rows)
-            if not sibling_ids:
+            if not sibling_ids and not point_reads:
                 sibling_ids = set(picked_uuids)
-            # One stamped restore point: stream exactly what browse shows of it (the entity is plain SQL
-            # with bound values, reusable across the per-batch sessions below).
-            point_read = await _point_read(session, picked_rows[0]) if len(picked_rows) == 1 else None
+        # Series masters of picked occurrences live in any of the picks' histories.
+        master_sibling_ids = set(sibling_ids).union(*(read[3] for read in point_reads))
 
         excluded_uuids = (
             {uuid.UUID(iid) for iid in (excluded_item_ids or [])}
@@ -1432,7 +1439,7 @@ class RestoreWorker:
                     if master_ext_ids:
                         master_id_rows = (await session.execute(
                             select(SnapshotItem.id)
-                            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
+                            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(master_sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
                             .where(SnapshotItem.item_type == "CALENDAR_EVENT")
                             .where(SnapshotItem.external_id.in_(master_ext_ids))
                         )).scalars().all()
@@ -1448,7 +1455,7 @@ class RestoreWorker:
                         missing = master_ext_ids - {
                             str(ext) for ext in (await session.execute(
                                 select(SnapshotItem.external_id)
-                                .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
+                                .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(master_sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
                                 .where(SnapshotItem.external_id.in_(master_ext_ids))
                             )).scalars().all()
                         }
@@ -1472,56 +1479,62 @@ class RestoreWorker:
         prefixes, exacts = _prefix_and_exact_for(folder_paths or [])
 
         from sqlalchemy import tuple_ as _tuple
-        last_ext = ""
-        last_point = ("", "")
-        while True:
-            async with session_factory() as session:
+
+        async def _stream(point_read):
+            last_ext = ""
+            last_point = ("", "")
+            while True:
+                async with session_factory() as session:
+                    if point_read is not None:
+                        E, point_key, point_fam, _ = point_read
+                        inner = (_point_latest(E, point_key)
+                                 .where(_tuple(E.item_type, point_key) > _tuple(*last_point))
+                                 .limit(batch_size).execution_options(populate_existing=True))
+                    else:
+                        E = SnapshotItem
+                        inner = (
+                            select(SnapshotItem)
+                            .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
+                            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
+                            .where(SnapshotItem.external_id > last_ext)
+                            .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
+                            .distinct(SnapshotItem.external_id)
+                            .limit(batch_size)
+                        )
+
+                    clauses = []
+                    if item_ids:
+                        clauses.append(E.id.in_([uuid.UUID(i) for i in item_ids]))
+                    for prefix in prefixes:
+                        # Escaped pattern — declare the ESCAPE char so a
+                        # folder like /HR_2026 can't sweep in /HRX2026.
+                        clauses.append(E.folder_path.like(prefix, escape=LIKE_ESCAPE))
+                    if exacts:
+                        clauses.append(E.folder_path.in_(exacts))
+                    if clauses:
+                        inner = inner.where(_or(*clauses))
+                    if item_types:
+                        inner = inner.where(E.item_type.in_(item_types))
+
+                    batch = (await session.execute(inner)).scalars().all()
+                    # Detach so caller can safely use after session close.
+                    for it in batch:
+                        session.expunge(it)
+
+                if not batch:
+                    break
+                # Cursor from the unfiltered batch: a wholly excluded batch kept the old cursor and re-read it forever.
+                last_ext = batch[-1].external_id
                 if point_read is not None:
-                    E, point_key, point_fam, _ = point_read
-                    inner = (_point_latest(E, point_key)
-                             .where(_tuple(E.item_type, point_key) > _tuple(*last_point))
-                             .limit(batch_size).execution_options(populate_existing=True))
+                    last_point = (batch[-1].item_type, batch[-1].external_id or str(batch[-1].id))
+                    batch = [r for r in batch if r.id not in excluded_uuids and _point_live(r, point_read[2])]
                 else:
-                    E = SnapshotItem
-                    inner = (
-                        select(SnapshotItem)
-                        .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-                        .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
-                        .where(SnapshotItem.external_id > last_ext)
-                        .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
-                        .distinct(SnapshotItem.external_id)
-                        .limit(batch_size)
-                    )
+                    batch = [r for r in batch if r.id not in excluded_uuids and not _is_file_tombstone(r)]
+                if batch:
+                    yield batch
 
-                clauses = []
-                if item_ids:
-                    clauses.append(E.id.in_([uuid.UUID(i) for i in item_ids]))
-                for prefix in prefixes:
-                    # Escaped pattern — declare the ESCAPE char so a
-                    # folder like /HR_2026 can't sweep in /HRX2026.
-                    clauses.append(E.folder_path.like(prefix, escape=LIKE_ESCAPE))
-                if exacts:
-                    clauses.append(E.folder_path.in_(exacts))
-                if clauses:
-                    inner = inner.where(_or(*clauses))
-                if item_types:
-                    inner = inner.where(E.item_type.in_(item_types))
-
-                batch = (await session.execute(inner)).scalars().all()
-                # Detach so caller can safely use after session close.
-                for it in batch:
-                    session.expunge(it)
-
-            if not batch:
-                break
-            # Cursor from the unfiltered batch: a wholly excluded batch kept the old cursor and re-read it forever.
-            last_ext = batch[-1].external_id
-            if point_read is not None:
-                last_point = (batch[-1].item_type, batch[-1].external_id or str(batch[-1].id))
-                batch = [r for r in batch if r.id not in excluded_uuids and _point_live(r, point_read[2])]
-            else:
-                batch = [r for r in batch if r.id not in excluded_uuids and not _is_file_tombstone(r)]
-            if batch:
+        for point_read in list(point_reads) + ([None] if sibling_ids else []):
+            async for batch in _stream(point_read):
                 yield batch
 
     # ==================== Restore Handlers ====================
