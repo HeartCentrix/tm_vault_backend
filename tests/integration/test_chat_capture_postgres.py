@@ -999,6 +999,51 @@ async def test_member_copy_memory_does_not_grow_with_the_donor_chat(store, adapt
     small = await _member_copy_peak(store, adapters, 1000, donor_rows)
     large = await _member_copy_peak(store, adapters, 4000, donor_rows)
     assert large < 1.5 * small, f"peak {small / 1024:.0f} KiB for 1k items, {large / 1024:.0f} KiB for 4k"
+def _wide_messages(count, width):
+    return [{"id": f"w{i}", "createdDateTime": f"{2025 + i % 2}-06-01T00:00:00Z",
+             "body": {"content": f"{i:06d}" + "x" * width}, "attachments": []} for i in range(count)]
+
+
+async def _peak(awaitable):
+    import tracemalloc
+    tracemalloc.start()
+    try:
+        result = await awaitable
+        return result, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+async def test_member_copy_streams_the_donor_inventory(store, adapters, monkeypatch, bulk):
+    """A member's copy held the donor's whole inventory, payloads included, in memory (~15-19 KB per
+    item: 0.8-1.4 GB for TM's biggest chat, several in parallel). It streams the rows, also when the
+    database copy is refused and the rows are staged in batches; the published membership is still
+    the fingerprint of exactly the member's visible messages."""
+    from shared import chat_catalogue as catalogue
+    from shared.chat_catalogue_identity import source_inventory_fingerprint
+    from shared.config import settings
+    from shared.models import ChatInventoryItem
+    count, width = 2000, 16384
+    adapters.source.messages = _wide_messages(count, width)
+    beta_scope = await member_scope(store, "chat-alpha")
+    _, alpha = await run_capture(store, adapters)
+    assert alpha.outcome == "complete" and alpha.item_count == count
+    if not bulk:
+        async def refused(session, **kwargs):
+            return None   # refused (copy_versions contract)
+        monkeypatch.setattr(catalogue, "copy_versions", refused)
+    beta, peak = await _peak(derive(adapters, store, beta_scope,
+        exclude_message=lambda raw: raw.get("createdDateTime", "") < "2026-01-01", scope_filter_hash="f" * 64))
+    assert beta.outcome == "complete" and beta.item_count == count // 2
+    assert peak < count * width / 2, peak
+    async with store.factory() as session:
+        membership = await session.scalar(select(ChatInventory.membership_sha256).where(ChatInventory.id == beta.inventory_id))
+        kept = [catalogue._captured(v) for v in (await session.scalars(select(ChatItemVersion).join(
+            ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
+            ChatInventoryItem.inventory_id == alpha.inventory_id))).all() if v.payload["createdDateTime"] >= "2026"]
+    assert membership == source_inventory_fingerprint(scope=beta_scope, items=kept,
+                                                      observation_hash_version=settings.CHAT_OBSERVATION_HASH_VERSION)
 
 
 async def test_member_copy_still_stages_when_the_donor_rows_are_gone(store, adapters):
@@ -1314,15 +1359,16 @@ async def test_second_pass_does_not_retry_content_the_first_pass_found_unavailab
 
 
 async def test_daily_schedule_reuses_an_unchanged_chat_and_reconciles_weekly(store, adapters, monkeypatch):
-    """A once-a-day SLA finds the last full read ~24 h old; reuse must still apply. A full
-    re-read happens once the last full read is a week old."""
+    """A once-a-day SLA finds the last full read ~24 h old; reuse must still apply until the chat's
+    own point in the week (a hash of its id spreads a user's chats over the week). A full check is
+    due at the latest once the last full read is a week old."""
     monkeypatch.delenv("CHAT_INCREMENTAL_RECONCILE_HOURS", raising=False)
     adapters.source.messages = [message()]
     first_scope, _ = await run_capture(store, adapters)
     adapters.source.latest_change = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
-    async def age(days):  # every capture of the chat, including reused copies' provenance
-        when = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    async def age(hours):  # every capture of the chat, including reused copies' provenance
+        when = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         async with store.factory.begin() as session:
             for attempt in (await session.scalars(select(ChatCaptureAttempt).where(
                     ChatCaptureAttempt.chat_id == first_scope.chat_id))).all():
@@ -1332,10 +1378,12 @@ async def test_daily_schedule_reuses_an_unchanged_chat_and_reconciles_weekly(sto
                     {**e, "source_observed_at": when, "full_observed_at": when} if isinstance(e, dict) and "source_observed_at" in e else e
                     for e in attempt.evidence_history or []]
 
-    await age(2)
+    now = datetime.now(timezone.utc)
+    await age(next(h for h in range(48, -1, -1)       # up to two days, before the chat's weekly point
+                   if not adapters.capture._reconcile_due(first_scope.chat_id, now - timedelta(hours=h), None, now)))
     daily = replace(await store.new_scope(), chat_id=first_scope.chat_id)
     assert (await reuse(adapters, store, daily)).outcome == "complete"
-    await age(8)
+    await age(8 * 24)
     weekly = replace(await store.new_scope(), chat_id=first_scope.chat_id)
     assert await reuse(adapters, store, weekly) is None
 

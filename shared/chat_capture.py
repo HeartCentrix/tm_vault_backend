@@ -886,6 +886,36 @@ def _observed_times(attempt):
     return started, started
 
 
+def _reconcile_due(chat_id, full, cursor, now):
+    """Whether the chat's full check (CHAT_INCREMENTAL_RECONCILE_HOURS, default 168) is due: always while a
+    sliced check is under way (``cursor``), else once the chat's own point in the period has passed since
+    its last full check ``full`` (never later than one period). The point is a hash of the chat id, so all
+    members agree and a user's chats no longer all come due in the same run."""
+    period = float(os.getenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "168")) * 3600
+    if cursor is not None or period <= 0:
+        return True
+    phase = int.from_bytes(hashlib.sha256(chat_id.encode()).digest()[:8], "big") / 2 ** 64 * period
+    return (now.timestamp() + phase) // period > (full.timestamp() + phase) // period
+
+
+def _sweep_state(attempt):
+    """(cursor, start) of the attempt's sliced full check under way, from the same provenance entry as
+    _observed_times; (None, None) when none is."""
+    for entry in attempt.evidence_history or []:
+        if isinstance(entry, dict) and entry.get("source_observed_at"):
+            return _when(entry["reconcile_cursor"]) if entry.get("reconcile_cursor") else None, \
+                _when(entry["reconcile_started_at"]) if entry.get("reconcile_started_at") else None
+    return None, None
+
+
+def _inventory_rows(inventory_id, *columns):
+    """An inventory's rows as plain columns (no ORM identity map, nothing kept per row)."""
+    return (select(ChatInventoryItem.logical_key, ChatItemVersion.item_type, ChatItemVersion.graph_id,
+                   ChatItemVersion.parent_graph_id, *columns)
+            .join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id)
+            .where(ChatInventoryItem.inventory_id == inventory_id))
+
+
 def _group(item):
     """A message's group is its own graph id; a child's is its parent message's (catalogue._GROUP)."""
     return item.graph_id if item.item_type in catalogue._MESSAGE_TYPES else item.parent_graph_id
@@ -1049,7 +1079,7 @@ async def derive_shared_chat(*, scope, session_factory, covers, folder_path=None
         folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash,
         label="chat_shared_capture_derived", source_snapshot_id=donor.snapshot_id, provenance={"derived_from_attempt": str(donor.id), "derived_from_principal": donor.principal_id,
                     "source_observed_at": observed.isoformat() if observed else None,
-                    "full_observed_at": full.isoformat() if full else None})
+                    "full_observed_at": full.isoformat() if full else None, **_sweep_provenance(*_sweep_state(donor))})
 
 
 async def _changes_already_read(session_factory, candidates) -> set:
@@ -1089,29 +1119,14 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
         return None
     from shared.config import settings
     version = settings.CHAT_OBSERVATION_HASH_VERSION
-    reconcile = timedelta(hours=float(os.getenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "168")))
     overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
-
-    async def find(session):
-        row = (await session.execute(select(ChatCaptureAttempt, ChatInventory).join(
-            ChatInventory, ChatInventory.id == ChatCaptureAttempt.staged_inventory_id).where(
-            ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
-            ChatCaptureAttempt.principal_id == scope.principal_id, ChatCaptureAttempt.state == "PUBLISHED",
-            ChatCaptureAttempt.snapshot_id != scope.snapshot_id, ChatInventory.state == "COMPLETE",
-            ChatInventory.authentication_context_sha256 == authentication_context_fingerprint(scope),
-            ChatInventory.observation_hash_version == version)
-            .order_by(ChatCaptureAttempt.created_at.desc()).limit(1))).first()
-        if row is None:
-            return None
-        attempt, inventory = row
-        observed, full = _observed_times(attempt)
-        return attempt.id, inventory.id, observed, full, attempt.snapshot_id, attempt.evidence
-
-    found = await run_catalogue_transaction(session_factory, find)
+    found = await run_catalogue_transaction(session_factory, lambda session: _own_complete_capture(session, scope, version))
     if found is None:
         return None
-    attempt_id, inventory_id, observed, full, source_snapshot_id, source_evidence = found
-    if observed is None or full is None or datetime.now(timezone.utc) - full >= reconcile:
+    attempt, inventory = found
+    observed, full = _observed_times(attempt)
+    attempt_id, inventory_id, source_snapshot_id, source_evidence = attempt.id, inventory.id, attempt.snapshot_id, attempt.evidence
+    if observed is None or full is None or _reconcile_due(scope.chat_id, full, _sweep_state(attempt)[0], datetime.now(timezone.utc)):
         return None
     try:
         async with _source(graph_client, scope.principal_id) as source:
@@ -1132,6 +1147,18 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     return await _publish_copy(scope=scope, session_factory=session_factory, inventory_id=inventory_id, folder_path=folder_path,
         exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label="chat_incremental_reused",
         provenance=provenance)
+
+
+async def _own_complete_capture(session, scope, version):
+    """(attempt, inventory) of this member's newest COMPLETE capture of the same scope in another backup."""
+    return (await session.execute(select(ChatCaptureAttempt, ChatInventory).join(
+        ChatInventory, ChatInventory.id == ChatCaptureAttempt.staged_inventory_id).where(
+        ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
+        ChatCaptureAttempt.principal_id == scope.principal_id, ChatCaptureAttempt.state == "PUBLISHED",
+        ChatCaptureAttempt.snapshot_id != scope.snapshot_id, ChatInventory.state == "COMPLETE",
+        ChatInventory.authentication_context_sha256 == authentication_context_fingerprint(scope),
+        ChatInventory.observation_hash_version == version)
+        .order_by(ChatCaptureAttempt.created_at.desc()).limit(1))).first()
 
 
 def _changed_only_enabled():
@@ -1184,8 +1211,9 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
 
     None (the caller reads the whole chat) on any doubt: records it cannot place, no prior capture
     there with the same scope/principal/authentication/observation version, the weekly
-    CHAT_INCREMENTAL_RECONCILE_HOURS full read due, the one-request check showing a change newer than
-    the newest record (the feed alone once missed an edit, Railway 2026-11-05), or a capture that
+    CHAT_INCREMENTAL_RECONCILE_HOURS full check due without a sliced listing (CHAT_RECONCILE_SLICE_PAGES=0;
+    otherwise one slice of it rides along, reconcile_unchanged_chat), the one-request check showing a change
+    newer than the newest record (the feed alone once missed an edit, Railway 2026-11-05), or a capture that
     does not verify complete."""
     def fallback(reason):
         logger.info("chat_changed_only_fallback chat=%s reason=%s", scope.chat_id, reason)
@@ -1200,20 +1228,16 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     from shared.config import settings
     from shared.snapshot_reuse import items_snapshot_id
     version = settings.CHAT_OBSERVATION_HASH_VERSION
-    reconcile = timedelta(hours=float(os.getenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "168")))
 
     async def find(session):
         snapshot = await items_snapshot_id(session, since_snapshot_id)
-        row = (await session.execute(select(ChatCaptureAttempt, ChatInventory)
+        return (await session.execute(select(ChatCaptureAttempt, ChatInventory)
             .join(ChatInventory, ChatInventory.id == ChatCaptureAttempt.staged_inventory_id)
             .join(SnapshotChatInventory, and_(SnapshotChatInventory.snapshot_id == ChatCaptureAttempt.snapshot_id,
                                               SnapshotChatInventory.capture_attempt_id == ChatCaptureAttempt.id))
             .where(ChatCaptureAttempt.snapshot_id == snapshot, ChatCaptureAttempt.chat_id == scope.chat_id,
                    ChatCaptureAttempt.state == "PUBLISHED", ChatInventory.state == "COMPLETE",
                    SnapshotChatInventory.coverage_status == "COMPLETE"))).first()
-        if row is None:
-            return None
-        return row
 
     found = await run_catalogue_transaction(session_factory, find) if since_snapshot_id else None
     if found is None:
@@ -1224,7 +1248,10 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
             or inventory.authentication_context_sha256 != authentication_context_fingerprint(scope)
             or _recorded_filter(attempt) != scope_filter_hash):
         return fallback("scope_changed")
-    if observed is None or full is None or datetime.now(timezone.utc) - full >= reconcile:
+    cursor, cycle = _sweep_state(attempt)
+    sweeping = observed is not None and full is not None and _reconcile_due(
+        scope.chat_id, full, cursor, datetime.now(timezone.utc))
+    if observed is None or full is None or (sweeping and not _sliceable(source)):
         return fallback("reconcile_due")
     checked_at = datetime.now(timezone.utc)
     try:
@@ -1252,9 +1279,64 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     if latest is None or latest > max(modified for modified, _ in newest.values()):
         return fallback("check_newer_than_feed")
 
-    changed = set(newest)
-    provenance = {"changed_only_from_attempt": str(attempt.id), "changed_messages": len(changed),
-                  "source_observed_at": checked_at.isoformat(), "full_observed_at": full.isoformat()}
+    label = "chat_changed_only_capture"
+    records = [record for _, record in newest.values()]
+    if sweeping:
+        # The full check is due: one slice of it rides along (_sweep), inside the capture budget.
+        async with capture_budget():
+            result, reason, reused = await _sweep(scope=scope, source=source, storage=storage,
+                session_factory=session_factory, version=version, attempt=attempt, inventory=inventory, feed=records,
+                provenance={"changed_only_from_attempt": str(attempt.id), "changed_messages": len(newest),
+                            "source_observed_at": checked_at.isoformat()},
+                full=full, cursor=cursor, cycle=cycle, checked_at=checked_at, folder_path=folder_path,
+                exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label=label)
+    else:
+        result, reason, reused = await _rebuild(scope=scope, source=source, storage=storage,
+            session_factory=session_factory, version=version, attempt=attempt, inventory=inventory,
+            prior=await _prior_rows(session_factory, inventory.id), records=records, removed=set(),
+            provenance={"changed_only_from_attempt": str(attempt.id), "changed_messages": len(newest),
+                        "source_observed_at": checked_at.isoformat(), "full_observed_at": full.isoformat()},
+            folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label=label)
+    if result is None:
+        return fallback(reason)
+    deleted = sum(1 for _, record in newest.values() if record.get("deletedDateTime"))
+    logger.info("chat_changed_only_capture chat=%s changed=%s deleted=%s reused=%s",
+                scope.chat_id, len(newest) - deleted, deleted, reused)
+    return result
+
+
+def _sliceable(source):
+    return int(os.getenv("CHAT_RECONCILE_SLICE_PAGES", "100")) > 0 and hasattr(source, "message_slice")
+
+
+async def _prior_rows(session_factory, inventory_id, *, created=False):
+    """A COMPLETE inventory's rows as narrow columns (no payloads), with each message's createdDateTime
+    when ``created`` (that reads every payload: json is detoasted and parsed, O(chat); see _sweep)."""
+    columns = [ChatInventoryItem.version_id]
+    if created:
+        columns.append(ChatItemVersion.payload["createdDateTime"].as_string().label("created"))
+
+    async def load(session):
+        return (await session.execute(_inventory_rows(inventory_id, *columns))).all()
+    return await run_catalogue_transaction(session_factory, load)
+
+
+def _sweep_provenance(cursor, cycle):
+    return {"reconcile_cursor": cursor.isoformat() if cursor else None,
+            "reconcile_started_at": cycle.isoformat() if cursor and cycle else None}
+
+
+async def _rebuild(*, scope, source, storage, session_factory, version, attempt, inventory, prior, records, removed,
+                   provenance, folder_path, exclude_message, scope_filter_hash, label, link=False):
+    """Publish this member's chat as its COMPLETE ``inventory`` (published by ``attempt``; ``prior``: its
+    rows, _prior_rows) with ``records`` (full chatMessage payloads) re-read in place of the messages they
+    name and the ``removed`` messages dropped: only those messages' hosted contents and files are read,
+    every other row is copied inside the database. ``link``: when what was re-read equals the prior rows
+    and nothing was removed, the inventory itself is published (nothing copied or re-hashed).
+    (result, None, rows reused) or (None, reason, None): the caller then reads the whole chat."""
+    from shared.provider_runtime import ProviderTurnDeferred
+    replaced = {record["id"] for record in records} | removed
+    mine = lambda row: (row.graph_id if row.item_type in catalogue._MESSAGE_TYPES else row.parent_graph_id) in replaced
     started = datetime.now(timezone.utc)
 
     async def begin(session):
@@ -1265,42 +1347,209 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
         return lease
     keeper = _CaptureLeaseKeeper(session_factory, await run_catalogue_transaction(session_factory, begin))
     renewer = asyncio.create_task(keeper.run())
-    label = "chat_changed_only_capture"
     try:
         with ChatObservationLedger(scope, observation_hash_version=version) as ledger:
             stats = await _observe(scope=scope, keeper=keeper, factory=session_factory, storage=storage,
-                source=_FeedMessages(source, [record for _, record in newest.values()]), ledger=ledger,
+                source=_FeedMessages(source, records), ledger=ledger,
                 observation=0, exclude_message=exclude_message, folder_path=folder_path)
         if not stats.complete or stats.unresolved:
             await _reject(scope, session_factory, keeper.lease, label, provenance)
-            return fallback("changed_messages_incomplete")
+            return None, "changed_messages_incomplete", None
+        if link and not removed:
+            async def staged(session):
+                return set((await session.execute(select(ChatInventoryItem.logical_key, ChatInventoryItem.version_id)
+                    .where(ChatInventoryItem.inventory_id == keeper.lease.staged_inventory_id))).all())
+            if await run_catalogue_transaction(session_factory, staged) == {(r.logical_key, r.version_id) for r in prior if mine(r)}:
+                result = await _link_staged(scope=scope, session_factory=session_factory, keeper=keeper,
+                                            attempt=attempt, inventory=inventory)
+                if result is not None:
+                    logger.info("%s_linked attempt_id=%s chat=%s items=%s", label, keeper.lease.attempt_id,
+                                scope.chat_id, result.item_count)
+                    return result, None, len(prior)
+                # The earlier publication no longer holds the rows: copy them as for a change.
         # Every other message and its children: selected and copied inside the database.
         async def bulk(session):
             keeper.lease = await catalogue.renew_capture(session, lease=keeper.lease)
             return await catalogue.copy_versions(session, lease=keeper.lease, inventory_id=inventory.id,
-                                                 source_snapshot_id=attempt.snapshot_id, excluded_groups=sorted(changed))
+                                                 source_snapshot_id=attempt.snapshot_id, excluded_groups=sorted(replaced))
+        # ponytail: copies all S unchanged rows per changed run (storage grows with runs x chat size under
+        # 10-year retention); the ceiling is delta inventories (parent pointer + tombstones), open scale item.
         reused = await run_catalogue_transaction(session_factory, bulk)
         if reused is None:
-            reused = await _stage_copy(session_factory, keeper, inventory.id, changed)
+            keeper.check()
+            reused = await _stage_copy(session_factory, keeper, inventory.id, replaced)
         keeper.check()
         result = await _publish_staged(scope=scope, session_factory=session_factory, lease=keeper.lease, count=None,
                                        started=started, label=label, provenance=provenance)
-    except (asyncio.CancelledError, catalogue.ChatCatalogueConflict):
+    except (asyncio.CancelledError, ProviderTurnDeferred):
+        # A capture deadline, a handed-back turn or shutdown: free the fence (bounded) so a later attempt can start.
+        with suppress(Exception, asyncio.CancelledError):
+            await run_bounded(_reject(scope, session_factory, keeper.lease, label, provenance), timeout_s=10)
+        raise
+    except catalogue.ChatCatalogueConflict:
         raise
     except Exception as exc:
         # Source movement, a staging integrity refusal, a Graph error: the full read decides.
         with suppress(Exception):
             await _reject(scope, session_factory, keeper.lease, label, provenance)
-        return fallback(f"capture_failed_{type(exc).__name__}")
+        return None, f"capture_failed_{type(exc).__name__}", None
     finally:
         renewer.cancel()
         with suppress(asyncio.CancelledError):
             await renewer
     if result is None:
-        return fallback("verification_rejected")
-    deleted = sum(1 for _, record in newest.values() if record.get("deletedDateTime"))
-    logger.info("chat_changed_only_capture chat=%s changed=%s deleted=%s reused=%s",
-                scope.chat_id, len(changed) - deleted, deleted, reused)
+        return None, "verification_rejected", None
+    return result, None, reused
+
+
+async def _link_staged(*, scope, session_factory, keeper, attempt, inventory):
+    """Publish ``inventory`` (published by ``attempt``) for this capture after all, dropping what it staged."""
+    # ponytail: like reuse_unchanged_chat's link this still copies the chat's S snapshot rows in SQL
+    # (compacted away at finish when the run has an overlay), every due run of a chat mid-sweep: per cycle
+    # S x ceil(P/N) rows (see _sweep); the ceiling is a per-chat overlay link (with delta inventories).
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def link(session):
+        keeper.lease = await catalogue.renew_capture(session, lease=keeper.lease)
+        staged = exists(select(ChatInventoryItem.logical_key).where(
+            ChatInventoryItem.inventory_id == keeper.lease.staged_inventory_id,
+            ChatInventoryItem.logical_key == SnapshotItem.external_id,
+            ChatInventoryItem.version_id == SnapshotItem.chat_version_id))
+        await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == scope.snapshot_id, staged))
+        result = await catalogue.publish_unchanged_inventory(session, lease=keeper.lease, inventory_id=inventory.id,
+            source_snapshot_id=attempt.snapshot_id, evidence={**(attempt.evidence or {}), "started_at": now, "finished_at": now},
+            history=[])
+        if result is None:
+            # Roll the dropped links back: the staged rows stay usable.
+            raise catalogue.ChatCatalogueIntegrityError("earlier publication no longer holds the inventory")
+        return result
+    try:
+        return await run_catalogue_transaction(session_factory, link) if attempt.evidence else None
+    except catalogue.ChatCatalogueIntegrityError:
+        return None
+
+
+async def _reconcile_slice(scope, source, prior, cursor):
+    """One slice of the rolling full check: (records to re-read, messages removed, next cursor: None when
+    the listing ended), or a fallback reason. Its window is [next cursor, cursor) in whole seconds: every
+    message created in it was listed (newest first). A prior message of the window the listing left out
+    is asked for alone: 404 drops it, a message is re-read, any other answer falls back."""
+    from shared.chat_catalogue_entry import _graph_time
+    listed, ended = await source.message_slice(scope.chat_id, cursor, max_pages=int(os.getenv("CHAT_RECONCILE_SLICE_PAGES", "100")))
+    times = [_graph_time(message.get("createdDateTime")) for message in listed]
+    if None in times:
+        return "slice_unplaced_message"
+    lower = None if ended or not listed else min(times).replace(microsecond=0) + timedelta(seconds=1)
+    if not ended and (lower is None or (cursor is not None and lower >= cursor)):
+        return "slice_no_progress"
+    inside = lambda when: (lower is None or when >= lower) and (cursor is None or when < cursor)
+    records = {message["id"]: message for message, when in zip(listed, times) if inside(when)}
+    missing = []
+    for row in prior:
+        if row.item_type not in catalogue._MESSAGE_TYPES or row.graph_id in records:
+            continue
+        when = _graph_time(row.created)
+        if when is None:
+            return "prior_unplaced_message"
+        if inside(when):
+            missing.append(row)
+    if len(missing) > 50:
+        # A listing this far off (or a mass deletion) is for the full read, not 1 request/s per message.
+        return "slice_many_missing"
+    removed = set()
+    for row in missing:
+        found = await source.get_message(scope.chat_id, row.graph_id)
+        if found is None:
+            removed.add(row.graph_id)
+        elif found.get("id") != row.graph_id or found.get("chatId", scope.chat_id) != scope.chat_id:
+            return "slice_message_mismatch"
+        else:
+            records[row.graph_id] = {**found, "chatId": scope.chat_id}
+    return list(records.values()), removed, lower
+
+
+async def _sweep(*, scope, source, storage, session_factory, version, attempt, inventory, feed, provenance, full, cursor,
+                 cycle, checked_at, folder_path, exclude_message, scope_filter_hash, label):
+    """The due full check, one slice per run instead of every page: the slice's window (_reconcile_slice) is
+    re-read with ``feed`` (records of messages the feed changed; for one message the newer record wins)
+    and the rest is kept from ``inventory`` (_rebuild; linked when nothing changed). The cursor rides in
+    the provenance; when the listing ends the cycle's start becomes the last full check. Graph per run is
+    the slice's pages plus its files, whatever the chat's size; a chat of P pages is fully checked every
+    ceil(P / CHAT_RECONCILE_SLICE_PAGES) due runs. (result, None, reused) or (None, reason, None)."""
+    # ponytail: the DATABASE side is still O(chat) per due run: _prior_rows parses every message payload
+    # (json, detoasted) for createdDateTime, and the publish copies the chat's S snapshot rows (quiet window,
+    # _link_staged) or S inventory + snapshot rows (changed window, _rebuild). A chat of P pages stays due
+    # ceil(P/N) runs in a row, so a cycle costs ~S*P/N rows: quadratic in chat size (TM's biggest chat at 10x:
+    # ~75 due runs a cycle, i.e. always mid-sweep). Upgrade path: delta inventories (parent pointer + window
+    # rows, the CHATPATH3 item) with a per-chat overlay link, and message created time in an indexed column.
+    # Knob: CHAT_RECONCILE_SLICE_PAGES (bigger = fewer due runs a cycle, more Graph a run; 0 = whole read).
+    from shared.chat_catalogue_entry import _graph_time
+    prior = await _prior_rows(session_factory, inventory.id, created=True)
+    try:
+        sliced = await _reconcile_slice(scope, source, prior, cursor)
+    except Exception as exc:
+        # A listing or lookup that fails: the full read decides.
+        sliced = f"slice_failed_{type(exc).__name__}_{getattr(exc, 'status_code', None)}"
+    if isinstance(sliced, str):
+        return None, sliced, None
+    window, removed, following = sliced
+    records = {record["id"]: record for record in window}
+    for record in feed or ():
+        mine = records.get(record["id"])
+        if mine is None or (_graph_time(record.get("lastModifiedDateTime")) or checked_at) >= (
+                _graph_time(mine.get("lastModifiedDateTime")) or checked_at):
+            records[record["id"]] = record
+    start = cycle if cursor is not None and cycle is not None else checked_at
+    provenance = {**provenance, "reconcile_window": len(window), "reconcile_removed": len(removed),
+                  "full_observed_at": (full if following is not None else start).isoformat(),
+                  **_sweep_provenance(following, start)}
+    result, reason, reused = await _rebuild(scope=scope, source=source, storage=storage, session_factory=session_factory,
+        version=version, attempt=attempt, inventory=inventory, prior=prior, records=list(records.values()),
+        removed=removed, provenance=provenance, folder_path=folder_path, exclude_message=exclude_message,
+        scope_filter_hash=scope_filter_hash, label=label, link=not feed)
+    logger.info("chat_reconcile_slice chat=%s window=%s removed=%s ended=%s published=%s reason=%s",
+                scope.chat_id, len(window), len(removed), following is None, result is not None, reason)
+    return result, reason, reused
+
+
+async def reconcile_unchanged_chat(*, scope, source, storage, session_factory, folder_path=None,
+                                   exclude_message=None, scope_filter_hash=None):
+    """The due full check of a chat that shows no change (reuse_unchanged_chat declines a due chat): one
+    slice of at most CHAT_RECONCILE_SLICE_PAGES pages (default 100; 0 reads the whole chat as before) of
+    the rolling check (_sweep), from this member's last COMPLETE capture of the same scope, inside the
+    capture budget. Same kill switch and one-request change check as reuse_unchanged_chat. None (the
+    caller reads the whole chat) when the check is not due, the chat changed, or on any doubt."""
+    if os.getenv("CHAT_INCREMENTAL_REUSE", "true").strip().lower() not in ("1", "true", "yes", "on") or not _sliceable(source):
+        return None
+    from shared.config import settings
+    version = settings.CHAT_OBSERVATION_HASH_VERSION
+    overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
+    found = await run_catalogue_transaction(session_factory, lambda session: _own_complete_capture(session, scope, version))
+    if found is None:
+        return None
+    attempt, inventory = found
+    observed, full = _observed_times(attempt)
+    cursor, cycle = _sweep_state(attempt)
+    checked_at = datetime.now(timezone.utc)
+    if (observed is None or full is None or _recorded_filter(attempt) != scope_filter_hash
+            or not _reconcile_due(scope.chat_id, full, cursor, checked_at)):
+        return None
+    try:
+        latest = await source.latest_message_change(scope.chat_id)
+    except ChatGraphError:
+        return None
+    if latest is not None and latest > observed - overlap and not (
+            latest <= observed and await _changes_already_read(session_factory, {scope.chat_id: (inventory.id, latest)})):
+        return None
+    async with capture_budget():
+        result, reason, _ = await _sweep(scope=scope, source=source, storage=storage, session_factory=session_factory,
+            version=version, attempt=attempt, inventory=inventory, feed=None,
+            provenance={"reconciled_from_attempt": str(attempt.id), "source_observed_at": observed.isoformat(),
+                        "latest_message_change": latest.isoformat() if latest else None},
+            full=full, cursor=cursor, cycle=cycle, checked_at=checked_at, folder_path=folder_path,
+            exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label="chat_reconcile_capture")
+    if result is None:
+        logger.info("chat_reconcile_fallback chat=%s reason=%s", scope.chat_id, reason)
     return result
 
 
@@ -1386,7 +1635,6 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
         lambda session: items_snapshot_id(session, source_snapshot_id))
     from shared.config import settings
     version = settings.CHAT_OBSERVATION_HASH_VERSION
-    reconcile = timedelta(hours=float(os.getenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "168")))
     overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
 
     async def find(session):
@@ -1409,7 +1657,7 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
         scope = scopes[attempt.chat_id]
         observed, full = _observed_times(attempt)
         if (attempt.principal_id != scope.principal_id or not attempt.evidence or observed is None or full is None
-                or now - full >= reconcile
+                or _reconcile_due(attempt.chat_id, full, _sweep_state(attempt)[0], now)
                 or inventory.authentication_context_sha256 != authentication_context_fingerprint(scope)):
             continue
         eligible.append((attempt, inventory, observed, full))
@@ -1560,9 +1808,10 @@ async def _refetch_changed_files(*, scope, keeper, factory, storage, source, led
     return ledger.fingerprint(0) == ledger.fingerprint(1)
 
 
-async def capture_chat_inventory(*, scope, graph_client, storage, session_factory,
-                                 folder_path=None, exclude_message=None, scope_filter_hash=None) -> CaptureResult:
-    """Bound open chat ledgers and preserve their iterators across local waits."""
+@asynccontextmanager
+async def capture_budget():
+    """What reading a chat's pages runs inside: the capture deadline, one of CHAT_CAPTURE_CONCURRENCY
+    capture slots and the provider live-wait scope. An exhausted deadline raises ProviderBudgetExhausted."""
     from shared.provider_runtime import provider_live_wait_scope, current_unit, ProviderBudgetExhausted
     loop = asyncio.get_running_loop()
     if loop not in _CAPTURE_SLOTS:
@@ -1578,13 +1827,20 @@ async def capture_chat_inventory(*, scope, graph_client, storage, session_factor
     deadline = asyncio.timeout(remaining)
     try:
         async with deadline, provider_live_wait_scope(), _CAPTURE_SLOTS[loop]:
-            return await _capture_chat_inventory(scope=scope, graph_client=graph_client, storage=storage,
-                session_factory=session_factory, folder_path=folder_path,
-                exclude_message=exclude_message, scope_filter_hash=scope_filter_hash)
+            yield
     except TimeoutError:
         if not deadline.expired():
             raise
         raise ProviderBudgetExhausted('chat capture original deadline exhausted') from None
+
+
+async def capture_chat_inventory(*, scope, graph_client, storage, session_factory,
+                                 folder_path=None, exclude_message=None, scope_filter_hash=None) -> CaptureResult:
+    """Bound open chat ledgers and preserve their iterators across local waits."""
+    async with capture_budget():
+        return await _capture_chat_inventory(scope=scope, graph_client=graph_client, storage=storage,
+            session_factory=session_factory, folder_path=folder_path,
+            exclude_message=exclude_message, scope_filter_hash=scope_filter_hash)
 
 
 async def _capture_chat_inventory(*, scope, graph_client, storage, session_factory,

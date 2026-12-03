@@ -466,5 +466,11 @@ def source_inventory_fingerprint(*, scope: ChatCaptureScope,
         if key in observations and observations[key] != semantic:
             raise ValueError("conflicting observations for one logical chat item")
         observations[key] = semantic
+    return inventory_fingerprint(scope=scope, observations=observations, observation_hash_version=observation_hash_version)
+
+
+def inventory_fingerprint(*, scope: ChatCaptureScope, observations: dict, observation_hash_version: int = 1) -> str:
+    """source_inventory_fingerprint of {logical key: observation_semantic}, for callers that stream items."""
+    validate_observation_hash_version(observation_hash_version)
     return _digest([f"chat-source-inventory-v{observation_hash_version}", authentication_context_fingerprint(scope),
                     sorted(observations.items())])
