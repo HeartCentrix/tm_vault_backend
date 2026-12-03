@@ -2257,7 +2257,8 @@ async def _update_job_pct(job_id, pct: int) -> None:
 import aio_pika
 from aio_pika import IncomingMessage
 import httpx
-from sqlalchemy import select, and_, or_, func, text, desc, update as sa_update
+from sqlalchemy import select, and_, any_, bindparam, or_, func, text, desc, update as sa_update
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -7206,7 +7207,8 @@ class BackupWorker:
         # Fetch all resources and their tenants in one session
         async with async_session_factory() as session:
             result = await session.execute(
-                select(Resource).where(Resource.id.in_([uuid.UUID(rid) for rid in resource_ids]))
+                select(Resource).where(Resource.id == any_(bindparam(
+                    None, [uuid.UUID(rid) for rid in resource_ids], type_=ARRAY(PGUUID(as_uuid=True)))))
             )
             resources = result.scalars().all()
 
@@ -27138,7 +27140,8 @@ class BackupWorker:
 
             snapshot_ids = [snapshot.id for snapshot in snapshots]
             items_result = await session.execute(
-                select(SnapshotItem).where(SnapshotItem.snapshot_id.in_(snapshot_ids))
+                select(SnapshotItem).where(SnapshotItem.snapshot_id == any_(
+                    bindparam(None, snapshot_ids, type_=ARRAY(PGUUID(as_uuid=True)))))
             )
             assembled_items = assemble_power_bi_items(snapshots, items_result.scalars().all())
             latest_snapshot = snapshots[-1]
@@ -33952,11 +33955,11 @@ class BackupWorker:
         if not chat_ids:
             return False
         try:
-            from sqlalchemy import bindparam
+            # One array parameter: asyncpg caps a statement at 32,767 (scale check G).
             stmt = text(
                 "SELECT chat_id, drain_cursor FROM chat_threads "
-                "WHERE tenant_id = :tid AND chat_id IN :cids"
-            ).bindparams(bindparam("cids", expanding=True))
+                "WHERE tenant_id = :tid AND chat_id = ANY(CAST(:cids AS text[]))"
+            )
             async with async_session_factory() as session:
                 rows = (await session.execute(
                     stmt, {"tid": tenant_id, "cids": list(chat_ids)},

@@ -216,5 +216,5 @@ async def test_snapshot_ids_are_passed_through_as_uuids():
         db=db,
     )
 
-    # The COUNT statement carries the snapshot_id IN (...) filter.
+    # The COUNT statement carries the snapshot_id = ANY(...) filter.
     assert "snapshot_id" in _sql(db.statements[1]).lower()

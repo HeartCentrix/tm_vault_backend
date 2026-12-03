@@ -1164,6 +1164,38 @@ async def test_bulk_link_also_reuses_a_change_already_read(store, adapters, monk
     assert linked == {scope.chat_id}
 
 
+# asyncpg/Postgres cap a statement at 32,767 bind parameters; one per chat failed every incremental of a
+# user with more unchanged chats than that, before the capture loop (scale check CHATPATH[0]).
+OVER_BIND_LIMIT = [f"19:absent-{i}@thread.v2" for i in range(32_800)]
+
+
+async def test_bulk_link_of_more_chats_than_the_bind_limit(store, adapters, monkeypatch):
+    monkeypatch.setenv("CHAT_INCREMENTAL_REUSE", "true")
+    first_scope, first, edited = await _captured_with_recent_edit(store, adapters)
+    scope = replace(await store.new_scope(), chat_id=first_scope.chat_id)
+    scopes = {scope.chat_id: scope, **{cid: replace(scope, chat_id=cid) for cid in OVER_BIND_LIMIT}}
+
+    async def probe(chat_id):
+        return edited
+    linked = await adapters.capture.link_unchanged_chats(scopes=scopes, folders=dict.fromkeys(scopes, "chats/x"),
+        filter_hashes={}, session_factory=store.factory, source_snapshot_id=first_scope.snapshot_id, latest_change=probe)
+    assert linked == {scope.chat_id}
+
+
+async def test_bulk_publish_of_more_chats_than_the_bind_limit(store, adapters):
+    first_scope, first, _ = await _captured_with_recent_edit(store, adapters)
+    scope = replace(await store.new_scope(), chat_id=first_scope.chat_id)
+    async with store.factory() as session:
+        evidence = (await session.scalar(select(ChatCaptureAttempt).where(
+            ChatCaptureAttempt.snapshot_id == first_scope.snapshot_id))).evidence
+    scopes = {scope.chat_id: scope, **{cid: replace(scope, chat_id=cid) for cid in OVER_BIND_LIMIT}}
+    links = {scope.chat_id: (first.inventory_id, evidence, []), **{cid: (uuid4(), evidence, []) for cid in OVER_BIND_LIMIT}}
+    async with store.factory.begin() as session:   # absent chats' inventories do not exist: left for the per-chat path
+        linked = await adapters.capture.catalogue.publish_unchanged_inventories(session, scopes=scopes, links=links,
+            folders=dict.fromkeys(scopes, "chats/x"), source_snapshot_id=first_scope.snapshot_id)
+    assert linked == {scope.chat_id}
+
+
 async def test_changed_stale_or_disabled_chat_is_captured_normally(store, adapters, monkeypatch):
     adapters.source.messages = [message()]
     first_scope, _ = await run_capture(store, adapters)

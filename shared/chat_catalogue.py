@@ -25,8 +25,8 @@ import os
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, exists, func, or_, select, text, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Text, and_, any_, bindparam, delete, exists, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID, insert
 from sqlalchemy.exc import IntegrityError
 
 from shared.chat_catalogue_identity import (
@@ -859,12 +859,15 @@ async def publish_unchanged_inventories(session, *, scopes, links, folders, sour
     await _eligible(session, first, parents)
     job, snapshot, _ = parents
     wanted = list(links)
+    # One array parameter each: asyncpg caps a statement at 32,767 parameters (scale check CHATPATH).
+    chats = bindparam(None, wanted, type_=ARRAY(Text))
     taken = set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
-        ChatCaptureAttempt.snapshot_id == first.snapshot_id, ChatCaptureAttempt.chat_id.in_(wanted)))).all())
+        ChatCaptureAttempt.snapshot_id == first.snapshot_id, ChatCaptureAttempt.chat_id == any_(chats)))).all())
     taken |= set((await session.scalars(select(SnapshotChatInventory.chat_id).where(
-        SnapshotChatInventory.snapshot_id == first.snapshot_id, SnapshotChatInventory.chat_id.in_(wanted)))).all())
+        SnapshotChatInventory.snapshot_id == first.snapshot_id, SnapshotChatInventory.chat_id == any_(chats)))).all())
     inventories = {inventory.id: inventory for inventory in (await session.scalars(select(ChatInventory).where(
-        ChatInventory.id.in_({links[cid][0] for cid in wanted})).with_for_update(read=True, key_share=True))).all()}
+        ChatInventory.id == any_(bindparam(None, list({links[cid][0] for cid in wanted}), type_=ARRAY(PGUUID(as_uuid=True)))))
+        .with_for_update(read=True, key_share=True))).all()}
     now = await session.scalar(select(func.clock_timestamp()))
     attempts, associations, chosen, expected = [], [], [], 0
     for cid in wanted:

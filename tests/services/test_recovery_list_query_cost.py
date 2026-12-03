@@ -311,7 +311,7 @@ class _ChatDB(_FakeDB):
       snapshots.id = …            → the requested snapshot row
       resources.id = …            → its resource
       snapshots.resource_id = …   → the sibling snapshot ids
-      snapshots.id IN (…)         → the sibling state fingerprint
+      snapshots.id = ANY (…)      → the sibling state fingerprint
     """
 
     def __init__(self, snapshot, resource, sibs, page_rows, fp_status="COMPLETED"):
@@ -343,7 +343,7 @@ class _ChatDB(_FakeDB):
                 updated_at=self.durable_updated_at, thread_count=3,
                 changing=self.durable_changing,
             )])
-        if "snapshots.id IN (" in s:
+        if "snapshots.id = ANY (" in s:   # the sibling fingerprint (one array parameter)
             return _Result([(i, SimpleNamespace(value=self._fp_status)) for i in self._sibs])
         if "snapshots.resource_id =" in s:
             return _Result([(i,) for i in self._sibs])

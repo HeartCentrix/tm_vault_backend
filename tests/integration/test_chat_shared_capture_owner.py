@@ -144,6 +144,16 @@ async def test_later_member_copies_the_earliest_members_capture_instead_of_captu
     assert ids == {"after-y-joined"}
 
 
+async def test_member_of_a_job_planning_more_resources_than_the_bind_limit(store, members):
+    """A manual whole-tenant job plans every resource; one bind parameter per planned resource
+    failed each chat backup of that job past asyncpg's 32,767 (scale check CHATPATH[0])."""
+    sources, snapshot, job, run = members
+    batch = await job([uuid4() for _ in range(32_800)])
+    resource, snap = await snapshot(X, batch)
+    sources[X] = Source(X, [GROUP])
+    assert (await run(resource, snap))["outcome"] == "complete"
+
+
 @pytest.mark.parametrize("earliest", ["not in this run", "backup already ended"])
 async def test_later_member_captures_itself_when_the_earliest_member_will_not(store, members, earliest):
     sources, snapshot, job, run = members
