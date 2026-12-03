@@ -1867,6 +1867,11 @@ async def init_db() -> None:
         "ON jobs ((COALESCE((spec)::jsonb ->> 'batch_id', '')));",
         # Per-resource prior/source lookups; existing databases get it from alembic 0031.
         "CREATE INDEX IF NOT EXISTS ix_snapshots_resource_created ON snapshots (resource_id, created_at);",
+        # Work-history prune (copy task SET NULL, candidate walk); existing databases get them from 0035.
+        "CREATE INDEX IF NOT EXISTS ix_archive_item_copy_task ON archive_item_work (copy_task_id) "
+        "WHERE copy_task_id IS NOT NULL;",
+        "CREATE INDEX IF NOT EXISTS ix_copy_workflow_prunable ON copy_workflows (completed_at) "
+        "WHERE state = 'COMPLETED' AND NOT parent_settle_pending;",
         "CREATE INDEX IF NOT EXISTS ix_worker_heartbeats_last_seen "
         "ON worker_heartbeats (last_seen_at);",
         "CREATE INDEX IF NOT EXISTS ix_work_dead_letter_kind_created "

@@ -1,5 +1,6 @@
 """Durable leaf handoff and required-copy barriers."""
 import importlib
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -249,3 +250,112 @@ async def test_competing_resumer_reloads_workflow_after_parent_lock_wait(store, 
         if not loser.done():
             loser.cancel()
         await asyncio.gather(loser, return_exceptions=True)
+
+
+async def copy_history(store, state='COMPLETED', *, tasks=('COMPLETED',), settle_pending=False, age_days=15,
+                       status='COMPLETED'):
+    """A copy workflow into a fresh snapshot, with current-attempt tasks in `tasks` states."""
+    from datetime import timedelta
+    from sqlalchemy import func
+    from sqlalchemy.dialects.postgresql import insert
+    scope = await store.new_scope()
+    workflow_id, task_ids = uuid4(), []
+    async with store.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+        snapshot.status = getattr(models.SnapshotStatus, status)
+        await db.execute(insert(models.CopyWorkQueue).values(key='q', scope='TENANT', tenant_id=store.tenant,
+            lane='micro', weight=1, virtual_finish=0).on_conflict_do_nothing())
+        db.add(models.CopyWorkflow(id=workflow_id, tenant_id=store.tenant, resource_id=store.resource,
+            job_id=snapshot.job_id, target_snapshot_id=snapshot.id, leaf_key='snapshot:' + str(snapshot.id),
+            state=state, capture_attempt=1, parent_settle_pending=settle_pending,
+            completed_at=func.now() - timedelta(days=age_days)))
+        await db.flush()
+        # An abandoned earlier attempt's task never decides the workflow's outcome.
+        for attempt, task_state in [(0, 'FAILED')] + [(1, value) for value in tasks]:
+            task_ids.append(uuid4())
+            db.add(models.CopyWorkTask(id=task_ids[-1], workflow_id=workflow_id, tenant_id=store.tenant,
+                resource_id=store.resource, queue_key='q', resource_queue_key='q', tenant_queue_key='q',
+                idempotency_key=uuid4().hex, kind='CHAT_CARRY', capture_attempt=attempt, lane='micro', state=task_state))
+    return SimpleNamespace(workflow_id=workflow_id, snapshot_id=scope.snapshot_id, task_ids=task_ids)
+
+
+async def test_prune_deletes_only_clean_settled_copy_history(store):
+    """copy_workflows / copy_work_tasks were never deleted (settlement drops only items and inputs):
+    ~657M rows at 10 years. A clean settled workflow never decides COPY_SOURCE_ELIGIBLE again."""
+    from datetime import timedelta
+    from sqlalchemy import func, text
+    from shared.copy_executor import COPY_SOURCE_ELIGIBLE
+    clean = await copy_history(store)
+    kept = [await copy_history(store, tasks=('COMPLETED', 'FAILED')),
+            await copy_history(store, 'FAILED'), await copy_history(store, 'PARTIAL'),
+            await copy_history(store, 'CANCELLED'), await copy_history(store, settle_pending=True),
+            await copy_history(store, 'DRAINING'), await copy_history(store, age_days=1),
+            await copy_history(store, status='IN_PROGRESS')]
+    target = (await store.new_scope()).snapshot_id
+    capture = uuid4()
+    async with store.factory.begin() as db:
+        db.add(models.ArchiveItemWork(snapshot_id=clean.snapshot_id, capture_generation=capture, scope_key='k',
+            scope_generation=1, external_id='e', location='l', folder_id='f', page_ordinal=0,
+            copy_task_id=clean.task_ids[-1]))
+        # Leftovers settlement would normally have removed still go with the workflow.
+        db.add(models.CopyWorkItem(task_id=clean.task_ids[-1], ordinal=1, payload={}))
+        db.add(models.ChatPresentationDraft(snapshot_id=clean.snapshot_id, workflow_id=clean.workflow_id,
+            capture_attempt=1, chat_id='c', folder_path='chats/c', quality=1, provenance='p'))
+    snapshots = [clean.snapshot_id] + [k.snapshot_id for k in kept]
+
+    async def eligible():
+        async with store.factory() as db:
+            return set((await db.scalars(text('SELECT s.id FROM snapshots s WHERE s.id=ANY(CAST(:ids AS uuid[])) AND '
+                + COPY_SOURCE_ELIGIBLE), {'ids': [str(s) for s in snapshots], 'tsid': target})).all())
+
+    before = await eligible()
+    assert clean.snapshot_id in before
+    assert await api().prune_settled_copies(store.factory, days=14) == 1
+    assert await eligible() == before
+    async with store.factory() as db:
+        workflows = set((await db.scalars(select(models.CopyWorkflow.id))).all())
+        tasks = set((await db.scalars(select(models.CopyWorkTask.workflow_id))).all())
+        archived = await db.scalar(select(models.ArchiveItemWork.copy_task_id))
+        leftovers = [await db.scalar(select(func.count()).select_from(model))
+                     for model in (models.CopyWorkItem, models.ChatPresentationDraft)]
+    assert workflows == tasks == {k.workflow_id for k in kept}
+    assert (archived, leftovers) == (None, [0, 0])
+    assert await api().prune_settled_copies(store.factory, days=14) == 0
+
+
+async def test_copy_prune_respects_its_batch(store):
+    for _ in range(3):
+        await copy_history(store)
+    assert [await api().prune_settled_copies(store.factory, days=14, batch=2) for _ in range(3)] == [2, 1, 0]
+
+
+async def test_copy_prune_skips_a_snapshot_being_deleted_instead_of_waiting(store):
+    """Retention's snapshot delete reaches the workflow and, directly, the archive rows its tasks
+    SET NULL: waiting on either while holding other rows could deadlock it."""
+    import asyncio
+    from sqlalchemy import text
+    deleting, other = await copy_history(store), await copy_history(store)
+    async with store.engine.connect() as retention:
+        await retention.begin()
+        await retention.execute(text('DELETE FROM snapshots WHERE id=:s'), {'s': deleting.snapshot_id})
+        assert await asyncio.wait_for(api().prune_settled_copies(store.factory, days=14), 10) == 1
+        await retention.commit()
+    async with store.factory() as db:
+        assert not (await db.scalars(select(models.CopyWorkflow.id))).all()
+
+
+async def test_resume_of_a_settled_leaf_with_a_failed_copy_is_partial(store, monkeypatch):
+    """The terminal branch called it COMPLETED whatever its tasks did, unlike finish_resume: such a
+    workflow can never be pruned yet sat on the prune's COMPLETED walk forever."""
+    module=api();monkeypatch.setattr(module,'_COPY_GUARDS_ACTIVE',False);monkeypatch.setenv('COPY_WORK_ENABLED','true')
+    monkeypatch.setattr(module,'async_session_factory',store.factory)
+    scope=await store.new_scope()
+    with module.copy_collection(scope.snapshot_id):
+        delegated=await module.defer_current_copy('CHAT_CARRY',{'target_snapshot_id':str(scope.snapshot_id)})
+        await module.seal_current_copy({'resume_kind':'user_content','result':{'item_count':0}})
+    async with store.factory.begin() as db:
+        await db.execute(update(models.CopyWorkTask).where(models.CopyWorkTask.id==delegated.task_id).values(state='FAILED'))
+        await db.execute(update(models.Snapshot).where(models.Snapshot.id==scope.snapshot_id).values(status=models.SnapshotStatus.COMPLETED))
+    assert await module.begin_resume(store.factory,delegated.workflow_id,uuid4()) is None
+    async with store.factory() as db:
+        assert (await db.get(models.CopyWorkflow,delegated.workflow_id)).state=='PARTIAL'

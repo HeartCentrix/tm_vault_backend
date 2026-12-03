@@ -651,3 +651,94 @@ async def test_jobs_for_one_resource_reuse_its_resource_queue(store):
         rows = await db.scalar(select(func.count()).select_from(models.ProviderWorkQueue)
             .where(models.ProviderWorkQueue.scope == 'RESOURCE'))
     assert (len(keys), rows) == (1, 1)
+
+
+async def finished(store, state='COMPLETED', *, settle=True, units=3, age_days=15):
+    """One receipt, run to `state` with `units` chat units, settled and aged by `age_days`."""
+    receipt = await enqueue(store)
+    owner = await claim(store)
+    assert owner.work_id == receipt.work_id
+    async with store.factory.begin() as db:
+        for index in range(units):
+            await work.record_unit_checkpoint(db, owner, unit_key=f'chat:{index}', kind='chat',
+                state='FAILED' if state != 'COMPLETED' and index == 0 else 'COMPLETED')
+        if state == 'CANCELLED':
+            await work.cancel_provider_work(db, snapshot_id=owner.snapshot_id)
+        else:
+            await work.finish_work(db, owner, state=state)
+    async with store.factory.begin() as db:
+        (await db.get(models.Snapshot, owner.snapshot_id)).status = models.SnapshotStatus.COMPLETED
+        (await db.get(models.Job, owner.job_id)).status = models.JobStatus.COMPLETED
+        await db.flush()
+        if settle and state != 'CANCELLED':
+            assert await work.finish_parent_settlement(db, owner.work_id)
+        old = func.now() - timedelta(days=age_days)
+        await db.execute(update(models.ProviderWork).where(models.ProviderWork.id == owner.work_id)
+            .values(next_eligible_at=old, completed_at=old))
+    return owner
+
+
+async def surviving(store, receipts):
+    async with store.factory() as db:
+        rows = set((await db.scalars(select(models.ProviderWork.id).where(
+            models.ProviderWork.id.in_([r.work_id for r in receipts])))).all())
+        units = dict((await db.execute(select(models.ProviderWorkUnit.work_id, func.count())
+            .group_by(models.ProviderWorkUnit.work_id))).all())
+    return {r.work_id for r in receipts} - rows, units
+
+
+async def test_prune_deletes_only_old_settled_completed_receipts(store):
+    """provider_work rows and their units (one per chat per run) were only ever removed with their
+    snapshot: 10 years of every user's chats is billions of unit rows nothing reads again."""
+    from shared.provider_observability import provider_work_summaries
+    old = await finished(store)
+    recent = await finished(store, age_days=1)
+    unsettled = await finished(store, settle=False)
+    failed, partial, cancelled = [await finished(store, state) for state in ('FAILED', 'PARTIAL', 'CANCELLED')]
+    reopened = await finished(store)
+    async with store.factory.begin() as db:
+        await db.execute(update(models.Snapshot).where(models.Snapshot.id == reopened.snapshot_id)
+            .values(status=models.SnapshotStatus.IN_PROGRESS))
+    waiting = await enqueue(store)
+    resuming = await claim(store)
+    queued = await enqueue(store)
+    async with store.factory.begin() as db:
+        await db.execute(update(models.ProviderWork).where(models.ProviderWork.id.in_(
+            [resuming.work_id, queued.work_id])).values(next_eligible_at=func.now() - timedelta(days=15)))
+    everything = [old, recent, unsettled, failed, partial, cancelled, reopened, waiting, queued]
+
+    assert await work.prune_settled_work(store.factory, days=14) == 1
+    gone, units = await surviving(store, everything)
+    assert gone == {old.work_id}
+    assert old.work_id not in units
+    assert [units[r.work_id] for r in (recent, unsettled, failed, partial, cancelled, reopened)] == [3] * 6
+    assert await work.prune_settled_work(store.factory, days=14) == 0
+    async with store.factory() as db:
+        summaries = await provider_work_summaries(db, job_ids=[old.job_id, failed.job_id])
+    assert set(summaries) == {str(failed.job_id)}
+    assert summaries[str(failed.job_id)]['state'] == 'INCOMPLETE'
+
+
+async def test_prune_respects_its_batch_and_deadline(store):
+    receipts = [await finished(store) for _ in range(5)]
+    assert await work.prune_settled_work(store.factory, days=14, batch=2) == 2
+    gone, units = await surviving(store, receipts)
+    assert len(gone) == 2 and sorted(units.values()) == [3, 3, 3]
+    # A spent deadline stops the unit batches; a receipt is never deleted with units left to cascade.
+    import time
+    assert await work.prune_settled_work(store.factory, days=14, deadline=time.monotonic()) == 0
+    assert (await surviving(store, receipts))[0] == gone
+    assert await work.prune_settled_work(store.factory, days=14, batch=2) == 2
+
+
+async def test_prune_skips_a_snapshot_being_deleted_instead_of_waiting(store):
+    """Retention's batch delete cascades snapshot -> provider_work -> units. Waiting on those rows
+    while holding others could deadlock it; the prune leaves them to the cascade."""
+    import asyncio
+    deleting, other = await finished(store), await finished(store)
+    async with store.engine.connect() as retention:
+        await retention.begin()
+        await retention.execute(text('DELETE FROM snapshots WHERE id=:s'), {'s': deleting.snapshot_id})
+        assert await asyncio.wait_for(work.prune_settled_work(store.factory, days=14), 10) == 1
+        await retention.commit()
+    assert (await surviving(store, [deleting, other]))[0] == {deleting.work_id, other.work_id}

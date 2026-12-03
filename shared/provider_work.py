@@ -8,8 +8,9 @@ import hashlib
 import json
 import math
 import os
+import time
 from uuid import UUID, uuid4
-from sqlalchemy import case, delete, exists, func, select, update
+from sqlalchemy import case, delete, exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -672,3 +673,49 @@ async def cancel_provider_work(session, *, snapshot_id=None, partition_id=None, 
         await session.execute(update(ProviderWorkUnit).where(ProviderWorkUnit.work_id == row.id,
             ProviderWorkUnit.state.in_(('PENDING', 'RUNNING'))).values(state='CANCELLED'))
     return len(rows)
+
+
+# A settled COMPLETED receipt idle for :days on a terminal snapshot. No reader needs it again
+# (Activity renders COMPLETE and no summary alike) and nothing reopens it (ensure_work needs an
+# IN_PROGRESS snapshot). now(), not clock_timestamp(): ix_provider_work_due serves the range. The
+# snapshot is a per-row lookup, so no plan hash-joins all of snapshots. Legacy rows without
+# completed_at are kept.
+_PRUNABLE = ("w.state='COMPLETED' AND NOT w.parent_settle_pending"
+    " AND w.next_eligible_at < now()-make_interval(days=>:days) AND w.completed_at < now()-make_interval(days=>:days)"
+    " AND (SELECT s.status FROM snapshots s WHERE s.id=w.snapshot_id)<>'IN_PROGRESS'")
+
+
+async def prune_settled_work(factory, *, days, batch=5000, deadline=None):
+    """Delete up to `batch` settled COMPLETED receipts (and their units) idle for `days`.
+
+    Units are reached only through their receipt, and every cascade (snapshot, job, resource,
+    retention's batches) deletes the receipt first: locking receipts with SKIP LOCKED is enough to
+    never wait on, or deadlock with, one. ponytail: FAILED/PARTIAL/CANCELLED receipts keep their
+    units (Activity INCOMPLETE and the OneDrive rescue's per-snapshot flip read them), so what
+    remains grows with the failure rate; not measured on Railway. Upgrade: roll INCOMPLETE up
+    into job.result, then prune those too."""
+    params = {'days': days, 'batch': batch}
+    async with factory() as db:
+        ids = [str(i) for i in (await db.scalars(text('SELECT w.id FROM provider_work w WHERE ' + _PRUNABLE
+            + ' ORDER BY w.next_eligible_at LIMIT :batch'), params)).all()]
+    if not ids:
+        return 0
+    params['ids'] = ids
+    # Units first, in bounded statements: one chat user's receipt can hold thousands. OFFSET 0
+    # keeps the per-receipt index probe; a join may seq-scan every kept failure's units.
+    while deadline is None or time.monotonic() < deadline:
+        async with factory.begin() as db:
+            deleted = (await db.execute(text(
+                'DELETE FROM provider_work_units WHERE id = ANY(ARRAY(SELECT u.id FROM provider_work w'
+                ' CROSS JOIN LATERAL (SELECT id FROM provider_work_units WHERE work_id=w.id OFFSET 0) u'
+                ' WHERE w.id = ANY(CAST(:ids AS uuid[])) AND ' + _PRUNABLE
+                + ' LIMIT :batch FOR KEY SHARE OF w SKIP LOCKED))'), params)).rowcount
+        if deleted < batch:
+            break
+    # Only receipts with no unit left: the cascade never deletes an unbounded remainder.
+    async with factory.begin() as db:
+        return (await db.execute(text(
+            'DELETE FROM provider_work WHERE id = ANY(ARRAY(SELECT w.id FROM provider_work w'
+            ' WHERE w.id = ANY(CAST(:ids AS uuid[])) AND ' + _PRUNABLE
+            + ' AND NOT EXISTS (SELECT 1 FROM provider_work_units u WHERE u.work_id=w.id)'
+            ' FOR UPDATE SKIP LOCKED))'), params)).rowcount
