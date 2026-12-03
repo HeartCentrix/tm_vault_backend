@@ -22,7 +22,9 @@ deleted on the other side, or each chat of each run, scanned the whole table:
   catalogue GC looks attempts up by it;
 * snapshot_chat_inventories.capture_attempt_id: catalogue GC deletes attempts;
 * chat_capture_attempts (tenant_id, chat_id, created_at): shared-capture donor and incremental
-  reuse lookups, per chat per run.
+  reuse lookups, per chat per run;
+* copy_work_tasks (resource_queue_key) live tasks: every seal asks whether the resource's copy
+  queue is live while holding the global copy lock; ix_copy_task_ready read every live task.
 
 Built CONCURRENTLY outside a transaction (0031 pattern): no write lock. A failed concurrent build
 leaves an INVALID index, which IF NOT EXISTS would keep: the upgrade refuses until it is dropped.
@@ -52,6 +54,7 @@ INDEXES = {
     "ix_chat_capture_attempts_chat": "chat_capture_attempts (tenant_id, chat_id, created_at)",
     "ix_chat_capture_attempts_staged_inventory": "chat_capture_attempts (staged_inventory_id)",
     "ix_snapshot_chat_inventories_attempt": "snapshot_chat_inventories (capture_attempt_id)",
+    "ix_copy_task_resource_live": "copy_work_tasks (resource_queue_key) WHERE state IN ('READY','RUNNING')",
 }
 
 

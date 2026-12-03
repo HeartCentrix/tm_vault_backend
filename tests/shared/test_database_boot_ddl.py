@@ -209,5 +209,7 @@ def test_boot_ddl_creates_the_history_lookup_and_foreign_key_indexes(monkeypatch
                   "ix_archive_item_copy_task ON archive_item_work (copy_task_id) WHERE copy_task_id IS NOT NULL",
                   "ix_chat_capture_attempts_chat ON chat_capture_attempts (tenant_id, chat_id, created_at)",
                   "ix_chat_capture_attempts_staged_inventory ON chat_capture_attempts (staged_inventory_id)",
-                  "ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id)"):
+                  "ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id)",
+                  "ix_copy_task_resource_live ON copy_work_tasks (resource_queue_key) "
+                  "WHERE state IN ('READY','RUNNING')"):
         assert any("CREATE INDEX IF NOT EXISTS " + index in s for s in statements), index

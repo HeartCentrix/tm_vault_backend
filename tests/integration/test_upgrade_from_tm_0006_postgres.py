@@ -101,13 +101,13 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
                 "ARRAY[to_regclass('ix_snapshots_resource_prior'), to_regclass('ix_snapshots_resource_full'), "
                 "to_regclass('ix_archive_item_receipt'), to_regclass('ix_archive_item_copy_task'), "
                 "to_regclass('ix_chat_capture_attempts_chat'), to_regclass('ix_chat_capture_attempts_staged_inventory'), "
-                "to_regclass('ix_snapshot_chat_inventories_attempt')])"))).all()
+                "to_regclass('ix_snapshot_chat_inventories_attempt'), to_regclass('ix_copy_task_resource_live')])"))).all()
         assert (valid, "ix_snapshots_resource_created" in plan, "Seq Scan on snapshots" in plan) == (
             True, True, False), plan
         assert sorted(history) == [(name, True) for name in sorted((
             "ix_snapshots_resource_prior", "ix_snapshots_resource_full", "ix_archive_item_receipt",
             "ix_archive_item_copy_task", "ix_chat_capture_attempts_chat", "ix_chat_capture_attempts_staged_inventory",
-            "ix_snapshot_chat_inventories_attempt"))]
+            "ix_snapshot_chat_inventories_attempt", "ix_copy_task_resource_live"))]
     finally:
         await engine.dispose()
         async with admin.connect() as conn:

@@ -1952,6 +1952,10 @@ class CopyWorkTask(Base):
         Index('ix_copy_task_ready', 'state', 'ready_at', 'resource_queue_key'),
         Index('ix_copy_task_workflow_state', 'workflow_id', 'state'),
         Index('ix_copy_task_expired', 'state', 'lease_expires_at'),
+        # Is this resource queue live? Asked by every seal's align under the global copy lock;
+        # ix_copy_task_ready reads every live task to answer it (0034).
+        Index('ix_copy_task_resource_live', 'resource_queue_key',
+              postgresql_where=sql_text("state IN ('READY','RUNNING')")),
         CheckConstraint("state IN ('READY','RUNNING','COMPLETED','FAILED','CANCELLED')", name='ck_copy_task_state'),
         CheckConstraint("lane IN ('micro','giant') AND checkpoint >= 0 AND generation >= 0 AND row_count >= 0 AND bytes_count >= 0", name='ck_copy_task_counts'),
     )

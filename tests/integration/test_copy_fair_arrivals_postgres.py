@@ -244,3 +244,84 @@ async def test_align_reads_no_backlog_for_queues_already_active(store):
     big = await buffers()
     for scope in ('TENANT', 'POLICY'):
         assert big[scope] <= small[scope] + 10, (scope, small, big)
+
+
+async def _spread_backlog(store, task, rows):
+    """``rows`` more leaves like ``task``'s, each on its own new resource queue under the same
+    policy (clocks 1..rows): a busy policy with one live leaf per resource."""
+    from sqlalchemy import text
+    salt = uuid4().hex
+    queue = "md5(:salt || 'a' || n) || md5(:salt || 'b' || n)"
+    async with store.engine.begin() as conn:
+        await conn.execute(text(f"""
+            INSERT INTO copy_work_queues (key, scope, parent_key, tenant_id, sla_policy_id, resource_id,
+                                          lane, weight, virtual_finish)
+            SELECT {queue}, 'RESOURCE', q0.parent_key, q0.tenant_id, q0.sla_policy_id, gen_random_uuid(),
+                   q0.lane, 1, n
+              FROM generate_series(1, :rows) n, copy_work_queues q0 WHERE q0.key = :key"""),
+            {'rows': rows, 'key': task.resource_queue_key, 'salt': salt})
+    flows = [c.name for c in models.CopyWorkflow.__table__.columns if c.name not in ('id', 'leaf_key')]
+    tasks = [c.name for c in models.CopyWorkTask.__table__.columns
+             if c.name not in ('id', 'workflow_id', 'idempotency_key', 'resource_queue_key')]
+    async with store.engine.begin() as conn:
+        await conn.execute(text(f"""
+            WITH g AS (SELECT gen_random_uuid() AS wf, gen_random_uuid() AS id, md5(random()::text || n) AS k,
+                              {queue} AS q
+                         FROM generate_series(1, :rows) n),
+                 w AS (INSERT INTO copy_workflows (id, leaf_key, {', '.join(flows)})
+                       SELECT g.wf, g.k, {', '.join('w0.' + c for c in flows)}
+                         FROM g, copy_workflows w0 WHERE w0.id = :wf)
+            INSERT INTO copy_work_tasks (id, workflow_id, idempotency_key, resource_queue_key, {', '.join(tasks)})
+            SELECT g.id, g.wf, g.k, g.q, {', '.join('t0.' + c for c in tasks)}
+              FROM g, copy_work_tasks t0 WHERE t0.id = :id"""),
+            {'rows': rows, 'id': task.id, 'wf': task.workflow_id, 'salt': salt})
+        await conn.execute(text('ANALYZE copy_work_queues, copy_workflows, copy_work_tasks'))
+
+
+async def test_align_of_a_new_resource_reads_no_backlog(store):
+    """TM scale E[4] (review): a resource is idle between runs, so nearly every seal aligns a
+    RESOURCE queue that is not active. Its start point must not scan the policy's live backlog
+    under the global copy lock: every scope reads the same buffers at 1k and 10k backlog spread
+    one leaf per resource."""
+    import json
+    own = await request(store, 'RESOURCE')
+    await activate(store, own)
+    leaf = await request(store, 'RESOURCE')
+
+    async def buffers():
+        out = {}
+        for scope, (statement, parameters) in (await _align_statements(store, leaf)).items():
+            async with store.engine.connect() as conn:
+                plan = (await conn.exec_driver_sql('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + statement,
+                                                   parameters)).scalar()
+            node = (json.loads(plan) if isinstance(plan, str) else plan)[0]['Plan']
+            out[scope] = node['Shared Hit Blocks'] + node['Shared Read Blocks']
+        return out
+    await _spread_backlog(store, own, 1000)
+    small = await buffers()
+    await _spread_backlog(store, own, 9000)
+    big = await buffers()
+    for scope in ('TENANT', 'POLICY', 'RESOURCE'):
+        assert big[scope] <= small[scope] + 10, (scope, small, big)
+
+
+async def test_new_resource_enters_at_its_policy_siblings_latest_turn(store):
+    """A RESOURCE queue (weight 1) that is not active enters at the latest clock of its policy's
+    resource queues (an idle one's included) and is never lowered; an already active resource
+    queue keeps its clock."""
+    early, late, idle = [await request(store, 'RESOURCE') for _ in range(3)]
+    for task, value in ((early, 5), (late, 9), (idle, 12)):
+        await activate(store, task)
+        await score(store, task, 'RESOURCE', value)
+    async with store.factory.begin() as session:
+        (await session.get(models.CopyWorkTask, idle.id)).state = 'COMPLETED'
+    arrival = await request(store, 'RESOURCE')
+    await activate(store, arrival)
+    assert await score(store, arrival, 'RESOURCE') == 12
+    ahead = await request(store, 'RESOURCE')
+    await score(store, ahead, 'RESOURCE', 40)
+    await activate(store, ahead)
+    assert await score(store, ahead, 'RESOURCE') == 40
+    again = await request(store, 'RESOURCE', identity=early.resource_id)
+    await activate(store, again)
+    assert await score(store, again, 'RESOURCE') == 5

@@ -1880,6 +1880,8 @@ async def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_chat ON chat_capture_attempts (tenant_id, chat_id, created_at);",
         "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_staged_inventory ON chat_capture_attempts (staged_inventory_id);",
         "CREATE INDEX IF NOT EXISTS ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id);",
+        "CREATE INDEX IF NOT EXISTS ix_copy_task_resource_live ON copy_work_tasks (resource_queue_key) "
+        "WHERE state IN ('READY','RUNNING');",
         "CREATE INDEX IF NOT EXISTS ix_worker_heartbeats_last_seen "
         "ON worker_heartbeats (last_seen_at);",
         "CREATE INDEX IF NOT EXISTS ix_work_dead_letter_kind_created "

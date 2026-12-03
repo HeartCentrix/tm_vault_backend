@@ -8,7 +8,7 @@ import hashlib
 import json
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, exists, func, select
+from sqlalchemy import case, exists, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased
 from sqlalchemy.dialects.postgresql import insert
@@ -277,7 +277,8 @@ async def align_ready_workflow(session, workflow_id) -> None:
     backlog = select(CopyWorkTask.id).join(CopyWorkflow, CopyWorkflow.id == CopyWorkTask.workflow_id).where(
         CopyWorkflow.state == 'WAITING', CopyWorkflow.id != workflow.id,
         CopyWorkTask.capture_attempt == CopyWorkflow.capture_attempt,
-        CopyWorkTask.state.in_(('READY', 'RUNNING')))
+        # Literal, so even a generic plan can use ix_copy_task_resource_live's predicate.
+        text("copy_work_tasks.state IN ('READY','RUNNING')"))
     for scope, column in (('TENANT', CopyWorkTask.tenant_queue_key),
                           ('POLICY', CopyWorkTask.queue_key), ('RESOURCE', CopyWorkTask.resource_queue_key)):
         siblings = aliased(CopyWorkQueue)
@@ -290,18 +291,30 @@ async def align_ready_workflow(session, workflow_id) -> None:
         keys = select(column).where(CopyWorkTask.workflow_id == workflow.id,
             CopyWorkTask.capture_attempt == workflow.capture_attempt, CopyWorkTask.state.in_(('READY', 'RUNNING')))
         active = exists(backlog.where(column == CopyWorkQueue.key)).correlate(CopyWorkQueue)
-        # The siblings' minimum is read only for a queue that is not already active, the one case
-        # that uses it: TENANT/POLICY queues of a busy tenant never scan the backlog under the lock.
-        # ponytail: an idle queue's minimum is still O(live backlog) under the global lock (RESOURCE
-        # scope: every new resource); a per-parent virtual clock advanced by claim makes it O(1),
-        # but changes the fair-queue rule. Do it when lock-busy time matters (~25-35x TM).
-        rows = await session.execute(select(CopyWorkQueue, active, case((~active, minimum)))
+        quantum = 1
+        if scope == 'RESOURCE':
+            # Resources are idle between runs, so nearly every seal enters one here, and the active
+            # siblings' minimum is O(live backlog) under the global lock. Enter at the latest clock
+            # of the policy's resource queues instead: one ix_copy_queue_parent_finish probe
+            # (provider_work's floor). Weight is always 1, so that is the back of the current round
+            # rather than just behind its earliest queue; waiting queues only move toward it, so
+            # none starves. No extra quantum, or each arrival would queue a turn behind the last.
+            floor = select(func.max(siblings.virtual_finish)).where(
+                siblings.parent_key == CopyWorkQueue.parent_key).correlate(CopyWorkQueue).scalar_subquery()
+            quantum = 0
+        else:
+            # The minimum is read only for a tenant/policy that is not already active, i.e. once
+            # per idle -> busy transition, not per seal.
+            # ponytail: that transition still reads the other tenants'/policies' live backlog;
+            # use the RESOURCE floor here too if it shows up under the lock.
+            floor = case((~active, minimum))
+        rows = await session.execute(select(CopyWorkQueue, active, floor)
             .where(CopyWorkQueue.scope == scope, CopyWorkQueue.key.in_(keys)))
-        for queue, already_active, sibling_min in rows:
-            if not already_active and sibling_min is not None:
+        for queue, already_active, sibling_floor in rows:
+            if not already_active and sibling_floor is not None:
                 # A full positive quantum also prevents smaller-key new queues
                 # from repeatedly winning equal-clock or epsilon-only ties.
-                queue.virtual_finish = max(queue.virtual_finish, sibling_min + 1 / queue.weight)
+                queue.virtual_finish = max(queue.virtual_finish, sibling_floor + quantum / queue.weight)
     await session.flush()
 
 
