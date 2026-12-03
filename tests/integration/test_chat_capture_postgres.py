@@ -740,7 +740,8 @@ async def test_completed_download_context_closes_before_immutable_upload(store, 
     assert result.outcome == 'complete' and len(adapters.storage.uploads)==2
 
 
-async def test_local_slot_wait_preserves_staged_chat_and_same_capture(store, adapters, redis_client):
+async def test_local_slot_wait_preserves_staged_chat_and_same_capture(store, adapters, redis_client, monkeypatch):
+    from shared import provider_runtime
     from shared.provider_admission import ScopedProviderAdmission, AdmissionLimits, ProviderRequestContext
     limiter = ScopedProviderAdmission(redis_client, limits=AdmissionLimits(tenant_concurrency=1), namespace=uuid4().hex)
     context = ProviderRequestContext('tenant', 'app', 'teams', 'chat')
@@ -759,12 +760,24 @@ async def test_local_slot_wait_preserves_staged_chat_and_same_capture(store, ada
             async with limiter.admit(context, wait_budget=0):
                 pass
     adapters.source.iter_message_pages = pages
+    slot_wait, wait_for_slot = asyncio.Event(), provider_runtime.wait_provider_concurrency
+    async def watched(error, **kwargs):
+        slot_wait.set()   # the capture was refused the held slot and now waits for it
+        return await wait_for_slot(error, **kwargs)
+    monkeypatch.setattr(provider_runtime, 'wait_provider_concurrency', watched)
     holder = asyncio.create_task(hold())
     await occupied.wait()
     capture = asyncio.create_task(run_capture(store, adapters))
     try:
         await asyncio.wait_for(waiting.wait(), 3)
-        await asyncio.sleep(.05)
+        await asyncio.wait_for(slot_wait.wait(), 3)
+        async def staged():   # the page's row is written beside the page walk, not before it
+            while True:
+                async with store.factory() as session:
+                    if await session.scalar(select(func.count()).select_from(SnapshotItem)):
+                        return
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(staged(), 3)
         assert not capture.done()
         async with store.factory() as session:
             assert await session.scalar(select(func.count()).select_from(ChatCaptureAttempt)) == 1
