@@ -470,3 +470,31 @@ async def test_changed_chat_due_for_its_full_check_reads_one_slice_not_every_pag
     assert "m100" not in await message_ids(store, second.snapshot_id)
     assert (await provenance(store, second.snapshot_id))["reconcile_cursor"]
     assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)
+
+
+async def test_changed_only_without_a_due_sweep_never_loads_the_prior_rows(store, source_adapter, big_chat, caplog, monkeypatch):
+    """Only the sweep's link compares with the prior rows: a plain changed chat (TM's biggest ~37k rows,
+    8 in parallel) must not load and hold its whole inventory every run."""
+    from shared import chat_capture
+    source, feed, latest = big_chat
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+    now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=1)
+    edited = msg(40, body="message 40 edited", modified=now)
+    source.messages["chat-alpha"][40] = edited
+    feed.queue.append([edited])
+    latest["at"] = now
+    loads, real = [], chat_capture._prior_rows
+
+    async def spy(*args, **kwargs):
+        loads.append(kwargs)
+        return await real(*args, **kwargs)
+    monkeypatch.setattr(chat_capture, "_prior_rows", spy)
+    caplog.set_level("INFO")
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert "chat_changed_only_capture chat=chat-alpha changed=1 deleted=0" in caplog.text
+    assert loads == []
+    await settle(store, second.snapshot_id)
+    assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)

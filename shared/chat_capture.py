@@ -1415,7 +1415,7 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     else:
         result, reason, reused = await _rebuild(scope=scope, source=source, storage=storage,
             session_factory=session_factory, version=version, attempt=attempt, inventory=inventory,
-            prior=await _prior_rows(session_factory, inventory.id), records=records, removed=set(),
+            prior=(), records=records, removed=set(),   # prior is read only to link (the sweep)
             provenance={"changed_only_from_attempt": str(attempt.id), "changed_messages": len(newest),
                         "source_observed_at": checked_at.isoformat(), "full_observed_at": full.isoformat()},
             folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label=label)

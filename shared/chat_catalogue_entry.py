@@ -13,8 +13,8 @@ from uuid import UUID
 from sqlalchemy import Text, any_, bindparam, cast, func, or_, select, text
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
-from shared.chat_catalogue import (_ACTIVE, ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved,
-    compact_chat_overlay, drop_unresumed_captures)
+from shared.chat_catalogue import (_ACTIVE, RESUMABLE, ChatCatalogueConflict, ChatCatalogueIntegrityError,
+    ChatCatalogueWorkLeaseMoved, compact_chat_overlay, drop_unresumed_captures, resume_enabled)
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
@@ -175,8 +175,8 @@ _PROBE = "SELECT ii.inventory_id, " + _PROBE_SUMS.format(inventories="CAST(:inve
 
 # Per chat, not per row: each published chat's inventory counters (:t, the backup holding the rows), the
 # inventories that differ from the prior's (:pt) association, and the probed rows of captures still ACTIVE
-# (one that raised keeps its staged rows, exactly its staged entries; every other end deletes them: supersede,
-# suspend, discard, a FAILED publish, provider_work's owner-expired supersede). One statement, so the
+# or suspended and never resumed (CHAT_CAPTURE_RESUME keeps their rows) (one that raised keeps its staged
+# rows, exactly its staged entries; every other end deletes them: supersede, suspend without resume, discard, a FAILED publish, provider_work's owner-expired supersede). One statement, so the
 # associations and the stray rows are read from one database snapshot.
 _SETTLED = """
     WITH a AS (
@@ -191,7 +191,8 @@ _SETTLED = """
                      ON p.snapshot_id = CAST(:pt AS uuid) AND p.chat_id = a.chat_id
                   WHERE p.inventory_id IS DISTINCT FROM a.inventory_id), stray.*
       FROM (SELECT """ + _PROBE_SUMS.format(inventories="""ARRAY(SELECT staged_inventory_id FROM chat_capture_attempts
-                  WHERE snapshot_id = CAST(:t AS uuid) AND state = ANY(CAST(:active AS text[])))""") + ") stray"
+                  WHERE snapshot_id = CAST(:t AS uuid) AND (state = ANY(CAST(:active AS text[]))
+                        OR (state = 'SUPERSEDED' AND failure_reason = 'resumable')))""") + ") stray"
 
 
 async def _probe_inventories(session, snapshot_id, prior, inventory_ids):
@@ -700,17 +701,24 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 scope = chat_scope(cid)
                 async with session_factory() as session:
                     previous = await _published_chat(session, scope)
+                    # A suspended capture goes straight to its resume: every fast path begins a capture of
+                    # its own (dropping the kept rows) and may then reject, restarting the read at page 1.
+                    resuming = resume_enabled() and tuple((await session.execute(select(
+                        ChatCaptureAttempt.state, ChatCaptureAttempt.failure_reason).where(
+                        ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == cid)
+                        .order_by(ChatCaptureAttempt.generation.desc()).limit(1))).first() or ()) == ("SUPERSEDED", RESUMABLE)
+                fast = not full_backup and not resuming
                 if previous is None:
                     previous = await _refused_elsewhere(source, chats[cid], getattr(source, "home_tenant_id", None))
                 busy = False
-                if previous is None and shared_capture:
+                if previous is None and shared_capture and not resuming:
                     previous = await derive_shared_chat(scope=scope, session_factory=session_factory,
                         covers=covers_for(cid), folder_path=chat_folder(chats[cid], principal),
                         exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
                     busy = previous is SHARED_CAPTURE_BUSY
                     if busy:
                         previous = None
-                if previous is None and not full_backup:
+                if previous is None and fast:
                     # This member's own unchanged capture costs one request and no waiting.
                     previous = await reuse_unchanged_chat(scope=scope, graph_client=source,
                         session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
@@ -724,13 +732,13 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         defer_provider(ProviderDeferred(None, 15 if busy else 60, stage="shared_chat_wait"))
                 async with unit_scope(_chat_unit_key(cid), 'chat'):
                     result = previous
-                    if result is None and cid in changed_chats and not full_backup:
+                    if result is None and cid in changed_chats and fast:
                         # The feed's records of this chat replace only the messages they name.
                         result = await capture_changed_only(scope=scope, source=source,
                             records=feed_records.get(cid), since_snapshot_id=since_snapshot,
                             session_factory=session_factory, storage=storage, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
-                    elif result is None and not full_backup:
+                    elif result is None and fast:
                         # Its weekly full check is due: one bounded slice of it instead of every page.
                         result = await reconcile_unchanged_chat(scope=scope, source=source, storage=storage,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),

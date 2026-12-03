@@ -166,3 +166,14 @@ async def test_counters_fall_back_without_evidence_and_publish_backfills_them(st
     async with store.factory() as session:
         evidence = (await session.get(models.ChatInventory, result.inventory_id)).evidence
     assert result.reused and evidence["primary_item_count"] == 4 and evidence["unavailable_item_count"] == 1
+
+
+async def test_settlement_counts_an_unresumed_capture_as_stray(store, monkeypatch):
+    """CHAT_CAPTURE_RESUME: a suspended capture's kept rows are in the backup like a raised capture's."""
+    monkeypatch.setenv("CHAT_CAPTURE_RESUME", "true")
+    prior, current = await history(store, 3)
+    async with store.factory.begin() as session:
+        await session.execute(text("UPDATE chat_capture_attempts SET state = 'SUPERSEDED', failure_reason = 'resumable' "
+                                   "WHERE snapshot_id = :s AND chat_id = 'chat-stray'"), {"s": current.snapshot_id})
+    got, _, want = await settle(store, current.snapshot_id, prior.snapshot_id)
+    assert got == want
