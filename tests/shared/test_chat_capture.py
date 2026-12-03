@@ -328,3 +328,68 @@ async def test_capture_cancel_cleanup_has_bounded_wait(cancelled_capture, monkey
     assert state.cancelled.is_set()
     assert not state.committed
     assert state.rolled_back
+
+
+def test_weekly_full_check_is_spread_over_the_week_per_chat(monkeypatch):
+    """Every chat of a user aged from the same first capture, so all of them came due for the full
+    read in one run. Each chat now comes due at its own point in the week (a hash of its id: all
+    members of a chat agree), never later than a week after its last full check; a chat in the
+    middle of a sliced check is due every run."""
+    module = importlib.import_module("shared.chat_capture")
+    monkeypatch.delenv("CHAT_INCREMENTAL_RECONCILE_HOURS", raising=False)
+    full = datetime(2026, 11, 2, 9, 30, tzinfo=timezone.utc)
+    chats = [f"19:chat-{i}@thread.v2" for i in range(1000)]
+    due = lambda after, cursor=None: sum(module._reconcile_due(c, full, cursor, full + after) for c in chats) / len(chats)
+    assert due(timedelta(0)) == 0
+    assert 0.08 < due(timedelta(days=1)) < 0.22
+    assert due(timedelta(days=7)) == 1
+    assert due(timedelta(0), cursor=full) == 1
+    monkeypatch.setenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "0")
+    assert due(timedelta(0)) == 1
+
+
+@pytest.mark.parametrize("same", [3, 60])
+async def test_slice_cut_inside_one_second_never_drops_a_message(same):
+    """Slices cut by page, not by time: messages sharing the oldest listed second are left for the next
+    slice (whole-second windows), so a message is never classed removed for being past the page cut.
+    When one second holds more than a slice, the sweep makes no progress and the full read decides."""
+    module = importlib.import_module("shared.chat_capture")
+    base = datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc)
+    # m59.. share one second (different milliseconds) across the first page cut (the 50th newest is m60);
+    # the rest are 1 s apart.
+    when = {f"m{i}": base + (timedelta(seconds=59, milliseconds=i) if 59 <= i < 59 + same else timedelta(seconds=i))
+            for i in range(110)}
+    messages = [{"id": mid, "chatId": "chat", "createdDateTime": at.isoformat().replace("+00:00", "Z")}
+                for mid, at in when.items()]
+    prior = [SimpleNamespace(item_type="TEAMS_CHAT_MESSAGE", graph_id=m["id"], created=m["createdDateTime"])
+             for m in messages]
+    asked = []
+
+    async def message_slice(chat_id, before, *, max_pages):
+        rows = sorted((m for m in messages if before is None or when[m["id"]] < before),
+                      key=lambda m: when[m["id"]], reverse=True)
+        return rows[:50 * max_pages], len(rows) <= 50 * max_pages
+
+    async def get_message(chat_id, message_id):
+        asked.append(message_id)
+        return None                       # would drop it: no listed message may be asked for
+    source = SimpleNamespace(message_slice=message_slice, get_message=get_message)
+    seen, cursor = [], None
+    os.environ["CHAT_RECONCILE_SLICE_PAGES"] = "1"
+    try:
+        for _ in range(5):
+            sliced = await module._reconcile_slice(scope(), source, prior, cursor)
+            if isinstance(sliced, str):
+                break
+            records, removed, cursor = sliced
+            assert removed == set()
+            seen += [r["id"] for r in records]
+            if cursor is None:
+                break
+    finally:
+        os.environ.pop("CHAT_RECONCILE_SLICE_PAGES", None)
+    assert asked == []
+    if same == 3:
+        assert sorted(seen) == sorted(when) and len(seen) == len(set(seen))
+    else:
+        assert sliced == "slice_no_progress"

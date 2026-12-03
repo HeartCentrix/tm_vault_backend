@@ -328,6 +328,43 @@ async def test_message_paging_uses_direct_chat_route_and_top_50(source_factory):
     assert len([r for r in requests if r.url.host == "graph.microsoft.com"]) == 2
 
 
+async def test_message_slice_lists_at_most_n_pages_older_than_the_cursor(source_factory):
+    """The rolling full check reads one bounded slice per run: newest first, created before the
+    cursor (whole seconds; Graph documents createdDateTime lt with $orderby on it)."""
+    from datetime import datetime, timezone
+    make, requests, *_ = source_factory
+    url = "https://graph.microsoft.com/v1.0/chats/chat/messages"
+
+    def handler(request):
+        if "$skiptoken" not in request.url.params:
+            assert request.url.params["$orderby"] == "createdDateTime desc" and request.url.params["$top"] == "50"
+        page = int(request.url.params.get("$skiptoken", "0"))
+        return httpx.Response(200, json={"value": [{"id": f"m{page}"}], "@odata.nextLink": f"{url}?$skiptoken={page + 1}"}
+                              if page < 3 else {"value": [{"id": "m3"}]})
+
+    async with make(handler) as source:
+        listed, ended = await source.message_slice("chat", None, max_pages=2)
+        assert [m["id"] for m in listed] == ["m0", "m1"] and ended is False
+        listed, ended = await source.message_slice("chat", datetime(2026, 11, 2, 9, 30, 5, 123000, tzinfo=timezone.utc), max_pages=9)
+        assert [m["id"] for m in listed] == ["m0", "m1", "m2", "m3"] and ended is True
+    first = [r for r in requests if r.url.host == "graph.microsoft.com" and "$skiptoken" not in r.url.params]
+    assert "$filter" not in first[0].url.params
+    assert first[1].url.params["$filter"] == "createdDateTime lt 2026-11-02T09:30:05.000Z"
+
+
+async def test_get_message_is_none_only_when_graph_says_it_is_gone(source_factory, no_backoff):
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    answers = {"live": httpx.Response(200, json={"id": "live", "chatId": "chat"}),
+               "gone": httpx.Response(404, json={"error": {"code": "NotFound"}}),
+               "busy": httpx.Response(403, json={"error": {"code": "Forbidden"}})}
+    async with make(lambda request: answers[request.url.path.rsplit("/", 1)[-1]]) as source:
+        assert (await source.get_message("chat", "live"))["id"] == "live"
+        assert await source.get_message("chat", "gone") is None
+        with pytest.raises(ChatGraphError):
+            await source.get_message("chat", "busy")
+
+
 async def test_chat_and_hosted_collections_paginate(source_factory):
     make, *_ = source_factory
 

@@ -1253,15 +1253,16 @@ async def test_second_pass_does_not_retry_content_the_first_pass_found_unavailab
 
 
 async def test_daily_schedule_reuses_an_unchanged_chat_and_reconciles_weekly(store, adapters, monkeypatch):
-    """A once-a-day SLA finds the last full read ~24 h old; reuse must still apply. A full
-    re-read happens once the last full read is a week old."""
+    """A once-a-day SLA finds the last full read ~24 h old; reuse must still apply until the chat's
+    own point in the week (a hash of its id spreads a user's chats over the week). A full check is
+    due at the latest once the last full read is a week old."""
     monkeypatch.delenv("CHAT_INCREMENTAL_RECONCILE_HOURS", raising=False)
     adapters.source.messages = [message()]
     first_scope, _ = await run_capture(store, adapters)
     adapters.source.latest_change = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
-    async def age(days):  # every capture of the chat, including reused copies' provenance
-        when = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    async def age(hours):  # every capture of the chat, including reused copies' provenance
+        when = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         async with store.factory.begin() as session:
             for attempt in (await session.scalars(select(ChatCaptureAttempt).where(
                     ChatCaptureAttempt.chat_id == first_scope.chat_id))).all():
@@ -1271,10 +1272,12 @@ async def test_daily_schedule_reuses_an_unchanged_chat_and_reconciles_weekly(sto
                     {**e, "source_observed_at": when, "full_observed_at": when} if isinstance(e, dict) and "source_observed_at" in e else e
                     for e in attempt.evidence_history or []]
 
-    await age(2)
+    now = datetime.now(timezone.utc)
+    await age(next(h for h in range(48, -1, -1)       # up to two days, before the chat's weekly point
+                   if not adapters.capture._reconcile_due(first_scope.chat_id, now - timedelta(hours=h), None, now)))
     daily = replace(await store.new_scope(), chat_id=first_scope.chat_id)
     assert (await reuse(adapters, store, daily)).outcome == "complete"
-    await age(8)
+    await age(8 * 24)
     weekly = replace(await store.new_scope(), chat_id=first_scope.chat_id)
     assert await reuse(adapters, store, weekly) is None
 

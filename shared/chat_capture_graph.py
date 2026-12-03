@@ -334,6 +334,36 @@ class StrictChatGraphSource:
                 raise ChatGraphError("Graph message page changed collection scope")
             yield page
 
+    async def message_slice(self, chat_id: str, before, *, max_pages: int):
+        """(messages created before ``before`` (None: from the newest), newest first, at most ``max_pages``
+        pages of 50; True when the listing ended): one bounded slice of the rolling full check. Graph
+        documents createdDateTime lt together with $orderby on it; the cursor is whole seconds."""
+        params = {"$top": "50", "$orderby": "createdDateTime desc"}
+        if before is not None:
+            params["$filter"] = f"createdDateTime lt {before:%Y-%m-%dT%H:%M:%S.000Z}"
+        # ponytail: holds the slice's payloads (max_pages x 50 messages) until its window is known; lower
+        # CHAT_RECONCILE_SLICE_PAGES if memory gets tight, or stream the window into the rebuild page by page.
+        found, pages = [], 0
+        async for page in self._pages(f"/chats/{_component(chat_id)}/messages", params=params):
+            if len(page) > 50 or any(row.get("chatId", chat_id) != chat_id for row in page):
+                raise ChatGraphError("Graph message page changed collection scope")
+            found.extend(page)
+            pages += 1
+            if pages >= max_pages:
+                return found, False
+        return found, True
+
+    async def get_message(self, chat_id: str, message_id: str):
+        """The message, or None only when Graph answers 404 (it is gone)."""
+        try:
+            data = await self._json(f"{self._client.GRAPH_URL}/chats/{_component(chat_id)}/messages/{_component(message_id)}")
+        except ChatGraphError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        data.pop("@odata.context", None)    # a single entity carries it; listed messages do not
+        return data
+
     async def message_delta(self, delta_link: str | None, *, since=None):
         """One round of this principal's chat-message delta feed: ({chat id: that chat's records, the
         full chatMessage payloads, in feed order} for chats with a new, edited or deleted message,

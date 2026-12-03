@@ -488,7 +488,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     from shared.provider_runtime import (unit_scope, checkpoint_unit, check_provider_turn,
         ProviderTurnDeferred, current_execution, other_provider_work_waiting, yield_provider_turn)
     from shared.chat_capture import (capture_changed_only, capture_chat_inventory, derive_shared_chat,
-                                     reuse_unchanged_chat, SHARED_CAPTURE_BUSY)
+                                     reconcile_unchanged_chat, reuse_unchanged_chat, SHARED_CAPTURE_BUSY)
     from shared.provider_admission import ProviderDeferred
     from shared.provider_runtime import defer_provider
     from shared.chat_capture_graph import pinned_chat_source, effective_capture_scope_hash
@@ -654,6 +654,11 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         result = await capture_changed_only(scope=scope, source=source,
                             records=feed_records.get(cid), since_snapshot_id=since_snapshot,
                             session_factory=session_factory, storage=storage, folder_path=chat_folder(chats[cid], principal),
+                            exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                    elif result is None and not full_backup:
+                        # Its weekly full check is due: one bounded slice of it instead of every page.
+                        result = await reconcile_unchanged_chat(scope=scope, source=source, storage=storage,
+                            session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
                     if result is None:
                         result = await capture_chat_inventory(scope=scope, graph_client=source, storage=storage,
