@@ -1520,7 +1520,9 @@ async def list_resources_with_backups(
         # Archived rows (e.g. the 8,270 phantom TEAMS_CHANNEL resources
         # minted while _get() dropped the teams provisioning filter,
         # archived 2026-07-14) must not resurface in Recovery.
-        .where(Resource.status != ResourceStatus.ARCHIVED)
+        # Literal, so even a generic plan (asyncpg reuses prepared statements) can prove
+        # ix_resources_recovery_list's predicate; a bind parameter cannot.
+        .where(text("resources.status <> 'ARCHIVED'"))
         .where(Resource.parent_resource_id.is_(None))
         .where(Resource.type.notin_(_HIDDEN_RECOVERY_TYPES))
         .where(or_(own_backup, child_backup))
@@ -1704,7 +1706,9 @@ _READABLE_SNAPSHOT_STATES = (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL)
 def _real_restore_point():
     """SQL predicate: terminal-with-data, and not a concurrency placeholder."""
     return and_(
-        Snapshot.status.in_(_READABLE_SNAPSHOT_STATES),
+        # Literal _READABLE_SNAPSHOT_STATES, so even a generic plan can use
+        # ix_snapshots_restore_points' predicate; bind parameters cannot.
+        text("snapshots.status IN ('COMPLETED', 'PARTIAL')"),
         # json_extract_path_text is NULL-safe for absent keys and works on
         # both json and jsonb (extra_data is json); COALESCE keeps rows
         # that predate the flag. Compared as text so a non-boolean value

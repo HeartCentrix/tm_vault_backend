@@ -280,3 +280,40 @@ async def test_page_cost_is_independent_of_each_identitys_history_depth():
         plan = await _explain(engine, statements)
         after = plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]
         assert after <= before * 1.1, (before, after)
+
+
+async def test_partial_indexes_serve_the_page_under_a_generic_plan():
+    """asyncpg reuses prepared statements, and after five runs Postgres may switch to a generic plan,
+    where a bind parameter cannot prove a partial index's predicate. The predicates that select
+    ix_resources_recovery_list and ix_snapshots_restore_points must be literal SQL."""
+    async with _tenant() as (engine, factory, tenant, backend):
+        async with factory.begin() as db:
+            await db.execute(text(
+                "INSERT INTO resources (id, tenant_id, type, status, external_id, display_name) "
+                "SELECT gen_random_uuid(), :t, 'ENTRA_USER', 'ACTIVE', 'u' || g, 'user ' || lpad(g::text, 5, '0') "
+                "FROM generate_series(1, 200) g"), {"t": tenant})
+            await db.execute(text(_HISTORY), {"b": backend, "d0": 1, "d1": 5})
+
+        statements = []
+        capture = lambda conn, cur, stmt, params, ctx, many: statements.append((stmt, params))  # noqa: E731
+        event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            await _list(factory, tenant, size=10)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture)
+        *setup, (sql, params) = statements
+        async with engine.begin() as conn:
+            await conn.execute(text("ANALYZE resources"))
+            await conn.execute(text("ANALYZE snapshots"))
+            for stmt, stmt_params in setup:
+                await conn.exec_driver_sql(stmt, stmt_params or None)
+            await conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+            await conn.exec_driver_sql("PREPARE recovery_page AS " + sql)
+            # EXECUTE takes no bind parameters: pass each value as an untyped literal.
+            args = ", ".join("NULL" if v is None else "'" + str(getattr(v, "value", v)).replace("'", "''") + "'"
+                             for v in params)
+            plan = (await conn.exec_driver_sql(f"EXPLAIN (FORMAT JSON) EXECUTE recovery_page({args})")).scalar()
+            await conn.exec_driver_sql("DEALLOCATE recovery_page")
+        plan = (json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"]
+        used = {n.get("Index Name") for n in _plan_nodes(plan)}
+        assert {"ix_resources_recovery_list", "ix_snapshots_restore_points"} <= used, json.dumps(plan, indent=1)
