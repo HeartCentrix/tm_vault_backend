@@ -14099,24 +14099,12 @@ class BackupWorker:
                     "CHAT_HOSTED_CONTENT",
                 )
                 async with async_session_factory() as _count_sess:
-                    # An unchanged mailbox's reuse snapshot owns no rows; count
-                    # the full snapshot it names (shared.snapshot_reuse).
-                    # An overlay owns only what changed since its base (shared.snapshot_reuse).
-                    from shared.snapshot_reuse import items_scope, SnapshotNotFound
-                    try:
-                        _items_of = await items_scope(_count_sess, snapshot.id)
-                    except SnapshotNotFound:
-                        _items_of = SnapshotItem.snapshot_id == snapshot.id
-                    _row = (await _count_sess.execute(
-                        select(
-                            func.count(SnapshotItem.id).filter(
-                                ~SnapshotItem.item_type.in_(CHILD_ITEM_TYPES)
-                            ),
-                            func.coalesce(func.sum(SnapshotItem.content_size), 0),
-                        ).where(_items_of)
-                    )).one()
-                    persisted_count = int(_row[0] or 0)
-                    persisted_bytes = int(_row[1] or 0)
+                    # An unchanged mailbox's reuse snapshot owns no rows: it has the
+                    # totals of the full snapshot it names. An overlay owns only what
+                    # changed since its base (shared.snapshot_reuse).
+                    from shared.snapshot_reuse import inventory_totals
+                    persisted_count, persisted_bytes = await inventory_totals(
+                        _count_sess, snapshot.id, CHILD_ITEM_TYPES)
                 # fallback_total still uses len(att_items) because Phase-2
                 # fall-through att_items represent real per-attachment rows
                 # — but they're the same CHAT_ATTACHMENT / EMAIL_ATTACHMENT
@@ -16472,7 +16460,6 @@ class BackupWorker:
                 job_id=str(job_id),
                 tenant_id=str(tenant.id),
                 resource_id=str(resource.id),
-                folder_ids=shard_fids,
                 resource_type=resource_type_str,
             )
             try:
@@ -16602,7 +16589,6 @@ class BackupWorker:
                 job_id=str(job_id),
                 tenant_id=str(tenant.id),
                 resource_id=str(resource.id),
-                chat_ids=shard_chat_ids,
             )
             try:
                 await message_bus.publish(
@@ -16804,7 +16790,6 @@ class BackupWorker:
                 job_id=str(job_id),
                 tenant_id=str(tenant.id),
                 resource_id=str(resource.id),
-                drive_ids=shard_dids,
                 site_id=resource.external_id,
             )
             try:
@@ -16946,7 +16931,6 @@ class BackupWorker:
                 job_id=str(job_id),
                 tenant_id=str(tenant.id),
                 resource_id=str(resource.id),
-                channel_ids=shard_cids,
                 team_id=team_id,
             )
             try:
@@ -17098,7 +17082,6 @@ class BackupWorker:
                 job_id=str(job_id),
                 tenant_id=str(tenant.id),
                 resource_id=str(resource.id),
-                category_ids=shard_cats,
                 directory_id=directory_id,
             )
             try:
@@ -17158,6 +17141,9 @@ class BackupWorker:
                 raise ChatCatalogueWorkLeaseMoved('provider partition claim differs')
             async with async_session_factory() as provider_session:
                 _, _, _, part = await _owned(provider_session, provider_claim)
+                # The turn's one read of the shard's ids (fence loads defer them). Must follow
+                # the last populate_existing load in this session, which would drop them again.
+                await provider_session.refresh(part, ['file_ids', 'payload'])
                 claim = {prop.key: getattr(part, prop.key) for prop in part.__mapper__.column_attrs}
             _bind_partition_lease(partition_id, claim)
             return claim
@@ -17382,7 +17368,14 @@ class BackupWorker:
                                completed_at   = NOW(),
                                files_uploaded = :nf,
                                bytes_uploaded = :nb,
-                               failure_state  = COALESCE(CAST(:fs AS JSONB), failure_state::jsonb)
+                               failure_state  = COALESCE(CAST(:fs AS JSONB), failure_state::jsonb),
+                               -- Only a claimed drain reads these id lists. Mail keeps its
+                               -- payload: folder_ids + carry_forward are read after the shard
+                               -- ends (union carry, rewind, MAIL_CARRY, carry-prior check).
+                               file_ids       = NULL,
+                               payload        = CASE WHEN partition_type = 'MAIL_FOLDERS' THEN payload
+                                                     ELSE (payload::jsonb - 'chat_ids' - 'drive_ids'
+                                                           - 'channel_ids' - 'category_ids')::json END
                          WHERE id = :pid
                            AND status NOT IN ('COMPLETED', 'FAILED')
                            AND {_copy_guard}
@@ -19332,24 +19325,11 @@ class BackupWorker:
                 "EMAIL_ATTACHMENT",
                 "CHAT_HOSTED_CONTENT",
             )
-            # An unchanged mailbox's reuse snapshot owns no rows; count the
-            # full snapshot it names (shared.snapshot_reuse).
-            # An overlay owns only what changed since its base (shared.snapshot_reuse).
-            from shared.snapshot_reuse import items_scope, SnapshotNotFound
-            try:
-                _items_of = await items_scope(session, snapshot_id)
-            except SnapshotNotFound:
-                _items_of = SnapshotItem.snapshot_id == snapshot_id
-            _row = (await session.execute(
-                select(
-                    func.count(SnapshotItem.id).filter(
-                        ~SnapshotItem.item_type.in_(CHILD_ITEM_TYPES)
-                    ),
-                    func.coalesce(func.sum(SnapshotItem.content_size), 0),
-                ).where(_items_of)
-            )).one()
-            persisted_count = int(_row[0] or 0)
-            persisted_bytes = int(_row[1] or 0)
+            # An unchanged mailbox's reuse snapshot owns no rows: it has the
+            # totals of the full snapshot it names. An overlay owns only what
+            # changed since its base (shared.snapshot_reuse).
+            from shared.snapshot_reuse import inventory_totals
+            persisted_count, persisted_bytes = await inventory_totals(session, snapshot_id, CHILD_ITEM_TYPES)
 
             # FOR UPDATE: serialize against the cancelled-sweep's Step-0
             # claim — either we commit first (claim's recheck then skips
@@ -31247,9 +31227,17 @@ class BackupWorker:
         # (each overlay hides at least what its prior hid), so only its own rows can be new: reading the
         # whole inventory cost O(mailbox) per run.
         overlay = (await session.execute(text(
-            "SELECT overlay_base_id, extra_data->>'mail_overlay_prior', extra_data->>'overlay_prior' "
+            "SELECT overlay_base_id, extra_data->>'mail_overlay_prior', extra_data->>'overlay_prior', "
+            "COALESCE(reuse_chain_root_id, id) "
             "FROM snapshots WHERE id = CAST(:cur AS uuid)"), {"cur": str(snapshot_id)})).first()
+        if overlay and str(overlay[3]) == str(prior_id):
+            # A reuse run of the prior reads the prior's very rows: nothing is new.
+            return 0, 0
         own_only = bool(overlay and overlay[0] and str(prior_id) in {str(overlay[0]), overlay[1], overlay[2]})
+        # ponytail: a 4x size ratio picks the per-row probe over the anti-join, because the planner
+        # cannot see the snapshot ids the function resolves in its initplan. Full-vs-full keeps the
+        # anti-join (faster there). Upgrade: store exact effective sizes and let the planner cost it.
+        probe = own_only or 4 * int(current_item_count or 0) <= int(prior[1] or 0)
         row = (await session.execute(
             text(
                 "SELECT "
@@ -31270,7 +31258,7 @@ class BackupWorker:
                 "               AND NULLIF(cur.content_hash, '') IS NOT NULL)"
                 # OFFSET 0 keeps the probe a per-row subplan: the row's key then reaches the function's
                 # UNION ALL as an index condition. As an anti-join it scanned the prior's whole inventory.
-                + (" OFFSET 0)" if own_only else ")")
+                + (" OFFSET 0)" if probe else ")")
             ),
             {"cur": str(snapshot_id), "pri": str(prior_id)},
         )).first()

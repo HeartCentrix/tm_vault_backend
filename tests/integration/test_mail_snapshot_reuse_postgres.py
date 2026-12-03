@@ -269,3 +269,60 @@ async def test_reuse_and_carry_name_the_same_prior_when_the_newest_copy_failed(m
             **params, "workflow_id": uuid4(), "kind": "MAIL_CARRY", "task_id": uuid4(), "excluded_paths": [],
             "tombstoned_ids": [], "whitelist": False, "keep_folder_ids": [], "exclude_pathless": False})
     assert prior == carry == good
+
+
+async def test_pointer_totals_are_its_roots_without_counting_the_roots_rows(mail):
+    """TM scale A6: an unchanged run (no copy, no overlay) still counted its root's whole inventory
+    in the inline and partition finalize - a cost that grew with history. A pointer to a full
+    snapshot has that snapshot's totals; a full snapshot still counts its own rows."""
+    from sqlalchemy import event
+    from shared.snapshot_reuse import inventory_totals
+    child = ("CHAT_ATTACHMENT", "EMAIL_ATTACHMENT", "CHAT_HOSTED_CONTENT")
+    prior, _ = await mail.snapshot(models.SnapshotStatus.COMPLETED, rows=5, item_count=5, bytes_total=50)
+    pointer, job = await mail.snapshot()
+    assert await mail.reuse(pointer, job) == prior
+    full, _ = await mail.snapshot(rows=3, item_count=99, bytes_total=999)
+    seen = []
+    def record(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+    engine = mail.factory.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        async with mail.factory() as session:
+            assert await inventory_totals(session, pointer, child) == (5, 50)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert not [sql for sql in seen if "snapshot_items" in sql]
+    async with mail.factory() as session:
+        assert await inventory_totals(session, full, child) == (3, 30)
+        assert await inventory_totals(session, uuid4(), child) == (0, 0)
+
+
+async def test_pointer_to_an_overlay_has_the_overlays_totals_without_counting(mail):
+    """Review of A6: overlays are on by default, so an unchanged mailbox usually points at the newest
+    overlay; counting its effective inventory cost O(mailbox) on every unchanged run. The overlay's
+    stamped totals came from that same effective count at its own finalize (retention keeps them:
+    rebase/hand-over assert the inventory is unchanged and restate)."""
+    from sqlalchemy import event
+    from shared.snapshot_reuse import inventory_totals
+    child = ("CHAT_ATTACHMENT", "EMAIL_ATTACHMENT", "CHAT_HOSTED_CONTENT")
+    base, _ = await mail.snapshot(models.SnapshotStatus.COMPLETED, rows=5, item_count=5, bytes_total=50)
+    # The overlay owns a changed message-0; its effective inventory is still 5 rows / 50 bytes.
+    overlay, _ = await mail.snapshot(models.SnapshotStatus.COMPLETED, rows=1, item_count=5, bytes_total=50)
+    async with mail.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET overlay_base_id = :b WHERE id = :o"), {"b": base, "o": overlay})
+    pointer, job = await mail.snapshot()
+    assert await mail.reuse(pointer, job) == overlay
+    async with mail.factory() as session:
+        assert await session.scalar(text("SELECT count(*) FROM snapshot_items_effective(:o)"), {"o": overlay}) == 5
+    seen = []
+    def record(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+    engine = mail.factory.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        async with mail.factory() as session:
+            assert await inventory_totals(session, pointer, child) == (5, 50)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert not [sql for sql in seen if "snapshot_items" in sql]

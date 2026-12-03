@@ -554,8 +554,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 raise ChatCatalogueAdoptionError("chat partition allowlist contains invalid source identities")
             allowed = set(ids)
         if partition_id is not None:
-            partition = await session.get(SnapshotPartition, partition_id)
-            if allowed != set((partition.payload or {}).get("chat_ids") or []):
+            payload = await session.scalar(select(SnapshotPartition.payload).where(SnapshotPartition.id == partition_id))
+            if allowed != set((payload or {}).get("chat_ids") or []):
                 raise ChatCatalogueAdoptionError("chat partition allowlist differs from its claimed scope")
     started = datetime.now(timezone.utc)
     # Yielding costs a re-claim and a full chat re-list; keep a fresh turn
