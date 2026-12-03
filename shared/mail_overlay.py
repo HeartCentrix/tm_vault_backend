@@ -124,12 +124,12 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
                       f"{sizes.base_rows} base rows (compaction)")
     # The Recovery anchor stamp is inherited from the exact prior this overlay was built from (a column:
     # the terminal write replaces extra_data, not it).
-    from shared.snapshot_reuse import inventory_stamp_enabled, valid_stamp_sql
+    from shared.snapshot_reuse import inherit_sql, inventory_stamp_enabled
     p["stamp"] = inventory_stamp_enabled()
     await session.execute(text(
         "UPDATE snapshots t SET extra_data = (COALESCE(t.extra_data::jsonb, '{}'::jsonb) || jsonb_build_object("
         "'mail_overlay_base', CAST(:base AS text), 'mail_overlay_prior', CAST(:prior AS text)))::json, "
-        "inventory_stamp = CASE WHEN CAST(:stamp AS boolean) AND " + valid_stamp_sql("p") + " THEN 1 END "
+        "inventory_stamp = CASE WHEN CAST(:stamp AS boolean) AND " + inherit_sql("t", "p") + " THEN 1 END "
         "FROM snapshots p WHERE t.id = CAST(:tsid AS uuid) AND p.id = CAST(:prior AS uuid)"), p)
     return {"carried": carried, "own": sizes.own, "removed": sizes.removed, "base_rows": sizes.base_rows,
             "base": p["base"]}, "overlay"

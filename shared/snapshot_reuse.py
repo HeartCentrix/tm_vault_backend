@@ -300,7 +300,7 @@ async def point_at(session: AsyncSession, *, target_snapshot_id: UUIDLike, prior
     row = (await session.execute(text("""
         UPDATE snapshots t SET reuse_of_snapshot_id = p.id, reuse_chain_root_id = p.id,
             item_count = p.item_count, bytes_total = p.bytes_total, new_item_count = 0, bytes_added = 0,
-            inventory_stamp = CASE WHEN CAST(:stamp AS boolean) AND """ + valid_stamp_sql("p") + """ THEN 1
+            inventory_stamp = CASE WHEN CAST(:stamp AS boolean) AND """ + inherit_sql("t", "p") + """ THEN 1
                                    ELSE t.inventory_stamp END,
             extra_data = (COALESCE(t.extra_data::jsonb, '{}'::jsonb) || jsonb_build_object(CAST(:marker AS text), p.id::text))::json
         FROM snapshots p
@@ -377,6 +377,15 @@ def valid_stamp_sql(a: str) -> str:
             f"({a}.inventory_stamp = 2 AND {a}.status = 'COMPLETED')))")
 
 
+def inherit_sql(t: str, p: str) -> str:
+    """``t`` may inherit ``p``'s stamp: ``p`` is valid and no delta-only or carry-pending point sits between
+    them (its rows are in the union but in neither inventory: the carry skipped it as a prior)."""
+    return (f"({valid_stamp_sql(p)} AND NOT EXISTS (SELECT 1 FROM snapshots m WHERE m.resource_id = {p}.resource_id "
+            f"AND m.created_at > {p}.created_at AND m.created_at < {t}.created_at "
+            f"AND m.status NOT IN ('FAILED', 'PENDING_DELETION') "
+            f"AND (NOT {_flag('m', 'mail_delta_only')} OR NOT {_flag('m', 'mail_carry_forward_pending')})))")
+
+
 async def _stamp(session, sql, params, what):
     """One UPDATE in the caller's transaction, under a savepoint: a failed stamp is logged and only
     costs a slower read later, never the backup."""
@@ -396,7 +405,7 @@ async def stamp_from_prior(session, target_snapshot_id, prior_snapshot_id) -> No
         return
     await _stamp(session, "UPDATE snapshots t SET inventory_stamp = 1 FROM snapshots p "
                  "WHERE t.id = CAST(:t AS uuid) AND p.id = CAST(:p AS uuid) AND p.resource_id = t.resource_id "
-                 "AND " + valid_stamp_sql("p"),
+                 "AND " + inherit_sql("t", "p"),
                  {"t": str(target_snapshot_id), "p": str(prior_snapshot_id)}, "inherit")
 
 

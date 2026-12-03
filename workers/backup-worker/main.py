@@ -29358,17 +29358,22 @@ class BackupWorker:
                     f"tier1 mail delta: every folder drain failed and nothing "
                     f"could be carried forward ({resource.display_name})"
                 )
-        if tier1_secondary_gap(failed, primary_tree):
-            # In memory: _write_snapshot_terminal writes this object's extra_data back.
+        secondary_gap = tier1_secondary_gap(failed, primary_tree)
+        if secondary_gap:
+            # In memory for _write_snapshot_terminal, AND in the row: a deferred carry's seal and resume
+            # rebuild extra_data from the database, so an in-memory-only flag would be lost there and an
+            # incomplete point would become a Recovery anchor.
             snapshot.extra_data = {**(snapshot.extra_data or {}), "mail_secondary_gap": True}
+            await self._patch_snapshot_extra_data(snapshot.id, {"mail_secondary_gap": True})
         if not saved and not failed:
             # Every folder was bootstrapped AND everything succeeded → this
             # snapshot is a complete enumeration; type it FULL so retention's
             # anchor logic protects it. Any failure leaves INCREMENTAL.
             await self._mark_snapshot_full(snapshot)
-        if not saved:
-            # Nothing carried: a Recovery anchor when complete (or the mailbox's first run).
-            await _stamp_snapshot_origin(snapshot.id, complete=not failed)
+        if not saved or not keep_fids:
+            # Nothing carried (no cursor, or every primary folder re-read in full): a Recovery anchor
+            # when complete (or the mailbox's first run).
+            await _stamp_snapshot_origin(snapshot.id, complete=not failed and not secondary_gap)
 
         from shared.copy_workflow import DeferredCopy
         if isinstance(carried, DeferredCopy):
