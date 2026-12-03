@@ -2,8 +2,8 @@
 
 When an SLA backs up only Mail/OneDrive/Chats/etc. for an M365 user, the
 completed snapshots live on hidden Tier-2 child resources such as USER_MAIL.
-The Recovery list still needs to show the parent ENTRA_USER row by rolling
-those child stats up before applying the UI-hidden resource filter.
+The Recovery list still needs to show the parent ENTRA_USER row: its
+membership EXISTS over children must not apply the UI-hidden type filter.
 """
 from __future__ import annotations
 
@@ -43,14 +43,15 @@ def resources_with_backups_source() -> str:
 def test_resources_with_backups_collects_hidden_children_before_display_filter(
     resources_with_backups_source: str,
 ):
-    """The DB fetch feeding rollup must not exclude USER_MAIL children.
+    """The child EXISTS feeding the rollup must not exclude USER_MAIL children.
 
-    Filtering hidden Tier-2 types in the initial Resource query makes
-    mailbox-only backups disappear from Recovery because there is no parent
-    snapshot to count.
+    Filtering hidden Tier-2 types there makes mailbox-only backups disappear
+    from Recovery because there is no parent snapshot to count.
     """
-    rollup_marker = "Roll children up under their parent"
-    assert rollup_marker in resources_with_backups_source
-    before_rollup = resources_with_backups_source.split(rollup_marker, 1)[0]
-
-    assert "Resource.type.notin_(_HIDDEN_RECOVERY_TYPES)" not in before_rollup
+    child_backup = next(
+        ast.get_source_segment(resources_with_backups_source, node)
+        for node in ast.walk(ast.parse(resources_with_backups_source))
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["child_backup"]
+    )
+    assert "parent_resource_id == Resource.id" in child_backup
+    assert "_HIDDEN_RECOVERY_TYPES" not in child_backup

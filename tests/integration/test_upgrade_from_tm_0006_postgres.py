@@ -74,6 +74,7 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
         assert "ix_protected_size_snapshot_items_identity" not in indexes  # PK btree(id) reused
         assert "ix_protected_size_snapshots_page" not in indexes
         assert "ix_protected_size_snapshot_items_page" in indexes
+        assert {"ix_resources_recovery_list", "ix_snapshots_restore_points"} <= indexes  # Recovery list (0032)
         assert {"tenant_dek", "encryption_config"} <= set(await _tables(engine))
         assert journaled == 1
 

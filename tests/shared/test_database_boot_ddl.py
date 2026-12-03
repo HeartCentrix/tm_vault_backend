@@ -194,3 +194,13 @@ def test_boot_ddl_creates_the_snapshots_resource_history_index(monkeypatch):
     statements = _boot_statements(monkeypatch)
     assert any("CREATE INDEX IF NOT EXISTS ix_snapshots_resource_created ON snapshots (resource_id, created_at)"
                in s for s in statements)
+
+
+def test_boot_ddl_creates_the_recovery_list_indexes(monkeypatch):
+    """The Recovery list pages root resources by (display_name, id) and probes each for a restore
+    point; migration 0032 builds both indexes concurrently, bootstrap databases need them too."""
+    statements = _boot_statements(monkeypatch)
+    assert any("CREATE INDEX IF NOT EXISTS ix_resources_recovery_list ON resources (tenant_id, display_name, id) "
+               "WHERE parent_resource_id IS NULL AND status <> 'ARCHIVED'" in s for s in statements)
+    assert any("CREATE INDEX IF NOT EXISTS ix_snapshots_restore_points ON snapshots (resource_id) "
+               "WHERE status IN ('COMPLETED', 'PARTIAL')" in s for s in statements)
