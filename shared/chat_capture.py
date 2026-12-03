@@ -27,7 +27,7 @@ from shared.chat_catalogue_identity import (
     SOURCE_UNAVAILABLE_FIELD,
     CaptureEvidence, CaptureResult, CapturedChatItem, ChatContentDescriptor,
     _digest, _payload, authentication_context_fingerprint, canonical_version_fingerprint, metadata_only_attachment,
-    qualified_chat_item_key, observation_semantic, source_inventory_fingerprint, validate_observation_hash_version,
+    inventory_fingerprint, qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
 from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
 from shared.chat_capture_storage import upload_capture_content, verify_catalogue_content
@@ -885,31 +885,75 @@ def _observed_times(attempt):
     return started, started
 
 
-def _inventory_items(session, inventory_id):
-    return session.scalars(select(ChatItemVersion).join(ChatInventoryItem,
-        ChatInventoryItem.version_id == ChatItemVersion.id).where(ChatInventoryItem.inventory_id == inventory_id))
+def _inventory_rows(inventory_id, *columns):
+    """An inventory's rows as plain columns (no ORM identity map, nothing kept per row)."""
+    return (select(ChatInventoryItem.logical_key, ChatItemVersion.item_type, ChatItemVersion.graph_id,
+                   ChatItemVersion.parent_graph_id, *columns)
+            .join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id)
+            .where(ChatInventoryItem.inventory_id == inventory_id))
 
 
-async def _publish_copy(*, scope, session_factory, items, folder_path, exclude_message, scope_filter_hash, provenance, label,
+async def _inventory_summary(session, inventory_id, scope, version, *, exclude_message=None, folder_path=None):
+    """What publishing this inventory's rows must show (_publish_staged): (logical keys in staging
+    order, required, durable, fingerprint), keeping only the messages ``exclude_message`` leaves and
+    their children. Streams the rows, messages first, so a payload is held only while it is read:
+    loading whole inventories held 0.8-1.4 GB for TM's biggest chat."""
+    # ponytail: keys and observation hashes are still O(chat) (~0.4 KB per item); the ceiling is delta
+    # inventories (open scale item).
+    keys, kept, observations, required, durable = [], set(), {}, 0, 0
+    is_message = ChatItemVersion.item_type.in_(list(catalogue._MESSAGE_TYPES))
+    for messages in (True, False):
+        rows = await session.stream(_inventory_rows(inventory_id, ChatItemVersion.payload, ChatItemVersion.content)
+            .where(is_message if messages else ~is_message).order_by(ChatInventoryItem.logical_key)
+            .execution_options(yield_per=100))
+        async for row in rows:
+            item = catalogue._captured(row)
+            if messages:
+                if exclude_message is not None and exclude_message({**item.payload, "_chat_folder_path": folder_path}):
+                    continue
+                kept.add(item.graph_id)
+            elif item.parent_graph_id is not None and item.parent_graph_id not in kept:
+                continue
+            key = qualified_chat_item_key(scope.chat_id, item.item_type, item.graph_id, item.parent_graph_id)
+            keys.append(key)
+            observations[key] = observation_semantic(item, version)
+            required += (item.item_type in ("CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT")
+                         and (item.item_type == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(item.payload))
+                         and item.payload.get(SOURCE_UNAVAILABLE_FIELD) is not True)
+            durable += item.content is not None
+        await rows.close()
+    return keys, required, durable, inventory_fingerprint(scope=scope, observations=observations,
+                                                          observation_hash_version=version)
+
+
+async def _stage_keys(factory, lease, inventory_id, keys):
+    """Stage ``keys`` (staging order: messages first) of a published inventory from its rows, 200 per
+    transaction. Refuses unless each batch loads exactly its keys. Returns the renewed lease."""
+    for start in range(0, len(keys), 200):
+        async def stage(session, batch=keys[start:start + 200]):
+            nonlocal lease
+            lease = await catalogue.renew_capture(session, lease=lease)
+            rows = (await session.execute(_inventory_rows(inventory_id, ChatItemVersion.payload, ChatItemVersion.content)
+                                          .where(ChatInventoryItem.logical_key.in_(batch)))).all()
+            if sorted(row.logical_key for row in rows) != sorted(batch):
+                raise catalogue.ChatCatalogueIntegrityError("inventory rows differ from the keys to stage")
+            await catalogue.stage_versions(session, lease=lease, items=[catalogue._captured(row) for row in rows])
+        await run_catalogue_transaction(factory, stage)
+    return lease
+
+
+async def _publish_copy(*, scope, session_factory, inventory_id, summary, folder_path, scope_filter_hash, provenance, label,
                         source=None):
     """Publish this member's inventory from already-captured items (another member's capture or
-    its own unchanged one), re-applying its visibility. The normal staging locks every object and
+    its own unchanged one): ``summary`` (_inventory_summary) of ``inventory_id`` with this member's
+    visibility applied. The normal staging locks every object and
     rejects retired ones; the catalogue's own validation is checked before publishing. Any
     mismatch discards the attempt and returns None so the caller captures from Graph. ``source``
     (inventory id, snapshot id) of a publication holding these items lets the database copy them
     instead of re-staging every row; staging remains the fallback."""
     from shared.config import settings
     version = settings.CHAT_OBSERVATION_HASH_VERSION
-    kept, selected = set(), []
-    for item in items:
-        if item.item_type in catalogue._MESSAGE_TYPES:
-            if exclude_message is not None and exclude_message({**item.payload, "_chat_folder_path": folder_path}):
-                continue
-            kept.add(item.graph_id)
-            selected.append(item)
-    # Parents before children: a child link needs its parent's staged row.
-    selected += [item for item in items if item.item_type not in catalogue._MESSAGE_TYPES
-                 and (item.parent_graph_id is None or item.parent_graph_id in kept)]
+    keys = summary[0]
     started = datetime.now(timezone.utc)
 
     async def begin(session):
@@ -928,17 +972,13 @@ async def _publish_copy(*, scope, session_factory, items, folder_path, exclude_m
                 nonlocal lease
                 lease = await catalogue.renew_capture(session, lease=lease)
                 return await catalogue.copy_versions(session, lease=lease, inventory_id=source[0], source_snapshot_id=source[1],
-                    keys=[qualified_chat_item_key(scope.chat_id, item.item_type, item.graph_id, item.parent_graph_id) for item in selected])
+                    keys=keys)
             copied = await run_catalogue_transaction(session_factory, bulk)
-        for start in range(0, 0 if copied else len(selected), 200):
-            async def stage(session, batch=selected[start:start + 200]):
-                nonlocal lease
-                lease = await catalogue.renew_capture(session, lease=lease)
-                await catalogue.stage_versions(session, lease=lease, items=batch)
-            await run_catalogue_transaction(session_factory, stage)
+        if not copied:
+            lease = await _stage_keys(session_factory, lease, inventory_id, keys)
     except catalogue.ChatCatalogueIntegrityError:
         return await _reject(scope, session_factory, lease, label, provenance)
-    return await _publish_staged(scope=scope, session_factory=session_factory, lease=lease, items=selected,
+    return await _publish_staged(scope=scope, session_factory=session_factory, lease=lease, summary=summary,
                                  started=started, label=label, provenance=provenance)
 
 
@@ -950,15 +990,12 @@ async def _reject(scope, session_factory, lease, label, provenance):
     return None
 
 
-async def _publish_staged(*, scope, session_factory, lease, items, started, label, provenance):
-    """Publish a capture whose ``items`` are staged, when the catalogue's own validation of the staged
-    rows (fingerprint, child coverage, required/durable content) agrees; else discard it (None)."""
+async def _publish_staged(*, scope, session_factory, lease, summary, started, label, provenance):
+    """Publish a capture whose items (``summary``: _inventory_summary) are staged, when the catalogue's own
+    validation of the staged rows (fingerprint, child coverage, required/durable content) agrees; else
+    discard it (None)."""
     version = lease.observation_hash_version
-    required = sum(1 for item in items if item.item_type in ("CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT")
-                   and (item.item_type == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(item.payload))
-                   and item.payload.get(SOURCE_UNAVAILABLE_FIELD) is not True)
-    durable = sum(1 for item in items if item.content is not None)
-    fingerprint = source_inventory_fingerprint(scope=scope, items=items, observation_hash_version=version)
+    keys, required, durable, fingerprint = summary
     evidence = CaptureEvidence(True, True, fingerprint, fingerprint, 0, required, durable, 0,
                                started, datetime.now(timezone.utc), observation_hash_version=version)
 
@@ -976,7 +1013,7 @@ async def _publish_staged(*, scope, session_factory, lease, items, started, labe
         result = None
     if result is None:
         return await _reject(scope, session_factory, lease, label, provenance)
-    logger.info("%s attempt_id=%s chat=%s items=%s", label, lease.attempt_id, scope.chat_id, len(items))
+    logger.info("%s attempt_id=%s chat=%s items=%s", label, lease.attempt_id, scope.chat_id, len(keys))
     return result
 
 
@@ -1015,16 +1052,17 @@ async def derive_shared_chat(*, scope, session_factory, covers, folder_path=None
             observed, full = _observed_times(attempt)
             if (attempt.state == "PUBLISHED" and inventory is not None and inventory.state == "COMPLETE"
                     and inventory.observation_hash_version == version and observed and observed >= started):
-                return attempt, observed, full, [catalogue._captured(v) for v in (await _inventory_items(session, inventory.id)).all()]
+                return attempt, observed, full, await _inventory_summary(session, inventory.id, scope, version,
+                    exclude_message=exclude_message, folder_path=folder_path)
             busy = busy or (attempt.state in catalogue._ACTIVE and attempt.expires_at > now)
         return SHARED_CAPTURE_BUSY if busy else None
 
     found = await run_catalogue_transaction(session_factory, find)
     if found is None or found is SHARED_CAPTURE_BUSY:
         return found
-    donor, observed, full, items = found
-    return await _publish_copy(scope=scope, session_factory=session_factory, items=items, folder_path=folder_path,
-        exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label="chat_shared_capture_derived",
+    donor, observed, full, summary = found
+    return await _publish_copy(scope=scope, session_factory=session_factory, inventory_id=donor.staged_inventory_id,
+        summary=summary, folder_path=folder_path, scope_filter_hash=scope_filter_hash, label="chat_shared_capture_derived",
         source=(donor.staged_inventory_id, donor.snapshot_id), provenance={"derived_from_attempt": str(donor.id), "derived_from_principal": donor.principal_id,
                     "source_observed_at": observed.isoformat() if observed else None,
                     "full_observed_at": full.isoformat() if full else None})
@@ -1108,12 +1146,10 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     if linked is not None:
         return linked
 
-    async def load(session):
-        return [catalogue._captured(v) for v in (await _inventory_items(session, inventory_id)).all()]
-
-    items = await run_catalogue_transaction(session_factory, load)
-    return await _publish_copy(scope=scope, session_factory=session_factory, items=items, folder_path=folder_path,
-        exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label="chat_incremental_reused",
+    summary = await run_catalogue_transaction(session_factory, lambda session: _inventory_summary(
+        session, inventory_id, scope, version, exclude_message=exclude_message, folder_path=folder_path))
+    return await _publish_copy(scope=scope, session_factory=session_factory, inventory_id=inventory_id, summary=summary,
+        folder_path=folder_path, scope_filter_hash=scope_filter_hash, label="chat_incremental_reused",
         provenance=provenance)
 
 
@@ -1197,7 +1233,7 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
         if row is None:
             return None
         attempt, inventory = row
-        return attempt, inventory, [catalogue._captured(v) for v in (await _inventory_items(session, inventory.id)).all()]
+        return attempt, inventory, (await session.execute(_inventory_rows(inventory.id))).all()
 
     found = await run_catalogue_transaction(session_factory, find) if since_snapshot_id else None
     if found is None:
@@ -1237,8 +1273,10 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
         return fallback("check_newer_than_feed")
 
     changed = set(newest)
-    reused = [item for item in prior if (item.graph_id if item.item_type in catalogue._MESSAGE_TYPES
-                                         else item.parent_graph_id) not in changed]
+    # Messages first: a child's parent is staged before it when the database copy is refused.
+    reused = sorted((row for row in prior if (row.graph_id if row.item_type in catalogue._MESSAGE_TYPES
+                                              else row.parent_graph_id) not in changed),
+                    key=lambda row: row.item_type not in catalogue._MESSAGE_TYPES)
     provenance = {"changed_only_from_attempt": str(attempt.id), "changed_messages": len(changed),
                   "source_observed_at": checked_at.isoformat(), "full_observed_at": full.isoformat()}
     started = datetime.now(timezone.utc)
@@ -1260,20 +1298,21 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
         if not stats.complete or stats.unresolved:
             await _reject(scope, session_factory, keeper.lease, label, provenance)
             return fallback("changed_messages_incomplete")
-        keys = [qualified_chat_item_key(scope.chat_id, i.item_type, i.graph_id, i.parent_graph_id) for i in reused]
+        keys = [row.logical_key for row in reused]
 
         async def bulk(session):
             keeper.lease = await catalogue.renew_capture(session, lease=keeper.lease)
             return await catalogue.copy_versions(session, lease=keeper.lease, inventory_id=inventory.id,
                                                  source_snapshot_id=attempt.snapshot_id, keys=keys)
+        # ponytail: copies all S unchanged rows per changed run (storage grows with runs x chat size under
+        # 10-year retention); the ceiling is delta inventories (parent pointer + tombstones), open scale item.
         if keys and not await run_catalogue_transaction(session_factory, bulk):
-            await _stage(session_factory, keeper, reused)
-
-        async def load(session):
-            return [catalogue._captured(v) for v in (await _inventory_items(session, keeper.lease.staged_inventory_id)).all()]
-        items = await run_catalogue_transaction(session_factory, load)
+            keeper.check()
+            keeper.lease = await _stage_keys(session_factory, keeper.lease, inventory.id, keys)
+        summary = await run_catalogue_transaction(session_factory, lambda session: _inventory_summary(
+            session, keeper.lease.staged_inventory_id, scope, version))
         keeper.check()
-        result = await _publish_staged(scope=scope, session_factory=session_factory, lease=keeper.lease, items=items,
+        result = await _publish_staged(scope=scope, session_factory=session_factory, lease=keeper.lease, summary=summary,
                                        started=started, label=label, provenance=provenance)
     except (asyncio.CancelledError, catalogue.ChatCatalogueConflict):
         raise

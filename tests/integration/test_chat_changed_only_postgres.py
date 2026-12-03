@@ -186,3 +186,71 @@ async def test_any_doubt_reads_the_whole_chat(store, source_adapter, big_chat, c
         assert "chat_changed_only_fallback chat=chat-alpha reason=" in caplog.text
     await settle(store, second.snapshot_id)
     assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)
+
+
+async def test_changed_chat_rebuild_streams_the_inventory(store, source_adapter, caplog):
+    """Each changed chat loaded its whole prior inventory and then the whole rebuilt one, payloads
+    included, both resident at once (37k rows for TM's biggest chat, 8 chats in parallel). Only keys
+    and observation hashes are held now."""
+    import tracemalloc
+    source = source_adapter.source
+    count, width = 2000, 16384
+    source.messages["chat-alpha"] = [msg(i, body=f"message {i} " + "x" * width) for i in range(count)]
+    feed = Feed(source)
+    latest = {"at": T0 + timedelta(minutes=count - 1)}
+
+    async def latest_message_change(chat_id):
+        return latest["at"]
+    source.latest_message_change = latest_message_change
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+
+    now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=1)
+    edited = msg(5, body="edited", modified=now)
+    source.messages["chat-alpha"][5] = edited
+    feed.queue.append([edited])
+    latest["at"] = now
+    caplog.set_level("INFO")
+    second = await store.new_scope()
+    tracemalloc.start()
+    try:
+        result = await source_adapter.run(second)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert result["outcome"] == "complete", result["failure_reason"]
+    assert "chat_changed_only_capture chat=chat-alpha changed=1 deleted=0" in caplog.text
+    assert peak < count * width / 2, peak
+
+
+async def test_refused_database_copy_stages_the_kept_rows_in_batches(store, source_adapter, big_chat, monkeypatch, caplog):
+    from shared import chat_catalogue as catalogue
+    source, feed, latest = big_chat
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+
+    now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=1)
+    edited = msg(40, body="message 40 edited", modified=now, hosted=True)
+    source.messages["chat-alpha"][40] = edited
+    feed.queue.append([edited])
+    latest["at"] = now
+    batches, stage = [], catalogue.stage_versions
+
+    async def refused(session, **kwargs):
+        return False
+
+    async def counting(session, **kwargs):
+        batches.append(len(kwargs["items"]))
+        return await stage(session, **kwargs)
+    monkeypatch.setattr(catalogue, "copy_versions", refused)
+    monkeypatch.setattr(catalogue, "stage_versions", counting)
+    caplog.set_level("INFO")
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert "chat_changed_only_capture chat=chat-alpha changed=1 deleted=0" in caplog.text
+    assert batches and max(batches) <= 200
+    await settle(store, second.snapshot_id)
+    monkeypatch.setattr(catalogue, "stage_versions", stage)
+    assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)

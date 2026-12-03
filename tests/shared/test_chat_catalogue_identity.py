@@ -212,6 +212,17 @@ def test_repeated_identical_observations_deduplicate_and_conflicts_are_rejected(
         fingerprint(scope=scope(), items=[item(), item(payload={"body": {"content": "changed"}})])
 
 
+def test_inventory_fingerprint_of_streamed_observations_matches_the_item_list():
+    """A streamed publish summary hashes {key: semantic} it accumulated; it must equal the item-list hash."""
+    binary = item(item_type="CHAT_ATTACHMENT", graph_id="child-alpha", parent_graph_id="message-alpha",
+                  payload={"contentType": "reference"}, content=content())
+    items = [item(), binary]
+    observations = {api().qualified_chat_item_key("chat-alpha", i.item_type, i.graph_id, i.parent_graph_id):
+                    api().observation_semantic(i, 1) for i in items}
+    assert api().inventory_fingerprint(scope=scope(), observations=observations) == api().source_inventory_fingerprint(
+        scope=scope(), items=items)
+
+
 def test_empty_inventory_is_stable_but_scoped_to_recorded_authentication_context():
     fingerprint = api().source_inventory_fingerprint
     original = fingerprint(scope=scope(), items=[])

@@ -925,6 +925,53 @@ async def test_member_copy_of_a_large_chat_is_one_bulk_copy(store, adapters, mon
     assert folders == {"chats/Member view"}
 
 
+def _wide_messages(count, width):
+    return [{"id": f"w{i}", "createdDateTime": f"{2025 + i % 2}-06-01T00:00:00Z",
+             "body": {"content": f"{i:06d}" + "x" * width}, "attachments": []} for i in range(count)]
+
+
+async def _peak(awaitable):
+    import tracemalloc
+    tracemalloc.start()
+    try:
+        result = await awaitable
+        return result, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+async def test_member_copy_streams_the_donor_inventory(store, adapters, monkeypatch, bulk):
+    """A member's copy held the donor's whole inventory, payloads included, in memory (~15-19 KB per
+    item: 0.8-1.4 GB for TM's biggest chat, several in parallel). It streams the rows, also when the
+    database copy is refused and the rows are staged in batches; the published membership is still
+    the fingerprint of exactly the member's visible messages."""
+    from shared import chat_catalogue as catalogue
+    from shared.chat_catalogue_identity import source_inventory_fingerprint
+    from shared.config import settings
+    from shared.models import ChatInventoryItem
+    count, width = 2000, 16384
+    adapters.source.messages = _wide_messages(count, width)
+    beta_scope = await member_scope(store, "chat-alpha")
+    _, alpha = await run_capture(store, adapters)
+    assert alpha.outcome == "complete" and alpha.item_count == count
+    if not bulk:
+        async def refused(session, **kwargs):
+            return False
+        monkeypatch.setattr(catalogue, "copy_versions", refused)
+    beta, peak = await _peak(derive(adapters, store, beta_scope,
+        exclude_message=lambda raw: raw.get("createdDateTime", "") < "2026-01-01", scope_filter_hash="f" * 64))
+    assert beta.outcome == "complete" and beta.item_count == count // 2
+    assert peak < count * width / 2, peak
+    async with store.factory() as session:
+        membership = await session.scalar(select(ChatInventory.membership_sha256).where(ChatInventory.id == beta.inventory_id))
+        kept = [catalogue._captured(v) for v in (await session.scalars(select(ChatItemVersion).join(
+            ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
+            ChatInventoryItem.inventory_id == alpha.inventory_id))).all() if v.payload["createdDateTime"] >= "2026"]
+    assert membership == source_inventory_fingerprint(scope=beta_scope, items=kept,
+                                                      observation_hash_version=settings.CHAT_OBSERVATION_HASH_VERSION)
+
+
 async def test_member_copy_still_stages_when_the_donor_rows_are_gone(store, adapters):
     from sqlalchemy import delete
     adapters.source.messages = [message(attached=True), dict(message(hosted=True), id="with-image")]
