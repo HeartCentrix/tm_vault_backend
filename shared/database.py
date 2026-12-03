@@ -1867,6 +1867,11 @@ async def init_db() -> None:
         "ON jobs ((COALESCE((spec)::jsonb ->> 'batch_id', '')));",
         # Per-resource prior/source lookups; existing databases get it from alembic 0031.
         "CREATE INDEX IF NOT EXISTS ix_snapshots_resource_created ON snapshots (resource_id, created_at);",
+        # Recovery list page order + restore-point probes; existing databases get them from alembic 0032.
+        "CREATE INDEX IF NOT EXISTS ix_resources_recovery_list ON resources (tenant_id, display_name, id) "
+        "WHERE parent_resource_id IS NULL AND status <> 'ARCHIVED';",
+        "CREATE INDEX IF NOT EXISTS ix_snapshots_restore_points ON snapshots (resource_id) "
+        "WHERE status IN ('COMPLETED', 'PARTIAL');",
         "CREATE INDEX IF NOT EXISTS ix_worker_heartbeats_last_seen "
         "ON worker_heartbeats (last_seen_at);",
         "CREATE INDEX IF NOT EXISTS ix_work_dead_letter_kind_created "

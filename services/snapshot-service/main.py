@@ -1446,6 +1446,8 @@ async def list_resources_with_backups(
     tenantId: str = Query(...),
     page: int = Query(1, ge=1),
     size: int = Query(50, ge=1, le=1000),
+    q: Optional[str] = Query(None),
+    resourceId: Optional[UUID] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
     """List all resources for a tenant that have at least one real recovery point.
@@ -1459,14 +1461,23 @@ async def list_resources_with_backups(
     listed as protected with nothing behind it.
 
     Tier 2 children (parent_resource_id IS NOT NULL) are hidden from the
-    Recovery list — their snapshot counts and item totals roll up under the
-    parent resource so the user sees one row per backed-up identity rather
-    than one row per content category.
+    Recovery list — a child's restore points list its parent instead, so the
+    user sees one row per backed-up identity rather than one row per content
+    category.
 
     TEAMS_CHANNEL + Tier 2 USER_* resource types mirror the resource-
     service's UI_HIDDEN_TYPES exclusion so Recovery doesn't show a second
     card for the same team / user content that M365_GROUP (or the user's
-    ENTRA_USER parent) already covers."""
+    ENTRA_USER parent) already covers.
+
+    One paged SQL statement, cost O(page) — never O(tenant resources) or
+    O(snapshot history): no per-row snapshot_count / total_items (they summed
+    every restore point ever taken; nothing read them). q: case-insensitive
+    substring of display_name or email. resourceId: just that row, or its
+    parent's row for a Tier-2 child (deep links), ignoring q.
+    item_number is (page - 1) * size + len(items), NOT a tenant-wide total:
+    an exact count is O(resources). next_page_token is set while more rows
+    exist."""
     # Keep in sync with resource-service/main.py::UI_HIDDEN_TYPES.
     # Filter on the enum's string values to avoid pulling ResourceType
     # into this module — SQLAlchemy compares the Postgres enum column
@@ -1476,92 +1487,71 @@ async def list_resources_with_backups(
         "USER_MAIL", "USER_ONEDRIVE", "USER_CONTACTS", "USER_CALENDAR", "USER_CHATS",
         "USER_ARCHIVE", "TEAMS_CHANNEL",
     )
-    resources_stmt = (
-        select(Resource)
+    # The gateway gives up at 60 s and retries a GET; never leave a runaway scan behind. Every
+    # step below is an index probe; with few distinct resources in snapshots the planner would
+    # otherwise seq-scan inside a probe (expecting a match early) and read all of history for
+    # a resource that has none.
+    await db.execute(text(
+        "SELECT set_config('statement_timeout', '30s', true), set_config('enable_seqscan', 'off', true)"))
+    child, target = aliased(Resource), aliased(Resource)
+    # Membership: a real restore point on the row itself, or on any non-archived Tier-2 child
+    # (hidden child types such as USER_MAIL included: mailbox-only backups list the parent).
+    # Each EXISTS is one descent of ix_snapshots_restore_points (0032; skips FAILED / SKIPPED
+    # history) / ix_resources_parent_id, stopping at the first entry. OFFSET 0 keeps them per-row
+    # probes: without it Postgres may hash every real snapshot of history once per request (up to
+    # work_mem), ignoring LIMIT, or join a child's whole history.
+    own_backup = select(Snapshot.id).where(
+        Snapshot.resource_id == Resource.id, _real_restore_point(),
+    ).offset(0).exists()
+    child_backup = select(child.id).where(
+        child.parent_resource_id == Resource.id,
+        child.status != ResourceStatus.ARCHIVED,
+        select(Snapshot.id).where(Snapshot.resource_id == child.id, _real_restore_point()).offset(0).exists(),
+    ).offset(0).exists()
+    stmt = (
+        select(
+            Resource.id, Resource.tenant_id, Resource.type, Resource.external_id,
+            Resource.display_name, Resource.email, Resource.extra_data, Resource.azure_region,
+            Resource.azure_subscription_id, Resource.azure_resource_group,
+            Resource.storage_bytes, Resource.last_backup_at, Resource.last_backup_status,
+        )
         .where(Resource.tenant_id == UUID(tenantId))
         # Archived rows (e.g. the 8,270 phantom TEAMS_CHANNEL resources
         # minted while _get() dropped the teams provisioning filter,
         # archived 2026-07-14) must not resurface in Recovery.
         .where(Resource.status != ResourceStatus.ARCHIVED)
+        .where(Resource.parent_resource_id.is_(None))
+        .where(Resource.type.notin_(_HIDDEN_RECOVERY_TYPES))
+        .where(or_(own_backup, child_backup))
         # display_name is not unique (rooms and shared mailboxes repeat
         # names across divisions) — id keeps the Recovery list order stable
-        # between refreshes.
+        # between refreshes. ix_resources_recovery_list (0032) serves this
+        # order, so a page is an index range scan, not a sort of the tenant.
         .order_by(Resource.display_name, Resource.id)
+        .limit(size + 1)
+        # ponytail: OFFSET makes page N read N pages of index; keyset on (display_name, id) if
+        # deep paging ever matters (the UI scrolls from page 1 and searches with q).
+        .offset((page - 1) * size)
     )
-    resources_result = await db.execute(resources_stmt)
-    all_resources = resources_result.scalars().all()
-
-    if not all_resources:
-        return {
-            "item_number": 0,
-            "page_number": page,
-            "next_page_token": None,
-            "items": [],
-        }
-
-
-    stats_stmt = (
-        select(
-            Snapshot.resource_id,
-            func.count(Snapshot.id).label("snapshot_count"),
-            func.sum(Snapshot.item_count).label("total_items"),
-        )
-        # Recovery-point semantics, not run-outcome statistics: this feeds
-        # "does this resource have restorable data / how much". PARTIAL
-        # counts; the 0-item skipped_concurrent placeholder does not.
-        .where(_real_restore_point())
-        # Subquery, not a bound list: asyncpg caps a statement at 32,767
-        # parameters and TM has 36,755 resources (finding B).
-        .where(Snapshot.resource_id.in_(
-            select(Resource.id)
-            .where(Resource.tenant_id == UUID(tenantId))
-            .where(Resource.status != ResourceStatus.ARCHIVED)
+    if resourceId is not None:
+        stmt = stmt.where(Resource.id == func.coalesce(
+            select(target.parent_resource_id).where(target.id == resourceId).scalar_subquery(),
+            resourceId,
         ))
-        .group_by(Snapshot.resource_id)
-    )
-    stats_result = await db.execute(stats_stmt)
-    raw_stats: Dict[str, Dict[str, int]] = {}
-    for s in stats_result.fetchall():
-        raw_stats[str(s[0])] = {"snapshot_count": int(s[1] or 0), "total_items": int(s[2] or 0)}
+    elif q and q.strip():
+        # ponytail: substring match filters the tenant's root resources, O(resources) not
+        # O(history); a pg_trgm GIN index on display_name / email if that ever gets slow.
+        needle = q.strip()
+        stmt = stmt.where(or_(
+            Resource.display_name.icontains(needle, autoescape=True),
+            Resource.email.icontains(needle, autoescape=True),
+        ))
+    rows = (await db.execute(stmt)).all()
+    has_next = len(rows) > size
+    rows = rows[:size]
 
-    def _type_name(resource: Resource) -> str:
+    def _type_name(resource) -> str:
         return resource.type.value if hasattr(resource.type, 'value') else str(resource.type)
-
-    visible_resource_ids = {
-        str(r.id) for r in all_resources
-        if _type_name(r) not in _HIDDEN_RECOVERY_TYPES
-    }
-
-    # Roll children up under their parent. Stats keyed by the parent's ID.
-    stats: Dict[str, Dict[str, int]] = {}
-    for r in all_resources:
-        # Tier 2 children never get their own row — they accumulate onto the
-        # parent's stats below.
-        if r.parent_resource_id is not None:
-            continue
-        if str(r.id) not in visible_resource_ids:
-            continue
-        own = raw_stats.get(str(r.id), {"snapshot_count": 0, "total_items": 0})
-        stats[str(r.id)] = dict(own)
-
-    for r in all_resources:
-        if r.parent_resource_id is None:
-            continue
-        parent_key = str(r.parent_resource_id)
-        if parent_key not in stats:
-            # Parent is missing or hidden, so the child remains hidden too.
-            continue
-        child_stats = raw_stats.get(str(r.id))
-        if not child_stats:
-            continue
-        stats[parent_key]["snapshot_count"] += child_stats["snapshot_count"]
-        stats[parent_key]["total_items"] += child_stats["total_items"]
-
-    # Drop parents with no rolled-up snapshots (no own + no child snapshots).
-    stats = {k: v for k, v in stats.items() if v["snapshot_count"] > 0}
-
-    total = len(stats)
-    paginated_ids = list(stats.keys())[(page - 1) * size : page * size]
 
     def map_kind(t):
         m = {"MAILBOX": "office_user", "SHARED_MAILBOX": "shared_mailbox", "ROOM_MAILBOX": "room_mailbox",
@@ -1571,14 +1561,8 @@ async def list_resources_with_backups(
              "AZURE_SQL_DB": "azure_sql", "AZURE_POSTGRESQL": "azure_postgresql", "POWER_BI": "power_bi"}
         return m.get(t, t.lower() if t else "unknown")
 
-    resources_map = {str(r.id): r for r in all_resources}
-
     items = []
-    for rid in paginated_ids:
-        r = resources_map.get(rid)
-        if not r:
-            continue
-        s = stats[rid]
+    for r in rows:
         type_name = _type_name(r)
         items.append({
             "id": str(r.id),
@@ -1601,13 +1585,10 @@ async def list_resources_with_backups(
             "storage_bytes": r.storage_bytes or 0,
             "last_backup_at": r.last_backup_at.isoformat() if r.last_backup_at else None,
             "last_backup_status": r.last_backup_status if r.last_backup_status else None,
-            "snapshot_count": s["snapshot_count"],
-            "total_items": s["total_items"],
         })
 
-    has_next = (page * size) < total
     return {
-        "item_number": total,
+        "item_number": (page - 1) * size + len(items),
         "page_number": page,
         "next_page_token": str(page + 1) if has_next else None,
         "items": items,

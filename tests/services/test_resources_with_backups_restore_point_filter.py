@@ -25,8 +25,8 @@ The fix routes the query through the shared ``_real_restore_point()``
 predicate that ``get_content_snapshots`` already uses.
 
 Pins:
-  * the stats query — the one that decides list membership and the
-    snapshot_count / total_items shown per row — uses the shared predicate,
+  * both membership EXISTS (own snapshots, Tier-2 children's snapshots) —
+    which decide whether a resource is listed — use the shared predicate,
     and no bare status comparison survives anywhere in the endpoint;
   * behaviourally, running the compiled predicate over rows modelling the
     exact production population keeps the all-PARTIAL resource in the result
@@ -41,6 +41,7 @@ accessor is emulated.
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import inspect
 import json
@@ -84,24 +85,18 @@ def _compiled_predicate() -> str:
     )
 
 
-def _stats_query_source() -> str:
-    """Just the stats query, anchored on strings unique to it.
-
-    If the SELECT list is ever rewritten these anchors fail loudly rather
-    than letting the test quietly assert nothing.
-    """
+def _membership_exists_source(name: str) -> str:
+    """Source of the EXISTS assigned to ``name`` in the endpoint."""
     src = inspect.getsource(_ss.list_resources_with_backups)
-    assert "stats_stmt = (" in src, "stats query was renamed — retarget this test"
-    assert 'label("snapshot_count")' in src, (
-        "snapshot_count is what gates Recovery list membership — anchor lost"
-    )
-    assert 'label("total_items")' in src, "total_items anchor lost"
-    body = src.split("stats_stmt = (", 1)[1]
-    return body.split(".group_by(Snapshot.resource_id)", 1)[0]
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [name]:
+            return ast.get_source_segment(src, node)
+    raise AssertionError(f"{name} was renamed — retarget this test")
 
 
-def test_stats_query_uses_the_shared_recovery_point_predicate():
-    assert "_real_restore_point()" in _stats_query_source(), (
+@pytest.mark.parametrize("name", ["own_backup", "child_backup"])
+def test_membership_uses_the_shared_recovery_point_predicate(name):
+    assert "_real_restore_point()" in _membership_exists_source(name), (
         "the query that decides which resources appear in Recovery must use "
         "_real_restore_point(); a COMPLETED-only filter hides every resource "
         "whose backups are all PARTIAL and admits 0-item placeholders"
@@ -151,8 +146,8 @@ def _pg_json_extract_path_text(doc, key):
 
 
 def _rollup_with_predicate() -> dict:
-    """Run the endpoint's stats shape (count + sum, grouped by resource)
-    with the compiled predicate as the WHERE clause."""
+    """Count + sum per resource with the compiled predicate as the WHERE
+    clause: which rows (and how many) the predicate admits."""
     conn = sqlite3.connect(":memory:")
     conn.create_function("json_extract_path_text", 2, _pg_json_extract_path_text)
     conn.execute(

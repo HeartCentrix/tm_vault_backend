@@ -312,6 +312,12 @@ class Resource(Base):
     # (backup-scheduler uses selectinload(Resource.tenant)).
     tenant = relationship("Tenant", foreign_keys=[tenant_id], lazy="raise")
 
+    __table_args__ = (
+        # Recovery list pages listed resources by (display_name, id) (0032).
+        Index("ix_resources_recovery_list", "tenant_id", "display_name", "id",
+              postgresql_where=sql_text("parent_resource_id IS NULL AND status <> 'ARCHIVED'")),
+    )
+
 
 class SlaPolicy(Base):
     __tablename__ = "sla_policies"
@@ -636,6 +642,9 @@ class Snapshot(Base):
         ),
         # Every prior/source lookup: resource_id = :rid, created_at < target, newest first (0031).
         Index("ix_snapshots_resource_created", "resource_id", "created_at"),
+        # Recovery list "has a restore point" probes skip FAILED / SKIPPED history (0032).
+        Index("ix_snapshots_restore_points", "resource_id",
+              postgresql_where=sql_text("status IN ('COMPLETED', 'PARTIAL')")),
     )
 
 
