@@ -2157,7 +2157,8 @@ async def startup():
 
     # P4 Phase 2b: re-baseline legacy mailboxes onto Recovery anchors in a quiet hour (off unless
     # MAIL_REBASELINE_PER_NIGHT > 0; see shared/mail_rebaseline.py).
-    scheduler.add_job(run_mail_rebaseline, "cron", hour=int(os.getenv("MAIL_REBASELINE_HOUR_UTC", "2")),
+    from shared.mail_rebaseline import rebaseline_hour_utc
+    scheduler.add_job(run_mail_rebaseline, "cron", hour=rebaseline_hour_utc(),
                       minute=17, timezone="UTC", id="mail_rebaseline", max_instances=1, coalesce=True,
                       replace_existing=True)
 
@@ -4497,6 +4498,14 @@ async def run_archive_census_prune():
         print(f"[ARCHIVE_CENSUS_PRUNE] deleted={deleted}")
 
 
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, "") or default)
+    except ValueError:
+        print(f"[MAIL_REBASELINE] {name}={os.getenv(name)!r} is not a number; using {default}")
+        return default
+
+
 async def run_mail_rebaseline():
     """Nightly: queue at most MAIL_REBASELINE_PER_NIGHT legacy mailboxes (no stamped restore point) for one
     full re-enumeration and dispatch it now, inside the quiet hour. Default 0 = off."""
@@ -4507,7 +4516,8 @@ async def run_mail_rebaseline():
     try:
         async with async_session_factory() as session:
             ids = await queue_rebaseline(session, limit=limit,
-                                         retry_days=int(os.getenv("MAIL_REBASELINE_RETRY_DAYS", "7") or 7))
+                                         retry_days=_env_int("MAIL_REBASELINE_RETRY_DAYS", 7),
+                                         max_attempts=_env_int("MAIL_REBASELINE_MAX_ATTEMPTS", 2))
             await session.commit()
     except Exception as exc:
         print(f"[MAIL_REBASELINE] deferred: {type(exc).__name__}: {exc}")
