@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import event, func, select, text, update
 from test_chat_catalogue_postgres import store
 from shared import models
 from shared import provider_work as work
@@ -604,3 +604,50 @@ async def test_reconciler_republished_shard_intake_stays_bounded(store, monkeypa
     assert stored['partitionId'] == str(part.id) and stored['messageType'] == published[0]['messageType']
     assert all(not isinstance(v, (dict, list)) for v in stored.values())
     assert len(json.dumps(row.continuation).encode()) < 1024
+
+
+async def test_queue_floor_lookups_use_the_parent_index(store):
+    """provider_work_queues never shrinks. 'parent_key IS NOT DISTINCT FROM $1' cannot use
+    ix_provider_queue_finish, so every intake and cooled resume seq-scanned it (1.3 s at 1M rows)."""
+    first = await enqueue(store)
+    owner = await claim(store)
+    async with store.factory.begin() as db:
+        await work.suspend_current_work(db, owner, next_eligible_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            reason='throttled')
+        await db.execute(update(models.ProviderWork).values(next_eligible_at=datetime.now(timezone.utc)))
+        row = await db.get(models.ProviderWork, first.work_id)
+        # Grow the children (tenants stay few, so 'parent_key IS NULL' is cheap either way).
+        for scope, parent in (('POLICY', row.tenant_queue_key), ('RESOURCE', row.policy_queue_key)):
+            await db.execute(text("INSERT INTO provider_work_queues (key, scope, parent_key, tenant_id, weight, virtual_finish) "
+                "SELECT md5(:scope || g) || md5(g::text), :scope, :parent, :tenant, 1, 0 FROM generate_series(1, 10000) g"),
+                {'scope': scope, 'parent': parent, 'tenant': row.tenant_id})
+        await db.execute(text('ANALYZE provider_work_queues'))
+    floors = []
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if 'max(provider_work_queues.virtual_finish)' in statement:
+            floors.append((statement, parameters))
+    event.listen(store.engine.sync_engine, 'before_cursor_execute', record)
+    try:
+        assert (await claim(store)).work_id == first.work_id  # cooled resume re-floors its 3 queues
+        await enqueue(store)  # intake floors tenant, policy and resource queues
+    finally:
+        event.remove(store.engine.sync_engine, 'before_cursor_execute', record)
+    assert len(floors) == 6
+    async with store.engine.connect() as conn:
+        plans = ['\n'.join((await conn.exec_driver_sql('EXPLAIN ' + sql, params)).scalars()) for sql, params in floors]
+    assert not [plan for plan in plans if 'Seq Scan on provider_work_queues' in plan], plans
+    assert not [sql for sql, _ in floors if 'IS NOT DISTINCT FROM' in sql]
+
+
+async def test_jobs_for_one_resource_reuse_its_resource_queue(store):
+    """A RESOURCE queue keyed by job id added one provider_work_queues row per resource per run."""
+    first = await enqueue(store)
+    owner = await claim(store)
+    async with store.factory.begin() as db:
+        await work.finish_work(db, owner)
+    second = await enqueue(store)
+    async with store.factory() as db:
+        keys = {(await db.get(models.ProviderWork, receipt.work_id)).resource_queue_key for receipt in (first, second)}
+        rows = await db.scalar(select(func.count()).select_from(models.ProviderWorkQueue)
+            .where(models.ProviderWorkQueue.scope == 'RESOURCE'))
+    assert (len(keys), rows) == (1, 1)
