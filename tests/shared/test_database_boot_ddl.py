@@ -204,3 +204,20 @@ def test_boot_ddl_creates_the_recovery_list_indexes(monkeypatch):
                "WHERE parent_resource_id IS NULL AND status <> 'ARCHIVED'" in s for s in statements)
     assert any("CREATE INDEX IF NOT EXISTS ix_snapshots_restore_points ON snapshots (resource_id) "
                "WHERE status IN ('COMPLETED', 'PARTIAL')" in s for s in statements)
+def test_boot_ddl_creates_the_history_lookup_and_foreign_key_indexes(monkeypatch):
+    """Migration 0034 builds these concurrently; bootstrap databases need them too, with the same
+    literal predicates the lookups spell."""
+    statements = _boot_statements(monkeypatch)
+    for index in ("ix_snapshots_resource_prior ON snapshots (resource_id, completed_at) "
+                  "WHERE status IN ('COMPLETED','PARTIAL') AND (item_count > 0 OR bytes_total > 0)",
+                  "ix_snapshots_resource_full ON snapshots (resource_id, created_at) "
+                  "WHERE status IN ('COMPLETED','PARTIAL') AND reuse_of_snapshot_id IS NULL "
+                  "AND reuse_chain_root_id IS NULL",
+                  "ix_archive_item_receipt ON archive_item_work (receipt_item_id) WHERE receipt_item_id IS NOT NULL",
+                  "ix_archive_item_copy_task ON archive_item_work (copy_task_id) WHERE copy_task_id IS NOT NULL",
+                  "ix_chat_capture_attempts_chat ON chat_capture_attempts (tenant_id, chat_id, created_at)",
+                  "ix_chat_capture_attempts_staged_inventory ON chat_capture_attempts (staged_inventory_id)",
+                  "ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id)",
+                  "ix_copy_task_resource_live ON copy_work_tasks (resource_queue_key) "
+                  "WHERE state IN ('READY','RUNNING')"):
+        assert any("CREATE INDEX IF NOT EXISTS " + index in s for s in statements), index

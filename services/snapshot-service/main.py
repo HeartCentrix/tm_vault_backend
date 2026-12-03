@@ -2982,11 +2982,14 @@ async def serve_hosted_content(
             )
         if row.blob_path:
             # Look up a shard via any chat_thread in this tenant; all chat
-            # blobs go to the same workload container.
+            # blobs go to the same workload container. The newest of each
+            # chat resource's newest snapshot (0031 index): O(chat resources)
+            # per request, not O(every chat snapshot the tenant ever took).
             res = (await db.execute(text(
                 "SELECT s.id AS sid, s.resource_id "
-                "  FROM snapshots s "
-                "  JOIN resources r ON r.id = s.resource_id "
+                "  FROM resources r "
+                " CROSS JOIN LATERAL (SELECT s.id, s.resource_id, s.created_at FROM snapshots s "
+                "                      WHERE s.resource_id = r.id ORDER BY s.created_at DESC LIMIT 1) s "
                 " WHERE r.tenant_id = :t "
                 "   AND r.type = 'USER_CHATS' "
                 " ORDER BY s.created_at DESC "

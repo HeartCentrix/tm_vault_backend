@@ -460,7 +460,7 @@ def test_union_carry_skips_a_cancelled_job():
 def test_prior_selection_skips_pending_and_cancelled_snapshots():
     flat = _carry_flat()
     assert "mail_carry_forward_pending" in flat
-    assert "s2.extra_data->>'cancelled_at' IS NULL" in flat
+    assert "s.extra_data->>'cancelled_at' IS NULL" in flat
 
 
 def test_terminal_write_preserves_delta_only_and_claim_markers():
@@ -634,7 +634,7 @@ def test_prior_must_be_older_than_the_target_snapshot():
     # exist; ORDER BY created_at DESC alone would copy a NEWER snapshot's
     # rows into it.
     flat = _carry_flat()
-    assert "s2.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :tsid)" in flat
+    assert "s.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :tsid)" in flat
     chat = re.sub(r"\s+", " ", _fn_src("_carry_forward_prior_chat_snapshot_items"))
     assert "s2.created_at < (SELECT t.created_at FROM snapshots t WHERE t.id = :tsid)" in chat
 

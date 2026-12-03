@@ -198,6 +198,9 @@ async def _retire_unused_inventories(session, limit):
         .with_for_update(skip_locked=True))).all())
     if expired:
         await session.execute(delete(ChatCataloguePin).where(ChatCataloguePin.id.in_(expired)))
+    # ponytail: anti-joins every chat_inventories row each pass (O(all inventories), every 5 min);
+    # an index on created_at would not help, since retained snapshots keep the oldest inventories
+    # referenced. Queue retire candidates when their last snapshot link / pin goes if this shows up.
     candidates = list((await session.scalars(select(ChatInventory.id).where(
         ~exists().where(SnapshotChatInventory.inventory_id == ChatInventory.id),
         ~exists().where(ChatCataloguePin.inventory_id == ChatInventory.id),

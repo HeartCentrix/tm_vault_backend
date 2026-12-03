@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PGUUID
 
 from shared.chat_catalogue import ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved, compact_chat_overlay
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
+from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
 from shared.models import (ChatCaptureAttempt, ChatInventory, ChatInventoryItem, ChatItemVersion, Job, JobStatus,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
@@ -124,15 +125,21 @@ async def adopt_chat_catalogue(session, *, resource_id, snapshot_id, writer_enab
     if resource_format != 1:
         resource.extra_data = {**(resource.extra_data or {}), "chat_inventory_format": 1}
     if partition_id is None:
-        prior_catalogue = await session.scalar(select(Snapshot.id).where(
-            Snapshot.resource_id == resource_id, Snapshot.id != snapshot_id,
-            Snapshot.extra_data["chat_inventory_format"].as_integer() == 1,
-            Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL])).limit(1))
+        prior_catalogue = await session.scalar(_PRIOR_CATALOGUE_SQL, {"rid": resource_id, "sid": snapshot_id})
         if prior_catalogue is None:
             snapshot.type = SnapshotType.FULL
     snapshot.extra_data = {**(snapshot.extra_data or {}), "chat_inventory_format": 1}
     await session.flush()
     return True
+
+
+# Any finished catalogue snapshot of the resource, newest first: once one exists it is among the newest,
+# so this reads O(1) of the resource's history instead of (planner's choice) all of it.
+# ponytail: a resource with no finished catalogue run yet (first adoption, or runs that never reach
+# COMPLETED/PARTIAL) reads its whole history each run (newest_first's fallback), as before.
+_PRIOR_CATALOGUE_SQL = text("SELECT * FROM " + newest_first(
+    "s.id", "s.resource_id = :rid AND s.id <> :sid AND s.status IN ('COMPLETED','PARTIAL')",
+    "CAST(s.extra_data->>'chat_inventory_format' AS INTEGER) = 1", "s.created_at DESC") + " prior")
 
 
 async def _prior_snapshot_id(session, snapshot):
