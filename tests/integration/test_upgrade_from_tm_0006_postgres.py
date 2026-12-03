@@ -109,6 +109,23 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
             "ix_snapshots_resource_prior", "ix_snapshots_resource_full", "ix_archive_item_receipt",
             "ix_archive_item_copy_task", "ix_chat_capture_attempts_chat", "ix_chat_capture_attempts_staged_inventory",
             "ix_snapshot_chat_inventories_attempt", "ix_copy_task_resource_live"))]
+
+        # Pruned copy tasks SET NULL archive_item_work.copy_task_id: per task, not per table.
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "INSERT INTO archive_item_work (snapshot_id,capture_generation,scope_key,scope_generation,"
+                "external_id,location,folder_id,display_path,page_ordinal,state,receipt) "
+                "SELECT :s,gen_random_uuid(),'k',1,'e'||g,'l','f','',0,'stored','{}' FROM generate_series(1,5000) g"),
+                {"s": snapshot})
+            await conn.execute(text("ANALYZE archive_item_work"))
+            plan = "\n".join((await conn.execute(text(
+                "EXPLAIN UPDATE archive_item_work SET copy_task_id=NULL WHERE copy_task_id=:t"),
+                {"t": uuid4()})).scalars())
+            valid = (await conn.execute(text(
+                "SELECT indexrelid::regclass::text FROM pg_index WHERE indisvalid AND indexrelid IN "
+                "(to_regclass('ix_archive_item_copy_task'), to_regclass('ix_copy_workflow_prunable'))"))).scalars().all()
+        assert sorted(valid) == ["ix_archive_item_copy_task", "ix_copy_workflow_prunable"]
+        assert "ix_archive_item_copy_task" in plan, plan
     finally:
         await engine.dispose()
         async with admin.connect() as conn:

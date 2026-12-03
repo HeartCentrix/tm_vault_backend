@@ -1906,6 +1906,9 @@ class CopyWorkflow(Base):
         Index('ix_copy_workflow_job_state', 'job_id', 'state'),
         Index('ix_copy_workflow_recovery', 'state', 'created_at', 'id'),
         Index('ix_copy_workflow_parent_settle', 'parent_settle_pending', 'created_at', 'id'),
+        # Work-history prune walk (alembic 0035).
+        Index('ix_copy_workflow_prunable', 'completed_at',
+              postgresql_where=sql_text("state = 'COMPLETED' AND NOT parent_settle_pending")),
         CheckConstraint("state IN ('DRAINING','WAITING','RESUMING','COMPLETED','PARTIAL','FAILED','CANCELLED')", name='ck_copy_workflow_state'),
     )
 
@@ -2072,7 +2075,7 @@ class ArchiveItemWork(Base):
         Index('ix_archive_item_identity', 'snapshot_id', 'capture_generation', 'external_id'),
         Index('ix_archive_item_pending', 'snapshot_id', 'capture_generation', 'state', 'external_id'),
         # ON DELETE SET NULL targets: without them every deleted snapshot_items row / copy task
-        # scanned the whole census (0034).
+        # scanned the whole census (0034); a pruned copy task's too (0035).
         Index('ix_archive_item_receipt', 'receipt_item_id', postgresql_where=sql_text('receipt_item_id IS NOT NULL')),
         Index('ix_archive_item_copy_task', 'copy_task_id', postgresql_where=sql_text('copy_task_id IS NOT NULL')),
     )

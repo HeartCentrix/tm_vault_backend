@@ -10,7 +10,7 @@ import json
 import os
 from uuid import UUID
 
-from sqlalchemy import delete, exists, func, select, update
+from sqlalchemy import delete, exists, func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.database import async_session_factory
@@ -458,7 +458,10 @@ async def begin_resume(factory, workflow_id, owner_id):
         leaf=partition or snapshot
         terminal=(partition.status in ('COMPLETED','FAILED') if partition else snapshot.status.value in ('COMPLETED','PARTIAL','FAILED','SKIPPED'))
         if terminal:
-            workflow.state='COMPLETED' if (partition.status=='COMPLETED' if partition else snapshot.status.value in ('COMPLETED','SKIPPED')) else 'PARTIAL'
+            # As finish_resume: a failed copy is PARTIAL, never a COMPLETED the prune walks forever.
+            gaps=await session.scalar(select(exists(select(CopyWorkTask.id).where(CopyWorkTask.workflow_id==workflow.id,
+                CopyWorkTask.capture_attempt==workflow.capture_attempt,CopyWorkTask.state!='COMPLETED'))))
+            workflow.state='COMPLETED' if not gaps and (partition.status=='COMPLETED' if partition else snapshot.status.value in ('COMPLETED','SKIPPED')) else 'PARTIAL'
             workflow.completed_at=now
             workflow.parent_settle_pending=True
             return None
@@ -543,6 +546,31 @@ async def finish_parent_settlement(factory, workflow_id):
         await session.execute(delete(CopyWorkItem).where(CopyWorkItem.task_id.in_(task_ids)))
         await session.execute(delete(CopyWorkInput).where(CopyWorkInput.task_id.in_(task_ids)))
         return True
+
+
+async def prune_settled_copies(factory, *, days, batch=5000):
+    """Delete up to `batch` settled COMPLETED workflows idle for `days` whose current attempt was clean.
+
+    COPY_SOURCE_ELIGIBLE treats them like no workflow at all, every other reader is scoped to active
+    work or an IN_PROGRESS target, and open_copy_work cannot recreate one (it needs IN_PROGRESS).
+    Tasks of every attempt, leftover items/inputs and drafts cascade; archive_item_work.copy_task_id
+    goes NULL (its readers are scoped to the capturing snapshot). The target snapshot is locked,
+    or skipped when locked, before the cascade starts: a snapshot delete reaches the workflow and,
+    by another path, the archive rows its tasks SET NULL. Legacy rows without completed_at are kept.
+    ponytail: COMPLETED rows with a failed current-attempt task written before begin_resume marked
+    them PARTIAL are re-walked each pass; a fixed, pre-deploy set."""
+    async with factory.begin() as session:
+        return (await session.execute(text("""
+            DELETE FROM copy_workflows WHERE id = ANY(ARRAY(
+                SELECT w.id FROM copy_workflows w
+                 WHERE w.state='COMPLETED' AND NOT w.parent_settle_pending
+                   AND w.completed_at < now()-make_interval(days=>:days)
+                   AND NOT EXISTS (SELECT 1 FROM copy_work_tasks t WHERE t.workflow_id=w.id
+                                    AND t.capture_attempt=w.capture_attempt AND t.state<>'COMPLETED')
+                   AND (SELECT s.status FROM snapshots s WHERE s.id=w.target_snapshot_id
+                         FOR KEY SHARE SKIP LOCKED)<>'IN_PROGRESS'
+                 ORDER BY w.completed_at LIMIT :batch FOR UPDATE SKIP LOCKED))"""),
+            {'days': days, 'batch': batch})).rowcount
 
 
 async def fail_unsealed_copy(session, *, lease_token, snapshot_id=None, partition_id=None):

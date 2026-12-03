@@ -204,6 +204,8 @@ def test_boot_ddl_creates_the_recovery_list_indexes(monkeypatch):
                "WHERE parent_resource_id IS NULL AND status <> 'ARCHIVED'" in s for s in statements)
     assert any("CREATE INDEX IF NOT EXISTS ix_snapshots_restore_points ON snapshots (resource_id) "
                "WHERE status IN ('COMPLETED', 'PARTIAL')" in s for s in statements)
+
+
 def test_boot_ddl_creates_the_history_lookup_and_foreign_key_indexes(monkeypatch):
     """Migration 0034 builds these concurrently; bootstrap databases need them too, with the same
     literal predicates the lookups spell."""
@@ -220,4 +222,14 @@ def test_boot_ddl_creates_the_history_lookup_and_foreign_key_indexes(monkeypatch
                   "ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id)",
                   "ix_copy_task_resource_live ON copy_work_tasks (resource_queue_key) "
                   "WHERE state IN ('READY','RUNNING')"):
+        assert any("CREATE INDEX IF NOT EXISTS " + index in s for s in statements), index
+
+
+def test_boot_ddl_creates_the_work_history_prune_indexes(monkeypatch):
+    """Migration 0035 builds these concurrently; bootstrap databases need them too. Without the
+    first, every pruned copy task's ON DELETE SET NULL scans all of archive_item_work."""
+    statements = _boot_statements(monkeypatch)
+    for index in ("ix_archive_item_copy_task ON archive_item_work (copy_task_id) WHERE copy_task_id IS NOT NULL",
+                  "ix_copy_workflow_prunable ON copy_workflows (completed_at) "
+                  "WHERE state = 'COMPLETED' AND NOT parent_settle_pending"):
         assert any("CREATE INDEX IF NOT EXISTS " + index in s for s in statements), index

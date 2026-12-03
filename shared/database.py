@@ -1887,6 +1887,10 @@ async def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id);",
         "CREATE INDEX IF NOT EXISTS ix_copy_task_resource_live ON copy_work_tasks (resource_queue_key) "
         "WHERE state IN ('READY','RUNNING');",
+        # Work-history prune candidate walk; existing databases get it from 0035 (its copy_task_id
+        # SET NULL uses ix_archive_item_copy_task above, from 0034).
+        "CREATE INDEX IF NOT EXISTS ix_copy_workflow_prunable ON copy_workflows (completed_at) "
+        "WHERE state = 'COMPLETED' AND NOT parent_settle_pending;",
         "CREATE INDEX IF NOT EXISTS ix_worker_heartbeats_last_seen "
         "ON worker_heartbeats (last_seen_at);",
         "CREATE INDEX IF NOT EXISTS ix_work_dead_letter_kind_created "

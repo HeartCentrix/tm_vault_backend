@@ -552,6 +552,9 @@ async def startup():
     scheduler.add_job(run_chat_catalogue_cleanup, "interval", minutes=5,
                       id="chat_catalogue_cleanup", max_instances=1, coalesce=True,
                       replace_existing=True)
+    scheduler.add_job(run_work_history_prune, "interval", minutes=10,
+                      id="work_history_prune", max_instances=1, coalesce=True,
+                      replace_existing=True)
 
     # Stale-snapshot sweep — close out snapshots that have been
     # IN_PROGRESS for >30min with no live handler. This happens when a
@@ -4573,6 +4576,30 @@ async def run_chat_catalogue_cleanup():
             print(f"[CHAT_CATALOGUE_GC] deleted={result.objects_deleted} failed={result.deletion_failures}")
     except Exception as exc:
         print(f"[CHAT_CATALOGUE_GC] deferred: {type(exc).__name__}")
+
+
+async def run_work_history_prune():
+    """Delete settled provider/copy work history idle for WORK_HISTORY_DAYS (0 or less disables).
+
+    Keep the days above the 7-day broker consumer timeout: a redelivered intake de-duplicates on
+    its receipt. Each kind gets ~30 s of short, SKIP LOCKED statements per tick."""
+    import time
+    from shared.copy_workflow import prune_settled_copies
+    from shared.provider_work import prune_settled_work
+    days = int(os.getenv("WORK_HISTORY_DAYS", "14"))
+    if days <= 0:
+        return
+    prunes = (("provider_work", lambda deadline: prune_settled_work(async_session_factory, days=days, deadline=deadline)),
+              ("copy_workflows", lambda deadline: prune_settled_copies(async_session_factory, days=days)))
+    for name, prune in prunes:
+        deadline, deleted = time.monotonic() + 30, 0
+        try:
+            while time.monotonic() < deadline and (count := await prune(deadline)):
+                deleted += count
+        except Exception as exc:
+            print(f"[WORK_HISTORY_PRUNE] {name} deferred: {type(exc).__name__}")
+        if deleted:
+            print(f"[WORK_HISTORY_PRUNE] {name} deleted={deleted}")
 
 
 async def run_retention_cleanup():
