@@ -634,6 +634,8 @@ class Snapshot(Base):
             unique=True,
             postgresql_where=sql_text("status = 'IN_PROGRESS'"),
         ),
+        # Every prior/source lookup: resource_id = :rid, created_at < target, newest first (0031).
+        Index("ix_snapshots_resource_created", "resource_id", "created_at"),
     )
 
 

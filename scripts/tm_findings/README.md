@@ -103,3 +103,6 @@ Migration `0030` (part of the normal migration step) flags backups that the old 
 cleanup marked COMPLETED although the worker died before finishing them. They keep their status
 and still restore what they hold, but no later backup builds on them. `g_find_affected_chat_sets.sql`
 already lists them, before and after the migration.
+
+Migration `0031` builds an index on snapshots online (no write lock); on a large snapshots table
+it can take several minutes.

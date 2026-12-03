@@ -1,7 +1,9 @@
 """Taylor Morrison's production database was built by the old bootstrap (tm_vault_backend 98e1398
 init_db) and stamped alembic 0006; snapshot_items is a plain table with PK btree(id). From that
 frozen schema (tests/fixtures/tm_0006_bootstrap_schema.sql), `alembic upgrade head` must reach a
-schema the runtime accepts, with no INVALID index and no redundant SI(id) index build."""
+schema the runtime accepts, with no INVALID index and no redundant SI(id) index build. The frozen
+schema has no snapshots(resource_id) index, so the upgrade must add one or every prior lookup
+seq-scans all of snapshots."""
 import os
 import subprocess
 import sys
@@ -74,6 +76,28 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
         assert "ix_protected_size_snapshot_items_page" in indexes
         assert {"tenant_dek", "encryption_config"} <= set(await _tables(engine))
         assert journaled == 1
+
+        from shared.copy_executor import COPY_SOURCE_ELIGIBLE
+        async with engine.begin() as conn:
+            await conn.execute(text("INSERT INTO resources(id,tenant_id,type,external_id,display_name,status) "
+                                    "SELECT gen_random_uuid(),:t,'MAILBOX','seed'||g,'r','ACTIVE' "
+                                    "FROM generate_series(1,500) g"), {"t": tenant})
+            await conn.execute(text("INSERT INTO snapshots(id,resource_id,type,status,created_at) "
+                                    "SELECT gen_random_uuid(),r.id,'FULL','COMPLETED',now()-make_interval(days=>d) "
+                                    "FROM resources r CROSS JOIN generate_series(1,40) d"))
+            await conn.execute(text("ANALYZE snapshots"))
+            rid, tsid = (await conn.execute(text(
+                "SELECT resource_id,id FROM snapshots WHERE created_at IS NOT NULL "
+                "ORDER BY created_at DESC LIMIT 1"))).one()
+            # workers/backup-worker/main.py's FILE_VERSIONS prior lookup.
+            plan = "\n".join((await conn.execute(text(
+                "EXPLAIN SELECT s.id FROM snapshots s WHERE s.resource_id = :rid AND s.id <> :tsid AND "
+                + COPY_SOURCE_ELIGIBLE + " ORDER BY s.created_at DESC LIMIT 1"),
+                {"rid": rid, "tsid": tsid})).scalars())
+            valid = await conn.scalar(text("SELECT indisvalid FROM pg_index "
+                                           "WHERE indexrelid=to_regclass('ix_snapshots_resource_created')"))
+        assert (valid, "ix_snapshots_resource_created" in plan, "Seq Scan on snapshots" in plan) == (
+            True, True, False), plan
     finally:
         await engine.dispose()
         async with admin.connect() as conn:

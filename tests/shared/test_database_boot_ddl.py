@@ -186,3 +186,11 @@ def test_boot_ddl_creates_the_activity_rollup_lookup_indexes(monkeypatch):
                         ("ix_snapshot_partitions_job_id", "snapshot_partitions (job_id)"),
                         ("ix_jobs_spec_batch_id", "jobs ((COALESCE((spec)::jsonb ->> 'batch_id', '')))")):
         assert any(f"CREATE INDEX IF NOT EXISTS {name} ON {table}" in s for s in statements), name
+
+
+def test_boot_ddl_creates_the_snapshots_resource_history_index(monkeypatch):
+    """Every prior lookup filters snapshots by resource_id and orders by created_at; migration 0031
+    builds this index concurrently, bootstrap databases need it too."""
+    statements = _boot_statements(monkeypatch)
+    assert any("CREATE INDEX IF NOT EXISTS ix_snapshots_resource_created ON snapshots (resource_id, created_at)"
+               in s for s in statements)
