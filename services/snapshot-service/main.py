@@ -20,6 +20,7 @@ from sqlalchemy.orm import aliased
 from shared.database import get_db, init_db, close_db, AsyncSession, async_session_factory
 from shared.models import Snapshot, SnapshotItem, Resource, SnapshotType, SnapshotStatus, ResourceType, ResourceStatus, Job, ChatItemVersion, SnapshotChatInventory, ChatCaptureAttempt, ChatThread, ChatThreadMessage, SnapshotChatPresentation
 from shared.chat_catalogue import materialize_chat_items, ChatCatalogueIntegrityError
+from shared.copy_executor import nul_safe_metadata
 from shared.snapshot_reuse import (SnapshotNotFound, chat_rows, items_snapshot_id, items_scope, item_in_snapshot,
                                    CHAT_FAMILY_TYPES, anchor_families, point_params, point_rows_sql,
                                    restore_point)
@@ -2820,9 +2821,11 @@ async def list_snapshot_emails(
     items, total = await _paged_latest_items(
         db, sibling_ids, ["EMAIL"],
         folder=folder, search=search, exclude_deleted=True,
+        # ->> on a json row holding a \u0000 escape anywhere fails the whole list, hence nul-safe.
+        # ponytail: re-validates each winner's json (~3 us/row on 10 KB rows); a stored sort column if it shows.
         sort_sql=(
-            "COALESCE(si.metadata->'raw'->>'receivedDateTime', "
-            "si.metadata->'raw'->>'sentDateTime', "
+            f"COALESCE({_MAIL_META}->'raw'->>'receivedDateTime', "
+            f"{_MAIL_META}->'raw'->>'sentDateTime', "
             "to_char(si.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), '')"
         ),
         sort_dir="DESC", page=page, size=size, point=point,
@@ -2869,6 +2872,9 @@ async def list_snapshot_emails(
         }
 
     return {"content": [fmt(i) for i in items], "totalElements": total, "totalPages": max(1, (total+size-1)//size), "size": size, "number": page}
+
+
+_MAIL_META = nul_safe_metadata("si")
 
 
 _ARCHIVE_CATEGORY_MATCH = {

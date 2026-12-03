@@ -69,8 +69,8 @@ MESSAGES = [
      "from": {"emailAddress": {"name": "Ann", "address": "ann@example.test"}}},
 ]
 BIG = [m["id"] for m in MESSAGES if len(json.dumps(m).encode()) > KEEP]
-# The mail list sorts with ->> on metadata, which PostgreSQL refuses for a row holding a \u0000
-# escape anywhere in it (true before P3 as well); a body-in-blob row no longer holds the body.
+# ->> on metadata is refused for a row holding a \u0000 escape anywhere in it; the mail list sorts
+# through nul_safe_metadata, and a body-in-blob row no longer holds the body at all.
 DUMPS = lambda m: json.dumps(m).encode()   # stands in for the writer's _json_dumps_bytes
 NO_NUL = [m for m in MESSAGES if "\\u0000" not in json.dumps(m)]
 
@@ -582,6 +582,16 @@ async def test_a_row_with_a_nul_escape_moves_and_reads_back_identically(vault, m
     assert (await vault.items(prior))["AAMk-2"].extra_data["raw_in_blob"] is True
     after = await _recovery_view(vault, prior)                 # the list now works for this mailbox too
     assert len(after.pop("list")) == 1 and after == before
+
+
+async def test_recovery_list_works_for_an_inline_row_with_a_nul_escape(vault, monkeypatch):
+    """One inline row holding a \\u0000 escape (flag unset) no longer fails the whole mailbox list."""
+    monkeypatch.setattr(_api(), "_count_session_factory", vault.factory)
+    sid, _ = await vault.snapshot(OK)
+    await vault.capture(sid)
+    view = await _recovery_view(vault, sid)
+    assert len(view.pop("list")) == len(MESSAGES)
+    assert json.loads(view["AAMk-2"][0])["raw"]["body"]["content"].startswith("Grüße – ☃ nul[\x00]")
 
 
 async def test_restore_to_mailbox_reads_from_the_items_own_backend(vault, monkeypatch):
