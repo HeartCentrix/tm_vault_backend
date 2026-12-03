@@ -22,7 +22,8 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Typ
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import any_, bindparam, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -479,18 +480,18 @@ async def find_users_missing_tier2(
     if require_sla:
         stmt = stmt.where(Resource.sla_policy_id.is_not(None))
     if user_resource_ids:
-        stmt = stmt.where(Resource.id.in_(user_resource_ids))
+        stmt = stmt.where(Resource.id == any_(bindparam(None, list(user_resource_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
     users = (await db.execute(stmt)).scalars().all()
 
     if not users:
         return []
 
     # One COUNT-by-type query for all users in scope — cheap regardless of
-    # tenant size.
+    # tenant size. The ids go as one array parameter: asyncpg caps a statement at 32,767.
     user_ids = [u.id for u in users]
     children_q = await db.execute(
         select(Resource.parent_resource_id, Resource.type).where(
-            Resource.parent_resource_id.in_(user_ids),
+            Resource.parent_resource_id == any_(bindparam(None, user_ids, type_=ARRAY(PGUUID(as_uuid=True)))),
             Resource.type.in_(TIER2_CHILD_TYPES),
         )
     )

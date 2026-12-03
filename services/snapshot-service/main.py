@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Body
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, func, distinct, and_, or_, text, String, cast, DateTime
+from sqlalchemy import select, func, distinct, and_, any_, bindparam, or_, text, String, cast, DateTime
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.orm import aliased
 
 from shared.database import get_db, init_db, close_db, AsyncSession, async_session_factory
@@ -700,7 +701,7 @@ async def _get_power_bi_assembled_items(db: AsyncSession, snapshot_id: str) -> O
 
     snapshot_ids = [s.id for s in snapshots]
     items_result = await db.execute(
-        select(SnapshotItem).where(SnapshotItem.snapshot_id.in_(snapshot_ids)).order_by(SnapshotItem.created_at.asc())
+        select(SnapshotItem).where(SnapshotItem.snapshot_id == any_(bindparam(None, list(snapshot_ids), type_=ARRAY(PGUUID(as_uuid=True))))).order_by(SnapshotItem.created_at.asc())
     )
     return assemble_power_bi_items(snapshots, items_result.scalars().all(), up_to_snapshot_id=snapshot_id)
 
@@ -2011,7 +2012,7 @@ async def search_snapshot_items(
 
     # One snapshot: its inventory (an overlay's base + own rows); otherwise every row of the
     # resource's restore points.
-    filters = [await items_scope(db, snapshot_id) if snapshot_id else SnapshotItem.snapshot_id.in_(snapshot_ids)]
+    filters = [await items_scope(db, snapshot_id) if snapshot_id else SnapshotItem.snapshot_id == any_(bindparam(None, list(snapshot_ids), type_=ARRAY(PGUUID(as_uuid=True))))]
     if item_type:
         filters.append(SnapshotItem.item_type == item_type)
     if folder_path:
@@ -2372,7 +2373,7 @@ async def _sibling_state_fingerprint(db: AsyncSession, sibling_ids) -> Tuple[tup
         return (), False
     rows = (await db.execute(
         select(Snapshot.id, Snapshot.status)
-        .where(Snapshot.id.in_(list(sibling_ids)))
+        .where(Snapshot.id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
     )).all()
     states = [getattr(r[1], "value", str(r[1])) for r in rows]
     fp = tuple(sorted((str(r[0]), s) for r, s in zip(rows, states)))
@@ -2783,7 +2784,7 @@ async def _serve_archive_folders(db: AsyncSession, snapshot_id: str, category: s
     if not sibling_ids:
         sibling_ids = [UUID(snapshot_id)]
     rows = (await db.execute(select(SnapshotItem).where(
-        SnapshotItem.snapshot_id.in_(sibling_ids),
+        SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
         SnapshotItem.item_type == "ARCHIVE_ITEM",
     ))).scalars().all()
     _match = _ARCHIVE_CATEGORY_MATCH.get((category or "").lower())
@@ -2821,7 +2822,7 @@ async def _serve_archive_items(db: AsyncSession, snapshot_id: str, page: int = 1
     if not sibling_ids:
         sibling_ids = [UUID(snapshot_id)]
     filters = [
-        SnapshotItem.snapshot_id.in_(sibling_ids),
+        SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
         SnapshotItem.item_type == "ARCHIVE_ITEM",
     ]
     if folder is not None:
@@ -4306,7 +4307,7 @@ async def list_onedrive_ids_by_prefix(
     if prefix == "/" or prefix == "":
         # Root select → every file in the drive.
         filters = [
-            SnapshotItem.snapshot_id.in_(sibling_ids),
+            SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
             SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES),
         ]
     else:
@@ -4315,7 +4316,7 @@ async def list_onedrive_ids_by_prefix(
         # a literal `_` doesn't accidentally match sibling paths.
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         filters = [
-            SnapshotItem.snapshot_id.in_(sibling_ids),
+            SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
             SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES),
             (SnapshotItem.folder_path == prefix) | (SnapshotItem.folder_path.like(f"{escaped}/%", escape="\\")),
         ]

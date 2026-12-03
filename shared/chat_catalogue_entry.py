@@ -11,7 +11,7 @@ import time
 from uuid import UUID
 
 from sqlalchemy import Text, any_, bindparam, cast, func, or_, select, text
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PGUUID
 
 from shared.chat_catalogue import ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved, compact_chat_overlay
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
@@ -534,7 +534,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             if planned:
                 peers = {str((extra or {}).get("user_id") or external).lower(): rid
                          for rid, external, extra in (await session.execute(select(Resource.id, Resource.external_id,
-                             Resource.extra_data).where(Resource.id.in_(planned),
+                             Resource.extra_data).where(Resource.id == any_(bindparam(None, list(planned), type_=ARRAY(PGUUID(as_uuid=True)))),
                              Resource.type == ResourceType.USER_CHATS))).all()}
         published = set((await session.scalars(select(SnapshotChatInventory.chat_id)
             .where(SnapshotChatInventory.snapshot_id == snapshot_id))).all())

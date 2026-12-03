@@ -112,7 +112,8 @@ def test_onedrive_endpoints_do_not_filter_single_snapshot_id(parsed):
     """Belt-and-braces: ensure neither endpoint still contains a
     'SnapshotItem.snapshot_id == UUID(snapshot_id)' pattern (which
     would override the sibling list). Aggregation is wired either as
-    'SnapshotItem.snapshot_id.in_(sibling_ids)' (ORM path) or by
+    'SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), ...))'
+    (ORM path, one array parameter) or by
     handing sibling_ids to _paged_latest_items (SQL-side path,
     2026-07-21 OOM fix).
     """
@@ -124,7 +125,7 @@ def test_onedrive_endpoints_do_not_filter_single_snapshot_id(parsed):
             f"this re-introduces the 2026-05-15 empty-OneDrive bug."
         )
         assert (
-            "snapshot_id.in_(sibling_ids)" in source
+            "snapshot_id == any_(bindparam(None, list(sibling_ids)" in source
             or "_paged_latest_items(db, sibling_ids" in source
         ), (
             f"endpoint {route} does not aggregate over sibling_ids — "

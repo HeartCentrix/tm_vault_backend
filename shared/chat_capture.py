@@ -18,8 +18,8 @@ import time
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import and_, delete, exists, func, or_, select, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Text, and_, any_, bindparam, delete, exists, func, or_, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared import chat_catalogue as catalogue
@@ -1384,7 +1384,7 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
             .join(ChatInventory, ChatInventory.id == ChatCaptureAttempt.staged_inventory_id)
             .join(SnapshotChatInventory, and_(SnapshotChatInventory.snapshot_id == ChatCaptureAttempt.snapshot_id,
                                               SnapshotChatInventory.capture_attempt_id == ChatCaptureAttempt.id))
-            .where(ChatCaptureAttempt.snapshot_id == source_snapshot_id, ChatCaptureAttempt.chat_id.in_(list(scopes)),
+            .where(ChatCaptureAttempt.snapshot_id == source_snapshot_id, ChatCaptureAttempt.chat_id == any_(bindparam(None, list(scopes), type_=ARRAY(Text))),
                    ChatCaptureAttempt.state == "PUBLISHED", ChatInventory.state == "COMPLETE",
                    ChatInventory.observation_hash_version == version,
                    SnapshotChatInventory.coverage_status == "COMPLETE"))).all()

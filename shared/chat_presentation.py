@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import os
 from uuid import UUID
 
-from sqlalchemy import case, func, select, or_, tuple_
+from sqlalchemy import Text, any_, bindparam, case, func, select, or_, tuple_
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import aliased
 
 from shared.models import (ChatThread, ChatThreadMessage, ChatCaptureAttempt, ChatPresentationPlan, Resource, Snapshot,
@@ -330,7 +331,8 @@ async def list_chat_presentations(session, snapshot_id, *, offset=0, limit=None)
             raise ChatSelectionError('CHAT_PRESENTATION_INTEGRITY_GAP')
         captured = {label.chat_id: label for label in (await session.scalars(
             select(SnapshotChatPresentation).where(SnapshotChatPresentation.snapshot_id == snapshot.id,
-                SnapshotChatPresentation.chat_id.in_([row.chat_id for row in rows])))).all()}
+                # One text[] parameter: an unpaged list can hold more chats than asyncpg's 32,767.
+                SnapshotChatPresentation.chat_id == any_(bindparam(None, [row.chat_id for row in rows], type_=ARRAY(Text)))))).all()}
         if set(captured) != {row.chat_id for row in rows}:
             raise ChatSelectionError('CHAT_PRESENTATION_INTEGRITY_GAP')
     result = []

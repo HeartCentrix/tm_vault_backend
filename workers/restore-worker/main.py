@@ -20,7 +20,8 @@ import aio_pika
 from aio_pika import Message, IncomingMessage
 import httpx
 from azure.storage.blob import BlobServiceClient
-from sqlalchemy import select, update, and_
+from sqlalchemy import select, update, and_, any_, bindparam
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -1113,7 +1114,7 @@ class RestoreWorker:
         base_stmt = (
             select(SnapshotItem)
             .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-            .where(SnapshotItem.snapshot_id.in_(sibling_ids))
+            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
             .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
             .distinct(SnapshotItem.external_id)
         )
@@ -1161,7 +1162,7 @@ class RestoreWorker:
         if not rows:
             return []
         snapshots = {s.id: s for s in (await session.execute(select(Snapshot).where(
-            Snapshot.id.in_({item.snapshot_id for item in rows})))).scalars().all()}
+            Snapshot.id == any_(bindparam(None, list({item.snapshot_id for item in rows}), type_=ARRAY(PGUUID(as_uuid=True))))))).scalars().all()}
         catalogue_ids = {sid for sid, snap in snapshots.items() if (snap.extra_data or {}).get("chat_inventory_format") == 1}
         if not catalogue_ids:
             return rows
@@ -1277,7 +1278,7 @@ class RestoreWorker:
         inner = (
             select(SnapshotItem.id, SnapshotItem.item_type, SnapshotItem.is_deleted)
             .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-            .where(SnapshotItem.snapshot_id.in_(sibling_ids))
+            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
             .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
             .distinct(SnapshotItem.external_id)
         )
@@ -1370,7 +1371,7 @@ class RestoreWorker:
                     if master_ext_ids:
                         master_id_rows = (await session.execute(
                             select(SnapshotItem.id)
-                            .where(SnapshotItem.snapshot_id.in_(sibling_ids))
+                            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
                             .where(SnapshotItem.item_type == "CALENDAR_EVENT")
                             .where(SnapshotItem.external_id.in_(master_ext_ids))
                         )).scalars().all()
@@ -1386,7 +1387,7 @@ class RestoreWorker:
                         missing = master_ext_ids - {
                             str(ext) for ext in (await session.execute(
                                 select(SnapshotItem.external_id)
-                                .where(SnapshotItem.snapshot_id.in_(sibling_ids))
+                                .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
                                 .where(SnapshotItem.external_id.in_(master_ext_ids))
                             )).scalars().all()
                         }
@@ -1415,7 +1416,7 @@ class RestoreWorker:
                 inner = (
                     select(SnapshotItem)
                     .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-                    .where(SnapshotItem.snapshot_id.in_(sibling_ids))
+                    .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
                     .where(SnapshotItem.external_id > last_ext)
                     .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
                     .distinct(SnapshotItem.external_id)

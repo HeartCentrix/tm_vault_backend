@@ -136,7 +136,8 @@ from uuid import UUID
 
 from shared.copy_workflow import copy_blob_pinned_sql, copy_source_pinned_sql
 
-from sqlalchemy import delete as sa_delete, select, text, update as sa_update
+from sqlalchemy import any_, bindparam, delete as sa_delete, select, text, update as sa_update
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models import ChatUrlCache, Snapshot, SnapshotItem, SnapshotStatus, SnapshotChatInventory
@@ -1720,11 +1721,14 @@ async def cleanup_cancelled_snapshots(
     # 87GB snapshot_items heap. Paths past the budget are retained.
     unkeyed_remaining = max(0, int(unkeyed_probe_budget))
     last_id: Optional[UUID] = None
+    # One array parameter: a cancelled whole-tenant job holds one snapshot per
+    # resource, past asyncpg's 32,767 parameters per statement.
+    doomed = bindparam(None, list(snapshot_ids), type_=ARRAY(PGUUID(as_uuid=True)))
     while True:
         async with session_factory() as session:
             stmt = (
                 select(SnapshotItem)
-                .where(SnapshotItem.snapshot_id.in_(snapshot_ids))
+                .where(SnapshotItem.snapshot_id == any_(doomed))
                 .order_by(SnapshotItem.id)
                 .limit(batch_size)
             )
@@ -1876,18 +1880,19 @@ async def cleanup_cancelled_snapshots(
             "reclaim)", job_id,
         )
     else:
+        reapable = bindparam(None, reapable_ids, type_=ARRAY(PGUUID(as_uuid=True)))
         async with session_factory() as session:
             if delete_db_rows:
                 await session.execute(sa_delete(SnapshotChatInventory).where(
-                    SnapshotChatInventory.snapshot_id.in_(reapable_ids)))
+                    SnapshotChatInventory.snapshot_id == any_(reapable)))
                 await session.execute(
                     sa_delete(SnapshotItem).where(
-                        SnapshotItem.snapshot_id.in_(reapable_ids)
+                        SnapshotItem.snapshot_id == any_(reapable)
                     )
                 )
             await session.execute(
                 sa_update(Snapshot)
-                .where(Snapshot.id.in_(reapable_ids))
+                .where(Snapshot.id == any_(reapable))
                 .values(
                     status=SnapshotStatus.CANCELLED
                     if hasattr(SnapshotStatus, "CANCELLED")
