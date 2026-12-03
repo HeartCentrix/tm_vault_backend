@@ -468,7 +468,7 @@ async def _staged(session, inventory, scope):
         .where(ChatInventoryItem.inventory_id == inventory.id).order_by(ChatInventoryItem.logical_key)
     rows = await session.stream(statement.execution_options(yield_per=25))
     expected, observations, representations, coverage, parents_to_check = set(), {}, [], [], []
-    logical_bytes = durable = primary_item_count = 0
+    logical_bytes = durable = primary_item_count = unavailable_item_count = 0
     async for row in rows:
         key, version = row[0], row[1]
         item = _captured(version)
@@ -495,6 +495,9 @@ async def _staged(session, inventory, scope):
         representations.append((key, version.version_sha256))
         logical_bytes += size
         primary_item_count += int(item.item_type not in {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"})
+        # Settlement's source_unavailable_items (was SQL: object_id IS NULL AND payload->>field = 'true').
+        flag = item.payload.get(SOURCE_UNAVAILABLE_FIELD) if isinstance(item.payload, Mapping) else None
+        unavailable_item_count += int(version.object_id is None and (flag is True or flag == "true"))
         # Coverage needs child IDs and classifications, never body/card bytes.
         payload = {}
         if item.item_type in _MESSAGE_TYPES:
@@ -528,7 +531,7 @@ async def _staged(session, inventory, scope):
             raise ChatCatalogueIntegrityError("snapshot link parent, type, visibility or logical size differs")
     required, gaps = _coverage(scope, coverage)
     return SimpleNamespace(expected=expected, item_count=len(expected), logical_bytes=logical_bytes,
-        primary_item_count=primary_item_count,
+        primary_item_count=primary_item_count, unavailable_item_count=unavailable_item_count,
         source_hash=_digest([f"chat-source-inventory-v{inventory.observation_hash_version}", authentication_context_fingerprint(scope), sorted(observations.items())]),
         representation_hash=_digest(representations), durable=durable, required=required, gaps=gaps, objects=objects)
 
@@ -587,6 +590,11 @@ def _coverage(scope, items):
     return len(required_keys), gaps
 
 
+def _counters(staged):
+    """Per-inventory counts settlement sums one row per chat instead of re-reading every message."""
+    return {"primary_item_count": staged.primary_item_count, "unavailable_item_count": staged.unavailable_item_count}
+
+
 async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
     attempt, scope = await _attempt(session, lease, terminal_ok=True)
     association = await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id))
@@ -627,7 +635,7 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
     inventory.logical_bytes = staged.logical_bytes
     inventory.evidence = {**(attempt.evidence or {}), "validation_gaps": gaps,
         "persisted_required_content_count": required, "persisted_durable_content_count": durable,
-        "persisted_membership_sha256": source_hash, "primary_item_count": staged.primary_item_count}
+        "persisted_membership_sha256": source_hash, **_counters(staged)}
     inventory.failure_reason = reason
     await session.flush()
     chosen = inventory
@@ -654,8 +662,8 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
                 .where(ChatInventoryItem.inventory_id == chosen.id))).all())
             if retained != expected:
                 raise ChatCatalogueIntegrityError("reusable inventory membership differs")
-            if (chosen.evidence or {}).get("primary_item_count") != staged.primary_item_count:
-                chosen.evidence = {**(chosen.evidence or {}), "primary_item_count": staged.primary_item_count}
+            if any((chosen.evidence or {}).get(key) != value for key, value in _counters(staged).items()):
+                chosen.evidence = {**(chosen.evidence or {}), **_counters(staged)}
             attempt.reused_inventory = True
             attempt.staged_inventory_id = chosen.id
             await session.flush()
