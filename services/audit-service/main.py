@@ -24,7 +24,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple, Optional, List, Dict, Set, Tuple
 from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, func, asc, desc, and_, or_, text
+from sqlalchemy import select, func, asc, desc, and_, or_, text, any_, bindparam
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
@@ -1738,8 +1739,8 @@ async def list_activities(
         # from the union of every child's batch_resource_ids. This is the
         # same dedup the Overview + User-list endpoints use, so the Activity
         # row headline stays in sync with both.
-        # Each batch_resource_ids is a small UUID[] (≤ ~100 entries); one
-        # query per group is cheap and bounded by the Activity page size.
+        # A whole-tenant click's batch_resource_ids holds every resource
+        # (~36.7k at TM); one query pair per legacy (no batch_id) group, bounded by the page size.
         # Tier-1→Tier-2 handoff flicker fix. A "Backup all" click
         # creates a Tier-1 Job with batch_resource_ids = [9 ENTRA_USERs].
         # Tier-2 fanout Jobs (USER_MAIL / USER_ONEDRIVE / USER_CHATS /
@@ -1761,6 +1762,8 @@ async def list_activities(
         )
         group_storage: Dict[Tuple[Any, str, str], Tuple[int, int]] = {}
         for group_key, children in groups.items():
+            if group_key[1] == "BATCH":
+                continue  # row comes from backup_batches; only legacy groups read group_storage
             res_ids: Set[Any] = set()
             for c in children:
                 for rid in (c.batch_resource_ids or []):
@@ -1768,11 +1771,12 @@ async def list_activities(
             if not res_ids:
                 continue
             # Eager Tier-2 expansion: pull children of any ENTRA_USER
-            # in res_ids. One query per group, scoped by parent_id —
-            # cheap (≤ ~10 parents × ~6 child types each in practice).
+            # in res_ids. One query per group, scoped by parent_id.
+            # res_ids binds as ONE uuid[]: a whole-tenant click holds
+            # ~36.7k ids at TM, past asyncpg's 32,767-parameter cap for IN.
             tier2_rows = await db.execute(
                 select(Resource.id).where(
-                    Resource.parent_resource_id.in_(res_ids),
+                    Resource.parent_resource_id == any_(bindparam(None, list(res_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
                     Resource.type.in_(TIER2_TYPES),
                 )
             )
@@ -1783,7 +1787,7 @@ async def list_activities(
                     func.count(Resource.id),
                     func.coalesce(func.sum(Resource.storage_bytes), 0),
                 ).where(
-                    Resource.id.in_(res_ids),
+                    Resource.id == any_(bindparam(None, list(res_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
                     exclude_tier2_storage_dupes_clause(),
                 )
             )
