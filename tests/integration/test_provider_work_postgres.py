@@ -1,4 +1,5 @@
 """Durable provider ownership and scheduling against disposable PostgreSQL."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import pytest
@@ -110,7 +111,8 @@ async def test_aggregate_database_capacity_and_pending_receipts(store):
         await work.finish_work(db, first)
     assert await claim(store)
 
-async def test_chat_suspend_is_nonterminal_and_exact_attempt_links_are_removed(store):
+async def test_chat_suspend_is_nonterminal_and_exact_attempt_links_are_removed(store, monkeypatch):
+    monkeypatch.setenv('CHAT_CAPTURE_RESUME', 'false')   # the kill switch path; resume keeps them (below)
     from dataclasses import replace
     from test_chat_catalogue_postgres import message
     from shared import chat_catalogue
@@ -806,3 +808,433 @@ async def test_prune_reaches_receipts_reclaimed_after_their_leaf_finished(store)
     assert await work.prune_settled_work(store.factory, days=14) == 2
     gone, units = await surviving(store, [owner, legacy])
     assert gone == {owner.work_id, legacy.work_id} and not units
+
+
+async def test_chat_progress_extends_unit_and_planning_deadline_up_to_a_ceiling(store, monkeypatch):
+    """Finding D[5]: the deadline is an idle budget (time since durable progress), capped in total."""
+    await enqueue(store)
+    owner = await claim(store)
+    soon = datetime.now(timezone.utc) + timedelta(hours=1)
+    async with store.factory.begin() as db:
+        await work.record_unit_checkpoint(db, owner, unit_key='planning', kind='planning', deadline_at=soon)
+        await work.record_unit_checkpoint(db, owner, unit_key='planning', kind='planning', state='COMPLETED')
+        await work.record_unit_checkpoint(db, owner, unit_key='chat:x', kind='chat', deadline_at=soon)
+        await work.record_unit_checkpoint(db, owner, unit_key='chat:other', kind='chat', deadline_at=soon)
+    async with store.factory.begin() as db:
+        await work.record_unit_checkpoint(db, owner, unit_key='chat:x', kind='chat', extend=True)
+    async with store.factory() as db:
+        units = {u.unit_key: u for u in (await db.scalars(select(models.ProviderWorkUnit))).all()}
+    floor = datetime.now(timezone.utc) + timedelta(seconds=604800 - 60)
+    assert units['chat:x'].deadline_at >= floor and units['planning'].deadline_at >= floor
+    assert units['chat:other'].deadline_at == soon  # only the progressing chat and the planning unit
+    # A deferral checkpoint is not progress.
+    async with store.factory.begin() as db:
+        await work.record_unit_checkpoint(db, owner, unit_key='chat:other', kind='chat')
+    async with store.factory() as db:
+        assert (await db.scalar(select(models.ProviderWorkUnit.deadline_at).where(
+            models.ProviderWorkUnit.unit_key == 'chat:other'))) == soon
+    # No extension passes the absolute ceiling counted from the unit's creation.
+    monkeypatch.setenv('PROVIDER_UNIT_MAX_TOTAL_S', '7200')
+    async with store.factory.begin() as db:
+        await work.record_unit_checkpoint(db, owner, unit_key='chat:other', kind='chat', extend=True)
+        row = await db.scalar(select(models.ProviderWorkUnit).where(models.ProviderWorkUnit.unit_key == 'chat:other'))
+        assert row.deadline_at <= row.created_at + timedelta(seconds=7200)
+        assert row.deadline_at > soon
+
+
+# Finding D[6]: a long chat resumes mid-way after a deferral, lease loss or restart.
+_EPOCH = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def _created(index, count=300):
+    return (_EPOCH + timedelta(minutes=count - index)).strftime('%Y-%m-%dT%H:%M:%S.123Z')
+
+
+class _Pager:
+    """Graph /chats/{id}/messages: createdDateTime desc, 50 per page, optional `createdDateTime lt`."""
+    def __init__(self, source, count=300):
+        self.messages = [{'id': f'm{i:03d}', 'createdDateTime': _created(i, count), 'body': {'content': f'body {i}'},
+                          'attachments': []} for i in range(count)]
+        self.calls, self.fail, self.on_call = [], None, None
+        source.chats = [{'id': 'long'}]
+        source.iter_message_pages = self.pages
+
+    async def pages(self, chat_id, before=None):
+        from copy import deepcopy
+        if self.on_call is not None:
+            self.on_call(len(self.calls))
+        mark = before.strftime('%Y-%m-%dT%H:%M:%S') if before is not None else None
+        rows = [m for m in self.messages if mark is None or m['createdDateTime'][:19] < mark]
+        call = len(self.calls)
+        self.calls.append([before, 0])
+        for start in range(0, len(rows), 50):
+            if self.fail is not None:
+                await self.fail(call, start // 50)
+            self.calls[call][1] += 1
+            yield deepcopy(rows[start:start + 50])
+
+
+async def _defer():
+    from shared.provider_runtime import provider_request_scope
+    from shared.provider_admission import ProviderDeferred, ProviderRequestContext
+    async with provider_request_scope():
+        raise ProviderDeferred(ProviderRequestContext('tenant', 'app', 'graph'), 600)
+
+
+async def _chat_runner(store, source_adapter):
+    from unittest.mock import AsyncMock
+    from shared.provider_runtime import ProviderWorkRunner
+    scope = await store.new_scope()
+    async with store.factory.begin() as db:
+        await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0)
+    async def resume(owner):
+        return await source_adapter.run(scope, concurrency=1,
+            snapshot_lease_token=owner.snapshot_token, job_lease_token=owner.job_token)
+    return scope, ProviderWorkRunner(store.factory, resume, AsyncMock(), concurrency=1)
+
+
+async def _due(store):
+    async with store.factory.begin() as db:
+        await db.execute(update(models.ProviderWork).values(next_eligible_at=datetime.now(timezone.utc)))
+
+
+async def _published(store, scope):
+    async with store.factory() as db:
+        attempts = (await db.scalars(select(models.ChatCaptureAttempt).where(
+            models.ChatCaptureAttempt.snapshot_id == scope.snapshot_id))).all()
+        association = await db.get(models.SnapshotChatInventory, (scope.snapshot_id, 'long'))
+        keys = (await db.scalars(select(models.SnapshotItem.external_id).where(
+            models.SnapshotItem.snapshot_id == scope.snapshot_id))).all()
+        inventory = await db.get(models.ChatInventory, association.inventory_id) if association else None
+    return attempts, association, keys, inventory
+
+
+@pytest.fixture
+def resume_enabled(monkeypatch):
+    monkeypatch.setenv('CHAT_CAPTURE_RESUME', 'true')
+    monkeypatch.setenv('CHAT_RESUME_CHECKPOINT_S', '0')
+
+
+async def test_deferred_chat_resumes_from_cursor_and_publishes_complete(store, source_adapter, resume_enabled):
+    pager = _Pager(source_adapter.source)
+    async def fail(call, page):
+        if call == 0 and page == 3:
+            await _defer()
+    pager.fail = fail
+    scope, runner = await _chat_runner(store, source_adapter)
+    assert (await runner.run_once())['provider_waiting']
+    pager.fail = None
+    await _due(store)
+    assert (await runner.run_once())['outcome'] == 'complete'
+    # Page 3 ends at m149: the resumed listing starts just above it, not at page 1.
+    boundary = datetime.fromisoformat(_created(149)[:19]).replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+    assert pager.calls[1][0] == boundary
+    assert [before for before, _ in pager.calls[2:]] == [None]   # pass 2 is a full, unfiltered listing
+    assert sum(pages for _, pages in pager.calls[1:]) <= 4 + 6
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert [(a.generation, a.state) for a in attempts] == [(2, 'PUBLISHED')]
+    assert association.coverage_status == 'COMPLETE' and inventory.item_count == 300
+    assert len(keys) == len(set(keys)) == 300
+
+
+async def _suspended_with_rows(store, resume_enabled_env=True):
+    from dataclasses import replace
+    from test_chat_catalogue_postgres import message
+    from shared import chat_catalogue
+    scope = await store.new_scope()
+    async with store.factory.begin() as db:
+        await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0)
+    owner = await claim(store)
+    scope = replace(scope, snapshot_lease_token=owner.snapshot_token, job_lease_token=owner.job_token)
+    lease = await store.begin(scope, observation_hash_version=2)
+    await store.stage(lease, [message()])
+    async with store.factory.begin() as db:
+        await chat_catalogue.suspend_capture(db, lease=lease, claim=owner, unit_key='chat:a',
+                                             next_eligible_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    return scope, owner, lease
+
+
+async def _links(store, scope):
+    async with store.factory() as db:
+        return (await db.scalars(select(models.SnapshotItem.external_id).where(
+            models.SnapshotItem.snapshot_id == scope.snapshot_id))).all()
+
+
+async def test_cancelled_chat_suspension_keeps_staged_rows_until_a_fresh_capture(store, resume_enabled):
+    """Finding D[11]: suspension is O(1); the rows stay for the resume (a fresh begin drops them)."""
+    from shared import chat_catalogue
+    scope, _, lease = await _suspended_with_rows(store)
+    assert len(await _links(store, scope)) == 1
+    async with store.factory() as db:
+        attempt = await db.get(models.ChatCaptureAttempt, lease.attempt_id)
+        assert (attempt.state, attempt.failure_reason) == ('SUPERSEDED', 'resumable')
+    fresh = await store.begin(scope, observation_hash_version=2)
+    assert fresh.generation > lease.generation and not await _links(store, scope)
+    with pytest.raises(chat_catalogue.ChatCatalogueConflict):
+        await store.stage(lease, [__import__('test_chat_catalogue_postgres').message()])
+
+
+async def test_resume_fences_the_old_lease_and_keeps_its_rows(store, resume_enabled):
+    from shared import chat_catalogue
+    from test_chat_catalogue_postgres import message
+    scope, _, lease = await _suspended_with_rows(store)
+    async with store.factory.begin() as db:
+        resumed = await chat_catalogue.resume_capture(db, scope=scope, attempt_id=lease.attempt_id, observation_hash_version=2)
+    assert (resumed.attempt_id, resumed.staged_inventory_id) == (lease.attempt_id, lease.staged_inventory_id)
+    assert resumed.generation == lease.generation + 1
+    with pytest.raises(chat_catalogue.ChatCatalogueWorkLeaseMoved):
+        await store.stage(lease, [message(graph_id='zombie')])
+    assert len(await _links(store, scope)) == 1
+    await store.stage(resumed, [message()])   # the same version again is a no-op
+    assert len(await _links(store, scope)) == 1
+
+
+async def test_gc_keeps_a_resumable_capture_while_its_backup_runs(store, resume_enabled):
+    from test_chat_catalogue_gc_postgres import collect
+    scope, _, lease = await _suspended_with_rows(store)
+    await collect(store)
+    async with store.factory() as db:
+        assert await db.get(models.ChatCaptureAttempt, lease.attempt_id) is not None
+        assert await db.get(models.ChatInventory, lease.staged_inventory_id) is not None
+    assert len(await _links(store, scope)) == 1
+    # Once the backup is over (a cancelled job), GC drops the kept rows with the capture.
+    async with store.factory.begin() as db:
+        await db.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
+                         .values(status=models.SnapshotStatus.FAILED))
+    await collect(store)
+    async with store.factory() as db:
+        assert await db.get(models.ChatCaptureAttempt, lease.attempt_id) is None
+    assert not await _links(store, scope)
+
+
+async def test_leaf_finish_drops_rows_of_a_capture_no_turn_resumed(store, source_adapter, resume_enabled):
+    """A chat suspended mid-way that then leaves the user's list must not leave partial rows behind."""
+    pager = _Pager(source_adapter.source)
+    async def fail(call, page):
+        if call == 0 and page == 3:
+            await _defer()
+    pager.fail = fail
+    scope, runner = await _chat_runner(store, source_adapter)
+    assert (await runner.run_once())['provider_waiting']
+    assert len(await _links(store, scope)) >= 150
+    source_adapter.source.chats = []
+    await _due(store)
+    # The chat's unit stays open (no turn walks it again): finishing the work refuses, as before resume.
+    with pytest.raises(work.ProviderWorkConflict, match='pending units'):
+        await runner.run_once()
+    assert not await _links(store, scope)
+
+
+async def test_exhausted_work_drops_rows_of_unresumed_captures(store, resume_enabled):
+    scope, owner, lease = await _suspended_with_rows(store)
+    async with store.factory.begin() as db:
+        await work.fail_exhausted_work(db, owner)
+    assert not await _links(store, scope)
+
+
+def _boundary(index):
+    return datetime.fromisoformat(_created(index)[:19]).replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+
+
+async def _deferred_then_resumed(store, source_adapter, pager, defer_call=0, defer_page=3, between=None):
+    async def fail(call, page):
+        if call == defer_call and page == defer_page:
+            await _defer()
+    pager.fail = fail
+    scope, runner = await _chat_runner(store, source_adapter)
+    assert (await runner.run_once())['provider_waiting']
+    pager.fail = None
+    if between is not None:
+        between()
+    await _due(store)
+    assert (await runner.run_once())['outcome'] == 'complete'
+    return scope
+
+
+@pytest.mark.parametrize('edited', [10, 149], ids=['above_cursor', 'in_overlap'])
+async def test_message_edited_while_suspended_restarts_and_keeps_the_new_version(store, source_adapter, resume_enabled, edited):
+    """Above the cursor pass 2 sees the edit; in the re-listed overlap the staged key changes version.
+    Either is source movement: the capture restarts and publishes the edited message once."""
+    pager = _Pager(source_adapter.source)
+    def edit():
+        pager.messages[edited]['body'] = {'content': 'edited'}
+    scope = await _deferred_then_resumed(store, source_adapter, pager, between=edit)
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert sorted(a.state for a in attempts) == ['FAILED', 'PUBLISHED']
+    assert association.coverage_status == 'COMPLETE' and inventory.item_count == 300
+    assert len(keys) == len(set(keys)) == 300
+    async with store.factory() as db:
+        bodies = (await db.scalars(select(models.ChatItemVersion.payload).join(models.ChatInventoryItem,
+            models.ChatInventoryItem.version_id == models.ChatItemVersion.id).where(
+            models.ChatInventoryItem.inventory_id == inventory.id, models.ChatItemVersion.graph_id == f'm{edited:03d}'))).all()
+    assert [b['body']['content'] for b in bodies] == ['edited']
+
+
+async def test_unresolved_hosted_list_freezes_the_cursor(store, source_adapter, resume_enabled):
+    """A failed read must be retried by the next turn: the cursor never passes it."""
+    from shared.chat_capture_graph import ChatGraphError
+    pager = _Pager(source_adapter.source)
+    pager.messages[60]['body'] = {'content': '<img src="https://graph.microsoft.com/v1.0/chats/long/messages/m060/hostedContents/aWQ9/$value">'}
+    source = source_adapter.source
+    failures = [ChatGraphError('hosted list unavailable', status_code=503)]
+    async def hosted(chat_id, message_id):
+        source.hosted_calls.append((chat_id, message_id))
+        if failures:
+            raise failures.pop()
+        if False:
+            yield {}
+    source.iter_hosted_contents = hosted
+    scope = await _deferred_then_resumed(store, source_adapter, pager)
+    assert pager.calls[1][0] == _boundary(49)   # page 2 (m050-m099) failed: the cursor stayed after page 1
+    _, association, keys, inventory = await _published(store, scope)
+    assert association.coverage_status == 'COMPLETE' and len(keys) == len(set(keys)) == 300
+
+
+async def test_message_created_during_a_capture_belongs_to_the_next_backup(store, source_adapter, resume_enabled):
+    pager = _Pager(source_adapter.source)
+    def arrive(call):
+        if call == 1:   # pass 2 of the first turn
+            pager.messages.insert(0, {'id': 'new', 'createdDateTime': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
+                                      'body': {'content': 'new'}, 'attachments': []})
+    pager.on_call = arrive
+    scope, runner = await _chat_runner(store, source_adapter)
+    assert (await runner.run_once())['outcome'] == 'complete'
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert [a.state for a in attempts] == ['PUBLISHED']   # no source-movement restart
+    assert association.coverage_status == 'COMPLETE' and inventory.item_count == 300
+    assert association.started_at <= datetime.now(timezone.utc)
+
+
+async def test_deferral_in_pass_two_resumes_without_listing_pass_one_again(store, source_adapter, resume_enabled, monkeypatch):
+    monkeypatch.setenv('CHAT_CAPTURE_RESUME_SECOND_PASS', 'false')   # pass 2 without its own cursor
+    pager = _Pager(source_adapter.source)
+    scope = await _deferred_then_resumed(store, source_adapter, pager, defer_call=1, defer_page=2)
+    assert [before for before, _ in pager.calls[2:]] == [None]   # turn 2: pass 2 only, unfiltered
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert [(a.generation, a.state) for a in attempts] == [(2, 'PUBLISHED')]
+    assert association.coverage_status == 'COMPLETE' and len(keys) == len(set(keys)) == 300
+
+
+@pytest.mark.parametrize('reclaimed', [True, False], ids=['owner_expired_claim', 'stale_active'])
+async def test_capture_of_a_lost_turn_is_resumed_by_the_next_owner(store, resume_enabled, reclaimed):
+    """Lease loss or a restart: the next claim keeps the capture's rows (O(1)) and its owner adopts it.
+    A capture left active by an earlier owner's tokens is adopted too, instead of blocking the turn."""
+    from dataclasses import replace
+    from test_chat_catalogue_postgres import message
+    from shared import chat_catalogue
+    scope = await store.new_scope()
+    async with store.factory.begin() as db:
+        await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0)
+    first = await claim(store)
+    lease = await store.begin(replace(scope, snapshot_lease_token=first.snapshot_token, job_lease_token=first.job_token),
+                              observation_hash_version=2)
+    await store.stage(lease, [message()])
+    if reclaimed:
+        async with store.factory.begin() as db:
+            await db.execute(update(models.ProviderWork).values(lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+        owner = await claim(store)
+        tokens = dict(snapshot_lease_token=owner.snapshot_token, job_lease_token=owner.job_token)
+        async with store.factory() as db:
+            attempt = await db.get(models.ChatCaptureAttempt, lease.attempt_id)
+            assert (attempt.state, attempt.failure_reason) == ('SUPERSEDED', 'resumable')
+    else:
+        async with store.factory.begin() as db:
+            snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+            snapshot.lease_token = int(snapshot.lease_token or 0) + 1
+            tokens = dict(snapshot_lease_token=snapshot.lease_token, job_lease_token=first.job_token)
+    assert len(await _links(store, scope)) == 1
+    async with store.factory.begin() as db:
+        resumed = await chat_catalogue.resume_capture(db, scope=replace(scope, **tokens),
+            attempt_id=lease.attempt_id, observation_hash_version=2)
+    assert resumed.generation == lease.generation + 1
+    await store.stage(resumed, [message()])
+    assert len(await _links(store, scope)) == 1
+
+
+async def test_finished_chat_restarts_the_work_idle_deadline(store, source_adapter):
+    """Finding D[5]: the planning unit capped the whole work 7 days after its first turn."""
+    scope, runner = await _chat_runner(store, source_adapter)
+    first = await claim(store)
+    soon = datetime.now(timezone.utc) + timedelta(hours=1)
+    async with store.factory.begin() as db:
+        await work.record_unit_checkpoint(db, first, unit_key='planning', kind='planning', deadline_at=soon)
+        await db.execute(update(models.ProviderWork).values(lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+    assert (await runner.run_once())['outcome'] == 'complete'
+    async with store.factory() as db:
+        planning = await db.scalar(select(models.ProviderWorkUnit.deadline_at).where(models.ProviderWorkUnit.unit_key == 'planning'))
+    assert planning >= datetime.now(timezone.utc) + timedelta(seconds=604800 - 60)
+
+
+@pytest.fixture
+def second_pass_resume(resume_enabled, monkeypatch):
+    monkeypatch.setenv('CHAT_CAPTURE_RESUME_SECOND_PASS', 'true')
+
+
+async def test_deferral_inside_pass_two_resumes_from_its_cursor(store, source_adapter, second_pass_resume):
+    """Part B of D[6]: at 200x one pass outlasts the gap between deferrals. Pass 2 keeps a cursor
+    too; the next turn lists only older messages and proves the rest against the staged rows."""
+    pager = _Pager(source_adapter.source)
+    scope = await _deferred_then_resumed(store, source_adapter, pager, defer_call=1, defer_page=3)
+    assert [before for before, _ in pager.calls[2:]] == [_boundary(149)]
+    assert pager.calls[2][1] == 4   # m149-m299: the second of the cursor is listed again, not the first 150
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert [(a.generation, a.state) for a in attempts] == [(2, 'PUBLISHED')]
+    assert association.coverage_status == 'COMPLETE' and inventory.item_count == 300
+    assert len(keys) == len(set(keys)) == 300
+
+
+@pytest.mark.parametrize('change,index,restarted', [('edit', 200, True), ('delete', 200, True), ('edit', 10, False)],
+                         ids=['edit_unverified', 'delete_unverified', 'edit_after_its_second_read'])
+async def test_change_while_pass_two_is_suspended(store, source_adapter, second_pass_resume, change, index, restarted):
+    """Below the pass-2 cursor a change is movement (a changed row differs from its staged version,
+    a deleted one leaves the staged count unmatched); the capture restarts and publishes the source
+    as it now is. Above it the message was read by both passes before the change, as without resume."""
+    pager = _Pager(source_adapter.source)
+    def between():
+        if change == 'edit':
+            pager.messages[index]['body'] = {'content': 'edited'}
+        else:
+            del pager.messages[index]
+    scope = await _deferred_then_resumed(store, source_adapter, pager, defer_call=1, defer_page=3, between=between)
+    attempts, association, keys, inventory = await _published(store, scope)
+    count = 299 if change == 'delete' else 300
+    assert sorted(a.state for a in attempts) == (['FAILED', 'PUBLISHED'] if restarted else ['PUBLISHED'])
+    assert association.coverage_status == 'COMPLETE' and inventory.item_count == count
+    assert len(keys) == len(set(keys)) == count
+    if change == 'edit':
+        async with store.factory() as db:
+            bodies = (await db.scalars(select(models.ChatItemVersion.payload).join(models.ChatInventoryItem,
+                models.ChatInventoryItem.version_id == models.ChatItemVersion.id).where(
+                models.ChatInventoryItem.inventory_id == inventory.id, models.ChatItemVersion.graph_id == f'm{index:03d}'))).all()
+        assert [b['body']['content'] for b in bodies] == ['edited' if restarted else f'body {index}']
+
+
+async def test_pass_two_cursor_is_not_saved_past_an_item_that_differs(store, source_adapter, second_pass_resume):
+    """An edit between the two reads of turn 1: pass 2 must not save a cursor past it, or turn 2 would
+    skip it and publish the first read's version as verified."""
+    pager = _Pager(source_adapter.source)
+    def edit(call):
+        if call == 1:
+            pager.messages[10]['body'] = {'content': 'edited'}
+    pager.on_call = edit
+    scope = await _deferred_then_resumed(store, source_adapter, pager, defer_call=1, defer_page=3)
+    assert pager.calls[2][0] is None   # turn 2 re-reads pass 2 from the newest message
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert sorted(a.state for a in attempts) == ['FAILED', 'PUBLISHED']
+    assert association.coverage_status == 'COMPLETE' and len(keys) == len(set(keys)) == 300
+
+
+async def test_chat_making_progress_outlives_the_idle_budget_within_one_turn(store, source_adapter, resume_enabled, monkeypatch):
+    """Finding D[5]: a turn reads the unit deadline once; progress inside the same turn must move the
+    running deadline too, or a chat longer than the idle budget is cut off and its rows dropped."""
+    monkeypatch.setenv('PROVIDER_UNIT_MAX_AGE_S', '1.5')
+    pager = _Pager(source_adapter.source)
+    async def slow(call, page):
+        if call == 0:
+            await asyncio.sleep(0.5)   # pass 1 takes ~3 s, twice the idle budget, moving its cursor every page
+    pager.fail = slow
+    scope, runner = await _chat_runner(store, source_adapter)
+    assert (await runner.run_once())['outcome'] == 'complete'
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert [a.state for a in attempts] == ['PUBLISHED']
+    assert association.coverage_status == 'COMPLETE' and inventory.item_count == 300

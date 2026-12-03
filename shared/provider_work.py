@@ -10,7 +10,7 @@ import math
 import os
 import time
 from uuid import UUID, uuid4
-from sqlalchemy import case, delete, exists, func, select, text, update
+from sqlalchemy import case, exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -360,7 +360,8 @@ async def _admit_reserved(session, reserved, *, owner_id):
     if copy is not None and copy.state != 'DRAINING':
         await reservation(release=True)
         return None
-    from shared.models import ChatCaptureAttempt, ChatInventoryItem, SnapshotChatInventory, SnapshotItem
+    from shared.models import ChatCaptureAttempt, SnapshotChatInventory
+    from shared.chat_catalogue import RESUMABLE, drop_attempt_links, resume_enabled
     # Expired provider ownership fences the capture even while its longer
     # local keeper lease remains live. Only exact unpublished links move.
     while True:
@@ -376,11 +377,11 @@ async def _admit_reserved(session, reserved, *, owner_id):
         if not old_attempts:
             break
         for attempt in old_attempts:
-            matching = exists(select(ChatInventoryItem.logical_key).where(
-                ChatInventoryItem.inventory_id == attempt.staged_inventory_id,
-                ChatInventoryItem.logical_key == SnapshotItem.external_id,
-                ChatInventoryItem.version_id == SnapshotItem.chat_version_id))
-            await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == snapshot.id, matching))
+            if resume_enabled():
+                # Its staged rows carry over: the chat's next capture resumes it (O(1) in this claim).
+                attempt.state, attempt.failure_reason = 'SUPERSEDED', RESUMABLE
+                continue
+            await drop_attempt_links(session, snapshot.id, attempt.staged_inventory_id)
             attempt.state, attempt.failure_reason = 'SUPERSEDED', 'provider_owner_expired'
         await session.flush()
     leaf.lease_token += 1
@@ -413,7 +414,11 @@ async def renew_work(session, claim, *, lease_seconds=120):
 
 
 async def record_unit_checkpoint(session, claim, *, unit_key, kind, state='PENDING', checkpoint=None,
-        receipt_id=None, source_version=None, attempts=0, waited_s=0, reconciliations=0, deadline_at=None):
+        receipt_id=None, source_version=None, attempts=0, waited_s=0, reconciliations=0, deadline_at=None,
+        extend=False):
+    """extend: durable progress (a chat resume cursor moved, a chat finished). The unit's and the
+    work's planning deadlines then count PROVIDER_UNIT_MAX_AGE_S from now, never past
+    PROVIDER_UNIT_MAX_TOTAL_S after the unit was created; a 200x chat needs more than 7 days."""
     # Checkpoints do not mutate the shared job; siblings can validate it together.
     await _owned(session, claim, allow_terminal=state in ('COMPLETED', 'FAILED'), share_job=True)
     if (not unit_key or len(unit_key) > 128 or state not in ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED')
@@ -430,6 +435,16 @@ async def record_unit_checkpoint(session, claim, *, unit_key, kind, state='PENDI
         session.add(row)
     elif row.kind != kind or row.source_version != source_version:
         raise ProviderWorkConflict('provider unit identity changed')
+    if extend:
+        # Planning is COMPLETED at every turn end, so it moves by a direct UPDATE whatever its state.
+        idle, total = (float(os.getenv(name, default)) for name, default in
+                       (('PROVIDER_UNIT_MAX_AGE_S', '604800'), ('PROVIDER_UNIT_MAX_TOTAL_S', '2592000')))
+        await session.flush()
+        await session.execute(update(ProviderWorkUnit).where(ProviderWorkUnit.work_id == claim.work_id,
+            ProviderWorkUnit.unit_key.in_({unit_key, 'planning'})).values(deadline_at=func.greatest(
+                ProviderWorkUnit.deadline_at, func.least(now + timedelta(seconds=idle),
+                    ProviderWorkUnit.created_at + timedelta(seconds=total)))).execution_options(synchronize_session=False))
+        await session.refresh(row, ['deadline_at'])
     if row.state == 'COMPLETED':
         if state == 'COMPLETED' and receipt_id is not None and row.receipt_id != receipt_id:
             raise ProviderWorkConflict('provider receipt changed')
@@ -516,6 +531,8 @@ async def fail_exhausted_work(session, claim):
         CopyWorkflow.state.in_(ACTIVE)))).all()
     for copy_id in copies:
         await cancel_copy_work(session, workflow_id=copy_id, reason='provider_budget_exhausted', terminal_state='FAILED')
+    from shared.chat_catalogue import drop_unresumed_captures
+    await drop_unresumed_captures(session, snapshot.id, row.partition_id)
     snapshot.extra_data = {**(snapshot.extra_data or {}), 'degraded_reason':
         (snapshot.extra_data or {}).get('degraded_reason') or 'provider retry budget exhausted',
         'provider_phase': 'INCOMPLETE'}

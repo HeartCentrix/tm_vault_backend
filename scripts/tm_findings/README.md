@@ -94,7 +94,12 @@ moving to the catalogue no longer get that lock.
 | Setting | Default | What changed |
 |---|---|---|
 | `COPY_INTENT_SOURCE_STATEMENT_MS` | `60000` (was `5000`) | F. The slow attachment lookup now runs only in the emergency fallback (catalogue writer switched off). A timed-out lookup is retried twice; then its copy fails and the backup ends PARTIAL instead of stuck. Remove the `600000` override. |
-| `CHAT_CAPTURE_DEADLINE_S` | `7200` (was a fixed 1,800 s) | D. Used only when `PROVIDER_WORK_ENABLED=false`. |
+| `CHAT_CAPTURE_DEADLINE_S` | `7200` (was a fixed 1,800 s) | D. Used only when `PROVIDER_WORK_ENABLED=false`. It now starts when the chat gets a capture slot, and it also bounds the live-wait check (was 1,800 s). |
+| `CHAT_CAPTURE_RESUME` | `false` (new) | A long chat continues where it stopped after a deferral, lease loss or restart, instead of re-reading from the first page. Needs `PROVIDER_WORK_ENABLED=true`. Limit: any edit, reaction or delete on an already-read message between the two reads still restarts the chat from the first page (after 3 restarts it publishes PARTIAL), so a busy chat that takes hours per read can still fail to finish. Turn it on only after a probe of TM's largest chats shows that `createdDateTime lt` with `$orderby=createdDateTime desc` returns the same message ids as the unfiltered listing. `false` keeps the old behaviour. |
+| `CHAT_CAPTURE_RESUME_SECOND_PASS` | `false` (new) | With `CHAT_CAPTURE_RESUME`, the second read of a chat resumes too: the next turn lists only older messages and checks each one, and the count, against what the first read saved. Needed when one read of a chat outlasts the gap between deferrals (from about 50x TM's current largest chat). Turn on after the same probe: both reads then use the filter. |
+| `CHAT_RESUME_CHECKPOINT_S` | `60` (new) | How often a chat's resume cursor is saved. |
+| `PROVIDER_UNIT_MAX_AGE_S` | `604800` | Now counted from the last progress (a saved chat cursor or a finished chat), not from when the work started. Progress also moves the deadline of the turn that is running. |
+| `PROVIDER_UNIT_MAX_TOTAL_S` | `2592000` (new) | Absolute ceiling on that extension, from when the unit was created (30 days). |
 | Chat users with legal hold, immutability or a customer key | catalogue writer | These users now use the catalogue writer like everyone else. Their first backup on this build is one full chat capture. The legacy writer is used only if `CHAT_CATALOGUE_WRITER_ENABLED=false` (emergency switch), and only for users never moved to the catalogue. |
 
 ## Data change in this release

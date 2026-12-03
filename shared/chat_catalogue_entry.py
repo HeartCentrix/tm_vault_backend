@@ -14,7 +14,7 @@ from sqlalchemy import Text, any_, bindparam, cast, func, or_, select, text
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
 from shared.chat_catalogue import (_ACTIVE, ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved,
-    compact_chat_overlay)
+    compact_chat_overlay, drop_unresumed_captures)
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
@@ -749,7 +749,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     # A chat hosted in another organization is done, not failed (same rule as the snapshot).
                     done = result.outcome == 'complete' or _hosted_elsewhere(
                         chats.get(cid), getattr(source, "home_tenant_id", None), result)
-                    await checkpoint_unit(receipt_id=str(result.inventory_id), state='COMPLETED' if done else 'FAILED')
+                    # A finished chat is progress: the work's idle deadline restarts (finding D[5]).
+                    await checkpoint_unit(receipt_id=str(result.inventory_id), state='COMPLETED' if done else 'FAILED',
+                                          extend=done)
                     return result
             changed_chats, feed_records, since_snapshot = set(), {}, None
             if partition_id is None and allowed is None:
@@ -933,6 +935,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             snapshot_lease_token=snapshot_lease_token, partition_id=partition_id,
             partition_lease_token=partition_lease_token, job_lease_token=job_lease_token)
         if snapshot.status == SnapshotStatus.IN_PROGRESS:
+            await drop_unresumed_captures(session, snapshot_id, partition_id)
             # Changed chats were staged whole after the overlay was built: keep only what changed.
             await compact_chat_overlay(session, snapshot_id)
         result = await catalogue_snapshot_result(session, snapshot_id)

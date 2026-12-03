@@ -137,6 +137,8 @@ class UnitExecution:
     created_at: datetime
     reconciliations: int
     remaining: int = 0
+    checkpoint: dict | None = None
+    timer: object = None   # the running asyncio.timeout of deadline_at, moved by checkpoint_unit(extend=True)
 
 
 @dataclass
@@ -165,11 +167,13 @@ def current_unit():
 
 
 @asynccontextmanager
-async def provider_live_wait_scope():
-    """Keep bounded source preparation alive through local admission contention."""
+async def provider_live_wait_scope(remaining=None):
+    """Keep bounded source preparation alive through local admission contention.
+    ``remaining``: the caller's own budget when there is no provider unit."""
     execution, unit = current_execution(), current_unit()
-    remaining = ((unit.deadline_at - datetime.now(timezone.utc)).total_seconds()
-                 if unit else 1800)
+    if remaining is None:
+        remaining = ((unit.deadline_at - datetime.now(timezone.utc)).total_seconds()
+                     if unit else 1800)
     marker = _LIVE_WAIT.set((execution, time.monotonic() + max(0, remaining)))
     try:
         check_provider_turn()
@@ -353,7 +357,8 @@ async def unit_scope(unit_key, kind, *, checkpoint=None, deadline_at=None):
     unit = await run_db_transaction(execution.factory, lambda session:
         work.record_unit_checkpoint(session, execution.claim, unit_key=unit_key, kind=kind,
             checkpoint=checkpoint, deadline_at=deadline_at))
-    state = UnitExecution(unit.unit_key, unit.kind, unit.deadline_at, unit.created_at, unit.reconciliations)
+    state = UnitExecution(unit.unit_key, unit.kind, unit.deadline_at, unit.created_at, unit.reconciliations,
+                          checkpoint=unit.checkpoint)
     if datetime.now(timezone.utc) >= state.deadline_at:
         raise ProviderBudgetExhausted('provider unit original deadline exhausted')
     token = _UNIT.set(state)
@@ -420,14 +425,21 @@ async def account_provider_attempt(context=None):
         await account_provider_attempt(context)
 
 
-async def checkpoint_unit(*, receipt_id=None, state='COMPLETED', reconciliations=0):
+async def checkpoint_unit(*, receipt_id=None, state='COMPLETED', reconciliations=0, checkpoint=None, extend=False):
     execution, unit = _EXECUTION.get(), _UNIT.get()
     if execution is None or unit is None:
         return
     row = await run_db_transaction(execution.factory, lambda session:
         work.record_unit_checkpoint(session, execution.claim, unit_key=unit.key,
-            kind=unit.kind, state=state, receipt_id=receipt_id, reconciliations=reconciliations))
-    unit.reconciliations = row.reconciliations
+            kind=unit.kind, state=state, receipt_id=receipt_id, reconciliations=reconciliations,
+            checkpoint=checkpoint, extend=extend))
+    unit.reconciliations, unit.checkpoint = row.reconciliations, row.checkpoint
+    if extend and row.deadline_at > unit.deadline_at:
+        # Progress inside a turn moves its running deadline too, not only the next turn's.
+        unit.deadline_at = row.deadline_at
+        if unit.timer is not None:
+            unit.timer.reschedule(asyncio.get_running_loop().time()
+                                  + (row.deadline_at - datetime.now(timezone.utc)).total_seconds())
 
 
 # Due work still unclaimed this long means every worker is busy. Free workers poll every second and

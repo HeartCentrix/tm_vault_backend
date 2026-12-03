@@ -26,7 +26,7 @@ import time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from sqlalchemy import Text, and_, any_, bindparam, case, cast, delete, exists, func, or_, select, text, update
+from sqlalchemy import Text, and_, any_, bindparam, case, cast, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PGUUID, insert
 from sqlalchemy.exc import IntegrityError
 
@@ -58,6 +58,53 @@ class ChatCatalogueWorkLeaseMoved(ChatCatalogueConflict):
 
 class ChatCatalogueIntegrityError(RuntimeError):
     """Persisted catalogue, source evidence or physical links disagree."""
+
+
+class ChatStagedVersionChanged(ChatCatalogueIntegrityError):
+    """A key this attempt already staged came back as another version (the source moved)."""
+
+
+RESUMABLE = "resumable"
+
+
+def resume_enabled() -> bool:
+    """CHAT_CAPTURE_RESUME: a suspended chat capture keeps its staged rows and the next turn continues
+    it. Off by default until a tenant probe shows `createdDateTime lt` lists the same messages."""
+    return os.getenv("CHAT_CAPTURE_RESUME", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def drop_attempt_links(session, snapshot_id, inventory_id) -> None:
+    """Delete an unpublished inventory's snapshot links by exact type, key and version, 1,000 per
+    statement, through the (snapshot_id, item_type, external_id) index. The old semi-join scanned
+    every link of the user's snapshot (200,000 rows of 40 chats) to drop one 5,000-row chat."""
+    after = ""
+    while True:
+        rows = (await session.execute(select(ChatItemVersion.item_type, ChatInventoryItem.logical_key,
+            ChatInventoryItem.version_id).join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id)
+            .where(ChatInventoryItem.inventory_id == inventory_id, ChatInventoryItem.logical_key > after)
+            .order_by(ChatInventoryItem.logical_key).limit(1000))).all()
+        if not rows:
+            return
+        types, keys, versions = (list(column) for column in zip(*rows))
+        await session.execute(text("""DELETE FROM snapshot_items si
+            USING unnest(CAST(:types AS text[]), CAST(:keys AS text[]), CAST(:versions AS uuid[])) AS k(item_type, external_id, version_id)
+            WHERE si.snapshot_id = :snapshot AND si.item_type = k.item_type AND si.external_id = k.external_id
+              AND si.chat_version_id = k.version_id"""),
+            {"types": types, "keys": keys, "versions": versions, "snapshot": snapshot_id})
+        after = keys[-1]
+
+
+async def drop_unresumed_captures(session, snapshot_id, partition_id) -> None:
+    """The leaf is finishing: suspended captures no turn continued (the chat left the list, failed
+    or ran out of budget) lose their kept rows, as suspension did before resume existed."""
+    attempts = (await session.scalars(select(ChatCaptureAttempt).where(
+        ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.partition_id.is_not_distinct_from(partition_id),
+        ChatCaptureAttempt.state == "SUPERSEDED", ChatCaptureAttempt.failure_reason == RESUMABLE)
+        .order_by(ChatCaptureAttempt.id).with_for_update())).all()
+    for attempt in attempts:
+        await drop_attempt_links(session, snapshot_id, attempt.staged_inventory_id)
+        attempt.failure_reason = "resume_dropped"
+    await session.flush()
 
 
 _ACTIVE = {"CREATED", "ENUMERATING", "CONTENT_PENDING", "VERIFYING", "READY"}
@@ -145,13 +192,8 @@ async def _attempt(session, lease, *, terminal_ok=False):
     return attempt, scope
 
 
-async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | None = None,
-                        observation_hash_version: int = 1) -> CaptureLease:
-    validate_observation_hash_version(observation_hash_version)
-    if folder_path is None:
-        folder_path = f"chats/{scope.chat_id}"
-    if not isinstance(folder_path, str) or not folder_path.strip():
-        raise ValueError("folder_path must be a nonempty string")
+async def _latest_attempt(session, scope):
+    """Lock this snapshot/chat fence for a creator: eligible parents, no publication, latest attempt."""
     # Serialize only competing creators for this exact snapshot/chat fence.
     lock_key = int(_digest([str(scope.snapshot_id), scope.chat_id])[:16], 16)
     if lock_key >= 2 ** 63:
@@ -161,10 +203,65 @@ async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | 
     await _eligible(session, scope, parents)
     previous = await session.scalar(select(ChatCaptureAttempt).where(
         ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == scope.chat_id)
-        .order_by(ChatCaptureAttempt.generation.desc()).limit(1).with_for_update())
+        .order_by(ChatCaptureAttempt.generation.desc()).limit(1).with_for_update()
+        .execution_options(populate_existing=True))
     # After the lock: a publish that held it may just have made this chat terminal.
     if await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id)):
         raise ChatCatalogueConflict("snapshot chat inventory is already terminal")
+    return parents, previous
+
+
+async def _fence_tokens(session, scope, parents):
+    # Partition ownership is independent of a coordinator's parent lease.
+    partition = await session.get(SnapshotPartition, scope.partition_id) if scope.partition_id else None
+    if partition is not None:
+        return dict(snapshot_lease_token=None, job_lease_token=None, partition_lease_token=int(partition.lease_token or 0))
+    return dict(snapshot_lease_token=int(parents[1].lease_token or 0), job_lease_token=int(parents[0].lease_token or 0),
+                partition_lease_token=None)
+
+
+async def resume_capture(session, *, scope: ChatCaptureScope, attempt_id, observation_hash_version: int) -> CaptureLease | None:
+    """Re-fence the suspended capture ``attempt_id`` in place (generation + 1, this turn's lease tokens)
+    so its staged rows carry over; every older lease then fails the generation check. None unless it
+    is this chat's latest capture, suspended (or left active by an earlier turn), with the same scope;
+    the caller then begins a fresh capture, which drops the kept rows."""
+    parents, attempt = await _latest_attempt(session, scope)
+    if attempt is None or attempt.id != attempt_id:
+        return None
+    now = await session.scalar(select(func.clock_timestamp()))
+    tokens = await _fence_tokens(session, scope, parents)
+    if attempt.state in _ACTIVE:
+        # A writer of an earlier turn that died before suspending; a live one of this turn keeps it.
+        if attempt.expires_at > now and all(getattr(attempt, name) == value for name, value in tokens.items()):
+            raise ChatCatalogueConflict("snapshot chat already has an active capture")
+    elif (attempt.state, attempt.failure_reason) != ("SUPERSEDED", RESUMABLE):
+        return None
+    inventory = await _locked(session, ChatInventory, ChatInventory.id == attempt.staged_inventory_id)
+    if (inventory is None or inventory.state != "STAGING" or inventory.capture_attempt_id != attempt.id
+            or inventory.observation_hash_version != observation_hash_version
+            or (attempt.resource_id, attempt.tenant_id, attempt.principal_id, attempt.permission_scope_hash,
+                attempt.authentication_context_sha256, attempt.backend_id, attempt.partition_id)
+            != (scope.resource_id, scope.tenant_id, scope.principal_id, scope.permission_scope_hash,
+                authentication_context_fingerprint(scope), scope.backend_id, scope.partition_id)):
+        return None
+    for name, value in tokens.items():
+        setattr(attempt, name, value)
+    attempt.generation += 1
+    attempt.state, attempt.failure_reason, attempt.evidence = "ENUMERATING", None, None
+    attempt.expires_at = now + timedelta(minutes=5)
+    attempt.evidence_history = [*(attempt.evidence_history or []), {"resumed_generation": attempt.generation}]
+    await session.flush()
+    return CaptureLease(attempt.id, attempt.generation, attempt.expires_at, inventory.id, observation_hash_version)
+
+
+async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | None = None,
+                        observation_hash_version: int = 1) -> CaptureLease:
+    validate_observation_hash_version(observation_hash_version)
+    if folder_path is None:
+        folder_path = f"chats/{scope.chat_id}"
+    if not isinstance(folder_path, str) or not folder_path.strip():
+        raise ValueError("folder_path must be a nonempty string")
+    parents, previous = await _latest_attempt(session, scope)
     now = await session.scalar(select(func.clock_timestamp()))
     if previous and previous.state in _ACTIVE:
         if previous.expires_at > now:
@@ -172,26 +269,20 @@ async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | 
         previous.state = "SUPERSEDED"
         # A crashed writer may have committed provisional links. Replace only
         # its unpublished inventory's exact key/version pairs, never another chat.
-        owned = exists(select(ChatInventoryItem.logical_key).where(
-            ChatInventoryItem.inventory_id == previous.staged_inventory_id,
-            ChatInventoryItem.logical_key == SnapshotItem.external_id,
-            ChatInventoryItem.version_id == SnapshotItem.chat_version_id))
-        await session.execute(delete(SnapshotItem).where(
-            SnapshotItem.snapshot_id == scope.snapshot_id, owned))
+        await drop_attempt_links(session, scope.snapshot_id, previous.staged_inventory_id)
+    elif previous and previous.state == "SUPERSEDED" and previous.failure_reason == RESUMABLE:
+        # A suspended capture this caller does not continue: its kept rows go.
+        previous.failure_reason = "resume_dropped"
+        await drop_attempt_links(session, scope.snapshot_id, previous.staged_inventory_id)
     attempt_id, inventory_id = uuid4(), uuid4()
     generation = previous.generation + 1 if previous else 1
     expires = now + timedelta(minutes=5)
     auth = authentication_context_fingerprint(scope)
-    # Partition ownership is independent of a coordinator's parent lease.
-    partition = await session.get(SnapshotPartition, scope.partition_id) if scope.partition_id else None
-    job_token = int(parents[0].lease_token or 0) if partition is None else None
-    snapshot_token = int(parents[1].lease_token or 0) if partition is None else None
     session.add(ChatCaptureAttempt(id=attempt_id, snapshot_id=scope.snapshot_id,
         resource_id=scope.resource_id, tenant_id=scope.tenant_id, chat_id=scope.chat_id, folder_path=folder_path,
         principal_id=scope.principal_id, permission_scope_hash=scope.permission_scope_hash,
         authentication_context_sha256=auth, backend_id=scope.backend_id, partition_id=scope.partition_id,
-        snapshot_lease_token=snapshot_token, job_lease_token=job_token,
-        partition_lease_token=int(partition.lease_token or 0) if partition is not None else None,
+        **await _fence_tokens(session, scope, parents),
         generation=generation, expires_at=expires, staged_inventory_id=inventory_id))
     await session.flush()
     session.add(ChatInventory(id=inventory_id, capture_attempt_id=attempt_id, tenant_id=scope.tenant_id,
@@ -351,7 +442,7 @@ async def stage_versions(session, *, lease: CaptureLease, items: list[CapturedCh
     for key, (version_hash, item) in sorted(keyed.items()):
         version = by_hash[version_hash]
         if key in existing_entries and existing_entries[key] != version.id:
-            raise ChatCatalogueIntegrityError("staged logical item already has a different version")
+            raise ChatStagedVersionChanged("staged logical item already has a different version")
         old_link = existing_links.get(key)
         if old_link is not None and (old_link.chat_version_id != version.id or old_link.item_type != item.item_type):
             raise ChatCatalogueIntegrityError("snapshot link already has a different version")
@@ -1099,15 +1190,18 @@ async def suspend_capture(session, *, lease, claim, unit_key, next_eligible_at):
     if (attempt.snapshot_id != claim.snapshot_id or attempt.partition_id != claim.partition_id
             or await session.get(SnapshotChatInventory, (attempt.snapshot_id, attempt.chat_id))):
         raise ChatCatalogueConflict("published or unrelated capture cannot suspend")
-    matching = exists(select(ChatInventoryItem.logical_key).where(
-        ChatInventoryItem.inventory_id == attempt.staged_inventory_id,
-        ChatInventoryItem.logical_key == SnapshotItem.external_id,
-        ChatInventoryItem.version_id == SnapshotItem.chat_version_id))
-    await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == attempt.snapshot_id, matching))
+    if resume_enabled():
+        # O(1): the staged rows stay for the next turn's resume_capture (finding D[11]: deleting a
+        # large chat's rows outlasted the 10 s cancel cleanup). begin_capture or the leaf's finish
+        # drop them when no turn continues this capture.
+        reason = RESUMABLE
+    else:
+        await drop_attempt_links(session, attempt.snapshot_id, attempt.staged_inventory_id)
+        reason = 'provider_deferred'
     unit = await provider_work.record_unit_checkpoint(session, claim, unit_key=unit_key, kind='chat')
     unit.next_eligible_at = next_eligible_at
     unit.error = {'code': 'provider_deferred', 'capture_attempt_id': str(attempt.id)}
-    attempt.state, attempt.failure_reason = 'SUPERSEDED', 'provider_deferred'
+    attempt.state, attempt.failure_reason = 'SUPERSEDED', reason
     attempt.evidence_history = [*(attempt.evidence_history or []),
         {'provider_deferred': True, 'next_eligible_at': next_eligible_at.isoformat()}]
     await session.flush()

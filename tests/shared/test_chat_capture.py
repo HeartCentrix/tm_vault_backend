@@ -192,7 +192,7 @@ async def cancelled_capture(monkeypatch, request):
     selected = scope()
     lease = SimpleNamespace(observation_hash_version=1)
     execution = SimpleNamespace(claim=object(), deferred=None) if request.param else None
-    unit = SimpleNamespace(created_at=datetime.now(timezone.utc), deadline_at=datetime.now(timezone.utc)+timedelta(minutes=5), reconciliations=0, key="chat") if request.param else None
+    unit = SimpleNamespace(created_at=datetime.now(timezone.utc), deadline_at=datetime.now(timezone.utc)+timedelta(minutes=5), reconciliations=0, key="chat", checkpoint=None) if request.param else None
     state = SimpleNamespace(entered=asyncio.Event(), started=asyncio.Event(), release=asyncio.Event(),
         cancelled=asyncio.Event(), finished=asyncio.Event(), committed=[], rolled_back=[], errors=[],
         failure=None, late_failure=None, capture=capture)
@@ -393,3 +393,26 @@ async def test_slice_cut_inside_one_second_never_drops_a_message(same):
         assert sorted(seen) == sorted(when) and len(seen) == len(set(seen))
     else:
         assert sliced == "slice_no_progress"
+
+
+def test_pass_two_resume_count_reads_only_the_messages_between_two_cursors():
+    """Part B of D[6]: each cursor move counts the newly covered messages through indexes, not the
+    whole pass (a full join per checkpoint is quadratic in the chat and blocks the event loop)."""
+    module = importlib.import_module("shared.chat_capture")
+    newest = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with module.ChatObservationLedger(scope()) as ledger:
+        for i in range(200):
+            ledger.observe_message(1, {"id": f"m{i}"}, created=newest - timedelta(seconds=i))
+            ledger.record(1, item(f"m{i}"))
+            ledger.record(1, CapturedChatItem("CHAT_ATTACHMENT", f"a{i}", f"m{i}", {"id": f"a{i}", "contentType": "application/vnd.microsoft.card.adaptive"}, None))
+        statements = []
+        ledger.db.set_trace_callback(statements.append)
+        # Messages m10..m49 were created in [newest - 49 s, newest - 9 s): 40 messages with one child each.
+        assert ledger.count_from(1, newest - timedelta(seconds=49), newest - timedelta(seconds=9)) == 80
+        ledger.db.set_trace_callback(None)
+        assert ledger.count_from(1, newest - timedelta(seconds=49)) == 100
+        plan = ledger.db.execute("EXPLAIN QUERY PLAN " + statements[-1]).fetchall()
+        # Driven by the messages' creation range; no step visits every row of the pass.
+        steps = [row[-1] for row in plan]
+        assert any("created>?" in step for step in steps), steps
+        assert not [step for step in steps if step.startswith(("SCAN m", "SCAN o")) or step.endswith("(pass=?)")], steps
