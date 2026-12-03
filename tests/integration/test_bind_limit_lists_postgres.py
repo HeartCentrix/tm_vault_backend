@@ -140,3 +140,27 @@ async def test_cancel_teardown_of_a_job_with_more_snapshots_than_the_bind_limit(
         left = (await session.execute(text("SELECT status::text, count(*) FROM snapshots WHERE job_id = :j "
                                            "GROUP BY 1"), {"j": job})).all()
     assert stats["snapshots"] == N and [tuple(r) for r in left] == [("FAILED", N)]   # torn down
+
+
+async def test_unpaged_legacy_conversation_list_of_more_chats_than_the_bind_limit(db):
+    """Recovery's unpaged conversation list of a legacy (non-catalogue) chat snapshot binds its captured
+    labels' chat ids; one parameter per chat failed past 32,767 chats."""
+    from shared.chat_presentation import list_chat_presentations
+    rid, sid = await db.resource(models.ResourceType.USER_CHATS), uuid4()
+    async with db.factory.begin() as session:
+        session.add(models.Snapshot(id=sid, resource_id=rid, backend_id=db.backend, status=models.SnapshotStatus.COMPLETED,
+                                    extra_data={"chat_presentation_format": 1}))
+        await session.flush()
+        session.add(models.ChatPresentationPlan(snapshot_id=sid, state="PUBLISHED", expected_count=N, published_count=N))
+        await session.flush()
+        for statement in (
+            "INSERT INTO snapshot_items (id, snapshot_id, tenant_id, backend_id, item_type, external_id, name, folder_path, "
+            "content_size, blob_path, is_deleted, metadata, created_at) SELECT gen_random_uuid(), :s, :t, :b, "
+            "'TEAMS_CHAT_MESSAGE', 'm-' || g, 'm', 'chats/c-' || g, 1, 'c/' || g, false, "
+            "json_build_object('chat_id', 'c-' || g), now() FROM generate_series(1, :n) g",
+            "INSERT INTO snapshot_chat_presentations (snapshot_id, chat_id, folder_path, quality, provenance, conflicted, "
+            "policy_version) SELECT :s, 'c-' || g, 'chats/c-' || g, 1, 'captured', false, 1 FROM generate_series(1, :n) g"):
+            await session.execute(text(statement), {"s": sid, "t": db.tenant, "b": db.backend, "n": N})
+    async with db.factory() as session:
+        groups = await list_chat_presentations(session, sid)
+    assert len(groups) == N and {g["presentationSource"] for g in groups} == {"captured"}

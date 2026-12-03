@@ -9,7 +9,8 @@ import logging
 import time
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, exists, func, or_, select, text, union_all
+from sqlalchemy import any_, bindparam, delete, exists, func, or_, select, text, union_all
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
 from shared.chat_catalogue import ChatCatalogueIntegrityError
 from shared.models import (ChatBlobObject, ChatCataloguePin, ChatCaptureAttempt, ChatInventory,
@@ -17,6 +18,11 @@ from shared.models import (ChatBlobObject, ChatCataloguePin, ChatCaptureAttempt,
                            SnapshotChatInventory, SnapshotItem)
 
 log = logging.getLogger(__name__)
+
+
+def _any_uuid(ids):
+    # One uuid[] parameter: asyncpg caps a statement at 32,767, and a snapshot can hold more chats.
+    return any_(bindparam(None, list(ids), type_=ARRAY(PGUUID(as_uuid=True))))
 
 
 def _arguments(owner_id, expires_seconds):
@@ -33,7 +39,9 @@ async def acquire_catalogue_read_pins(session, *, snapshot_ids, owner_kind, owne
     if owner_kind not in {"read", "export", "dr"}:
         raise ValueError("unsupported catalogue pin owner")
     snapshot_ids = set(snapshot_ids)
-    snapshots = list((await session.scalars(select(Snapshot).where(Snapshot.id.in_(snapshot_ids)).order_by(Snapshot.id).with_for_update(read=True))).all())
+    # ponytail: one parameter per restore point in the scope (callers pass the snapshots of the selected
+    # items); bind as uuid[] and drop the per-snapshot union if one selection ever spans >32,767 of them.
+    snapshots =list((await session.scalars(select(Snapshot).where(Snapshot.id.in_(snapshot_ids)).order_by(Snapshot.id).with_for_update(read=True))).all())
     if not snapshot_ids or {s.id for s in snapshots} != snapshot_ids:
         raise ChatCatalogueIntegrityError("read pin snapshot scope no longer exists")
     new_ids = {s.id for s in snapshots if (s.extra_data or {}).get("chat_inventory_format") == 1}
@@ -58,11 +66,11 @@ async def acquire_catalogue_read_pins(session, *, snapshot_ids, owner_kind, owne
             raise ChatCatalogueIntegrityError("snapshot inventory is unavailable for reading")
         covered = set((await session.scalars(select(ChatItemVersion.object_id).join(
             ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
-            ChatInventoryItem.inventory_id.in_({i.id for i in inventories}),
+            ChatInventoryItem.inventory_id == _any_uuid({i.id for i in inventories}),
             ChatItemVersion.object_id.is_not(None)))).all())
         selected = referenced - covered
     required = selected | covered
-    checked = list((await session.scalars(select(ChatBlobObject).where(ChatBlobObject.id.in_(required))
+    checked = list((await session.scalars(select(ChatBlobObject).where(ChatBlobObject.id == _any_uuid(required))
         .order_by(ChatBlobObject.id).with_for_update().execution_options(populate_existing=True))).all()) if required else []
     if len(checked) != len(required) or any(o.state != "LIVE" for o in checked):
         raise ChatCatalogueIntegrityError("required object is not LIVE or is retiring")
@@ -84,7 +92,7 @@ async def renew_catalogue_read_pins(session, *, pin_ids, owner_id, expires_secon
     ids = set(pin_ids)
     if not ids:
         return
-    rows = list((await session.scalars(select(ChatCataloguePin).where(ChatCataloguePin.id.in_(ids))
+    rows = list((await session.scalars(select(ChatCataloguePin).where(ChatCataloguePin.id == _any_uuid(ids))
         .order_by(ChatCataloguePin.id).with_for_update().execution_options(populate_existing=True))).all())
     now = await session.scalar(select(func.clock_timestamp()))
     if len(rows) != len(ids) or any(p.owner_id != owner_id or p.generation != 1 or
@@ -96,7 +104,7 @@ async def renew_catalogue_read_pins(session, *, pin_ids, owner_id, expires_secon
 
 
 async def release_catalogue_read_pins(session, *, pin_ids, owner_id):
-    await session.execute(delete(ChatCataloguePin).where(ChatCataloguePin.id.in_(set(pin_ids)),
+    await session.execute(delete(ChatCataloguePin).where(ChatCataloguePin.id == _any_uuid(set(pin_ids)),
         ChatCataloguePin.owner_id == owner_id, ChatCataloguePin.generation == 1))
 
 
