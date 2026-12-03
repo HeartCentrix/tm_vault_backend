@@ -1865,6 +1865,8 @@ async def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS ix_snapshot_partitions_job_id ON snapshot_partitions (job_id);",
         "CREATE INDEX IF NOT EXISTS ix_jobs_spec_batch_id "
         "ON jobs ((COALESCE((spec)::jsonb ->> 'batch_id', '')));",
+        # Per-resource prior/source lookups; existing databases get it from alembic 0031.
+        "CREATE INDEX IF NOT EXISTS ix_snapshots_resource_created ON snapshots (resource_id, created_at);",
         "CREATE INDEX IF NOT EXISTS ix_worker_heartbeats_last_seen "
         "ON worker_heartbeats (last_seen_at);",
         "CREATE INDEX IF NOT EXISTS ix_work_dead_letter_kind_created "

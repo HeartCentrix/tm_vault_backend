@@ -77,6 +77,7 @@ EXPECTED_CHAIN = [
     ('0028', '0027'),            # SharePoint overlay snapshots
     ('0029', '0028'),            # tenant_dek + encryption_config
     ('0030', '0029'),            # old stale-sweep restore points never a prior
+    ('0031', '0030'),            # snapshots (resource_id, created_at) index
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -106,6 +107,7 @@ PENDING_SUBJECTS = {
     "0028": "SharePoint overlay snapshots",
     "0029": "tenant_dek and encryption_config",
     "0030": "Old stale-sweep restore points",
+    "0031": "Snapshots per-resource history index",
 }
 
 
