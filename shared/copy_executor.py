@@ -96,6 +96,20 @@ async def _scope(session, task):
     return row, params
 
 
+# snapshot_items.metadata is json: it keeps a \u0000 escape that jsonb and json ->/->> reject.
+# Payloads carry it as its exact text, so one such row neither fails a carry nor changes bytes.
+_PAYLOAD = ("(to_jsonb(jsonb_populate_record(src,jsonb_build_object('metadata',NULL)))"
+            " || jsonb_build_object('metadata_text',src.metadata::text))")
+
+
+def nul_safe_metadata(alias: str) -> str:
+    """``{alias}.metadata`` for ->/->> filters only (never stored): the \\u0000 escape swapped for U+FFFD."""
+    return f"replace({alias}.metadata::text,'\\u0000','\\ufffd')::json"
+
+
+_META = nul_safe_metadata("src")
+
+
 def _selection(kind, params):
     """Return CTEs, source selector and validity expression; values stay bound."""
     if kind == "LEGACY_CHAT_ATTACHMENTS":
@@ -111,7 +125,7 @@ def _selection(kind, params):
             source_choice AS (SELECT NULL::uuid AS id),
             selected AS MATERIALIZED (
                 SELECT src.snapshot_id AS source_snapshot_id, 0 AS phase,
-                       (to_jsonb(src) || jsonb_build_object('parent_external_id', c.message_id)) AS payload
+                       (""" + _PAYLOAD + """ || jsonb_build_object('parent_external_id', c.message_id)) AS payload
                   FROM chosen c JOIN snapshot_items src ON src.id=c.id
             )
             """,
@@ -170,15 +184,15 @@ def _selection(kind, params):
             emails AS MATERIALIZED (
                 SELECT src.* FROM source_choice p CROSS JOIN LATERAL snapshot_items_effective(p.id) src
                  WHERE src.item_type='EMAIL'
-                   AND COALESCE(src.metadata->>'source_mailbox','primary')='primary'
+                   AND COALESCE(""" + _META + """->>'source_mailbox','primary')='primary'
                    AND NOT (COALESCE(src.folder_path,'')=ANY(CAST(:excluded_paths AS text[])))
                    AND NOT (src.external_id=ANY(CAST(:tombstoned_ids AS text[])))
-                   AND (NOT :whitelist OR (src.metadata->'raw'->>'parentFolderId')=ANY(CAST(:keep_folder_ids AS text[])))
+                   AND (NOT :whitelist OR (""" + _META + """->'raw'->>'parentFolderId')=ANY(CAST(:keep_folder_ids AS text[])))
                    AND (NOT :exclude_pathless OR COALESCE(src.folder_path,'')<>'')
             ), selected AS MATERIALIZED (
-                SELECT src.snapshot_id AS source_snapshot_id,0 AS phase,to_jsonb(src) AS payload FROM emails src
+                SELECT src.snapshot_id AS source_snapshot_id,0 AS phase,""" + _PAYLOAD + """ AS payload FROM emails src
                 UNION ALL
-                SELECT src.snapshot_id,1,to_jsonb(src)
+                SELECT src.snapshot_id,1,""" + _PAYLOAD + """
                   FROM source_choice p CROSS JOIN LATERAL snapshot_items_effective(p.id) src
                  WHERE src.item_type='EMAIL_ATTACHMENT'
                    AND (NOT :whitelist OR cardinality(CAST(:keep_folder_ids AS text[])) > 0) AND (
@@ -196,7 +210,7 @@ def _selection(kind, params):
     source = ("source_choice p CROSS JOIN LATERAL snapshot_items_effective(p.id) src" if kind == "ARCHIVE_CARRY"
               else "snapshot_items src JOIN source_choice p ON src.snapshot_id=p.id")
     return (prior + """, selected AS MATERIALIZED (
-        SELECT src.snapshot_id AS source_snapshot_id,0 AS phase,to_jsonb(src) AS payload
+        SELECT src.snapshot_id AS source_snapshot_id,0 AS phase,""" + _PAYLOAD + """ AS payload
           FROM """ + source + """
          WHERE """ + filters[kind] + ")", "true")
 
@@ -431,7 +445,7 @@ async def copy_manifest_batch(session, task, *, limit: int) -> dict:
             metadata,is_deleted,indexed_at,backend_id,chat_version_id,created_at)
             SELECT gen_random_uuid(),:tsid,COALESCE(p.tenant_id,:tid),p.item_type,p.external_id,p.parent_external_id,
                    p.name,p.folder_path,p.content_hash,p.content_checksum,p.content_size,p.blob_path,
-                   p.encryption_key_id,COALESCE(p.backup_version,1),p.metadata,COALESCE(p.is_deleted,false),
+                   p.encryption_key_id,COALESCE(p.backup_version,1),COALESCE(CAST(b.payload->>'metadata_text' AS json),p.metadata),COALESCE(p.is_deleted,false),
                    p.indexed_at,p.backend_id,p.chat_version_id,NOW()
               FROM batch b CROSS JOIN LATERAL jsonb_populate_record(NULL::snapshot_items,b.payload::jsonb) p
              WHERE (SELECT ok FROM batch_validity)

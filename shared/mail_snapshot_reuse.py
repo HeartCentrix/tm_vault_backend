@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from sqlalchemy import text
 
-from shared.copy_executor import newest_first
+from shared.copy_executor import newest_first, nul_safe_metadata
 
 # Prior = newest COMPLETED/PARTIAL snapshot of a DIFFERENT job that actually holds mail rows (a
 # 0-row run - fingerprint-skip, empty delta - must not restart the chain empty; an overlay holds
@@ -61,7 +61,7 @@ async def reuse_unchanged_mail_snapshot(session, *, resource_id, target_snapshot
         return None
     if keep_folder_ids is not None and await session.scalar(text(
             "SELECT EXISTS (SELECT 1 FROM snapshot_items_effective(CAST(:prior AS UUID)) x "
-            "WHERE x.item_type = 'EMAIL' AND COALESCE(x.metadata::jsonb->'raw'->>'parentFolderId', '') "
+            "WHERE x.item_type = 'EMAIL' AND COALESCE(" + nul_safe_metadata("x") + "->'raw'->>'parentFolderId', '') "
             "<> ALL(CAST(:keep AS TEXT[])))"), {"prior": str(prior.id), "keep": list(keep_folder_ids)}):
         return None
     from shared.snapshot_reuse import point_at

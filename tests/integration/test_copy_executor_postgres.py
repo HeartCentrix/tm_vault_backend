@@ -491,3 +491,22 @@ async def test_overlay_that_owns_no_rows_is_still_the_prior(store):
     task, copied = await _copy(store)
     assert task.params["prior_snapshot_id"] == str(overlay)
     assert copied == ["kept", "kept::att"]
+
+
+async def test_mail_carry_copies_a_row_whose_json_metadata_holds_a_nul_escape_byte_identically(store):
+    """json accepts \\u0000, jsonb (and json ->/->> parsing) reject it: one such row must not fail the carry."""
+    nul = {"z": 1, "subject": "a\x00b", "raw": {"parentFolderId": "inbox"}}
+    await store.add("nul", kind="EMAIL", metadata=nul)
+    await store.add("nul::att", kind="EMAIL_ATTACHMENT", parent="nul", metadata={"name": "x\x00"})
+    await store.add("plain", kind="EMAIL", metadata={"raw": {"parentFolderId": "inbox"}})
+    task = await store.task("MAIL_CARRY", keep_folder_ids=["inbox"])
+    await prepare(store, task)
+    while not (await batch(store, task, 20))["done"]:
+        pass
+    assert [r["external_id"] for r in await store.rows()] == ["nul", "plain", "nul::att"]
+    async with store.factory() as s:
+        texts = (await s.execute(text(
+            "SELECT array_agg(metadata::text ORDER BY snapshot_id=:t, external_id) FROM snapshot_items "
+            "GROUP BY external_id ORDER BY external_id"), {"t": store.target})).scalars().all()
+    assert all(src == dst for src, dst in texts) and len(texts) == 3
+    assert "\\u0000" in texts[0][1]
