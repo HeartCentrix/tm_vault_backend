@@ -8,7 +8,7 @@ from sqlalchemy import (
     Index, UniqueConstraint, Float, text as sql_text,
 )
 from sqlalchemy.ext.mutable import MutableDict
-from sqlalchemy.orm import relationship, synonym
+from sqlalchemy.orm import deferred, relationship, synonym
 from sqlalchemy.dialects.postgresql import UUID
 import enum
 
@@ -1799,6 +1799,8 @@ class SnapshotChatInventory(Base):
     finished_at = Column(DateTime(timezone=True), nullable=False)
     failure_reason = Column(Text)
     uploaded_bytes = Column(BigInteger, nullable=False, default=0)
+    # New items this chat added to its backup's live progress; NULL until counted (alembic 0033).
+    live_new_items = deferred(Column(BigInteger))
     __table_args__ = (CheckConstraint("coverage_status IN ('PARTIAL','COMPLETE')", name="ck_snapshot_chat_coverage"),)
 
 
