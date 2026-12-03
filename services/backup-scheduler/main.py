@@ -1406,7 +1406,12 @@ async def startup():
                                 "  FROM snapshot_items "
                                 " WHERE snapshot_id = :sid "
                                 "   AND blob_path IS NOT NULL "
-                                "   AND backend_id IS NOT NULL"
+                                "   AND backend_id IS NOT NULL "
+                                # Mail message blobs may be a row's only copy of its body
+                                # (shared/mail_raw.py): left in place; a leak is the safe side.
+                                # ponytail: reclaim with an orphan GC if cancelled initial
+                                # backups become common.
+                                "   AND item_type <> 'EMAIL'"
                             ),
                             {"sid": sid},
                         )).all()

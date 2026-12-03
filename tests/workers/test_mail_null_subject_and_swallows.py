@@ -82,9 +82,9 @@ class TestEmailItemName:
 
 
 def test_both_email_row_builders_use_the_helper():
-    """Tier-1 ``backup_batch`` dict rows and the ``backup_message_batch``
-    ORM rows — the two EMAIL writers that took name straight from Graph."""
-    assert _SRC.count("_email_item_name(msg, msg_id)") == 2
+    """Tier-1 ``backup_batch`` dict rows — the EMAIL writer that took name straight from Graph
+    (the dead ``backup_message_batch`` was removed in P3)."""
+    assert _SRC.count("_email_item_name(msg, msg_id)") == 1
     assert 'name=msg.get("subject", msg_id)' not in _SRC
     assert '"name": msg.get("subject", msg_id)' not in _SRC
 

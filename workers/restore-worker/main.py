@@ -34,6 +34,7 @@ from shared.models import (
 )
 from shared.message_bus import message_bus
 from shared.config import settings
+from shared.mail_raw import email_blob_reader, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
@@ -3466,8 +3467,10 @@ class RestoreWorker:
         """
         from mail_restore import MailRestoreEngine
 
-        metadata = self._get_item_metadata(item)
-        raw_data = metadata.get("raw", {})
+        # Raises MailRawUnavailable for a body-in-blob row whose blob is gone: never POST an empty body.
+        _body_tenant = str(getattr(item, "tenant_id", None) or getattr(resource, "tenant_id", None))
+        raw_data = await load_mail_raw(item, email_blob_reader(
+            lambda: azure_storage_manager.get_shard_for_resource(_body_tenant, _body_tenant), _body_tenant))
         user_id = resource.external_id
 
         # Pull the EMAIL_ATTACHMENT children for this message so we can
@@ -5303,6 +5306,10 @@ class RestoreWorker:
             if not isinstance(metadata.get("raw"), dict):
                 raise ValueError("captured binary attachments require descriptor-aware export")
             return metadata["raw"]
+        if raw_in_blob(item):
+            # Body-in-blob EMAIL row: the email container only; a miss raises (item counts as failed).
+            return await load_mail_raw(item, email_blob_reader(
+                azure_storage_manager.get_shard_for_item(item), item.tenant_id))
         if metadata.get("raw"):
             return metadata["raw"]
 

@@ -25,6 +25,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from shared.azure_storage import azure_storage_manager
+from shared.mail_raw import MailRawUnavailable, email_blob_reader, load_mail_raw
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
@@ -253,7 +254,14 @@ class MailRestoreEngine:
         (400, 404, non-HTTP exceptions) are captured in the returned
         ItemOutcome and never propagate.
         """
-        raw = (msg_item.extra_data or {}).get("raw") or {}
+        try:
+            raw = await load_mail_raw(msg_item, email_blob_reader(
+                lambda: azure_storage_manager.get_shard_for_resource(str(self.target.tenant_id), str(self.target.tenant_id)),
+                getattr(msg_item, "tenant_id", None) or self.target.tenant_id))
+        except MailRawUnavailable as exc:
+            print(f"[{self.worker_id}] [MAIL-RESTORE] {exc}")
+            return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
+                               outcome="failed", reason="body_unavailable")
         imid = raw.get("internetMessageId")
 
         if folder_id is None:

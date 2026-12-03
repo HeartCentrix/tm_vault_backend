@@ -43,6 +43,7 @@ ARCHIVE_PST_ROOT = os.getenv("ARCHIVE_PST_ROOT_FOLDER", "Online Archive (Recover
 
 class MailPstWriter(PstWriterBase):
     item_type = "EMAIL"
+    collect_batch = 16         # same order of fan-out as the MBOX/EML exporter's fetch batch
     cli_kind = "mail"
     # Block budget defaults from the base class (3 blocks/msg for PC +
     # Recipient TC + body subnode; attachment data adds blocks based on
