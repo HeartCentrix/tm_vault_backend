@@ -134,10 +134,12 @@ class PstWriterBase:
             except Exception as exc:
                 return None, exc
 
-        # A batch at a time when the writer allows it (mail: one body GET per message once
-        # bodies live in the blob store); results are handled in item order, as before.
+        # A batch at a time only for groups holding body-in-blob mail rows (one body GET per
+        # message); every other group collects one by one exactly as before. Results are handled
+        # in item order either way.
+        from shared.mail_raw import raw_in_blob
         outcomes: list = []
-        step = max(1, self.collect_batch)
+        step = max(1, self.collect_batch) if any(raw_in_blob(i) for i in group.items) else 1
         for start in range(0, len(group.items), step):
             outcomes += await asyncio.gather(*(_collect(i) for i in group.items[start:start + step]))
 

@@ -41,8 +41,32 @@ async def test_mail_pst_collects_in_parallel_batches_in_order(monkeypatch, tmp_p
     import shared.pstwriter_cli as cli
     monkeypatch.setattr(cli, "convert_to_pst", fake_convert)
     ids = [f"m{i}" for i in range(40)] + ["skip", "bad", "none"]
-    group = SimpleNamespace(items=[SimpleNamespace(external_id=i) for i in ids], key="g", pst_filename="g.pst")
+    group = SimpleNamespace(items=[SimpleNamespace(external_id=i, extra_data={"raw": {}, "raw_in_blob": i == "m3"})
+                                   for i in ids], key="g", pst_filename="g.pst")
     result = await MailPstWriter().write(group, tmp_path)
     assert state["peak"] > 1
     assert converted == [[f"m{i}" for i in range(40)]]
     assert (result.failed_count, result.skipped_count) == (2, 1)
+
+
+async def test_a_group_without_body_in_blob_rows_collects_one_at_a_time_as_before(monkeypatch, tmp_path):
+    state = {"now": 0, "peak": 0}
+
+    async def collect(self, item, shard, container):
+        state["now"] += 1
+        state["peak"] = max(state["peak"], state["now"])
+        await asyncio.sleep(0.005)
+        state["now"] -= 1
+        return {"id": item.external_id}
+
+    async def fake_convert(kind, items, path, **kwargs):
+        path.write_bytes(b"pst")
+        return len(list(items))
+
+    monkeypatch.setattr(MailPstWriter, "_collect_graph_item", collect)
+    import shared.pstwriter_cli as cli
+    monkeypatch.setattr(cli, "convert_to_pst", fake_convert)
+    group = SimpleNamespace(items=[SimpleNamespace(external_id=f"m{i}", extra_data={"raw": {"id": i}})
+                                   for i in range(10)], key="g", pst_filename="g.pst")
+    await MailPstWriter().write(group, tmp_path)
+    assert state["peak"] == 1
