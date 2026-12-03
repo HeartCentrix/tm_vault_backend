@@ -1740,7 +1740,7 @@ async def list_activities(
         # same dedup the Overview + User-list endpoints use, so the Activity
         # row headline stays in sync with both.
         # A whole-tenant click's batch_resource_ids holds every resource
-        # (~36.7k at TM); one query pair per group, bounded by the page size.
+        # (~36.7k at TM); one query pair per legacy (no batch_id) group, bounded by the page size.
         # Tier-1→Tier-2 handoff flicker fix. A "Backup all" click
         # creates a Tier-1 Job with batch_resource_ids = [9 ENTRA_USERs].
         # Tier-2 fanout Jobs (USER_MAIL / USER_ONEDRIVE / USER_CHATS /
@@ -1762,6 +1762,8 @@ async def list_activities(
         )
         group_storage: Dict[Tuple[Any, str, str], Tuple[int, int]] = {}
         for group_key, children in groups.items():
+            if group_key[1] == "BATCH":
+                continue  # row comes from backup_batches; only legacy groups read group_storage
             res_ids: Set[Any] = set()
             for c in children:
                 for rid in (c.batch_resource_ids or []):
