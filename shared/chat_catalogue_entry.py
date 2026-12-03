@@ -543,7 +543,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 raise ChatCatalogueAdoptionError("chat partition allowlist differs from its claimed scope")
     started = datetime.now(timezone.utc)
     # Yielding costs a re-claim and a full chat re-list; keep a fresh turn
-    # productive for at least this long before fair checkpoints apply.
+    # productive for at least this long after its listing before fair checkpoints apply.
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
     errors, completed, planned, selected, external = [], 0, 0, set(), []
     laps, lap_at, processed = {}, [turn_started], 0
@@ -554,6 +554,10 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         async with pinned_chat_source(graph_client, principal_id=principal) as source:
             chats = await _chat_list(source)
             lap("list")
+            # The next turn lists every chat again (1 request/s per user), so a turn works for at
+            # least 4x its own listing time: listing stays under 1/5 of the run instead of growing
+            # with chats x turns. ponytail: a stored per-run chat list would drop re-lists entirely.
+            turn_started, min_turn_s = time.monotonic(), max(min_turn_s, 4 * laps["list"])
             selected = set(chats) if allowed is None else set(chats) & allowed
             planned = len(chats) if allowed is None else len(allowed)
             if allowed is not None and allowed - set(chats):
