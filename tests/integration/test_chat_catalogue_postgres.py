@@ -704,6 +704,35 @@ async def test_staging_that_waits_past_its_lease_on_a_shared_object_still_stages
         await _wait_for_lock(store, "chat_blob_objects")
         await asyncio.sleep(max(0, (expires - datetime.now(timezone.utc)).total_seconds()) + 0.05)
     assert (await staging).staged_items == 2
+    # Its commit left a live lease: the next batch (and the keeper's renew) still enter the fence.
+    assert (await store.stage(lease, [message(graph_id="message-beta")])).staged_items == 1
+
+
+async def test_copy_that_outlives_its_lease_leaves_the_capture_live(store):
+    """copy_versions is O(chat) INSERT...SELECTs under the attempt row lock (~2.2M items outran the
+    ~300 s lease): its commit must leave a live lease, or the keeper's next renew and the publish
+    throw away every changed-only and member-copy run of the largest chat."""
+    source, _, published = await store.capture([message()])
+    scope = await store.new_scope()
+    lease = await store.begin(scope)
+    expires = datetime.now(timezone.utc) + timedelta(seconds=1)
+    async with store.factory.begin() as session:
+        await session.execute(update(models.ChatCaptureAttempt).where(models.ChatCaptureAttempt.id == lease.attempt_id).values(expires_at=expires))
+
+    async def copy():
+        async with store.factory.begin() as session:
+            return await api().copy_versions(session, lease=lease, inventory_id=published.inventory_id,
+                                             source_snapshot_id=source.snapshot_id)
+    async with store.factory.begin() as blocker:
+        await blocker.scalar(select(models.ChatInventory).where(models.ChatInventory.id == published.inventory_id).with_for_update())
+        copying = asyncio.create_task(copy())
+        await _wait_for_lock(store, "chat_inventories")
+        await asyncio.sleep(max(0, (expires - datetime.now(timezone.utc)).total_seconds()) + 0.05)
+    assert await copying == 1
+    async with store.factory.begin() as session:
+        await api().renew_capture(session, lease=lease)
+        result = await api().publish_inventory(session, lease=lease, copy_evidence=(datetime.now(timezone.utc), None))
+    assert result.outcome == "complete" and result.item_count == 1
 
 
 async def test_migration_upgrade_preserves_legacy_rows_and_readiness_requires_catalogue(store, monkeypatch):

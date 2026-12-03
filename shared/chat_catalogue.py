@@ -198,13 +198,18 @@ async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | 
     return CaptureLease(attempt_id, generation, expires, inventory_id, observation_hash_version)
 
 
+async def _extend(session, attempt, lease_seconds=300):
+    # The attempt row lock taken on entry is the fence: a stage or copy that outlived the lease while
+    # holding it commits a live lease, or the keeper's next renew and the publish throw the capture away.
+    attempt.expires_at = await session.scalar(select(func.clock_timestamp())) + timedelta(seconds=lease_seconds)
+
+
 async def renew_capture(session, *, lease: CaptureLease, lease_seconds: int = 300) -> CaptureLease:
     """Extend a live fence in a short DB transaction between external I/O calls."""
     if type(lease_seconds) is not int or lease_seconds <= 0:
         raise ValueError("lease_seconds must be a positive integer")
     attempt, _ = await _attempt(session, lease)
-    now = await session.scalar(select(func.clock_timestamp()))
-    attempt.expires_at = now + timedelta(seconds=lease_seconds)
+    await _extend(session, attempt, lease_seconds)
     await session.flush()
     inventory = await session.get(ChatInventory, attempt.staged_inventory_id)
     return CaptureLease(attempt.id, attempt.generation, attempt.expires_at, attempt.staged_inventory_id,
@@ -373,6 +378,7 @@ async def stage_versions(session, *, lease: CaptureLease, items: list[CapturedCh
         await session.execute(insert(ChatInventoryItem).values(entries))
         await session.execute(insert(SnapshotItem.__table__).values(links))
     attempt.state = "ENUMERATING"
+    await _extend(session, attempt)
     return StageResult(len(entries), new_versions)
 
 
@@ -396,6 +402,7 @@ async def copy_versions(session, *, lease: CaptureLease, inventory_id, source_sn
     # publish an empty chat. KEY SHARE keeps GC (FOR UPDATE SKIP LOCKED) off it until commit.
     if await session.scalar(select(ChatInventory.id).where(ChatInventory.id == inventory_id)
                             .with_for_update(read=True, key_share=True)) is None:
+        await _extend(session, attempt)
         return None
     params = {"staged": inventory.id, "inventory": inventory_id, "groups": list(excluded_groups),
               "messages": sorted(_MESSAGE_TYPES), "snapshot": scope.snapshot_id, "folder": attempt.folder_path,
@@ -419,9 +426,11 @@ async def copy_versions(session, *, lease: CaptureLease, inventory_id, source_sn
         WHERE ii.inventory_id = :staged AND {_GROUP} <> ALL(CAST(:groups AS text[]))"""), params)).rowcount
     if entries != links:
         await nested.rollback()
+        await _extend(session, attempt)
         return None
     await nested.commit()
     attempt.state = "ENUMERATING"
+    await _extend(session, attempt)
     return entries
 
 
