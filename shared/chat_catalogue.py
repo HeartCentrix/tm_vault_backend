@@ -782,8 +782,13 @@ async def _overlay_unchanged(session, params, expected) -> bool:
     (shared.mail_overlay): base COMPLETED/PARTIAL, one level, at most CHAT_OVERLAY_MAX_AGE_DAYS old,
     own + removed rows at most CHAT_OVERLAY_MAX_RATIO x the base's chat rows. False, with nothing
     written, when the caller must copy (an already-overlaid snapshot of a resumed turn copies too).
-    ponytail: still one full copy per resource every CHAT_OVERLAY_MAX_AGE_DAYS (O(chat set) a week, kept for
-    the retention period); dropping it needs multi-level or per-chat bases shared with mail/archive overlays."""
+    ponytail: both fallbacks make the caller copy every linked chat's rows in one statement, O(chat set):
+    the age cap once a week per resource that changed (that copy is retained for the retention period), and the
+    ratio once own + removed (changes since the base, whole changed chats counted) pass that share of the base,
+    so at most 1/ratio x the change work it follows. The age cap is load-bearing: it bounds the per-entry
+    re-match of chats changed since the base (paid every run) and the overlays retention rebases, O(rows) each,
+    when the base expires. The weekly full read (CHAT_INCREMENTAL_RECONCILE_HOURS) is O(chat set) a week too.
+    Dropping the weekly copy needs per-chat or multi-level bases, shared with mail/SharePoint/archive overlays."""
     p = dict(params, active=sorted(_ACTIVE), snapshot=str(params["snapshot"]), source=str(params["source"]))
     target = (await session.execute(text(
         "SELECT created_at FROM snapshots WHERE id = :snapshot AND status = 'IN_PROGRESS' "
