@@ -1675,6 +1675,8 @@ async def init_db() -> None:
         # together (reuse snapshot); validation trigger below enforces.
         "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS reuse_of_snapshot_id UUID REFERENCES snapshots(id) ON DELETE RESTRICT;",
         "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS reuse_chain_root_id UUID REFERENCES snapshots(id) ON DELETE RESTRICT;",
+        # Recovery anchor stamp (alembic 0039).
+        "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS inventory_stamp SMALLINT;",
         # Overlay mail snapshots (MAIL_OVERLAY_DDL below; docs/mail-overlay-snapshots.md).
         MAIL_OVERLAY_DDL[0] + ";",
         # Chat live progress counts each published chat once (alembic 0033).
@@ -1880,6 +1882,9 @@ async def init_db() -> None:
         "WHERE status IN ('COMPLETED','PARTIAL') AND (item_count > 0 OR bytes_total > 0);",
         "CREATE INDEX IF NOT EXISTS ix_snapshots_resource_full ON snapshots (resource_id, created_at) "
         "WHERE status IN ('COMPLETED','PARTIAL') AND reuse_of_snapshot_id IS NULL AND reuse_chain_root_id IS NULL;",
+        # Newest stamped restore point of a resource; existing databases get it from alembic 0039.
+        "CREATE INDEX IF NOT EXISTS ix_snapshots_inventory_stamp ON snapshots (resource_id, created_at) "
+        "WHERE inventory_stamp IS NOT NULL;",
         # Foreign keys / per-chat lookups on tables that grow every run (0034).
         "CREATE INDEX IF NOT EXISTS ix_archive_item_receipt ON archive_item_work (receipt_item_id) "
         "WHERE receipt_item_id IS NOT NULL;",

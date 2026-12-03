@@ -233,3 +233,12 @@ def test_boot_ddl_creates_the_work_history_prune_indexes(monkeypatch):
                   "ix_copy_workflow_prunable ON copy_workflows (completed_at) "
                   "WHERE state = 'COMPLETED' AND NOT parent_settle_pending"):
         assert any("CREATE INDEX IF NOT EXISTS " + index in s for s in statements), index
+
+
+def test_boot_ddl_adds_the_inventory_stamp_and_its_index(monkeypatch):
+    """Migration 0039 adds snapshots.inventory_stamp and builds its partial index concurrently;
+    bootstrap databases need both, with the literal predicate restore_point spells."""
+    statements = _boot_statements(monkeypatch)
+    assert any("ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS inventory_stamp SMALLINT" in s for s in statements)
+    assert any("CREATE INDEX IF NOT EXISTS ix_snapshots_inventory_stamp ON snapshots (resource_id, created_at) "
+               "WHERE inventory_stamp IS NOT NULL" in s for s in statements)

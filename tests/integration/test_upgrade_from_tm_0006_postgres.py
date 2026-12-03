@@ -126,6 +126,17 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
                 "(to_regclass('ix_archive_item_copy_task'), to_regclass('ix_copy_workflow_prunable'))"))).scalars().all()
         assert sorted(valid) == ["ix_archive_item_copy_task", "ix_copy_workflow_prunable"]
         assert "ix_archive_item_copy_task" in plan, plan
+
+        # 0039: the Recovery anchor stamp column and its valid partial index.
+        async with engine.begin() as conn:
+            stamp = await conn.scalar(text(
+                "SELECT data_type FROM information_schema.columns WHERE table_name='snapshots' "
+                "AND column_name='inventory_stamp' AND table_schema=current_schema()"))
+            index = (await conn.execute(text(
+                "SELECT indisvalid, pg_get_expr(indpred, indrelid) FROM pg_index "
+                "WHERE indexrelid = to_regclass('ix_snapshots_inventory_stamp')"))).one()
+        assert stamp == "smallint"
+        assert index == (True, "(inventory_stamp IS NOT NULL)")
     finally:
         await engine.dispose()
         async with admin.connect() as conn:
