@@ -10674,6 +10674,10 @@ class BackupWorker:
                     # CHAT_ATTACHMENT / CHAT_HOSTED_CONTENT rows are missing
                     # — folded into the honesty verdict at the gate below.
                     _chat_att_copy = {"failed": 0}
+                    # Gap runs (TM finding G): failed re-reads whose stored
+                    # inventory still landed in this snapshot ("failed" in
+                    # _chat_outcomes). See the gap stamp at the gate below.
+                    _chat_gap_stored_only = {"n": 0}
 
                     # Multi-app sharding: spread chat drains across all
                     # healthy app registrations so 145 chats use 12 RPS
@@ -12369,6 +12373,8 @@ class BackupWorker:
                             _chat_outcomes["ok"] += 1
                         else:
                             _chat_outcomes["failed"] += 1
+                            if _chat_gap and _inventory_ok:
+                                _chat_gap_stored_only["n"] += 1
                         # Return None as the new cursor when the drain
                         # failed so the end-of-drain merge does not write
                         # new_tokens[cid]; existing saved_cursor stays
@@ -12535,6 +12541,22 @@ class BackupWorker:
                             _chat_att_copy["failed"],
                         )
                     )
+                    # TM finding G: a gap run is a usable restore point only
+                    # once every planned chat's stored inventory is in it. A
+                    # failed write, a dead coroutine or a chat the timeout
+                    # never ran keeps the next run a gap run.
+                    # ponytail: fail closed; a chat that misses every gap run
+                    # keeps the resource in gap mode (re-read window grows),
+                    # add a per-chat gap record if that shows up.
+                    if _chat_gap and (
+                        _chat_outcomes["ok"] + _chat_gap_stored_only["n"]
+                        + _chat_outcomes["suppressed"] < len(chat_ids_to_drain)
+                        or _chat_att_copy["failed"]
+                    ):
+                        if not await self._patch_snapshot_extra_data(
+                            snapshot.id, {"chat_carry_forward_failed": True},
+                        ):
+                            raise RuntimeError("incomplete chat gap run not recorded")
                     if _chat_honesty_status is SnapshotStatus.FAILED:
                         # EnumerationFailed routes to _backup_one, which
                         # marks the snapshot FAILED with failure_reason in
@@ -33837,7 +33859,10 @@ class BackupWorker:
         usable carry-forward source (failed, abandoned IN_PROGRESS, cancelled, or a failed
         required copy) — the shared chat cursors may then have moved past messages no
         usable snapshot holds. ``since`` is the newest usable snapshot's start minus 5 min
-        (Graph/DB clock skew) as a cursor string, or None when there is no usable snapshot."""
+        (Graph/DB clock skew) as a cursor string, or None when there is no usable snapshot.
+        A gap is recorded on ``snapshot_id`` (chat_gap_run): such a run is usable only once
+        every chat partition COMPLETED, since a shard that never finished never wrote its
+        chats' stored inventory (a shard's own shortfall stamps chat_carry_forward_failed)."""
         async with async_session_factory() as session:
             row = (await session.execute(text("""
                 WITH attempts AS (
@@ -33846,6 +33871,10 @@ class BackupWorker:
                            AND extra_data->>'cancelled_at' IS NULL
                            AND COALESCE(extra_data->>'copy_required_failed','false') <> 'true'
                            AND COALESCE(extra_data->>'chat_carry_forward_failed','false') <> 'true'
+                           AND NOT (COALESCE(extra_data->>'chat_gap_run','false') = 'true'
+                                    AND EXISTS (SELECT 1 FROM snapshot_partitions p
+                                                 WHERE p.snapshot_id = snapshots.id
+                                                   AND p.status <> 'COMPLETED'))
                            AS usable
                       FROM snapshots
                      WHERE resource_id = :rid AND id <> :sid
@@ -33857,6 +33886,8 @@ class BackupWorker:
             """), {"rid": str(resource_id), "sid": str(snapshot_id)})).one()
         if row.latest_usable is None or row.latest_usable:
             return False, None
+        if not await self._patch_snapshot_extra_data(snapshot_id, {"chat_gap_run": True}):
+            raise RuntimeError(f"chat gap run {snapshot_id} not recorded")
         if row.since is None:
             return True, None
         since = row.since.replace(tzinfo=None) - timedelta(minutes=5)

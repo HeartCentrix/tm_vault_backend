@@ -6,7 +6,9 @@ carry-forward source is the last good snapshot, which never had those messages.
 Fix: when any attempt since the last good snapshot is not a usable restore point, the next
 run reads every chat from that good snapshot's start, not from the shared cursor, and every
 chat writes its whole stored inventory into the new snapshot (no sparse skip), so messages the
-failed run read are in it even when the chat's claim is lost or its re-read fails."""
+failed run read are in it even when the chat's claim is lost or its re-read fails. A gap run that
+settles PARTIAL without some chat's stored inventory (a failed write, a chat that died or never ran,
+an unfinished shard) is not a usable restore point, so the run after it is a gap run too."""
 import ast
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -144,8 +146,10 @@ async def after_earlier_run(store, earlier_status):
     return now
 
 
-async def back_up_chat(store, monkeypatch, worker_module, drain_code, *, chat_lu, graph):
-    """One USER_CHATS run of the chat through the legacy writer; returns its snapshot's message ids."""
+async def drain_chat(store, monkeypatch, worker_module, drain_code, *, chat_lu, graph, planned=(CHAT,), ok=0,
+                     persisted=0, attachments=None):
+    """Drain the chat in one USER_CHATS run of the legacy writer. ``planned`` lists the run's chats;
+    ``ok`` / ``persisted`` stand for what the run's other chats already landed. Returns the namespace."""
     monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
     scope = await store.new_scope()
     worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
@@ -158,21 +162,27 @@ async def back_up_chat(store, monkeypatch, worker_module, drain_code, *, chat_lu
         '_chat_gap': gap, '_chat_gap_since': since,
         'tenant': SimpleNamespace(id=store.tenant), 'snapshot': SimpleNamespace(id=scope.snapshot_id),
         'chat_meta': {CHAT: {'displayName': 'Gap chat', 'chatType': 'group', 'topic': 'Gap chat', 'memberNames': []}},
-        'chat_last_updated_map': {CHAT: chat_lu}, 'chat_ids_to_drain': [CHAT], 'graph_client': SimpleNamespace(GRAPH_URL='https://graph.invalid'),
+        'chat_last_updated_map': {CHAT: chat_lu}, 'chat_ids_to_drain': list(planned), 'graph_client': SimpleNamespace(GRAPH_URL='https://graph.invalid'),
         '_pick_chat_client': lambda cid: graph, '_shard_scope_fps': {}, 'per_chat_sem': asyncio.Semaphore(1),
         '_streaming_enabled': True, '_interleave_hc': False, '_interleave_att': False, '_hc_tasks': [], '_att_tasks': [],
-        '_chat_fanout_cancelled': False, '_persisted_total': 0, '_persisted_bytes': 0, 'new_failures': {},
-        '_progress': {'chats_done': 0, 'msgs': 0}, '_chat_outcomes': {'ok': 0, 'failed': 0, 'suppressed': 0},
-        '_chat_att_copy': {'failed': 0}, 'cancel_check_every': 100, 'user_label': 'user', 'job_id': None,
-        '_copy_chat_attachment_rows_to_snapshot': AsyncMock(return_value=0),
+        '_chat_fanout_cancelled': False, '_persisted_total': persisted, '_persisted_bytes': 0, 'new_failures': {},
+        '_progress': {'chats_done': 0, 'msgs': 0}, '_chat_outcomes': {'ok': ok, 'failed': 0, 'suppressed': 0},
+        '_chat_att_copy': {'failed': 0}, '_chat_gap_stored_only': {'n': 0}, 'cancel_check_every': 100, 'user_label': 'user', 'job_id': None,
+        '_copy_chat_attachment_rows_to_snapshot': attachments or AsyncMock(return_value=0),
     })
     exec(drain_code, ns)
     with chat_write_scope(await capture_chat_write_scope(store.factory, scope.snapshot_id)):
         await ns['_drain_one_chat'](CHAT)
+    return ns
+
+
+async def back_up_chat(store, monkeypatch, worker_module, drain_code, *, chat_lu, graph):
+    """One USER_CHATS run of the chat through the legacy writer; returns its snapshot's message ids."""
+    ns = await drain_chat(store, monkeypatch, worker_module, drain_code, chat_lu=chat_lu, graph=graph)
     async with store.factory() as db:
         ids = set((await db.execute(text("SELECT external_id FROM snapshot_items WHERE snapshot_id = :s "
-                                         "AND item_type = 'TEAMS_CHAT_MESSAGE'"), {'s': scope.snapshot_id})).scalars())
-    return ids, ns['_chat_outcomes'], since, ns['_copy_chat_attachment_rows_to_snapshot'].await_count
+                                         "AND item_type = 'TEAMS_CHAT_MESSAGE'"), {'s': ns['snapshot'].id})).scalars())
+    return ids, ns['_chat_outcomes'], ns['_chat_gap_since'], ns['_copy_chat_attachment_rows_to_snapshot'].await_count
 
 
 async def test_retry_with_lost_claim_holds_what_the_failed_run_read(store, monkeypatch, worker_module, drain_code):
@@ -204,3 +214,89 @@ async def test_run_after_a_usable_one_stays_sparse(store, monkeypatch, worker_mo
     ids, outcomes, _, attachment_copies = await back_up_chat(store, monkeypatch, worker_module, drain_code,
         chat_lu=_iso(m3_at if new_message else now - timedelta(hours=2)), graph=Graph([message('m3', m3_at)]))
     assert ids == ({'m3'} if new_message else set()) and outcomes['ok'] == 1 and attachment_copies == 0
+
+
+# ── A gap run that settles PARTIAL without every chat's stored inventory keeps the gap open ──
+@pytest.fixture(scope='module')
+def settle_code(worker_module):
+    """The handler's real end-of-drain gate for chats (evaluate_drain_honesty through the
+    PARTIAL stamp), lifted out as ``_settle_chat_run()`` returning the run's verdict."""
+    tree = ast.parse(Path(worker_module.__file__).read_text())
+    outer = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == '_backup_user_content_parallel')
+    starts = lambda s: isinstance(s, ast.Assign) and ast.unparse(s.value).startswith('evaluate_drain_honesty(') and "unit='chat'" in ast.unparse(s.value)
+    block = next(b for n in ast.walk(outer) for b in (getattr(n, 'body', None), getattr(n, 'orelse', None))
+                 if isinstance(b, list) and any(starts(s) for s in b))
+    first = next(i for i, s in enumerate(block) if starts(s))
+    last = next(i for i, s in enumerate(block) if i > first and isinstance(s, ast.If)
+                and ast.unparse(s.test) == '_chat_honesty_status is SnapshotStatus.PARTIAL')
+    fn = ast.AsyncFunctionDef(name='_settle_chat_run', args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                              body=block[first:last + 1] + [ast.parse('return _chat_honesty_status').body[0]], decorator_list=[])
+    return compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), worker_module.__file__, 'exec')
+
+
+async def settle(store, settle_code, ns):
+    """Run the gate, then settle the snapshot with its verdict (what both finalize sites do)."""
+    exec(settle_code, ns)
+    verdict = await ns['_settle_chat_run']()
+    async with store.factory.begin() as db:
+        snap = await db.get(models.Snapshot, ns['snapshot'].id)
+        snap.status = models.SnapshotStatus(verdict.value) if verdict else models.SnapshotStatus.COMPLETED
+    return snap.status
+
+
+async def next_run_gap(store, monkeypatch, worker_module):
+    return await gap(store, monkeypatch, worker_module, (await store.new_scope()).snapshot_id)
+
+
+async def boom(*_args, **_kwargs):
+    raise RuntimeError('statement timeout')
+
+
+@pytest.mark.parametrize('miss', ['inventory-write-fails', 'attachment-copy-fails', 'chat-never-ran'])
+async def test_gap_run_missing_a_stored_inventory_keeps_the_next_run_a_gap_run(store, monkeypatch, worker_module, drain_code,
+                                                                                settle_code, miss):
+    now = await after_earlier_run(store, models.SnapshotStatus.FAILED)
+    kwargs = dict(chat_lu=_iso(now - timedelta(hours=2)), graph=Graph())  # claim lost: TM's auto-retry
+    if miss == 'inventory-write-fails':  # the reviewer's probe: the re-read and then the store write fail
+        monkeypatch.setattr(worker_module, '_persist_chat_snapshot_items', boom)
+        kwargs = dict(chat_lu=_iso(now - timedelta(minutes=10)), graph=Graph(error=RuntimeError('graph down')),
+                      planned=('other', CHAT), ok=1, persisted=5)  # another chat of the run landed
+    elif miss == 'attachment-copy-fails':
+        kwargs['attachments'] = AsyncMock(side_effect=RuntimeError('statement timeout'))
+    else:  # the 12 h timeout (or a dead coroutine) cut the run short
+        kwargs['planned'] = (CHAT, 'never-ran')
+    ns = await drain_chat(store, monkeypatch, worker_module, drain_code, **kwargs)
+    assert await settle(store, settle_code, ns) == models.SnapshotStatus.PARTIAL  # usable, by status alone
+    assert await next_run_gap(store, monkeypatch, worker_module) == (True, ns['_chat_gap_since'])
+
+
+async def test_gap_run_whose_only_loss_is_a_failed_reread_closes_the_gap(store, monkeypatch, worker_module, drain_code, settle_code):
+    # The stored inventory landed; the next normal run reads the chat from its own cursor.
+    now = await after_earlier_run(store, models.SnapshotStatus.FAILED)
+    ns = await drain_chat(store, monkeypatch, worker_module, drain_code, chat_lu=_iso(now - timedelta(minutes=10)),
+                          graph=Graph(error=RuntimeError('graph down')))
+    assert await settle(store, settle_code, ns) == models.SnapshotStatus.PARTIAL
+    assert await next_run_gap(store, monkeypatch, worker_module) == (False, None)
+
+
+@pytest.mark.parametrize('after_unusable,shards,next_gap', [
+    (True, ('COMPLETED', 'FAILED'), True),
+    (True, ('COMPLETED', 'IN_PROGRESS'), True),     # settled by the stale sweep while a shard never finished
+    (True, ('COMPLETED', 'COMPLETED'), False),
+    (False, ('COMPLETED', 'FAILED'), False)])       # a normal run's failed shard does not reopen anything
+async def test_partitioned_gap_run_is_usable_only_once_every_shard_completed(store, monkeypatch, worker_module,
+                                                                              after_unusable, shards, next_gap):
+    await snapshot(store, day=1, status=models.SnapshotStatus.COMPLETED)
+    if after_unusable:
+        await snapshot(store, day=2, status=models.SnapshotStatus.FAILED)
+    run = await snapshot(store, day=3, status=models.SnapshotStatus.IN_PROGRESS)
+    assert (await gap(store, monkeypatch, worker_module, run))[0] is after_unusable  # the run's own check
+    async with store.factory.begin() as db:
+        snap = await db.get(models.Snapshot, run)
+        snap.status = models.SnapshotStatus.PARTIAL
+        for i, status in enumerate(shards):
+            db.add(models.SnapshotPartition(snapshot_id=run, tenant_id=store.tenant, resource_id=store.resource,
+                                            job_id=snap.job_id, partition_type='CHATS', partition_index=i, status=status))
+    later = await snapshot(store, day=4, status=models.SnapshotStatus.IN_PROGRESS)
+    assert await gap(store, monkeypatch, worker_module, later) == (
+        (True, '2026-11-01T08:55:00.000Z') if next_gap else (False, None))
