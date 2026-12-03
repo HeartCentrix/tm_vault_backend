@@ -92,7 +92,7 @@ REQUIRED_COLUMNS = {
     "chat_item_versions": ("logical_key", "version_sha256", "payload", "content", "object_id"),
     "chat_inventories": ("state", "membership_sha256", "representation_sha256", "evidence"),
     "chat_inventory_items": ("inventory_id", "logical_key", "version_id"),
-    "snapshot_chat_inventories": ("inventory_id", "coverage_status", "capture_attempt_id", "uploaded_bytes"),
+    "snapshot_chat_inventories": ("inventory_id", "coverage_status", "capture_attempt_id", "uploaded_bytes", "live_new_items"),
     "chat_catalogue_pins": ("inventory_id", "object_id", "generation", "expires_at"),
 }
 
@@ -1676,6 +1676,8 @@ async def init_db() -> None:
         "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS reuse_chain_root_id UUID REFERENCES snapshots(id) ON DELETE RESTRICT;",
         # Overlay mail snapshots (MAIL_OVERLAY_DDL below; docs/mail-overlay-snapshots.md).
         MAIL_OVERLAY_DDL[0] + ";",
+        # Chat live progress counts each published chat once (alembic 0033).
+        "ALTER TABLE snapshot_chat_inventories ADD COLUMN IF NOT EXISTS live_new_items BIGINT;",
         # Distributed reconciliation lease columns (2026-05-16 design).
         # Three columns per work table: who holds the lease, when it
         # expires, and a monotonic fence token. The fence token defends

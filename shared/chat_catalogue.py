@@ -408,9 +408,7 @@ async def copy_versions(session, *, lease: CaptureLease, inventory_id, source_sn
             :folder, si.content_hash, si.content_checksum, si.content_size, si.blob_path, si.encryption_key_id,
             si.backup_version, si.metadata, si.is_deleted, COALESCE((v.content->>'backend_id')::uuid, :backend),
             si.chat_version_id, now() AT TIME ZONE 'utc'
-        FROM chat_inventory_items ii JOIN chat_item_versions v ON v.id = ii.version_id
-        JOIN snapshot_items_effective(CAST(:source AS uuid)) si
-          ON si.external_id = ii.logical_key AND si.chat_version_id = ii.version_id
+        FROM chat_inventory_items ii JOIN chat_item_versions v ON v.id = ii.version_id """ + _SOURCE_ROW + """
         WHERE ii.inventory_id = :staged AND ii.logical_key = ANY(:keys)"""),
         {"snapshot": scope.snapshot_id, "folder": attempt.folder_path, "backend": scope.backend_id,
          "staged": inventory.id, "keys": keys, "source": str(source_snapshot_id)})).rowcount
@@ -471,7 +469,7 @@ async def _staged(session, inventory, scope):
         .where(ChatInventoryItem.inventory_id == inventory.id).order_by(ChatInventoryItem.logical_key)
     rows = await session.stream(statement.execution_options(yield_per=25))
     expected, observations, representations, coverage, parents_to_check = set(), {}, [], [], []
-    logical_bytes = durable = primary_item_count = 0
+    logical_bytes = durable = primary_item_count = unavailable_item_count = 0
     async for row in rows:
         key, version = row[0], row[1]
         item = _captured(version)
@@ -498,6 +496,9 @@ async def _staged(session, inventory, scope):
         representations.append((key, version.version_sha256))
         logical_bytes += size
         primary_item_count += int(item.item_type not in {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"})
+        # Settlement's source_unavailable_items (was SQL: object_id IS NULL AND payload->>field = 'true').
+        flag = item.payload.get(SOURCE_UNAVAILABLE_FIELD) if isinstance(item.payload, Mapping) else None
+        unavailable_item_count += int(version.object_id is None and (flag is True or flag == "true"))
         # Coverage needs child IDs and classifications, never body/card bytes.
         payload = {}
         if item.item_type in _MESSAGE_TYPES:
@@ -531,7 +532,7 @@ async def _staged(session, inventory, scope):
             raise ChatCatalogueIntegrityError("snapshot link parent, type, visibility or logical size differs")
     required, gaps = _coverage(scope, coverage)
     return SimpleNamespace(expected=expected, item_count=len(expected), logical_bytes=logical_bytes,
-        primary_item_count=primary_item_count,
+        primary_item_count=primary_item_count, unavailable_item_count=unavailable_item_count,
         source_hash=_digest([f"chat-source-inventory-v{inventory.observation_hash_version}", authentication_context_fingerprint(scope), sorted(observations.items())]),
         representation_hash=_digest(representations), durable=durable, required=required, gaps=gaps, objects=objects)
 
@@ -590,6 +591,11 @@ def _coverage(scope, items):
     return len(required_keys), gaps
 
 
+def _counters(staged):
+    """Per-inventory counts settlement sums one row per chat instead of re-reading every message."""
+    return {"primary_item_count": staged.primary_item_count, "unavailable_item_count": staged.unavailable_item_count}
+
+
 async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
     attempt, scope = await _attempt(session, lease, terminal_ok=True)
     association = await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id))
@@ -630,7 +636,7 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
     inventory.logical_bytes = staged.logical_bytes
     inventory.evidence = {**(attempt.evidence or {}), "validation_gaps": gaps,
         "persisted_required_content_count": required, "persisted_durable_content_count": durable,
-        "persisted_membership_sha256": source_hash, "primary_item_count": staged.primary_item_count}
+        "persisted_membership_sha256": source_hash, **_counters(staged)}
     inventory.failure_reason = reason
     await session.flush()
     chosen = inventory
@@ -657,8 +663,8 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
                 .where(ChatInventoryItem.inventory_id == chosen.id))).all())
             if retained != expected:
                 raise ChatCatalogueIntegrityError("reusable inventory membership differs")
-            if (chosen.evidence or {}).get("primary_item_count") != staged.primary_item_count:
-                chosen.evidence = {**(chosen.evidence or {}), "primary_item_count": staged.primary_item_count}
+            if any((chosen.evidence or {}).get(key) != value for key, value in _counters(staged).items()):
+                chosen.evidence = {**(chosen.evidence or {}), **_counters(staged)}
             attempt.reused_inventory = True
             attempt.staged_inventory_id = chosen.id
             await session.flush()
@@ -702,8 +708,7 @@ async def publish_unchanged_inventory(session, *, lease: CaptureLease, inventory
         SELECT gen_random_uuid(), :snapshot, si.tenant_id, si.external_id, si.parent_external_id, si.item_type, si.name,
             :folder, si.content_hash, si.content_checksum, si.content_size, si.blob_path, si.encryption_key_id,
             si.backup_version, si.metadata, si.is_deleted, si.backend_id, si.chat_version_id, now() AT TIME ZONE 'utc'
-        FROM snapshot_items_effective(CAST(:source AS uuid)) si JOIN chat_inventory_items ii
-          ON ii.logical_key = si.external_id AND ii.version_id = si.chat_version_id
+        FROM chat_inventory_items ii """ + _SOURCE_ROW + """
         WHERE ii.inventory_id = :inventory"""),
         {"snapshot": scope.snapshot_id, "folder": attempt.folder_path, "inventory": inventory.id,
          "source": str(source_snapshot_id)})).rowcount
@@ -742,6 +747,13 @@ def _env_float(name, default):
 
 
 _CHAT_ROW_TYPES = ["TEAMS_CHAT_MESSAGE", "CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"]
+# The ``source`` snapshot's row of inventory entry ``ii`` (through snapshot_items_effective). The OFFSET 0 fence
+# is load-bearing: it keeps this a per-entry index probe of (snapshot_id, external_id). As a plain join the
+# planner read the whole source set, and copy_versions re-read it once per key (40k rows: 50 keys, 573 ms).
+# The version is compared outside the fence, so the probe cannot use ix_snapshot_items_chat_version_id
+# (every retained copy of the version: grows with history).
+_SOURCE_ROW = ("JOIN LATERAL (SELECT si.* FROM snapshot_items_effective(CAST(:source AS uuid)) si "
+               "WHERE si.external_id = ii.logical_key OFFSET 0) si ON si.chat_version_id = ii.version_id ")
 # The linked chats (``c``: inventory, this snapshot's folder) and their inventory entries (``ii``).
 _LINKED = ("FROM unnest(CAST(:inventories AS uuid[]), CAST(:folders AS text[])) AS c(inventory_id, folder) "
            "JOIN chat_inventory_items ii ON ii.inventory_id = c.inventory_id ")
@@ -752,21 +764,35 @@ _COPY_LINKED = ("""INSERT INTO snapshot_items (id, snapshot_id, tenant_id, exter
         c.folder, si.content_hash, si.content_checksum, si.content_size, si.blob_path, si.encryption_key_id,
         si.backup_version, si.metadata, si.is_deleted, si.backend_id, si.chat_version_id, now() AT TIME ZONE 'utc' """
     + _LINKED)
-# A base row an entry of a linked chat inherits: same key, version and folder.
-_INHERITED = ("b.snapshot_id = :base AND b.external_id = ii.logical_key AND b.chat_version_id = ii.version_id "
-              "AND b.folder_path = c.folder")
+# The base row an entry of a linked chat inherits: same key, version and folder. OFFSET 0 fence, as in
+# _SOURCE_ROW: one (snapshot_id, external_id) probe per entry, never a scan of the base's rows.
+_INHERITED = ("(SELECT 1 FROM (SELECT b.chat_version_id, b.folder_path FROM snapshot_items b WHERE b.snapshot_id = :base "
+              "AND b.external_id = ii.logical_key OFFSET 0) b WHERE b.chat_version_id = ii.version_id AND b.folder_path = c.folder)")
+# Rows of types the overlay function would not inherit, found by four index probes of (snapshot_id, item_type)
+# around the chat types rather than by reading the base's range.
+_OTHER_TYPES = " OR ".join(f"EXISTS (SELECT 1 FROM snapshot_items WHERE snapshot_id = :base AND {gap})" for gap in (
+    "item_type < 'CHAT_ATTACHMENT'", "item_type > 'CHAT_ATTACHMENT' AND item_type < 'CHAT_HOSTED_CONTENT'",
+    "item_type > 'CHAT_HOSTED_CONTENT' AND item_type < 'TEAMS_CHAT_MESSAGE'", "item_type > 'TEAMS_CHAT_MESSAGE'"))
 
 
 async def _overlay_unchanged(session, params, expected) -> bool:
     """Make the in-progress snapshot an overlay of the full base behind ``params['source']`` (itself, or
-    the base of the overlay it is) instead of copying the linked chats' rows: a chat the base holds
-    entirely (every entry with the same version and folder) is inherited; any other (changed since the
-    base, renamed folder) is copied whole; every other base chat row (changed chats, chats out of scope) is recorded as a
-    removal, so snapshot_items_effective() equals the full copy. Same compaction rules as mail
+    the base of the overlay it is) instead of copying the linked chats' rows: a chat published in the base with
+    the same inventory and folder is inherited whole; any other linked chat (changed since the base, renamed
+    folder) inherits the entries the base holds and copies the rest; every other row of the base's chats is
+    recorded as a removal, so snapshot_items_effective() equals the full copy. Work is O(linked chats + base
+    chats + rows of chats changed since the base), never O(rows). Same compaction rules as mail
     (shared.mail_overlay): base COMPLETED/PARTIAL, one level, at most CHAT_OVERLAY_MAX_AGE_DAYS old,
     own + removed rows at most CHAT_OVERLAY_MAX_RATIO x the base's chat rows. False, with nothing
-    written, when the caller must copy (an already-overlaid snapshot of a resumed turn copies too)."""
-    p = dict(params, types=_CHAT_ROW_TYPES, snapshot=str(params["snapshot"]), source=str(params["source"]))
+    written, when the caller must copy (an already-overlaid snapshot of a resumed turn copies too).
+    ponytail: both fallbacks make the caller copy every linked chat's rows in one statement, O(chat set):
+    the age cap once a week per resource that changed (that copy is retained for the retention period), and the
+    ratio once own + removed (changes since the base, whole changed chats counted) pass that share of the base,
+    so at most 1/ratio x the change work it follows. The age cap is load-bearing: it bounds the per-entry
+    re-match of chats changed since the base (paid every run) and the overlays retention rebases, O(rows) each,
+    when the base expires. The weekly full read (CHAT_INCREMENTAL_RECONCILE_HOURS) is O(chat set) a week too.
+    Dropping the weekly copy needs per-chat or multi-level bases, shared with mail/SharePoint/archive overlays."""
+    p = dict(params, active=sorted(_ACTIVE), snapshot=str(params["snapshot"]), source=str(params["source"]))
     target = (await session.execute(text(
         "SELECT created_at FROM snapshots WHERE id = :snapshot AND status = 'IN_PROGRESS' "
         "AND reuse_of_snapshot_id IS NULL AND overlay_base_id IS NULL AND extra_data->>'cancelled_at' IS NULL "
@@ -784,34 +810,58 @@ async def _overlay_unchanged(session, params, expected) -> bool:
     max_age = _env_float("CHAT_OVERLAY_MAX_AGE_DAYS", 7.0)
     if base is None or (target.created_at - base.created_at).total_seconds() > max_age * 86400:
         return False
-    if await session.scalar(text("SELECT EXISTS (SELECT 1 FROM snapshot_items WHERE snapshot_id = :base "
-                                 "AND item_type <> ALL(CAST(:types AS text[])))"), p):
-        return False   # rows the overlay function would not inherit
+    # Every base row must be a published chat's (which publish checks): a base capture still ACTIVE may hold
+    # staged rows no association owns, which an overlay would inherit. Only a copy is exact then.
+    if await session.scalar(text("SELECT EXISTS (SELECT 1 FROM chat_capture_attempts WHERE snapshot_id = :base "
+                                 "AND state = ANY(CAST(:active AS text[])))"), p) or await session.scalar(text(
+                                 "SELECT " + _OTHER_TYPES), p):
+        return False
     nested = await session.begin_nested()
     await session.execute(text("UPDATE snapshots SET overlay_base_id = :base WHERE id = :snapshot"), p)
-    # Per entry, not per chat: an entry the base holds (same key, version, folder) is inherited, any
-    # other is copied. Whole-chat copying re-wrote every message of a chat changed once since the base
-    # on every later run (Railway 2026-11-06: 4,084 identical rows + 4,084 removals on a no-change run).
-    inherited = await session.scalar(text(
-        "SELECT count(*) " + _LINKED + "WHERE EXISTS (SELECT 1 FROM snapshot_items b WHERE " + _INHERITED + ")"), p)
-    copied = (await session.execute(text(
-        _COPY_LINKED + "JOIN snapshot_items_effective(CAST(:source AS uuid)) si ON si.external_id = ii.logical_key "
-        "AND si.chat_version_id = ii.version_id "
-        "WHERE NOT EXISTS (SELECT 1 FROM snapshot_items b WHERE " + _INHERITED + ")"), p)).rowcount
-    if inherited + copied != expected:
+    # A linked chat whose base association has the same inventory and folder is inherited whole, without
+    # touching its rows (the base holds exactly them; _point_at_source relies on the same rule).
+    whole = dict((await session.execute(text(
+        "SELECT c.chat_id, ci.item_count FROM unnest(CAST(:chats AS text[]), CAST(:inventories AS uuid[]), "
+        "CAST(:folders AS text[])) AS c(chat_id, inventory_id, folder) "
+        "JOIN snapshot_chat_inventories b ON b.snapshot_id = :base AND b.chat_id = c.chat_id AND b.inventory_id = c.inventory_id "
+        "JOIN chat_capture_attempts a ON a.id = b.capture_attempt_id AND a.folder_path = c.folder "
+        "JOIN chat_inventories ci ON ci.id = c.inventory_id"), p)).all())
+    # Any other linked chat (changed since the base, renamed folder) is matched per entry: an entry the base
+    # holds (same key, version, folder) is inherited, any other is copied. Whole-chat copying re-wrote every
+    # message of a chat changed once since the base on every later run (Railway 2026-11-06: 4,084 identical
+    # rows + 4,084 removals on a no-change run).
+    rest = [i for i, chat in enumerate(p["chats"]) if chat not in whole]
+    q = dict(p, whole=list(whole), **{key: [p[key][i] for i in rest] for key in ("chats", "inventories", "folders")})
+    inherited = await session.scalar(text("SELECT count(*) " + _LINKED + "WHERE EXISTS " + _INHERITED), q)
+    copied = (await session.execute(text(_COPY_LINKED + _SOURCE_ROW + "WHERE NOT EXISTS " + _INHERITED), q)).rowcount
+    if sum(whole.values()) + inherited + copied != expected:
         await nested.rollback()
         raise ChatCatalogueIntegrityError("unchanged chats' earlier rows differ from their inventories")
+    inherited += sum(whole.values())
+    # Removed: the rows of every other base chat (changed, out of scope, linked per entry) that no linked entry
+    # inherits. Recorded even beside an own row: the own row wins, compaction drops an identical pair, and a
+    # superseded capture's deleted rows can never uncover the base's.
     removed = (await session.execute(text(
         "INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) "
-        "SELECT :snapshot, b.item_type, b.external_id FROM snapshot_items b "
-        "WHERE b.snapshot_id = :base AND NOT EXISTS (SELECT 1 FROM snapshot_items own "
-        "  WHERE own.snapshot_id = :snapshot AND own.item_type = b.item_type AND own.external_id = b.external_id) "
-        "AND NOT EXISTS (SELECT 1 " + _LINKED + "WHERE " + _INHERITED + ") ON CONFLICT DO NOTHING"), p)).rowcount
+        # OFFSET 0 fences: base associations are filtered before their entries are read (whole chats: none),
+        # and each entry is one (snapshot_id, external_id) probe of the base, never a scan of its rows.
+        "SELECT :snapshot, b.item_type, b.external_id FROM (SELECT ba.chat_id, ba.inventory_id "
+        "  FROM snapshot_chat_inventories ba WHERE ba.snapshot_id = :base AND NOT EXISTS (SELECT 1 "
+        "  FROM unnest(CAST(:whole AS text[])) w(chat_id) WHERE w.chat_id = ba.chat_id) OFFSET 0) ba "
+        "JOIN chat_inventory_items bi ON bi.inventory_id = ba.inventory_id "
+        "JOIN LATERAL (SELECT b.item_type, b.external_id, b.chat_version_id, b.folder_path FROM snapshot_items b "
+        "  WHERE b.snapshot_id = :base AND b.external_id = bi.logical_key OFFSET 0) b ON b.chat_version_id = bi.version_id "
+        "LEFT JOIN unnest(CAST(:chats AS text[]), CAST(:inventories AS uuid[]), CAST(:folders AS text[])) "
+        "  AS c(chat_id, inventory_id, folder) ON c.chat_id = ba.chat_id "
+        "WHERE NOT (c.folder IS NOT DISTINCT FROM b.folder_path AND EXISTS (SELECT 1 FROM chat_inventory_items ci "
+        "  WHERE ci.inventory_id = c.inventory_id AND ci.logical_key = b.external_id AND ci.version_id = b.chat_version_id)) "
+        "ON CONFLICT DO NOTHING"), q)).rowcount
     own, base_rows = (await session.execute(text(
         "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = :snapshot), "
-        "(SELECT count(*) FROM snapshot_items WHERE snapshot_id = :base)"), p)).one()
+        "(SELECT COALESCE(sum(ci.item_count), 0) FROM snapshot_chat_inventories b JOIN chat_inventories ci "
+        " ON ci.id = b.inventory_id WHERE b.snapshot_id = :base)"), p)).one()
     ratio = _env_float("CHAT_OVERLAY_MAX_RATIO", 0.25)
-    if own + removed > ratio * base_rows:
+    if own + removed > ratio * int(base_rows):
         await nested.rollback()
         logger.info("chat_overlay_compaction snapshot=%s base=%s own=%s removed=%s base_rows=%s",
                     p["snapshot"], p["base"], own, removed, base_rows)
@@ -836,12 +886,14 @@ async def compact_chat_overlay(session, snapshot_id) -> int:
     if base is None:
         return 0
     return (await session.execute(text(
-        "WITH dup AS (DELETE FROM snapshot_items own USING snapshot_items b "
+        "WITH dup AS (DELETE FROM snapshot_items own "
         "  WHERE own.snapshot_id = :s AND own.item_type = ANY(CAST(:types AS text[])) "
-        "    AND b.snapshot_id = :base AND b.item_type = own.item_type AND b.external_id = own.external_id "
+        # OFFSET 0: one base probe per own row, never a join over every base row.
+        "    AND EXISTS (SELECT 1 FROM snapshot_items b WHERE b.snapshot_id = :base AND b.item_type = own.item_type "
+        "    AND b.external_id = own.external_id "
         "    AND b.chat_version_id IS NOT DISTINCT FROM own.chat_version_id AND b.folder_path IS NOT DISTINCT FROM own.folder_path "
         "    AND b.blob_path IS NOT DISTINCT FROM own.blob_path AND b.parent_external_id IS NOT DISTINCT FROM own.parent_external_id "
-        "    AND b.is_deleted IS NOT DISTINCT FROM own.is_deleted AND b.backend_id IS NOT DISTINCT FROM own.backend_id "
+        "    AND b.is_deleted IS NOT DISTINCT FROM own.is_deleted AND b.backend_id IS NOT DISTINCT FROM own.backend_id OFFSET 0) "
         "  RETURNING own.item_type, own.external_id) "
         "DELETE FROM snapshot_overlay_removals r USING dup "
         "WHERE r.snapshot_id = :s AND r.item_type = dup.item_type AND r.external_id = dup.external_id"),
@@ -904,13 +956,12 @@ async def publish_unchanged_inventories(session, *, scopes, links, folders, sour
     for start in range(0, len(attempts), 500):  # ~22 binds a row; Postgres allows 32,767 per statement
         await session.execute(insert(ChatCaptureAttempt.__table__).values(attempts[start:start + 500]))
         await session.execute(insert(SnapshotChatInventory.__table__).values(associations[start:start + 500]))
-    params = {"snapshot": first.snapshot_id, "source": str(source_snapshot_id),
+    params = {"snapshot": first.snapshot_id, "source": str(source_snapshot_id), "chats": [cid for cid, _, _ in chosen],
               "inventories": [inventory_id for _, inventory_id, _ in chosen],
               "folders": [folder for _, _, folder in chosen]}
     if chat_overlay_enabled() and await _overlay_unchanged(session, params, expected):
         return {cid for cid, _, _ in chosen}
-    copied = (await session.execute(text(_COPY_LINKED + "JOIN snapshot_items_effective(CAST(:source AS uuid)) si "
-        "ON si.external_id = ii.logical_key AND si.chat_version_id = ii.version_id"), params)).rowcount
+    copied = (await session.execute(text(_COPY_LINKED + _SOURCE_ROW), params)).rowcount
     if copied != expected:
         raise ChatCatalogueIntegrityError("unchanged chats' earlier rows differ from their inventories")
     return {cid for cid, _, _ in chosen}

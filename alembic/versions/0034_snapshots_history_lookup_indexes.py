@@ -1,7 +1,7 @@
 """History lookup and foreign-key indexes
 
 Revision ID: 0034
-Revises: 0032
+Revises: 0033
 Create Date: 2026-12-03
 
 After 0031 no "previous backup of this resource" lookup seq-scans snapshots, but they still read
@@ -32,7 +32,7 @@ deleted on the other side, or each chat of each run, scanned the whole table:
 
 Built CONCURRENTLY outside a transaction (0031 pattern): no write lock. A failed concurrent build
 leaves an INVALID index, which IF NOT EXISTS would keep: the upgrade refuses until it is dropped.
-Chained after 0032 when the TM scale fixes were integrated.
+Chained after 0033 when the TM scale fixes were integrated.
 """
 
 from typing import Union
@@ -41,7 +41,7 @@ from alembic import op
 from shared.migration_guard import require_valid_index
 
 revision: str = "0034"
-down_revision: Union[str, None] = "0032"
+down_revision: Union[str, None] = "0033"
 branch_labels = None
 depends_on = None
 

@@ -1822,6 +1822,9 @@ class SnapshotChatInventory(Base):
     finished_at = Column(DateTime(timezone=True), nullable=False)
     failure_reason = Column(Text)
     uploaded_bytes = Column(BigInteger, nullable=False, default=0)
+    # New items this chat added to its backup's live progress; NULL until counted (alembic 0033). Not deferred:
+    # chat_catalogue_dr._row serializes every column attribute (a lazy load fails under asyncio).
+    live_new_items = Column(BigInteger)
     __table_args__ = (CheckConstraint("coverage_status IN ('PARTIAL','COMPLETE')", name="ck_snapshot_chat_coverage"),
                       # Catalogue GC's attempt deletes check it (0034).
                       Index("ix_snapshot_chat_inventories_attempt", "capture_attempt_id"))

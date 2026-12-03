@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 
 from test_chat_catalogue_postgres import store, message, parent_for
 from test_chat_catalogue_entry_postgres import source_adapter, worker_entry
@@ -21,10 +21,10 @@ async def counters(store, scope):
         return snapshot.item_count, snapshot.bytes_total, snapshot.new_item_count, snapshot.bytes_added
 
 
-async def refresh(store, scope):
+async def refresh(store, scope, **kwargs):
     scope = replace(scope, snapshot_lease_token=0, job_lease_token=0)
     async with store.factory.begin() as session:
-        return await chat_catalogue_entry.refresh_catalogue_progress(session, scope)
+        return await chat_catalogue_entry.refresh_catalogue_progress(session, scope, **kwargs)
 
 
 async def test_capture_and_replay_expose_published_content_before_final_settlement(store, source_adapter):
@@ -187,3 +187,85 @@ async def test_first_capture_live_new_count_is_everything(store):
     await refresh(store, scope)
     async with store.factory() as session:
         assert (await session.get(models.Snapshot, scope.snapshot_id)).extra_data["chat_live_new_items"] == 1
+
+
+async def complete(store, snapshot_id):
+    async with store.factory.begin() as session:
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == snapshot_id)
+                              .values(status=models.SnapshotStatus.COMPLETED))
+
+
+async def measured_refresh(store, scope):
+    """(per-chat table tuples one refresh reads, length of the snapshot's extra_data afterwards)."""
+    scope = replace(scope, snapshot_lease_token=0, job_lease_token=0)
+    reads = ("SELECT COALESCE(sum(COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0)), 0) FROM pg_stat_xact_user_tables "
+             "WHERE schemaname = current_schema() AND relname IN ('snapshot_chat_inventories', 'chat_inventories')")
+    async with store.factory.begin() as session:
+        await session.execute(text("SET LOCAL enable_seqscan = off"))   # tables of a few rows; production's are not
+        before = await session.scalar(text(reads))
+        await chat_catalogue_entry.refresh_catalogue_progress(session, scope)
+        read = await session.scalar(text(reads)) - before
+    async with store.factory() as session:
+        size = await session.scalar(text("SELECT length(extra_data::text) FROM snapshots WHERE id = :s"),
+                                    {"s": scope.snapshot_id})
+    return read, size
+
+
+async def test_refresh_cost_is_constant_per_published_chat(store):
+    """An adoption or first full run of a 6,205-chat user refreshed once per chat, each re-summing every
+    inventory and rewriting a per-chat dict under the snapshot lock: chats x chats."""
+    prior = replace(await store.new_scope(), chat_id="chat-old")
+    await store.capture([message("old", graph_id="old")], scope=prior)
+    await complete(store, prior.snapshot_id)
+    seen = {}
+    for k in (10, 40):
+        current = await store.new_scope()
+        for i in range(k):
+            scope = replace(current, chat_id=f"chat-{i}")
+            await store.capture([message(f"{k} {i}", graph_id="m")], scope=scope)
+            seen[k] = await measured_refresh(store, scope)
+        assert await counters(store, current) == (k, (await counters(store, current))[1], 0, 0)
+        async with store.factory() as session:
+            assert (await session.get(models.Snapshot, current.snapshot_id)).extra_data["chat_live_new_items"] == k
+    assert seen[10][0] == seen[40][0], seen
+    assert seen[40][1] - seen[10][1] < 16, seen   # running sums only (a digit or two), no per-chat state
+
+
+async def old_refresh(store, scope, new_for_chat):
+    """What a worker without migration 0033 writes: totals re-summed over every association and a per-chat
+    dict of new counts under extra_data['chat_live_new']."""
+    async with store.factory.begin() as session:
+        snapshot = await session.get(models.Snapshot, scope.snapshot_id, with_for_update=True)
+        count, size = (await session.execute(text(
+            "SELECT COALESCE(sum((ci.evidence ->> 'primary_item_count')::bigint), 0), COALESCE(sum(ci.logical_bytes), 0) "
+            "FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id "
+            "WHERE sci.snapshot_id = :s"), {"s": scope.snapshot_id})).one()
+        snapshot.item_count = max(int(snapshot.item_count or 0), int(count))
+        snapshot.bytes_total = max(int(snapshot.bytes_total or 0), int(size))
+        extra = dict(snapshot.extra_data or {})
+        per_chat = dict(extra.get("chat_live_new") or {})
+        per_chat[scope.chat_id] = new_for_chat
+        extra["chat_live_new"] = per_chat
+        extra["chat_live_new_items"] = max(int(extra.get("chat_live_new_items") or 0), sum(per_chat.values()))
+        snapshot.extra_data = extra
+
+
+async def test_old_and_new_refreshes_on_one_backup_never_double_count(store):
+    """Rolling deploy: pre-0033 and new workers refresh the same in-flight backup in turn."""
+    prior = await store.new_scope()
+    await store.capture([message("m1", graph_id="m1")], scope=prior)
+    await complete(store, prior.snapshot_id)
+    current = await store.new_scope()
+    alpha, beta = current, replace(current, chat_id="chat-beta")
+    await store.capture([message("m1", graph_id="m1"), message("m2", graph_id="m2")], scope=alpha)
+    await old_refresh(store, alpha, 1)
+    _, _, published = await store.capture([message("b1", graph_id="b1")], scope=beta)
+    await refresh(store, beta, sweep=True)
+    total = await counters(store, current)
+    assert total[0] == 3
+    for step in (lambda: old_refresh(store, alpha, 1), lambda: refresh(store, beta, sweep=True),
+                 lambda: refresh(store, alpha), lambda: refresh(store, beta)):
+        await step()
+        assert await counters(store, current) == total
+        async with store.factory() as session:
+            assert (await session.get(models.Snapshot, current.snapshot_id)).extra_data["chat_live_new_items"] == 2

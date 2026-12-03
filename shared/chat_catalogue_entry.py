@@ -11,13 +11,14 @@ import time
 from uuid import UUID
 
 from sqlalchemy import Text, any_, bindparam, cast, func, or_, select, text
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PGUUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
-from shared.chat_catalogue import ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved, compact_chat_overlay
+from shared.chat_catalogue import (_ACTIVE, ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved,
+    compact_chat_overlay)
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
-from shared.models import (ChatCaptureAttempt, ChatInventory, ChatInventoryItem, ChatItemVersion, Job, JobStatus,
+from shared.models import (ChatCaptureAttempt, ChatInventory, Job, JobStatus,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
@@ -151,28 +152,58 @@ async def _prior_snapshot_id(session, snapshot):
         Snapshot.created_at <= snapshot.created_at).order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(1))
 
 
-async def _chat_new_items(session, scope, prior):
-    """Primary items of this chat's published inventory whose version the prior backup lacks.
-    Reads only this chat's inventory (index probes into the prior's rows), never an effective set."""
-    inventory = await session.scalar(select(SnapshotChatInventory.inventory_id).where(
-        SnapshotChatInventory.snapshot_id == scope.snapshot_id, SnapshotChatInventory.chat_id == scope.chat_id))
-    if inventory is None:
-        return 0
-    from shared.snapshot_reuse import items_snapshot_id
-    target = await items_snapshot_id(session, prior)
-    if inventory == await session.scalar(select(SnapshotChatInventory.inventory_id).where(
-            SnapshotChatInventory.snapshot_id == target, SnapshotChatInventory.chat_id == scope.chat_id)):
-        return 0  # linked or reused unchanged chat
-    # ponytail: ignores the prior overlay's own-row shadowing and removals; both can only undercount,
-    # and final settlement recounts exactly.
-    return int(await session.scalar(text("""
-        SELECT count(*) FROM chat_inventory_items ii JOIN chat_item_versions v ON v.id = ii.version_id
-         WHERE ii.inventory_id = :inv AND v.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')
-           AND NOT EXISTS (SELECT 1 FROM snapshot_items p
-                            WHERE p.snapshot_id IN (:t, COALESCE((SELECT overlay_base_id FROM snapshots WHERE id = :t), :t))
-                              AND p.item_type = v.item_type AND p.external_id = ii.logical_key
-                              AND p.chat_version_id = ii.version_id)"""),
-        {"inv": inventory, "t": target}) or 0)
+# Each inventory entry's row in the backup (:s), and whether the prior backup (:p) holds that version: primary
+# items, bytes, new primary items, new bytes. Both OFFSET 0 fences are load-bearing: they keep each lookup a
+# per-entry index probe of (snapshot_id, external_id, item_type). Without them the planner hashes or rescans
+# whole effective sets (every row of both backups; quadratic once a NOT IN outgrows work_mem). Versions are
+# compared outside the fences, so no probe can use ix_snapshot_items_chat_version_id (every retained copy of
+# the version: grows with history).
+_PROBE_SUMS = """count(*) FILTER (WHERE e.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')),
+           COALESCE(sum(e.content_size), 0),
+           count(*) FILTER (WHERE e.is_new AND e.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')),
+           COALESCE(sum(e.content_size) FILTER (WHERE e.is_new), 0)
+      FROM chat_inventory_items ii
+      JOIN LATERAL (
+          SELECT e.item_type, e.content_size, e.chat_version_id,
+                 NOT EXISTS (SELECT 1 FROM (SELECT p.chat_version_id FROM snapshot_items_effective(CAST(:p AS uuid)) p
+                              WHERE p.item_type = e.item_type AND p.external_id = e.external_id OFFSET 0) p
+                              WHERE p.chat_version_id = e.chat_version_id) AS is_new
+            FROM snapshot_items_effective(CAST(:s AS uuid)) e
+           WHERE e.external_id = ii.logical_key OFFSET 0) e ON e.chat_version_id = ii.version_id
+     WHERE ii.inventory_id = ANY({inventories})"""
+_PROBE = "SELECT ii.inventory_id, " + _PROBE_SUMS.format(inventories="CAST(:inventories AS uuid[])") + " GROUP BY ii.inventory_id"
+
+# Per chat, not per row: each published chat's inventory counters (:t, the backup holding the rows), the
+# inventories that differ from the prior's (:pt) association, and the probed rows of captures still ACTIVE
+# (one that raised keeps its staged rows, exactly its staged entries; every other end deletes them: supersede,
+# suspend, discard, a FAILED publish, provider_work's owner-expired supersede). One statement, so the
+# associations and the stray rows are read from one database snapshot.
+_SETTLED = """
+    WITH a AS (
+        SELECT sci.chat_id, sci.inventory_id, ci.logical_bytes,
+               COALESCE((ci.evidence ->> 'primary_item_count')::bigint,
+                        (SELECT count(*) FROM chat_inventory_items ii JOIN chat_item_versions v ON v.id = ii.version_id
+                          WHERE ii.inventory_id = ci.id AND v.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT'))) AS items
+          FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
+         WHERE sci.snapshot_id = CAST(:t AS uuid))
+    SELECT (SELECT COALESCE(sum(items), 0) FROM a), (SELECT COALESCE(sum(logical_bytes), 0) FROM a),
+           ARRAY(SELECT a.inventory_id FROM a LEFT JOIN snapshot_chat_inventories p
+                     ON p.snapshot_id = CAST(:pt AS uuid) AND p.chat_id = a.chat_id
+                  WHERE p.inventory_id IS DISTINCT FROM a.inventory_id), stray.*
+      FROM (SELECT """ + _PROBE_SUMS.format(inventories="""ARRAY(SELECT staged_inventory_id FROM chat_capture_attempts
+                  WHERE snapshot_id = CAST(:t AS uuid) AND state = ANY(CAST(:active AS text[])))""") + ") stray"
+
+
+async def _probe_inventories(session, snapshot_id, prior, inventory_ids):
+    """Per inventory: (primary items, bytes, new primary items, new bytes) of its rows in the backup; new: the
+    prior backup (None: there is none) lacks that version. Exact, and O(entries of these inventories)
+    whatever the size of either backup."""
+    found, ids = {}, sorted(set(inventory_ids))
+    for start in range(0, len(ids), 100):   # bounded arrays keep the planner on per-entry probes
+        for inventory_id, *values in (await session.execute(text(_PROBE), {"s": str(snapshot_id),
+                "p": str(prior) if prior else None, "inventories": ids[start:start + 100]})).all():
+            found[inventory_id] = [int(value) for value in values]
+    return found
 
 
 async def catalogue_snapshot_result(session, snapshot_id, *, force_recount=False):
@@ -190,20 +221,23 @@ async def catalogue_snapshot_result(session, snapshot_id, *, force_recount=False
             "partitioned": bool(extra.get("partitioned")), "status": snapshot.status.value, "resumed_terminal": True,
             "outcome": snapshot.status.value.lower(), "failure_reason": extra.get("failure_reason") or extra.get("error"),
             "failed": snapshot.status == SnapshotStatus.FAILED}
-    # Through snapshot_items_effective: a backup whose every chat was unchanged points at the full backup
-    # it reuses (no rows of its own); an overlay inherits its unchanged chats' rows from its base.
-    totals = ("SELECT count(*) FILTER (WHERE e.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')), "
-              "COALESCE(sum(e.content_size), 0) FROM snapshot_items_effective(CAST(:s AS uuid)) e ")
-    count, logical_bytes = (await session.execute(text(totals), {"s": str(snapshot_id)})).one()
+    from shared.snapshot_reuse import items_snapshot_id
     prior = None if snapshot.reuse_chain_root_id else await _prior_snapshot_id(session, snapshot)
+    prior_rows = await items_snapshot_id(session, prior) if prior is not None else None
+    if prior_rows is not None and ((await session.scalar(select(Snapshot.extra_data).where(
+            Snapshot.id == prior_rows)) or {}).get("chat_inventory_format") != 1):
+        prior = prior_rows = None   # a legacy backup's rows carry no catalogue version: every item is new
+    count, logical_bytes, changed, *stray = (await session.execute(text(_SETTLED), {
+        "t": await items_snapshot_id(session, snapshot_id), "s": str(snapshot_id), "pt": prior_rows,
+        "p": str(prior) if prior else None, "active": sorted(_ACTIVE)})).one()
+    new_count, new_bytes = (0, 0) if prior is not None else (count, logical_bytes)
+    # A chat whose inventory is the prior's adds nothing new: a published inventory always has its rows.
+    fresh = await _probe_inventories(session, snapshot_id, prior, (changed or ()) if prior is not None else ())
+    count, logical_bytes = count + stray[0], logical_bytes + stray[1]
+    new_count = new_count + stray[2] + sum(values[2] for values in fresh.values())
+    new_bytes = new_bytes + stray[3] + sum(values[3] for values in fresh.values())
     if snapshot.reuse_chain_root_id:
         new_count, new_bytes = 0, 0
-    elif prior is None:
-        new_count, new_bytes = count, logical_bytes
-    else:
-        new_count, new_bytes = (await session.execute(text(totals + "WHERE "
-            "e.chat_version_id NOT IN (SELECT p.chat_version_id FROM snapshot_items_effective(CAST(:p AS uuid)) p "
-            "WHERE p.chat_version_id IS NOT NULL)"), {"s": str(snapshot_id), "p": str(prior)})).one()
     uploaded = await session.scalar(select(func.coalesce(func.sum(SnapshotChatInventory.uploaded_bytes), 0))
         .where(SnapshotChatInventory.snapshot_id == snapshot_id)) or 0
     return {"chat_inventory_format": 1, "item_count": int(count), "bytes_total": int(logical_bytes),
@@ -214,41 +248,75 @@ async def catalogue_snapshot_result(session, snapshot_id, *, force_recount=False
         "failed": snapshot.status == SnapshotStatus.FAILED}
 
 
-async def refresh_catalogue_progress(session, scope):
-    """Refresh after publication commits, never while holding capture SHARE locks."""
+async def refresh_catalogue_progress(session, scope, sweep=False):
+    """Refresh after publication commits, never while holding capture SHARE locks. Each published chat is counted
+    once: its association's live_new_items is set in the transaction that adds the chat to running sums
+    (refreshes of one backup serialize on its row lock). sweep=True also counts every chat a failed refresh or
+    a linked batch left uncounted; call it once per turn at most, never per chat (that is chats x chats again)."""
     snapshot = await lock_chat_catalogue_snapshot(session, snapshot_id=scope.snapshot_id,
         snapshot_lease_token=scope.snapshot_lease_token, job_lease_token=scope.job_lease_token,
         partition_id=scope.partition_id, partition_lease_token=scope.partition_lease_token)
     if snapshot.status != SnapshotStatus.IN_PROGRESS:
         return
-    primary_count, logical_bytes = (await session.execute(select(
-        func.coalesce(func.sum(ChatInventory.evidence["primary_item_count"].as_integer()), 0),
-        func.coalesce(func.sum(ChatInventory.logical_bytes), 0),
-    ).join(SnapshotChatInventory, SnapshotChatInventory.inventory_id == ChatInventory.id)
-        .where(SnapshotChatInventory.snapshot_id == scope.snapshot_id))).one()
+    from shared.snapshot_reuse import items_snapshot_id
+    prior = None if snapshot.reuse_chain_root_id else await _prior_snapshot_id(session, snapshot)
+    prior_rows = await items_snapshot_id(session, prior) if prior is not None else None
+    legacy = prior_rows is not None and ((await session.scalar(select(Snapshot.extra_data).where(
+        Snapshot.id == prior_rows)) or {}).get("chat_inventory_format") != 1)
     # Legacy inventories without a primary summary contribute a lower bound;
     # final settlement still reconciles their complete physical inventory.
-    snapshot.item_count = max(int(snapshot.item_count or 0), int(primary_count))
-    snapshot.bytes_total = max(int(snapshot.bytes_total or 0), int(logical_bytes))
-    # Activity shows new/changed messages while running (the total read as "re-backing up everything").
-    # Kept apart from new_item_count, which stays the settled delta. Per chat, so a replayed refresh
-    # replaces rather than adds.
-    extra = dict(snapshot.extra_data or {})
-    prior = None if snapshot.reuse_chain_root_id else await _prior_snapshot_id(session, snapshot)
+    pending = (await session.execute(text(
+        "SELECT c.chat_id, c.inventory_id, COALESCE((ci.evidence ->> 'primary_item_count')::bigint, 0), ci.logical_bytes, "
+        "       p.inventory_id IS NOT DISTINCT FROM c.inventory_id "
+        "  FROM snapshot_chat_inventories c JOIN chat_inventories ci ON ci.id = c.inventory_id "
+        "  LEFT JOIN snapshot_chat_inventories p ON p.snapshot_id = CAST(:pt AS uuid) AND p.chat_id = c.chat_id "
+        " WHERE c.snapshot_id = :s AND c.live_new_items IS NULL" + ("" if sweep else " AND c.chat_id = :chat")),
+        {"s": scope.snapshot_id, "pt": prior_rows, "chat": scope.chat_id})).all()
+    if not pending:
+        return
     if snapshot.reuse_chain_root_id:
-        live_new = 0
-    elif prior is None:  # first backup: everything is new
-        live_new = snapshot.item_count
+        new = {row[0]: 0 for row in pending}
+    elif prior is None or legacy:   # first backup, or adoption of a legacy one: everything is new
+        new = {row[0]: row[2] for row in pending}
     else:
-        per_chat = dict(extra.get("chat_live_new") or {})
-        per_chat[scope.chat_id] = await _chat_new_items(session, scope, prior)
-        per_chat = {cid: n for cid, n in per_chat.items() if n}
-        extra["chat_live_new"] = per_chat
-        live_new = sum(per_chat.values())
+        # Activity shows new/changed messages while running (the total read as "re-backing up everything").
+        # Kept apart from new_item_count, which stays the settled delta. A chat with the prior's inventory adds 0.
+        probed = await _probe_inventories(session, scope.snapshot_id, prior, [row[1] for row in pending if not row[4]])
+        new = {row[0]: 0 if row[4] else probed.get(row[1], [0, 0, 0, 0])[2] for row in pending}
+    counted = set((await session.scalars(text(
+        "UPDATE snapshot_chat_inventories c SET live_new_items = u.n "
+        "  FROM unnest(CAST(:chats AS text[]), CAST(:counts AS bigint[])) AS u(chat_id, n) "
+        " WHERE c.snapshot_id = :s AND c.chat_id = u.chat_id AND c.live_new_items IS NULL"
+        # One key, so even a generic plan probes it rather than the backup's range.
+        + ("" if sweep else " AND c.chat_id = :chat") + " RETURNING c.chat_id"),
+        {"s": scope.snapshot_id, "chats": list(new), "counts": list(new.values()), "chat": scope.chat_id})).all())
+    # Running sums under their own keys, combined with max(): a pre-0033 worker re-sums every chat and keeps
+    # a per-chat dict under 'chat_live_new'; dropping that dict (its chats are still unmarked) never double counts.
+    extra = dict(snapshot.extra_data or {})
+    extra.pop("chat_live_new", None)
+    for key, add in (("chat_live_items_sum", sum(row[2] for row in pending if row[0] in counted)),
+                     ("chat_live_bytes_sum", sum(row[3] for row in pending if row[0] in counted)),
+                     ("chat_live_new_sum", sum(new[chat] for chat in counted))):
+        extra[key] = int(extra.get(key) or 0) + int(add)
+    snapshot.item_count = max(int(snapshot.item_count or 0), extra["chat_live_items_sum"])
+    snapshot.bytes_total = max(int(snapshot.bytes_total or 0), extra["chat_live_bytes_sum"])
+    live_new = snapshot.item_count if prior is None and not snapshot.reuse_chain_root_id else extra["chat_live_new_sum"]
     extra["chat_live_new_items"] = max(int(extra.get("chat_live_new_items") or 0), int(live_new))
     if extra != (snapshot.extra_data or {}):
         snapshot.extra_data = extra
     await session.flush()
+
+
+async def source_unavailable_items(session, snapshot_id):
+    """Source-unavailable children of the backup's published chats: one counter per inventory (publish_inventory
+    writes it). An inventory published before the counter existed is counted from its versions' payloads
+    until its weekly full re-read publishes it again."""
+    return int(await session.scalar(text("""
+        SELECT COALESCE(sum(COALESCE((ci.evidence ->> 'unavailable_item_count')::bigint,
+                   (SELECT count(*) FROM chat_inventory_items ii JOIN chat_item_versions v ON v.id = ii.version_id
+                     WHERE ii.inventory_id = ci.id AND v.object_id IS NULL AND (v.payload::jsonb) ->> :field = 'true'))), 0)
+          FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
+         WHERE sci.snapshot_id = :s"""), {"s": snapshot_id, "field": SOURCE_UNAVAILABLE_FIELD}) or 0)
 
 
 def _published_query(snapshot_id):
@@ -721,8 +789,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         completed += len(linked)
                         keys = [cid for cid in keys if cid not in linked]
                         try:
-                            await run_catalogue_transaction(session_factory,
-                                lambda session: refresh_catalogue_progress(session, chat_scope(next(iter(linked)))))
+                            await run_catalogue_transaction(session_factory,   # once per turn: sweep
+                                lambda session: refresh_catalogue_progress(session, chat_scope(next(iter(linked))), sweep=True))
                         except Exception as exc:
                             logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
             lap("link")
@@ -755,10 +823,10 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     settled.add(cid)
                 keys = [cid for cid in keys if cid not in settled]
                 if settled:
-                    # One replayed refresh re-sums the snapshot's totals, repairing a refresh that failed.
+                    # One sweep counts every chat a failed refresh left uncounted.
                     try:
-                        await run_catalogue_transaction(session_factory,
-                            lambda session: refresh_catalogue_progress(session, chat_scope(min(settled))))
+                        await run_catalogue_transaction(session_factory,   # once per turn: sweep
+                            lambda session: refresh_catalogue_progress(session, chat_scope(min(settled)), sweep=True))
                     except Exception as exc:
                         logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
                 await cancel_check()  # with nothing left to capture, no worker checks before the final re-list
@@ -877,11 +945,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                                            drop=("chat_delta_pending", "chat_delta_cursor"))
         outcome = "complete" if complete else ("partial" if known or result["item_count"] else "failed")
         reason = "; ".join(dict.fromkeys(errors))[:1500] if errors else None
-        unavailable = await session.scalar(select(func.count()).select_from(SnapshotChatInventory)
-            .join(ChatInventoryItem, ChatInventoryItem.inventory_id == SnapshotChatInventory.inventory_id)
-            .join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id)
-            .where(SnapshotChatInventory.snapshot_id == snapshot_id, ChatItemVersion.object_id.is_(None),
-                   cast(ChatItemVersion.payload, JSONB)[SOURCE_UNAVAILABLE_FIELD].astext == "true")) or 0
+        unavailable = await source_unavailable_items(session, snapshot_id)
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),

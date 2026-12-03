@@ -79,7 +79,8 @@ EXPECTED_CHAIN = [
     ('0030', '0029'),            # old stale-sweep restore points never a prior
     ('0031', '0030'),            # snapshots (resource_id, created_at) index
     ('0032', '0031'),            # Recovery list page + restore-point indexes
-    ('0034', '0032'),            # history lookup + FK indexes
+    ('0033', '0032'),            # chat live progress counted once per chat
+    ('0034', '0033'),            # history lookup + FK indexes
     ('0035', '0034'),            # work-history prune indexes
 ]
 
@@ -112,6 +113,7 @@ PENDING_SUBJECTS = {
     "0030": "Old stale-sweep restore points",
     "0031": "Snapshots per-resource history index",
     "0032": "Recovery list index",
+    "0033": "Chat live progress counts each published chat once",
     "0034": "History lookup and foreign-key indexes",
     "0035": "Work-history prune indexes",
 }
