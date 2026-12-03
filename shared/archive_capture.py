@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from shared.models import ArchiveFolderWork as Folder, ArchiveItemWork as Item
 from shared.models import Job, Resource, Tenant, Snapshot, SnapshotItem, SnapshotPartition, CopyWorkTask
+from shared.copy_executor import nul_safe_metadata
 
 
 class ArchiveConflict(RuntimeError):
@@ -1018,7 +1019,7 @@ _SETTLED_RUN = """WITH RECURSIVE runs(sid) AS (
       UNION ALL
         SELECT (SELECT f.snapshot_id FROM archive_folder_work f WHERE f.snapshot_id > runs.sid
                 ORDER BY f.snapshot_id LIMIT 1) FROM runs WHERE runs.sid IS NOT NULL)
-    SELECT sid FROM runs WHERE sid IS NOT NULL AND (SELECT true FROM snapshots s WHERE s.id = runs.sid
+    SELECT sid FROM runs WHERE sid IS NOT NULL AND sid <> ALL(CAST(:skip AS uuid[])) AND (SELECT true FROM snapshots s WHERE s.id = runs.sid
         AND {settled} FOR KEY SHARE SKIP LOCKED) LIMIT 1"""
 # One batch of a run's items in ix_archive_item_identity order, resuming after the last batch so no
 # batch re-reads the entries the earlier ones deleted. ORDER BY keeps the planner off a LIMIT seq
@@ -1030,13 +1031,15 @@ _DELETE_ITEMS = """WITH gone AS (DELETE FROM archive_item_work WHERE ctid = ANY(
       RETURNING capture_generation, external_id)
     SELECT capture_generation, external_id, (SELECT count(*) FROM gone) FROM gone
     ORDER BY capture_generation DESC, external_id DESC LIMIT 1"""
+# snapshots.extra_data is json: a \u0000 escape anywhere in it fails ->/->> and ::jsonb (copy_executor).
+_EXTRA = nul_safe_metadata('s', 'extra_data')
 # Folder rows are few per run (scopes and page receipts); failed scopes stay until the last step.
 _DELETE_FOLDERS = ("DELETE FROM archive_folder_work WHERE ctid = ANY(ARRAY(SELECT ctid FROM archive_folder_work"
     " WHERE snapshot_id=:sid AND NOT COALESCE(" + _FAILED_SCOPE + ", false)"
     " ORDER BY capture_generation, scope_key LIMIT :batch FOR UPDATE SKIP LOCKED))")
 
 
-async def prune_settled_census(factory, *, hours, batch=5000, deadline=None):
+async def prune_settled_census(factory, *, hours, batch=5000, deadline=None, skip=None):
     """Delete one settled archive capture's census, `batch` rows per transaction, until done or
     `deadline` (time.monotonic()); returns the rows deleted, 0 when no run is due.
 
@@ -1046,14 +1049,30 @@ async def prune_settled_census(factory, *, hours, batch=5000, deadline=None):
     so it stays. The one later reader is a run reusing a PARTIAL prior, which compares failed
     folders: those scopes go last, in one transaction that first copies them to
     extra_data.archive_capture.failed_folders. Legal hold, retention, restore and the UI read
-    snapshot_items, never the census."""
+    snapshot_items, never the census.
+
+    A run that errors is added to `skip` (pass one set per tick) and the walk moves past it, so one
+    bad run cannot stall every later run; the scheduler's next tick retries it."""
     from shared.copy_workflow import pending_copy_sql
+    from shared.db_retry import first_db_sqlstate
     settled = _SETTLED.format(pending=pending_copy_sql(snapshot_expr='s.id'))
-    p = {'hours': hours, 'batch': batch, 'gen': UUID(int=0), 'after': ''}
-    async with factory.begin() as db:
-        p['sid'] = await db.scalar(text(_SETTLED_RUN.format(settled=settled)), p)
-    if p['sid'] is None:
-        return 0
+    skip = set() if skip is None else skip
+    while len(skip) < 10:   # ponytail: bounded skips per tick; past that the tick ends and the next retries
+        p = {'hours': hours, 'batch': batch, 'gen': UUID(int=0), 'after': '', 'skip': list(skip)}
+        async with factory.begin() as db:
+            p['sid'] = await db.scalar(text(_SETTLED_RUN.format(settled=settled)), p)
+        if p['sid'] is None:
+            return 0
+        try:
+            return await _prune_run(factory, p, settled, deadline)
+        except Exception as exc:
+            logger.warning('archive census prune skipped snapshot %s: %s', p['sid'],
+                           first_db_sqlstate(exc) or type(exc).__name__)
+            skip.add(p['sid'])
+    return 0
+
+
+async def _prune_run(factory, p, settled, deadline):
     total = 0
     while deadline is None or time.monotonic() < deadline:
         async with factory.begin() as db:
@@ -1073,11 +1092,11 @@ async def prune_settled_census(factory, *, hours, batch=5000, deadline=None):
             if deleted:
                 continue
             # Only failed scopes are left, never deleted before now, so this reads exactly what the run had.
-            generation = await db.scalar(text("SELECT extra_data->'archive_capture'->>'generation' FROM snapshots WHERE id=:sid"), p)
+            generation = await db.scalar(text("SELECT " + _EXTRA + "->'archive_capture'->>'generation' FROM snapshots s WHERE id=:sid"), p)
             gaps = await ArchiveCapture._failed_folders(db, p['sid'], generation) if generation else []
             # ponytail: past 100 folders none are kept, so reusing that prior declines (it copies instead).
             if 0 < len(gaps) <= 100:
-                await db.execute(text("UPDATE snapshots SET extra_data = jsonb_set(extra_data::jsonb, "
+                await db.execute(text("UPDATE snapshots s SET extra_data = jsonb_set(" + _EXTRA + "::jsonb, "
                     "'{archive_capture,failed_folders}', CAST(:gaps AS jsonb))::json WHERE id=:sid"), {**p, 'gaps': json.dumps(gaps)})
             return total + (await db.execute(text('DELETE FROM archive_folder_work WHERE snapshot_id=:sid'), p)).rowcount
     return total

@@ -102,9 +102,9 @@ _PAYLOAD = ("(to_jsonb(jsonb_populate_record(src,jsonb_build_object('metadata',N
             " || jsonb_build_object('metadata_text',src.metadata::text))")
 
 
-def nul_safe_metadata(alias: str) -> str:
-    """``{alias}.metadata`` for ->/->> filters only (never stored): the \\u0000 escape swapped for U+FFFD."""
-    return f"replace({alias}.metadata::text,'\\u0000','\\ufffd')::json"
+def nul_safe_metadata(alias: str, column: str = "metadata") -> str:
+    """``{alias}.{column}`` for ->/->> filters only (never stored): the \\u0000 escape swapped for U+FFFD."""
+    return f"replace({alias}.{column}::text,'\\u0000','\\ufffd')::json"
 
 
 _META = nul_safe_metadata("src")
