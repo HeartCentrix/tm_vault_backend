@@ -138,6 +138,7 @@ class UnitExecution:
     reconciliations: int
     remaining: int = 0
     checkpoint: dict | None = None
+    timer: object = None   # the running asyncio.timeout of deadline_at, moved by checkpoint_unit(extend=True)
 
 
 @dataclass
@@ -356,7 +357,6 @@ async def unit_scope(unit_key, kind, *, checkpoint=None, deadline_at=None):
     unit = await run_db_transaction(execution.factory, lambda session:
         work.record_unit_checkpoint(session, execution.claim, unit_key=unit_key, kind=kind,
             checkpoint=checkpoint, deadline_at=deadline_at))
-    # ponytail: deadline_at is read once per turn; a turn longer than the idle budget would need a reschedule.
     state = UnitExecution(unit.unit_key, unit.kind, unit.deadline_at, unit.created_at, unit.reconciliations,
                           checkpoint=unit.checkpoint)
     if datetime.now(timezone.utc) >= state.deadline_at:
@@ -434,6 +434,12 @@ async def checkpoint_unit(*, receipt_id=None, state='COMPLETED', reconciliations
             kind=unit.kind, state=state, receipt_id=receipt_id, reconciliations=reconciliations,
             checkpoint=checkpoint, extend=extend))
     unit.reconciliations, unit.checkpoint = row.reconciliations, row.checkpoint
+    if extend and row.deadline_at > unit.deadline_at:
+        # Progress inside a turn moves its running deadline too, not only the next turn's.
+        unit.deadline_at = row.deadline_at
+        if unit.timer is not None:
+            unit.timer.reschedule(asyncio.get_running_loop().time()
+                                  + (row.deadline_at - datetime.now(timezone.utc)).total_seconds())
 
 
 # Due work still unclaimed this long means every worker is busy. Free workers poll every second and

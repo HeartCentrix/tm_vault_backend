@@ -1,4 +1,5 @@
 """Durable provider ownership and scheduling against disposable PostgreSQL."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import pytest
@@ -1065,3 +1066,19 @@ async def test_pass_two_cursor_is_not_saved_past_an_item_that_differs(store, sou
     attempts, association, keys, inventory = await _published(store, scope)
     assert sorted(a.state for a in attempts) == ['FAILED', 'PUBLISHED']
     assert association.coverage_status == 'COMPLETE' and len(keys) == len(set(keys)) == 300
+
+
+async def test_chat_making_progress_outlives_the_idle_budget_within_one_turn(store, source_adapter, resume_enabled, monkeypatch):
+    """Finding D[5]: a turn reads the unit deadline once; progress inside the same turn must move the
+    running deadline too, or a chat longer than the idle budget is cut off and its rows dropped."""
+    monkeypatch.setenv('PROVIDER_UNIT_MAX_AGE_S', '1.5')
+    pager = _Pager(source_adapter.source)
+    async def slow(call, page):
+        if call == 0:
+            await asyncio.sleep(0.5)   # pass 1 takes ~3 s, twice the idle budget, moving its cursor every page
+    pager.fail = slow
+    scope, runner = await _chat_runner(store, source_adapter)
+    assert (await runner.run_once())['outcome'] == 'complete'
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert [a.state for a in attempts] == ['PUBLISHED']
+    assert association.coverage_status == 'COMPLETE' and inventory.item_count == 300

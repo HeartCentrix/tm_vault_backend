@@ -70,6 +70,9 @@ class ChatObservationLedger:
         self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT)")
         self.db.execute("CREATE TABLE source_messages (pass INTEGER, message_id TEXT, source_sha256 TEXT NOT NULL, created TEXT, "
                         "PRIMARY KEY(pass,message_id))")
+        # Pass-2 resume counts (count_from) walk one cursor step of messages, then their items.
+        self.db.execute("CREATE INDEX source_messages_created ON source_messages (pass, created)")
+        self.db.execute("CREATE INDEX observed_message ON observed (pass, parent_graph_id, graph_id)")
 
     def __enter__(self):
         return self
@@ -143,11 +146,14 @@ class ChatObservationLedger:
         return self.db.execute("SELECT rowid, key, semantic FROM observed WHERE pass=? AND rowid>? ORDER BY rowid",
                                (observation, after)).fetchall()
 
-    def count_from(self, observation, boundary):
-        """Items (messages and their children) of messages created at or after ``boundary``."""
-        return self.db.execute("SELECT COUNT(*) FROM observed o JOIN source_messages m ON m.pass=o.pass "
-            "AND m.message_id=COALESCE(o.parent_graph_id, o.graph_id) WHERE o.pass=? AND m.created>=?",
-            (observation, _instant(boundary))).fetchone()[0]
+    def count_from(self, observation, boundary, upper=None):
+        """Items (messages and their children) of messages created at or after ``boundary`` (and
+        before ``upper``): one cursor step, through the indexes, not the whole pass."""
+        # The message rows and the child rows separately: SQLite uses no index for COALESCE(parent, id)=id.
+        step = "FROM source_messages m JOIN observed o ON o.pass=m.pass AND {} WHERE m.pass=:p AND m.created>=:b AND m.created<:u"
+        return self.db.execute(f"SELECT (SELECT COUNT(*) {step.format('o.parent_graph_id=m.message_id')}) + "
+            f"(SELECT COUNT(*) {step.format('o.parent_graph_id IS NULL AND o.graph_id=m.message_id')})",
+            {"p": observation, "b": _instant(boundary), "u": _instant(upper) if upper is not None else "9999"}).fetchone()[0]
 
     def changed_files(self, limit=20):
         """The two passes saw the same items and differ only in file attachments (a file edited while
@@ -1686,9 +1692,15 @@ async def capture_chat_inventory(*, scope, graph_client, storage, session_factor
                          else float(os.getenv('CHAT_CAPTURE_DEADLINE_S', '7200')))
             deadline = asyncio.timeout(remaining)
             async with deadline, provider_live_wait_scope(remaining=None if unit else remaining):
-                return await _capture_chat_inventory(scope=scope, graph_client=graph_client, storage=storage,
-                    session_factory=session_factory, folder_path=folder_path,
-                    exclude_message=exclude_message, scope_filter_hash=scope_filter_hash)
+                if unit:
+                    unit.timer = deadline
+                try:
+                    return await _capture_chat_inventory(scope=scope, graph_client=graph_client, storage=storage,
+                        session_factory=session_factory, folder_path=folder_path,
+                        exclude_message=exclude_message, scope_filter_hash=scope_filter_hash)
+                finally:
+                    if unit:
+                        unit.timer = None
     except TimeoutError:
         if deadline is None or not deadline.expired():
             raise
@@ -1742,6 +1754,7 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
             cursor = [datetime.fromisoformat(resumed["before"]) if resumed.get("before") and not pass_two else None]
             second_cursor = {"before": datetime.fromisoformat(resumed["before"]) if verify and resumed.get("before") else None,
                              "base": int(resumed.get("matched") or 0) if verify else 0, "checked": 0, "equal": True}
+            second_cursor["matched"] = second_cursor["base"]
 
             async def save(state):
                 try:
@@ -1768,10 +1781,12 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
             async def advance_second(boundary):
                 # matched: the items of messages created at or after the cursor, each equal to its staged
                 # row. This turn lists only older messages, so earlier turns' count carries over.
+                # Cursors only move back and every message at or after one is already recorded, so each
+                # move adds the items of [new cursor, old cursor) to the running count.
                 if (second_cursor["before"] is None or boundary < second_cursor["before"]) and await checked():
+                    second_cursor["matched"] += ledger.count_from(1, boundary, second_cursor["before"])
                     second_cursor["before"] = boundary
-                    await save({"pass": 1, "before": boundary.isoformat(),
-                                "matched": second_cursor["base"] + ledger.count_from(1, boundary)})
+                    await save({"pass": 1, "before": boundary.isoformat(), "matched": second_cursor["matched"]})
             try:
                 with ChatObservationLedger(scope, observation_hash_version=lease.observation_hash_version) as ledger:
                     first, second = _Pass(), _Pass()
