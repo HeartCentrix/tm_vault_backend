@@ -49,10 +49,10 @@ def parent_for(*children, parent=None):
             for child in children]}})
 
 
-def apply_catalogue_migration(conn):
+def apply_catalogue_migration(conn, name="0011_chat_catalogue.py"):
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
-    spec = importlib.util.spec_from_file_location("chat_catalogue_migration", Path(__file__).resolve().parents[2] / "alembic/versions/0011_chat_catalogue.py")
+    spec = importlib.util.spec_from_file_location("chat_catalogue_migration", Path(__file__).resolve().parents[2] / "alembic/versions" / name)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
     context = MigrationContext.configure(conn)
@@ -702,6 +702,9 @@ async def test_migration_upgrade_preserves_legacy_rows_and_readiness_requires_ca
         event.remove(store.engine.sync_engine, "after_cursor_execute", observe_validation)
     assert validation_locks
     assert all(not modes.intersection({"AccessExclusiveLock", "ShareRowExclusiveLock"}) for modes in validation_locks)
+    async with store.engine.connect() as conn:   # live progress marks (0033) complete the catalogue columns
+        await conn.run_sync(apply_catalogue_migration, "0033_chat_live_progress_counted.py")
+        await conn.commit()
     async with store.engine.begin() as conn:
         assert await database._has_required_tables(conn)
         assert await database._has_required_columns(conn)

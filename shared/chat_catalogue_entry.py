@@ -11,13 +11,13 @@ import time
 from uuid import UUID
 
 from sqlalchemy import Text, any_, bindparam, cast, func, or_, select, text
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import ARRAY
 
 from shared.chat_catalogue import (_ACTIVE, ChatCatalogueConflict, ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved,
     compact_chat_overlay)
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.db_retry import run_catalogue_transaction
-from shared.models import (ChatCaptureAttempt, ChatInventory, ChatInventoryItem, ChatItemVersion, Job, JobStatus,
+from shared.models import (ChatCaptureAttempt, ChatInventory, Job, JobStatus,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
@@ -145,6 +145,32 @@ async def _prior_snapshot_id(session, snapshot):
         Snapshot.created_at <= snapshot.created_at).order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(1))
 
 
+# Each inventory entry's row in the backup (:s), and whether the prior backup (:p) holds that version: primary
+# items, bytes, new primary items, new bytes. Both OFFSET 0 fences are load-bearing: they keep each lookup a
+# per-entry index probe of (snapshot_id, external_id, item_type). Without them the planner hashes or rescans
+# whole effective sets (every row of both backups; quadratic once a NOT IN outgrows work_mem). Versions are
+# compared outside the fences, so no probe can use ix_snapshot_items_chat_version_id (every retained copy of
+# the version: grows with history).
+_PROBE_SUMS = """count(*) FILTER (WHERE e.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')),
+           COALESCE(sum(e.content_size), 0),
+           count(*) FILTER (WHERE e.is_new AND e.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')),
+           COALESCE(sum(e.content_size) FILTER (WHERE e.is_new), 0)
+      FROM chat_inventory_items ii
+      JOIN LATERAL (
+          SELECT e.item_type, e.content_size, e.chat_version_id,
+                 NOT EXISTS (SELECT 1 FROM (SELECT p.chat_version_id FROM snapshot_items_effective(CAST(:p AS uuid)) p
+                              WHERE p.item_type = e.item_type AND p.external_id = e.external_id OFFSET 0) p
+                              WHERE p.chat_version_id = e.chat_version_id) AS is_new
+            FROM snapshot_items_effective(CAST(:s AS uuid)) e
+           WHERE e.external_id = ii.logical_key OFFSET 0) e ON e.chat_version_id = ii.version_id
+     WHERE ii.inventory_id = ANY({inventories})"""
+_PROBE = "SELECT ii.inventory_id, " + _PROBE_SUMS.format(inventories="CAST(:inventories AS uuid[])") + " GROUP BY ii.inventory_id"
+
+# Per chat, not per row: each published chat's inventory counters (:t, the backup holding the rows), the
+# inventories that differ from the prior's (:pt) association, and the probed rows of captures still ACTIVE
+# (one that raised keeps its staged rows, exactly its staged entries; every other end deletes them: supersede,
+# suspend, discard, a FAILED publish, provider_work's owner-expired supersede). One statement, so the
+# associations and the stray rows are read from one database snapshot.
 _SETTLED = """
     WITH a AS (
         SELECT sci.chat_id, sci.inventory_id, ci.logical_bytes,
@@ -156,28 +182,9 @@ _SETTLED = """
     SELECT (SELECT COALESCE(sum(items), 0) FROM a), (SELECT COALESCE(sum(logical_bytes), 0) FROM a),
            ARRAY(SELECT a.inventory_id FROM a LEFT JOIN snapshot_chat_inventories p
                      ON p.snapshot_id = CAST(:pt AS uuid) AND p.chat_id = a.chat_id
-                  WHERE p.inventory_id IS DISTINCT FROM a.inventory_id),
-           ARRAY(SELECT staged_inventory_id FROM chat_capture_attempts
-                  WHERE snapshot_id = CAST(:t AS uuid) AND state = ANY(CAST(:active AS text[])))"""
-
-# Each inventory entry's row in the backup, and whether the prior backup holds that version. Both OFFSET 0
-# fences are load-bearing: they keep each lookup a per-entry index probe of (snapshot_id, external_id,
-# item_type). Without them the planner hashes or rescans whole effective sets (every row of both backups;
-# quadratic once a NOT IN outgrows work_mem).
-_PROBE = """
-    SELECT ii.inventory_id, count(*) FILTER (WHERE e.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')),
-           COALESCE(sum(e.content_size), 0),
-           count(*) FILTER (WHERE e.is_new AND e.item_type NOT IN ('CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT')),
-           COALESCE(sum(e.content_size) FILTER (WHERE e.is_new), 0)
-      FROM chat_inventory_items ii
-      CROSS JOIN LATERAL (
-          SELECT e.item_type, e.content_size,
-                 NOT EXISTS (SELECT 1 FROM snapshot_items_effective(CAST(:p AS uuid)) p
-                              WHERE p.item_type = e.item_type AND p.external_id = e.external_id
-                                AND p.chat_version_id = e.chat_version_id OFFSET 0) AS is_new
-            FROM snapshot_items_effective(CAST(:s AS uuid)) e
-           WHERE e.external_id = ii.logical_key AND e.chat_version_id = ii.version_id OFFSET 0) e
-     WHERE ii.inventory_id = ANY(CAST(:inventories AS uuid[])) GROUP BY ii.inventory_id"""
+                  WHERE p.inventory_id IS DISTINCT FROM a.inventory_id), stray.*
+      FROM (SELECT """ + _PROBE_SUMS.format(inventories="""ARRAY(SELECT staged_inventory_id FROM chat_capture_attempts
+                  WHERE snapshot_id = CAST(:t AS uuid) AND state = ANY(CAST(:active AS text[])))""") + ") stray"
 
 
 async def _probe_inventories(session, snapshot_id, prior, inventory_ids):
@@ -190,10 +197,6 @@ async def _probe_inventories(session, snapshot_id, prior, inventory_ids):
                 "p": str(prior) if prior else None, "inventories": ids[start:start + 100]})).all():
             found[inventory_id] = [int(value) for value in values]
     return found
-
-
-def _summed(probed):
-    return [sum(values) for values in zip([0, 0, 0, 0], *probed.values())]
 
 
 async def catalogue_snapshot_result(session, snapshot_id, *, force_recount=False):
@@ -217,17 +220,15 @@ async def catalogue_snapshot_result(session, snapshot_id, *, force_recount=False
     if prior_rows is not None and ((await session.scalar(select(Snapshot.extra_data).where(
             Snapshot.id == prior_rows)) or {}).get("chat_inventory_format") != 1):
         prior = prior_rows = None   # a legacy backup's rows carry no catalogue version: every item is new
-    # Per chat, not per row: each published chat's inventory counters, plus the staged rows of captures still
-    # ACTIVE (one that raised keeps them; every other end deletes them: supersede, suspend, discard, a FAILED
-    # publish, provider_work's owner-expired supersede). A pointer backup reads the backup it reuses.
-    count, logical_bytes, changed, strays = (await session.execute(text(_SETTLED), {
-        "t": await items_snapshot_id(session, snapshot_id), "pt": prior_rows, "active": sorted(_ACTIVE)})).one()
+    count, logical_bytes, changed, *stray = (await session.execute(text(_SETTLED), {
+        "t": await items_snapshot_id(session, snapshot_id), "s": str(snapshot_id), "pt": prior_rows,
+        "p": str(prior) if prior else None, "active": sorted(_ACTIVE)})).one()
     new_count, new_bytes = (0, 0) if prior is not None else (count, logical_bytes)
-    stray = _summed(await _probe_inventories(session, snapshot_id, prior, strays or ()))
     # A chat whose inventory is the prior's adds nothing new: a published inventory always has its rows.
-    fresh = _summed(await _probe_inventories(session, snapshot_id, prior, (changed or ()) if prior is not None else ()))
+    fresh = await _probe_inventories(session, snapshot_id, prior, (changed or ()) if prior is not None else ())
     count, logical_bytes = count + stray[0], logical_bytes + stray[1]
-    new_count, new_bytes = new_count + stray[2] + fresh[2], new_bytes + stray[3] + fresh[3]
+    new_count = new_count + stray[2] + sum(values[2] for values in fresh.values())
+    new_bytes = new_bytes + stray[3] + sum(values[3] for values in fresh.values())
     if snapshot.reuse_chain_root_id:
         new_count, new_bytes = 0, 0
     uploaded = await session.scalar(select(func.coalesce(func.sum(SnapshotChatInventory.uploaded_bytes), 0))

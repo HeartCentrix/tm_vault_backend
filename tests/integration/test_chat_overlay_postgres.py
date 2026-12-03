@@ -11,7 +11,7 @@ from sqlalchemy import select, text, update
 
 from test_chat_catalogue_postgres import store  # noqa: F401  (fixture)
 from test_chat_catalogue_entry_postgres import api, delta_source, legacy_scope, source_adapter  # noqa: F401
-from shared import models
+from shared import chat_catalogue, models
 
 pytestmark = pytest.mark.integration
 
@@ -121,8 +121,10 @@ async def test_incremental_with_one_changed_chat_owns_only_that_chats_rows(store
         assert (await session.get(models.Snapshot, third.snapshot_id)).overlay_base_id == first.snapshot_id
     own = await own_rows(store, third.snapshot_id)
     assert [chat for chat, *_ in own] == ["chat-beta", "chat-gamma"]
-    # beta, linked this run, copies only its edited message (no removal needed: the copy holds the key).
-    assert await removals(store, third.snapshot_id) == await keys_of(store, first.snapshot_id, "chat-delta")
+    # beta, linked this run, copies only its edited message; that key's base version is removed beside the copy
+    # (harmless: the own row wins, and a superseded capture can never uncover it).
+    assert await removals(store, third.snapshot_id) == (await keys_of(store, first.snapshot_id, "chat-delta")
+                                                         | {key for chat, key, _ in own if chat == "chat-beta"})
     assert await effective(store, third.snapshot_id) == await expected_rows(store, third.snapshot_id)
     # The earlier overlay is untouched.
     assert await effective(store, second.snapshot_id) == await expected_rows(store, second.snapshot_id)
@@ -224,9 +226,10 @@ async def materialized_twin(store, overlay_id):
         await session.flush()
         await session.execute(text(
             "INSERT INTO snapshot_chat_inventories (snapshot_id, chat_id, tenant_id, inventory_id, capture_attempt_id, "
-            "coverage_status, started_at, finished_at, failure_reason, uploaded_bytes) "
+            "coverage_status, started_at, finished_at, failure_reason, uploaded_bytes, live_new_items) "
             "SELECT :t, chat_id, tenant_id, inventory_id, capture_attempt_id, coverage_status, started_at, finished_at, "
-            "failure_reason, uploaded_bytes FROM snapshot_chat_inventories WHERE snapshot_id = :o"), {"t": twin, "o": overlay_id})
+            "failure_reason, uploaded_bytes, live_new_items FROM snapshot_chat_inventories WHERE snapshot_id = :o"),
+            {"t": twin, "o": overlay_id})
         await session.execute(text(
             "INSERT INTO snapshot_items (id, snapshot_id, tenant_id, external_id, parent_external_id, item_type, name, "
             "folder_path, content_hash, content_checksum, content_size, blob_path, encryption_key_id, backup_version, "
@@ -266,3 +269,134 @@ async def test_chat_rows_scoped_to_one_chat_read_only_that_chats_effective_rows(
                 select(plain).where(plain_scope))).all() if (r.extra_data or {}).get("chat_id") == chat)
             assert got == want, chat
             assert len(got) == {"chat-alpha": 2, "chat-beta": 3, "chat-gamma": 3, "chat-missing": 0}[chat]
+
+
+# ---- Linking cost: O(chats + what changed since the base), never O(rows of the chat set). ----
+
+def items(name, n=5, edited=False):
+    from test_chat_catalogue_postgres import message
+    return [message(f"{name} {j}{' edited' if edited and j == n - 1 else ''}", graph_id=f"{name}-m{j}") for j in range(n)]
+
+
+async def snapshot_items_read(session):
+    return int(await session.scalar(text(
+        "SELECT COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0) FROM pg_stat_xact_user_tables "
+        "WHERE relname = 'snapshot_items' AND schemaname = current_schema()")) or 0)
+
+
+async def production_plans(store):
+    """TM's schema has (snapshot_id, item_type); a few-hundred-row table is seq-scanned whatever the query."""
+    async with store.factory.begin() as session:
+        await session.execute(text("CREATE INDEX IF NOT EXISTS idx_snapshot_items_snapshot_type "
+                                   "ON snapshot_items (snapshot_id, item_type)"))
+        await session.execute(text("ANALYZE"))
+
+
+async def link(store, target, source_id, chats):
+    """publish_unchanged_inventories of ``chats`` from their publication in ``source_id``: (linked, rows read)."""
+    from dataclasses import replace
+    async with store.factory.begin() as session:
+        rows = (await session.execute(select(models.SnapshotChatInventory.chat_id, models.SnapshotChatInventory.inventory_id,
+            models.ChatCaptureAttempt.evidence).join(models.ChatCaptureAttempt,
+            models.ChatCaptureAttempt.id == models.SnapshotChatInventory.capture_attempt_id).where(
+            models.SnapshotChatInventory.snapshot_id == source_id, models.SnapshotChatInventory.chat_id.in_(chats)))).all()
+        await session.execute(text("SET LOCAL enable_seqscan = off"))
+        before = await snapshot_items_read(session)
+        linked = await chat_catalogue.publish_unchanged_inventories(session,
+            scopes={chat: replace(target, chat_id=chat) for chat in chats},
+            links={chat: (inventory, evidence, []) for chat, inventory, evidence in rows},
+            folders={chat: f"chats/{chat}" for chat in chats}, source_snapshot_id=source_id)
+        return linked, await snapshot_items_read(session) - before
+
+
+async def test_overlay_link_cost_independent_of_unchanged_chats(store):
+    """A base of k whole chats plus chat-x, then an overlay that changed chat-x; linking every chat of that
+    overlay reads chat-x's rows and per-chat rows only, whatever k (TM: 6,205 chats, 747k rows a day)."""
+    from dataclasses import replace
+    reads = {}
+    for k in (10, 40):
+        base = await store.new_scope()
+        names = [f"chat-{k}-{i}" for i in range(k)]
+        for name in [*names, "chat-x"]:
+            await store.capture(items(name), scope=replace(base, chat_id=name))
+        await settle(store, base.snapshot_id)
+        middle = await store.new_scope()
+        assert await link(store, middle, base.snapshot_id, names)
+        await store.capture(items("chat-x", edited=True), scope=replace(middle, chat_id="chat-x"))
+        async with store.factory.begin() as session:
+            await chat_catalogue.compact_chat_overlay(session, middle.snapshot_id)
+        await settle(store, middle.snapshot_id)
+        await production_plans(store)
+        latest = await store.new_scope()
+        linked, reads[k] = await link(store, latest, middle.snapshot_id, [*names, "chat-x"])
+        assert len(linked) == k + 1
+        async with store.factory() as session:
+            assert (await session.get(models.Snapshot, latest.snapshot_id)).overlay_base_id == base.snapshot_id
+        assert await effective(store, latest.snapshot_id) == await expected_rows(store, latest.snapshot_id)
+        assert [chat for chat, *_ in await own_rows(store, latest.snapshot_id)] == ["chat-x"]   # its edited message
+    assert reads[10] == reads[40], reads
+
+
+async def test_single_chat_link_and_copy_versions_read_only_that_chat(store):
+    from dataclasses import replace
+    reads = {}
+    for k in (10, 40):
+        source = await store.new_scope()
+        names = [f"chat-{k}-{i}" for i in range(k)]
+        for name in names:
+            await store.capture(items(name), scope=replace(source, chat_id=name))
+        await settle(store, source.snapshot_id)
+        await production_plans(store)
+        target = await store.new_scope()
+        async with store.factory() as session:
+            published = {row.chat_id: row for row in (await session.execute(select(models.SnapshotChatInventory.chat_id,
+                models.SnapshotChatInventory.inventory_id, models.ChatCaptureAttempt.evidence).join(models.ChatCaptureAttempt,
+                models.ChatCaptureAttempt.id == models.SnapshotChatInventory.capture_attempt_id).where(
+                models.SnapshotChatInventory.snapshot_id == source.snapshot_id))).all()}
+            keys = list(await session.scalars(select(models.ChatInventoryItem.logical_key).where(
+                models.ChatInventoryItem.inventory_id == published[names[1]].inventory_id)))
+        unchanged = await store.begin(replace(target, chat_id=names[0]))
+        copying = await store.begin(replace(target, chat_id=names[1]))
+        async with store.factory.begin() as session:
+            await session.execute(text("SET LOCAL enable_seqscan = off"))
+            before = await snapshot_items_read(session)
+            assert (await chat_catalogue.publish_unchanged_inventory(session, lease=unchanged,
+                inventory_id=published[names[0]].inventory_id, source_snapshot_id=source.snapshot_id,
+                evidence=published[names[0]].evidence, history=[])).outcome == "complete"
+            assert await chat_catalogue.copy_versions(session, lease=copying, inventory_id=published[names[1]].inventory_id,
+                                              source_snapshot_id=source.snapshot_id, keys=keys)
+            reads[k] = await snapshot_items_read(session) - before
+    assert reads[10] == reads[40] <= 4 * 2 * 5, reads
+
+
+async def test_overlay_never_resurrects_rows_of_a_discarded_attempt(store):
+    """A capture staged before the overlay was built, then superseded: its base rows stay hidden."""
+    from dataclasses import replace
+    base = await store.new_scope()
+    await store.capture(items("chat-a"), scope=replace(base, chat_id="chat-a"))
+    await store.capture(items("chat-x"), scope=replace(base, chat_id="chat-x"))
+    await settle(store, base.snapshot_id)
+    target = await store.new_scope()
+    x = replace(target, chat_id="chat-x")
+    await store.stage(await store.begin(x), items("chat-x", edited=True))   # raised before publishing
+    assert await link(store, target, base.snapshot_id, ["chat-a"])
+    async with store.factory.begin() as session:
+        await session.execute(text("UPDATE chat_capture_attempts SET expires_at = now() - interval '1 minute' "
+                                   "WHERE snapshot_id = :s AND chat_id = 'chat-x'"), {"s": target.snapshot_id})
+    # The retry supersedes it (deleting its rows); the chat's last message is gone at the source.
+    await store.capture(items("chat-x", n=4), scope=x)
+    async with store.factory.begin() as session:
+        await chat_catalogue.compact_chat_overlay(session, target.snapshot_id)
+    assert await effective(store, target.snapshot_id) == await expected_rows(store, target.snapshot_id)
+
+
+async def test_overlay_of_a_base_with_a_stuck_capture_stays_exact(store):
+    """A capture that raised in the base left staged rows no published chat owns."""
+    from dataclasses import replace
+    base = await store.new_scope()
+    await store.capture(items("chat-a"), scope=replace(base, chat_id="chat-a"))
+    await store.stage(await store.begin(replace(base, chat_id="chat-s")), items("chat-s"))
+    await settle(store, base.snapshot_id)
+    target = await store.new_scope()
+    assert await link(store, target, base.snapshot_id, ["chat-a"])
+    assert await effective(store, target.snapshot_id) == await expected_rows(store, target.snapshot_id)
