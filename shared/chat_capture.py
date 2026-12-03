@@ -930,6 +930,12 @@ async def _stage_copy(session_factory, holder, inventory_id, excluded) -> int:
                 return (rows[-1][0] if len(rows) == 200 else None), len(batch)
             after, count = await run_catalogue_transaction(session_factory, page)
             staged += count
+
+    async def held(session):
+        return await session.get(ChatInventory, inventory_id) is not None
+    # An inventory and its entries are deleted together: still there now, so every page read all of it.
+    if not await run_catalogue_transaction(session_factory, held):
+        raise catalogue.ChatCatalogueIntegrityError("copied inventory was deleted while it was staged")
     return staged
 
 

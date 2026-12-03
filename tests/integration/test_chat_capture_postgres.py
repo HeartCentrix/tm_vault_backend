@@ -17,7 +17,7 @@ os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 import pytest
 from sqlalchemy import func, select, text
 
-from shared.models import ChatBlobObject, ChatCaptureAttempt, ChatInventory, ChatItemVersion, SnapshotItem
+from shared.models import ChatBlobObject, ChatCaptureAttempt, ChatInventory, ChatItemVersion, SnapshotChatInventory, SnapshotItem
 from shared.storage.base import BlobInfo, BlobProps
 
 
@@ -941,6 +941,21 @@ async def test_member_copy_validates_the_staged_chat_once(store, adapters, monke
     monkeypatch.setattr(catalogue, "_staged", counting)
     beta = await derive(adapters, store, beta_scope)
     assert beta.outcome == "complete" and beta.item_count == 4 and len(calls) == 1
+
+
+async def test_member_copy_of_a_vanished_capture_is_rejected_not_published_empty(store, adapters):
+    """The copy selects the donor's entries inside the database: a donor inventory gone by then (its
+    snapshot deleted) must send the member to Graph, never publish an empty COMPLETE chat."""
+    adapters.source.messages = [message()]
+    beta_scope = await member_scope(store, "chat-alpha")
+    alpha_scope, _ = await run_capture(store, adapters)
+    for source_snapshot_id in (alpha_scope.snapshot_id, None):   # database copy, then page-by-page staging
+        result = await adapters.capture._publish_copy(scope=beta_scope, session_factory=store.factory,
+            inventory_id=uuid4(), folder_path="chats/Member view", exclude_message=None, scope_filter_hash=None,
+            provenance={}, label="chat_test_copy", source_snapshot_id=source_snapshot_id)
+        assert result is None
+    async with store.factory() as session:
+        assert await session.get(SnapshotChatInventory, (beta_scope.snapshot_id, beta_scope.chat_id)) is None
 
 
 async def _member_copy_peak(store, adapters, count, donor_rows):

@@ -392,6 +392,11 @@ async def copy_versions(session, *, lease: CaptureLease, inventory_id, source_sn
     inventory = await _locked(session, ChatInventory, ChatInventory.id == lease.staged_inventory_id)
     if inventory is None or inventory.state != "STAGING":
         raise ChatCatalogueConflict("capture inventory is no longer staging")
+    # The entries are selected here, not listed by the caller: a deleted source would copy nothing and
+    # publish an empty chat. KEY SHARE keeps GC (FOR UPDATE SKIP LOCKED) off it until commit.
+    if await session.scalar(select(ChatInventory.id).where(ChatInventory.id == inventory_id)
+                            .with_for_update(read=True, key_share=True)) is None:
+        return None
     params = {"staged": inventory.id, "inventory": inventory_id, "groups": list(excluded_groups),
               "messages": sorted(_MESSAGE_TYPES), "snapshot": scope.snapshot_id, "folder": attempt.folder_path,
               "backend": scope.backend_id, "source": str(source_snapshot_id)}
