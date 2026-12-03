@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import re
 import base64
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import hashlib
 import json
 import logging
@@ -62,7 +62,9 @@ class _PinnedGraphClient(GraphClient):
                     self._http = httpx.AsyncClient(
                         follow_redirects=False,
                         timeout=httpx.Timeout(connect=30, read=120, write=30, pool=30),
-                        limits=httpx.Limits(max_connections=16, max_keepalive_connections=16),
+                        # Above _DOWNLOAD_SLOTS: content streams never queue on the pool, and page
+                        # and metadata calls keep free connections (8 chats x 8 binaries share it).
+                        limits=httpx.Limits(max_connections=20, max_keepalive_connections=20),
                     )
         return self._admitted_http(self._http)
 
@@ -143,6 +145,7 @@ def effective_capture_scope_hash(base_hash: str, scope_filter_hash: str | None =
 
 
 _RETRIES = 4            # server errors, transport, 401: short fixed waits
+_DOWNLOAD_SLOTS = 16    # content streams per source, below the pool's 20 connections
 _THROTTLE_RETRIES = 8   # 429: backoff budget (Teams answers Retry-After 0 and throttles again)
 
 
@@ -178,6 +181,7 @@ class StrictChatGraphSource:
         self._pacing_policy = client._policy
         self._resource_buckets: dict[tuple[str, str, str], AsyncTokenBucket] = {}
         self._foreign_hosts: dict[str, bool] = {}
+        self._downloads = asyncio.Semaphore(_DOWNLOAD_SLOTS)
 
     async def _context(self) -> str:
         if self._closed:
@@ -489,13 +493,14 @@ class StrictChatGraphSource:
             headers["ConsistencyLevel"] = "eventual"
         redirects = 0
         attempt = 0
+        yielded = False
         while True:
             _target(url, graph=graph)
             if graph:
                 headers["Authorization"] = f"Bearer {await self._context()}"
             await self._pace(url)
             try:
-                async with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
+                async with self._downloads, client.stream("GET", url, headers=headers, follow_redirects=False) as response:
                     await self._context()
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get("Location")
@@ -527,22 +532,45 @@ class StrictChatGraphSource:
                         if length is not None and expected_size is not None and length != expected_size:
                             raise ChatGraphError("capture content length changed")
                         expected = expected_size if expected_size is not None else length
+                        # A dropped file download continues from the bytes already handed out (the
+                        # caller spools them), for the same version only: If-Range ETag, and only a
+                        # 206 with exactly the remaining range is accepted. Hosted $value is small.
+                        etag = response.headers.get("ETag")
+                        resumable = not graph and expected is not None and bool(etag)
+                        final_url = url
 
                         async def chunks():
-                            total = 0
-                            try:
-                                async for chunk in response.aiter_bytes(chunk_size=65536):
-                                    total += len(chunk)
-                                    if expected is not None and total > expected:
-                                        raise ChatGraphError("capture content length exceeded")
-                                    yield chunk
-                                if expected is not None and total != expected:
-                                    raise ChatGraphError("capture content length incomplete")
-                                await self._context()
-                            except httpx.HTTPError:
-                                raise ChatGraphError("capture content stream interrupted") from None
+                            total, current, resumes = 0, response, 0
+                            async with AsyncExitStack() as resumed:
+                                while True:
+                                    try:
+                                        if current is None:
+                                            current = await resumed.enter_async_context(client.stream("GET", final_url,
+                                                headers={**headers, "Range": f"bytes={total}-", "If-Range": etag},
+                                                follow_redirects=False))
+                                            if (current.status_code != 206 or current.headers.get("Content-Range")
+                                                    != f"bytes {total}-{expected - 1}/{expected}"
+                                                    or current.headers.get("Content-Encoding", "identity").lower() != "identity"):
+                                                raise ChatGraphError("capture content resume refused")
+                                        async for chunk in current.aiter_bytes(chunk_size=65536):
+                                            total += len(chunk)
+                                            if expected is not None and total > expected:
+                                                raise ChatGraphError("capture content length exceeded")
+                                            yield chunk
+                                        break
+                                    except httpx.HTTPError:
+                                        if not resumable or total >= expected or resumes >= _RETRIES:
+                                            raise ChatGraphError("capture content stream interrupted") from None
+                                    await resumed.aclose()
+                                    await self._pause(None, resumes)
+                                    resumes, current = resumes + 1, None
+                                    await self._pace(final_url)
+                            if expected is not None and total != expected:
+                                raise ChatGraphError("capture content length incomplete")
+                            await self._context()
 
                         iterator = chunks()
+                        yielded = True
                         try:
                             yield iterator, expected, response.headers.get("Content-Type", "application/octet-stream")
                         finally:
@@ -551,7 +579,11 @@ class StrictChatGraphSource:
                 await self._pause(retry_response, attempt)
                 attempt += 1
             except httpx.HTTPError:
-                raise ChatGraphError("capture content request failed") from None
+                # Before the body is handed out (no free connection, connect/reset): try again.
+                if yielded or attempt >= _RETRIES:
+                    raise ChatGraphError("capture content request failed") from None
+                await self._pause(None, attempt)
+                attempt += 1
 
     @asynccontextmanager
     async def open_file(self, drive_item: dict):

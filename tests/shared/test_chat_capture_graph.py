@@ -895,3 +895,122 @@ async def test_hosted_video_bytes_are_tried_once_not_retried(source_factory, mon
                     pass
         assert raised.value.status_code == 500
         assert sum(r.url.path.endswith("/$value") for r in requests) == sent, view
+
+
+class Dropping(httpx.AsyncByteStream):
+    """A download whose connection drops after ``chunks``."""
+
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+        raise httpx.ReadError("connection dropped")
+
+
+HEAD = b"a" * 65536   # one full read chunk: httpx hands out 64 KiB chunks
+FILE = {"id": "item", "size": 6, "parentReference": {"driveId": "drive"},
+        "@microsoft.graph.downloadUrl": "https://tenant.sharepoint.com/download?signature=secret"}
+
+
+@pytest.fixture
+def no_backoff(monkeypatch):
+    from shared.chat_capture_graph import StrictChatGraphSource
+
+    async def no_wait(*args):
+        pass
+    monkeypatch.setattr(StrictChatGraphSource, "_pause", no_wait)
+
+
+async def test_file_download_resumes_from_the_spooled_bytes(source_factory, no_backoff):
+    """A dropped download continues with a Range request for the same version (If-Range ETag)
+    instead of failing the file and restarting it from byte 0 next run."""
+    make, requests, *_ = source_factory
+    total = len(HEAD) + 3
+
+    def handler(request):
+        if "range" not in request.headers:
+            return httpx.Response(200, stream=Dropping([HEAD]), headers={"Content-Length": str(total), "ETag": '"v1"'})
+        assert request.headers["range"] == f"bytes={len(HEAD)}-" and request.headers["if-range"] == '"v1"'
+        return httpx.Response(206, content=b"def", headers={"Content-Range": f"bytes {len(HEAD)}-{total - 1}/{total}"})
+
+    async with make(handler) as source:
+        async with source.open_file({**FILE, "size": total}) as (stream, size, _):
+            assert b"".join([chunk async for chunk in stream]) == HEAD + b"def" and size == total
+    assert sum(r.url.host == "tenant.sharepoint.com" for r in requests) == 2
+
+
+@pytest.mark.parametrize("status, body, headers", [
+    (200, b"x" * 65539, {"ETag": '"v2"'}),                        # the file changed: whole new body
+    (206, b"xyz", {"Content-Range": "bytes 0-2/65539"}),          # not the range asked for
+    (416, b"", {}),
+])
+async def test_file_resume_never_mixes_versions(source_factory, no_backoff, status, body, headers):
+    make, *_ = source_factory
+    total = len(HEAD) + 3
+
+    def handler(request):
+        if "range" not in request.headers:
+            return httpx.Response(200, stream=Dropping([HEAD]), headers={"Content-Length": str(total), "ETag": '"v1"'})
+        return httpx.Response(status, content=body, headers=headers)
+
+    received = []
+    async with make(handler) as source:
+        with pytest.raises(RuntimeError, match="interrupted|resume"):
+            async with source.open_file({**FILE, "size": total}) as (stream, _, _):
+                async for chunk in stream:
+                    received.append(chunk)
+    assert b"".join(received) == HEAD
+
+
+async def test_download_without_etag_is_not_resumed(source_factory, no_backoff):
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(200, stream=Dropping([b"abc"]), headers={"Content-Length": "6"})) as source:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            async with source.open_file(FILE) as (stream, _, _):
+                _ = [chunk async for chunk in stream]
+    assert sum(r.url.host == "tenant.sharepoint.com" for r in requests) == 1
+
+
+async def test_pool_timeout_before_the_body_is_retried(source_factory, no_backoff):
+    make, *_ = source_factory
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.PoolTimeout("no free connection")
+        return httpx.Response(200, content=b"abcdef", headers={"Content-Length": "6"})
+
+    async with make(handler) as source:
+        async with source.open_file(FILE) as (stream, _, _):
+            assert b"".join([chunk async for chunk in stream]) == b"abcdef"
+    assert len(calls) == 2
+
+
+async def test_content_downloads_never_queue_on_the_connection_pool(source_factory):
+    """8 chats x 8 binaries share one source: at most 16 content streams run at once, below the
+    pool's connection limit, so page and metadata calls always find a connection."""
+    make, *_ = source_factory
+    release, state = asyncio.Event(), {"now": 0, "peak": 0}
+
+    async def handler(request):
+        state["now"] += 1
+        state["peak"] = max(state["peak"], state["now"])
+        await release.wait()
+        state["now"] -= 1
+        return httpx.Response(200, content=b"abcdef", headers={"Content-Length": "6"})
+
+    async def download(source):
+        async with source.open_file(FILE) as (stream, _, _):
+            return b"".join([chunk async for chunk in stream])
+
+    async with make(handler) as source:
+        tasks = [asyncio.create_task(download(source)) for _ in range(24)]
+        for _ in range(200):
+            await asyncio.sleep(0)
+        peak = state["peak"]
+        release.set()
+        assert await asyncio.gather(*tasks) == [b"abcdef"] * 24
+    assert peak == 16
