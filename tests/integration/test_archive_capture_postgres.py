@@ -531,6 +531,39 @@ async def test_partial_prior_reuse_is_decided_the_same_after_its_census_is_prune
     assert (snap.reuse_of_snapshot_id == prior.fence.snapshot_id) is reused
 
 
+async def test_census_prune_survives_a_nul_escape_in_extra_data(store):
+    """snapshots.extra_data is json: ->/->> and ::jsonb reject a \\u0000 escape. The walk takes the
+    lowest settled run first, so one such run used to block pruning for every later run forever."""
+    import json
+    runs = [await _settle(store, await _partial_prior(store), models.SnapshotStatus.PARTIAL) for _ in range(2)]
+    async with store.factory.begin() as db:
+        for ledger in runs:
+            extra = (await db.get(models.Snapshot, ledger.fence.snapshot_id)).extra_data
+            await db.execute(text('UPDATE snapshots SET extra_data = CAST(:x AS json) WHERE id=:sid'),
+                             {'x': json.dumps({**extra, 'note': 'a\x00b'}), 'sid': ledger.fence.snapshot_id})
+    await _prune_all(store, batch=1)
+    assert not {l.fence.snapshot_id for l in runs} & await _census_runs(store)
+    async with store.factory() as db:
+        for ledger in runs:
+            assert (await db.get(models.Snapshot, ledger.fence.snapshot_id)).extra_data['archive_capture']['failed_folders']
+
+
+async def test_census_prune_skips_a_failing_run_instead_of_stalling(store, monkeypatch):
+    """A run that errors this tick is skipped (bounded), not retried ahead of every later run."""
+    from shared import archive_capture
+    runs = sorted([await _settle(store, await _partial_prior(store), models.SnapshotStatus.PARTIAL) for _ in range(2)],
+                  key=lambda l: str(l.fence.snapshot_id))
+    real = ArchiveCapture._failed_folders
+
+    async def failing(db, sid, generation):
+        if sid == runs[0].fence.snapshot_id:
+            raise RuntimeError('boom')
+        return await real(db, sid, generation)
+    monkeypatch.setattr(archive_capture.ArchiveCapture, '_failed_folders', staticmethod(failing))
+    await _prune_all(store, batch=1)
+    assert await _census_runs(store) & {l.fence.snapshot_id for l in runs} == {runs[0].fence.snapshot_id}
+
+
 async def test_census_prune_reads_only_the_settled_run_not_the_table(store):
     """Plans, not timings: the walk and each batch go through snapshot_id-led indexes, so a batch
     costs the same with 4x more census in the table (other runs' rows are never read)."""
@@ -579,7 +612,7 @@ async def test_census_prune_reads_only_the_settled_run_not_the_table(store):
             SELECT :sid, :gen, 'k', 1, 'item-' || lpad(n::text, 6, '0'), 'loc', 'f', '/Inbox', 1, 'stored', '{}'
             FROM generate_series(1, 2000) n'''), {'sid': settled.fence.snapshot_id, 'gen': settled.generation})
         await folders(db, [settled], 1, 400)
-    statements = ((archive_capture._SETTLED_RUN.format(settled=archive_capture._SETTLED.format(pending='TRUE')), {'hours': 24}),
+    statements = ((archive_capture._SETTLED_RUN.format(settled=archive_capture._SETTLED.format(pending='TRUE')), {'hours': 24, 'skip': []}),
                   (archive_capture._DELETE_ITEMS, {'sid': settled.fence.snapshot_id, 'batch': 500,
                                                    'gen': settled.generation, 'after': 'item-001000'}),
                   (archive_capture._DELETE_FOLDERS, {'sid': settled.fence.snapshot_id, 'batch': 500}))

@@ -4480,10 +4480,10 @@ async def run_archive_census_prune():
     hours = int(os.getenv("ARCHIVE_CENSUS_KEEP_HOURS", "24"))
     if hours <= 0:
         return
-    deadline, deleted = time.monotonic() + 60, 0
+    deadline, deleted, skipped = time.monotonic() + 60, 0, set()
     try:
         while time.monotonic() < deadline and (count := await prune_settled_census(
-                async_session_factory, hours=hours, deadline=deadline)):
+                async_session_factory, hours=hours, deadline=deadline, skip=skipped)):
             deleted += count
     except Exception as exc:
         print(f"[ARCHIVE_CENSUS_PRUNE] deferred: {type(exc).__name__}")
