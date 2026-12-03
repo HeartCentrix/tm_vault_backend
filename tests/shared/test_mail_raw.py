@@ -123,6 +123,7 @@ NOT_EMAIL_BODY = {
     "list_snapshot_emails": "list fields only; bodies=none (the only UI mode) strips the body anyway",
     "fmt": "list_snapshot_emails formatter, list fields only",
     "_serve_archive_items": "ARCHIVE_ITEM rows",
+    "_archive_items_response": "ARCHIVE_ITEM rows (P4 split it out of _serve_archive_items)",
     "_arch_sort_key": "ARCHIVE_ITEM rows",
     "list_snapshot_messages": "Teams messages",
     "_fmt": "Teams messages formatter",
