@@ -88,7 +88,7 @@ async def vault(monkeypatch):
                                     external_id="mailbox-alpha", display_name="Synthetic mailbox"))
     clock = [datetime(2026, 11, 6, 10)]
 
-    async def snapshot(status=models.SnapshotStatus.IN_PROGRESS):
+    async def snapshot(status=models.SnapshotStatus.IN_PROGRESS, base=None):
         job, sid = uuid4(), uuid4()
         clock[0] += timedelta(minutes=10)
         async with factory.begin() as session:
@@ -97,7 +97,8 @@ async def vault(monkeypatch):
             await session.flush()
             session.add(models.Snapshot(id=sid, resource_id=resource, job_id=job, backend_id=backend, status=status,
                                         started_at=clock[0], created_at=clock[0], item_count=9, bytes_total=4600,
-                                        new_item_count=9, bytes_added=4600, extra_data={}))
+                                        new_item_count=9, bytes_added=4600, extra_data={},
+                                        overlay_base_id=base))
         return sid, job
 
     store = Store(active)
@@ -249,6 +250,64 @@ async def test_only_the_carry_prior_is_touched(vault):
     assert await vault.externalize(target, job) == len(INLINE)
     untouched = await vault.items(older)
     assert all("inline_b64" in untouched[e]["metadata"] for e in INLINE)
+
+
+async def test_an_overlay_prior_externalizes_the_base_rows_the_carry_copies(vault):
+    """Mail overlays are on by default, so the carry prior is usually an overlay whose unchanged
+    attachments are base rows (base snapshot_id). Those are what the carry copies, so they move too,
+    under their own snapshot; rows the overlay hides stay as they are."""
+    base, _ = await vault.snapshot(models.SnapshotStatus.COMPLETED)
+    await vault.mailbox(base)
+    prior, _ = await vault.snapshot(models.SnapshotStatus.COMPLETED, base=base)
+    async with vault.factory.begin() as session:
+        session.add(models.SnapshotItem(snapshot_id=prior, tenant_id=vault.tenant, backend_id=vault.store.backend_id, item_type="EMAIL",
+                                        external_id="m3", name="New", extra_data={"raw": {"id": "m3"}}))
+        session.add(models.SnapshotItem(snapshot_id=prior, tenant_id=vault.tenant, backend_id=vault.store.backend_id, item_type="EMAIL_ATTACHMENT",
+                                        external_id="m3::sig", name="sig.txt", content_size=len(SIG),
+                                        extra_data={"parent_item_id": "m3", "inline_b64": base64.b64encode(SIG).decode()}))
+        session.add_all([models.SnapshotOverlayRemoval(snapshot_id=prior, item_type="EMAIL_ATTACHMENT",
+                                                       external_id="m1::logo"),
+                         models.SnapshotOverlayRemoval(snapshot_id=prior, item_type="EMAIL", external_id="m2")])
+    before = await vault.items(base)
+    target, job = await vault.snapshot()
+
+    assert await vault.externalize(target, job, batch_rows=2) == 3
+    base_after, prior_after = await vault.items(base), await vault.items(prior)
+    for external_id in ("m1::report", "m1::mime::banner@x"):
+        assert "inline_b64" not in base_after[external_id]["metadata"]
+        assert f"/{base}/" in base_after[external_id]["blob_path"]
+    assert "inline_b64" not in prior_after["m3::sig"]["metadata"]
+    assert f"/{prior}/" in prior_after["m3::sig"]["blob_path"]
+    for hidden in ("m1::logo", "m2::report", "m2::sig"):
+        assert base_after[hidden] == before[hidden]
+    # What the carry copies (the prior's effective inventory) is pointers only.
+    async with vault.factory() as session:
+        assert await session.scalar(text(
+            "SELECT count(*) FROM snapshot_items_effective(CAST(:sid AS uuid)) e "
+            "WHERE e.item_type = 'EMAIL_ATTACHMENT' AND e.metadata->>'inline_b64' IS NOT NULL"),
+            {"sid": str(prior)}) == 0
+    puts = len(vault.store.puts)
+    assert await vault.externalize(target, job) == 0
+    assert len(vault.store.puts) == puts
+
+
+async def test_a_row_postgres_json_cannot_parse_does_not_block_the_others(vault):
+    """The json column stores a \\u0000 escape that every json operator rejects; that row stays inline
+    and the rest of its batch still moves."""
+    prior, _ = await vault.snapshot(models.SnapshotStatus.COMPLETED)
+    await vault.mailbox(prior)
+    async with vault.factory.begin() as session:
+        session.add(models.SnapshotItem(snapshot_id=prior, tenant_id=vault.tenant, backend_id=vault.store.backend_id, item_type="EMAIL_ATTACHMENT",
+                                        external_id="m1::nul", name="nul.bin", content_size=len(SIG),
+                                        extra_data={"parent_item_id": "m1", "content_id": "a\x00b",
+                                                    "inline_b64": base64.b64encode(SIG).decode()}))
+    target, job = await vault.snapshot()
+
+    assert await vault.externalize(target, job) == len(INLINE)
+    after = await vault.items(prior)
+    assert all("inline_b64" not in after[e]["metadata"] for e in INLINE)
+    assert after["m1::nul"]["metadata"]["content_id"] == "a\x00b" and after["m1::nul"]["blob_path"] is None
+    assert await vault.externalize(target, job) == 0
 
 
 def _load(name, relative):
