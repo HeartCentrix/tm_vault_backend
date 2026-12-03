@@ -505,6 +505,13 @@ async def begin_resume(factory, workflow_id, owner_id):
             data.pop('copy_required_failed',None)
             if data.get('degraded_reason')=='required database copy did not complete': data.pop('degraded_reason',None)
             snapshot.extra_data=data
+            # A deferred mail carry copied its pinned prior in full: inherit that prior's Recovery anchor stamp.
+            carries=(await session.execute(select(CopyWorkTask.params).where(CopyWorkTask.workflow_id==workflow.id,
+                CopyWorkTask.capture_attempt==workflow.capture_attempt,CopyWorkTask.kind=='MAIL_CARRY'))).scalars().all()
+            priors={(p or {}).get('prior_snapshot_id') or (p or {}).get('prior_snap_id') for p in carries}
+            if len(priors)==1 and None not in priors:
+                from shared.snapshot_reuse import stamp_from_prior
+                await stamp_from_prior(session,snapshot.id,priors.pop())
         await session.flush()
         _RESUME_CLAIM.set(ResumeClaim(workflow.id,workflow.lease_owner_id,workflow.generation,workflow.parent_lease_token))
         return workflow

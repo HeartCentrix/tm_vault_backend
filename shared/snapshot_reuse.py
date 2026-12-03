@@ -295,15 +295,19 @@ async def point_at(session: AsyncSession, *, target_snapshot_id: UUIDLike, prior
     """Make ``target`` a reuse snapshot of the full snapshot ``prior``: no rows of its own, the prior's
     totals, nothing new; ``extra_data[marker]`` names the prior. False, with nothing written, when the
     target already owns rows or points elsewhere. The validation trigger requires ``prior`` to be a
-    COMPLETED full snapshot of the same resource, started earlier."""
+    COMPLETED full snapshot of the same resource, started earlier. The pointer inherits the prior's
+    Recovery anchor stamp when that stamp is valid (same inventory, nothing new)."""
     row = (await session.execute(text("""
         UPDATE snapshots t SET reuse_of_snapshot_id = p.id, reuse_chain_root_id = p.id,
             item_count = p.item_count, bytes_total = p.bytes_total, new_item_count = 0, bytes_added = 0,
+            inventory_stamp = CASE WHEN CAST(:stamp AS boolean) AND """ + valid_stamp_sql("p") + """ THEN 1
+                                   ELSE t.inventory_stamp END,
             extra_data = (COALESCE(t.extra_data::jsonb, '{}'::jsonb) || jsonb_build_object(CAST(:marker AS text), p.id::text))::json
         FROM snapshots p
         WHERE t.id = CAST(:target AS UUID) AND p.id = CAST(:prior AS UUID) AND t.reuse_of_snapshot_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM snapshot_items WHERE snapshot_id = t.id)
-        RETURNING t.id"""), {"target": str(target_snapshot_id), "prior": str(prior_snapshot_id), "marker": marker})).first()
+        RETURNING t.id"""), {"target": str(target_snapshot_id), "prior": str(prior_snapshot_id), "marker": marker,
+                             "stamp": inventory_stamp_enabled()})).first()
     return row is not None
 
 
@@ -322,3 +326,194 @@ async def resolve_snapshot_ids(session: AsyncSession, snapshot_ids) -> list:
         "SELECT id, COALESCE(reuse_chain_root_id, id) FROM snapshots WHERE id = ANY(CAST(:ids AS uuid[]))"),
         {"ids": known})).all()) if known else {}
     return [value if i is None else _coerce_uuid(rows.get(i, i)) for value, i in zip(values, ids)]
+
+
+# ── Recovery anchors (docs: P4 "anchor + tail") ─────────────────────────────────────────────────
+#
+# snapshots.inventory_stamp says a restore point's own inventory (snapshot_items_effective) holds
+# every mail / archive item today's sibling union shows at it, except items a run at or before it saw
+# deleted. 1 = inherited from a stamped prior the step copied / overlaid / pointed at, or a first run;
+# 2 = a complete enumeration (valid only if the run ends COMPLETED). Stamps are advisory: a missing or
+# invalid stamp only makes a read fall back to an older anchor plus the points after it, or to the union.
+
+FAMILY_TYPES = {"mail": ("EMAIL", "EMAIL_ATTACHMENT"), "archive": ("ARCHIVE_ITEM", "ARCHIVE_ATTACHMENT")}
+CHAT_FAMILY_TYPES = ("TEAMS_CHAT_MESSAGE", "TEAMS_MESSAGE", "TEAMS_MESSAGE_REPLY")
+
+
+def anchor_families(env=None) -> set:
+    """Families Recovery reads through an anchor: ``RECOVERY_ANCHOR_FAMILIES`` (comma list of mail,
+    archive, chat; default all three). Empty = today's union in every reader (rollback switch)."""
+    import os
+    raw = (os.environ if env is None else env).get("RECOVERY_ANCHOR_FAMILIES", "mail,archive,chat")
+    return {t.strip().lower() for t in str(raw).split(",") if t.strip()}
+
+
+def anchor_item_types(env=None) -> set:
+    return {t for name in anchor_families(env) for t in FAMILY_TYPES.get(name, ())}
+
+
+def inventory_stamp_enabled(env=None) -> bool:
+    """``INVENTORY_STAMP_ENABLED`` = 0/false/no/off writes no new stamps (reads still honour old ones)."""
+    import os
+    flag = str((os.environ if env is None else env).get("INVENTORY_STAMP_ENABLED", "") or "").strip().lower()
+    return flag not in ("0", "false", "no", "off")
+
+
+def _flag(alias, key):
+    return f"COALESCE({alias}.extra_data->>'{key}', 'false') <> 'true'"
+
+
+def usable_sql(a: str) -> str:
+    """A settled restore point no prior lookup skips."""
+    return (f"({a}.status IN ('COMPLETED', 'PARTIAL') AND {a}.extra_data->>'cancelled_at' IS NULL AND "
+            + " AND ".join(_flag(a, k) for k in ("skipped_concurrent", "copy_required_failed",
+                                                  "mail_carry_forward_failed", "mail_carry_forward_pending",
+                                                  "mail_delta_only")) + ")")
+
+
+def valid_stamp_sql(a: str) -> str:
+    """A stamp a later run may inherit from (VALID_W)."""
+    return (f"({usable_sql(a)} AND ({a}.inventory_stamp = 1 OR "
+            f"({a}.inventory_stamp = 2 AND {a}.status = 'COMPLETED')))")
+
+
+async def _stamp(session, sql, params, what):
+    """One UPDATE in the caller's transaction, under a savepoint: a failed stamp is logged and only
+    costs a slower read later, never the backup."""
+    if not inventory_stamp_enabled():
+        return
+    try:
+        async with session.begin_nested():
+            await session.execute(text(sql), params)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("inventory stamp (%s) not written: %s: %s", what, type(exc).__name__, exc)
+
+
+async def stamp_from_prior(session, target_snapshot_id, prior_snapshot_id) -> None:
+    """``target`` inherits a stamp from the exact prior its copy / overlay read, if that prior is valid."""
+    if not target_snapshot_id or not prior_snapshot_id:
+        return
+    await _stamp(session, "UPDATE snapshots t SET inventory_stamp = 1 FROM snapshots p "
+                 "WHERE t.id = CAST(:t AS uuid) AND p.id = CAST(:p AS uuid) AND p.resource_id = t.resource_id "
+                 "AND " + valid_stamp_sql("p"),
+                 {"t": str(target_snapshot_id), "p": str(prior_snapshot_id)}, "inherit")
+
+
+# Nothing earlier the union would read: the run is trivially its own union.
+_FIRST_RUN = ("NOT EXISTS (SELECT 1 FROM snapshots e WHERE e.resource_id = t.resource_id AND e.id <> t.id "
+              "AND e.created_at <= t.created_at AND e.status NOT IN ('FAILED', 'PENDING_DELETION'))")
+
+
+async def stamp_origin(session, target_snapshot_id, *, complete: bool) -> None:
+    """Where a run enumerated without carrying: 1 for a resource's first run, 2 when ``complete`` (every
+    planned folder drained and persisted / a complete census), otherwise nothing."""
+    await _stamp(session, f"UPDATE snapshots t SET inventory_stamp = CASE WHEN {_FIRST_RUN} THEN 1 ELSE 2 END "
+                 f"WHERE t.id = CAST(:t AS uuid) AND (CAST(:complete AS boolean) OR {_FIRST_RUN})",
+                 {"t": str(target_snapshot_id), "complete": bool(complete)}, "origin")
+
+
+@dataclass(frozen=True)
+class RestorePoint:
+    """Read restore point X as ``effective(anchor)`` for the family types plus the raw rows of ``tail``
+    (the points after the anchor, up to X), both limited to ``fam``."""
+    anchor: uuid.UUID
+    tail: tuple
+    fam: tuple
+    resource_id: uuid.UUID
+
+
+async def restore_point(session, snapshot_id, item_types=None, *, resource_id=None) -> Optional[RestorePoint]:
+    """The anchor read of ``snapshot_id`` for the family types among ``item_types`` (None = every type),
+    or None: the caller runs today's union. ``resource_id`` other than the snapshot's own is the
+    Recovery cross-resource swap (no time cap, as the union)."""
+    fam = anchor_item_types()
+    fam = sorted(fam if item_types is None else fam & set(item_types))
+    if not fam:
+        return None
+    try:
+        sid = _coerce_uuid(snapshot_id)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    x = (await session.execute(text(
+        "SELECT id, resource_id, created_at, status::text AS status FROM snapshots WHERE id = :s"),
+        {"s": str(sid)})).first()
+    if x is None:
+        return None
+    rid = _coerce_uuid(resource_id) if resource_id is not None else x.resource_id
+    swap = rid != x.resource_id
+    cap = "" if swap else "AND s.created_at <= :cap "
+    params = {"rid": str(rid), "cap": x.created_at}
+    # Newest valid stamped point at or before X, newest-first on ix_snapshots_inventory_stamp (literal
+    # predicate). A secondary-tier gap or a pointer whose root stopped being usable is never an anchor.
+    anchor = (await session.execute(text(
+        "SELECT s.id, s.created_at FROM snapshots s LEFT JOIN snapshots r ON r.id = s.reuse_chain_root_id "
+        "WHERE s.resource_id = :rid AND s.inventory_stamp IS NOT NULL " + cap
+        + "AND " + valid_stamp_sql("s") + " AND " + _flag("s", "mail_secondary_gap")
+        + " AND (s.reuse_chain_root_id IS NULL OR " + usable_sql("r") + ") "
+        "ORDER BY s.created_at DESC, s.id DESC LIMIT 1"), params)).first()
+    if anchor is None:
+        return None
+    params.update(a=str(anchor.id), a_at=anchor.created_at)
+    tail = list((await session.execute(text(
+        "SELECT s.id FROM snapshots s WHERE s.resource_id = :rid AND s.created_at >= :a_at "
+        "AND s.id <> CAST(:a AS uuid) " + cap + "AND s.status NOT IN ('FAILED', 'PENDING_DELETION') "
+        "ORDER BY s.created_at, s.id"), params)).scalars().all())
+    # As the union: an explicitly requested FAILED X stays viewable.
+    if not swap and x.status == "FAILED" and x.id != anchor.id:
+        tail.append(x.id)
+    if len(tail) > 50:
+        import logging
+        logging.getLogger(__name__).info("restore point %s: anchor %s + %d tail points", sid, anchor.id, len(tail))
+    return RestorePoint(anchor=anchor.id, tail=tuple(tail), fam=tuple(fam), resource_id=rid)
+
+
+def point_rows_sql(point: RestorePoint, *, other: bool) -> str:
+    """Rows of restore point ``point`` (alias-free SELECT over snapshot_items' columns). Binds
+    :p_anchor, :p_fam, :p_tail and, with ``other`` (requested non-family types, today's union),
+    :p_sids and :p_other. Callers dedupe (newest per item) and apply their own live rule."""
+    parts = ["SELECT e.* FROM snapshot_items_effective(CAST(:p_anchor AS uuid)) e "
+             "WHERE e.item_type = ANY(CAST(:p_fam AS text[]))"]
+    if point.tail:
+        parts.append("SELECT t.* FROM snapshot_items t WHERE t.snapshot_id = ANY(CAST(:p_tail AS uuid[])) "
+                     "AND t.item_type = ANY(CAST(:p_fam AS text[]))")
+    if other:
+        parts.append("SELECT u.* FROM snapshot_items u WHERE u.snapshot_id = ANY(CAST(:p_sids AS uuid[])) "
+                     "AND u.item_type = ANY(CAST(:p_other AS text[]))")
+    return " UNION ALL ".join(parts)
+
+
+def point_params(point: RestorePoint, sids=(), other=()) -> dict:
+    """The binds of ``point_rows_sql(point, other=bool(other))``."""
+    params = {"p_anchor": str(point.anchor), "p_fam": list(point.fam)}
+    if point.tail:
+        params["p_tail"] = [str(s) for s in point.tail]
+    if other:
+        params.update(p_sids=[str(s) for s in sids], p_other=list(other))
+    return params
+
+
+def point_entity(point: RestorePoint, sids=(), other=()):
+    """ORM twin of ``point_rows_sql``: an aliased SnapshotItem over the point's rows (read only)."""
+    from sqlalchemy.orm import aliased
+    from shared.models import SnapshotItem
+    rows = (text(point_rows_sql(point, other=bool(other))).bindparams(**point_params(point, sids, other))
+            .columns(*SnapshotItem.__table__.columns).subquery())
+    return aliased(SnapshotItem, rows, adapt_on_names=True)
+
+
+async def resource_item_types(session, snapshot_ids) -> set:
+    """Distinct item types held by ``snapshot_ids`` without reading their rows: a skip scan of the
+    (snapshot_id, item_type) index, one probe per snapshot and type.
+    ponytail: O(points) probes for untyped (restore) reads; P5's versions table removes it."""
+    if not snapshot_ids:
+        return set()
+    return set((await session.execute(text("""
+        WITH RECURSIVE t(sid, ty) AS (
+            SELECT s, (SELECT min(i.item_type) FROM snapshot_items i WHERE i.snapshot_id = s)
+              FROM unnest(CAST(:sids AS uuid[])) s
+          UNION ALL
+            SELECT t.sid, (SELECT min(i.item_type) FROM snapshot_items i
+                            WHERE i.snapshot_id = t.sid AND i.item_type > t.ty)
+              FROM t WHERE t.ty IS NOT NULL)
+        SELECT DISTINCT ty FROM t WHERE ty IS NOT NULL"""), {"sids": [str(s) for s in snapshot_ids]})).scalars().all())

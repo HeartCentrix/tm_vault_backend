@@ -999,6 +999,10 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     await ledger.resolve_copies(db)
     summary = await ledger.summary(db)
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), **summary}
+    # A complete census (every scope settled, every item stored) is a Recovery anchor; a gap run is not
+    # (it drops its failed folders' items), unless it is the archive's first run.
+    from shared.snapshot_reuse import stamp_origin
+    await stamp_origin(db, snapshot.id, complete=not summary.get('files_failed') and not summary.get('scopes_pending'))
     return summary
 
 

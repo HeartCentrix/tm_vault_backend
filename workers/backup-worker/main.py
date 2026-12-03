@@ -1686,8 +1686,9 @@ async def _carry_forward_prior_mail_snapshot_items(
         "       COALESCE(src.backup_version, 1), src.metadata, "
         "       COALESCE(src.is_deleted, false), src.indexed_at, "
         "       src.backend_id, NOW() "
-        # The prior's inventory, which for an overlay prior is its base + its own rows.
-        "  FROM snapshot_items_effective(" + prior_snapshot_sql + ") src "
+        # The prior's inventory, which for an overlay prior is its base + its own rows. Resolved once
+        # below (KEY SHARE) so the copy and its Recovery anchor stamp name the same prior.
+        "  FROM snapshot_items_effective(CAST(:prior AS uuid)) src "
         " WHERE true "
     )
     not_exists_sql = (
@@ -1737,8 +1738,14 @@ async def _carry_forward_prior_mail_snapshot_items(
     async with carry_forward_slot_session(
         str(resource_id), lane="giant", what="mail carry-forward",
     ) as s:
+        prior_id = (await s.execute(text(
+            "SELECT p.id FROM snapshots p WHERE p.id = " + prior_snapshot_sql + " FOR KEY SHARE OF p"),
+            params)).scalar()
+        params["prior"] = str(prior_id) if prior_id else None
         r1 = await s.execute(text(email_sql), params)
         r2 = await s.execute(text(attachment_sql), params)
+        from shared.snapshot_reuse import stamp_from_prior
+        await stamp_from_prior(s, target_snapshot_id, prior_id)
         await s.commit()
         copied = (r1.rowcount or 0) + (r2.rowcount or 0)
         try:
@@ -3635,6 +3642,38 @@ def mail_carry_forward_excluded_paths(
         path = folder_tree.get(fid)
         out.add(path if path else f"folder:{fid}")
     return sorted(out)
+
+
+def mail_origin_complete(*, planned_fids, folders_missing, existing_tokens, streaming) -> bool:
+    """A no-carry USER_MAIL run is a complete enumeration (Recovery anchor stamp 2) only when no cursor
+    resumed, the folder tree was listed (no all-folders fallback), every planned folder drained and
+    persisted, and rows were streamed into the snapshot. Pure; pinned by test_recovery_anchor_postgres."""
+    return (bool(streaming) and not existing_tokens and not folders_missing
+            and bool(planned_fids) and all(f is not None for f in planned_fids))
+
+
+def partitioned_origin_complete(shard_folder_ids, union_drained) -> bool:
+    """Every shard of an all-bootstrapped partitioned USER_MAIL run drained and persisted every folder it
+    owned (drained keys use "__all__" for the None placeholder, which never counts as complete)."""
+    drained = {str(k) for k in union_drained or ()}
+    return all(f is not None and str(f) in drained for fids in shard_folder_ids for f in fids)
+
+
+def tier1_secondary_gap(failed, primary_tree) -> bool:
+    """A tier-1 run lost an archive / recoverable tier folder or tree: those tiers are never carried, so
+    the point lacks rows the union has and must not be a Recovery anchor (a later run re-lists them)."""
+    return any(not str(f).startswith("__carry") and f not in (primary_tree or {}) for f in failed or ())
+
+
+async def _stamp_snapshot_origin(snapshot_id, *, complete: bool) -> None:
+    """``shared.snapshot_reuse.stamp_origin`` in its own short transaction; never fails the backup."""
+    from shared.snapshot_reuse import stamp_origin
+    try:
+        async with async_session_factory() as s:
+            await stamp_origin(s, snapshot_id, complete=complete)
+            await s.commit()
+    except Exception as exc:
+        print(f"[INVENTORY-STAMP] origin stamp for {snapshot_id} skipped: {type(exc).__name__}: {exc}")
 
 
 def sp_list_reusable(signature, prior, now, max_age_hours=None):
@@ -8949,6 +8988,15 @@ class BackupWorker:
                                 f"[{self.worker_id}] [USER_MAIL] mail_delta_only "
                                 f"stamp failed: {_mdo_err}"
                             )
+
+                    if _cf_excluded is None and not _running_as_mail_shard and snapshot is not None:
+                        # No cursor resumed: this run enumerated every folder itself, so it is a
+                        # Recovery anchor when every planned folder drained and persisted (or it is
+                        # the mailbox's first run).
+                        await _stamp_snapshot_origin(snapshot.id, complete=mail_origin_complete(
+                            planned_fids=mail_folder_ids, folders_missing=_mail_folders_missing,
+                            existing_tokens=mail_existing_tokens, streaming=_mail_streaming_enabled,
+                        ))
 
                     # An operator cancel must not let this run's cursors
                     # advance: the cancelled-sweep hard-deletes the snapshot
@@ -18818,6 +18866,7 @@ class BackupWorker:
             return 0
         shard_cfs: List[Optional[Dict[str, Any]]] = []
         unrecorded_fids: Set[str] = set()
+        shard_fids: List[list] = []
         for _ptype, _pidx, _payload in mail_parts:
             try:
                 _pl = json.loads(_payload) if _payload else {}
@@ -18825,6 +18874,7 @@ class BackupWorker:
                 _pl = {}
             if not isinstance(_pl, dict):
                 _pl = {}
+            shard_fids.append(list(_pl.get("folder_ids") or [None]))
             cf = _pl.get("carry_forward")
             if isinstance(cf, dict):
                 shard_cfs.append(cf)
@@ -18842,6 +18892,10 @@ class BackupWorker:
                 # every shard bootstrapped from scratch → already a full inventory
                 await self._patch_snapshot_extra_data(
                     snapshot_id, {"mail_carry_forward_pending": False},
+                )
+                # nothing carried: a Recovery anchor when every shard drained all its folders
+                await _stamp_snapshot_origin(
+                    snapshot_id, complete=partitioned_origin_complete(shard_fids, union_drained),
                 )
                 await self._rewind_if_superseded_by_newer_prior(
                     head[1], snapshot_id, head[5], union_drained,
@@ -29304,11 +29358,17 @@ class BackupWorker:
                     f"tier1 mail delta: every folder drain failed and nothing "
                     f"could be carried forward ({resource.display_name})"
                 )
+        if tier1_secondary_gap(failed, primary_tree):
+            # In memory: _write_snapshot_terminal writes this object's extra_data back.
+            snapshot.extra_data = {**(snapshot.extra_data or {}), "mail_secondary_gap": True}
         if not saved and not failed:
             # Every folder was bootstrapped AND everything succeeded → this
             # snapshot is a complete enumeration; type it FULL so retention's
             # anchor logic protects it. Any failure leaves INCREMENTAL.
             await self._mark_snapshot_full(snapshot)
+        if not saved:
+            # Nothing carried: a Recovery anchor when complete (or the mailbox's first run).
+            await _stamp_snapshot_origin(snapshot.id, complete=not failed)
 
         from shared.copy_workflow import DeferredCopy
         if isinstance(carried, DeferredCopy):
