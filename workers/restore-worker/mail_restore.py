@@ -256,7 +256,7 @@ class MailRestoreEngine:
         """
         try:
             raw = await load_mail_raw(msg_item, email_blob_reader(
-                lambda: azure_storage_manager.get_shard_for_resource(str(self.target.tenant_id), str(self.target.tenant_id)),
+                lambda: azure_storage_manager.get_shard_for_item(msg_item),
                 getattr(msg_item, "tenant_id", None) or self.target.tenant_id))
         except MailRawUnavailable as exc:
             print(f"[{self.worker_id}] [MAIL-RESTORE] {exc}")
@@ -670,7 +670,7 @@ class MailRestoreEngine:
         if not getattr(att, "blob_path", None):
             return None
         tenant_id = str(self.target.tenant_id)
-        shard = azure_storage_manager.get_shard_for_resource(tenant_id, tenant_id)
+        shard = azure_storage_manager.get_shard_for_item(att)   # the row's backend, as export reads it
         for workload in ("email", "mailbox", "group-mailbox"):
             container = azure_storage_manager.get_container_name(tenant_id, workload)
             try:

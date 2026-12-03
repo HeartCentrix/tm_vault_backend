@@ -3470,7 +3470,7 @@ class RestoreWorker:
         # Raises MailRawUnavailable for a body-in-blob row whose blob is gone: never POST an empty body.
         _body_tenant = str(getattr(item, "tenant_id", None) or getattr(resource, "tenant_id", None))
         raw_data = await load_mail_raw(item, email_blob_reader(
-            lambda: azure_storage_manager.get_shard_for_resource(_body_tenant, _body_tenant), _body_tenant))
+            lambda: azure_storage_manager.get_shard_for_item(item), _body_tenant))
         user_id = resource.external_id
 
         # Pull the EMAIL_ATTACHMENT children for this message so we can
@@ -3509,7 +3509,7 @@ class RestoreWorker:
                 continue
             try:
                 tenant_id = str(resource.tenant_id)
-                shard = azure_storage_manager.get_shard_for_resource(tenant_id, tenant_id)
+                shard = azure_storage_manager.get_shard_for_item(att)   # the row's backend, as export reads it
                 container = azure_storage_manager.get_container_name(tenant_id, "email")
                 blob_client = shard.get_blob_client(container, att.blob_path)
                 stream = await blob_client.download_blob()

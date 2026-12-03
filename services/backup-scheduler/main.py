@@ -124,6 +124,20 @@ SLA_FLAG_DISPLAY_NAMES: Dict[str, str] = {
 }
 
 # AZ-4: Azure workload queue routing
+# The cancelled-run sweep's blob list. A body-in-blob EMAIL row's blob may be the only copy of
+# its message body (shared/mail_raw.py), so those stay; a leak is the safe side. NUL-safe: a
+# \u0000 escape anywhere in a row's json must not fail the ->> filter.
+# ponytail: reclaim them with an orphan GC if cancelled initial backups become common.
+CANCELLED_SWEEP_BLOBS_SQL = (
+    "SELECT blob_path, backend_id "
+    "  FROM snapshot_items "
+    " WHERE snapshot_id = :sid "
+    "   AND blob_path IS NOT NULL "
+    "   AND backend_id IS NOT NULL "
+    "   AND NOT (item_type = 'EMAIL' AND COALESCE("
+    "        replace(metadata::text, '\\u0000', '\\ufffd')::json->>'raw_in_blob', '') = 'true')"
+)
+
 AZURE_WORKLOAD_QUEUES = {
     ResourceType.AZURE_VM: "azure.vm",
     ResourceType.AZURE_SQL_DB: "azure.sql",
@@ -1401,18 +1415,7 @@ async def startup():
                 try:
                     async with async_session_factory() as ds:
                         items = (await ds.execute(
-                            text(
-                                "SELECT blob_path, backend_id "
-                                "  FROM snapshot_items "
-                                " WHERE snapshot_id = :sid "
-                                "   AND blob_path IS NOT NULL "
-                                "   AND backend_id IS NOT NULL "
-                                # Mail message blobs may be a row's only copy of its body
-                                # (shared/mail_raw.py): left in place; a leak is the safe side.
-                                # ponytail: reclaim with an orphan GC if cancelled initial
-                                # backups become common.
-                                "   AND item_type <> 'EMAIL'"
-                            ),
+                            text(CANCELLED_SWEEP_BLOBS_SQL),
                             {"sid": sid},
                         )).all()
 

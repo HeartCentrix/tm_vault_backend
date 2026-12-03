@@ -290,12 +290,30 @@ def test_both_mail_writers_and_tier1_externalize():
     assert "backup_message_batch" not in {fn.name for fn in ast.walk(tree) if isinstance(fn, ast.AsyncFunctionDef)}
 
 
-def test_the_cancelled_run_sweep_never_deletes_mail_message_blobs():
+def _sweep_select_sql():
+    import ast
     from pathlib import Path
-    src = (Path(__file__).parents[2] / "services/backup-scheduler/main.py").read_text()
-    sweep = src[src.index("async def _sweep_cancelled_snapshots"):]
-    select_sql = sweep[sweep.index('"SELECT blob_path, backend_id "'):][:800]
-    assert "item_type <> 'EMAIL'" in select_sql
+    tree = ast.parse((Path(__file__).parents[2] / "services/backup-scheduler/main.py").read_text())
+    return next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", None) == "CANCELLED_SWEEP_BLOBS_SQL")
+
+
+async def test_the_cancelled_run_sweep_keeps_only_body_in_blob_mail_blobs(vault, monkeypatch):
+    """A cancelled run's blobs are reclaimed, old mail rows' included (flag off changes nothing);
+    only body-in-blob rows are kept back, since their blob may be the only copy of the body. A
+    row holding a \\u0000 escape must not break the query."""
+    old, _ = await vault.snapshot(OK)
+    rows = await vault.capture(old)
+    async with vault.factory.begin() as session:
+        await session.execute(text("UPDATE snapshot_items SET blob_path = 'tier1/' || external_id WHERE snapshot_id = :s"),
+                              {"s": old})
+    monkeypatch.setenv("MAIL_BODY_INLINE_MAX_BYTES", str(KEEP))
+    await vault.capture(old, [_message(8)])
+    async with vault.factory() as session:
+        found = (await session.execute(text(_sweep_select_sql()), {"sid": old})).all()
+    marker = (await vault.items(old))["AAMk-8"].blob_path
+    assert sorted(p for p, _ in found) == sorted(f"tier1/{r['external_id']}" for r in rows)
+    assert marker not in {p for p, _ in found}
 
 
 # ------------------------------------------------------------------------------------------ S1
@@ -557,3 +575,36 @@ async def test_a_row_with_a_nul_escape_moves_and_reads_back_identically(vault, m
     assert (await vault.items(prior))["AAMk-2"].extra_data["raw_in_blob"] is True
     after = await _recovery_view(vault, prior)                 # the list now works for this mailbox too
     assert len(after.pop("list")) == 1 and after == before
+
+
+async def test_restore_to_mailbox_reads_from_the_items_own_backend(vault, monkeypatch):
+    """Restore reads bodies and attachments where export does: azure_storage_manager.get_shard_for_item
+    (the row's backend), not a shard picked by tenant id alone."""
+    from shared.azure_storage import azure_storage_manager
+    _, new = await _old_and_new(vault, monkeypatch)
+    restore, mail_export, mail_restore, MailPstWriter = _restore_modules()
+    monkeypatch.setattr(azure_storage_manager, "get_shard_for_resource", lambda *a: Store(uuid4()))
+    rows = await vault.items(new)
+    vault.store.blobs[(vault.container, "t/r/s/20261106T101000/att_logo")] = b"logo-bytes"
+    att = SimpleNamespace(blob_path="t/r/s/20261106T101000/att_logo", backend_id=vault.store.backend_id,
+                          tenant_id=vault.tenant)
+
+    class Graph:
+        async def json_create_non_draft_message(self, *a):
+            return "new-id"
+
+        async def patch_sender_extended_properties(self, *a, **k):
+            pass
+
+        async def patch_original_timestamps(self, *a, **k):
+            pass
+
+    target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant)
+    engine = mail_restore.MailRestoreEngine(Graph(), target, mail_restore.MODE_SEPARATE, separate_folder_root="/R")
+    outcome = await engine.restore_one_message(rows["AAMk-1"], folder_id="f1", sieve={}, attachments=[])
+    assert outcome.outcome == "created"
+    assert await engine._read_attachment_blob(att) == b"logo-bytes"
+    worker = restore.RestoreWorker.__new__(restore.RestoreWorker)
+    worker.worker_id = "t"
+    async with vault.factory() as session:
+        await worker._restore_email_to_mailbox(Graph(), target, rows["AAMk-1"], session)
