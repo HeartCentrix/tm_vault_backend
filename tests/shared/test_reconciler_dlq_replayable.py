@@ -175,7 +175,8 @@ def test_a_dead_letter_payload_replays_through_the_republish_path():
     assert msg["messageType"] == "BACKUP_CHATS_PARTITION"
     assert msg["partitionId"] == _Session.POISON
     assert msg["snapshotId"] == _SNAPSHOT
-    assert msg["payload"] == {"chat_ids": ["19:aaa", "19:bbb"]}
+    # The consumer reads the shard's ids from its claimed row, never from the message.
+    assert "payload" not in msg
 
 
 def test_dead_lettering_raises_an_operator_alert():

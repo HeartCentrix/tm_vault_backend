@@ -1175,8 +1175,6 @@ async def republish_partition_messages(
                     "partitionType":  p["partition_type"],
                     "partitionIndex": p["partition_index"],
                     "driveId":        p.get("drive_id"),
-                    "fileIds":        p.get("file_ids"),
-                    "payload":        p.get("payload"),
                     "_reconciler_requeue": True,
                 },
             )

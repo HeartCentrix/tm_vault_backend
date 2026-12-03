@@ -8,7 +8,7 @@ from sqlalchemy import (
     Index, UniqueConstraint, Float, text as sql_text,
 )
 from sqlalchemy.ext.mutable import MutableDict
-from sqlalchemy.orm import relationship, synonym
+from sqlalchemy.orm import deferred, relationship, synonym
 from sqlalchemy.dialects.postgresql import UUID
 import enum
 
@@ -713,12 +713,15 @@ class SnapshotPartition(Base):
     partition_index = Column(Integer, nullable=False)
     # Legacy OneDrive payload — list of file_ids for the shard.
     # New partition_types use `payload` instead.
-    file_ids = Column(JSON, nullable=True)
+    # Both id lists are deferred (raiseload): fence checks reload this row on every
+    # checkpoint/renewal/write batch and need only lease + status. A reader that needs
+    # the ids selects the column or undefer()s it; a plain get() raises instead.
+    file_ids = deferred(Column(JSON, nullable=True), raiseload=True)
     # Generic per-shard payload for non-ONEDRIVE_FILES partition types:
     #   CHATS            → {"chat_ids": [...]}
     #   MAIL_FOLDERS     → {"folder_ids": [...]}
     #   SHAREPOINT_DRIVES→ {"drive_ids": [...]}
-    payload = Column(JSON, nullable=True)
+    payload = deferred(Column(JSON, nullable=True), raiseload=True)
     # Size of THIS shard's work-set — and the unit is NOT files except
     # for ONEDRIVE_FILES. Every fanout helper writes the length of the
     # id list it just bin-packed, which per partition_type means:

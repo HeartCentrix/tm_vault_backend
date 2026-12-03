@@ -315,7 +315,6 @@ def create_chats_partition_message(
     job_id: str,
     tenant_id: str,
     resource_id: str,
-    chat_ids: list,
 ) -> dict:
     """Envelope for one shard of a partitioned USER_CHATS snapshot.
 
@@ -334,7 +333,6 @@ def create_chats_partition_message(
         "jobId": job_id,
         "tenantId": tenant_id,
         "resourceId": resource_id,
-        "chatIds": chat_ids,
         "createdAt": datetime.utcnow().isoformat(),
     }
 
@@ -346,7 +344,6 @@ def create_mail_partition_message(
     job_id: str,
     tenant_id: str,
     resource_id: str,
-    folder_ids: list,
     resource_type: str = "USER_MAIL",
 ) -> dict:
     """Envelope for one shard of a partitioned mailbox snapshot.
@@ -365,7 +362,6 @@ def create_mail_partition_message(
         "jobId": job_id,
         "tenantId": tenant_id,
         "resourceId": resource_id,
-        "folderIds": folder_ids,
         "resourceType": resource_type,
         "createdAt": datetime.utcnow().isoformat(),
     }
@@ -378,7 +374,6 @@ def create_sharepoint_partition_message(
     job_id: str,
     tenant_id: str,
     resource_id: str,
-    drive_ids: list,
     site_id: str,
 ) -> dict:
     """Envelope for one shard of a partitioned SharePoint site snapshot.
@@ -394,7 +389,6 @@ def create_sharepoint_partition_message(
         "jobId": job_id,
         "tenantId": tenant_id,
         "resourceId": resource_id,
-        "driveIds": drive_ids,
         "siteId": site_id,
         "createdAt": datetime.utcnow().isoformat(),
     }
@@ -407,7 +401,6 @@ def create_groups_partition_message(
     job_id: str,
     tenant_id: str,
     resource_id: str,
-    channel_ids: list,
     team_id: str,
 ) -> dict:
     """Envelope for one shard of a partitioned Teams-channel snapshot.
@@ -426,7 +419,6 @@ def create_groups_partition_message(
         "jobId": job_id,
         "tenantId": tenant_id,
         "resourceId": resource_id,
-        "channelIds": channel_ids,
         "teamId": team_id,
         "createdAt": datetime.utcnow().isoformat(),
     }
@@ -439,7 +431,6 @@ def create_entra_partition_message(
     job_id: str,
     tenant_id: str,
     resource_id: str,
-    category_ids: list,
     directory_id: str,
 ) -> dict:
     """Envelope for one shard of a partitioned Entra directory snapshot.
@@ -459,7 +450,6 @@ def create_entra_partition_message(
         "jobId": job_id,
         "tenantId": tenant_id,
         "resourceId": resource_id,
-        "categoryIds": category_ids,
         "directoryId": directory_id,
         "createdAt": datetime.utcnow().isoformat(),
     }

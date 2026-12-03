@@ -852,10 +852,9 @@ def test_unchanged_reuse_has_a_kill_switch():
 def test_inline_finalize_counts_the_rows_a_pointer_resolves_to():
     """A pointer owns no rows and an overlay only its changes; recounting its own rows would zero or
     shrink the totals."""
-    end = _SRC.index("persisted_count = int(_row[0] or 0)")
-    block = _SRC[end - 1500:end]
-    assert "items_scope(" in block
-    assert ".where(_items_of)" in block
+    end = _SRC.index("persisted_count, persisted_bytes = await inventory_totals(")
+    block = _SRC[end - 1500:end + 200]
+    assert "items_scope(" not in block   # inventory_totals resolves pointers and overlays
 
 
 def test_orphan_reaper_counts_the_rows_a_pointer_resolves_to():
@@ -875,8 +874,7 @@ def test_partitioned_finalize_counts_the_rows_a_pointer_resolves_to():
     """Its own rows are 0 for a pointer (and only the changes for an overlay): the count would zero
     the totals and mark it FAILED."""
     flat = re.sub(r"\s+", " ", _method_src("_finalize_partitioned_snapshot"))
-    assert "items_scope(" in flat
-    assert ".where(_items_of)" in flat
+    assert "persisted_count, persisted_bytes = await inventory_totals(session, snapshot_id, CHILD_ITEM_TYPES)" in flat
 
 
 def test_shared_mailbox_carry_points_an_unchanged_mailbox_at_its_prior():

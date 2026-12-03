@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import exists, func, select
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, undefer
 from sqlalchemy.dialects.postgresql import insert
 
 from shared.models import (CopyWorkflow, CopyWorkTask, CopyWorkInput, CopyWorkQueue, CopyWorkControl,
@@ -130,7 +130,8 @@ async def enqueue(session, request: CopyRequest) -> CopyWorkTask:
     if request.kind in {'CHAT_LABELS', 'CHAT_PRESENTATION'}:
         from shared.models import ChatPresentationPlan
         if partition_id and not {label['chat_id'] for label in request.params['labels']}.issubset(
-                set((partition.payload or {}).get('chat_ids', []))):
+                set((await session.scalar(select(SnapshotPartition.payload)
+                     .where(SnapshotPartition.id == partition_id)) or {}).get('chat_ids', []))):
             raise CopyWorkConflict('chat label is outside the source partition')
         await session.execute(insert(ChatPresentationPlan).values(snapshot_id=snapshot.id,
             state='PENDING', published_count=0).on_conflict_do_nothing())
@@ -246,7 +247,7 @@ async def _complete_bootstrap_mail_noop(session, task, snapshot):
         return
     parts = list((await session.scalars(select(SnapshotPartition).where(
         SnapshotPartition.snapshot_id == snapshot.id, SnapshotPartition.partition_type == 'MAIL_FOLDERS')
-        .with_for_update(read=True))).all())
+        .options(undefer(SnapshotPartition.payload)).with_for_update(read=True))).all())
     required, planned = set(origin['folder_ids']), set()
     for part in parts:
         payload = part.payload or {}

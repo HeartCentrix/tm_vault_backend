@@ -25,8 +25,8 @@ import os
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, exists, func, or_, select, text, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import and_, cast, delete, exists, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 
 from shared.chat_catalogue_identity import (
@@ -114,7 +114,10 @@ async def _eligible(session, scope, parents):
         partition = await _locked(session, SnapshotPartition, SnapshotPartition.id == scope.partition_id, shared=True)
         if (partition is None or partition.snapshot_id != scope.snapshot_id or
             partition.tenant_id != scope.tenant_id or partition.resource_id != scope.resource_id or
-            partition.status != "IN_PROGRESS" or scope.chat_id not in (partition.payload or {}).get("chat_ids", []) or
+            partition.status != "IN_PROGRESS" or
+            # Membership in SQL: the shard's id list never crosses the wire per chat.
+            not await session.scalar(select(func.coalesce(cast(SnapshotPartition.payload, JSONB)["chat_ids"]
+                .contains([scope.chat_id]), False)).where(SnapshotPartition.id == scope.partition_id)) or
             (scope.partition_lease_token is not None and int(partition.lease_token or 0) != scope.partition_lease_token)):
             raise ChatCatalogueWorkLeaseMoved("capture partition is no longer eligible")
 

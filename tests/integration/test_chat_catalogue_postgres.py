@@ -792,6 +792,20 @@ async def test_capture_publication_rejects_reclaimed_work_lease(store, owner):
         await store.publish(lease)
 
 
+async def test_capture_of_a_chat_outside_its_shard_is_refused(store):
+    """The shard membership check runs in SQL (the id list is deferred on the ORM row)."""
+    scope = await store.new_scope()
+    partition_id = uuid4()
+    async with store.factory.begin() as session:
+        snap = await session.get(models.Snapshot, scope.snapshot_id)
+        session.add(models.SnapshotPartition(id=partition_id, snapshot_id=scope.snapshot_id,
+            tenant_id=scope.tenant_id, resource_id=scope.resource_id, job_id=snap.job_id,
+            partition_type="CHATS", partition_index=0, status="IN_PROGRESS",
+            payload={"chat_ids": ["some-other-chat"]}, lease_token=1))
+    with pytest.raises(api().ChatCatalogueConflict, match="eligible"):
+        await store.begin(replace(scope, partition_id=partition_id))
+
+
 async def test_single_child_staging_fetches_only_its_parent_from_inventory(store):
     import json
     scope = await store.new_scope()

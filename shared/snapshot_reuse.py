@@ -234,6 +234,28 @@ async def items_scope(session: AsyncSession, snapshot_id: UUIDLike):
     return SnapshotItem.id.in_(select(effective.c.id))
 
 
+async def inventory_totals(session: AsyncSession, snapshot_id: UUIDLike, child_types) -> tuple:
+    """(item count without ``child_types``, bytes) of ``snapshot_id``'s inventory. A pointer to a full
+    snapshot has that snapshot's totals (``point_at`` copies them): counting the root's rows again cost
+    O(history) on a run that changed nothing. Anything else is counted; an unknown id counts its own rows."""
+    from sqlalchemy import func, select
+    from shared.models import SnapshotItem
+    sid = _coerce_uuid(snapshot_id)
+    root = (await session.execute(text(
+        "SELECT t.item_count, t.bytes_total FROM snapshots s JOIN snapshots t ON t.id = s.reuse_chain_root_id "
+        "WHERE s.id = :sid AND t.overlay_base_id IS NULL"), {"sid": str(sid)})).first()
+    if root is not None:
+        return int(root[0] or 0), int(root[1] or 0)
+    try:
+        scope = await items_scope(session, sid)
+    except SnapshotNotFound:
+        scope = SnapshotItem.snapshot_id == sid
+    row = (await session.execute(select(
+        func.count(SnapshotItem.id).filter(~SnapshotItem.item_type.in_(child_types)),
+        func.coalesce(func.sum(SnapshotItem.content_size), 0)).where(scope))).one()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
 async def items_scope_any(session: AsyncSession, snapshot_ids):
     """``items_scope`` OR-ed over several snapshots; an unknown id selects nothing."""
     from sqlalchemy import false, or_

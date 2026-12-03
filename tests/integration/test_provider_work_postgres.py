@@ -651,3 +651,39 @@ async def test_jobs_for_one_resource_reuse_its_resource_queue(store):
         rows = await db.scalar(select(func.count()).select_from(models.ProviderWorkQueue)
             .where(models.ProviderWorkQueue.scope == 'RESOURCE'))
     assert (len(keys), rows) == (1, 1)
+
+
+async def test_shard_fence_checks_never_reload_its_id_lists(store, monkeypatch, worker_module):
+    """TM scale A1: every checkpoint/renewal re-read the shard's whole id list (cost per shard grew
+    with the square of its ids). The ids are read once per turn, by _claim_partition."""
+    scope = await store.new_scope()
+    ids = [f'19:{n}@thread.v2' for n in range(5_000)]
+    async with store.factory.begin() as db:
+        part = models.SnapshotPartition(snapshot_id=scope.snapshot_id, tenant_id=scope.tenant_id,
+            resource_id=scope.resource_id, job_id=(await db.get(models.Snapshot, scope.snapshot_id)).job_id,
+            partition_type='CHATS', partition_index=0, payload={'chat_ids': ids}, file_ids=ids[:3])
+        db.add(part)
+    async with store.factory.begin() as db:
+        await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0,
+            partition_id=part.id, partition_token=0)
+    owner = await claim(store)
+    assert owner.partition_id == part.id
+    seen = []
+    def record(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+    event.listen(store.engine.sync_engine, 'before_cursor_execute', record)
+    try:
+        async with store.factory.begin() as db:
+            await work.record_unit_checkpoint(db, owner, unit_key='chat:a', kind='chat')
+            await work.renew_work(db, owner)
+    finally:
+        event.remove(store.engine.sync_engine, 'before_cursor_execute', record)
+    assert any('snapshot_partitions' in sql for sql in seen)
+    assert not [sql for sql in seen if 'snapshot_partitions.payload' in sql or 'snapshot_partitions.file_ids' in sql]
+    # The one read per turn still hands the shard its ids.
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'fence-columns'
+    with work.work_scope(owner):
+        got = await worker._claim_partition(part.id, 'fence-columns')
+    assert got['payload']['chat_ids'] == ids and got['file_ids'] == ids[:3]

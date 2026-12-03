@@ -3,6 +3,7 @@ import asyncio
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.orm import undefer
 
 from test_chat_catalogue_postgres import store
 from test_copy_worker_handoff_postgres import bw
@@ -36,7 +37,7 @@ async def test_shard_capture_progress_sums_durable_receipts_without_replay_doubl
     assert sorted(env.calls) == ["file-1", "file-1", "file-2", "file-2"]
     async with store.factory() as session:
         partitions = (await session.scalars(select(models.SnapshotPartition).where(
-            models.SnapshotPartition.id.in_(pids)))).all()
+            models.SnapshotPartition.id.in_(pids)).options(undefer(models.SnapshotPartition.payload)))).all()
         assert [p.status for p in partitions] == ['IN_PROGRESS', 'IN_PROGRESS']
         assert sum(p.payload['onedrive_capture_progress']['bytes'] for p in partitions) == 2048
         assert sum(p.payload['onedrive_capture_progress']['files'] for p in partitions) == 2
@@ -46,7 +47,7 @@ async def test_capture_progress_rolls_back_with_blob_links(store, bw, monkeypatc
     env = await setup_worker(store, bw, monkeypatch, [file_item()])
     pid = await add_partition(store, env.scope, [file_item()])
     async with store.factory.begin() as session:
-        partition = await session.get(models.SnapshotPartition, pid)
+        partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
         partition.payload = {'preserved': True}
     bw._bind_partition_lease(pid, {'snapshot_id': env.scope.snapshot_id, 'lease_token': 1})
 
@@ -62,7 +63,7 @@ async def test_capture_progress_rolls_back_with_blob_links(store, bw, monkeypatc
     finally:
         event.remove(store.engine.sync_engine, 'before_cursor_execute', reject_progress)
     async with store.factory() as session:
-        partition = await session.get(models.SnapshotPartition, pid)
+        partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
         item = await session.scalar(select(models.SnapshotItem).where(
             models.SnapshotItem.snapshot_id == env.scope.snapshot_id))
         assert partition.payload == {'preserved': True, 'onedrive_capture_progress': {
@@ -89,7 +90,7 @@ async def test_live_progress_is_visible_while_another_file_is_still_downloading(
     async def wait_for_first_receipt():
         while True:
             async with store.factory() as session:
-                partition = await session.get(models.SnapshotPartition, pid)
+                partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
                 if (partition.payload or {}).get('onedrive_capture_progress', {}).get('bytes') == 1024:
                     snapshot = await session.get(models.Snapshot, env.scope.snapshot_id)
                     assert snapshot.status == models.SnapshotStatus.IN_PROGRESS
@@ -111,13 +112,13 @@ async def test_failed_partition_keeps_committed_capture_progress(store, bw, monk
     env = await setup_worker(store, bw, monkeypatch, [file_item()])
     pid = await add_partition(store, env.scope, [file_item()])
     async with store.factory.begin() as session:
-        partition = await session.get(models.SnapshotPartition, pid)
+        partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
         partition.payload = {'preserved': True}
     bw._bind_partition_lease(pid, {'snapshot_id': env.scope.snapshot_id, 'lease_token': 1})
     assert await env.run() == (1, 1024)
     assert await env.worker._mark_partition_terminal(pid, status='FAILED')
     async with store.factory() as session:
-        partition = await session.get(models.SnapshotPartition, pid)
+        partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
         assert partition.status == 'FAILED'
         assert partition.bytes_uploaded == 0
         assert partition.payload == {'preserved': True, 'onedrive_capture_progress': {
@@ -144,7 +145,7 @@ async def test_partition_capture_progress_under_provider_claim(store, bw, monkey
     runner = provider_runtime.ProviderWorkRunner(store.factory, resume, settle)
     assert await asyncio.wait_for(runner.run_once(), timeout=5) == (1, 1024)
     async with store.factory() as session:
-        partition = await session.get(models.SnapshotPartition, pid)
+        partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
         assert partition.payload['onedrive_capture_progress'] == {
             'version': 1, 'files': 1, 'bytes': 1024}
 
@@ -156,7 +157,7 @@ async def test_lost_partition_lease_cannot_advance_capture_progress(store, bw, m
 
     async def stream(**kwargs):
         async with store.factory.begin() as session:
-            partition = await session.get(models.SnapshotPartition, pid)
+            partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
             partition.lease_token += 1
         return {'success': True, 'content_sha256': 'content-digest'}
 
@@ -164,7 +165,7 @@ async def test_lost_partition_lease_cannot_advance_capture_progress(store, bw, m
     with pytest.raises(RuntimeError, match='ownership|lease'):
         await env.run()
     async with store.factory() as session:
-        partition = await session.get(models.SnapshotPartition, pid)
+        partition = await session.get(models.SnapshotPartition, pid, options=[undefer(models.SnapshotPartition.payload)])
         item = await session.scalar(select(models.SnapshotItem).where(
             models.SnapshotItem.snapshot_id == env.scope.snapshot_id))
         assert partition.payload['onedrive_capture_progress']['bytes'] == 0

@@ -1168,9 +1168,6 @@ async def startup():
                                         job_id=str(_jid),
                                         tenant_id=str(_tid),
                                         resource_id=str(_rid),
-                                        chat_ids=list(
-                                            payload_obj.get("chat_ids") or []
-                                        ),
                                     )
                                     await _mb.publish(
                                         "backup.chats_partition",
@@ -1183,9 +1180,6 @@ async def startup():
                                         job_id=str(_jid),
                                         tenant_id=str(_tid),
                                         resource_id=str(_rid),
-                                        folder_ids=list(
-                                            payload_obj.get("folder_ids") or []
-                                        ),
                                         resource_type=str(
                                             payload_obj.get("resource_type")
                                             or "USER_MAIL"
@@ -1202,9 +1196,6 @@ async def startup():
                                         job_id=str(_jid),
                                         tenant_id=str(_tid),
                                         resource_id=str(_rid),
-                                        drive_ids=list(
-                                            payload_obj.get("drive_ids") or []
-                                        ),
                                         site_id=str(
                                             payload_obj.get("site_id") or ""
                                         ),
