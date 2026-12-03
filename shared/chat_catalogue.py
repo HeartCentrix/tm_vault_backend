@@ -22,16 +22,17 @@ import hashlib
 import json
 import logging
 import os
+import time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, exists, func, or_, select, text, update
+from sqlalchemy import Text, and_, case, cast, delete, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 
 from shared.chat_catalogue_identity import (
     SOURCE_UNAVAILABLE_FIELD,
-    CaptureEvidence, CaptureLease, CaptureResult, CapturedChatItem,
+    CaptureEvidence, CaptureLease, CaptureResult, CapturedChatItem, InventoryDigest,
     ChatCaptureScope, ChatContentDescriptor, StageResult,
     _digest, _payload, authentication_context_fingerprint,
     canonical_payload_sha256, canonical_version_fingerprint, metadata_only_attachment,
@@ -62,6 +63,7 @@ class ChatCatalogueIntegrityError(RuntimeError):
 _ACTIVE = {"CREATED", "ENUMERATING", "CONTENT_PENDING", "VERIFYING", "READY"}
 _TERMINAL = {"PUBLISHED", "PARTIAL"}
 _MESSAGE_TYPES = {"TEAMS_CHAT_MESSAGE", "TEAMS_MESSAGE", "TEAMS_MESSAGE_REPLY"}
+_CHILD_TYPES = {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"}
 _OBJECT_FIELDS = ("backend_id", "container", "path", "sha256", "size", "encryption_key_id", "backup_version")
 
 
@@ -154,11 +156,12 @@ async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | 
     await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
     parents = await _lock_scope(session, scope)
     await _eligible(session, scope, parents)
-    if await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id)):
-        raise ChatCatalogueConflict("snapshot chat inventory is already terminal")
     previous = await session.scalar(select(ChatCaptureAttempt).where(
         ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == scope.chat_id)
         .order_by(ChatCaptureAttempt.generation.desc()).limit(1).with_for_update())
+    # After the lock: a publish that held it may just have made this chat terminal.
+    if await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id)):
+        raise ChatCatalogueConflict("snapshot chat inventory is already terminal")
     now = await session.scalar(select(func.clock_timestamp()))
     if previous and previous.state in _ACTIVE:
         if previous.expires_at > now:
@@ -206,11 +209,6 @@ async def renew_capture(session, *, lease: CaptureLease, lease_seconds: int = 30
     inventory = await session.get(ChatInventory, attempt.staged_inventory_id)
     return CaptureLease(attempt.id, attempt.generation, attempt.expires_at, attempt.staged_inventory_id,
                         inventory.observation_hash_version)
-
-
-async def _check_expiry(session, attempt):
-    if attempt.expires_at <= await session.scalar(select(func.clock_timestamp())):
-        raise ChatCatalogueWorkLeaseMoved("capture lease expired while waiting for database work")
 
 
 def _descriptor_json(content):
@@ -303,14 +301,15 @@ async def stage_versions(session, *, lease: CaptureLease, items: list[CapturedCh
             raise ChatCatalogueIntegrityError("conflicting versions in one staging batch")
         keyed[key] = (version_hash, item)
     await _objects(session, items, scope)
-    await _check_expiry(session, attempt)
     if not keyed:
         return StageResult(0, 0)
-    # Hash lookup precedes payload construction/transmission for unchanged versions.
-    version_keys = select(ChatItemVersion.id, ChatItemVersion.version_sha256).where(
-        ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
-        ChatItemVersion.version_sha256.in_([v[0] for v in keyed.values()]))
-    versions = (await session.execute(version_keys)).all()
+    # Hash lookup precedes payload construction/transmission for unchanged versions. (key, hash)
+    # pairs probe uq_chat_item_version exactly; the hash alone read every version of the chat per page.
+    version_keys = text("SELECT v.id, v.version_sha256 FROM unnest(CAST(:keys AS text[]), CAST(:hashes AS text[])) AS p(k, h) "
+        "JOIN chat_item_versions v ON v.tenant_id = CAST(:tenant AS uuid) AND v.chat_id = :chat "
+        "AND v.logical_key = p.k AND v.version_sha256 = p.h")
+    pairs = {"keys": list(keyed), "hashes": [v[0] for v in keyed.values()], "tenant": str(scope.tenant_id), "chat": scope.chat_id}
+    versions = (await session.execute(version_keys, pairs)).all()
     by_hash = {v.version_sha256: v for v in versions}
     missing = []
     for key, (version_hash, item) in sorted(keyed.items()):
@@ -325,7 +324,7 @@ async def stage_versions(session, *, lease: CaptureLease, items: list[CapturedCh
         inserted = (await session.execute(insert(ChatItemVersion).values(missing)
             .on_conflict_do_nothing(constraint="uq_chat_item_version").returning(ChatItemVersion.id))).all()
         new_versions = len(inserted)
-        versions = (await session.execute(version_keys)).all()
+        versions = (await session.execute(version_keys, pairs)).all()
         by_hash = {v.version_sha256: v for v in versions}
     existing_entries = dict((await session.execute(select(ChatInventoryItem.logical_key, ChatInventoryItem.version_id)
         .where(ChatInventoryItem.inventory_id == inventory.id, ChatInventoryItem.logical_key.in_(keyed)))).all())
@@ -374,30 +373,34 @@ async def stage_versions(session, *, lease: CaptureLease, items: list[CapturedCh
         await session.execute(insert(ChatInventoryItem).values(entries))
         await session.execute(insert(SnapshotItem.__table__).values(links))
     attempt.state = "ENUMERATING"
-    await _check_expiry(session, attempt)
     return StageResult(len(entries), new_versions)
 
 
-async def copy_versions(session, *, lease: CaptureLease, inventory_id, source_snapshot_id, keys) -> bool:
-    """Stage ``keys`` of a published inventory into this capture inside the database: its entries,
-    and its rows in ``source_snapshot_id`` with this capture's folder and default backend. Copying
-    the edited 3,955-message chat to a second member re-staged it 200 rows per transaction (~25
-    transactions, ~1 min; Railway 2026-11-05). Returns False, with nothing written, unless every
-    key was copied; publishing still validates the staged rows (``_staged``). Only ``keys`` are
-    linked, whatever else is already staged."""
+# A message's group is its own graph id; a child's is its parent message's.
+_GROUP = "CASE WHEN v.item_type = ANY(CAST(:messages AS text[])) THEN v.graph_id ELSE v.parent_graph_id END"
+
+
+async def copy_versions(session, *, lease: CaptureLease, inventory_id, source_snapshot_id, excluded_groups=()) -> int | None:
+    """Stage the entries of published inventory ``inventory_id`` outside ``excluded_groups`` (message graph
+    ids: those messages and their children) into this capture inside the database: its entries, and its
+    rows in ``source_snapshot_id`` with this capture's folder and default backend. Copying the edited
+    3,955-message chat to a second member re-staged it 200 rows per transaction (~25 transactions, ~1
+    min; Railway 2026-11-05). Returns the number copied, or None, with nothing written, unless every
+    copied entry had its row; publishing still validates the staged rows (``_staged``). Entries already
+    staged must belong to excluded groups."""
     attempt, scope = await _attempt(session, lease)
     inventory = await _locked(session, ChatInventory, ChatInventory.id == lease.staged_inventory_id)
     if inventory is None or inventory.state != "STAGING":
         raise ChatCatalogueConflict("capture inventory is no longer staging")
-    await _check_expiry(session, attempt)
-    keys = list(keys)
+    params = {"staged": inventory.id, "inventory": inventory_id, "groups": list(excluded_groups),
+              "messages": sorted(_MESSAGE_TYPES), "snapshot": scope.snapshot_id, "folder": attempt.folder_path,
+              "backend": scope.backend_id, "source": str(source_snapshot_id)}
     nested = await session.begin_nested()
-    entries = (await session.execute(text("""
+    entries = (await session.execute(text(f"""
         INSERT INTO chat_inventory_items (inventory_id, logical_key, version_id)
-        SELECT :staged, logical_key, version_id FROM chat_inventory_items
-        WHERE inventory_id = :inventory AND logical_key = ANY(:keys)"""),
-        {"staged": inventory.id, "inventory": inventory_id, "keys": keys})).rowcount
-    links = (await session.execute(text("""
+        SELECT :staged, ii.logical_key, ii.version_id FROM chat_inventory_items ii JOIN chat_item_versions v ON v.id = ii.version_id
+        WHERE ii.inventory_id = :inventory AND {_GROUP} <> ALL(CAST(:groups AS text[]))"""), params)).rowcount
+    links = (await session.execute(text(f"""
         INSERT INTO snapshot_items (id, snapshot_id, tenant_id, external_id, parent_external_id, item_type, name,
             folder_path, content_hash, content_checksum, content_size, blob_path, encryption_key_id, backup_version,
             metadata, is_deleted, backend_id, chat_version_id, created_at)
@@ -408,16 +411,13 @@ async def copy_versions(session, *, lease: CaptureLease, inventory_id, source_sn
         FROM chat_inventory_items ii JOIN chat_item_versions v ON v.id = ii.version_id
         JOIN snapshot_items_effective(CAST(:source AS uuid)) si
           ON si.external_id = ii.logical_key AND si.chat_version_id = ii.version_id
-        WHERE ii.inventory_id = :staged AND ii.logical_key = ANY(:keys)"""),
-        {"snapshot": scope.snapshot_id, "folder": attempt.folder_path, "backend": scope.backend_id,
-         "staged": inventory.id, "keys": keys, "source": str(source_snapshot_id)})).rowcount
-    if entries != len(keys) or links != len(keys):
+        WHERE ii.inventory_id = :staged AND {_GROUP} <> ALL(CAST(:groups AS text[]))"""), params)).rowcount
+    if entries != links:
         await nested.rollback()
-        return False
+        return None
     await nested.commit()
     attempt.state = "ENUMERATING"
-    await _check_expiry(session, attempt)
-    return True
+    return entries
 
 
 def _evidence_json(evidence):
@@ -447,30 +447,69 @@ async def record_capture_evidence(session, *, lease: CaptureLease, evidence: Cap
     await session.flush()
 
 
+def _narrow_children(children):
+    # Coverage needs child IDs and classifications, never body/card bytes.
+    return ([{"id": child.get("id"), "contentType": child.get("contentType", "")} if isinstance(child, Mapping) else None
+             for child in children] if isinstance(children, (tuple, list)) else None)
+
+
+def _json_field(value, default):
+    # ``payload -> field`` as text: SQL NULL when the key is absent, 'null' when it holds JSON null.
+    return default if value is None else json.loads(value)
+
+
+async def _check_reply_parents(session, inventory, scope, replies):
+    """``replies``: (parent graph id, link parent) of messages that have a parent message, which sits
+    in another message group: one indexed probe of the inventory's messages per batch."""
+    ids = sorted({graph_id for graph_id, _ in replies})
+    parents = {}
+    for graph_id, key in (await session.execute(select(ChatItemVersion.graph_id, ChatInventoryItem.logical_key).join(
+            ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
+            ChatInventoryItem.inventory_id == inventory.id, ChatItemVersion.tenant_id == scope.tenant_id,
+            ChatItemVersion.chat_id == scope.chat_id,
+            func.md5(ChatItemVersion.graph_id).in_([hashlib.md5(identifier.encode()).hexdigest() for identifier in ids]),
+            ChatItemVersion.graph_id.in_(ids), ChatItemVersion.item_type.in_(_MESSAGE_TYPES)))).all():
+        parents.setdefault(graph_id, set()).add(key)
+    for graph_id, link_parent in replies:
+        keys = parents.get(graph_id, set())
+        if len(keys) != 1:
+            raise ChatCatalogueIntegrityError("child has a missing or ambiguous captured parent message")
+        if link_parent != next(iter(keys)):
+            raise ChatCatalogueIntegrityError("snapshot link parent, type, visibility or logical size differs")
+
+
 async def _staged(session, inventory, scope):
-    validate_observation_hash_version(inventory.observation_hash_version)
-    # Lock narrow object records in one deterministic order. Heavy source JSON
-    # is validated in bounded batches rather than retained for the whole chat.
+    """Validate the staged inventory against its versions, objects, snapshot links and child manifests
+    in two streams: logical-key order for the fingerprints, then message groups (a message and its
+    children) for parents and coverage. Memory is a batch plus one group, never the chat."""
+    # ponytail: still one O(chat) pass of CPU and DB reads per changed chat, holding the attempt and
+    # object locks (~30-75 min at 200x). O(changed) needs observation_hash_version 3 (order-independent
+    # per-entry sums cached per version, a migration) so a publish reads only what changed.
+    hash_version = validate_observation_hash_version(inventory.observation_hash_version)
     object_ids = select(ChatItemVersion.object_id).join(ChatInventoryItem,
         ChatInventoryItem.version_id == ChatItemVersion.id).where(
         ChatInventoryItem.inventory_id == inventory.id, ChatItemVersion.object_id.is_not(None))
-    objects = {obj.id: obj for obj in (await session.scalars(select(ChatBlobObject).where(
-        ChatBlobObject.id.in_(object_ids)).order_by(ChatBlobObject.id).with_for_update()
-        .execution_options(populate_existing=True))).all()}
-    statement = select(ChatInventoryItem.logical_key, ChatItemVersion,
+    # Lock the narrow object records in one deterministic order; only their upload total leaves the database.
+    locked = select(ChatBlobObject.capture_attempt_id, ChatBlobObject.state, ChatBlobObject.uploaded_bytes).where(
+        ChatBlobObject.id.in_(object_ids)).order_by(ChatBlobObject.id).with_for_update().subquery()
+    uploaded = int(await session.scalar(select(func.coalesce(func.sum(locked.c.uploaded_bytes).filter(and_(
+        locked.c.capture_attempt_id == inventory.capture_attempt_id, locked.c.state == "LIVE")), 0))))
+    statement = select(ChatInventoryItem.logical_key, ChatItemVersion, ChatBlobObject,
         SnapshotItem.id.label("link_id"), SnapshotItem.chat_version_id.label("link_version"),
         SnapshotItem.tenant_id.label("link_tenant"), SnapshotItem.item_type.label("link_type"),
-        SnapshotItem.parent_external_id.label("link_parent"), SnapshotItem.is_deleted.label("link_deleted"),
+        SnapshotItem.is_deleted.label("link_deleted"),
         SnapshotItem.content_size.label("link_size"), SnapshotItem.extra_data.label("link_metadata")) \
         .join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id) \
+        .outerjoin(ChatBlobObject, ChatBlobObject.id == ChatItemVersion.object_id) \
         .outerjoin(SnapshotItem, and_(SnapshotItem.snapshot_id == scope.snapshot_id,
             SnapshotItem.external_id == ChatInventoryItem.logical_key)) \
         .where(ChatInventoryItem.inventory_id == inventory.id).order_by(ChatInventoryItem.logical_key)
-    rows = await session.stream(statement.execution_options(yield_per=25))
-    expected, observations, representations, coverage, parents_to_check = set(), {}, [], [], []
-    logical_bytes = durable = primary_item_count = 0
+    rows = await session.stream(statement.execution_options(yield_per=25, populate_existing=True))
+    digest = InventoryDigest(authentication_context_fingerprint(scope), hash_version)
+    logical_bytes = durable = primary_item_count = item_required = with_content = 0
+    previous = None
     async for row in rows:
-        key, version = row[0], row[1]
+        key, version, obj = row[0], row[1], row[2]
         item = _captured(version)
         if (version.tenant_id != scope.tenant_id or version.chat_id != scope.chat_id or
             key != version.logical_key or key != qualified_chat_item_key(scope.chat_id, item.item_type, item.graph_id, item.parent_graph_id) or
@@ -478,59 +517,113 @@ async def _staged(session, inventory, scope):
             version.payload_sha256 != canonical_payload_sha256(item.payload) or
             version.object_id != (item.content.object_id if item.content else None)):
             raise ChatCatalogueIntegrityError("inventory version identity or canonical hash differs")
-        if key in observations or row.link_id is None or row.link_version != version.id or row.link_tenant != scope.tenant_id:
+        if previous is not None and key < previous:
+            # The fingerprints hash entries in Python string order: a collation that disagrees fails loudly.
+            raise ChatCatalogueIntegrityError("inventory keys did not stream in fingerprint order")
+        if key == previous or row.link_id is None or row.link_version != version.id or row.link_tenant != scope.tenant_id:
             raise ChatCatalogueIntegrityError("snapshot/chat links do not exactly match staged logical keys and versions")
+        previous = key
         size = _logical_size(item)
         if (row.link_type != item.item_type or row.link_deleted or row.link_size != size or
                 (row.link_metadata or {}).get("chat_id") != scope.chat_id):
             raise ChatCatalogueIntegrityError("snapshot link parent, type, visibility or logical size differs")
         content = item.content
-        if content and content.object_id:
-            obj = objects.get(content.object_id)
-            if obj is None or not _object_matches(obj, content, scope) or obj.state in {"DELETING", "DELETED"}:
-                raise ChatCatalogueIntegrityError("required catalogue object is retired or its descriptor differs")
-        durable += int(content is not None and (content.object_id is None or objects[content.object_id].state == "LIVE"))
-        observations[key] = observation_semantic(item, inventory.observation_hash_version)
-        expected.add((key, version.id))
-        representations.append((key, version.version_sha256))
+        if content and content.object_id and (obj is None or not _object_matches(obj, content, scope) or
+                                              obj.state in {"DELETING", "DELETED"}):
+            raise ChatCatalogueIntegrityError("required catalogue object is retired or its descriptor differs")
+        durable += int(content is not None and (content.object_id is None or obj.state == "LIVE"))
+        with_content += int(content is not None)
+        item_required += int(item.item_type in _CHILD_TYPES and (
+            item.item_type == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(item.payload))
+            and item.payload.get(SOURCE_UNAVAILABLE_FIELD) is not True)
+        digest.add(key, observation_semantic(item, hash_version), version.version_sha256)
         logical_bytes += size
-        primary_item_count += int(item.item_type not in {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"})
-        # Coverage needs child IDs and classifications, never body/card bytes.
-        payload = {}
-        if item.item_type in _MESSAGE_TYPES:
-            manifest = item.payload.get("chat_catalogue_expected_children")
-            payload["chat_catalogue_expected_children"] = manifest
-            for field in ("attachments", "hostedContents"):
-                children = item.payload.get(field, ())
-                payload[field] = ([{"id": child.get("id"), "contentType": child.get("contentType", "")}
-                    if isinstance(child, Mapping) else None for child in children]
-                    if isinstance(children, (tuple, list)) else None)
-        elif item.payload.get(SOURCE_UNAVAILABLE_FIELD) is True:
-            payload[SOURCE_UNAVAILABLE_FIELD] = True
-        narrow = SimpleNamespace(item_type=item.item_type, graph_id=item.graph_id,
-            parent_graph_id=item.parent_graph_id, payload=payload, content=True if content is not None else None)
-        coverage.append(narrow)
-        parents_to_check.append((row.link_parent, narrow))
+        primary_item_count += int(item.item_type not in _CHILD_TYPES)
     await rows.close()
-    # EXISTS keeps this a per-row primary-key probe of the snapshot's own links. The OR across
-    # an outer join planned a parallel hash join over every chat version per publish, which
-    # exhausted Postgres shared memory with many concurrent publishes (Railway 2026-11-04).
+    # Only this chat's keys: counting every row of the snapshot made each chat of a FULL run O(snapshot).
+    # EXISTS keeps the ownership test a per-row primary-key probe (an OR across an outer join planned a
+    # parallel hash join over every chat version and exhausted shared memory, Railway 2026-11-04).
     owned_by_chat = select(ChatItemVersion.id).where(ChatItemVersion.id == SnapshotItem.chat_version_id,
         ChatItemVersion.chat_id == scope.chat_id).exists()
+    chat_keys = select(ChatItemVersion.logical_key).where(ChatItemVersion.tenant_id == scope.tenant_id,
+        ChatItemVersion.chat_id == scope.chat_id).distinct()
     count = await session.scalar(select(func.count()).select_from(SnapshotItem).where(
-        SnapshotItem.snapshot_id == scope.snapshot_id,
+        SnapshotItem.snapshot_id == scope.snapshot_id, SnapshotItem.external_id.in_(chat_keys),
         or_(SnapshotItem.extra_data["chat_id"].as_string() == scope.chat_id, owned_by_chat)))
-    if count != len(expected):
+    if count != digest.count:
         raise ChatCatalogueIntegrityError("snapshot/chat links do not exactly match staged logical keys and versions")
-    parents = _parents(scope, coverage)
-    for link_parent, item in parents_to_check:
-        if link_parent != _parent_key(scope, item, parents):
-            raise ChatCatalogueIntegrityError("snapshot link parent, type, visibility or logical size differs")
-    required, gaps = _coverage(scope, coverage)
-    return SimpleNamespace(expected=expected, item_count=len(expected), logical_bytes=logical_bytes,
-        primary_item_count=primary_item_count,
-        source_hash=_digest([f"chat-source-inventory-v{inventory.observation_hash_version}", authentication_context_fingerprint(scope), sorted(observations.items())]),
-        representation_hash=_digest(representations), durable=durable, required=required, gaps=gaps, objects=objects)
+    # Parents and child coverage, one message group at a time: a child's key embeds its parent's graph
+    # id, so expected, actual and required children never cross groups.
+    group = case((ChatItemVersion.item_type.in_(_MESSAGE_TYPES), ChatItemVersion.graph_id),
+                 else_=ChatItemVersion.parent_graph_id)
+    fields = ("chat_catalogue_expected_children", "attachments", "hostedContents", SOURCE_UNAVAILABLE_FIELD)
+    statement = select(ChatInventoryItem.logical_key, ChatItemVersion.item_type, ChatItemVersion.graph_id,
+        ChatItemVersion.parent_graph_id, ChatItemVersion.content, SnapshotItem.parent_external_id, group,
+        *(cast(ChatItemVersion.payload[name], Text) for name in fields)) \
+        .join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id) \
+        .join(SnapshotItem, and_(SnapshotItem.snapshot_id == scope.snapshot_id,
+            SnapshotItem.external_id == ChatInventoryItem.logical_key)) \
+        .where(ChatInventoryItem.inventory_id == inventory.id).order_by(group, ChatInventoryItem.logical_key)
+    rows = await session.stream(statement.execution_options(yield_per=200))
+    manifest_gaps, missing, unmanifested, replies = [], [], [], []
+    required = seen = 0
+
+    async def check(members):
+        nonlocal required, replies
+        parents = {}
+        for item in members:
+            if item.item_type in _MESSAGE_TYPES:
+                parents.setdefault(item.graph_id, set()).add(item.key)
+        for item in members:
+            if item.parent_graph_id is None:
+                if item.link_parent != scope.chat_id:
+                    raise ChatCatalogueIntegrityError("snapshot link parent, type, visibility or logical size differs")
+            elif item.item_type in _MESSAGE_TYPES:
+                replies.append((item.parent_graph_id, item.link_parent))
+            elif item.link_parent != _parent_key(scope, item, parents):
+                raise ChatCatalogueIntegrityError("snapshot link parent, type, visibility or logical size differs")
+        if len(replies) >= 1000:
+            await _check_reply_parents(session, inventory, scope, replies)
+            replies = []
+        count, gaps, absent, extra = _coverage(scope, members)
+        required += count
+        manifest_gaps.extend(gaps)
+        missing.extend(absent)
+        unmanifested.extend(extra)
+
+    members, current = [], None
+    async for row in rows:
+        key, item_type, graph_id, parent_graph_id, content, link_parent, group_key, manifest, attachments, hosted, unavailable = row
+        seen += 1
+        if members and group_key != current:
+            await check(members)
+            members = []
+        current = group_key
+        payload = {}
+        if item_type in _MESSAGE_TYPES:
+            payload["chat_catalogue_expected_children"] = _json_field(manifest, None)
+            payload["attachments"] = _narrow_children(_json_field(attachments, ()))
+            payload["hostedContents"] = _narrow_children(_json_field(hosted, ()))
+        elif _json_field(unavailable, None) is True:
+            payload[SOURCE_UNAVAILABLE_FIELD] = True
+        members.append(SimpleNamespace(key=key, item_type=item_type, graph_id=graph_id, parent_graph_id=parent_graph_id,
+            payload=payload, content=True if content is not None else None, link_parent=link_parent))
+    await rows.close()
+    if members:
+        await check(members)
+    if replies:
+        await _check_reply_parents(session, inventory, scope, replies)
+    if seen != digest.count:
+        raise ChatCatalogueIntegrityError("snapshot/chat links do not exactly match staged logical keys and versions")
+    # The same order as one pass over the chat: each parent's manifest gaps in key order, then every
+    # missing and every unmanifested child.
+    gaps = [gap for _, gap in sorted(manifest_gaps, key=lambda entry: entry[0])]
+    gaps += [{"kind": "missing_child", "logical_key": key} for key in sorted(missing)]
+    gaps += [{"kind": "unmanifested_child", "logical_key": key} for key in sorted(unmanifested)]
+    source_hash, representation_hash = digest.hexdigests()
+    return SimpleNamespace(item_count=digest.count, logical_bytes=logical_bytes, primary_item_count=primary_item_count,
+        source_hash=source_hash, representation_hash=representation_hash, durable=durable, required=required, gaps=gaps,
+        item_required=item_required, with_content=with_content, uploaded=uploaded)
 
 
 def _result(attempt, association, inventory, uploaded_bytes=None):
@@ -542,17 +635,18 @@ def _result(attempt, association, inventory, uploaded_bytes=None):
 
 
 def _coverage(scope, items):
-    actual = {qualified_chat_item_key(scope.chat_id, item.item_type, item.graph_id, item.parent_graph_id): item
-              for item in items if item.item_type in {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"}}
+    """Child coverage of one message group: (required count, (parent key, gap) per manifest gap,
+    missing child keys, unmanifested child keys)."""
+    actual = {item.key: item for item in items if item.item_type in _CHILD_TYPES}
     expected, gaps = {}, []
 
     def expect(parent, kind, graph_id, required):
         if kind not in {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"} or not isinstance(graph_id, str) or not graph_id.strip() or type(required) is not bool:
-            gaps.append({"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id})
+            gaps.append((parent.key, {"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id}))
             return
         key = qualified_chat_item_key(scope.chat_id, kind, graph_id, parent.graph_id)
         if key in expected and expected[key] != required:
-            gaps.append({"kind": "conflicting_child_manifest", "logical_key": key})
+            gaps.append((parent.key, {"kind": "conflicting_child_manifest", "logical_key": key}))
         expected[key] = expected.get(key, False) or required
 
     for parent in items:
@@ -560,34 +654,37 @@ def _coverage(scope, items):
             continue
         manifest = parent.payload.get("chat_catalogue_expected_children")
         if not isinstance(manifest, Mapping) or manifest.get("complete") is not True or not isinstance(manifest.get("items"), (tuple, list)):
-            gaps.append({"kind": "incomplete_child_manifest", "parent_graph_id": parent.graph_id})
+            gaps.append((parent.key, {"kind": "incomplete_child_manifest", "parent_graph_id": parent.graph_id}))
         else:
             for entry in manifest["items"]:
                 if not isinstance(entry, Mapping):
-                    gaps.append({"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id})
+                    gaps.append((parent.key, {"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id}))
                     continue
                 expect(parent, entry.get("item_type"), entry.get("graph_id"), entry.get("requires_content"))
         for field, kind in (("attachments", "CHAT_ATTACHMENT"), ("hostedContents", "CHAT_HOSTED_CONTENT")):
             children = parent.payload.get(field, ())
             if not isinstance(children, (tuple, list)):
-                gaps.append({"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id})
+                gaps.append((parent.key, {"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id}))
                 continue
             for child in children:
                 if not isinstance(child, Mapping):
-                    gaps.append({"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id})
+                    gaps.append((parent.key, {"kind": "invalid_child_manifest", "parent_graph_id": parent.graph_id}))
                     continue
                 expect(parent, kind, child.get("id"), kind == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(child))
-    gaps.extend({"kind": "missing_child", "logical_key": key} for key in sorted(set(expected) - set(actual)))
-    gaps.extend({"kind": "unmanifested_child", "logical_key": key} for key in sorted(set(actual) - set(expected)))
     unavailable = {key for key, item in actual.items() if item.content is None and
                    isinstance(item.payload, Mapping) and item.payload.get(SOURCE_UNAVAILABLE_FIELD) is True}
     required_keys = {key for key, required in expected.items() if required and key not in unavailable}
-    required_keys.update(qualified_chat_item_key(scope.chat_id, item.item_type, item.graph_id, item.parent_graph_id)
-                         for item in items if item.content is not None)
-    return len(required_keys), gaps
+    required_keys.update(item.key for item in items if item.content is not None)
+    return len(required_keys), gaps, set(expected) - set(actual), set(actual) - set(expected)
 
 
-async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
+async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None) -> CaptureResult:
+    """Validate the staged inventory once and publish it. Entry into ``_attempt`` inside the lease is the
+    fence: the attempt row stays locked to commit, so a rival begin_capture, the keeper and GC wait or
+    skip it, and a publish outliving the lease still finishes. ``copy_evidence`` = (started_at, expected
+    item count or None) publishes a capture copied from already published ones (member copy, reuse,
+    changed-only): its evidence is this validation, and a gap, count or content mismatch raises
+    ChatCatalogueIntegrityError."""
     attempt, scope = await _attempt(session, lease, terminal_ok=True)
     association = await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id))
     if association is not None:
@@ -602,10 +699,22 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
         inventory.tenant_id != scope.tenant_id or inventory.chat_id != scope.chat_id or
         inventory.authentication_context_sha256 != authentication_context_fingerprint(scope)):
         raise ChatCatalogueIntegrityError("staged inventory scope differs")
+    clock = time.monotonic()
     staged = await _staged(session, inventory, scope)
-    expected, objects = staged.expected, staged.objects
-    await _check_expiry(session, attempt)
+    logger.info("chat_publish_validated attempt_id=%s chat=%s items=%s seconds=%.1f",
+                attempt.id, scope.chat_id, staged.item_count, time.monotonic() - clock)
     source_hash, representation_hash = staged.source_hash, staged.representation_hash
+    now = await session.scalar(select(func.clock_timestamp()))
+    if copy_evidence is not None:
+        started, count = copy_evidence
+        if (staged.gaps or (count is not None and count != staged.item_count) or
+                (staged.required, staged.durable) != (staged.item_required, staged.with_content)):
+            raise ChatCatalogueIntegrityError("copied capture does not verify complete")
+        # max(): the worker's clock may run ahead of the database's.
+        attempt.evidence = _evidence_json(CaptureEvidence(True, True, source_hash, source_hash, 0, staged.required,
+            staged.durable, 0, started, max(started, now), observation_hash_version=inventory.observation_hash_version))
+        attempt.evidence_history = [*(attempt.evidence_history or []), attempt.evidence]
+        attempt.state = "VERIFYING"
     evidence = _evidence(attempt.evidence)
     if evidence is not None and evidence.observation_hash_version != inventory.observation_hash_version:
         raise ChatCatalogueIntegrityError("observation evidence version differs from inventory")
@@ -613,7 +722,6 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
     complete = (not attempt.failure_reason and evidence is not None and evidence.satisfies_completeness_conditions and
                 evidence.membership_sha256 == source_hash and evidence.required_content_count == required and
                 evidence.durable_content_count == durable and required == durable and not gaps)
-    now = await session.scalar(select(func.clock_timestamp()))
     started = evidence.started_at if evidence else attempt.created_at
     finished = evidence.finished_at if evidence else now
     reason = None if complete else attempt.failure_reason or "source coverage, reconciliation or durable content is incomplete"
@@ -650,9 +758,11 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
                 if chosen is None:
                     raise ChatCatalogueIntegrityError("complete inventory conflict has no winner") from exc
         if chosen.id != inventory.id:
-            retained = set((await session.execute(select(ChatInventoryItem.logical_key, ChatInventoryItem.version_id)
-                .where(ChatInventoryItem.inventory_id == chosen.id))).all())
-            if retained != expected:
+            total, same = (await session.execute(text(
+                "SELECT count(*), count(s.logical_key) FROM chat_inventory_items c LEFT JOIN chat_inventory_items s "
+                "ON s.inventory_id = :staged AND s.logical_key = c.logical_key AND s.version_id = c.version_id "
+                "WHERE c.inventory_id = :chosen"), {"staged": inventory.id, "chosen": chosen.id})).one()
+            if not total == same == staged.item_count:
                 raise ChatCatalogueIntegrityError("reusable inventory membership differs")
             if (chosen.evidence or {}).get("primary_item_count") != staged.primary_item_count:
                 chosen.evidence = {**(chosen.evidence or {}), "primary_item_count": staged.primary_item_count}
@@ -666,9 +776,8 @@ async def publish_inventory(session, *, lease: CaptureLease) -> CaptureResult:
         tenant_id=scope.tenant_id, inventory_id=chosen.id, capture_attempt_id=attempt.id,
         coverage_status="COMPLETE" if complete else "PARTIAL", started_at=started, finished_at=finished, failure_reason=reason)
     session.add(association)
-    await _check_expiry(session, attempt)
     attempt.state = "PUBLISHED" if complete else "PARTIAL"
-    uploaded = sum(obj.uploaded_bytes for obj in objects.values() if obj.capture_attempt_id == attempt.id and obj.state == "LIVE")
+    uploaded = staged.uploaded
     association.uploaded_bytes = uploaded
     await session.flush()
     return _result(attempt, association, chosen, uploaded)
@@ -718,7 +827,6 @@ async def publish_unchanged_inventory(session, *, lease: CaptureLease, inventory
         started_at=observed.started_at, finished_at=observed.finished_at, failure_reason=None,
         uploaded_bytes=0)
     session.add(association)
-    await _check_expiry(session, attempt)
     attempt.state = "PUBLISHED"
     await session.flush()
     return _result(attempt, association, inventory, 0)

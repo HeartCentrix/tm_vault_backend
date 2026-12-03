@@ -186,3 +186,32 @@ async def test_any_doubt_reads_the_whole_chat(store, source_adapter, big_chat, c
         assert "chat_changed_only_fallback chat=chat-alpha reason=" in caplog.text
     await settle(store, second.snapshot_id)
     assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)
+
+
+async def test_one_edit_never_loads_the_prior_chat_into_memory(store, source_adapter, big_chat):
+    """Changed-only loaded the prior capture's payloads and then the staged chat's payloads (~14 KB
+    per item; out of memory at ~9x) to rebuild a chat for one edited message."""
+    import gc
+    import tracemalloc
+    source, feed, latest = big_chat
+    source.messages["chat-alpha"] = [msg(i, body="x" * 65536 + str(i)) for i in range(320)]
+    latest["at"] = T0 + timedelta(minutes=319)
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+    now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=1)
+    edited = msg(40, body="message 40 edited", modified=now)
+    source.messages["chat-alpha"][40] = edited
+    feed.queue.append([edited])
+    latest["at"] = now
+    reads = len(source.message_calls)
+    second = await store.new_scope()
+    gc.collect()
+    tracemalloc.start()
+    try:
+        result = await source_adapter.run(second)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result["outcome"] == "complete" and source.message_calls[reads:] == []
+    assert peak < 8 * 1024 * 1024, f"one edit held {peak / 1024 / 1024:.1f} MiB for 21 MB of prior payloads"

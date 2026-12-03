@@ -925,6 +925,67 @@ async def test_member_copy_of_a_large_chat_is_one_bulk_copy(store, adapters, mon
     assert folders == {"chats/Member view"}
 
 
+async def test_member_copy_validates_the_staged_chat_once(store, adapters, monkeypatch):
+    """The copy path validated every staged row, then publish validated them all again (two O(chat)
+    passes inside one lease)."""
+    from shared import chat_catalogue as catalogue
+    adapters.source.messages = [message(attached=True), dict(message(hosted=True), id="with-image")]
+    beta_scope = await member_scope(store, "chat-alpha")
+    await run_capture(store, adapters)
+    calls, staged = [], catalogue._staged
+
+    async def counting(*args, **kwargs):
+        calls.append(1)
+        return await staged(*args, **kwargs)
+
+    monkeypatch.setattr(catalogue, "_staged", counting)
+    beta = await derive(adapters, store, beta_scope)
+    assert beta.outcome == "complete" and beta.item_count == 4 and len(calls) == 1
+
+
+async def _member_copy_peak(store, adapters, count, donor_rows):
+    import gc
+    import tracemalloc
+    from sqlalchemy import delete
+    chat = f"chat-{count}"
+    beta_scope = await member_scope(store, chat, principal=f"principal-beta-{count}")
+    alpha_scope = replace(await store.new_scope(), chat_id=chat)
+    items = [_fixture.message(f"m{i}", graph_id=f"m{i}") for i in range(count)]
+    from shared.chat_catalogue_identity import source_inventory_fingerprint
+    from shared.config import settings
+    version = settings.CHAT_OBSERVATION_HASH_VERSION
+    lease = await store.begin(alpha_scope, observation_hash_version=version)
+    for start in range(0, count, 200):
+        await store.stage(lease, items[start:start + 200])
+    fingerprint = source_inventory_fingerprint(scope=alpha_scope, items=items, observation_hash_version=version)
+    await store.observe(alpha_scope, lease, items, started_at=datetime.now(timezone.utc), observation_hash_version=version,
+                        membership_sha256=fingerprint, reconciliation_sha256=fingerprint)
+    assert (await store.publish(lease)).outcome == "complete"
+    if donor_rows == "gone":
+        async with store.factory.begin() as session:
+            await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == alpha_scope.snapshot_id))
+    del items
+    gc.collect()
+    tracemalloc.start()
+    try:
+        beta = await derive(adapters, store, beta_scope, exclude_message=lambda raw: raw["id"] == "m7",
+                            scope_filter_hash="f" * 64)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert beta.outcome == "complete" and beta.item_count == count - 1
+    return peak
+
+
+@pytest.mark.parametrize("donor_rows", ["kept", "gone"])
+async def test_member_copy_memory_does_not_grow_with_the_donor_chat(store, adapters, donor_rows):
+    """The copy loaded every donor message payload (~8.8 KB per item; out of memory at ~5x once every
+    member's chats are backed up) instead of streaming them through the visibility filter."""
+    small = await _member_copy_peak(store, adapters, 1000, donor_rows)
+    large = await _member_copy_peak(store, adapters, 4000, donor_rows)
+    assert large < 1.5 * small, f"peak {small / 1024:.0f} KiB for 1k items, {large / 1024:.0f} KiB for 4k"
+
+
 async def test_member_copy_still_stages_when_the_donor_rows_are_gone(store, adapters):
     from sqlalchemy import delete
     adapters.source.messages = [message(attached=True), dict(message(hosted=True), id="with-image")]
