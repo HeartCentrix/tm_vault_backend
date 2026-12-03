@@ -241,6 +241,8 @@ def test_replay_replaces_only_current_email_rows_in_same_transaction():
     env = dict(vars(_bw))
     sid = uuid.uuid4()
     env.update({"snapshot": SimpleNamespace(id=sid), "tenant": SimpleNamespace(id=uuid.uuid4()),
+                "resource": SimpleNamespace(id=uuid.uuid4()), "_mail_body_stamp": "stamp",
+                "_mail_body_shard": None, "_mail_body_container": "email", "_mail_body_breaker": None,
                 "user_id": "user", "async_session_factory": Session,
                 "_mail_persist_db_gate": lambda: asyncio.Semaphore(1),
                 "_bulk_upsert_snapshot_items": bulk, "_bulk_upsert_mail_message_bodies": bodies})
