@@ -457,3 +457,137 @@ async def test_reuse_rule_rejects_a_partial_target_without_the_archive_marker(st
         async with store.factory.begin() as db:
             await point_at(db, target_snapshot_id=current.fence.snapshot_id,
                            prior_snapshot_id=prior.fence.snapshot_id, marker='mail_reused_prior')
+
+
+async def _settle(store, ledger, status, *, hours_ago=48):
+    from datetime import datetime, timedelta
+    old = datetime.utcnow() - timedelta(hours=hours_ago)
+    async with store.factory.begin() as db:
+        await db.execute(update(models.Snapshot).where(models.Snapshot.id == ledger.fence.snapshot_id)
+            .values(status=status, created_at=old, completed_at=old if status != models.SnapshotStatus.IN_PROGRESS else None))
+    return ledger
+
+
+async def _census_runs(store):
+    async with store.factory() as db:
+        return set((await db.scalars(text('SELECT snapshot_id FROM archive_item_work UNION '
+                                          'SELECT snapshot_id FROM archive_folder_work'))).all())
+
+
+async def _prune_all(store, *, batch=5000):
+    from shared import archive_capture
+    counts = []
+    while (deleted := await archive_capture.prune_settled_census(store.factory, hours=24, batch=batch)):
+        counts.append(deleted)
+    return counts
+
+
+async def test_settled_archive_census_is_pruned_to_in_flight_runs(store, monkeypatch):
+    """archive_item_work held one row per item per run forever (~2.5M rows/day at TM). Once a run's
+    snapshot is terminal past the floor and has no pending copy, its census goes, in bounded batches;
+    in-flight, resumable, recent and copy-waiting runs keep theirs. FAILED covers cancelled."""
+    monkeypatch.setenv('COPY_WORK_ENABLED', 'true')    # production default; the suite runs legacy paths
+    S = models.SnapshotStatus
+    more = [{'id': f'x{n}', 'changeKey': 'a'} for n in range(4)]
+    settled = []
+    for status in (S.COMPLETED, S.PARTIAL, S.FAILED, S.PENDING_DELETION):
+        ledger = await capture(store)
+        await observed_item(ledger, more=more)
+        settled.append(await _settle(store, ledger, status))
+    kept = []
+    for status, hours_ago in ((S.IN_PROGRESS, 48), (S.COMPLETED, 1)):   # resumable however old; inside the floor
+        ledger = await capture(store)
+        await observed_item(ledger, more=more)
+        kept.append(await _settle(store, ledger, status, hours_ago=hours_ago))
+    waiting = await capture(store)
+    await observed_item(waiting, more=more)
+    await _settle(store, waiting, S.PARTIAL)
+    async with store.factory.begin() as db:
+        snap = await db.get(models.Snapshot, waiting.fence.snapshot_id)
+        db.add(models.CopyWorkflow(tenant_id=store.tenant, resource_id=store.resource, job_id=snap.job_id,
+            target_snapshot_id=snap.id, leaf_key=f'snapshot:{snap.id}', state='WAITING'))
+    kept.append(waiting)
+    before = await _census_runs(store)
+    assert {l.fence.snapshot_id for l in settled} <= before
+
+    assert await _prune_all(store, batch=2)
+    assert await _census_runs(store) == {l.fence.snapshot_id for l in kept}
+    assert await _prune_all(store) == []                     # idempotent
+
+
+@pytest.mark.parametrize('failing, reused', [('bad', True), ('other', False)])
+async def test_partial_prior_reuse_is_decided_the_same_after_its_census_is_pruned(store, failing, reused):
+    """The one cross-run census read: _point_at_prior compares this run's failed folders with its
+    PARTIAL prior's. Pruning the prior must neither lose TM's daily pointer nor fake a match."""
+    await _with_reuse_rule(store)
+    prior = await _settle(store, await _partial_prior(store), models.SnapshotStatus.PARTIAL)
+    await _prune_all(store, batch=1)
+    assert prior.fence.snapshot_id not in await _census_runs(store)
+    current = await capture(store)
+    await _walk_with_failed_folder(current, failing=failing)
+    await current.classify(prior.fence.snapshot_id)
+    async with store.factory() as db:
+        snap = await db.get(models.Snapshot, current.fence.snapshot_id)
+    assert (snap.reuse_of_snapshot_id == prior.fence.snapshot_id) is reused
+
+
+async def test_census_prune_reads_only_the_settled_run_not_the_table(store):
+    """Plans, not timings: the walk and each batch go through snapshot_id-led indexes, so a batch
+    costs the same with 4x more census in the table (other runs' rows are never read)."""
+    import json
+    from uuid import UUID
+    from shared import archive_capture
+    settled = await _settle(store, await capture(store), models.SnapshotStatus.COMPLETED)
+    others = [await capture(store) for _ in range(20)]            # in flight: kept, never read
+
+    async def folders(db, runs, first, last):
+        await db.execute(text('''INSERT INTO archive_folder_work (snapshot_id, capture_generation, scope_key, phase,
+                base_url, folder_id, display_path, state, scope_generation, page_ordinal, observed_count, terminal_page,
+                logical_attempts, restart_count, error_count, evidence)
+            SELECT r.sid, r.gen, 'receipt-' || n, 'receipt', 'loc', 'f', '', 'complete', 1, n, 0, true, 0, 0, 0, '{}'
+            FROM unnest(CAST(:sids AS uuid[]), CAST(:gens AS uuid[])) r(sid, gen),
+                 generate_series(CAST(:first AS int), CAST(:last AS int)) n'''),
+            {'sids': [l.fence.snapshot_id for l in runs], 'gens': [l.generation for l in runs], 'first': first, 'last': last})
+
+    async def grow(first, last):
+        async with store.factory.begin() as db:
+            await db.execute(text('''INSERT INTO archive_item_work (snapshot_id, capture_generation, scope_key,
+                    scope_generation, external_id, location, folder_id, display_path, page_ordinal, state, receipt)
+                SELECT r.sid, r.gen, 'k', 1, 'item-' || lpad(n::text, 6, '0'), 'loc', 'f', '/Inbox', 1, 'stored', '{}'
+                FROM unnest(CAST(:sids AS uuid[]), CAST(:gens AS uuid[])) r(sid, gen), generate_series(CAST(:first AS int), CAST(:last AS int)) n'''),
+                {'sids': [l.fence.snapshot_id for l in others], 'gens': [l.generation for l in others], 'first': first, 'last': last})
+            await folders(db, others, first // 5 + 1, last // 5)   # page receipts, ~1 per 5 items
+            for table in ('archive_item_work', 'archive_folder_work', 'snapshots'):
+                await db.execute(text('ANALYZE ' + table))
+
+    async def plan(sql, params):
+        async with store.factory() as db, db.begin():
+            out = (await db.execute(text('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql), params)).scalar()
+            await db.rollback()
+        out = out if isinstance(out, list) else json.loads(out)
+        nodes, stack = [], [out[0]['Plan']]
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            stack.extend(node.get('Plans', []))
+        assert not [n for n in nodes if n['Node Type'] == 'Seq Scan' and n['Relation Name'].startswith('archive_')], nodes
+        return out[0]['Plan']['Shared Hit Blocks'] + out[0]['Plan'].get('Shared Read Blocks', 0)
+
+    async with store.factory.begin() as db:
+        await db.execute(text('''INSERT INTO archive_item_work (snapshot_id, capture_generation, scope_key,
+                scope_generation, external_id, location, folder_id, display_path, page_ordinal, state, receipt)
+            SELECT :sid, :gen, 'k', 1, 'item-' || lpad(n::text, 6, '0'), 'loc', 'f', '/Inbox', 1, 'stored', '{}'
+            FROM generate_series(1, 2000) n'''), {'sid': settled.fence.snapshot_id, 'gen': settled.generation})
+        await folders(db, [settled], 1, 400)
+    statements = ((archive_capture._SETTLED_RUN.format(settled=archive_capture._SETTLED.format(pending='TRUE')), {'hours': 24}),
+                  (archive_capture._DELETE_ITEMS, {'sid': settled.fence.snapshot_id, 'batch': 500,
+                                                   'gen': settled.generation, 'after': 'item-001000'}),
+                  (archive_capture._DELETE_FOLDERS, {'sid': settled.fence.snapshot_id, 'batch': 500}))
+    await grow(1, 1000)
+    small = [await plan(sql, params) for sql, params in statements]
+    await grow(1001, 4000)                                           # 4x the other runs' census
+    large = [await plan(sql, params) for sql, params in statements]
+    assert all(b <= a * 1.2 + 10 for a, b in zip(small, large)), (small, large)
+    async with store.factory.begin() as db:                          # batch-bounded
+        assert (await db.execute(text(archive_capture._DELETE_ITEMS), {'sid': settled.fence.snapshot_id,
+            'batch': 500, 'gen': UUID(int=0), 'after': ''})).one()[2] == 500

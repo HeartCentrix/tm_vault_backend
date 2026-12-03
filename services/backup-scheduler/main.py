@@ -2161,6 +2161,11 @@ async def startup():
     # R3.2 — daily backup integrity sample (random snapshots, hash check).
     scheduler.add_job(run_backup_verification, "interval", hours=24)
 
+    # Settled archive capture census (one row per archive item per run) goes once read.
+    scheduler.add_job(run_archive_census_prune, "interval", minutes=5,
+                      id="archive_census_prune", max_instances=1, coalesce=True,
+                      replace_existing=True)
+
     # Round 1.5 — DLQ consumer (poison-message alerting). Runs as a background
     # task, NOT an APScheduler job; consumes continuously from backup.*.dlq.
     asyncio.create_task(consume_backup_dlq())
@@ -4468,6 +4473,28 @@ def _not_skipped_concurrent():
         func.json_extract_path_text(Snapshot.extra_data, "skipped_concurrent"),
         "false",
     ).notin_(("true", "t", "1"))
+
+
+async def run_archive_census_prune():
+    """Delete archive census of captures settled ARCHIVE_CENSUS_KEEP_HOURS ago (0 or less disables).
+
+    ponytail: 60 s of 5,000-row batches per 5-min tick (~185k rows/s locally) covers TM's ~2.5M
+    census rows/day; the census itself is one row per archive item per run, so at full rollout
+    watch archive_item_work's size and lengthen the tick before it falls behind."""
+    import time
+    from shared.archive_capture import prune_settled_census
+    hours = int(os.getenv("ARCHIVE_CENSUS_KEEP_HOURS", "24"))
+    if hours <= 0:
+        return
+    deadline, deleted = time.monotonic() + 60, 0
+    try:
+        while time.monotonic() < deadline and (count := await prune_settled_census(
+                async_session_factory, hours=hours, deadline=deadline)):
+            deleted += count
+    except Exception as exc:
+        print(f"[ARCHIVE_CENSUS_PRUNE] deferred: {type(exc).__name__}")
+    if deleted:
+        print(f"[ARCHIVE_CENSUS_PRUNE] deleted={deleted}")
 
 
 async def retry_failed_snapshots():
