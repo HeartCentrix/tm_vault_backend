@@ -339,6 +339,7 @@ async def _admit_reserved(session, reserved, *, owner_id):
         row.state = (('PARTIAL' if leaf_status == 'COMPLETED' and unresolved else leaf_status)
             if terminal and job.status.value != 'CANCELLED' else 'CANCELLED')
         row.parent_settle_pending = terminal and row.state != 'CANCELLED'
+        row.completed_at = await session.scalar(select(func.clock_timestamp()))
         await session.execute(update(ProviderWorkUnit).where(ProviderWorkUnit.work_id == row.id,
             ProviderWorkUnit.state.in_(('PENDING', 'RUNNING'))).values(state='FAILED'))
         row.generation += 1
@@ -348,6 +349,7 @@ async def _admit_reserved(session, reserved, *, owner_id):
         (snapshot.lease_token != row.snapshot_lease_token or job.lease_token != row.job_lease_token))):
         await reservation(release=True)
         row.state, row.last_reason, row.parent_settle_pending = 'FAILED', 'parent_generation_changed', False
+        row.completed_at = await session.scalar(select(func.clock_timestamp()))
         row.generation += 1
         row.lease_owner_id = row.lease_expires_at = None
         return None
@@ -678,10 +680,10 @@ async def cancel_provider_work(session, *, snapshot_id=None, partition_id=None, 
 # A settled COMPLETED receipt idle for :days on a terminal snapshot. No reader needs it again
 # (Activity renders COMPLETE and no summary alike) and nothing reopens it (ensure_work needs an
 # IN_PROGRESS snapshot). now(), not clock_timestamp(): ix_provider_work_due serves the range. The
-# snapshot is a per-row lookup, so no plan hash-joins all of snapshots. Legacy rows without
-# completed_at are kept.
-_PRUNABLE = ("w.state='COMPLETED' AND NOT w.parent_settle_pending"
-    " AND w.next_eligible_at < now()-make_interval(days=>:days) AND w.completed_at < now()-make_interval(days=>:days)"
+# snapshot is a per-row lookup, so no plan hash-joins all of snapshots. A reclaim settled receipts
+# without completed_at before it stamped one; they finished after next_eligible_at, so that ages them.
+_PRUNABLE = ("w.state='COMPLETED' AND NOT w.parent_settle_pending AND w.next_eligible_at < now()-make_interval(days=>:days)"
+    " AND COALESCE(w.completed_at, w.next_eligible_at) < now()-make_interval(days=>:days)"
     " AND (SELECT s.status FROM snapshots s WHERE s.id=w.snapshot_id)<>'IN_PROGRESS'")
 
 

@@ -742,3 +742,31 @@ async def test_prune_skips_a_snapshot_being_deleted_instead_of_waiting(store):
         assert await asyncio.wait_for(work.prune_settled_work(store.factory, days=14), 10) == 1
         await retention.commit()
     assert (await surviving(store, [deleting, other]))[0] == {deleting.work_id, other.work_id}
+
+
+async def test_prune_reaches_receipts_reclaimed_after_their_leaf_finished(store):
+    """A worker lost after committing its terminal snapshot but before finish_work leaves the receipt
+    RESUMING; the reclaim settled it COMPLETED with no completed_at, so the prune kept it forever and
+    every call walked past it again. Receipts written that way before the fix go too."""
+    await enqueue(store)
+    owner = await claim(store)
+    async with store.factory.begin() as db:
+        await work.record_unit_checkpoint(db, owner, unit_key='chat:0', kind='chat', state='COMPLETED')
+        (await db.get(models.Snapshot, owner.snapshot_id)).status = models.SnapshotStatus.COMPLETED
+        (await db.get(models.Job, owner.job_id)).status = models.JobStatus.COMPLETED
+        await db.execute(update(models.ProviderWork).values(lease_expires_at=func.now() - timedelta(seconds=1)))
+    assert await claim(store) is None
+    async with store.factory.begin() as db:
+        assert await work.finish_parent_settlement(db, owner.work_id)
+        row = await db.get(models.ProviderWork, owner.work_id)
+        assert (row.state, row.completed_at is not None) == ('COMPLETED', True)
+        old = func.now() - timedelta(days=15)
+        await db.execute(update(models.ProviderWork).where(models.ProviderWork.id == owner.work_id)
+            .values(next_eligible_at=old, completed_at=old))
+    legacy = await finished(store)
+    async with store.factory.begin() as db:
+        await db.execute(update(models.ProviderWork).where(models.ProviderWork.id == legacy.work_id)
+            .values(completed_at=None))
+    assert await work.prune_settled_work(store.factory, days=14) == 2
+    gone, units = await surviving(store, [owner, legacy])
+    assert gone == {owner.work_id, legacy.work_id} and not units
