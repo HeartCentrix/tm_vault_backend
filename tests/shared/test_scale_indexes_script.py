@@ -1,0 +1,30 @@
+"""scripts/2026_12_03_scale_indexes.sql is Railway's copy of alembic 0032-0036 (Railway does not run
+alembic). Its indexes must be exactly the migrations' indexes, name and definition."""
+import importlib.util
+import pathlib
+import re
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _norm(sql):
+    return " ".join(sql.split())
+
+
+def _migration_indexes():
+    found = {}
+    for rev in ("0032", "0033", "0034", "0035", "0036"):
+        [path] = (ROOT / "alembic" / "versions").glob(f"{rev}_*.py")
+        spec = importlib.util.spec_from_file_location(f"migration_{rev}", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        found.update({name: _norm(target) for name, target in getattr(module, "INDEXES", {}).items()})
+    return found
+
+
+def test_script_creates_exactly_the_migrations_indexes():
+    sql = (ROOT / "scripts" / "2026_12_03_scale_indexes.sql").read_text()
+    script = {name: _norm(target) for name, target in re.findall(
+        r"^CREATE INDEX CONCURRENTLY IF NOT EXISTS (\w+) ON (.+?);$", sql, re.M)}
+    assert script == _migration_indexes()
+    assert "ALTER TABLE sla_policies ALTER COLUMN backup_teams_chats SET DEFAULT true;" in sql

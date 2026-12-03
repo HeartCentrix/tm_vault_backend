@@ -63,7 +63,14 @@ spec:
           #     the PK covers it) and installs capture triggers (brief lock).
           #   Phase 2, 0017 -> head: 0020 concurrent snapshots/jobs indexes,
           #     0021 snapshots column/trigger (brief lock), functions, 0029
-          #     tenant_dek/encryption_config.
+          #     tenant_dek/encryption_config, 0030 flags old stale-sweep
+          #     backups (data only), 0031/0032/0034/0035 CONCURRENTLY indexes
+          #     (no write lock; none on snapshot_items; each waits for
+          #     transactions already open on its table), 0033 and 0036 brief
+          #     lock-timeout bounded ALTER TABLEs (on timeout: just re-run).
+          #     An interrupted concurrent build leaves an INVALID index; the
+          #     migration refuses and prints the DROP INDEX CONCURRENTLY to run
+          #     before re-running. See scripts/tm_findings/README.md.
           # Migrations use the direct primary (DB_HOST override below), never
           # the pgbouncer pooler: concurrent index builds and session
           # settings need one stable backend.

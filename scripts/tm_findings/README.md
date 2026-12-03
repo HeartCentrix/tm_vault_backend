@@ -109,5 +109,32 @@ cleanup marked COMPLETED although the worker died before finishing them. They ke
 and still restore what they hold, but no later backup builds on them. `g_find_affected_chat_sets.sql`
 already lists them, before and after the migration.
 
-Migration `0031` builds an index on snapshots online (no write lock); on a large snapshots table
-it can take several minutes.
+## Migrations in this release
+
+All of them run in the normal migration step, in this order. None of them rewrites a table, and
+none builds an index on `snapshot_items`, so none is as slow as the earlier `snapshot_items` steps.
+
+| Migration | What it does | Expected time |
+|---|---|---|
+| `0031` | Index on `snapshots` for "previous backup of this resource" lookups. | Several minutes on a large `snapshots` table. |
+| `0032` | Two indexes for the Recovery list: one on `resources`, one on `snapshots` (restore points only). | Seconds for `resources`, minutes for `snapshots`. |
+| `0033` | Adds an empty column to `snapshot_chat_inventories`, so live chat progress counts each chat once. | Under a second once it gets its lock. |
+| `0034` | Two more `snapshots` indexes for history lookups, plus indexes on `archive_item_work`, `chat_capture_attempts`, `snapshot_chat_inventories` and `copy_work_tasks`. | Minutes. The two `snapshots` indexes are the longest. |
+| `0035` | Index on `copy_workflows` for the old-work cleanup. | Seconds. |
+| `0036` | New SLA policies back up Teams chats unless told not to (column default changes to true). Existing policies are not changed. | Under a second once it gets its lock. |
+
+The index steps (`0031`, `0032`, `0034`, `0035`) build online: backups keep writing. Each build
+first waits for every transaction already open on its table. A long backup transaction, or a
+session left idle in a transaction, makes the step wait that long. It does not fail; it waits.
+
+`0033` and `0036` need a short table lock. If they cannot get it within `MIGRATION_LOCK_TIMEOUT`
+(10 s), they stop and change nothing. Just run the migration again, in a quieter moment if needed.
+
+If an index step is stopped part way (job killed, pod restarted, connection lost), Postgres keeps
+a broken (INVALID) index. The next run refuses and names it. Drop it, then run the migration again:
+
+```sh
+psql "$DATABASE_URL" -c "DROP INDEX CONCURRENTLY <index name from the message>;"
+```
+
+Run that on the primary, on its own (not inside `BEGIN`).
