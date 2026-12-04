@@ -8,6 +8,25 @@ class RetryOwnershipLost(RuntimeError):
     pass
 
 
+# The run stamped "N of M OneDrive file(s) not captured (queued for retry)"; once none of the snapshot's
+# rows is still queued and some were given up on, the reason says so (owner 2026-12-04).
+_EXHAUSTED = text("""
+    UPDATE snapshots s
+    SET extra_data = (coalesce(s.extra_data::jsonb, '{}'::jsonb) || jsonb_build_object('degraded_reason',
+        (SELECT count(*) FROM onedrive_file_retries q WHERE q.snapshot_id = s.id AND q.status = 'FAILED_PERMANENT')
+        || ' OneDrive file(s) could not be captured after retries'))::json
+    WHERE s.id = ANY(:sids)
+      AND s.extra_data::jsonb ->> 'degraded_reason' LIKE '%(queued for retry)'
+      AND NOT EXISTS (SELECT 1 FROM onedrive_file_retries q
+                      WHERE q.snapshot_id = s.id AND q.status IN ('PENDING', 'IN_PROGRESS'))
+""")
+
+
+async def _restate_exhausted(session, snapshot_ids):
+    if snapshot_ids:
+        await session.execute(_EXHAUSTED, {"sids": list(set(snapshot_ids))})
+
+
 def _eligible(alias="r"):
     # Correlated EXISTS use snapshot/job identities and the existing child
     # indexes. A terminal snapshot alone does not prove its writers stopped.
@@ -37,8 +56,9 @@ async def claim_retries(session, *, limit, max_attempts, lease_seconds):
         WHERE (status = 'IN_PROGRESS'
                AND updated_at <= clock_timestamp() - (:lease * INTERVAL '1 second'))
            OR (status = 'PENDING' AND attempt_count >= :maximum)
-        RETURNING id
+        RETURNING id, snapshot_id
     """), {"maximum": max_attempts, "lease": lease_seconds})).all()
+    await _restate_exhausted(session, [row.snapshot_id for row in reaped])
     claimed = (await session.execute(text(f"""
         WITH ready AS (
             SELECT r.id FROM onedrive_file_retries r
@@ -100,7 +120,7 @@ async def release_retry(session, *, retry_id, attempt, lease_seconds,
                         max_attempts, error, permanent=False, delay_seconds=60):
     # Failure/cancellation never adopts a replacement generation. Expired
     # attempts are left for the reaper, which has the same finite budget.
-    return await session.scalar(text(f"""
+    released = (await session.execute(text(f"""
         UPDATE onedrive_file_retries
         SET status = CASE WHEN :permanent OR attempt_count >= :maximum
                               OR NOT {_eligible("onedrive_file_retries")}
@@ -109,7 +129,12 @@ async def release_retry(session, *, retry_id, attempt, lease_seconds,
             next_retry_at = clock_timestamp() + (:delay * INTERVAL '1 second')
         WHERE id = :id AND attempt_count = :attempt AND status = 'IN_PROGRESS'
           AND updated_at > clock_timestamp() - (:lease * INTERVAL '1 second')
-        RETURNING status
+        RETURNING status, snapshot_id
     """), {"id": retry_id, "attempt": attempt, "lease": lease_seconds,
            "maximum": max_attempts, "error": error[:1000], "permanent": permanent,
-           "delay": delay_seconds})
+           "delay": delay_seconds})).first()
+    if released is None:
+        return None
+    if released.status == "FAILED_PERMANENT":
+        await _restate_exhausted(session, [released.snapshot_id])
+    return released.status

@@ -142,6 +142,27 @@ async def test_stale_reaper_does_not_spend_or_restore_an_exhausted_attempt(store
     assert not env.transfers
 
 
+@pytest.mark.parametrize("exhausted_by", ["last_attempt", "reaper"])
+async def test_exhausted_retries_stop_saying_queued_for_retry(store, bw, monkeypatch, exhausted_by):
+    """Owner 2026-12-04: a PARTIAL OneDrive snapshot kept "N of M OneDrive file(s) not captured (queued
+    for retry)" after every retry row went FAILED_PERMANENT. With nothing left queued it says so."""
+    env = await prepare(store, bw, monkeypatch, status="IN_PROGRESS" if exhausted_by == "reaper" else "PENDING",
+                        attempts=3 if exhausted_by == "reaper" else 2, snapshot_status=models.SnapshotStatus.PARTIAL)
+    async with store.factory.begin() as session:
+        (await session.get(models.Snapshot, env.scope.snapshot_id)).extra_data = {
+            "degraded_reason": "1 of 800 OneDrive file(s) not captured (queued for retry)"}
+        (await session.get(models.OneDriveFileRetry, env.retry_id)).updated_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+    async def fail(**kwargs):
+        raise OSError("synthetic transport failure")
+
+    env.worker._retry_one_onedrive_file = fail
+    await env.drain()
+    row, _, snapshot = await state(store, env)
+    assert row.status == "FAILED_PERMANENT"
+    assert snapshot.extra_data["degraded_reason"] == "1 OneDrive file(s) could not be captured after retries"
+
+
 async def test_verified_receipt_skips_graph_and_does_not_promote_failed_snapshot(store, bw, monkeypatch):
     env = await prepare(store, bw, monkeypatch, receipt=True)
     await env.drain()
