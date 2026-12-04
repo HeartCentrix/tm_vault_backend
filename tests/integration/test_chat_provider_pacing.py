@@ -260,3 +260,38 @@ async def test_strict_sources_share_network_pacing_across_pages_and_hosted_conte
         '/v1.0/chats/A/messages/message/hostedContents/hosted/$value'}
     assert await redis_client.zcard(admission.prefix + 'active') == 0
     assert await redis_client.hlen(admission.prefix + 'fair:pending') == 0
+
+
+async def test_fleet_chat_bucket_caps_rate_across_processes(redis_client):
+    from shared.graph_rate_limiter import GraphRateLimiter, _LocalTokenBucket, _RedisTokenBucket
+    processes = []
+    for _ in range(2):  # two worker processes, each with its own limiter on one Redis
+        limiter = GraphRateLimiter()
+        limiter._bucket = _RedisTokenBucket(redis_client, 'legacy', 10000, 10000, _LocalTokenBucket(10000, 10000))
+        processes.append(limiter)
+    key = f'chat:messages:tenant:{uuid4().hex}'
+    started = time.monotonic()
+    assert all(await asyncio.gather(*(processes[i % 2].acquire_shared(key, 10) for i in range(20))))
+    # One second of burst, then 10/s across both: ~1 s. Per-process buckets would grant all 20 at once.
+    assert 0.9 <= time.monotonic() - started < 3
+    other_app = time.monotonic()
+    assert await processes[0].acquire_shared(f'chat:messages:tenant:{uuid4().hex}', 10)
+    assert time.monotonic() - other_app < 0.2
+
+
+async def test_fleet_chat_bucket_reports_no_coordinator_instead_of_failing(redis_client, monkeypatch):
+    from redis.asyncio import Redis
+    from shared.config import settings
+    from shared.graph_rate_limiter import GraphRateLimiter, _LocalTokenBucket, _RedisTokenBucket
+    monkeypatch.delenv('REDIS_URL', raising=False)
+    monkeypatch.setattr(settings, 'REDIS_ENABLED', False)
+    assert await GraphRateLimiter().acquire_shared('chat:messages:t:a', 16) is False
+    # The fixture owns this directory; the absent socket cannot reach a live service.
+    socket = redis_client.connection_pool.connection_kwargs['path'] + '.missing'
+    unavailable = Redis(unix_socket_path=socket, decode_responses=True, socket_timeout=.1)
+    limiter = GraphRateLimiter()
+    limiter._bucket = _RedisTokenBucket(unavailable, 'legacy', 10, 10, _LocalTokenBucket(10, 10))
+    try:
+        assert await limiter.acquire_shared('chat:messages:t:a', 16) is False
+    finally:
+        await unavailable.aclose()
