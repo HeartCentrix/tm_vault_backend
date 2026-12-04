@@ -136,6 +136,7 @@ none builds an index on `snapshot_items`, so none is as slow as the earlier `sna
 | `0036` | New SLA policies back up Teams chats unless told not to (column default changes to true). Existing policies are not changed. | Under a second once it gets its lock. |
 | `0039` | Adds an empty `snapshots.inventory_stamp` column and an index over the (initially no) rows that have it: which restore points Recovery may read alone. Railway: `scripts/2026_12_04_inventory_stamp.sql`, applied before the new build starts. | Under a second for the column once it gets its lock; seconds for the index. |
 | `0040` | Index on `chat_blob_objects (tenant_id, sha256)`: a chat attachment already stored for the tenant is linked, not stored again. Railway: `scripts/2026_12_04_chat_blob_content_index.sql`. | Seconds. |
+| `0041` | Partial index on `chat_blob_objects (path)` for chat attachments linked to an already-stored OneDrive file (not stored again); every blob delete checks it. Railway: `scripts/2026_12_04_chat_blob_external_path_index.sql`. | Seconds (only linked rows are indexed). |
 
 The index steps (`0031`, `0032`, `0034`, `0035`) build online: backups keep writing. Each build
 first waits for every transaction already open on its table. A long backup transaction, or a

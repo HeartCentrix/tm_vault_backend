@@ -242,6 +242,13 @@ def test_boot_ddl_creates_the_chat_blob_content_index(monkeypatch):
                for s in statements)
 
 
+def test_boot_ddl_creates_the_chat_blob_external_path_index(monkeypatch):
+    """Migration 0041 builds it concurrently; bootstrap databases need it for the blob delete guard."""
+    statements = _boot_statements(monkeypatch)
+    assert any("CREATE INDEX IF NOT EXISTS ix_chat_blob_objects_external_path ON chat_blob_objects (path) "
+               "WHERE path NOT LIKE 'chat-catalogue/v1/%'" in s for s in statements)
+
+
 def test_boot_ddl_adds_the_inventory_stamp_and_its_index(monkeypatch):
     """Migration 0039 adds snapshots.inventory_stamp and builds its partial index concurrently;
     bootstrap databases need both, with the literal predicate restore_point spells."""

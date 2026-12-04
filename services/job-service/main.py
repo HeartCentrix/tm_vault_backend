@@ -1075,7 +1075,7 @@ async def _revert_snapshot_storage(db: AsyncSession, snapshot) -> dict:
 
     items = (await db.execute(
         text(
-            "SELECT id, blob_path, backend_id, COALESCE(content_size,0) "
+            "SELECT id, blob_path, backend_id, COALESCE(content_size,0), tenant_id, content_checksum "
             "FROM snapshot_items WHERE snapshot_id = :sid"
         ),
         {"sid": snapshot.id},
@@ -1084,10 +1084,16 @@ async def _revert_snapshot_storage(db: AsyncSession, snapshot) -> dict:
     bytes_total = 0
     blobs_deleted = 0
     blob_errors = 0
-    from shared.blob_gc import is_catalogue_blob_path
-    for _item_id, blob_path, backend_id, size in items:
+    # One reference guard for every teardown: incremental reuse, dedup, reuse-chain roots and
+    # OneDrive bytes a chat attachment links all keep their blob. Unproven means kept; a
+    # failed check raises before any delete.
+    from shared.backup_cleanup import BlobCandidate, select_deletable_blob_paths
+    deletable = (await select_deletable_blob_paths(db, doomed_snapshot_ids=[snapshot.id],
+        candidates=[BlobCandidate(bp, snapshot.id, tid, cs, bid)
+                    for _i, bp, bid, _s, tid, cs in items if bp and bid])).deletable
+    for _item_id, blob_path, backend_id, size, _tenant_id, _checksum in items:
         bytes_total += int(size or 0)
-        if not blob_path or not backend_id or is_catalogue_blob_path(blob_path):
+        if not blob_path or not backend_id or blob_path not in deletable:
             continue
         try:
             store = _storage_router.get_store_by_id(str(backend_id))

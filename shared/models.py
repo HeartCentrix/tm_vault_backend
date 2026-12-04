@@ -1759,6 +1759,9 @@ class ChatBlobObject(Base):
     __table_args__ = (
         UniqueConstraint("backend_id", "container", "path", name="uq_chat_blob_location"),
         Index("ix_chat_blob_objects_content", "tenant_id", "sha256"),
+        # Rows linking another workload's blob (0041): blob deleters must keep these paths.
+        Index("ix_chat_blob_objects_external_path", "path",
+              postgresql_where=sql_text("path NOT LIKE 'chat-catalogue/v1/%'")),
         CheckConstraint("state IN ('STAGING','LIVE','DELETING','DELETED')", name="ck_chat_blob_state"),
         CheckConstraint("size >= 0 AND uploaded_bytes >= 0 AND deletion_attempts >= 0", name="ck_chat_blob_counts"),
     )
