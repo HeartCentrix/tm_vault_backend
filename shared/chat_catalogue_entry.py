@@ -100,10 +100,16 @@ async def adopt_chat_catalogue(session, *, resource_id, snapshot_id, writer_enab
             resource.deletion_queued_at is not None or str(getattr(resource.status, "value", resource.status)) == "PENDING_DELETION"):
         raise ChatCatalogueAdoptionError("capture snapshot, job or resource is no longer eligible")
     if snapshot_format != 1:
+        # Another live run is legacy only with legacy evidence: it entered the legacy writer, or wrote items or
+        # partitions. A concurrent catalogue run that has not adopted yet (scheduled + manual run created ms
+        # apart) has none, and adopts itself; failing on it lost a whole chat backup (rehearsal 065664a).
         other = await session.scalar(select(Snapshot.id).where(Snapshot.resource_id == resource_id,
             Snapshot.id != snapshot_id, Snapshot.status == SnapshotStatus.IN_PROGRESS,
             or_(Snapshot.extra_data["chat_inventory_format"].as_integer().is_(None),
-                Snapshot.extra_data["chat_inventory_format"].as_integer() != 1)).limit(1))
+                Snapshot.extra_data["chat_inventory_format"].as_integer() != 1),
+            or_(Snapshot.extra_data["chat_legacy_writer_entered"].as_boolean().is_(True),
+                select(SnapshotItem.id).where(SnapshotItem.snapshot_id == Snapshot.id).exists(),
+                select(SnapshotPartition.id).where(SnapshotPartition.snapshot_id == Snapshot.id).exists())).limit(1))
         items = await session.scalar(select(SnapshotItem.id).where(SnapshotItem.snapshot_id == snapshot_id).limit(1))
         partitions = await session.scalar(select(SnapshotPartition.id).where(SnapshotPartition.snapshot_id == snapshot_id).limit(1))
         if other is not None or items is not None or partitions is not None or (snapshot.extra_data or {}).get("chat_legacy_writer_entered"):

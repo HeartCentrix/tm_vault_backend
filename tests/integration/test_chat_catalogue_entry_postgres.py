@@ -90,17 +90,39 @@ async def test_failed_first_catalogue_attempt_does_not_create_incremental_baseli
         assert (await session.get(models.Snapshot, second.snapshot_id)).type == models.SnapshotType.FULL
 
 
-async def test_other_legacy_run_blocks_cutover_until_terminal(store):
+@pytest.mark.parametrize("evidence", ["entered", "items", "partitions"])
+async def test_other_legacy_run_blocks_cutover_until_terminal(store, evidence):
     scope = await legacy_scope(store)
     other = await store.new_scope()
     async with store.factory.begin() as session:
-        await session.execute(update(models.Snapshot).where(models.Snapshot.id == other.snapshot_id).values(extra_data={}))
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == other.snapshot_id).values(
+            extra_data={"chat_legacy_writer_entered": True} if evidence == "entered" else {}))
+        if evidence == "items":
+            session.add(models.SnapshotItem(snapshot_id=other.snapshot_id, tenant_id=other.tenant_id,
+                backend_id=other.backend_id, external_id="legacy", item_type="TEAMS_CHAT_MESSAGE", name="legacy"))
+        elif evidence == "partitions":
+            session.add(models.SnapshotPartition(snapshot_id=other.snapshot_id, tenant_id=other.tenant_id,
+                resource_id=other.resource_id, job_id=await session.scalar(select(models.Snapshot.job_id)
+                    .where(models.Snapshot.id == other.snapshot_id)), partition_type="CHATS", partition_index=0,
+                status="QUEUED", payload={"chat_ids": [other.chat_id]}))
     with pytest.raises(api().ChatCatalogueAdoptionError, match="legacy"):
         await prepare(store, scope, True)
     async with store.factory.begin() as session:
         await session.execute(update(models.Snapshot).where(models.Snapshot.id == other.snapshot_id)
             .values(status=models.SnapshotStatus.FAILED))
     assert await prepare(store, scope, True)
+
+
+async def test_concurrent_new_run_not_yet_adopted_does_not_fail_the_other(store):
+    """Rehearsal 065664a: a scheduled and a manual chat run of one user were created 40 ms apart. The second
+    to adopt saw the first still IN_PROGRESS with empty extra_data (not adopted yet, nothing written) and
+    FAILED as if it were a legacy run. A run with no legacy evidence is not legacy: both adopt."""
+    scope = await legacy_scope(store)
+    other = await store.new_scope()
+    async with store.factory.begin() as session:
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == other.snapshot_id).values(extra_data={}))
+    assert await prepare(store, scope, True)
+    assert await prepare(store, other, True)
 
 
 @pytest.mark.parametrize("kind", ["items", "partitions"])
