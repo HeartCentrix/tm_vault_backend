@@ -377,11 +377,12 @@ async def test_archive_item_is_categorised_by_its_newest_version_and_pages_cover
     assert contact_folders["content"] == [{"path": "Archive/Contacts", "count": 1}]
 
 
-# ── Phase 2b: nightly re-baseline of legacy mailboxes (default off) ─────────────────────────────
+# ── Phase 2b: nightly re-baseline of legacy mailboxes (default 20 a night) ─────────────────────────────
 
 async def test_rebaseline_queues_only_eligible_unstamped_mailboxes_with_cursors_and_stops_after_two(db):
     from shared.mail_rebaseline import queue_rebaseline, rebaseline_hour_utc, rebaseline_per_night
-    assert rebaseline_per_night({}) == 0                                   # off unless configured
+    assert rebaseline_per_night({}) == 20                                  # on by default (owner 2026-12-04)
+    assert rebaseline_per_night({"MAIL_REBASELINE_PER_NIGHT": "0"}) == 0   # 0 still turns it off
     assert rebaseline_hour_utc({"MAIL_REBASELINE_HOUR_UTC": "2am"}) == 2   # a bad value never stops the scheduler
     assert rebaseline_hour_utc({"MAIL_REBASELINE_HOUR_UTC": "4"}) == 4
     on, off, no_mail = uuid4(), uuid4(), uuid4()
