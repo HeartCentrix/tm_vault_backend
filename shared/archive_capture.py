@@ -157,7 +157,10 @@ class ArchiveCapture:
         async with self.factory.begin() as db:
             await self.lock(db)
             await db.execute(update(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
-                Folder.capture_generation == self.generation, Folder.state == 'reading').values(state='pending'))
+                Folder.capture_generation == self.generation, Folder.state == 'reading')
+                # A read our own turn deferral or lease loss cut short is not a failed attempt;
+                # counting it left a later real failure with no repair retry (fresh-1: 16-25 claims).
+                .values(state='pending', logical_attempts=Folder.logical_attempts - 1))
             await db.execute(update(Item).where(Item.snapshot_id == self.fence.snapshot_id,
                 Item.capture_generation == self.generation, Item.state == 'exporting').values(state='export_pending'))
 
@@ -317,6 +320,15 @@ class ArchiveCapture:
                     row.state, row.gap_kind = 'unresolved', 'count_shortfall'
             row.evidence = {**(row.evidence or {}), 'response_base': base}
 
+    async def gateway_deferral(self, scope):
+        """Count one turn this folder's own read was deferred by a gateway 502/504."""
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            row = await self._scope(db, scope)
+            count = (row.evidence or {}).get('gateway_deferrals', 0) + 1
+            row.evidence = {**(row.evidence or {}), 'gateway_deferrals': count}
+            return count
+
     async def fail_scope(self, scope, error):
         async with self.factory.begin() as db:
             await self.lock(db)
@@ -388,6 +400,11 @@ class ArchiveCapture:
             if not isinstance(error, (ArchivePageError, ProviderReadError)) and type(error).__name__ not in (
                     'HTTPStatusError', 'ReadTimeout', 'ConnectError', 'GraphRetryExhaustedError'):
                 raise
+            status = getattr(error, 'status_code', getattr(getattr(error, 'response', None), 'status_code', None))
+            if (not isinstance(error, ArchivePageError) and status in (None, 429, 500, 502, 503, 504)
+                    and proof[key] < 2):
+                # Transient: spend the second bounded metadata read before calling it unavailable.
+                return await self._refresh_count(scope, read_folder, after=after)
             async with self.factory.begin() as db:
                 await self.lock(db)
                 row = await self._scope(db, scope)
@@ -433,9 +450,15 @@ class ArchiveCapture:
                     async with self.factory.begin() as db:
                         await self.lock(db)
                         row = await self._scope(db, scope)
-                        row.state, row.gap_kind = 'unresolved', 'count_metadata_unavailable'
+                        # No metadata is no evidence of loss: a terminal re-read holding every declared
+                        # child meets the first-read proof. A re-read still short stays a gap.
+                        met = (row.state == 'complete' and row.terminal_page and row.declared_count is not None
+                               and row.observed_count >= row.declared_count)
+                        if not met:
+                            row.state, row.gap_kind = 'unresolved', 'count_metadata_unavailable'
                         row.evidence = {**row.evidence, 'count_reconciliation': {
-                            **row.evidence['count_reconciliation'], 'after_done': True, 'stable': False}}
+                            **row.evidence['count_reconciliation'], 'after_done': True, 'stable': met,
+                            **({'basis': 'reread_meets_declared'} if met else {})}}
                 else:
                     await self._refresh_count(scope, read_folder, after=True)
 

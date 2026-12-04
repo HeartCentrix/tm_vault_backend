@@ -1741,10 +1741,13 @@ class _DurableArchiveWalker:
                     # The adapter defers a Microsoft HTTP 500 like a throttle. TM's archive has
                     # folders that answer 500 every run: re-reading one each turn never ends the
                     # census. Fail this folder (repair retries it once); the turn still defers.
+                    # A 502/504 is often transient: a few turns, counted on the folder, then the same.
                     cause = deferred.__cause__
-                    if getattr(cause, 'status_code', None) == 500:
-                        await self.ledger.fail_scope(scope, ProviderReadError('provider_server_error',
-                            status=500, retry_after=cause.retry_after))
+                    status = getattr(cause, 'status_code', None)
+                    if status == 500 or (status in (502, 504) and await self.ledger.gateway_deferral(scope) >= 3):
+                        await self.ledger.fail_scope(scope, ProviderReadError(
+                            'provider_server_error' if status == 500 else 'provider_gateway_error',
+                            status=status, retry_after=cause.retry_after))
                     raise
                 except (httpx.HTTPError, ArchivePageError, ProviderReadError, asyncio.TimeoutError) as exc:
                     status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
@@ -1786,7 +1789,8 @@ def _make_durable_persist(resource, snapshot, tenant, ledger, settings):
         for item, entry in pairs:
             iid = item['id']
             if entry.get('changeKey') != item.get('changeKey'):
-                await ledger.fail_items([iid], 'source_changed')
+                # No changeKey proves nothing either way: still a failure, not a source change.
+                await ledger.fail_items([iid], 'source_changed' if entry.get('changeKey') else 'export_change_key_missing')
                 continue
             encoded = entry.get('data')
             if isinstance(encoded, SpooledArchiveData):
