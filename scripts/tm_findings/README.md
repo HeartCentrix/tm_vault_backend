@@ -112,7 +112,39 @@ moving to the catalogue no longer get that lock.
 | `MAIL_REBASELINE_RETRY_DAYS` | `7` (new) | See `MAIL_REBASELINE_PER_NIGHT`. |
 | `MAIL_REBASELINE_MAX_ATTEMPTS` | `2` (new) | A mailbox still unmarked after this many re-baselines (it never finishes a full read) is left on the old read for good. |
 | `GRAPH_GLOBAL_RPS` / `GRAPH_GLOBAL_BURST` | unset = `max(200, apps x 90)` / `max(400, 2 x rate)` (was a fixed `200` / `400`) | The one fleet-wide Graph bucket (all apps, all workloads) now grows with the number of configured apps (`APP_n_CLIENT_ID`), because Microsoft's limits are per app: 90 rps per app = 60 (the per-app pace for mail, OneDrive and other work) + 30 (chat at full speed). 1 app stays at 200 / 400; 30 apps get 2,700 / 5,400. A set value still wins. Remove any old override below `apps x 90` (e.g. `200`), or chat across 30 apps is capped by it. |
+| `CHAT_EXPORT_FALLBACK_ENABLED` | `true` (new) | A chat Microsoft refuses to read directly (403, e.g. a chat hosted in another tenant) is captured from the user's own Teams export (`getAllMessages`, no charge) instead of failing. A refused chat whose export holds no rows stays incomplete (PARTIAL), never claimed complete. `false` is the old behaviour. |
+| `CHAT_GRAPH_MESSAGES_RPS`, `_HOSTED_CONTENTS_RPS`, `_HOSTED_VALUE_RPS`, `_USER_CHATS_RPS`, `_ALL_MESSAGES_RPS` | `16`, `40`, `48`, `16`, `160` (new) | Chat request pace per Graph route, per tenant and app (below Microsoft's per-route limits). Leave at the defaults. |
+| `CHAT_SHARED_WAIT_SECONDS` | `15` (new) | How long a chat shared by two users waits for the other user's capture before checking again. |
+| `DISCOVERY_PROBE_TIMEOUT_S` | `300` (new) | Discovery now probes each (user, workload) independently and dispatches each workload as soon as its own probe ends. One slow or failing workload (e.g. contact folders answering 503) no longer holds back chats, mail or anything else. This bounds one probe. |
+| `TIER2_DISCOVERY_USER_CONCURRENCY` / `TIER2_DISCOVERY_MESSAGE_CHUNK_SIZE` | `4` / `25` | Users probed at once per discovery worker, and users per dispatch message. At 5,000 users: `10`-`20` users at once, with 2-4 discovery workers. |
+| `PROVIDER_TASK_JOIN_TIMEOUT_S` | `30` (new) | If one stuck Microsoft call ignores a stop, the backup turn waits at most this long, logs `provider_task_join_abandoned` naming the task, and the work resumes later. Late writes from the abandoned task are rejected. |
+| `MIGRATE_CANCEL_OLDER_THAN_S` / `MIGRATE_CANCEL_GRACE_S` / `MIGRATE_SKIP_ORPHAN_CANCEL` | `60` / `10` / unset (new, migrate Job) | Before migrating, the Job cancels the app's queries older than 60 s and terminates them after 10 s, so a forgotten long query cannot stall an index step (seen: 4 min on `0031`). Any app transaction older than 60 s at upgrade time is rolled back. Set `MIGRATE_SKIP_ORPHAN_CANCEL=true` to skip. See RUNBOOK.md. |
+| `PROVIDER_SCOPED_ADMISSION_ENABLED` | `false` — **keep it off** | Tested on 2026-12-04: with `true` Microsoft throttling dropped about 13x but mail backup throughput fell about 15x, because every request in the fleet goes through one shared admission queue that grants about one request at a time. Being redesigned; do not turn it on. |
+| Chat membership | always on (new) | A user who left a chat is backed up only up to their leave; if they are added back, from the history Teams shows them again. Older backups that already hold post-leave messages are unchanged. |
+| Chat attachments | always on (new) | An attachment already stored for the tenant (by another chat, or as a OneDrive file at the same version) is linked, not stored again. A linked file is deleted only when no backup of either kind, and no legal hold, still needs it. |
+| Chat export and restore ZIP | always on (new) | A chat with an attachment that was never captured (e.g. its sharing link was already dead) exports with an `<name>.UNAVAILABLE.txt` note in its place, and the job result counts `unavailable_attachment_count`. Before, the whole export was refused. An attachment that was captured but is now missing or damaged in storage still fails the export. |
 | Chat users with legal hold, immutability or a customer key | catalogue writer | These users now use the catalogue writer like everyone else. Their first backup on this build is one full chat capture. The legacy writer is used only if `CHAT_CATALOGUE_WRITER_ENABLED=false` (emergency switch), and only for users never moved to the catalogue. |
+
+## Do not
+
+- Do not add an expiry (lifecycle) rule to a bucket that holds OneDrive backups. Chat attachments now
+  link to the same stored files; the backups decide when a shared file may be deleted.
+- Do not turn on `PROVIDER_SCOPED_ADMISSION_ENABLED` (see above).
+
+## Known limits in this release
+
+- A chat attachment is still downloaded from Teams even when the same file version is already backed
+  up from OneDrive (it is stored only once). Skipping that download needs a new index on
+  `snapshot_items`; planned for a later release.
+- Backups taken before this release can hold chat messages from after a member left. They are kept as
+  they are.
+- An archive folder that answers HTTP 500 on every read is retried once, then counted as failed and
+  the archive backup ends PARTIAL (before, it stalled the archive). 502/504 without `Retry-After` are
+  still treated as throttling and retried without a limit.
+- Archive folder reads cut short by the backup's fair time slices count as attempts, so a folder that
+  later fails can miss its one repair retry and the archive ends PARTIAL.
+- A mail backup started before the upgrade continues from its saved position and is not marked for
+  the faster Recovery read until a full re-read (see `MAIL_REBASELINE_PER_NIGHT`).
 
 ## Data change in this release
 
