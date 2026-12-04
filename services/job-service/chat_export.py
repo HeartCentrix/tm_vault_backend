@@ -505,6 +505,7 @@ def _job_snapshot(job: Job) -> dict:
             "sha256": op.get("sha256"),
             "filename": f"teams-chat-{str(job.id)[:8]}.zip",
             "supportsRange": True,
+            "unavailableAttachmentCount": op.get("unavailable_attachment_count", 0),
         }
         out["summary"] = {
             "messages": op.get("total_msgs"),
