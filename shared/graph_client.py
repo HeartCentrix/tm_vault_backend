@@ -2881,22 +2881,25 @@ class GraphClient:
                 },
             }
 
-        # Chats — chat IDs for this user (1:1 + group).
+        # Chats — does this user have Teams chat access? ONE request: the first
+        # page (Graph orders it the same as before), never the full list — a
+        # 6,200-chat user cost ~124 serial pages here, and the backup lists
+        # every chat itself anyway. 403/404 on this call -> license_missing,
+        # transient -> discovery_pending, both via _safe exactly as before.
         # $top=50 is Graph's HARD max for /chats; $top>50 returns 400, which the
         # shared pager's $top-preserve turned into a "permanent" probe failure ->
         # USER_CHATS marked license_missing -> excluded from the Tier-2 backup
-        # fan-out (the bug that silently dropped Amit's 50 chats). Paginate so the
-        # chat_count stays accurate past the first 50.
+        # fan-out (the bug that silently dropped Amit's 50 chats).
+        # chat_ids = first page: the backup worker's chat_ids[:20] fallback
+        # (which also feeds its drain set) sees the same ids as before.
+        # chat_count is exact when one page holds everything, else None
+        # (unknown); no code reads it.
         async def _chats():
-            _chats_url = (
+            chats = await self._get(
                 f"{self.GRAPH_URL}/users/{user_external_id}/chats"
                 "?$top=50&$select=id,chatType,topic,lastUpdatedDateTime"
             )
-            chat_list: List[Dict[str, Any]] = []
-            while _chats_url:
-                chats = await self._get(_chats_url)
-                chat_list.extend(chats.get("value", []) or [])
-                _chats_url = chats.get("@odata.nextLink")
+            chat_list: List[Dict[str, Any]] = chats.get("value", []) or []
             return {
                 "external_id": f"{user_external_id}:chats",
                 "display_name": f"Chats — {display}",
@@ -2905,7 +2908,8 @@ class GraphClient:
                 "parent_external_id": user_external_id,
                 "metadata": {
                     "user_id": user_external_id,
-                    "chat_count": len(chat_list),
+                    "chat_count": (None if chats.get("@odata.nextLink")
+                                   else len(chat_list)),
                     "chat_ids": [c.get("id") for c in chat_list],
                 },
             }

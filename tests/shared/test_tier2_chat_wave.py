@@ -75,8 +75,10 @@ async def test_non_chat_children_dispatched_before_chat_paging_completes(monkeyp
     results = await asyncio.wait_for(task, 2)
     assert [c.type for c in dispatched[1]] == [ResourceType.USER_CHATS]
     chats = dispatched[1][0]
-    assert chats.extra_data["chat_count"] == 3
-    assert chats.extra_data["chat_ids"] == ["c1", "c2", "c3"]
+    # One /chats request (first page only) — see test_tier2_chat_single_call.
+    assert len(chat_calls) == 1
+    assert chats.extra_data["chat_count"] is None
+    assert chats.extra_data["chat_ids"] == ["c1", "c2"]
     assert results == [(dispatched[1], str(user.id), "BACKUP_ENQUEUED")]
 
 
