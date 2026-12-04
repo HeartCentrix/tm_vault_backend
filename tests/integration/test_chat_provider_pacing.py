@@ -295,3 +295,34 @@ async def test_fleet_chat_bucket_reports_no_coordinator_instead_of_failing(redis
         assert await limiter.acquire_shared('chat:messages:t:a', 16) is False
     finally:
         await unavailable.aclose()
+
+
+async def test_each_app_gets_its_own_chat_message_budget(redis_client, monkeypatch):
+    """Limits are per app: two applications page chats at twice the rate of one."""
+    import importlib
+    from shared.chat_capture_graph import pinned_chat_source
+    from shared.graph_client import GraphClient
+    from shared.graph_rate_limiter import GraphRateLimiter, _LocalTokenBucket, _RedisTokenBucket
+    monkeypatch.setenv('CHAT_GRAPH_MESSAGES_RPS', '10')
+    limiter = GraphRateLimiter()
+    limiter._bucket = _RedisTokenBucket(redis_client, uuid4().hex, 10000, 10000, _LocalTokenBucket(10000, 10000))
+    monkeypatch.setattr(importlib.import_module('shared.graph_rate_limiter'), 'graph_rate_limiter', limiter)
+
+    async def token(self):
+        return 'synthetic-token'
+
+    monkeypatch.setattr(GraphClient, '_get_token', token)
+
+    async def pages(apps, count):
+        """Seconds to pace ``count`` message pages of distinct chats spread over ``apps``."""
+        async with pinned_chat_source(GraphClient(apps[0], 'secret', 'tenant'), principal_id='alice') as one, \
+                pinned_chat_source(GraphClient(apps[-1], 'secret', 'tenant'), principal_id='bob') as two:
+            sources = [one, two][:len(apps)]
+            started = time.monotonic()
+            await asyncio.gather(*(sources[i % len(sources)]._pace(
+                f'https://graph.microsoft.com/v1.0/chats/{uuid4().hex}/messages') for i in range(count)))
+            return time.monotonic() - started
+
+    single = await pages([uuid4().hex], 30)        # 10 burst + 20 at 10/s: ~2 s
+    double = await pages([uuid4().hex, uuid4().hex], 30)  # 15 per app: 10 burst + 5 at 10/s: ~0.5 s
+    assert single >= 1.8 and double < 0.9, (single, double)
