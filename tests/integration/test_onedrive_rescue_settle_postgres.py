@@ -41,7 +41,7 @@ async def factory():
     await engine.dispose()
 
 
-async def scenario(factory, *, retry_status="RESCUED", shard_message=LOST, unblobbed_size=0):
+async def scenario(factory, *, retry_status="RESCUED", shard_message=LOST, unblobbed_size=0, shard=None):
     ids = dict(org=uuid4(), tenant=uuid4(), resource=uuid4(), backend=uuid4(), job=uuid4(), snap=uuid4())
     async with factory.begin() as s:
         s.add(models.Organization(id=ids["org"], name="Synthetic", slug=uuid4().hex))
@@ -63,7 +63,7 @@ async def scenario(factory, *, retry_status="RESCUED", shard_message=LOST, unblo
             extra_data={"partition_count": 2, "failure_reason": "2 of 2 shard(s) failed outright",
                         "degraded_reason": "2 of 2 shard(s) failed outright"}))
         await s.flush()
-        for i, status, fs in ((0, "COMPLETED", None), (1, "FAILED", {"reason": "EnumerationFailed", "message": shard_message})):
+        for i, status, fs in ((0, "COMPLETED", None), (1, *(shard or ("FAILED", {"reason": "EnumerationFailed", "message": shard_message})))):
             s.add(models.SnapshotPartition(id=uuid4(), snapshot_id=ids["snap"], tenant_id=ids["tenant"], resource_id=ids["resource"],
                 job_id=ids["job"], partition_type="ONEDRIVE_FILES", drive_id="d", partition_index=i, file_ids=[],
                 total_files=1, total_bytes_est=1, status=status, failure_state=fs))
@@ -125,6 +125,26 @@ async def test_anything_short_of_full_rescue_is_left_alone(factory, kw):
     assert snap.status == models.SnapshotStatus.FAILED
     assert res.extra_data["onedrive_delta_link"] == "https://graph/delta?token=old"
     assert job.status == models.JobStatus.PARTIAL
+
+
+# A lossy shard settled through the copy-handoff resume carries only the counters, no message.
+@pytest.mark.parametrize("fs,settles", [
+    ({"files_failed": 1, "enumeration_incomplete": False}, True),
+    ({"files_failed": 1, "message": LOST}, True),
+    ({"files_failed": 1, "enumeration_incomplete": False, "copy_required_failed": True}, False),
+    ({"files_failed": 1, "enumeration_incomplete": True}, False),
+])
+async def test_lossy_completed_shard_settles_once_its_files_are_rescued(factory, fs, settles):
+    ids = await scenario(factory, shard=("COMPLETED", fs))
+    async with factory.begin() as s:
+        assert await settle_rescued_onedrive_snapshot(s, ids["snap"]) is settles
+    snap, _, _ = await state(factory, ids)
+    assert snap.status == (models.SnapshotStatus.COMPLETED if settles else models.SnapshotStatus.FAILED)
+    if settles:  # the reconciler re-derives from shards: no top-level loss may survive
+        async with factory() as s:
+            left = (await s.execute(text("SELECT failure_state::jsonb -> 'files_failed' FROM snapshot_partitions "
+                                         "WHERE snapshot_id = :s"), {"s": ids["snap"]})).scalars().all()
+        assert left == [None, None]
 
 
 async def test_duplicate_snapshot_does_not_cover_an_undispatched_resource(factory):

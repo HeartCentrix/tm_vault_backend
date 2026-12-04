@@ -32,12 +32,13 @@ _ELIGIBLE = text("""
               WHERE p.snapshot_id = s.id
                 AND (p.partition_type <> 'ONEDRIVE_FILES'
                      OR p.status NOT IN ('COMPLETED', 'FAILED')
-                     -- FAILED shard (legacy) or lossy COMPLETED shard: file content only
-                     OR ((p.status = 'FAILED'
-                          OR (jsonb_typeof(p.failure_state::jsonb -> 'files_failed') = 'number'
-                              AND (p.failure_state::jsonb ->> 'files_failed')::bigint > 0))
+                     -- FAILED (pre-2026-12-04) shard: file content only. A lossy COMPLETED shard
+                     -- (failure_state.files_failed) qualifies unless its copy or listing failed;
+                     -- via the copy-handoff resume it carries counters only, no message.
+                     OR (p.status = 'FAILED'
                          AND coalesce(p.failure_state::jsonb ->> 'message', '')
                              NOT LIKE 'OneDrive required file content failed for %')
+                     OR coalesce((p.failure_state::jsonb ->> 'copy_required_failed')::boolean, false)
                      OR coalesce((p.failure_state::jsonb ->> 'enumeration_incomplete')::boolean, false)))
        AND NOT EXISTS (
              SELECT 1 FROM snapshot_items i
