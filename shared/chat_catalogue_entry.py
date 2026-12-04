@@ -494,6 +494,17 @@ async def _refused_elsewhere(source, chat, home_tenant):
     return None
 
 
+def _refused_in_this_run(state, failure_reason, evidence_history) -> bool:
+    """Microsoft refused this chat's messages (403, e.g. "The chat is no longer accessible") earlier in
+    this snapshot's run: later turns settle it without reading it again (Azure rehearsal 2026-12-04: re-read
+    every turn, 2 paced requests plus waits each). It stays failed, so the snapshot is PARTIAL and names it,
+    and the next backup reads it again. 401, 429 and 5xx are not permanent and are retried."""
+    return state == "FAILED" and any(
+        error.get("phase") == "message_enumeration" and error.get("status_code") == 403
+        for entry in evidence_history or [] if isinstance(entry, dict)
+        for error in entry.get("capture_errors") or [] if isinstance(error, dict))
+
+
 def _delta_enabled() -> bool:
     return os.getenv("CHAT_DELTA_BULK_LINK", "true").strip().lower() not in ("0", "false", "no", "off")
 
@@ -704,10 +715,14 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     previous = await _published_chat(session, scope)
                     # A suspended capture goes straight to its resume: every fast path begins a capture of
                     # its own (dropping the kept rows) and may then reject, restarting the read at page 1.
-                    resuming = resume_enabled() and tuple((await session.execute(select(
-                        ChatCaptureAttempt.state, ChatCaptureAttempt.failure_reason).where(
+                    latest = (await session.execute(select(ChatCaptureAttempt.state, ChatCaptureAttempt.failure_reason,
+                        ChatCaptureAttempt.evidence_history).where(
                         ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == cid)
-                        .order_by(ChatCaptureAttempt.generation.desc()).limit(1))).first() or ()) == ("SUPERSEDED", RESUMABLE)
+                        .order_by(ChatCaptureAttempt.generation.desc()).limit(1))).first()
+                    resuming = resume_enabled() and latest is not None and tuple(latest[:2]) == ("SUPERSEDED", RESUMABLE)
+                if previous is None and latest is not None and _refused_in_this_run(*latest):
+                    now = datetime.now(timezone.utc)
+                    previous = CaptureResult("failed", None, False, 0, 0, 0, now, now, latest.failure_reason)
                 fast = not full_backup and not resuming
                 if previous is None:
                     previous = await _refused_elsewhere(source, chats[cid], getattr(source, "home_tenant_id", None))

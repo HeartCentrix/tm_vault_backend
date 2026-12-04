@@ -816,8 +816,6 @@ async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None)
         raise ChatCatalogueIntegrityError("staged inventory scope differs")
     clock = time.monotonic()
     staged = await _staged(session, inventory, scope)
-    logger.info("chat_publish_validated attempt_id=%s chat=%s items=%s seconds=%.1f",
-                attempt.id, scope.chat_id, staged.item_count, time.monotonic() - clock)
     source_hash, representation_hash = staged.source_hash, staged.representation_hash
     now = await session.scalar(select(func.clock_timestamp()))
     if copy_evidence is not None:
@@ -840,6 +838,10 @@ async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None)
     started = evidence.started_at if evidence else attempt.created_at
     finished = evidence.finished_at if evidence else now
     reason = None if complete else attempt.failure_reason or "source coverage, reconciliation or durable content is incomplete"
+    # Logged once decided: a refused chat's FAILED publish read like a save (Azure rehearsal 2026-12-04).
+    logger.info("chat_publish_validated attempt_id=%s chat=%s items=%s seconds=%.1f outcome=%s reason=%s",
+                attempt.id, scope.chat_id, staged.item_count, time.monotonic() - clock,
+                "published" if complete else "partial" if staged.item_count else "failed", reason)
     if not complete and not staged.item_count:
         attempt.state, attempt.failure_reason = "FAILED", reason
         await session.flush()
