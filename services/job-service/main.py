@@ -906,6 +906,7 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
         snapshotsFailed=(roll or {}).get("snapshots_failed"),
         snapshotsInProgress=(roll or {}).get("snapshots_in_progress"),
         copy_work=copy_work,
+        unavailableAttachmentCount=(job.result or {}).get("unavailable_attachment_count", 0),
     )
 
 

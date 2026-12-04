@@ -1001,6 +1001,7 @@ def _job_activity_row(job, resource_name, issue=""):
         "details": _compute_details(job, issue),
         "data_backed_up": cached.get("data_backed_up", job.bytes_processed or 0),
         "total_data": cached.get("total_data") or (job.result.get("total_bytes", 0) if job.result else 0),
+        "unavailable_attachment_count": (job.result or {}).get("unavailable_attachment_count", 0),
     }
 
 

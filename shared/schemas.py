@@ -281,6 +281,8 @@ class JobResponse(BaseModel):
     snapshotsFailed: Optional[int] = None
     snapshotsInProgress: Optional[int] = None
     copy_work: Optional[Dict[str, Any]] = None
+    # Export/restore: attachments never captured at backup time, written as placeholders.
+    unavailableAttachmentCount: Optional[int] = None
 
 
 class JobListResponse(BaseModel):

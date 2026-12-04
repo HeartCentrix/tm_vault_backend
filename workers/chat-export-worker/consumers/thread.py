@@ -383,7 +383,8 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> N
             job_id, "complete",
             {"url": download_url,
              "sizeBytes": artifact_route.get("size_bytes", summary["total_bytes"]),
-             "sha256": summary["sha256"]},
+             "sha256": summary["sha256"],
+             "unavailableAttachmentCount": summary.get("unavailable_attachment_count", 0)},
         )
     except Exception:
         # The job IS completed and the row already says so. Letting a Redis
