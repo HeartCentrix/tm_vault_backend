@@ -663,6 +663,12 @@ class Settings:
         self.CHAT_CATALOGUE_WRITER_ENABLED = os.getenv(
             "CHAT_CATALOGUE_WRITER_ENABLED", "true",
         ).lower() in ("true", "1", "yes")
+        # A chat attachment whose exact driveItem version (eTag/cTag, size, quickXorHash) the
+        # OneDrive backup already holds is linked to that object without downloading it
+        # (shared.chat_capture_storage.backed_up_onedrive_version). Any doubt downloads as before.
+        self.CHAT_ATTACHMENT_SKIP_DOWNLOAD_ENABLED = os.getenv(
+            "CHAT_ATTACHMENT_SKIP_DOWNLOAD_ENABLED", "true",
+        ).lower() in ("true", "1", "yes")
         # Whale-user chat backups (a single user with hundreds of chats
         # across many teams + 1:1s) partition by chat-id batches so
         # multiple backup_worker replicas drain the same user's chats in

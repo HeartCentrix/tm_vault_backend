@@ -8,9 +8,10 @@ import inspect
 import logging
 import os
 import time
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from sqlalchemy import exists, func, or_, select, text
+from sqlalchemy import JSON, exists, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.chat_catalogue import ChatCatalogueConflict, renew_capture
@@ -84,6 +85,60 @@ def _onedrive_holder(scope, sha256, size):
                SnapshotItem.is_deleted.is_not(True),
                Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]),
                Snapshot.extra_data["cancelled_at"].as_string().is_(None)))
+
+
+# Newest row-owning restore points of the attachment's drive checked for its version. Literal
+# predicate: the planner proves ix_snapshots_resource_full (0034) from it. No snapshot_items index
+# is needed: the item is read by uq_snapshot_items_snap_ext_type (snapshot_id, external_id, item_type).
+_BACKED_UP_RESTORE_POINTS = 3
+_BACKED_UP_ROWS = text("""
+    SELECT si.content_checksum, si.content_size, si.blob_path, si.metadata AS extra_data
+    FROM (SELECT s.id FROM snapshots s JOIN resources r ON r.id = s.resource_id
+          WHERE r.tenant_id = :tenant AND r.type IN ('ONEDRIVE', 'USER_ONEDRIVE')
+            AND r.metadata ->> 'drive_id' = :drive
+            AND s.status IN ('COMPLETED','PARTIAL') AND s.reuse_of_snapshot_id IS NULL
+            AND s.reuse_chain_root_id IS NULL
+          ORDER BY s.created_at DESC LIMIT :points) s
+    JOIN snapshot_items si ON si.snapshot_id = s.id AND si.external_id = :item AND si.item_type = 'ONEDRIVE_FILE'
+    WHERE si.tenant_id = :tenant AND si.backend_id = :backend AND si.blob_path IS NOT NULL
+      AND si.is_deleted IS NOT TRUE AND si.content_checksum IS NOT NULL""").columns(extra_data=JSON)
+
+
+async def _backed_up_onedrive_rows(session_factory, scope, drive_id, item_id):
+    async def find(session):
+        return (await session.execute(_BACKED_UP_ROWS, {"tenant": scope.tenant_id, "drive": drive_id,
+            "item": item_id, "backend": scope.backend_id, "points": _BACKED_UP_RESTORE_POINTS})).all()
+    return await run_catalogue_transaction(session_factory, find)
+
+
+def _quick_xor(item):
+    hashes = ((item.get("file") or {}).get("hashes") or {}) if isinstance(item, dict) else {}
+    return hashes.get("quickXorHash") if isinstance(hashes, dict) else None
+
+
+async def backed_up_onedrive_version(*, scope, drive_item, session_factory):
+    """(sha256, size) of this attachment's driveItem version as the OneDrive backup stored it,
+    or None (then download as before). The version must be the one the backup worker proved
+    before and after streaming (onedrive_download_source, file_receipt_matches: same id,
+    drive, size, eTag, else cTag) and the quickXorHash must be present and equal on both.
+    Only the drive's newest row-owning restore points are checked; any error is a miss."""
+    from shared.backup_checkpoint import file_receipt_matches
+    drive_id = (drive_item.get("parentReference") or {}).get("driveId")
+    item_id, quick_xor = drive_item.get("id"), _quick_xor(drive_item)
+    if not drive_id or not item_id or not quick_xor:
+        return None
+    try:
+        rows = await _backed_up_onedrive_rows(session_factory, scope, drive_id, item_id)
+    except Exception as exc:
+        logging.getLogger(__name__).info("chat_onedrive_version_lookup_failed error=%s", type(exc).__name__)
+        return None
+    for row in rows:
+        source = (row.extra_data or {}).get("onedrive_download_source")
+        if (isinstance(source, dict) and _quick_xor(source) == quick_xor
+                and file_receipt_matches(source=source, current=drive_item, drive_id=drive_id,
+                                         blob_path=row.blob_path, content_size=row.content_size)):
+            return SimpleNamespace(sha256=row.content_checksum, size=int(row.content_size))
+    return None
 
 
 async def _catalogue_write_key_id(tenant_id):

@@ -31,7 +31,7 @@ from shared.chat_catalogue_identity import (
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
 from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
-from shared.chat_capture_storage import (link_onedrive_content, require_catalogue_write_encryption,
+from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
     same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
 from shared.db_retry import run_catalogue_transaction
@@ -516,6 +516,38 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         if defer:
             deferred.append(retained)
         return report(retained)
+
+    async def reused(spooled):
+        """These bytes already stored (retained, or a OneDrive file linked), staged; else None."""
+        retained = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage,
+            item_type=item_type, graph_id=graph_id, parent_id=parent_id, payload=payload,
+            source=source, checksum=spooled.sha256, size=spooled.size, stage=stage and not defer)
+        mark("retained_checksum")
+        if retained is not None:
+            if defer:
+                deferred.append(retained)
+            return report(retained)
+        if not stage:
+            return None
+        # Bytes already stored as a OneDrive file of this tenant are linked, not copied.
+        content = await link_onedrive_content(scope=scope, lease=keeper.lease,
+            spooled=spooled, storage=storage, session_factory=factory, **source)
+        mark("onedrive_link")
+        if content is None:
+            return None
+        item = CapturedChatItem(item_type, graph_id, parent_id, payload, content)
+        await _stage(factory, keeper, [item])
+        mark("stage")
+        return report(item)
+
+    from shared.config import settings
+    if file and stage and settings.CHAT_ATTACHMENT_SKIP_DOWNLOAD_ENABLED:
+        # The OneDrive backup holds this exact driveItem version: link it without downloading.
+        # Any doubt (no row, other version, no hash, lookup error, link refused) downloads.
+        backed_up = await backed_up_onedrive_version(scope=scope, drive_item=raw, session_factory=factory)
+        mark("onedrive_version_lookup")
+        if backed_up is not None and (item := await reused(backed_up)) is not None:
+            return item
     opened = source_client.open_file(raw) if file else source_client.open_hosted(scope.chat_id, parent_id, graph_id)
     async with AsyncExitStack() as spools:
         async with opened as (chunks, expected_size, content_type):
@@ -530,23 +562,12 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
             if _file_source(refreshed) != source:
                 raise ChatSourceMovement("required file changed during download")
             mark("refresh")
-        retained = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage,
-            item_type=item_type, graph_id=graph_id, parent_id=parent_id, payload=payload,
-            source=source, checksum=spooled.sha256, size=spooled.size, stage=stage and not defer)
-        mark("retained_checksum")
-        if retained is not None:
-            if defer:
-                deferred.append(retained)
-            return report(retained)
+        if (item := await reused(spooled)) is not None:
+            return item
         if stage:
-            # Bytes already stored as a OneDrive file of this tenant are linked, not copied.
-            content = await link_onedrive_content(scope=scope, lease=keeper.lease,
+            content = await upload_capture_content(scope=scope, lease=keeper.lease,
                 spooled=spooled, storage=storage, session_factory=factory, **source)
-            mark("onedrive_link")
-            if content is None:
-                content = await upload_capture_content(scope=scope, lease=keeper.lease,
-                    spooled=spooled, storage=storage, session_factory=factory, **source)
-                mark("upload")
+            mark("upload")
         else:
             # Reconciliation hashes semantic bytes; this location is never
             # persisted, uploaded or used for reads.
