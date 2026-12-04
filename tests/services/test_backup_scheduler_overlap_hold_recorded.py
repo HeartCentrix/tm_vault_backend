@@ -292,6 +292,20 @@ async def test_held_resources_are_not_dropped_forever(wired):
     )
 
 
+async def test_resources_busy_under_a_manual_backup_are_held_without_a_scheduled_cycle(wired):
+    """Azure 32-user rehearsal: no scheduled cycle of the policy was in flight, so the hold was
+    never consulted and the tick re-dispatched 50 resources already running under a manual full
+    backup; the worker guard then zeroed the manual run's own chat snapshot (5,707 items)."""
+    users = [_resource("ENTRA_USER") for _ in range(3)]
+    chats = [_resource("USER_CHATS") for _ in range(2)]
+    session = await wired(resources=users + chats, inflight_ids={r.id for r in chats},
+                          inflight_jobs=0)
+    dispatched = {str(rid) for j in session.added for rid in j.batch_resource_ids}
+    assert dispatched == {str(r.id) for r in users}
+    for spec in _specs(session):
+        assert sorted(spec["overlap_held_resource_ids"]) == sorted(str(r.id) for r in chats)
+
+
 @pytest.mark.parametrize("flag,rtype", [
     ("backup_exchange_archive", "USER_ARCHIVE"),
     ("backup_teams_chats", "USER_CHATS"),

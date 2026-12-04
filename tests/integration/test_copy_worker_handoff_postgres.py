@@ -599,3 +599,35 @@ async def test_union_seal_failing_after_registration_fails_its_drain_and_settles
         assert snapshot.extra_data["mail_carry_forward_failed"] is True
         assert snapshot.extra_data["mail_carry_forward_pending"] is False
         assert not await copy_workflow.has_pending_copy(session, snapshot_id=scope.snapshot_id)
+
+
+async def test_resumed_turn_never_skips_the_snapshot_it_owns(store, monkeypatch, bw):
+    """Azure 32-user rehearsal: a scheduled batch re-dispatched a chat resource mid manual full.
+    When the manual job's turn resumed, the cross-job guard saw the scheduler's live snapshot and
+    marked the manual job's OWN IN_PROGRESS snapshot SKIPPED with item_count=0 (5,707 items)."""
+    monkeypatch.setenv("PROVIDER_WORK_ENABLED", "false")
+    scope, _ = await prepare(store, monkeypatch, bw)
+    other = await store.new_scope()
+    async with store.factory.begin() as session:
+        own = await session.get(models.Snapshot, scope.snapshot_id)
+        own.started_at = datetime.utcnow() - timedelta(hours=1)  # lapsed earlier turn
+        own.item_count = 5707
+        job_id = own.job_id
+        intruder = await session.get(models.Snapshot, other.snapshot_id)
+        intruder.lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+    calls = []
+
+    async def handler(graph_client, resource, snapshot, tenant, message):
+        calls.append(snapshot.id)
+        raise LookupError("capture ran")
+
+    worker = failing_capture_worker(bw, [])
+    worker._backup_user_content_single = handler
+    with pytest.raises(LookupError):
+        await worker._process_single_backup(
+            job_id, {"jobId": str(job_id), "resourceId": str(store.resource)}, str(store.resource))
+    assert calls == [scope.snapshot_id]
+    async with store.factory() as session:
+        own = await session.get(models.Snapshot, scope.snapshot_id)
+        assert own.status != models.SnapshotStatus.SKIPPED
+        assert not (own.extra_data or {}).get("skipped_concurrent")

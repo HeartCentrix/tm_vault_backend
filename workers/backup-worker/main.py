@@ -6838,7 +6838,19 @@ class BackupWorker:
             # here and below create + immediately COMPLETED-mark a
             # skipped_concurrent snapshot.
             other_active = None
-            if os.getenv("BACKUP_SKIP_CONCURRENT_JOBS", "true").lower() in ("1", "true", "yes"):
+            # Never for a job that already owns an IN_PROGRESS snapshot here: create_snapshot
+            # would hand back that same row and the guard would zero its captured work (Azure
+            # 32-user rehearsal: a resumed manual chat turn SKIPPED its own 5,707-item snapshot
+            # because a scheduled batch had re-dispatched the resource). The owner continues.
+            owns_live_snapshot = (await session.execute(
+                select(Snapshot.id).where(
+                    Snapshot.job_id == job_id,
+                    Snapshot.resource_id == resource.id,
+                    Snapshot.status == SnapshotStatus.IN_PROGRESS,
+                ).limit(1)
+            )).first() is not None
+            if not owns_live_snapshot and os.getenv(
+                    "BACKUP_SKIP_CONCURRENT_JOBS", "true").lower() in ("1", "true", "yes"):
                 other_active = (await session.execute(
                     select(Snapshot.id, Snapshot.job_id, Snapshot.started_at).where(
                         Snapshot.resource_id == resource.id,

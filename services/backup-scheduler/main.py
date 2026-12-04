@@ -2626,14 +2626,13 @@ async def _dispatch_policy_backups_impl(
             )
         ).one()
         now_utc = datetime.utcnow()
+        guard_enabled = respect_overlap_guard and dispatch_policy.overlap_guard_enabled()
         overlap_action = dispatch_policy.decide_overlap_action(
             inflight_jobs=int(inflight_jobs or 0),
             oldest_created_at=inflight_oldest,
             now=now_utc,
             stale_after_hours=stale_after_hours,
-            guard_enabled=(
-                respect_overlap_guard and dispatch_policy.overlap_guard_enabled()
-            ),
+            guard_enabled=guard_enabled,
         )
         # SKIP is now a per-RESOURCE hold rather than a whole-policy stop —
         # see dispatch_policy.partition_overlap_holds. One over-cadence
@@ -2643,7 +2642,11 @@ async def _dispatch_policy_backups_impl(
         # actually busy, so the hold is applied after the flag filter below
         # (still before the Power BI Graph prefilter, so a fully-held tick
         # costs no Graph calls).
-        overlap_hold = overlap_action == dispatch_policy.SKIP
+        # The per-resource hold also applies with no scheduled cycle of this policy in
+        # flight: a resource busy under a manual / other-origin job must not get a second
+        # backup (Azure 32-user rehearsal: 50 resources re-dispatched mid manual full).
+        # OVERRIDE still dispatches everything so a wedge can't stop all backups.
+        overlap_hold = guard_enabled and overlap_action != dispatch_policy.OVERRIDE
         if overlap_action != dispatch_policy.DISPATCH:
             details = dispatch_policy.overlap_audit_details(
                 policy, action=overlap_action,
