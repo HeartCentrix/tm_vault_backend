@@ -1427,6 +1427,106 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     return result
 
 
+_HOSTED_ID = re.compile(r"/hostedContents/([^/\"'<>\s\\]+)/\$value")
+# Before Teams existed: a sweep from here holds the chat's whole history.
+_EXPORT_EPOCH = datetime(2016, 1, 1, tzinfo=timezone.utc)
+
+
+def export_fallback_enabled():
+    return os.getenv("CHAT_EXPORT_FALLBACK_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def export_records(rows, after):
+    """A chat's export rows as a full read would list them: one per message (the newest
+    lastModifiedDateTime wins), newest created first; with ``after``, only those modified after it."""
+    from shared.chat_catalogue_entry import _graph_time
+    newest = {}
+    for row in rows:
+        modified = _graph_time(row.get("lastModifiedDateTime"))
+        if modified is None or (after is not None and modified <= after):
+            continue
+        if row["id"] not in newest or modified >= newest[row["id"]][0]:
+            newest[row["id"]] = (modified, row)
+    return sorted((row for _, row in newest.values()), key=lambda row: row.get("createdDateTime") or "", reverse=True)
+
+
+class _ExportMessages(_FeedMessages):
+    """A refused chat's export rows. Its inline images (hostedContents) answer 403 like its messages: the ids
+    a message names are kept as source-unavailable children, not a failed chat."""
+
+    async def iter_hosted_contents(self, chat_id, message_id):
+        try:
+            listed = [item async for item in self._source.iter_hosted_contents(chat_id, message_id)]
+        except ChatGraphError as exc:
+            if exc.status_code != 403:
+                raise
+            message = next((m for m in self._messages if m.get("id") == message_id), {})
+            listed = [{"id": hcid} for hcid in dict.fromkeys(_HOSTED_ID.findall(json.dumps(message)))]
+        for item in listed:
+            yield item
+
+    @asynccontextmanager
+    async def open_hosted(self, chat_id, message_id, hcid):
+        try:
+            async with self._source.open_hosted(chat_id, message_id, hcid) as opened:
+                yield opened
+        except ChatGraphError as exc:
+            if exc.status_code == 403:
+                exc.code = EXTERNAL_TENANT_FILE   # content of a conversation Microsoft refuses us: unavailable
+            raise
+
+
+async def capture_from_export(*, scopes, source, session_factory, storage, folders, filters) -> dict:
+    """{chat id: result} for chats whose direct read Microsoft refused (403), from ONE sweep of the principal's
+    Teams export (getAllMessages, shared by all of them). A chat this member captured COMPLETE before takes
+    only the rows modified since that read (less CHAT_INCREMENTAL_OVERLAP_MIN) in place of those messages and
+    keeps every other one: the export keeps deleted messages ~21 days, so absence is never deletion. Without
+    a prior capture the whole history is swept. A chat without rows is left out (it stays failed)."""
+    from shared.config import settings
+    version = settings.CHAT_OBSERVATION_HASH_VERSION
+    overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
+    priors = {}
+    for cid, scope in scopes.items():
+        found = await run_catalogue_transaction(session_factory,
+            lambda session, scope=scope: _own_complete_capture(session, scope, version))
+        observed = _observed_times(found[0])[0] if found else None
+        priors[cid] = (found, observed - overlap if observed else None)
+    # ponytail: one chat with no prior capture sweeps the user's whole export (pages grow with history);
+    # a chat whose sweep stays empty is retried each run unless the delta path skips it (export_fallback_empty).
+    until = datetime.now(timezone.utc)
+    since = min(after or _EXPORT_EPOCH for _, after in priors.values())
+    rows = await source.export_messages(since, until, set(scopes))
+    results = {}
+    for cid, scope in scopes.items():
+        (found, after), (exclude, filter_hash) = priors[cid], filters[cid]
+        records = export_records(rows.get(cid) or (), after)
+        provenance = {"source": "export_fallback", "export_rows": len(records),
+                      "source_observed_at": until.isoformat(), "full_observed_at": until.isoformat()}
+        history = [*([{"source_filter_sha256": filter_hash}] if filter_hash is not None else []), provenance]
+        if found and not records:
+            attempt, inventory = found
+            result = await _link_unchanged(scope=scope, session_factory=session_factory, folder_path=folders[cid],
+                inventory_id=inventory.id, source_snapshot_id=attempt.snapshot_id, source_evidence=attempt.evidence,
+                history=history) or await _publish_copy(scope=scope, session_factory=session_factory,
+                inventory_id=inventory.id, folder_path=folders[cid], exclude_message=exclude,
+                scope_filter_hash=filter_hash, label="chat_export_fallback_reused", provenance=provenance)
+        elif records:
+            result, reason, _ = await _rebuild(scope=scope, source=_ExportMessages(source, records), storage=storage,
+                session_factory=session_factory, version=version, attempt=found[0] if found else None,
+                inventory=found[1] if found else None, prior=(), records=records, removed=set(),
+                provenance=provenance, folder_path=folders[cid], exclude_message=exclude,
+                scope_filter_hash=filter_hash, label="chat_export_fallback")
+            if result is None:
+                logger.warning("chat_export_fallback_failed chat=%s reason=%s", cid, reason)
+        else:
+            result = None
+        logger.info("chat_export_fallback chat=%s rows=%s prior=%s outcome=%s", cid, len(records),
+                    bool(found), result.outcome if result else None)
+        if result is not None:
+            results[cid] = result
+    return results
+
+
 def _sliceable(source):
     return int(os.getenv("CHAT_RECONCILE_SLICE_PAGES", "100")) > 0 and hasattr(source, "message_slice")
 
@@ -1496,7 +1596,8 @@ async def _rebuild(*, scope, source, storage, session_factory, version, attempt,
                                                  source_snapshot_id=attempt.snapshot_id, excluded_groups=sorted(replaced))
         # ponytail: copies all S unchanged rows per changed run (storage grows with runs x chat size under
         # 10-year retention); the ceiling is delta inventories (parent pointer + tombstones), open scale item.
-        reused = await run_catalogue_transaction(session_factory, bulk)
+        # No ``attempt``: ``records`` are the whole chat (capture_from_export without a prior capture).
+        reused = 0 if attempt is None else await run_catalogue_transaction(session_factory, bulk)
         if reused is None:
             keeper.check()
             reused = await _stage_copy(session_factory, keeper, inventory.id, replaced)
