@@ -631,7 +631,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     # Yielding costs a re-claim and a full chat re-list; keep a fresh turn
     # productive for at least this long after its listing before fair checkpoints apply.
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
-    errors, completed, planned, selected, external = [], 0, 0, set(), []
+    errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], []
     laps, lap_at, processed = {}, [turn_started], 0
     def lap(name):
         now = time.monotonic()
@@ -851,6 +851,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         external.append(cid)
                     else:
                         errors.append(result.failure_reason or "chat capture has incomplete coverage")
+                        incomplete.append(cid)
                     settled.add(cid)
                 keys = [cid for cid in keys if cid not in settled]
                 if settled:
@@ -906,6 +907,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                                     raise ChatCatalogueWorkLeaseMoved("another live capture owns this chat; deferring finalization")
                     if isinstance(result, BaseException):
                         errors.append(f"chat capture did not complete ({type(result).__name__})")
+                        incomplete.append(cid)
                     elif result.outcome == "complete":
                         completed += 1
                     elif _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result):
@@ -913,6 +915,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         external.append(cid)
                     else:
                         errors.append(result.failure_reason or "chat capture has incomplete coverage")
+                        incomplete.append(cid)
                     processed += 1
                     if (not yield_requested and cid not in published and time.monotonic() - turn_started >= min_turn_s
                             and await other_provider_work_waiting()):
@@ -985,6 +988,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         unavailable = await source_unavailable_items(session, snapshot_id)
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
+            # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
+            # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
+            "incomplete_chats": sorted(set(incomplete)),
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}
