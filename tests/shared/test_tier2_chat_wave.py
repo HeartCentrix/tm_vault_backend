@@ -57,19 +57,19 @@ async def test_non_chat_children_dispatched_before_chat_paging_completes(monkeyp
 
     async def discover(uid, workloads, prior):
         out = await ensure_tier2_children(_FakeDB(), user, graph, commit=False, workloads=workloads)
-        return out, str(uid), "BACKUP_ENQUEUED" if out else "NO_CONTENT"
+        return out, str(uid), "BACKUP_ENQUEUED" if out or (prior and prior[0]) else "NO_CONTENT"
 
     async def dispatch(children):
         dispatched.append(children)
         first_dispatch.set()
 
     task = asyncio.create_task(run_tier2_waves(
-        [user.id], concurrency=4, discover=discover, dispatch=dispatch))
+        [user.id], concurrency=4, discover=discover, dispatch=dispatch, flush_s=0.05))
     await asyncio.wait_for(first_dispatch.wait(), 2)
 
     assert not task.done(), "chat paging is still blocked"
     assert {c.type for c in dispatched[0]} == NON_CHAT
-    assert chat_calls, "chat listing runs after the first wave"
+    assert chat_calls, "chat listing runs alongside the other workloads"
 
     chat_gate.set()
     results = await asyncio.wait_for(task, 2)
@@ -79,53 +79,46 @@ async def test_non_chat_children_dispatched_before_chat_paging_completes(monkeyp
     assert len(chat_calls) == 1
     assert chats.extra_data["chat_count"] is None
     assert chats.extra_data["chat_ids"] == ["c1", "c2"]
-    assert results == [(dispatched[1], str(user.id), "BACKUP_ENQUEUED")]
+    [(live, uid, outcome)] = results
+    assert {c.id for c in live} == {c.id for c in dispatched[0] + dispatched[1]}
+    assert (uid, outcome) == (str(user.id), "BACKUP_ENQUEUED")
 
 
 @pytest.mark.asyncio
-async def test_failed_first_wave_skips_chat_wave_and_failed_chat_wave_keeps_first_dispatch():
+async def test_pairs_independent_failure_forced_into_single_outcome_write():
     calls, dispatched = [], []
 
     async def discover(uid, workloads, prior):
-        calls.append((uid, workloads))
-        if uid == "bad-first" or (uid == "bad-chats" and "chats" in workloads):
+        calls.append((uid, workloads, prior))
+        if prior is not None:
+            return [], uid, prior[2] or ("BACKUP_ENQUEUED" if prior[0] else "NO_CONTENT")
+        if uid == "bad" and workloads == ("mail",):
             return [], uid, "DISCOVERY_FAILED"
         if uid == "not-a-user":
             return [], None, None
-        return [f"{uid}:{w}" for w in workloads if w in ("mail", "chats")], uid, "BACKUP_ENQUEUED"
+        live = [f"{uid}:{w}" for w in workloads if w in ("mail", "chats")]
+        return live, uid, "BACKUP_ENQUEUED" if live else "NO_CONTENT"
 
     async def dispatch(ids):
         dispatched.append(ids)
 
-    results = await run_tier2_waves(["ok", "bad-first", "bad-chats", "not-a-user"],
+    results = await run_tier2_waves(["ok", "bad", "not-a-user"],
                                     concurrency=2, discover=discover, dispatch=dispatch)
 
-    assert dispatched == [["ok:mail", "bad-chats:mail"], ["ok:chats"]]
-    chat_wave = [u for u, w in calls if "chats" in w]
-    assert chat_wave == ["ok", "bad-chats"], "failed/skipped users never reach the chat wave"
+    # One streamed dispatch; bad's mail failure doesn't hold back its chats.
+    assert dispatched == [["ok:mail", "ok:chats", "bad:chats"]] or \
+        sorted(dispatched[0]) == ["bad:chats", "ok:chats", "ok:mail"]
+    # Probes never get a prior (no batch-state write); one outcome call per
+    # ENTRA_USER, failure forced through prior[2].
+    finals = [(u, p) for u, w, p in calls if w == ()]
+    assert finals == [("ok", (["ok:mail", "ok:chats"], "ok", None)),
+                      ("bad", (["bad:chats"], "bad", "DISCOVERY_FAILED"))]
+    assert all(p is None for _, w, p in calls if w != ())
     assert results == [
-        (["ok:chats"], "ok", "BACKUP_ENQUEUED"),
-        ([], "bad-first", "DISCOVERY_FAILED"),
-        ([], "bad-chats", "DISCOVERY_FAILED"),
+        (["ok:mail", "ok:chats"], "ok", "BACKUP_ENQUEUED"),
+        (["bad:chats"], "bad", "DISCOVERY_FAILED"),
         ([], None, None),
     ]
-
-
-@pytest.mark.asyncio
-async def test_chat_wave_sees_first_wave_result():
-    priors = {}
-
-    async def discover(uid, workloads, prior):
-        if "chats" in workloads:
-            priors[uid] = prior
-            return [], uid, "NO_CONTENT"
-        return ["m"], uid, "BACKUP_ENQUEUED"
-
-    async def dispatch(ids):
-        pass
-
-    await run_tier2_waves(["u"], concurrency=1, discover=discover, dispatch=dispatch)
-    assert priors == {"u": (["m"], "u", "BACKUP_ENQUEUED")}
 
 
 @pytest.mark.asyncio

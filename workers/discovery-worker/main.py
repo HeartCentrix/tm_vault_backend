@@ -1719,11 +1719,12 @@ async def _consume_tier2_discovery():
                 # closes the 2026-05-15 race where the batch
                 # could pin IN_PROGRESS forever on users whose
                 # discovery never completed.
-                # Called twice per user by run_tier2_waves: the first wave
-                # (`prior` None) persists + returns mail/OneDrive/... for an
-                # early dispatch; the chat wave (`prior` = first result) writes
-                # the batch outcome, so the batch stays WAITING_DISCOVERY until
-                # the chat child is persisted too.
+                # Called by run_tier2_waves once per (user, workload) with
+                # `prior` None (persist + return children for the streamed
+                # dispatch, no batch-state write), then once per user with
+                # workloads () and `prior` = all its children (+ forced
+                # DISCOVERY_FAILED) to write the batch outcome — so the batch
+                # stays WAITING_DISCOVERY until every probe has resolved.
                 async def _discover_one_user(
                     uid: UUID, workloads: tuple, prior: tuple | None,
                 ) -> tuple[list[str], str | None, str | None]:
@@ -1741,14 +1742,19 @@ async def _consume_tier2_discovery():
                         graph = GraphClient(client_id, client_secret, ext_tenant_id)
                         with graph_priority(queue_priority):
                             try:
-                                children = await ensure_tier2_children(db, user, graph, commit=False, workloads=workloads)
+                                # workloads=() is run_tier2_waves' final
+                                # outcome-only call: no probes, no writes.
+                                children = (
+                                    await ensure_tier2_children(db, user, graph, commit=False, workloads=workloads)
+                                    if workloads else []
+                                )
                             except Exception as gex:
                                 logger.exception("[tier2-discovery] discovery failed for user %s: %s", uid, gex)
                                 try:
                                     await db.rollback()
                                 except Exception:
                                     pass
-                                if forward_batch_id:
+                                if forward_batch_id and prior is not None:
                                     await db.execute(text("""
                                         UPDATE batch_pending_users
                                            SET state = :st, updated_at = NOW()
@@ -1772,7 +1778,9 @@ async def _consume_tier2_discovery():
                         # BACKUP_ENQUEUED (the thenBackup chain below
                         # actually posts to /backups/trigger-bulk).
                         outcome = (
-                            "BACKUP_ENQUEUED"
+                            "DISCOVERY_FAILED"
+                            if prior and prior[2] == "DISCOVERY_FAILED"
+                            else "BACKUP_ENQUEUED"
                             if live_children or (prior and prior[0])
                             else "NO_CONTENT"
                         )

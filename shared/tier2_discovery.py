@@ -89,11 +89,11 @@ async def run_bounded_user_tasks(
     return await asyncio.gather(*(_run_one(user_id) for user_id in user_ids))
 
 
-# Chat listing pages /users/{id}/chats 50 at a time (a 6,205-chat user is ~125
-# serial calls), so it runs as a second wave: every user's other workloads are
-# persisted and handed to backup first, chats follow with the same final row.
+# Every (user, workload) probe runs independently (see run_tier2_waves): a
+# slow/503ing endpoint for one user's workload delays nothing else.
 TIER2_FIRST_WAVE = ("mail", "onedrive", "contacts", "calendar", "archive")
 TIER2_CHAT_WAVE = ("chats",)
+TIER2_WORKLOADS = TIER2_FIRST_WAVE + TIER2_CHAT_WAVE
 
 
 async def run_tier2_waves(
@@ -102,36 +102,67 @@ async def run_tier2_waves(
     concurrency: int,
     discover: Callable[[_T, tuple, Optional[tuple]], Awaitable[tuple]],
     dispatch: Callable[[list], Awaitable[None]],
+    flush_s: float = 5.0,
 ) -> List[tuple]:
-    """Discover a message's users in two waves, dispatching after each.
+    """Discover every (user, workload) pair independently; stream ready
+    children into one buffer that is dispatched every `flush_s` and at the end.
 
     `discover(uid, workloads, prior)` returns `(live_children, uid_str, outcome)`
-    (`uid_str` None = not an ENTRA_USER); `prior` is the user's first-wave
-    result, None in the first wave. Users skipped or DISCOVERY_FAILED in the
-    first wave never reach the chat wave. Returns each user's final result.
+    (`uid_str` None = not an ENTRA_USER). prior None = persist only; prior set
+    = write the batch outcome (`prior[2]` "DISCOVERY_FAILED" forces failure).
+    Azure 2026-12-04: one user's 503ing /contactFolders held the whole
+    message's chat wave for 15+ min. Now no pair waits on another; one
+    trigger-bulk per flush (not per pair) keeps job rows bounded. Once every
+    pair of a message is resolved, each ENTRA_USER gets one outcome-only call
+    (`workloads=()`, no probes), so the batch stays WAITING_DISCOVERY until
+    all its probes are persisted. Returns each user's final result.
     """
     user_ids = list(user_ids)
-    first = await run_bounded_user_tasks(
-        user_ids, concurrency=concurrency,
-        worker=lambda uid: discover(uid, TIER2_FIRST_WAVE, None),
+    pairs = [(u, w) for u in user_ids for w in TIER2_WORKLOADS]
+    buf: list = []
+
+    async def _one(pair):
+        res = await discover(pair[0], (pair[1],), None)
+        buf.extend(res[0])
+        return res
+
+    async def _flush():
+        if buf:
+            ready = buf[:]
+            del buf[:]
+            await dispatch(ready)
+
+    # Same Graph parallelism as `concurrency` users probing all workloads.
+    probing = asyncio.ensure_future(run_bounded_user_tasks(
+        pairs, concurrency=concurrency * len(TIER2_WORKLOADS), worker=_one))
+    try:
+        while not probing.done():
+            await asyncio.wait({probing}, timeout=flush_s)
+            await _flush()
+    finally:
+        if not probing.done():
+            probing.cancel()
+    per_pair = probing.result()
+
+    n = len(TIER2_WORKLOADS)
+    final: List[tuple] = []
+    todo = []
+    for i, uid in enumerate(user_ids):
+        res = per_pair[i * n:(i + 1) * n]
+        live = [c for r in res for c in r[0]]
+        uid_str = next((r[1] for r in res if r[1] is not None), None)
+        if uid_str is None:
+            final.append((live, None, None))
+            continue
+        failed = any(r[2] == "DISCOVERY_FAILED" for r in res)
+        final.append((live, uid_str, "DISCOVERY_FAILED" if failed else None))
+        todo.append(i)
+    done = await run_bounded_user_tasks(
+        todo, concurrency=concurrency,
+        worker=lambda i: discover(user_ids[i], (), final[i]),
     )
-    ready = [c for live, _, _ in first for c in live]
-    if ready:
-        await dispatch(ready)
-    chat_idx = [
-        i for i, (_, uid_str, outcome) in enumerate(first)
-        if uid_str is not None and outcome != "DISCOVERY_FAILED"
-    ]
-    second = await run_bounded_user_tasks(
-        chat_idx, concurrency=concurrency,
-        worker=lambda i: discover(user_ids[i], TIER2_CHAT_WAVE, first[i]),
-    )
-    ready = [c for live, _, _ in second for c in live]
-    if ready:
-        await dispatch(ready)
-    final = list(first)
-    for i, result in zip(chat_idx, second):
-        final[i] = result
+    for i, (_, uid_str, outcome) in zip(todo, done):
+        final[i] = (final[i][0], uid_str, outcome)
     return final
 
 

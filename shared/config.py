@@ -299,6 +299,9 @@ class Settings:
         self.DISCOVERY_PROGRESS_LOG_EVERY = int(os.getenv("DISCOVERY_PROGRESS_LOG_EVERY", "250"))
         self.DISCOVERY_SCOPE_MAX_CONCURRENCY = int(os.getenv("DISCOVERY_SCOPE_MAX_CONCURRENCY", "1"))
         self.DISCOVERY_GRAPH_PAGE_SIZE = int(os.getenv("DISCOVERY_GRAPH_PAGE_SIZE", "200"))
+        # Safety-net wall-clock cap per Tier-2 discovery probe (incl. _get's own
+        # Retry-After / 5xx retries) so a flaky endpoint can't hold a message.
+        self.DISCOVERY_PROBE_TIMEOUT_S = float(os.getenv("DISCOVERY_PROBE_TIMEOUT_S", "300"))
 
         # ── Exchange Online Archive backup (USER_ARCHIVE, Tier-2) ──
         self.ARCHIVE_BACKUP_ENABLED = os.getenv("ARCHIVE_BACKUP_ENABLED", "true").lower() in ("true", "1", "yes")

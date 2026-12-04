@@ -2689,6 +2689,11 @@ class GraphClient:
         """
         display = user_display_name or user_principal_name or user_external_id
         email = user_principal_name
+        # Per-probe wall-clock cap: _get's hardened retry can ride a 503 /
+        # Retry-After for many minutes, which held a whole Tier-2 message
+        # (and its chat wave) hostage to one user's flaky endpoint.
+        from shared.config import settings as _cfg
+        probe_timeout = float(getattr(_cfg, "DISCOVERY_PROBE_TIMEOUT_S", 300))
 
         # Map of per-category licensing hints surfaced in the UI when
         # Graph returns 403/404/423 (not-licensed / locked / absent).
@@ -2738,6 +2743,33 @@ class GraphClient:
             return "unknown"
 
         async def _safe(name: str, coro_factory):
+            """_safe_attempts under the per-probe deadline; on timeout the
+            probe degrades to the same discovery_pending marker as an
+            exhausted transient."""
+            try:
+                return await asyncio.wait_for(
+                    _safe_attempts(name, coro_factory), probe_timeout)
+            except asyncio.TimeoutError:
+                print(f"[GraphClient] discover_user_content {name} timed out "
+                      f"for {display} after {probe_timeout}s")
+                return _pending(name, f"probe timed out after {probe_timeout}s")
+
+        def _pending(name: str, err) -> Dict[str, Any]:
+            kind, label = _KIND.get(name, ("USER_UNKNOWN", name))
+            return {
+                "external_id": f"{user_external_id}:{name}",
+                "display_name": label,
+                "email": email,
+                "type": kind,
+                "parent_external_id": user_external_id,
+                "metadata": {
+                    "user_id": user_external_id,
+                    "discovery_pending": True,
+                    "last_discovery_error": str(err)[:300],
+                },
+            }
+
+        async def _safe_attempts(name: str, coro_factory):
             """Run a discovery probe with bounded retry on transients.
 
             `coro_factory` is a zero-arg async callable that returns a
@@ -2790,18 +2822,7 @@ class GraphClient:
                 f"[GraphClient] discover_user_content {name} failed for "
                 f"{display} after {len(backoffs)+1} attempts: {last_err}"
             )
-            return {
-                "external_id": f"{user_external_id}:{name}",
-                "display_name": label,
-                "email": email,
-                "type": kind,
-                "parent_external_id": user_external_id,
-                "metadata": {
-                    "user_id": user_external_id,
-                    "discovery_pending": True,
-                    "last_discovery_error": str(last_err)[:300],
-                },
-            }
+            return _pending(name, last_err)
 
         # Mail — folder count + storage estimate.
         async def _mail():
@@ -2852,10 +2873,10 @@ class GraphClient:
         async def _contacts():
             folder_count = 0
             try:
-                folders = await self._get(
+                folders = await asyncio.wait_for(self._get(
                     f"{self.GRAPH_URL}/users/{user_external_id}/contactFolders",
                     params={"$top": "100", "$select": "id,displayName"},
-                )
+                ), probe_timeout)
                 folder_count = len((folders or {}).get("value", []) or [])
             except Exception as e:
                 # Non-fatal — fall through with folder_count=0.
@@ -2938,8 +2959,9 @@ class GraphClient:
 
         async def _archive():
             try:
-                mailbox_id = await archive_graph.get_archive_mailbox_id(
-                    self, user_external_id
+                mailbox_id = await asyncio.wait_for(
+                    archive_graph.get_archive_mailbox_id(self, user_external_id),
+                    probe_timeout,
                 )
             except Exception as e:
                 # settings/exchange 404s for mailbox-less / unlicensed users.
@@ -2992,6 +3014,10 @@ class GraphClient:
                         },
                     }
                 return _marker()
+            if name == "contacts":
+                # Never raises and bounds its own _get: under _safe's equal
+                # deadline it would race into a discovery_pending marker.
+                return factory()
             return _safe(name, factory)
 
         # Pass factories (not awaited coroutines) so _safe can retry
