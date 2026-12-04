@@ -54,15 +54,15 @@ class _Graph:
         return {"value": []}
 
 
-def _run(monkeypatch, owned):
+def _run(monkeypatch, owned, upload_ok=lambda path: True, snapshot=None):
     async def owned_elsewhere(tenant, rtype, ext, snapshot, what):
         return rtype in owned and ext == f"u1:{owned[rtype]}"
 
     async def none(*a, **k):
         return None
 
-    async def upload(*a, **k):
-        return {"success": True}
+    async def upload(container, path, *a, **k):
+        return {"success": True} if upload_ok(path) else {"success": False, "error": "storage down"}
 
     persisted = []
 
@@ -85,13 +85,20 @@ def _run(monkeypatch, owned):
     monkeypatch.setattr(_bw.azure_storage_manager, "get_shard_for_resource", lambda *a: None)
     monkeypatch.setattr(_bw.azure_storage_manager, "get_container_name", lambda *a: "c")
     monkeypatch.setattr(_bw.azure_storage_manager, "build_blob_path", lambda *a: "/".join(a))
+    stamped = {}
+
+    async def stamp(sid, reason):
+        stamped[sid] = reason
+        return True
+
     worker = SimpleNamespace(worker_id="t", get_sla_policy=none, _owned_elsewhere=owned_elsewhere,
-                             update_resource_backup_info=none)
+                             update_resource_backup_info=none, _stamp_snapshot_degraded=stamp)
     resource = SimpleNamespace(id=uuid.uuid4(), external_id="u1", display_name="U",
                                type=SimpleNamespace(value="ENTRA_USER"), extra_data={})
     graph = _Graph()
+    snapshot = snapshot or SimpleNamespace(id=uuid.uuid4(), backend_id=None)
     asyncio.run(_bw.BackupWorker._backup_entra_resource(
-        worker, resource, SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4(), backend_id=None),
+        worker, resource, SimpleNamespace(id=uuid.uuid4()), snapshot,
         graph, uuid.uuid4()))
     return graph.calls, {i.item_type for i in persisted}
 
@@ -106,3 +113,17 @@ def test_without_tier2_owners_entra_user_still_backs_them_up(monkeypatch):
     calls, types = _run(monkeypatch, {})
     assert sorted(calls) == ["calendar", "contacts", "profile"]
     assert types == {"USER_PROFILE", "USER_CONTACT", "CALENDAR_EVENT"}
+
+
+def test_failed_entra_uploads_settle_partial_with_counts(monkeypatch):
+    """Azure 32-user rehearsal: storage was down, every upload failed (78k 'Upload FAILED'), and
+    all 32 ENTRA_USER snapshots settled COMPLETED. Lost items must degrade the snapshot."""
+    snapshot = SimpleNamespace(id=uuid.uuid4(), backend_id=None, extra_data={})
+    _run(monkeypatch, {}, upload_ok=lambda path: "USER_PROFILE" in path, snapshot=snapshot)
+    assert snapshot.extra_data[_bw.SNAPSHOT_DEGRADED_REASON_KEY].startswith("2 of 3 Entra item(s)")
+
+
+def test_entra_snapshot_with_every_upload_failed_fails(monkeypatch):
+    with pytest.raises(RuntimeError, match="3 of 3 Entra item"):
+        _run(monkeypatch, {}, upload_ok=lambda path: False,
+             snapshot=SimpleNamespace(id=uuid.uuid4(), backend_id=None, extra_data={}))

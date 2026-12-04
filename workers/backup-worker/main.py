@@ -25780,12 +25780,23 @@ class BackupWorker:
                 ))
                 item_count += 1
                 bytes_added += len(content_bytes)
-            elif not isinstance(result, Exception):
-                print(f"[{self.worker_id}]   [{item_type}] Upload FAILED: {result.get('error', 'unknown')}")
+            else:
+                _err = result if isinstance(result, Exception) else (result or {}).get("error", "unknown")
+                print(f"[{self.worker_id}]   [{item_type}] Upload FAILED: {_err}")
 
         if db_items:
             async with async_session_factory() as session:
                 await _persist_entra_snapshot_items(session, db_items)
+        # Dropped uploads must not settle COMPLETED (Azure 32-user rehearsal: storage down,
+        # 78k uploads failed, 32 ENTRA_USER snapshots COMPLETED with 0 items).
+        _entra_lost = len(item_metas_entra) - len(db_items)
+        if _entra_lost:
+            _reason = f"{_entra_lost} of {len(item_metas_entra)} Entra item(s) not stored (upload failed)"
+            if not db_items:
+                raise RuntimeError(_reason)
+            snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}),
+                                   SNAPSHOT_DEGRADED_REASON_KEY: _reason}
+            await self._stamp_snapshot_degraded(snapshot.id, _reason)
 
         # Calendar event attachments — for ENTRA_USER backups only. afi captures
         # event attachments the same way it captures email attachments.
