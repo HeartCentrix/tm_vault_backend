@@ -238,5 +238,5 @@ def test_hardened_get_throttle_sleep_is_clamped():
     assert "await asyncio.sleep(_sleep_s)" in blk
     assert "mark_throttled(\n                        self.client_id, int(_sleep_s), status_code=resp.status_code, resource=next_url,\n                    )" in blk
     # the UNCLAMPED sleep must not remain on the throttle branch
-    throttle = blk[blk.find("(429, 502, 503, 504)"): blk.find("resp.status_code == 401")]
+    throttle = blk[blk.find("(429, 502, 503, 504)"): blk.find("_auth_retry_budget(resp)")]
     assert "await asyncio.sleep(action.sleep_seconds)" not in throttle

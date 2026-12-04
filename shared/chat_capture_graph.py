@@ -22,7 +22,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from shared.graph_client import GraphClient
+from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
 
@@ -146,7 +146,7 @@ def effective_capture_scope_hash(base_hash: str, scope_filter_hash: str | None =
         separators=(",", ":")).encode()).hexdigest()
 
 
-_RETRIES = 4            # server errors, transport, 401: short fixed waits
+_RETRIES = 4            # server errors, transport: short fixed waits
 _DOWNLOAD_SLOTS = 16    # content streams per source, below the pool's 20 connections
 _THROTTLE_RETRIES = 8   # 429: backoff budget (Teams answers Retry-After 0 and throttles again)
 
@@ -280,8 +280,13 @@ class StrictChatGraphSource:
                        attempt, delay, wait)
         await asyncio.sleep(wait)
 
+    async def _expired_token_retry(self):
+        self._client._access_token = None  # the next _context() mints a fresh token
+        await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
+
     async def _json(self, url: str, *, params=None) -> dict:
         _target(url, graph=True)
+        auth_retries = 0
         for attempt in range(_THROTTLE_RETRIES + 1):
             token = await self._context()
             client = await self._client._get_shared_http()
@@ -294,8 +299,9 @@ class StrictChatGraphSource:
                 await self._pause(None, attempt)
                 continue
             await self._context()
-            if response.status_code == 401 and attempt < _RETRIES:
-                self._client._access_token = None
+            if auth_retries < _auth_retry_budget(response):
+                auth_retries += 1
+                await self._expired_token_retry()
                 continue
             if response.status_code in (429, 500, 502, 503, 504) and attempt < _retries(response.status_code):
                 await self._pause(response, attempt)
@@ -573,7 +579,7 @@ class StrictChatGraphSource:
             headers["Authorization"] = f"Bearer {token}"
             headers["ConsistencyLevel"] = "eventual"
         redirects = 0
-        attempt = 0
+        attempt = auth_retries = 0
         yielded = False
         while True:
             _target(url, graph=graph)
@@ -591,7 +597,13 @@ class StrictChatGraphSource:
                         _target(url, graph=False)
                         redirects += 1
                         continue
-                    if response.status_code in (429, 500, 502, 503, 504) and attempt < _retries(response.status_code, server_retries):
+                    expired = False
+                    if graph and response.status_code == 401:
+                        await response.aread()  # small error body; aiter_bytes below replays it
+                        expired = auth_retries < _auth_retry_budget(response)
+                    if expired:
+                        retry_response = None
+                    elif response.status_code in (429, 500, 502, 503, 504) and attempt < _retries(response.status_code, server_retries):
                         # Close this response before waiting and retrying.
                         retry_response = response
                     else:
@@ -657,6 +669,10 @@ class StrictChatGraphSource:
                         finally:
                             await iterator.aclose()
                         return
+                if expired:
+                    auth_retries += 1
+                    await self._expired_token_retry()
+                    continue
                 await self._pause(retry_response, attempt)
                 attempt += 1
             except httpx.HTTPError:

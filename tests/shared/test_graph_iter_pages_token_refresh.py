@@ -37,6 +37,9 @@ import pytest
 
 from shared.graph_client import GraphClient, GraphRetryExhaustedError
 
+# Graph's expired-token 401: 2 waited re-mints (any other 401 gets 1).
+EXPIRED = {"error": {"code": "InvalidAuthenticationToken"}}
+
 PAGE1 = {
     "value": [{"id": "i1"}, {"id": "i2"}],
     "@odata.nextLink": "https://graph.microsoft.com/beta/x?$skip=2",
@@ -161,6 +164,7 @@ def _bare_client(script, monkeypatch, policy=None):
     monkeypatch.setattr(
         "shared.multi_app_manager.multi_app_manager.is_app_throttled",
         lambda *a, **k: False)
+    _instant_sleep(monkeypatch)  # expired-token waits
     return g, fake
 
 
@@ -201,7 +205,7 @@ def test_legacy_iter_reconsults_token_per_page(monkeypatch):
 
 def test_hardened_iter_retries_page_once_on_401(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp(PAGE1), _FakeResp({}, status=401), _FakeResp(PAGE2)],
+        [_FakeResp(PAGE1), _FakeResp(EXPIRED, status=401), _FakeResp(PAGE2)],
         monkeypatch,
     )
 
@@ -222,7 +226,7 @@ def test_hardened_iter_retries_page_once_on_401(monkeypatch):
 
 def test_legacy_iter_retries_page_once_on_401(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp(PAGE1), _FakeResp({}, status=401), _FakeResp(PAGE2)],
+        [_FakeResp(PAGE1), _FakeResp(EXPIRED, status=401), _FakeResp(PAGE2)],
         monkeypatch,
     )
 
@@ -239,7 +243,7 @@ def test_hardened_iter_persistent_401_raises(monkeypatch):
     """A genuinely revoked credential must FAIL LOUDLY, not end the stream
     early and let the caller record a truncated backup as complete."""
     g, _fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp({}, status=401)],
+        [_FakeResp(EXPIRED, status=401)] * 3,
         monkeypatch,
     )
 
@@ -249,7 +253,7 @@ def test_hardened_iter_persistent_401_raises(monkeypatch):
 
 def test_legacy_iter_persistent_401_raises(monkeypatch):
     g, _fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp({}, status=401)],
+        [_FakeResp(EXPIRED, status=401)] * 3,
         monkeypatch,
     )
 
@@ -263,7 +267,7 @@ def test_hardened_iter_401_after_migration_remints_own_token(monkeypatch):
     borrowed token has to fall back to a fresh own-app mint."""
     _instant_sleep(monkeypatch)
     g, fake = _bare_client(
-        [_FakeResp({}, status=429), _FakeResp({}, status=401), _FakeResp(PAGE2)],
+        [_FakeResp({}, status=429), _FakeResp(EXPIRED, status=401), _FakeResp(PAGE2)],
         monkeypatch,
     )
 

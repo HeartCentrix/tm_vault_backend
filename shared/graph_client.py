@@ -118,6 +118,17 @@ def _is_expired_token(resp: httpx.Response) -> bool:
         return False
 
 
+def _auth_retry_budget(resp: httpx.Response) -> int:
+    """Re-mint retries a 401 earns: 2 for InvalidAuthenticationToken; 1 for any
+    other 401 (real Graph also signals expiry with an empty body or other code)."""
+    return 2 if _is_expired_token(resp) else int(resp.status_code == 401)
+
+
+# Between expired-token re-mints. Graph keeps rejecting for a few seconds (rehearsal sim:
+# a 5 s window); back-to-back retries all landed in it. 2 retries span > 5 s.
+EXPIRED_TOKEN_RETRY_WAIT_S = 3.0
+
+
 def _parse_retry_after(resp: httpx.Response, default: float = 30.0, cap: float = 120.0) -> float:
     """Parse Retry-After (seconds or HTTP-date) from a 429/503 response.
 
@@ -758,7 +769,7 @@ class GraphClient:
         # but may migrate on 429 to a healthier app — see _try_migrate_app
         # docstring for why this beats sleep+retry-on-same-app.
         current_app_id = self.client_id
-        auth_retried = False  # one forced-refresh retry per page on 401
+        auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
         all_items = []
         observed_count = 0
         delivering_page = False
@@ -828,13 +839,14 @@ class GraphClient:
                             continue
                         resp.raise_for_status()
 
-                    if resp.status_code == 401 and not auth_retried:
+                    if auth_retries < _auth_retry_budget(resp):
                         # Token aged out mid-walk (typically a 429-migrated
                         # token, since unmigrated pages re-mint at the loop
                         # top): force one fresh mint and retry this page.
-                        auth_retried = True
+                        auth_retries += 1
                         current_app_id = self.client_id
                         self._access_token = None
+                        await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         continue
 
                     resp.raise_for_status()
@@ -862,7 +874,7 @@ class GraphClient:
                     last_data = data
                     retry_count = 0  # Reset on success
                     _activity()  # one successful page fetched
-                    auth_retried = False  # re-arm the 401 retry per page
+                    auth_retries = 0  # re-arm the 401 retries per page
 
                     # Single-object response (e.g. /users/{id}, /users/{id}/drive)
                     # These have no "value" array — return the object directly
@@ -942,7 +954,7 @@ class GraphClient:
         # consult is free until a refresh is actually due.
         token: Optional[str] = None
         migrated = False      # riding a 429-swapped alternate-app token
-        auth_retried = False  # one forced-refresh retry per page on 401
+        auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
         all_items: List[Dict[str, Any]] = []
         observed_count = 0
         needs_consistency = bool(params and params.get("$count") == "true")
@@ -1044,19 +1056,20 @@ class GraphClient:
                         )
                     continue
 
-                if resp.status_code == 401 and not auth_retried:
+                if auth_retries < _auth_retry_budget(resp):
                     # Token aged out mid-walk (typically a 429-migrated
                     # token, since unmigrated pages re-mint above): force
                     # one fresh mint and retry this same page.
-                    auth_retried = True
+                    auth_retries += 1
                     migrated = False
                     self._access_token = None
+                    await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                     continue
 
                 resp.raise_for_status()
                 policy.reset_on_success()
                 _activity()  # one successful page fetched
-                auth_retried = False  # re-arm the 401 retry for the next page
+                auth_retries = 0  # re-arm the 401 retries for the next page
                 # Adaptive circuit-breaker feedback for the hardened path.
                 try:
                     _lat_ms = float(resp.elapsed.total_seconds() * 1000) if getattr(resp, "elapsed", None) else 0.0
@@ -1190,7 +1203,7 @@ class GraphClient:
         # defeat the migration, hence the app check.
         token: Optional[str] = None
         current_app_id = self.client_id
-        auth_retried = False  # one forced-refresh retry per page on 401
+        auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
 
         while next_url:
             _assert_graph_target(next_url)  # Check 17 SSRF guard
@@ -1237,13 +1250,14 @@ class GraphClient:
                             continue
                         resp.raise_for_status()
 
-                    if resp.status_code == 401 and not auth_retried:
+                    if auth_retries < _auth_retry_budget(resp):
                         # Token aged out mid-stream (typically a 429-migrated
                         # token, since unmigrated pages re-mint at the loop
                         # top): force one fresh mint and retry this page.
-                        auth_retried = True
+                        auth_retries += 1
                         current_app_id = self.client_id
                         self._access_token = None
+                        await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         continue
 
                     resp.raise_for_status()
@@ -1256,7 +1270,7 @@ class GraphClient:
                         pass
                     data = resp.json()
                     retry_count = 0
-                    auth_retried = False  # re-arm the 401 retry per page
+                    auth_retries = 0  # re-arm the 401 retries per page
                     # Graph returns @odata.deltaLink on the FINAL page of a
                     # delta stream (mutually exclusive with @odata.nextLink);
                     # it rides the yielded page — callers capture it there.
@@ -1313,7 +1327,7 @@ class GraphClient:
         # which _get_token() can't re-mint — re-pinning to self.client_id
         # every page would defeat the migration.
         token: Optional[str] = None
-        auth_retried = False  # one forced-refresh retry per page on 401
+        auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
         # EXPERIMENTAL (GRAPH_ITER_APP_ROTATION): start this stream on a
         # rotated healthy app instead of always self.client_id, so the many
         # concurrent per-folder mail streams of one mailbox spread across the
@@ -1424,19 +1438,20 @@ class GraphClient:
                         )
                     continue
 
-                if resp.status_code == 401 and not auth_retried:
+                if auth_retries < _auth_retry_budget(resp):
                     # Token aged out mid-stream (typically a 429-migrated
                     # token, since unmigrated pages re-mint above): force one
                     # fresh own-app mint and retry this same page.
-                    auth_retried = True
+                    auth_retries += 1
                     current_app = original_app
                     pages_on_failover = 0
                     self._access_token = None
+                    await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                     continue
 
                 resp.raise_for_status()
                 policy.reset_on_success()
-                auth_retried = False  # re-arm the 401 retry for the next page
+                auth_retries = 0  # re-arm the 401 retries for the next page
                 # Adaptive circuit-breaker feedback (hardened stream path).
                 try:
                     _lat_ms = float(resp.elapsed.total_seconds() * 1000) if getattr(resp, "elapsed", None) else 0.0
@@ -4656,8 +4671,8 @@ class GraphClient:
         Transient httpx errors (read/connect timeout, RemoteProtocolError)
         also retry with capped exponential backoff. Permanent 4xx
         (400/401/403/404/410/423) raise immediately — they will not
-        succeed on retry (except a 401 InvalidAuthenticationToken, which
-        re-mints the token and retries up to twice) and the caller needs to record the failure.
+        succeed on retry (except a 401: it re-mints the token after a wait and
+        retries, twice for InvalidAuthenticationToken, once otherwise) and the caller needs to record the failure.
         Without this, every 429 silently dropped the inline image for
         that email; at TM scale (heavy mailboxes + tenant-wide throttle)
         that meant most enterprise inline logos/signatures vanished.
@@ -4713,10 +4728,11 @@ class GraphClient:
                             token = await self._get_token()
                             continue
                         resp.raise_for_status()
-                    if auth_retries < 2 and _is_expired_token(resp):
+                    if auth_retries < _auth_retry_budget(resp):
                         auth_retries += 1
                         attempt -= 1
                         self._access_token = None  # bypass the cache: force a fresh mint
+                        await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         token = await self._get_token()
                         continue
                     resp.raise_for_status()

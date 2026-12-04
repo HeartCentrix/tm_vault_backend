@@ -16,7 +16,7 @@ EXPIRED = {'error': {'code': 'InvalidAuthenticationToken',
 
 
 def _client(monkeypatch, responses):
-    seen, minted = [], []
+    seen, minted, waits = [], [], []
 
     def handler(request):
         seen.append(request.headers['Authorization'])
@@ -31,14 +31,15 @@ def _client(monkeypatch, responses):
             g._access_token = minted[-1]
         return g._access_token
 
-    async def no_sleep(_):
-        return None
+    async def no_sleep(seconds):
+        waits.append(seconds)
 
     async def shared():
         return http
     monkeypatch.setattr(g, '_get_token', token)
     monkeypatch.setattr(g, '_get_shared_http', shared)
     monkeypatch.setattr('shared.graph_client.asyncio.sleep', no_sleep)
+    g.waits = waits
     return g, seen
 
 
@@ -56,12 +57,14 @@ async def test_expired_token_401_retry_is_bounded(monkeypatch):
     with pytest.raises(httpx.HTTPStatusError):
         await g.get_message_mime_source('u', 'm')
     assert len(seen) == 3
+    # Rehearsal: two back-to-back re-mints all landed in one rejection window (3 x 401).
+    assert sum(g.waits) >= 5
 
 
 @pytest.mark.asyncio
-async def test_other_401_stays_permanent(monkeypatch):
-    g, seen = _client(monkeypatch, [httpx.Response(401, json={'error': {'code': 'Unauthorized'}}),
-                                    httpx.Response(200, content=b'BYTES')])
+async def test_other_401_gets_one_remint_then_fails(monkeypatch):
+    # Real Graph also signals expiry with an empty body or another code: one waited re-mint.
+    g, seen = _client(monkeypatch, [httpx.Response(401, json={'error': {'code': 'Unauthorized'}})])
     with pytest.raises(httpx.HTTPStatusError):
         await g.get_message_attachment_content('u', 'm', 'a')
-    assert len(seen) == 1
+    assert seen == ['Bearer t0', 'Bearer t1'] and g.waits

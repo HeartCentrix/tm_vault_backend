@@ -28,6 +28,9 @@ import pytest
 
 from shared.graph_client import GraphClient
 
+# Graph's expired-token 401: 2 waited re-mints (any other 401 gets 1).
+EXPIRED = {"error": {"code": "InvalidAuthenticationToken"}}
+
 PAGE1 = {
     "value": [{"id": "i1"}, {"id": "i2"}],
     "@odata.nextLink": "https://graph.microsoft.com/beta/x?$skip=2",
@@ -152,6 +155,7 @@ def _bare_client(script, monkeypatch):
     monkeypatch.setattr(
         "shared.multi_app_manager.multi_app_manager.mark_throttled",
         lambda *a, **k: None)
+    monkeypatch.setattr("shared.graph_client.asyncio.sleep", _noop)  # expired-token waits
     return g, fake
 
 
@@ -182,7 +186,7 @@ def test_legacy_pager_reconsults_token_per_page(monkeypatch):
 
 def test_hardened_pager_retries_page_once_on_401(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
+        [_FakeResp(EXPIRED, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
         monkeypatch,
     )
 
@@ -196,7 +200,7 @@ def test_hardened_pager_retries_page_once_on_401(monkeypatch):
 
 def test_hardened_pager_persistent_401_raises(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp({}, status=401)],
+        [_FakeResp(EXPIRED, status=401)] * 3,
         monkeypatch,
     )
 
@@ -297,7 +301,7 @@ def test_post_json_retries_504(monkeypatch):
 
 def test_legacy_pager_retries_page_once_on_401(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
+        [_FakeResp(EXPIRED, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
         monkeypatch,
     )
 
@@ -347,7 +351,7 @@ def test_iter_pages_legacy_reconsults_token_per_page(monkeypatch):
 
 def test_iter_pages_hardened_retries_page_once_on_401(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
+        [_FakeResp(EXPIRED, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
         monkeypatch,
     )
 
@@ -361,7 +365,7 @@ def test_iter_pages_hardened_retries_page_once_on_401(monkeypatch):
 
 def test_iter_pages_legacy_retries_page_once_on_401(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
+        [_FakeResp(EXPIRED, status=401), _FakeResp(PAGE1), _FakeResp(PAGE2)],
         monkeypatch,
     )
 
@@ -374,7 +378,7 @@ def test_iter_pages_legacy_retries_page_once_on_401(monkeypatch):
 
 def test_iter_pages_hardened_persistent_401_raises(monkeypatch):
     g, fake = _bare_client(
-        [_FakeResp({}, status=401), _FakeResp({}, status=401)],
+        [_FakeResp(EXPIRED, status=401)] * 3,
         monkeypatch,
     )
 
@@ -398,3 +402,51 @@ def test_iter_pages_delta_cursor_flows_per_stream_not_on_client(monkeypatch):
 
         assert pages[-1]["@odata.deltaLink"].endswith("$deltatoken=a1"), pager_name
         assert getattr(g, "_last_delta_link", None) is None, pager_name
+
+
+# ─── expired-token 401: wait between re-mints, bounded; other 401s one re-mint ───
+# Azure rehearsal 2026-12-04: Graph (sim early401) kept rejecting a URL for ~5 s;
+# back-to-back re-mints all landed in that window and the read failed.
+
+_PAGERS = {
+    "get_hardened": lambda g, u: g._get_hardened(u),
+    "get_legacy": lambda g, u: g._get_legacy(u),
+    "iter_hardened": lambda g, u: _drain(g._iter_pages_hardened(u)),
+    "iter_legacy": lambda g, u: _drain(g._iter_pages_legacy(u)),
+}
+
+
+def _record_waits(monkeypatch):
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+    monkeypatch.setattr("shared.graph_client.asyncio.sleep", sleep)
+    return waits
+
+
+@pytest.mark.parametrize("pager", sorted(_PAGERS))
+def test_expired_token_401_waits_between_bounded_remints(monkeypatch, pager):
+    g, fake = _bare_client([_FakeResp(EXPIRED, status=401)] * 3, monkeypatch)
+    waits = _record_waits(monkeypatch)
+    with pytest.raises(httpx.HTTPStatusError):
+        _run(_PAGERS[pager](g, "https://graph.microsoft.com/beta/x"))
+    assert len(fake.calls) == 3 and sum(waits) >= 5
+
+
+@pytest.mark.parametrize("pager", sorted(_PAGERS))
+def test_expired_token_401_recovers_after_two_remints(monkeypatch, pager):
+    g, fake = _bare_client([_FakeResp(EXPIRED, status=401)] * 2 + [_FakeResp(PAGE2)], monkeypatch)
+    _record_waits(monkeypatch)
+    result = _run(_PAGERS[pager](g, "https://graph.microsoft.com/beta/x"))
+    assert "i3" in str(result) and len({auth for _, auth in fake.calls}) == 3
+
+
+@pytest.mark.parametrize("pager", sorted(_PAGERS))
+def test_other_401_gets_one_waited_remint_then_fails(monkeypatch, pager):
+    # Real Graph also signals expiry with an empty body or another code: keep one re-mint.
+    g, fake = _bare_client([_FakeResp({}, status=401)] * 2, monkeypatch)
+    waits = _record_waits(monkeypatch)
+    with pytest.raises(httpx.HTTPStatusError):
+        _run(_PAGERS[pager](g, "https://graph.microsoft.com/beta/x"))
+    assert len(fake.calls) == 2 and fake.calls[0][1] != fake.calls[1][1] and waits
