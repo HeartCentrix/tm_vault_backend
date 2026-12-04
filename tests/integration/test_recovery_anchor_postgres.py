@@ -252,6 +252,9 @@ async def _seed_history(db, kind, item_type, points, *, base_rows=50, rebase_eve
     two re-captured rows each. Inventory stays ``base_rows`` items however long the history."""
     rid = await db.resource(kind)
     async with db.factory.begin() as session:
+        # Flushed commit: under synchronous_commit=off VACUUM may not hint/all-visible rows whose commit
+        # WAL is unflushed, so index-only probes would count heap fetches depending on walwriter timing.
+        await session.execute(text("SET LOCAL synchronous_commit = on"))
         job = uuid4()
         session.add(models.Job(id=job, type=models.JobType.BACKUP, tenant_id=db.tenant, resource_id=rid,
                                status=models.JobStatus.COMPLETED))
