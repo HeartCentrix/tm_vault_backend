@@ -64,16 +64,26 @@ async def test_nonpartition_required_content_failure_survives_aggregation_and_si
         if failure == "flush" and "UPDATE snapshot_items AS si" in statement:
             raise RuntimeError("synthetic link transaction failure")
 
+    # One file failing while the rest are durable is a PARTIAL restore point, not a failed
+    # drive (Azure 32-user rehearsal: 799/800 files stored, snapshot FAILED).
+    partial = landed and failure == "stream_failure"
     event.listen(store.engine.sync_engine, "before_cursor_execute", reject_link)
     try:
-        with pytest.raises(bw.EnumerationFailed):
+        if partial:
             await worker._backup_user_content_single(env.graph, resource, snapshot, tenant,
                 {"jobId": str(snapshot.job_id), "_job_lease_token": 0})
+        else:
+            with pytest.raises(bw.EnumerationFailed):
+                await worker._backup_user_content_single(env.graph, resource, snapshot, tenant,
+                    {"jobId": str(snapshot.job_id), "_job_lease_token": 0})
     finally:
         event.remove(store.engine.sync_engine, "before_cursor_execute", reject_link)
     async with store.factory() as session:
         live = await session.get(models.Snapshot, snapshot.id)
         assert live.status != models.SnapshotStatus.COMPLETED
+        if partial:
+            assert live.status == models.SnapshotStatus.PARTIAL
+            assert "1 of 2 OneDrive file(s)" in live.extra_data["degraded_reason"]
         if record_failure:
             assert live.status in (models.SnapshotStatus.PARTIAL, models.SnapshotStatus.FAILED)
         row = await session.scalar(select(models.SnapshotItem).where(

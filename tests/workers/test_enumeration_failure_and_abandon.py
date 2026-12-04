@@ -69,7 +69,7 @@ def test_backup_one_marks_snapshot_failed_on_enumeration_error():
 
 
 def test_download_loop_periodic_liveness_check():
-    idx = _MAIN.find("async def _process_one(f: Dict[str, Any]):")
+    idx = _MAIN.find("async def _process_one(f: Dict[str, Any]")
     assert idx != -1
     blk = _MAIN[idx - 1200: idx + 1600]
     assert "_live_check" in blk
