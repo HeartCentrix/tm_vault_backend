@@ -172,3 +172,47 @@ async def test_crash_after_failed_parent_commit_recovers_truthful_terminal_recei
     async with store.factory() as db:
         summary=(await provider_work_summaries(db,job_ids=[owner.job_id]))[str(owner.job_id)]
         assert summary['state']=='INCOMPLETE' and summary['pending_units']==0, summary
+
+async def test_deferral_stops_waiting_for_a_child_that_ignores_cancel(store, monkeypatch):
+    """fresh-1: an archive turn logged nothing for 25+ min with its lease renewed. The deferral joins
+    cancelled provider children before it commits; one that never exits held the turn forever."""
+    from shared.provider_runtime import ProviderWorkRunner, provider_request_scope
+    from shared.provider_admission import ProviderDeferred, ProviderRequestContext
+    monkeypatch.setenv('PROVIDER_TASK_JOIN_TIMEOUT_S', '0.2')
+    receipt = await enqueue(store)
+    entered, release = asyncio.Event(), asyncio.Event()
+    children, late_writes = [], []
+    async def stubborn(claim):
+        async with provider_request_scope():
+            entered.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass  # e.g. a transport close that outlives cancellation
+        try:
+            async with store.factory.begin() as db:
+                await work.record_unit_checkpoint(db, claim, unit_key='planning', kind='planning')
+            late_writes.append('accepted')
+        except work.ProviderWorkConflict:
+            late_writes.append('rejected')
+    async def resume(claim):
+        children.append(asyncio.create_task(stubborn(claim)))
+        await entered.wait()
+        raise ProviderDeferred(ProviderRequestContext('tenant', 'app', 'graph'), 5)
+    runner = ProviderWorkRunner(store.factory, resume, AsyncMock(), renew_s=0.05)
+    turn = asyncio.create_task(runner.run_once())
+    try:
+        await asyncio.wait({turn}, timeout=5)
+        assert turn.done(), 'turn never committed its deferral: it is still joining a child that ignores cancel'
+        assert turn.result()['provider_waiting']
+        assert not [t for t in asyncio.all_tasks() if '_renew' in repr(t.get_coro())], 'lease renewer outlived the turn'
+        async with store.factory() as db:
+            row = await db.get(models.ProviderWork, receipt.work_id)
+            assert row.state == 'WAITING' and row.lease_owner_id is None
+        release.set()
+        await asyncio.wait_for(children[0], 5)
+        assert late_writes == ['rejected'], 'an abandoned child wrote under the suspended claim'
+    finally:
+        release.set()
+        await asyncio.wait({turn, *children}, timeout=5)

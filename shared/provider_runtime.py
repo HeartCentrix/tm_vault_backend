@@ -476,16 +476,27 @@ async def provider_slot(semaphore, *, stage, retry_seconds=10):
 
 
 async def _join_provider_tasks(execution):
-    if execution.drain_task is not None:
-        execution.drain_task.cancel()
-        await asyncio.gather(execution.drain_task, return_exceptions=True)
+    # A child that outlives cancel (fresh-1: a stuck transport close) must not hold the turn and
+    # its renewed lease forever. Abandoned children cannot write: ending the turn moves the lease.
+    deadline = time.monotonic() + float(os.getenv('PROVIDER_TASK_JOIN_TIMEOUT_S', '30'))
+    drain = {execution.drain_task} if execution.drain_task is not None else set()
     while True:
-        tasks = [task for task in execution.provider_tasks if not task.done()]
+        tasks = drain or {task for task in execution.provider_tasks if not task.done()}
+        drain = set()
         if not tasks:
             return
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # asyncio.wait, not gather: a cancelled gather still waits for every child.
+        done, stuck = await asyncio.wait(tasks, timeout=max(0, deadline - time.monotonic()))
+        for task in done:
+            task.cancelled() or task.exception()  # retrieved, as gather(return_exceptions) did
+        if stuck:
+            claim = execution.claim
+            logger.warning('provider_task_join_abandoned work_id=%s snapshot_id=%s tasks=%s',
+                getattr(claim, 'work_id', None), getattr(claim, 'snapshot_id', None),
+                sorted(f'{task.get_name()}:{getattr(task.get_coro(), "__qualname__", "?")}' for task in stuck))
+            return
 
 
 class ProviderWorkRunner:
@@ -568,7 +579,7 @@ class ProviderWorkRunner:
                 return result
             except (ProviderDeferred, ProviderTurnDeferred) as deferred:
                 error = deferred.error if isinstance(deferred, ProviderTurnDeferred) else deferred
-                return await self._commit_deferral(execution, error)
+                return await self._commit_deferral(execution, error, renewer)
             except ProviderBudgetExhausted:
                 await _join_provider_tasks(execution)
                 with work.work_scope(claim):
@@ -581,7 +592,7 @@ class ProviderWorkRunner:
             except asyncio.CancelledError as cancelled:
                 if (cancelled.args == (_DRAIN_EXPIRED,) and execution.congestion is not None
                         and not execution.lease_lost and not self._closing):
-                    return await self._commit_deferral(execution, execution.congestion)
+                    return await self._commit_deferral(execution, execution.congestion, renewer)
                 await _join_provider_tasks(execution)
                 # Only an owned nonterminal leaf can be released; user cancellation
                 # wins under the same parent locks. A hard crash is lease-recovered.
@@ -607,9 +618,13 @@ class ProviderWorkRunner:
                 await asyncio.gather(renewer, return_exceptions=True)
                 _EXECUTION.reset(token)
 
-    async def _commit_deferral(self, execution, error):
+    async def _commit_deferral(self, execution, error, renewer):
         execution.defer(error)
         await _join_provider_tasks(execution)
+        # Stop renewing before the suspension moves the lease; a renewal after it fails and
+        # would cancel this turn mid-commit.
+        renewer.cancel()
+        await asyncio.gather(renewer, return_exceptions=True)
         error, claim = execution.deferred, execution.claim
         await run_db_transaction(self.factory, lambda session:
             work.suspend_current_work(session, claim, next_eligible_at=error.next_eligible_at,
