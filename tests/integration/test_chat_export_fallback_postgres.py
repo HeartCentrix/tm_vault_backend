@@ -4,6 +4,7 @@ qfion probe 2026-12-04: a cross-tenant 1:1 answered /chats/{id}/messages 403 Ins
 while getAllMessages (lastModifiedDateTime gt X and lt Y; both bounds required) returned its 5 rows."""
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -102,6 +103,7 @@ async def test_refused_chats_are_captured_from_one_export_sweep(store, source_ad
     record = await scope_record(store, scope.snapshot_id)
     assert record["export_fallback_chats"] == ["removed", "x-tenant"]
     assert record["external_tenant_chats"] == [] and record["incomplete_chats"] == []
+    assert record["inaccessible_chats"] == [] and record["inaccessible_chat_count"] == 0
     assert record["completed_chats"] == record["planned_chats"] == 3
     assert len(sweeps) == 1 and sweeps[0][2] == {"removed", "x-tenant"}   # one sweep shared by both chats
     assert await chat_items(store, scope.snapshot_id, "x-tenant") == {"x1", "x2", "x3"}
@@ -142,13 +144,35 @@ def test_export_records_dedupe_order_and_window():
     assert [r["id"] for r in export_records(rows, T0 + timedelta(hours=1))] == ["m1"]
 
 
-async def test_zero_export_rows_keep_todays_outcome(store, source_adapter):
+async def test_refused_chat_with_an_empty_full_export_sweep_is_inaccessible_not_incomplete(store, source_adapter, caplog):
+    """Owner decision 2026-12-04: Graph cannot prove such a chat empty (qfion: lastMessagePreview null and no export
+    rows on chats holding a message), so it is named inaccessible, like a chat hosted elsewhere, not left out."""
+    from shared.chat_capture import _EXPORT_EPOCH
     sweeps = blocked_source(source_adapter, [])
+    scope = await legacy_scope(store)
+    with caplog.at_level(logging.INFO):
+        assert (await source_adapter.run(scope))["outcome"] == "complete"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["incomplete_chats"] == [] and record["external_tenant_chats"] == ["x-tenant"]
+    assert record["inaccessible_chats"] == [{"chat_id": "removed", "reason":
+        "Microsoft refused access; its Teams export shows no messages to this user"}]
+    assert record["inaccessible_chat_count"] == 1 and record["complete"]
+    assert record["export_fallback_chats"] == [] and len(sweeps) == 1 and sweeps[0][0] == _EXPORT_EPOCH
+    assert "chat_inaccessible chat=removed reason=refused_export_empty" in caplog.text
+
+
+async def test_refused_chat_stays_incomplete_when_the_export_sweep_fails(store, source_adapter):
+    from shared.chat_capture_graph import ChatGraphError
+    blocked_source(source_adapter, [])
+
+    async def broken(since, until, chats):
+        raise ChatGraphError("Graph export failed with HTTP 500", status_code=500)
+    source_adapter.source.export_messages = broken
     scope = await legacy_scope(store)
     assert (await source_adapter.run(scope))["outcome"] == "partial"
     record = await scope_record(store, scope.snapshot_id)
     assert record["incomplete_chats"] == ["removed"] and record["external_tenant_chats"] == ["x-tenant"]
-    assert record["export_fallback_chats"] == [] and len(sweeps) == 1
+    assert record["inaccessible_chats"] == [] and record["inaccessible_chat_count"] == 0
 
 
 async def test_flag_off_keeps_the_old_behaviour(store, source_adapter, monkeypatch):

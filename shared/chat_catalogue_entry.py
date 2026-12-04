@@ -501,6 +501,7 @@ def chat_folder(chat, principal_id):
 _POSTPONED = object()
 _REFUSED = object()
 _REFUSED_ELSEWHERE = "hosted in another organization's tenant; Microsoft refuses app access"
+_INACCESSIBLE = "Microsoft refused access; its Teams export shows no messages to this user"
 
 
 def _capture_order(chat_ids, principal, first=()):
@@ -733,6 +734,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     # productive for at least this long after its listing before fair checkpoints apply.
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
     errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], []
+    inaccessible = []   # refused, and the user's whole Teams export holds nothing of it: named, not PARTIAL
     # Chats Microsoft refused directly this turn (403), captured after the loop from one export sweep.
     refused, export_empty, export_fallback = {}, [], export_fallback_enabled()
     laps, lap_at, processed = {}, [turn_started], 0
@@ -1090,7 +1092,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     # The export (getAllMessages) is already the user's own view: no former-member windows.
                     filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash)
                 try:
-                    fallen = await capture_from_export(scopes={cid: chat_scope(cid) for cid in refused}, source=source,
+                    fallen, swept_empty = await capture_from_export(
+                        scopes={cid: chat_scope(cid) for cid in refused}, source=source,
                         session_factory=session_factory, storage=storage,
                         folders={cid: chat_folder(chats[cid], principal) for cid in refused},
                         filters={cid: filters[cid] for cid in refused})
@@ -1100,20 +1103,26 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     # Best effort: the refused chats keep today's outcome (hosted elsewhere, or failed).
                     logging.getLogger(__name__).warning("chat_export_fallback_sweep_failed error=%s status=%s",
                         type(exc).__name__, getattr(exc, "status_code", None))
-                    fallen = {}
+                    fallen, swept_empty = {}, set()
                 for cid, failed in sorted(refused.items()):
                     result = fallen.get(cid, failed)
                     elsewhere = _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result)
                     if cid not in fallen:
                         export_empty.append(cid)
-                    if result.outcome == "complete" or elsewhere:
+                    # Graph cannot prove such a chat empty (qfion 2026-12-04: lastMessagePreview null and no export
+                    # rows on readable chats holding a message), so it is named, not counted complete in silence.
+                    hidden = not elsewhere and cid in swept_empty
+                    if result.outcome == "complete" or elsewhere or hidden:
                         completed += 1
-                        if result.outcome != "complete":
+                        if elsewhere and result.outcome != "complete":
                             external.append(cid)
+                        elif hidden:
+                            inaccessible.append(cid)
+                            logging.getLogger(__name__).info("chat_inaccessible chat=%s reason=refused_export_empty", cid)
                     else:
                         errors.append(result.failure_reason or "chat capture has incomplete coverage")
                         incomplete.append(cid)
-                    done = result.outcome == "complete" or elsewhere
+                    done = result.outcome == "complete" or elsewhere or hidden
                     async with unit_scope(_chat_unit_key(cid), 'chat'):
                         await checkpoint_unit(receipt_id=str(result.inventory_id), state='COMPLETED' if done else 'FAILED',
                                               extend=done)
@@ -1181,6 +1190,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
                 cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all())),
             "export_fallback_empty": sorted(set(export_empty)),
+            "inaccessible_chats": [{"chat_id": cid, "reason": _INACCESSIBLE} for cid in sorted(set(inaccessible))],
+            "inaccessible_chat_count": len(set(inaccessible)),
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}
