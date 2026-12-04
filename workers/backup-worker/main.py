@@ -2534,6 +2534,29 @@ class EnumerationFailed(Exception):
     items after a 401 on /root/delta)."""
 
 
+# The CDN served a different length/version than the item metadata promised (file edited
+# mid-download, stale replica). Re-fetch fresh metadata + downloadUrl this many times before
+# failing the file (Azure 32-user rehearsal: one such file failed a whole drive).
+_ONEDRIVE_SOURCE_REFETCHES = 2
+_REFETCH = object()
+
+
+def _onedrive_source_moved(err_text: str) -> bool:
+    return any(stage in (err_text or "") for stage in (
+        "download_source_length_changed", "download_version_changed", "download_length_exceeded"))
+
+
+class OneDriveFilesPartlyFailed(EnumerationFailed):
+    """Some files of a drive still failed after their inline re-fetch; the rest are durable.
+    A single-shard drive settles PARTIAL (the cursor is only promoted on COMPLETED, and the
+    failed files stay in the retry queue) instead of FAILED with no restore point."""
+
+    def __init__(self, *, failed: int, total: int, uploaded: int, bytes_uploaded: int):
+        self.failed, self.total = failed, total
+        self.uploaded, self.bytes_uploaded = uploaded, bytes_uploaded
+        super().__init__(f"OneDrive required file content failed for {failed} file(s)")
+
+
 class RunAbandoned(Exception):
     """The snapshot this coroutine is working for has gone terminal under
     it (stale-sweep FAILED, cancelled, finalized elsewhere). Long-running
@@ -14004,6 +14027,12 @@ class BackupWorker:
                             except (JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved,
                                     RunAbandoned, ProviderDeferred, ProviderBudgetExhausted):
                                 raise
+                            except OneDriveFilesPartlyFailed as exc:
+                                # The other files are durable: a restore point, PARTIAL.
+                                await self._stamp_snapshot_degraded(
+                                    snapshot.id, f"{exc.failed} of {exc.total} OneDrive file(s) not "
+                                    f"captured (queued for retry)")
+                                att_bytes = exc.bytes_uploaded
                             except Exception as exc:
                                 # Required bytes were not durably linked. Preserve
                                 # this outcome even if recording its status fails.
@@ -22338,7 +22367,7 @@ class BackupWorker:
         _live_check = {"count": 0, "abandoned": False}
         _live_check_lock = asyncio.Lock()
 
-        async def _process_one(f: Dict[str, Any]):
+        async def _process_one(f: Dict[str, Any], refetch: int = 0):
             if _live_check["abandoned"]:
                 return
             async with _live_check_lock:
@@ -22380,7 +22409,7 @@ class BackupWorker:
                 # Prefer the pre-fetched $batch URL; only fall back to
                 # a serial GET if $batch returned nothing for this file
                 # (or the batch call failed entirely).
-                batch_hit = await _download_url_for(file_id)
+                batch_hit = None if refetch else await _download_url_for(file_id)
                 if batch_hit and batch_hit[0]:
                     download_url, real_size, qxh, descriptor = batch_hit
                     if real_size <= 0:
@@ -22426,7 +22455,16 @@ class BackupWorker:
                         return
 
                 if file_source_conflicts(f, descriptor, drive_id=drive_id):
-                    raise EnumerationFailed("OneDrive source version changed before download")
+                    if not refetch:
+                        raise EnumerationFailed("OneDrive source version changed before download")
+                    # Fresh metadata shows the file really changed mid-run: this file
+                    # fails (queued for rescue), the drive settles PARTIAL.
+                    state["failed_count"] += 1
+                    print(f"[{self.worker_id}] [USER_ONEDRIVE] {file_name} changed during backup; enqueueing retry")
+                    await self._enqueue_onedrive_retry(
+                        tenant=tenant, resource=resource, snapshot=snapshot,
+                        file_payload=f, drive_id=drive_id, err_text="source_version_changed")
+                    return
                 download_sources[file_id] = descriptor
 
                 # Streaming pipeline (SeaweedFS/on-prem backend) —
@@ -22552,8 +22590,10 @@ class BackupWorker:
                 except (ProviderDeferred, ProviderBudgetExhausted):
                     raise
                 except Exception as e:
-                    state["failed_count"] += 1
                     err_text = f"{type(e).__name__}: {e}"
+                    if refetch < _ONEDRIVE_SOURCE_REFETCHES and _onedrive_source_moved(err_text):
+                        return _REFETCH
+                    state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] stream-backup failed for {file_name}: {err_text}")
                     await self._enqueue_onedrive_retry(
                         tenant=tenant, resource=resource, snapshot=snapshot,
@@ -22562,8 +22602,10 @@ class BackupWorker:
                     return
 
                 if not upload_result.get("success"):
-                    state["failed_count"] += 1
                     err_msg = str(upload_result.get('error') or "")
+                    if refetch < _ONEDRIVE_SOURCE_REFETCHES and _onedrive_source_moved(err_msg):
+                        return _REFETCH
+                    state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] blob upload failed for {file_name}: {err_msg}")
                     await self._enqueue_onedrive_retry(
                         tenant=tenant, resource=resource, snapshot=snapshot,
@@ -22616,7 +22658,11 @@ class BackupWorker:
                         # Commit ready bytes before another metadata request can
                         # put this turn into a real provider cooldown.
                         await _flush_updates()
-                    await _process_one(item)
+                    refetch = 0
+                    while await _process_one(item, refetch) is _REFETCH:
+                        refetch += 1
+                        print(f"[{self.worker_id}] [USER_ONEDRIVE] {item.get('name')}: source moved "
+                              f"mid-download; re-fetching metadata ({refetch}/{_ONEDRIVE_SOURCE_REFETCHES})")
 
             download_tasks = [asyncio.create_task(_download_worker())
                               for _ in range(min(file_concurrency, len(ordered)))]
@@ -22640,6 +22686,10 @@ class BackupWorker:
                 await _flush_updates()
 
         if state["failed_count"]:
+            if state["failed_count"] < len(ordered):
+                raise OneDriveFilesPartlyFailed(
+                    failed=state["failed_count"], total=len(ordered),
+                    uploaded=state["uploaded_count"], bytes_uploaded=state["bytes_uploaded"])
             raise EnumerationFailed(
                 f"OneDrive required file content failed for {state['failed_count']} file(s)")
 

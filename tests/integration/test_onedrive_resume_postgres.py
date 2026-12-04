@@ -292,3 +292,49 @@ async def test_snapshot_being_deleted_is_never_a_reuse_source(store, bw, monkeyp
     _first, result, streamed, _row = await retry_after(store, bw, monkeypatch, [file_item()], [file_item()],
         models.SnapshotStatus.PENDING_DELETION)
     assert result == (1, 1024) and len(streamed) == 1
+
+
+LENGTH_CHANGED = {"success": False, "error": "ProviderReadError: provider read download_source_length_changed: "
+                                             "status=None code=unknown attempts=1"}
+
+
+async def test_size_changed_mid_download_is_refetched_with_fresh_metadata(store, bw, monkeypatch):
+    """Azure 32-user rehearsal: download_source_length_changed failed the file on its first
+    attempt with no fresh downloadUrl, and the single-shard drive settled FAILED."""
+    env = await setup_worker(store, bw, monkeypatch, [file_item()])
+    streams, fresh = [], []
+
+    async def stream(**kwargs):
+        streams.append(kwargs["download_url"])
+        return LENGTH_CHANGED if len(streams) == 1 else {"success": True, "content_sha256": "d"}
+
+    async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
+        fresh.append(file_id)
+        return f"https://download.invalid/{file_id}?fresh", 1024, "", deepcopy(file_item())
+
+    env.worker._stream_graph_to_backend = stream
+    env.graph.get_download_url = get_download_url
+    assert await env.run() == (1, 1024)
+    assert fresh == ["file-1"] and streams[-1].endswith("?fresh")
+
+
+async def test_file_still_failing_after_refetch_fails_only_that_file(store, bw, monkeypatch):
+    env = await setup_worker(store, bw, monkeypatch, [file_item("file-1"), file_item("file-2")])
+
+    async def stream(**kwargs):
+        if "file-2" in kwargs["download_url"]:
+            return LENGTH_CHANGED
+        return {"success": True, "content_sha256": "d"}
+
+    async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
+        return f"https://download.invalid/{file_id}?fresh", 1024, "", deepcopy(file_item(file_id))
+
+    env.worker._stream_graph_to_backend = stream
+    env.graph.get_download_url = get_download_url
+    with pytest.raises(bw.OneDriveFilesPartlyFailed) as failed:
+        await env.run()
+    assert (failed.value.failed, failed.value.total, failed.value.uploaded) == (1, 2, 1)
+    async with store.factory() as session:
+        rows = {r.external_id: r.blob_path for r in await session.scalars(select(models.SnapshotItem).where(
+            models.SnapshotItem.snapshot_id == env.scope.snapshot_id))}
+    assert rows["file-1"] and not rows["file-2"]
