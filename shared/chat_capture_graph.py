@@ -14,6 +14,7 @@ from datetime import timezone
 import hashlib
 import json
 import logging
+import os
 import time
 from typing import AsyncIterator
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
@@ -165,6 +166,40 @@ def _hosted_view(hosted_content_id):
     return match.group(1) if match else None
 
 
+# Teams chat routes, each paced fleet-wide per (route, tenant, app) at ~80% of Microsoft's
+# per-app-per-tenant limit (learn.microsoft.com/graph/throttling-limits, Teams service limits;
+# long windows enforce ~83% of the listed rate). Env name, default requests/s, Microsoft's limit:
+_CHAT_ROUTE_RPS = {
+    "messages": ("CHAT_GRAPH_MESSAGES_RPS", 16.0),                # GET /chats/{id}/messages: 20
+    "hosted_contents": ("CHAT_GRAPH_HOSTED_CONTENTS_RPS", 40.0),  # .../hostedContents: 50
+    "hosted_value": ("CHAT_GRAPH_HOSTED_VALUE_RPS", 48.0),        # .../hostedContents/{id}/$value: 60
+    "user_chats": ("CHAT_GRAPH_USER_CHATS_RPS", 16.0),            # GET /users/{id}/chats: 20
+    "all_messages": ("CHAT_GRAPH_ALL_MESSAGES_RPS", 160.0),       # .../chats/getAllMessages: 200
+}
+
+
+def _chat_route(parts: tuple[str, ...]):
+    """(route class, per-chat or per-user pace scope or None) of a Teams chat route; None otherwise."""
+    if parts[:3] == ("", "v1.0", "chats") and len(parts) >= 5:
+        chat, tail = parts[3], parts[4:]
+    elif parts[:3] == ("", "v1.0", "users") and len(parts) >= 5 and parts[4] == "chats":
+        if len(parts) == 5:
+            return "user_chats", ("user_chats", parts[3])
+        if parts[5] == "getAllMessages":
+            return "all_messages", None
+        if len(parts) < 7:
+            return None
+        chat, tail = parts[5], parts[6:]
+    else:
+        return None
+    if tail[0] != "messages":
+        return None
+    if len(tail) >= 3 and tail[2] == "hostedContents":
+        # Microsoft's 1 request/s per chat covers messages, hostedContents and $value together.
+        return ("hosted_value" if tail[-1] == "$value" else "hosted_contents"), ("chat", chat)
+    return "messages", ("chat", chat)
+
+
 class StrictChatGraphSource:
     """Pinned application source. Construct through ``pinned_chat_source``."""
 
@@ -209,29 +244,24 @@ class StrictChatGraphSource:
     async def _pace_inner(self, url: str):
         from shared.graph_rate_limiter import graph_rate_limiter
         await graph_rate_limiter.acquire(reason="chat_catalogue_capture")
-        policy = self._pacing_policy
-        await policy.stream_bucket.acquire()
-        await policy.app_bucket.acquire()
-        if graph_rate_limiter.scoped_enabled:
+        parsed = urlsplit(url)
+        route = _chat_route(_path_scope(parsed.path)) if parsed.hostname == "graph.microsoft.com" else None
+        if route is None:
+            # Shares, sites, drive items and downloads are SharePoint traffic: the global
+            # bucket (and scoped admission) pace them, never the Teams chat budget.
+            return
+        name, resource = route
+        env, default = _CHAT_ROUTE_RPS[name]
+        if not await graph_rate_limiter.acquire_shared(
+                f"chat:{name}:{self._initial_tenant}:{self._initial_app}", float(os.getenv(env, default))):
+            # No shared coordinator: the per-process stream and app pacing of before.
+            policy = self._pacing_policy
+            await policy.stream_bucket.acquire()
+            await policy.app_bucket.acquire()
+        if graph_rate_limiter.scoped_enabled or resource is None:
             # Shared admission paces the HTTP grant across replicas without a second local delay.
             return
-        parsed = urlsplit(url)
-        if parsed.hostname != "graph.microsoft.com":
-            return
-        parts = _path_scope(parsed.path)
-        if parts[:3] == ("", "v1.0", "chats") and len(parts) >= 5 and parts[4] == "messages":
-            # Direct chat routes: messages, hostedContents and $value share one per-chat bucket.
-            key = (self._initial_tenant, "chat", parts[3])
-        elif parts[:3] != ("", "v1.0", "users") or len(parts) < 5 or parts[4] != "chats":
-            return
-        elif len(parts) == 5:
-            key = (self._initial_tenant, "user_chats", parts[3])
-        elif (len(parts) in (7, 9, 11) and parts[6] == "messages"
-              and (len(parts) == 7 or parts[8] == "hostedContents")
-              and (len(parts) != 11 or parts[10] == "$value")):
-            key = (self._initial_tenant, "chat", parts[5])
-        else:
-            return
+        key = (self._initial_tenant, *resource)
         bucket = self._resource_buckets.get(key)
         if bucket is None:
             bucket = _RESOURCE_BUCKETS.get(key)

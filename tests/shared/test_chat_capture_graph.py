@@ -56,6 +56,13 @@ def source_factory(monkeypatch, pacing_clock):
     original_client = httpx.AsyncClient
     tokens = {"value": "opaque-access-token"}
     state = {}
+    from shared.graph_rate_limiter import graph_rate_limiter
+
+    async def no_coordinator(key, rate):
+        return False
+
+    # No shared coordinator: chat routes fall back to per-process pacing unless a test says otherwise.
+    monkeypatch.setattr(graph_rate_limiter, "acquire_shared", no_coordinator, raising=False)
 
     @asynccontextmanager
     async def make(handler, *, principal_id="user", tenant_id="tenant", application_id="app"):
@@ -273,7 +280,8 @@ async def test_resource_pacing_is_released_after_last_source_closes(source_facto
 
 
 @pytest.mark.parametrize("budget", ["global", "stream", "app"])
-async def test_file_requests_keep_existing_budgets_without_chat_pacing(source_factory, pacing_clock, monkeypatch, budget):
+async def test_file_requests_use_only_the_global_budget(source_factory, pacing_clock, monkeypatch, budget):
+    """Shares, drive items and downloads are SharePoint traffic: they never draw on Teams chat pacing."""
     make, *_ = source_factory
     sent = []
 
@@ -303,7 +311,8 @@ async def test_file_requests_keep_existing_budgets_without_chat_pacing(source_fa
         for _ in range(2):
             async with source.open_file(item) as (stream, _, _):
                 assert b"".join([chunk async for chunk in stream]) == b"file"
-    assert sent == [0.0, 0.5, 1.0, 1.5]
+    # Only the message page draws on the stream and app buckets.
+    assert sent == ([0.0, 0.5, 1.0, 1.5] if budget == "global" else [0.0, 0.0, 0.0, 0.0])
 
 
 async def test_message_paging_uses_direct_chat_route_and_top_50(source_factory):
@@ -1071,3 +1080,103 @@ async def test_resumed_message_listing_filters_created_before_with_desc_order(so
     assert seen[0]['$filter'] == 'createdDateTime lt 2026-01-01T02:31:01.000Z'
     assert seen[0]['$orderby'] == 'createdDateTime desc'
     assert '$filter' not in seen[1]
+
+
+@pytest.fixture
+def fleet(source_factory, monkeypatch):
+    """Record fleet-wide chat bucket draws; ``state["up"]`` says whether the coordinator answers."""
+    from shared.graph_rate_limiter import graph_rate_limiter
+    draws, state = [], {"up": True}
+
+    async def acquire_shared(key, rate):
+        draws.append((key, rate))
+        return state["up"]
+
+    monkeypatch.setattr(graph_rate_limiter, "acquire_shared", acquire_shared, raising=False)
+    return draws, state
+
+
+async def test_chat_routes_draw_fleet_buckets_per_app_tenant_and_route(source_factory, fleet, monkeypatch):
+    make, *_ = source_factory
+    draws, _ = fleet
+    monkeypatch.setenv("CHAT_GRAPH_HOSTED_VALUE_RPS", "30")
+    async with make(lambda request: httpx.Response(200, json={"value": []}), tenant_id="t", application_id="a") as source:
+        for path in ("/v1.0/users/user/chats", "/v1.0/chats/c1/messages", "/v1.0/chats/c2/messages/m",
+                     "/v1.0/users/user/chats/c3/messages", "/v1.0/chats/c4/messages/m/hostedContents",
+                     "/v1.0/chats/c5/messages/m/hostedContents/h/$value",
+                     "/v1.0/users/user/chats/getAllMessages", "/v1.0/users/user/chats/getAllMessages/delta"):
+            await source._pace("https://graph.microsoft.com" + path)
+    assert draws == [("chat:user_chats:t:a", 16.0), ("chat:messages:t:a", 16.0), ("chat:messages:t:a", 16.0),
+                     ("chat:messages:t:a", 16.0), ("chat:hosted_contents:t:a", 40.0), ("chat:hosted_value:t:a", 30.0),
+                     ("chat:all_messages:t:a", 160.0), ("chat:all_messages:t:a", 160.0)]
+
+
+async def test_file_requests_do_not_draw_the_chat_fleet_buckets(source_factory, fleet):
+    make, *_ = source_factory
+    draws, _ = fleet
+
+    def handler(request):
+        if request.url.host.endswith("sharepoint.com"):
+            return httpx.Response(200, content=b"file")
+        return httpx.Response(200, json={"id": "item", "parentReference": {"driveId": "drive"}})
+
+    async with make(handler) as source:
+        await source.refresh_file("drive", "item")
+        async with source.open_file({"@microsoft.graph.downloadUrl": "https://tenant.sharepoint.com/file"}) as (stream, _, _):
+            assert b"".join([chunk async for chunk in stream]) == b"file"
+    assert draws == []
+
+
+@pytest.mark.parametrize("coordinator_up", [True, False])
+async def test_stream_pace_limits_chat_pages_only_without_the_fleet_bucket(source_factory, pacing_clock, fleet, coordinator_up):
+    """TM sets GRAPH_STREAM_PACE_REQS_PER_SEC=2: with the fleet bucket it no longer caps chat pages."""
+    from shared.graph_ratelimit import AsyncTokenBucket
+    make, *_ = source_factory
+    _, state = fleet
+    state["up"] = coordinator_up
+    sent = []
+
+    def handler(request):
+        sent.append(pacing_clock["now"])
+        return httpx.Response(200, json={"value": []})
+
+    async with make(handler) as source:
+        source._pacing_policy.stream_bucket = AsyncTokenBucket(2, capacity=1)
+        source._pacing_policy.app_bucket = AsyncTokenBucket(5, capacity=1)
+        for chat in ("a", "b", "c", "d"):
+            assert [page async for page in source.iter_message_pages(chat)] == [[]]
+    assert sent == ([0.0, 0.0, 0.0, 0.0] if coordinator_up else [0.0, 0.5, 1.0, 1.5])
+
+
+async def test_per_chat_pace_still_applies_with_the_fleet_bucket(source_factory, pacing_clock, fleet):
+    make, *_ = source_factory
+    sent = []
+
+    def handler(request):
+        sent.append(pacing_clock["now"])
+        return httpx.Response(200, json={"value": []})
+
+    async with make(handler) as source:
+        for _ in range(2):
+            assert [page async for page in source.iter_message_pages("chat")] == [[]]
+    assert sent == [0.0, 1.0]
+
+
+async def test_throttled_chat_page_still_backs_off_with_the_fleet_bucket(source_factory, pacing_clock, fleet, monkeypatch):
+    make, *_ = source_factory
+    pauses, calls = [], 0
+
+    async def pause(response, attempt):
+        pauses.append((response.status_code, response.headers.get("Retry-After")))
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"})
+        return httpx.Response(200, json={"value": []})
+
+    async with make(handler) as source:
+        monkeypatch.setattr(source, "_pause", pause)
+        assert [page async for page in source.iter_message_pages("chat")] == [[]]
+    assert pauses == [(429, "7")] and calls == 2

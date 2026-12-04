@@ -149,6 +149,7 @@ class GraphRateLimiter:
         self._bucket = self._local  # may be replaced by Redis bucket in ``maybe_init_redis``
         self._rate = rate
         self._burst = burst
+        self._shared: dict[str, _RedisTokenBucket] = {}  # fleet-wide buckets by key (acquire_shared)
         # Brief local contention should not cancel sibling streams and restart
         # an entire durable turn. Long provider cooldowns still defer immediately.
         self._admission_wait_s = float(os.environ.get('PROVIDER_ADMISSION_WAIT_SECONDS', '5'))
@@ -248,6 +249,23 @@ class GraphRateLimiter:
         except ProviderReadError:
             return None
         return getattr(self._bucket, "_redis", None)
+
+    async def acquire_shared(self, key: str, rate: float) -> bool:
+        """Take one token from the fleet-wide Redis bucket ``key`` (``rate``/s, one second of burst).
+
+        Returns False when no coordinator is configured or it keeps missing: the caller
+        then paces locally instead of failing the request."""
+        client = await self.redis()
+        if client is None:
+            return False
+        bucket = self._shared.get(key)
+        if bucket is None or bucket._redis is not client or bucket.rate != rate:
+            bucket = self._shared[key] = _RedisTokenBucket(client, "graph:bucket:" + key, rate, max(1.0, rate), fallback=None)
+        try:
+            await bucket.acquire()
+        except ProviderReadError:
+            return False
+        return True
 
     async def acquire(self, n: float = 1.0, reason: str = "graph_call") -> float:
         """Block until ``n`` tokens are available. Returns wait-seconds.
