@@ -1,0 +1,261 @@
+"""Shared / room mailboxes (Tier-1 handler): a turn resumed after a pause keeps what an earlier turn
+of the same snapshot stored instead of uploading every message and fetching every attachment again.
+
+Same failure as USER_MAIL on the test VM 2026-12-05 (each pause restarted the work and the restart
+drew the next throttle). The folder-skip / re-queue SQL is pinned against Postgres in
+tests/integration/test_mail_overlay_postgres.py.
+"""
+import asyncio
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
+
+_PATH = pathlib.Path(__file__).resolve().parents[2] / "workers" / "backup-worker" / "main.py"
+_spec = importlib.util.spec_from_file_location("tier1_mail_resume_worker", _PATH)
+_bw = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _bw
+_spec.loader.exec_module(_bw)
+
+
+def _msg(mid, att=False):
+    return {"id": mid, "subject": mid, "hasAttachments": att, "_source_mailbox": "primary",
+            "_source_folder_id": "F", "_full_folder_path": "/Inbox"}
+
+
+def _hash(m):
+    return hashlib.sha256(json.dumps(m).encode()).hexdigest()
+
+
+def _persist(monkeypatch, items, *, stored, done, attachment_only=(), store_attachments=True):
+    uploads, att_calls = [], []
+
+    async def carry(**kw):
+        return kw["items"], 0
+
+    async def upload(container, path, data, shard, max_retries=3):
+        uploads.append(path.rsplit("/", 1)[-1])
+        return {"success": True}
+
+    async def upsert(session, rows):
+        pass
+
+    async def rows_stored(snapshot_id, ids):
+        return {i: stored[i] for i in ids if i in stored}
+
+    async def parents_done(snapshot_id):
+        return set(done)
+
+    @asynccontextmanager
+    async def session_factory():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(_bw, "_carry_unchanged_secondary_mail", carry)
+    monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+    monkeypatch.setattr(_bw, "_mail_rows_stored", rows_stored)
+    monkeypatch.setattr(_bw, "_mail_attachment_parents_done", parents_done)
+    monkeypatch.setattr(_bw, "async_session_factory", session_factory)
+    monkeypatch.setattr(_bw.azure_storage_manager, "get_shard_for_resource", lambda *a: object())
+    monkeypatch.setattr(_bw.azure_storage_manager, "get_container_name", lambda *a: "email")
+    monkeypatch.setattr(_bw.azure_storage_manager, "build_blob_path", lambda *parts: "/".join(map(str, parts)))
+    monkeypatch.setattr(_bw._mail_raw, "externalize_allowed", lambda shard: False)
+
+    worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
+    worker.worker_id = "test"
+
+    async def attachments(graph, resource, snapshot, tenant, container, shard, msgs, failed_out=None, held_out=None):
+        att_calls.extend(m["id"] for m in msgs)
+        return 0, 0
+
+    worker._backup_message_attachments = attachments
+    snapshot = SimpleNamespace(id=uuid.uuid4(), job_id=uuid.uuid4())
+    asyncio.run(worker._persist_tier1_mail_items(
+        None, SimpleNamespace(id=uuid.uuid4()), snapshot, SimpleNamespace(id=uuid.uuid4()), items,
+        attachment_only=attachment_only, store_attachments=store_attachments))
+    return uploads, att_calls
+
+
+def test_resumed_turn_keeps_stored_messages_and_their_attachments(monkeypatch):
+    a, b, c, d = _msg("a", True), _msg("b", True), _msg("c"), _msg("d", True)
+    changed = dict(c, subject="edited since the earlier turn")
+    uploads, att_calls = _persist(
+        monkeypatch, [a, b, changed, d],
+        stored={"a": _hash(a), "b": _hash(b), "c": _hash(c)},   # d is new this turn
+        done={"a"})                                              # a's attachments already stored
+    assert sorted(uploads) == ["c", "d"]          # unchanged a, b not uploaded again; edited c is
+    assert sorted(att_calls) == ["b", "d"]        # a's attachments not fetched again
+
+
+def test_attachment_only_messages_get_attachments_but_no_message_upload(monkeypatch):
+    waiting, healed = _msg("w"), _msg("h", True)
+    uploads, att_calls = _persist(monkeypatch, [], stored={}, done=set(), attachment_only=[waiting, healed])
+    assert uploads == []
+    assert sorted(att_calls) == ["h", "w"]
+
+
+def test_each_messages_attachments_are_saved_before_the_phase_ends(monkeypatch):
+    """A turn killed mid-phase (deploy, restart, lost lease) used to lose every attachment of the
+    phase: one upsert ran at the very end. Test VM 2026-12-05: 0 rows after 10 min on 1,792 messages."""
+    saved = []
+
+    async def upsert(session, rows):
+        saved.extend(r["external_id"] for r in rows)
+
+    @asynccontextmanager
+    async def session_factory():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+    monkeypatch.setattr(_bw, "async_session_factory", session_factory)
+    seen_when_m2_listed = []
+
+    async def list_message_attachments(mailbox, msg_id):
+        if msg_id == "m2":
+            await asyncio.sleep(0.05)              # m1 finishes first
+            seen_when_m2_listed.extend(saved)
+        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
+
+    graph = SimpleNamespace(list_message_attachments=list_message_attachments)
+    asyncio.run(_bw.BackupWorker._backup_message_attachments(
+        SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
+        SimpleNamespace(id="t"), "container", None, [{"id": "m1"}, {"id": "m2"}]))
+    assert seen_when_m2_listed == ["m1::a"]
+    assert sorted(saved) == ["m1::a", "m2::a"]
+
+
+def test_folder_pages_are_stored_as_they_arrive_not_held():
+    """A shared mailbox's first backup held every message in memory until all folders were read,
+    so a pause in that step lost everything read so far."""
+    pages = [{"value": [_msg("a"), {"id": "gone", "@removed": {}}]},
+             {"value": [_msg("b")], "@odata.deltaLink": "cursor"}]
+
+    class Graph:
+        GRAPH_URL = "https://graph.example/v1.0"
+        async def _iter_pages(self, url, params=None, headers=None):
+            for p in pages:
+                yield p
+
+    stored = []
+
+    async def on_page(msgs):
+        stored.append([m["id"] for m in msgs])
+
+    worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
+    worker.worker_id = "t"
+    res = asyncio.run(worker._drain_tier1_folder_delta(Graph(), "u", "F", None, on_page=on_page))
+    assert stored == [["a"], ["b"]]
+    assert res["messages"] == [] and res["count"] == 2 and res["ok"] and res["delta_token"] == "cursor"
+    assert res["tombstoned"] == {"gone"}
+
+
+def test_inline_image_messages_get_their_attachments(monkeypatch):
+    inline = dict(_msg("inline"), body={"content": '<img src="cid:logo">'})
+    plain = dict(_msg("plain"), body={"content": "text"})
+    _, att_calls = _persist(monkeypatch, [inline, plain], stored={}, done=set())
+    assert att_calls == ["inline"]
+
+
+def test_store_without_attachments_defers_them(monkeypatch):
+    _, att_calls = _persist(monkeypatch, [_msg("a", True)], stored={}, done=set(), store_attachments=False)
+    assert att_calls == []
+
+
+def test_attachment_requests_stay_within_exchanges_per_mailbox_limit(monkeypatch):
+    state = {"now": 0, "max": 0}
+
+    async def list_message_attachments(mailbox, msg_id):
+        state["now"] += 1
+        state["max"] = max(state["max"], state["now"])
+        await asyncio.sleep(0.01)
+        state["now"] -= 1
+        return []
+
+    async def upsert(session, rows):
+        pass
+
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+    graph = SimpleNamespace(list_message_attachments=list_message_attachments)
+
+    def run():
+        state.update(now=0, max=0)
+        asyncio.run(_bw.BackupWorker._backup_message_attachments(
+            SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
+            SimpleNamespace(id="t"), "container", None, [{"id": f"m{i}"} for i in range(20)]))
+        return state["max"]
+
+    monkeypatch.delenv("MAIL_BATCH_PER_MAILBOX", raising=False)
+    assert run() == 4
+    monkeypatch.setenv("MAIL_BATCH_PER_MAILBOX", "2")
+    assert run() == 2
+
+
+def test_attachment_step_spreads_over_independently_paced_streams(monkeypatch):
+    """GraphClient paces per instance: one shared mailbox = one stream (test VM 2026-12-05: 0.35
+    requests in flight against Exchange's 4). MAILBOX_ATTACHMENT_STREAMS gives the step more streams
+    on the same app, each with its own pacing, still under the per-mailbox cap."""
+    used = []
+
+    class Graph:
+        _policy_cached = "shared-pacing"
+        async def list_message_attachments(self, mailbox, msg_id):
+            used.append((id(self), getattr(self, "_policy_cached", None)))
+            return []
+
+    async def upsert(session, rows):
+        pass
+
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+
+    def run():
+        used.clear()
+        g = Graph()
+        g._policy_cached = "original"
+        asyncio.run(_bw.BackupWorker._backup_message_attachments(
+            SimpleNamespace(worker_id="t"), g, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
+            SimpleNamespace(id="t"), "container", None, [{"id": f"m{i}"} for i in range(6)]))
+        return used
+
+    monkeypatch.delenv("MAILBOX_ATTACHMENT_STREAMS", raising=False)
+    calls = run()
+    assert len({c[0] for c in calls}) == 2                         # default: 2 streams
+    assert sum(1 for c in calls if c[1] == "original") == 3        # the clone has its own pacing
+    monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "1")
+    assert len({c[0] for c in run()}) == 1
+    monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "9")
+    assert len({c[0] for c in run()}) == 4                         # never above Exchange's 4 per mailbox
+
+
+def test_a_pause_during_the_attachment_step_ends_the_turn_and_fails_nothing(monkeypatch):
+    """Test VM 2026-12-05: a turn pause (BaseException) slipped past `except Exception`, every remaining
+    message was counted failed, its folders 'held back' and the snapshot stamped degraded: a false PARTIAL."""
+    from shared.provider_runtime import ProviderTurnDeferred
+    saved = []
+
+    async def upsert(session, rows):
+        saved.extend(r["external_id"] for r in rows)
+
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+
+    async def list_message_attachments(mailbox, msg_id):
+        if msg_id == "m2":
+            await asyncio.sleep(0.01)
+            raise ProviderTurnDeferred(SimpleNamespace(next_eligible_at=None, stage="app_pace_wait"))
+        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
+
+    graph = SimpleNamespace(list_message_attachments=list_message_attachments)
+    failed = set()
+    monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "1")
+    import pytest as _pt
+    with _pt.raises(ProviderTurnDeferred):
+        asyncio.run(_bw.BackupWorker._backup_message_attachments(
+            SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
+            SimpleNamespace(id="t"), "container", None, [{"id": "m1"}, {"id": "m2"}], failed_out=failed))
+    assert saved == ["m1::a"] and failed == set()      # m1 kept for the resumed turn; nothing failed

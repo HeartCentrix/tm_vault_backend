@@ -19,7 +19,7 @@ from shared.chat_catalogue import (_ACTIVE, RESUMABLE, ChatCatalogueConflict, Ch
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
-from shared.models import (ChatCaptureAttempt, ChatInventory, Job, JobStatus,
+from shared.models import (ChatCaptureAttempt, ProviderWork, ChatInventory, Job, JobStatus,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
@@ -573,12 +573,20 @@ def _message_read_refused(evidence_history) -> bool:
                for error in entry.get("capture_errors") or [] if isinstance(error, dict))
 
 
-def _refused_in_this_run(state, failure_reason, evidence_history) -> bool:
+EXPORT_INTERRUPTS_PER_RUN = 3
+
+
+def _refused_in_this_run(state, failure_reason, evidence_history, interrupted=0) -> bool:
     """Refused (above) earlier in this snapshot's run: later turns settle it without reading it again (Azure
     rehearsal 2026-12-04: re-read every turn, 2 paced requests plus waits each). It stays failed, so the
     snapshot is PARTIAL and names it, and the next backup reads it again. It still goes to the export sweep
-    (``_refused``) each turn until that captures it."""
-    return state == "FAILED" and _message_read_refused(evidence_history)
+    (``_refused``) each turn until that captures it, or rejects it: a rejected export attempt keeps only its
+    provenance, and retrying re-read the whole export every turn for good (fresh-1 2026-12-05: 26k rows)."""
+    # An export capture a handed-back turn cut short is retried next turn, ``EXPORT_INTERRUPTS_PER_RUN`` times:
+    # one that outlasts every turn (fresh-1 2026-12-05: 26k rows) would otherwise restart at page 1 for good.
+    return state == "FAILED" and (_message_read_refused(evidence_history)
+                                  or failure_reason == "chat_export_fallback rejected"
+                                  or interrupted >= EXPORT_INTERRUPTS_PER_RUN)
 
 
 async def _refused(session_factory, snapshot_id, cid, result) -> bool:
@@ -803,9 +811,17 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         return False
                     # Its own attempt failed (Microsoft 403/423...): it will not publish the chat, and members
                     # waiting on such capturers waited on each other for good (Railway 2026-11-05).
-                    return await session.scalar(select(ChatCaptureAttempt.state).where(
+                    latest = await session.scalar(select(ChatCaptureAttempt.state).where(
                         ChatCaptureAttempt.snapshot_id == theirs.id, ChatCaptureAttempt.chat_id == cid)
-                        .order_by(ChatCaptureAttempt.created_at.desc()).limit(1)) != "FAILED"
+                        .order_by(ChatCaptureAttempt.created_at.desc()).limit(1))
+                    if latest is None and final and await session.scalar(select(ProviderWork.id).where(
+                            ProviderWork.snapshot_id == theirs.id,
+                            ProviderWork.last_reason == "shared_chat_wait").limit(1)) is not None:
+                        # The owner already went through its whole chat list and is waiting itself: a chat
+                        # it never tried is not in its own list (fresh-1 2026-12-05: two members each owned
+                        # a chat the other's list lacked, and waited on each other for good).
+                        return False
+                    return latest != "FAILED"
             async def capture(cid, final=True):
                 await cancel_check()
                 scope = chat_scope(cid)
@@ -818,7 +834,12 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == cid)
                         .order_by(ChatCaptureAttempt.generation.desc()).limit(1))).first()
                     resuming = resume_enabled() and latest is not None and tuple(latest[:2]) == ("SUPERSEDED", RESUMABLE)
-                if previous is None and latest is not None and _refused_in_this_run(*latest):
+                    interrupted = 0
+                    if latest is not None and latest.failure_reason == "chat_export_fallback interrupted":
+                        interrupted = await session.scalar(select(func.count()).select_from(ChatCaptureAttempt).where(
+                            ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == cid,
+                            ChatCaptureAttempt.failure_reason == "chat_export_fallback interrupted"))
+                if previous is None and latest is not None and _refused_in_this_run(*latest, interrupted):
                     now = datetime.now(timezone.utc)
                     previous = CaptureResult("failed", None, False, 0, 0, 0, now, now, latest.failure_reason)
                 fast = not full_backup and not resuming

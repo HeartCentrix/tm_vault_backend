@@ -64,7 +64,8 @@ class Graph:
         return _message(mid, "updated " + mid)
 
 
-async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fail_replay=False, shard=True):
+async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fail_replay=False, shard=True,
+               earlier=None, small=False):
     worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
     worker.worker_id = "test"
     checkpoints, writes, deletes, stored = [], [], [], {}
@@ -85,6 +86,10 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
         return len(messages), len(messages) * 100
 
     resource_row = SimpleNamespace(extra_data={})
+    recorded = []
+
+    async def record(session, snapshot_id, fid, *, token, rows, fresh):
+        recorded.append((fid, token, rows, fresh))
 
     class Session:
         async def __aenter__(self):
@@ -111,7 +116,7 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
         "self": worker, "graph_client": graph, "user_id": "user", "mail_select": "id,subject,body",
         "mail_existing_tokens": {"folder": saved} if saved else {}, "mail_new_tokens": {},
         "folder_tree": {"folder": "/Inbox"},
-        "folder_tree_full": {"folder": {"sizeInBytes": 300}},
+        "folder_tree_full": {"folder": {"sizeInBytes": 10 if small else 300}},
         "mail_sem": asyncio.Semaphore(3), "_mail_streaming_enabled": True,
         "_stream_persist_folder_items": persist, "async_session_factory": Session,
         "_mail_persist_db_gate": lambda: asyncio.Semaphore(1),
@@ -120,6 +125,8 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
         "mail_progress": {"folders_done": 0, "msgs": 0}, "mail_folder_ids": ["folder"],
         "user_label_mail": "user", "_mail_folders_drained_ok": set(), "_running_as_mail_shard": shard,
         "_mail_folders_token_evicted": set(), "mail_tombstoned_ids": set(),
+        "_mail_drained_earlier": earlier or {}, "_mail_resumed_paths": [],
+        "record_folder_drained": record, "test_recorded": recorded,
         "settings": SimpleNamespace(MAIL_INTRA_FOLDER_SUBSHARD_ENABLED=True,
             MAIL_INTRA_FOLDER_MIN_BYTES=128, MAIL_INTRA_FOLDER_INCREMENTAL_JUMP_BYTES=128,
             MAIL_INTRA_FOLDER_TARGET_BYTES=200, MAIL_INTRA_FOLDER_MAX_SUBSHARDS=4),
@@ -275,3 +282,36 @@ def test_mid_drain_cursor_checkpoint_only_where_a_dead_run_is_rewound(shard, cop
     assert bool(checkpoints) is checkpointed
     assert env["mail_new_tokens"] == {"folder": "final"}, "the final gate still gets the cursor"
     assert env["_mail_folders_drained_ok"] == {"folder"}
+
+
+# ── A resumed turn does not re-read a folder this snapshot already stored ───────────────────────
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_resumed_turn_reports_a_stored_folder_as_before_and_reads_nothing(fresh):
+    graph = Graph()
+    rows, env, checkpoints, writes = asyncio.run(_run(
+        graph, saved="saved", earlier={"folder": {"token": "turn-1", "rows": 3, "fresh": fresh}}))
+    assert rows == [] and graph.calls == [] and writes == [] and not checkpoints
+    assert env["mail_new_tokens"] == {"folder": "turn-1"}          # the cursor the earlier turn earned
+    assert env["_mail_folders_drained_ok"] == {"folder"}
+    assert ("folder" in env["mail_existing_tokens"]) is not fresh   # a fresh read stays a fresh read
+    assert env["_mail_resumed_paths"] == ["/Inbox"]                  # its attachment work is re-queued
+
+
+def test_clean_drain_is_recorded_for_the_next_turn():
+    _, env, _, _ = asyncio.run(_run(Graph(), small=True))
+    assert env["test_recorded"] == [("folder", "baseline", 4, True)]
+
+
+def test_drain_that_saw_deletions_is_read_again_next_turn():
+    _, env, _, _ = asyncio.run(_run(Graph()))
+    assert env["mail_tombstoned_ids"] and env["test_recorded"] == []
+
+
+def test_copy_protocol_keeps_its_own_checkpoints():
+    token = _bw._COPY_CAPTURE_LEAF.set({"snapshot_id": "s", "partition_id": None, "resource_id": "r"})
+    try:
+        _, env, _, _ = asyncio.run(_run(Graph(), small=True))
+    finally:
+        _bw._COPY_CAPTURE_LEAF.reset(token)
+    assert env["test_recorded"] == []

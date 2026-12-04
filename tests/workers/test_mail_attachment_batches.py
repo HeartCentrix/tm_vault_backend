@@ -64,6 +64,11 @@ def capture(monkeypatch):
         JobCancelledMidFlight=type("JobCancelledMidFlight", (Exception,), {}),
         ChatCatalogueWorkLeaseMoved=type("ChatCatalogueWorkLeaseMoved", (Exception,), {}),
         RunAbandoned=type("RunAbandoned", (Exception,), {}))
+    async def no_parents_done(snapshot_id): return set()
+    async def save_nothing(items): pass
+    async def heal_nothing(*args): return []
+    namespace.update(_mail_attachment_parents_done=no_parents_done, _save_mail_attachment_items=save_nothing,
+                     _mail_attachments_to_heal=heal_nothing)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     worker = SimpleNamespace(worker_id="test-mail", ledger={})
     worker._shard_failure_ledger = lambda: worker.ledger
@@ -381,3 +386,35 @@ async def test_failed_content_download_is_repaired_before_the_mailbox_settles(ca
     assert all(item.extra_data["resolved"] for item in items)
     assert capture[-1]["_mail_attachment_gap"](items) == 0
     assert calls == ["binary", "binary"]
+
+
+async def test_paused_turn_keeps_finished_messages_and_resume_skips_them(capture):
+    """A pause (pace wait, 429, mailbox limit) threw away every message's attachments and the
+    resumed turn started again from the first message: big attachment-heavy mailboxes never
+    finished (fresh-1 2026-12-04: 11 turns, 0 attachments saved)."""
+    worker, resource, snapshot, tenant, ns = capture
+    saved = []
+
+    async def save(items): saved.extend(items)
+    async def parents_done(snapshot_id): return {i.extra_data["parent_item_id"] for i in saved}
+    ns["_save_mail_attachment_items"], ns["_mail_attachment_parents_done"] = save, parents_done
+    slow = attachment("b")
+    del slow["contentBytes"]
+    pause = [ProviderDeferred(None, 30)]
+
+    async def content(user_id, message_id, attachment_id):
+        if pause:
+            raise pause.pop()
+        return b"xyz"
+
+    first = Graph([{"m1": response("m1", [attachment("a")]), "m2": response("m2", [slow])}])
+    first.get_message_attachment_content = content
+    with pytest.raises(ProviderDeferred):
+        await run_capture(capture, first, ["m1", "m2"])
+    assert [i.external_id for i in saved] == ["m1::a"]
+
+    second = Graph([{"m2": response("m2", [slow])}])
+    second.get_message_attachment_content = content
+    items, _ = await run_capture(capture, second, ["m1", "m2"])
+    assert second.batch_calls == [["m2"]]
+    assert [i.external_id for i in items] == ["m2::b"] and items[0].extra_data["resolved"] is True

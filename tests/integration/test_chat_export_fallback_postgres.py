@@ -254,3 +254,69 @@ async def test_upgrade_tries_chats_an_older_backup_listed_hosted_elsewhere(store
     record = await scope_record(store, upgraded.snapshot_id)
     assert record["export_fallback_chats"] == ["x-tenant"] and record["external_tenant_chats"] == []
     assert len(sweeps) == 1
+
+
+async def test_rejected_export_fallback_is_not_retried_every_turn(store, source_adapter, monkeypatch):
+    """fresh-1 2026-12-05: a refused 26k-message meeting chat went to the export sweep every turn, its
+    publish was rejected every time (FAILED 'chat_export_fallback rejected', evidence = provenance only), so
+    the refused-this-run rule never matched and the backup re-read it for good. Once per snapshot run."""
+    from shared import chat_capture
+    sweeps = blocked_source(source_adapter, [row("removed", "r1", 4)], refused=("removed",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "x-tenant"]
+
+    async def rejecting(*, scope, session_factory, lease, label, provenance, **_):
+        return await chat_capture._reject(scope, session_factory, lease, label, provenance)  # validation disagreed
+    monkeypatch.setattr(chat_capture, "_publish_staged", rejecting)
+    scope = await legacy_scope(store)
+    for _turn in range(3):
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == ["removed"]
+    assert len(sweeps) == 1   # the export was tried once this run, not every turn
+
+
+async def test_export_fallback_cut_short_by_a_handed_back_turn_is_retried_next_turn(store, source_adapter, monkeypatch):
+    """fresh-1 2026-12-05: a rate wait handed the turn back in the middle of an export capture; the discard
+    was recorded as 'chat_export_fallback rejected', so the once-per-run rule above never retried it and the
+    chat stayed PARTIAL every run. Only a real rejection waits for the next backup."""
+    from shared import chat_capture
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import ProviderTurnDeferred
+    sweeps = blocked_source(source_adapter, [row("removed", "r1", 4)], refused=("removed",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "x-tenant"]
+    publish, calls = chat_capture._publish_staged, []
+
+    async def handed_back_once(**kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ProviderTurnDeferred(ProviderDeferred(None, 1))
+        return await publish(**kwargs)
+    monkeypatch.setattr(chat_capture, "_publish_staged", handed_back_once)
+    scope = await legacy_scope(store)
+    with pytest.raises(ProviderTurnDeferred):
+        await source_adapter.run(scope)
+    result = await source_adapter.run(scope)
+    assert result["outcome"] == "complete"
+    assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == []
+    assert len(sweeps) == 2
+
+
+async def test_export_fallback_interrupted_every_turn_stops_after_three_tries(store, source_adapter, monkeypatch):
+    """A chat whose export capture is cut short every turn (26k rows outlasting each turn) must not restart
+    from page 1 for good: three interrupted tries in one run, then it waits for the next backup."""
+    from shared import chat_capture
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import ProviderTurnDeferred
+    sweeps = blocked_source(source_adapter, [row("removed", "r1", 4)], refused=("removed",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "x-tenant"]
+
+    async def always_handed_back(**_):
+        raise ProviderTurnDeferred(ProviderDeferred(None, 1))
+    monkeypatch.setattr(chat_capture, "_publish_staged", always_handed_back)
+    scope = await legacy_scope(store)
+    for _turn in range(3):
+        with pytest.raises(ProviderTurnDeferred):
+            await source_adapter.run(scope)
+    for _turn in range(2):
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == ["removed"]
+    assert len(sweeps) == 3

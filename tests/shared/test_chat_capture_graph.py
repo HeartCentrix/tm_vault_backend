@@ -37,15 +37,22 @@ def pacing_clock(monkeypatch):
     module = importlib.import_module("shared.graph_ratelimit")
     clock = {"now": 0.0}
 
-    async def refill_timeout(awaitable, *, timeout):
-        awaitable.close()
-        clock["now"] += timeout
-        raise asyncio.TimeoutError
+    class refill_timeout:
+        """The bucket's wait for a token: advance the clock by it and time out at once."""
+        def __init__(self, delay):
+            self.delay = delay
+
+        async def __aenter__(self):
+            clock["now"] += self.delay
+            raise TimeoutError
+
+        async def __aexit__(self, *exc):
+            return False
 
     monkeypatch.setattr(module, "time", SimpleNamespace(
         monotonic=lambda: clock["now"], time=module.time.time))
     monkeypatch.setattr(module, "asyncio", SimpleNamespace(
-        Condition=asyncio.Condition, wait_for=refill_timeout, TimeoutError=asyncio.TimeoutError))
+        Condition=asyncio.Condition, timeout=refill_timeout, TimeoutError=asyncio.TimeoutError))
     return clock
 
 

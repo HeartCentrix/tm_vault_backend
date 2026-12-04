@@ -292,3 +292,30 @@ async def test_queued_sibling_withdraws_before_waiting_for_drain_receipt(redis_c
             execution.drain_task.cancel()
             tasks.append(execution.drain_task)
         await asyncio.gather(*tasks,return_exceptions=True)
+
+
+async def test_exit_never_waits_on_a_renewer_whose_cancel_was_swallowed(redis_client):
+    # tmv-fresh-1 2026-12-05: a OneDrive range download hung 2 h awaiting its admission renewer, which sat
+    # 'cancelling' in its sleep after a Redis call swallowed the CancelledError, renewing the slot forever.
+    module = importlib.import_module('shared.provider_admission')
+    admission = module.ScopedProviderAdmission(redis_client,
+        limits=module.AdmissionLimits(tenant_concurrency=1, lease_seconds=.3), namespace='swallow')
+    renew, entered = admission._renew_script, asyncio.Event()
+    async def swallowing(*args, **kwargs):
+        entered.set()
+        try:
+            await asyncio.sleep(.2)
+        except asyncio.CancelledError:
+            pass  # what the observed Redis call did
+        return True
+    admission._renew_script = swallowing
+    selected = scope(module)
+    async def hold():
+        async with admission.admit(selected, wait_budget=0):
+            await entered.wait()  # exit while the renewer is inside the Redis call
+    task = asyncio.create_task(hold())
+    done, _ = await asyncio.wait({task}, timeout=3)
+    assert done, 'exit waited on a renewer that swallowed its cancel'
+    admission._renew_script = renew
+    async with admission.admit(selected, wait_budget=0):
+        pass  # the slot was released

@@ -405,9 +405,11 @@ async def stage_versions(session, *, lease: CaptureLease, items: list[CapturedCh
         return StageResult(0, 0)
     # Hash lookup precedes payload construction/transmission for unchanged versions. (key, hash)
     # pairs probe uq_chat_item_version exactly; the hash alone read every version of the chat per page.
+    # KEY SHARE: a version found unreferenced (a rejected attempt's) is one the collector may delete; it
+    # skips locked rows, so the version outlives this insert (fresh-1 2026-12-05: FK violation).
     version_keys = text("SELECT v.id, v.version_sha256 FROM unnest(CAST(:keys AS text[]), CAST(:hashes AS text[])) AS p(k, h) "
         "JOIN chat_item_versions v ON v.tenant_id = CAST(:tenant AS uuid) AND v.chat_id = :chat "
-        "AND v.logical_key = p.k AND v.version_sha256 = p.h")
+        "AND v.logical_key = p.k AND v.version_sha256 = p.h FOR KEY SHARE OF v")
     pairs = {"keys": list(keyed), "hashes": [v[0] for v in keyed.values()], "tenant": str(scope.tenant_id), "chat": scope.chat_id}
     versions = (await session.execute(version_keys, pairs)).all()
     by_hash = {v.version_sha256: v for v in versions}

@@ -652,3 +652,25 @@ async def test_census_prune_reads_only_the_settled_run_not_the_table(store):
     async with store.factory.begin() as db:                          # batch-bounded
         assert (await db.execute(text(archive_capture._DELETE_ITEMS), {'sid': settled.fence.snapshot_id,
             'batch': 500, 'gen': UUID(int=0), 'after': ''})).one()[2] == 500
+
+
+async def test_reuse_marks_items_with_a_hash_join_whatever_the_statistics(store):
+    """fresh-1 2026-12-05: this run's archive_item_work rows postdated the last ANALYZE, so the planner
+    nested-looped the prior's 116k items for each of 137k rows (47 min at full CPU, holding the job row
+    and stalling other users' turns). The reuse UPDATE runs with nested loops off, and only it."""
+    from sqlalchemy import event
+    await _with_reuse_rule(store)
+    prior = await _partial_prior(store)
+    current = await capture(store)
+    await _walk_with_failed_folder(current)
+    seen = []
+    def record(conn, cursor, statement, params, context, executemany):
+        if 'enable_nestloop' in statement or "'kind','reuse'" in statement:
+            seen.append(statement.split()[0] + (' off' if 'off' in statement else ' on' if 'enable_nestloop' in statement else ''))
+    engine = store.factory.kw['bind'].sync_engine
+    event.listen(engine, 'before_cursor_execute', record)
+    try:
+        await current.classify(prior.fence.snapshot_id)
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
+    assert seen == ['SET off', 'UPDATE', 'SET on']

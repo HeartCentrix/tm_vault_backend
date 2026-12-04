@@ -193,6 +193,8 @@ The first sync is the painful one. Plan for **3 weeks total**.
 
 ---
 
+> Upgrading or installing this release: see `UPGRADE_AND_FRESH_INSTALL.md`.
+
 ## 5. Day-2 operations
 
 ### Monitor 429 rate (the canary)

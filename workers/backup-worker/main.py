@@ -356,6 +356,45 @@ async def _bulk_upsert_snapshot_items(session, rows: List[Dict[str, Any]]) -> in
     return total
 
 
+async def _mail_attachment_parents_done(snapshot_id) -> set:
+    """Messages whose attachments an earlier, paused turn of this snapshot already stored."""
+    async with async_session_factory() as session:
+        rows = await session.scalars(select(SnapshotItem.extra_data["parent_item_id"].as_string()).where(
+            SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == "EMAIL_ATTACHMENT").distinct())
+        return {r for r in rows if r}
+
+
+async def _mail_attachments_to_heal(snapshot, resource_id, message, limit) -> list:
+    """Messages whose attachments a PARTIAL backup in this mailbox's history never captured."""
+    from shared.mail_snapshot_reuse import mail_attachments_to_heal
+    try:
+        async with async_session_factory() as session:
+            return await mail_attachments_to_heal(
+                session, resource_id=resource_id, target_snapshot_id=snapshot.id, current_job_id=snapshot.job_id,
+                folder_ids=((message or {}).get("partitionFilter") or {}).get("folderIds"), limit=limit)
+    except Exception as exc:
+        print(f"[USER_MAIL] attachment heal skipped for {resource_id}: {type(exc).__name__}: {exc}")
+        return []
+
+
+async def _mail_rows_stored(snapshot_id, ids) -> dict:
+    """{external_id: content_hash} of EMAIL rows an earlier, paused turn of this snapshot stored."""
+    ids = sorted({str(i) for i in ids if i})
+    if not ids:
+        return {}
+    async with async_session_factory() as session:
+        rows = await session.execute(select(SnapshotItem.external_id, SnapshotItem.content_hash).where(
+            SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == "EMAIL",
+            SnapshotItem.external_id.in_(ids)))
+        return {r[0]: r[1] for r in rows}
+
+
+async def _save_mail_attachment_items(items) -> None:
+    from shared.snapshot_item_writes import snapshot_item_rows
+    async with async_session_factory() as session:
+        await _bulk_upsert_snapshot_items(session, snapshot_item_rows(items))
+
+
 async def _persist_entra_snapshot_items(session, items):
     """Provider resumption may replay records already committed by an earlier turn."""
     from shared.snapshot_item_writes import snapshot_item_rows
@@ -3410,6 +3449,23 @@ def mailbox_batch_concurrency(raw: Optional[str], default: int = 4) -> int:
     except (TypeError, ValueError):
         return default
     return max(1, value)
+
+
+def mailbox_attachment_streams(env=None) -> int:
+    """``MAILBOX_ATTACHMENT_STREAMS`` (default 2, 1..4): independently paced Graph clients a shared /
+    room mailbox's attachment step uses. 4 is Exchange's concurrent-request limit per mailbox."""
+    try:
+        return max(1, min(4, int((os.environ if env is None else env).get("MAILBOX_ATTACHMENT_STREAMS") or 2)))
+    except ValueError:
+        return 2
+
+
+def _fresh_graph_stream(client):
+    """Same app and credentials as ``client``, with its own request pacing (built lazily per instance)."""
+    import copy
+    clone = copy.copy(client)
+    clone.__dict__.pop("_policy_cached", None)
+    return clone
 
 
 async def gather_bounded(factories: Iterable[Any], limit: int) -> List[Any]:
@@ -8357,6 +8413,17 @@ class BackupWorker:
                         when the folder_tree fetch returned empty — keeps
                         us functional even if folder enumeration 403s."""
                         _tok_key = fid or "__all__"
+                        _earlier = _mail_drained_earlier.get(fid) if fid else None
+                        if _earlier:
+                            # An earlier turn of THIS snapshot drained and stored the
+                            # whole folder: report it as that turn did, read nothing.
+                            mail_new_tokens[_tok_key] = _earlier["token"]
+                            if _earlier.get("fresh"):
+                                mail_existing_tokens.pop(_tok_key, None)
+                            _mail_folders_drained_ok.add(fid)
+                            _mail_resumed_paths.append(folder_tree.get(fid) or "")
+                            mail_progress["folders_done"] += 1
+                            return []
                         # Bare bootstrap (no-cursor) target for this folder,
                         # derived up front so the 410/resyncRequired arm below
                         # can fall back to it without re-deriving anything.
@@ -8844,6 +8911,21 @@ class BackupWorker:
                             _folder_persisted_ok or not _mail_streaming_enabled
                         ):
                             _mail_folders_drained_ok.add(fid)
+                        # Not a folder whose read saw deletions: the carry-forward must
+                        # get those tombstones again, so a resumed turn re-reads it.
+                        if (fid and delta_out and _folder_walk_ok and _folder_persisted_ok
+                                and not _folder_tombstoned_ids
+                                and _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None):
+                            try:
+                                async with async_session_factory() as _rf:
+                                    await record_folder_drained(
+                                        _rf, snapshot.id, fid, token=delta_out, rows=len(local_out),
+                                        fresh=(not mail_existing_tokens.get(_tok_key)
+                                               or _tok_key in _mail_folders_token_evicted))
+                                    await _rf.commit()
+                            except Exception as _rf_err:
+                                print(f"[{self.worker_id}] [USER_MAIL] folder {fid[:8]} resume "
+                                      f"record failed (a resumed turn reads it again): {_rf_err}")
 
                         mail_progress["folders_done"] += 1
                         mail_progress["msgs"] += len(local_out)
@@ -8871,6 +8953,22 @@ class BackupWorker:
                             if isinstance(r, list):
                                 out.extend(r)
 
+                    from shared.mail_turn_resume import (
+                        folders_drained_earlier, messages_awaiting_attachments, record_folder_drained,
+                    )
+                    _mail_drained_earlier: Dict[str, Dict[str, Any]] = {}
+                    _mail_resumed_paths: List[str] = []
+                    if _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None:
+                        try:
+                            async with async_session_factory() as _rs:
+                                _mail_drained_earlier = await folders_drained_earlier(
+                                    _rs, snapshot.id, {f: folder_tree.get(f) or "" for f in mail_folder_ids if f})
+                        except Exception as _rs_err:
+                            print(f"[{self.worker_id}] [USER_MAIL] resume state unreadable "
+                                  f"(reading every folder): {_rs_err}")
+                        if _mail_drained_earlier:
+                            print(f"[{self.worker_id}] [USER_MAIL] {user_label_mail}: resuming — "
+                                  f"{len(_mail_drained_earlier)} folder(s) already stored by an earlier turn")
                     try:
                         await asyncio.wait_for(
                             _drain_mail_parallel(), timeout=mail_timeout_s,
@@ -9245,7 +9343,22 @@ class BackupWorker:
                             f"persist: {_mail_persisted_total} msgs, "
                             f"{_mail_persisted_bytes} bytes committed"
                         )
-                        return _mail_attachment_candidates(out)
+                        _cands = _mail_attachment_candidates(out)
+                        if _mail_resumed_paths:
+                            try:
+                                async with async_session_factory() as _ps:
+                                    _waiting = await messages_awaiting_attachments(
+                                        _ps, snapshot.id, _mail_resumed_paths)
+                            except Exception as _ps_err:
+                                _waiting = []
+                                await self._stamp_snapshot_degraded(
+                                    snapshot.id, f"attachments of resumed folders not re-queued: "
+                                                 f"{type(_ps_err).__name__}")
+                            _have = {t[2] for t in _cands}
+                            _cands += [("EMAIL", m.get("subject") or "(no subject)", m.get("id"), {"raw": m},
+                                        folder_tree.get(m.get("parentFolderId")) or "")
+                                       for m in _waiting if m.get("id") not in _have]
+                        return _cands
 
                     return out
 
@@ -13770,6 +13883,17 @@ class BackupWorker:
                         # icons in recovery. Detect `cid:` in the body and
                         # force-include those messages too.
                         emails_with_att = [t[3]["raw"] for t in _mail_attachment_candidates(items_data)]
+                        from shared.mail_snapshot_reuse import mail_attachment_heal_max
+                        _heal_max = mail_attachment_heal_max()
+                        _heal = await _mail_attachments_to_heal(snapshot, resource.id, message, _heal_max)
+                        if len(_heal) >= _heal_max:
+                            await self._stamp_snapshot_degraded(
+                                snapshot.id, f"attachments of {_heal_max}+ earlier messages still being recaptured")
+                        _have = {m.get("id") for m in emails_with_att}
+                        emails_with_att += [m for m in _heal if m.get("id") not in _have]
+                        if _heal:
+                            print(f"[{self.worker_id}] [USER_MAIL] {resource.display_name or resource.id}: "
+                                  f"recapturing attachments of {len(_heal)} message(s) an earlier PARTIAL backup missed")
                         if emails_with_att:
                             try:
                                 att_items, att_bytes = await self._usermail_backup_attachments(
@@ -14511,6 +14635,11 @@ class BackupWorker:
         # per-msg path in _one_message (graph_client.list_message_
         # attachments follows nextLink); those are rare. Attachments
         # without `id` are dropped same as before.
+        # A paused turn (pace wait, 429, mailbox limit) stored the messages it finished:
+        # resume after them instead of downloading the whole mailbox again.
+        _done = await _mail_attachment_parents_done(snapshot.id)
+        if _done:
+            messages_with_attachments = [m for m in messages_with_attachments if m.get("id") not in _done]
         from shared.graph_batch import BatchReadError, BatchRequest
         msg_ids = [m.get("id") for m in messages_with_attachments if m.get("id")]
         att_lists_cache: Dict[str, List[Dict[str, Any]]] = {}
@@ -15098,6 +15227,15 @@ class BackupWorker:
             *[_one_message(m) for m in messages_with_attachments],
             return_exceptions=True,
         )
+        _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
+        _errors = [r for r in results if isinstance(r, BaseException)]
+        if _errors and all(isinstance(r, _pauses) for r in _errors):
+            # Keep every message this turn captured in full; only those are skipped on resume.
+            finished = [it for r in results if isinstance(r, tuple) and r[0]
+                        and all((x.extra_data or {}).get("resolved") for x in r[0]) for it in r[0]]
+            if finished:
+                await _save_mail_attachment_items(finished)
+            raise _errors[0]
         all_items: List[SnapshotItem] = []
         total_bytes = 0
         for r in results:
@@ -29147,6 +29285,7 @@ class BackupWorker:
         user_id: str,
         fid: str,
         saved_token: Optional[str],
+        on_page=None,
     ) -> Dict[str, Any]:
         """Drain ONE primary-mailbox folder's message delta.
 
@@ -29179,16 +29318,25 @@ class BackupWorker:
             msgs: List[Dict[str, Any]] = []
             tomb: Set[str] = set()
             token: Optional[str] = None
+            count = 0
             try:
                 async for page in graph_client._iter_pages(
                     url, params=params,
                     headers=mail_delta_request_headers(),
                 ):
+                    page_msgs: List[Dict[str, Any]] = []
                     for m in page.get("value", []) or []:
                         if is_delta_tombstone(m):
                             tomb.add(str(m.get("id") or ""))
                             continue
-                        msgs.append(m)
+                        page_msgs.append(m)
+                    count += len(page_msgs)
+                    if on_page is not None:
+                        # Stored now, not held: a shared mailbox's first backup no longer keeps
+                        # every message in memory, and a pause loses at most this page.
+                        await on_page(page_msgs)
+                    else:
+                        msgs.extend(page_msgs)
                     if "@odata.deltaLink" in page:
                         token = page["@odata.deltaLink"]
             except Exception as exc:
@@ -29206,7 +29354,7 @@ class BackupWorker:
                     f"failed: {type(exc).__name__}: {exc}"
                 )
                 return result
-            result.update(messages=msgs, tombstoned=tomb, delta_token=token, ok=True)
+            result.update(messages=msgs, tombstoned=tomb, delta_token=token, ok=True, count=count)
             return result
 
     async def _backup_mailbox_delta(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
@@ -29248,13 +29396,83 @@ class BackupWorker:
         saved: Dict[str, str] = {} if force_full else saved_before
         fids = list(primary_tree.keys())
         limit = mailbox_parallel_folders(os.getenv("MAILBOX_PARALLEL_FOLDERS"))
-        drains = await gather_bounded(
-            [
-                (lambda f=f: self._drain_tier1_folder_delta(graph_client, user_id, f, saved.get(f)))
-                for f in fids
-            ],
-            limit,
+        # Folders an earlier, paused turn of THIS snapshot drained and stored in full: reported as
+        # that turn did (its cursor), not read again (shared/mail_turn_resume.py).
+        from shared.mail_turn_resume import (
+            folders_drained_earlier, messages_awaiting_attachments, record_folder_drained,
         )
+        earlier: Dict[str, Dict[str, Any]] = {}
+        try:
+            async with async_session_factory() as _rs:
+                earlier = await folders_drained_earlier(_rs, snapshot.id, primary_tree)
+        except Exception as _rs_err:
+            print(f"[{self.worker_id}]   [TIER1-MAIL] resume state unreadable (reading every folder): {_rs_err}")
+        if earlier:
+            print(f"[{self.worker_id}]   [TIER1-MAIL] resuming — {len(earlier)} folder(s) already stored by an earlier turn")
+        to_drain = [f for f in fids if f not in earlier]
+        # Pages are stored while the folders are read: a cancelled job must stop before any write.
+        await _raise_if_job_cancelled(getattr(snapshot, "job_id", None))
+        held_fids: Set[str] = set()
+        stream_failed: Set[str] = set()
+        stored_per_folder: Dict[str, int] = {}
+        fresh_stats = {"msgs": 0, "count": 0, "bytes": 0}
+        att_candidates: List[Dict[str, Any]] = []
+        compiled_excl = self._compile_exclusions(exclusions) if exclusions else None
+
+        async def _store_page(fid: str, msgs: List[Dict[str, Any]]) -> None:
+            for m in msgs:
+                m["_source_mailbox"] = "primary"
+                m["_source_folder_id"] = fid
+                m["_full_folder_path"] = primary_tree.get(m.get("parentFolderId", "")) or primary_tree.get(fid) or ""
+            if compiled_excl:
+                msgs = [m for m in msgs if not self._item_is_excluded_compiled("EMAIL", m, compiled_excl)]
+            fresh_stats["msgs"] += len(msgs)
+            stored_per_folder[fid] = stored_per_folder.get(fid, 0) + len(msgs)
+            # Attachment work runs after every folder is stored; keep only what it reads. The
+            # cid: test needs the body, so it is decided here (inline images, as USER_MAIL does).
+            att_candidates.extend(
+                {k: m.get(k) for k in ("id", "parentFolderName", "_source_mailbox", "_source_folder_id",
+                                       "_full_folder_path")}
+                for m in msgs if _mail_needs_attachments(m))
+            n, b, failed_fids = await self._persist_tier1_mail_items(
+                graph_client, resource, snapshot, tenant, msgs, held_out=held_fids, store_attachments=False)
+            fresh_stats["count"] += n
+            fresh_stats["bytes"] += b
+            stream_failed.update(failed_fids)
+
+        async def _drain_store_record(f: str) -> Dict[str, Any]:
+            res = await self._drain_tier1_folder_delta(
+                graph_client, user_id, f, saved.get(f), on_page=lambda msgs, f=f: _store_page(f, msgs))
+            # Recorded the moment this folder is stored, so a turn killed while other folders are
+            # still being read resumes past it (not after the whole mailbox was read).
+            if (isinstance(res, dict) and res.get("ok") and res.get("delta_token") and not res.get("tombstoned")
+                    and f not in stream_failed):
+                try:
+                    async with async_session_factory() as _rf:
+                        await record_folder_drained(
+                            _rf, snapshot.id, f, token=res["delta_token"], rows=stored_per_folder.get(f, 0),
+                            fresh=not saved.get(f) or bool(res.get("evicted")))
+                        await _rf.commit()
+                except Exception as _rf_err:
+                    print(f"[{self.worker_id}]   [TIER1-MAIL] folder {f[:8]} resume record failed: {_rf_err}")
+            return res
+
+        _drained = dict(zip(to_drain, await gather_bounded(
+            [(lambda f=f: _drain_store_record(f)) for f in to_drain],
+            limit,
+        )))
+        # A folder cut short by this turn's pause is not a failed folder: end the turn here (as the
+        # USER_MAIL drain does) so it can never be counted, stamped or carried as one.
+        from shared.provider_runtime import check_provider_turn
+        check_provider_turn()
+        for _r in _drained.values():
+            if isinstance(_r, BaseException) and not isinstance(_r, Exception):
+                raise _r
+        drains = [_drained[f] if f not in earlier else {
+            "ok": True, "delta_token": earlier[f]["token"], "messages": [], "tombstoned": set(),
+            # A folder read from scratch earlier stays a fresh read even if a saved cursor exists.
+            "evicted": bool(earlier[f].get("fresh") and saved.get(f)),
+        } for f in fids]
 
         items: List[Dict[str, Any]] = []
         tombstoned: Set[str] = set()
@@ -29292,7 +29510,7 @@ class BackupWorker:
             f"[{self.worker_id}]   [TIER1-MAIL] {len(fids)} folder(s): "
             f"{len(ok_keys)} drained ok, {len(bootstrapped)} bootstrapped, "
             f"{len(evicted)} evicted, {len(failed)} failed; "
-            f"{len(items)} fresh message(s), {len(tombstoned)} tombstone(s)"
+            f"{fresh_stats['msgs'] + len(items)} fresh message(s), {len(tombstoned)} tombstone(s)"
         )
 
         # Secondary tiers: same full per-folder listings as the legacy walk.
@@ -29342,10 +29560,40 @@ class BackupWorker:
         # strand messages the cursors would otherwise skip next run.
         await _raise_if_job_cancelled(getattr(snapshot, "job_id", None))
 
-        held_fids: Set[str] = set()
+        # Attachment work an earlier turn left for the folders skipped above, and attachments a
+        # PARTIAL backup in this mailbox's history never captured.
+        attachment_only: List[Dict[str, Any]] = []
+        if earlier:
+            try:
+                async with async_session_factory() as _ps:
+                    attachment_only += await messages_awaiting_attachments(
+                        _ps, snapshot.id, [primary_tree.get(f) or "" for f in earlier])
+            except Exception as _ps_err:
+                await self._stamp_snapshot_degraded(
+                    snapshot.id, f"attachments of resumed folders not re-queued: {type(_ps_err).__name__}")
+        from shared.mail_snapshot_reuse import mail_attachment_heal_max
+        _heal_max = mail_attachment_heal_max()
+        _heal = await _mail_attachments_to_heal(snapshot, resource.id, None, _heal_max)
+        if len(_heal) >= _heal_max:
+            await self._stamp_snapshot_degraded(
+                snapshot.id, f"attachments of {_heal_max}+ earlier messages still being recaptured")
+        if _heal:
+            print(f"[{self.worker_id}]   [TIER1-MAIL] recapturing attachments of {len(_heal)} message(s) "
+                  f"an earlier PARTIAL backup missed")
+        attachment_only += _heal
+        for m in attachment_only:
+            _fid = m.get("_source_folder_id") or m.get("parentFolderId")
+            m.setdefault("_source_mailbox", "primary")
+            m.setdefault("_source_folder_id", _fid)
+            m.setdefault("_full_folder_path", primary_tree.get(_fid) or "")
+
         fresh_count, fresh_bytes, persist_failed_fids = await self._persist_tier1_mail_items(
             graph_client, resource, snapshot, tenant, items, held_out=held_fids,
+            attachment_only=att_candidates + attachment_only,
         )
+        fresh_count += fresh_stats["count"]
+        fresh_bytes += fresh_stats["bytes"]
+        persist_failed_fids |= stream_failed
         if held_fids:
             ok_keys -= held_fids
             print(f"[{self.worker_id}]   [TIER1-MAIL] {len(held_fids)} folder(s) keep their cursor: an "
@@ -29387,7 +29635,7 @@ class BackupWorker:
                 # Nothing changed (no message, delete, failed/evicted/bootstrapped
                 # or vanished folder, no row): point at the prior, don't copy.
                 _tier1_unchanged = (
-                    not items and not tombstoned and not failed and not evicted
+                    not items and not fresh_stats["msgs"] and not tombstoned and not failed and not evicted
                     and not fresh_complete and not persist_failed_fids and not gone_fids
                     and not fresh_count
                 )
@@ -29690,6 +29938,8 @@ class BackupWorker:
         tenant: Tenant,
         items: List[Dict[str, Any]],
         held_out: Optional[Set[str]] = None,
+        attachment_only: Sequence[Dict[str, Any]] = (),
+        store_attachments: bool = True,
     ) -> Tuple[int, int, Set[str]]:
         """Persist Tier-1 mailbox messages (blob + inline raw + source_mailbox
         rows) and the attachments of those flagged hasAttachments. Extracted
@@ -29718,9 +29968,15 @@ class BackupWorker:
         container = azure_storage_manager.get_container_name(str(tenant.id), "email")
         _body_keep = _mail_raw.inline_max_bytes()
 
+        # A turn resumed after a pause re-reads what an earlier turn of THIS snapshot stored: keep
+        # those rows (same content) and their attachments instead of uploading/fetching them again.
+        _stored = await _mail_rows_stored(snapshot.id, [m.get("id") for m in items])
+        to_store = [m for m in items if _stored.get(str(m.get("id")))
+                    != hashlib.sha256(json.dumps(m).encode()).hexdigest()]
+
         # Upload ALL messages in parallel, batch DB insert per 50-msg chunk
         batch_size = 50
-        batches = [items[i:i+batch_size] for i in range(0, len(items), batch_size)]
+        batches = [to_store[i:i+batch_size] for i in range(0, len(to_store), batch_size)]
 
         async def backup_batch(batch):
             upload_tasks = []
@@ -29798,7 +30054,12 @@ class BackupWorker:
         # Phase: capture attachments for messages that have them. afi.ai stores
         # each fileAttachment as a separate restorable item linked to the parent
         # message — without this, restored emails have empty attachment stubs.
-        att_msgs = [m for m in items if m.get("hasAttachments")]
+        # Inline (cid:) images count too: hasAttachments ignores them (as in USER_MAIL).
+        att_msgs = [m for m in items if _mail_needs_attachments(m)] if store_attachments else []
+        _seen = {m.get("id") for m in att_msgs}
+        att_msgs += [m for m in attachment_only if m.get("id") not in _seen]
+        _done = await _mail_attachment_parents_done(snapshot.id) if att_msgs else set()
+        att_msgs = [m for m in att_msgs if m.get("id") not in _done]
         if att_msgs:
             att_failed: Set[str] = set()
             att_held: Set[str] = set()
@@ -29814,7 +30075,7 @@ class BackupWorker:
             bytes_added += att_bytes
             print(f"[{self.worker_id}]   [ATTACHMENTS] Captured {att_count} email attachment(s), {att_bytes} bytes")
 
-        fid_by_msg = {str(m.get("id")): m.get("_source_folder_id") for m in items if m.get("id")}
+        fid_by_msg = {str(m.get("id")): m.get("_source_folder_id") for m in (*items, *attachment_only) if m.get("id")}
         failed_folder_ids: Set[str] = {
             str(fid_by_msg[mid]) for mid in failed_msg_ids_all if fid_by_msg.get(mid)
         }
@@ -29839,10 +30100,18 @@ class BackupWorker:
 
         Bounded concurrency keeps us under Graph throttling — each message
         round-trip + N attachment downloads can add up fast on big inboxes."""
-        sem = asyncio.Semaphore(8)
+        # Every request here hits this one mailbox: Exchange runs at most 4 per (app, mailbox).
+        sem = asyncio.Semaphore(mailbox_batch_concurrency(
+            os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4))
         total_bytes = 0
+        # GraphClient paces requests per instance, so one mailbox on one client is one stream
+        # (test VM 2026-12-05: 0.35 requests in flight against Exchange's 4). Spread the messages
+        # over a few clients on the same app, each with its own pacing: the per-mailbox cap above
+        # and the fleet-wide admission still bound the total.
+        streams = [graph_client] + [_fresh_graph_stream(graph_client)
+                                    for _ in range(mailbox_attachment_streams() - 1)]
 
-        async def process_one_message(msg: Dict[str, Any]) -> Tuple[List[dict], int]:
+        async def process_one_message(msg: Dict[str, Any], graph_client=graph_client) -> Tuple[List[dict], int]:
             msg_id = msg.get("id")
             if not msg_id:
                 return [], 0
@@ -29967,10 +30236,26 @@ class BackupWorker:
                 })
             return local_items, local_bytes
 
+        async def process_and_save(msg: Dict[str, Any], stream) -> Tuple[List[dict], int]:
+            # Each message's rows land as soon as it finishes: a turn paused or killed mid-phase
+            # keeps them, and its resumed turn skips those messages (_persist_tier1_mail_items).
+            # Before, one upsert at the end lost every attachment of the phase on any pause.
+            # ponytail: one small transaction per message; buffer into chunks if that ever shows up.
+            rows, nbytes = await process_one_message(msg, stream)
+            if rows:
+                async with async_session_factory() as session:
+                    await _bulk_upsert_snapshot_items(session, rows)
+            return rows, nbytes
+
         results = await asyncio.gather(
-            *[process_one_message(m) for m in messages_with_attachments],
+            *[process_and_save(m, streams[i % len(streams)]) for i, m in enumerate(messages_with_attachments)],
             return_exceptions=True,
         )
+        # A turn pause is not a failed message: end the turn here (rows already saved stay; the
+        # resumed turn skips them) so it is never counted, held back or stamped as a failure.
+        for r in results:
+            if isinstance(r, BaseException) and not isinstance(r, Exception):
+                raise r
         all_rows: List[dict] = []
         for _m, r in zip(messages_with_attachments, results):
             if isinstance(r, tuple):
@@ -29980,26 +30265,6 @@ class BackupWorker:
             elif failed_out is not None and _m.get("id"):
                 failed_out.add(str(_m.get("id")))
 
-        if all_rows:
-            # UPSERT-or-skip semantics: incremental backups re-encounter the
-            # same (snapshot, external_id, item_type) tuples on flagged
-            # messages whose attachments were already captured in this
-            # snapshot. session.add_all() raises UniqueViolation on
-            # uq_snapshot_items_snap_ext_type and rolls back the whole
-            # commit — losing every attachment from every other message in
-            # the batch (observed Railway 2026-05-13 on Vinay Chauhan).
-            # on_conflict_do_nothing keeps already-persisted rows intact
-            # and silently skips the duplicate insert.
-            #
-            # Chunked via _bulk_upsert_snapshot_items for the same reason
-            # as _backup_event_attachments: `all_rows` is the union of
-            # every attachment across every flagged message in the batch,
-            # with no page cap, so one statement crosses the 32,767
-            # bind-parameter ceiling at ~2.1k attachment rows and fails
-            # the handler outright. Identical ON CONFLICT target, so the
-            # duplicate-skip behaviour above is unchanged.
-            async with async_session_factory() as session:
-                await _bulk_upsert_snapshot_items(session, all_rows)
         return len(all_rows), total_bytes
 
     async def backup_onedrive(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,

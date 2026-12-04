@@ -26,7 +26,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
@@ -134,7 +134,8 @@ async def env(monkeypatch):
 
     path = Path(__file__).resolve().parents[2] / "workers/backup-worker/main.py"
     tree = ast.parse(path.read_text())
-    names = {"_usermail_backup_attachments", "EnumerationFailed", "mailbox_batch_concurrency"}
+    names = {"_usermail_backup_attachments", "EnumerationFailed", "mailbox_batch_concurrency",
+             "_mail_attachment_parents_done"}
     nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
              and n.name in names]
     ns = dict(asyncio=asyncio, os=os, hashlib=hashlib, time=time, json=json, uuid=uuid, datetime=datetime,
@@ -148,6 +149,16 @@ async def env(monkeypatch):
               _extract_cid_refs_from_body=lambda body: set(),
               ProviderDeferred=ProviderDeferred, ProviderBudgetExhausted=ProviderBudgetExhausted,
               ProviderTurnDeferred=ProviderTurnDeferred)
+    saved_early = []
+
+    async def save_early(items):
+        # The worker's own upsert; here, the same rows a caller persists (with this test's backend).
+        async with factory.begin() as s:
+            for item in items:
+                item.backend_id = backend
+                s.add(item)
+        saved_early.extend(items)
+    ns.update(async_session_factory=factory, select=select, _save_mail_attachment_items=save_early)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
     worker = SimpleNamespace(worker_id="test-mail-reuse")
     worker._usermail_backup_attachments = MethodType(ns["_usermail_backup_attachments"], worker)
@@ -189,7 +200,8 @@ async def env(monkeypatch):
                 s.add(item)
         return items
 
-    yield SimpleNamespace(backup=backup, store=store, factory=factory)
+    yield SimpleNamespace(backup=backup, store=store, factory=factory, worker=worker, tenant=tenant,
+                          backend=backend, saved_early=saved_early)
     async with engine.begin() as conn:
         await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
     await engine.dispose()
@@ -347,3 +359,55 @@ async def test_without_the_contents_table_reuse_stays_off(env, monkeypatch):
     bob = Graph("bob")
     await env.backup("bob", bob)
     assert bob.bytes == len(REPORT) + len(LOGO)
+
+
+async def test_paused_turn_resumes_after_the_messages_it_stored(env):
+    """fresh-1 2026-12-05: a paused turn threw away every finished message and the next turn
+    started again from the first one, so big mailboxes never finished. The resumed turn reads
+    which messages are already stored from this snapshot's rows (real Postgres lookup)."""
+    tid = await env.tenant()
+    rid, jid, sid = uuid4(), uuid4(), uuid4()
+    async with env.factory.begin() as s:
+        s.add(models.Resource(id=rid, tenant_id=tid, type=models.ResourceType.USER_MAIL,
+                              external_id="mbx", display_name="mbx"))
+        await s.flush()
+        s.add(models.Job(id=jid, type=models.JobType.BACKUP, tenant_id=tid, resource_id=rid,
+                         status=models.JobStatus.RUNNING))
+        await s.flush()
+        s.add(models.Snapshot(id=sid, resource_id=rid, job_id=jid, backend_id=env.backend,
+                              status=models.SnapshotStatus.IN_PROGRESS))
+    slow = {"id": "m2-att", "@odata.type": "#microsoft.graph.fileAttachment", "name": "big.bin",
+            "contentType": "application/octet-stream", "size": 5, "isInline": False}
+
+    class PausingGraph(Graph):
+        def __init__(self):
+            super().__init__("mbx")
+            self.listed, self.pause = [], [ProviderDeferred(None, 30)]
+
+        async def batch(self, requests):
+            out = {}
+            for r in requests:
+                if "/attachments" not in r.url:
+                    out[r.id] = BatchResponse(r.id, 200, {}, {"id": r.id})
+                    continue
+                self.listed.append(r.id)
+                out[r.id] = BatchResponse(r.id, 200, {}, {"value": _graph_attachments("mbx") if r.id == "m1" else [slow]})
+            return out
+
+        async def get_message_attachment_content(self, user_id, message_id, attachment_id):
+            if self.pause:
+                raise self.pause.pop()
+            return b"bytes"
+
+    graph = PausingGraph()
+
+    def turn():
+        return env.worker._usermail_backup_attachments(graph, SimpleNamespace(id=rid), SimpleNamespace(id=sid),
+            SimpleNamespace(id=tid), "mbx", [{"id": "m1"}, {"id": "m2"}])
+
+    with pytest.raises(ProviderDeferred):
+        await turn()
+    assert {i.extra_data["parent_item_id"] for i in env.saved_early} == {"m1"}
+    items, _ = await turn()
+    assert graph.listed == ["m1", "m2", "m2"]
+    assert [i.external_id for i in items] == ["m2::m2-att"] and items[0].extra_data["resolved"] is True

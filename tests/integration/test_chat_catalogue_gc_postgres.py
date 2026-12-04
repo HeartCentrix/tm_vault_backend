@@ -6,9 +6,9 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import delete, select, update
 
-from test_chat_catalogue_postgres import store, parent_for, message
+from test_chat_catalogue_postgres import store, parent_for, message, api
 from shared.models import (ChatBlobObject, ChatCataloguePin, ChatCaptureAttempt,
-                           ChatInventory, ChatItemVersion, Resource, SlaPolicy, Snapshot, SnapshotItem,
+                           ChatInventory, ChatInventoryItem, ChatItemVersion, Resource, SlaPolicy, Snapshot, SnapshotItem,
                            SnapshotStatus)
 from shared.chat_catalogue_gc import catalogue_read_pin
 
@@ -262,3 +262,70 @@ async def test_retention_keeps_a_held_catalogue_snapshot_and_gc_keeps_its_conten
     else:
         assert stats["deleted_snapshots"] == 1 and kept is None and inventory is None
         assert result.objects_deleted == 1 and blob.state == "DELETED"
+
+
+async def test_0044_drops_rows_an_older_collector_orphaned_in_a_running_backup(store):
+    # 5b00dad's collector deleted a running backup's crashed capture (attempt + inventory) and left its
+    # snapshot rows; the chat's next capture then hit uq_snapshot_items_snap_ext_type. 0044 drops them.
+    import importlib.util
+    from pathlib import Path
+    from sqlalchemy import func, text
+    [path] = (Path(__file__).resolve().parents[2] / "alembic" / "versions").glob("0044_*.py")
+    spec = importlib.util.spec_from_file_location("migration_0044", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    kept = await capture(store)
+    scope = await store.new_scope()
+    lease = await store.begin(scope)
+    child = await store.binary(lease)
+    await store.stage(lease, [parent_for(child), child])
+    async with store.factory.begin() as session:
+        await session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
+        await session.execute(delete(ChatInventory).where(ChatInventory.id == lease.staged_inventory_id))
+        await session.execute(delete(ChatCaptureAttempt).where(ChatCaptureAttempt.id == lease.attempt_id))
+    async def rows(snapshot_id):
+        async with store.factory() as session:
+            return await session.scalar(select(func.count()).select_from(SnapshotItem)
+                .where(SnapshotItem.snapshot_id == snapshot_id))
+    before = await rows(kept.scope.snapshot_id)
+    assert before and await rows(scope.snapshot_id) == 2
+    async with store.factory.begin() as session:
+        await session.execute(text(migration.ORPHAN_ROWS_SQL))
+    assert await rows(scope.snapshot_id) == 0
+    assert await rows(kept.scope.snapshot_id) == before
+
+
+async def test_staging_keeps_a_version_the_collector_found_unreferenced(store):
+    # fresh-1 2026-12-05: a chat retried after a rejected attempt staged that attempt's orphaned message
+    # versions; the collector deleted them between staging's lookup and its insert (FK violation).
+    import asyncio
+    old = await store.new_scope()
+    rejected = await store.begin(old)
+    await store.stage(rejected, [message()])
+    async with store.factory.begin() as session:  # the rejected attempt no longer references its version
+        await session.execute(delete(ChatInventoryItem).where(ChatInventoryItem.inventory_id == rejected.staged_inventory_id))
+        await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == old.snapshot_id))
+    scope = await store.new_scope()
+    retry = await store.begin(scope)
+
+    class CollectorRunsAfterLookup:
+        def __init__(self, session):
+            self.session, self.ran = session, False
+
+        def __getattr__(self, name):
+            return getattr(self.session, name)
+
+        async def execute(self, statement, *args, **kwargs):
+            result = await self.session.execute(statement, *args, **kwargs)
+            if not self.ran and "unnest" in str(statement):
+                self.ran = True
+                await collect(store)
+            return result
+
+    async with asyncio.timeout(30):
+        async with store.factory.begin() as session:
+            staged = await api().stage_versions(CollectorRunsAfterLookup(session), lease=retry, items=[message()])
+    assert staged.staged_items == 1 and staged.new_versions == 0
+    async with store.factory() as session:
+        assert await session.scalar(select(ChatInventoryItem.version_id).where(
+            ChatInventoryItem.inventory_id == retry.staged_inventory_id)) is not None

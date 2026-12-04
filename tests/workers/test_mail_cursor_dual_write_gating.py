@@ -284,10 +284,12 @@ def test_mail_new_tokens_is_only_consumed_by_the_gated_writer():
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id == "mail_new_tokens":
             reads.append(node.lineno)
-    # 1 init, 1 write inside the page loop, 1 keyword arg on the gated
-    # writer call. Anything else is a second consumer that can bypass the
-    # gate.
-    assert len(reads) == 3, (
+    # 1 init, 1 write inside the page loop, 1 write when a resumed turn
+    # reports a folder an earlier turn of the same snapshot stored (still
+    # gated: it is drained_ok only through that proof), 1 keyword arg on the
+    # gated writer call. Anything else is a second consumer that can bypass
+    # the gate.
+    assert len(reads) == 4, (
         f"unexpected mail_new_tokens references at lines {reads} — a new "
         f"consumer must go through gate_mail_delta_tokens"
     )

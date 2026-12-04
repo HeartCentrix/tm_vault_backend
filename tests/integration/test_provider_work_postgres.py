@@ -1347,3 +1347,15 @@ async def test_deadlock_aborted_intake_is_replayed_not_lost(store, monkeypatch, 
     async with store.factory() as db:
         rows = (await db.scalars(select(models.ProviderWork).where(models.ProviderWork.job_id == snapshot.job_id))).all()
     assert len(rows) == 1 and rows[0].state == 'WAITING'
+
+async def test_completed_unit_without_inventory_takes_a_later_capture_receipt(store):
+    # 5b00dad finished refused chats with receipt 'None'; after the upgrade the export fallback
+    # captures them in the same run. That is the first inventory, not a changed one.
+    await enqueue(store)
+    first = await claim(store)
+    async with store.factory.begin() as db:
+        await work.record_unit_checkpoint(db, first, unit_key='chat:a', kind='chat', state='COMPLETED', receipt_id='None')
+        unit = await work.record_unit_checkpoint(db, first, unit_key='chat:a', kind='chat', state='COMPLETED', receipt_id='inv-1')
+        assert unit.receipt_id == 'inv-1'
+        with pytest.raises(work.ProviderWorkConflict):
+            await work.record_unit_checkpoint(db, first, unit_key='chat:a', kind='chat', state='COMPLETED', receipt_id='inv-2')

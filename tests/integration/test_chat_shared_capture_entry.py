@@ -217,3 +217,87 @@ async def test_waiting_member_finishes_ready_chats_before_handing_back(store, mo
     assert not [read for read in reads if read[0] == BETA and read[1] != own]
     assert any(entry.get("derived_from_principal") == ALPHA
                for entry in (await attempt(beta[1], blocked)).evidence_history)
+
+
+@pytest.mark.parametrize("owner_parked", [True, False])
+async def test_member_captures_a_chat_its_parked_owner_never_tried(store, monkeypatch, owner_parked):
+    """fresh-1 2026-12-05: a chat's owner (picked from the members list) did not have the chat in its
+    own chat list, so it never tried it; it was itself waiting on the other member for another such
+    chat, and both waited on each other for good. An owner already parked in shared_chat_wait has
+    been through its whole list: a chat it never tried is captured by the waiting member."""
+    from shared import provider_runtime
+    members = [{"userId": ALPHA}, {"userId": BETA}]
+    hidden = next(cid for cid in (f"chat-hidden-{i}" for i in range(64)) if chat_catalogue_entry._capture_owner(
+        {"id": cid, "members": members}, ALPHA, {BETA: None}) == BETA)
+    reads = []
+
+    class Source(chat_capture_graph.StrictChatGraphSource):
+        permission_scope_hash = "a" * 64
+
+        def __init__(self):
+            self.principal_id = ALPHA
+
+        async def iter_chats(self):
+            yield {"id": hidden, "topic": hidden, "chatType": "group", "members": members}
+
+        async def iter_message_pages(self, chat_id):
+            reads.append(chat_id)
+            yield [{"id": "message-" + chat_id, "createdDateTime": "2026-06-01T00:00:00Z",
+                    "body": {"content": chat_id}, "attachments": []}]
+
+        async def iter_hosted_contents(self, chat_id, message_id):
+            if False:
+                yield {}
+
+    @asynccontextmanager
+    async def pinned(_client, *, principal_id):
+        yield Source()
+
+    class Storage:
+        def active_backend_id(self):
+            return str(store.backend)
+
+        def get_store_by_id(self, _backend):
+            raise AssertionError("unexpected binary storage access")
+
+    def hand_back(error):
+        raise provider_runtime.ProviderTurnDeferred(error)
+
+    monkeypatch.setattr(chat_capture_graph, "pinned_chat_source", pinned)
+    monkeypatch.setattr(provider_runtime, "current_execution", lambda: object())
+    monkeypatch.setattr(provider_runtime, "defer_provider", hand_back)
+    job, snaps = uuid4(), {}
+    async with store.factory.begin() as session:
+        for principal in (ALPHA, BETA):
+            resource = uuid4()
+            session.add(models.Resource(id=resource, tenant_id=store.tenant, type=models.ResourceType.USER_CHATS,
+                external_id=principal, display_name=principal,
+                extra_data={"user_id": principal, "chat_inventory_format": 1}))
+            await session.flush()
+            if principal == ALPHA:
+                session.add(models.Job(id=job, type=models.JobType.BACKUP, tenant_id=store.tenant,
+                    resource_id=resource, status=models.JobStatus.RUNNING))
+                await session.flush()
+            snaps[principal] = (resource, uuid4())
+            session.add(models.Snapshot(id=snaps[principal][1], resource_id=resource, job_id=job,
+                backend_id=store.backend, status=models.SnapshotStatus.IN_PROGRESS,
+                extra_data={"chat_inventory_format": 1}))
+        await session.flush()
+        queue = f"q-{job}"
+        session.add(models.ProviderWorkQueue(key=queue, scope="TENANT", tenant_id=store.tenant))
+        await session.flush()
+        session.add(models.ProviderWork(leaf_key=f"snapshot:{snaps[BETA][1]}", tenant_id=store.tenant,
+            resource_id=snaps[BETA][0], job_id=job, snapshot_id=snaps[BETA][1], weight=1, tenant_queue_key=queue,
+            policy_queue_key=queue, resource_queue_key=queue, parent_lease_token=0, snapshot_lease_token=0,
+            job_lease_token=0, state="WAITING", last_reason="shared_chat_wait" if owner_parked else "app_pace_wait"))
+
+    run = chat_catalogue_entry.run_chat_catalogue_resource(resource_id=snaps[ALPHA][0], snapshot_id=snaps[ALPHA][1],
+        writer_enabled=True, graph_client=object(), session_factory=store.factory, storage=Storage(), concurrency=1)
+    if owner_parked:
+        result = await asyncio.wait_for(run, timeout=30)
+        assert result["outcome"] == "complete", result.get("failure_reason")
+        assert set(reads) == {hidden}
+    else:
+        with pytest.raises(provider_runtime.ProviderTurnDeferred) as handed_back:
+            await asyncio.wait_for(run, timeout=30)
+        assert handed_back.value.error.stage == "shared_chat_wait" and reads == []

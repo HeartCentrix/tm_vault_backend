@@ -1165,11 +1165,11 @@ async def _publish_copy(*, scope, session_factory, inventory_id, folder_path, ex
                                  started=started, label=label, provenance=provenance)
 
 
-async def _reject(scope, session_factory, lease, label, provenance):
+async def _reject(scope, session_factory, lease, label, provenance, verdict="rejected"):
     async def discard(session):
-        await _discard_attempt(session, lease, scope, f"{label} rejected")
+        await _discard_attempt(session, lease, scope, f"{label} {verdict}")
     await run_catalogue_transaction(session_factory, discard)
-    logger.warning("%s_rejected chat=%s provenance=%s", label, scope.chat_id, provenance)
+    logger.warning("%s_%s chat=%s provenance=%s", label, verdict, scope.chat_id, provenance)
     return None
 
 
@@ -1649,8 +1649,10 @@ async def _rebuild(*, scope, source, storage, session_factory, version, attempt,
                                        started=started, label=label, provenance=provenance)
     except (asyncio.CancelledError, ProviderTurnDeferred):
         # A capture deadline, a handed-back turn or shutdown: free the fence (bounded) so a later attempt can start.
+        # "interrupted", not "rejected": the next turn retries it (only a rejection waits for the next backup).
         with suppress(Exception, asyncio.CancelledError):
-            await run_bounded(_reject(scope, session_factory, keeper.lease, label, provenance), timeout_s=10)
+            await run_bounded(_reject(scope, session_factory, keeper.lease, label, provenance, "interrupted"),
+                              timeout_s=10)
         raise
     except catalogue.ChatCatalogueConflict:
         raise

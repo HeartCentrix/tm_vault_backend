@@ -7,6 +7,8 @@ only bounded workload/resource names are selected from approved routes.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import httpx
 import time
 from datetime import timedelta
@@ -145,6 +147,76 @@ async def _admitted(limiter, context, **kwargs):
             _active.reset(marker)
 
 
+# (app, method, url) -> (consecutive 5xx deferrals, first seen) on this worker.
+_SERVER_ERRORS: dict = {}
+
+
+def _deferral_limit() -> int:
+    try:
+        return max(0, int(os.environ.get("PROVIDER_5XX_DEFERRALS") or 5))
+    except ValueError:
+        return 5
+
+
+def _defer_server_error(key) -> bool:
+    """A 5xx pauses the turn at most ``PROVIDER_5XX_DEFERRALS`` (default 5) times in a row for one
+    request on this worker within 15 minutes; after that the response goes back to the caller's own
+    bounded retry, as with admission off, so a route that always fails settles the backup PARTIAL
+    instead of pausing it forever (test VM 2026-12-05: 7,315 pauses in 6 h on one 503 route). Above the
+    archive walker's own 3-turn rule for a failing folder, which stays the one that acts there."""
+    # ponytail: per worker, so N workers allow up to N x limit pauses; the fleet-wide give-up
+    # clock (_failing_too_long) is what bounds a route that never recovers.
+    limit = _deferral_limit()
+    now = time.monotonic()
+    if len(_SERVER_ERRORS) > 10_000:
+        _SERVER_ERRORS.clear()
+    count, first, wall = _SERVER_ERRORS.get(key, (0, now, time.time()))
+    if now - first > 900:
+        count, first = 0, now
+    _SERVER_ERRORS[key] = (count + 1, first, wall)
+    return count < limit
+
+
+def _give_up_after_s() -> float:
+    try:
+        return max(0.0, float(os.environ.get("PROVIDER_5XX_GIVE_UP_S") or 900))
+    except ValueError:
+        return 900.0
+
+
+async def _failing_too_long(limiter, key) -> bool:
+    """True once this request has kept answering 5xx for ``PROVIDER_5XX_GIVE_UP_S`` (default 900)
+    since its first failure, counted fleet-wide in the admission Redis so a new turn or another
+    worker does not restart the clock (test VM 2026-12-05: per-turn budgets restarted with every
+    turn and a 503 route never settled). Without Redis, this worker's own first-seen time."""
+    now, first = time.time(), None
+    try:
+        redis = await limiter.redis()
+    except Exception:
+        redis = None
+    if redis is not None:
+        try:
+            rkey = "tmv:provider:5xx:" + hashlib.sha1(repr(key).encode()).hexdigest()
+            await redis.set(rkey, str(now), nx=True, ex=3600)
+            first = float(await redis.get(rkey) or now)
+        except Exception:
+            first = None
+    if first is None:
+        first = _SERVER_ERRORS.get(key, (0, 0, now))[2]
+    return now - first >= _give_up_after_s()
+
+
+async def _clear_failing(limiter, key) -> None:
+    if _SERVER_ERRORS.pop(key, None) is None:
+        return  # this worker saw no failure: no Redis round trip on the normal path
+    try:
+        redis = await limiter.redis()
+        if redis is not None:
+            await redis.unlink("tmv:provider:5xx:" + hashlib.sha1(repr(key).encode()).hexdigest())
+    except Exception:
+        pass
+
+
 class AdmittedHttpClient:
     def __init__(self, raw, owner, *, limiter=None):
         if limiter is None:
@@ -167,8 +239,21 @@ class AdmittedHttpClient:
             raise
 
     async def _response(self, response, context, method):
+        key = (self.owner.client_id, method.upper(), str(response.request.url))
         if response.status_code not in (429, 500, 502, 503, 504):
+            await _clear_failing(self.limiter, key)
             return
+        if response.status_code >= 500:
+            give_up = await _failing_too_long(self.limiter, key)
+            _defer_server_error(key)  # records the failure locally (count, first seen)
+            if give_up:
+                from shared.graph_ratelimit import GraphRetryExhaustedError
+                await response.aclose()
+                raise GraphRetryExhaustedError(
+                    f"{method.upper()} {response.request.url.path} answered {response.status_code} "
+                    f"for over {_give_up_after_s():.0f}s; recorded as failed (PROVIDER_5XX_GIVE_UP_S)")
+            if _SERVER_ERRORS[key][0] > _deferral_limit():
+                return
         delay = parse_retry_after(response.headers.get('Retry-After'))
         delay = max(1.0, delay if delay is not None else 5.0)
         await self._cooldown_after_send(context, delay, readonly=method.upper() in ('GET', 'HEAD'),

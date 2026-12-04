@@ -645,6 +645,10 @@ class ArchiveCapture:
                 logger.warning('[ARCHIVE] reused PARTIAL prior %s: unchanged items and the same %d failed folder(s) '
                                'as last run (%s); the gap stays recorded on this backup', prior_id, len(gaps),
                                ', '.join(f'{path or "/"} [{kind}]' for _, path, kind in gaps[:5]))
+            # This run's rows were written after archive_item_work was last analyzed: the planner
+            # thought ~1 row and nested-looped the prior's items per row (fresh-1 2026-12-05: 137k x 116k,
+            # 47 min at full CPU, holding the job row). A hash join is linear whatever the statistics.
+            await db.execute(text('SET LOCAL enable_nestloop = off'))
             await db.execute(text('''UPDATE archive_item_work i SET state='stored', receipt_item_id=s.id,
                 receipt=json_build_object('kind','reuse','change_key',i.change_key,'hash',s.content_hash,'size',s.content_size,
                     'blob_path',s.blob_path,'backend_id',s.backend_id::text,'encryption_key_id',s.encryption_key_id,
@@ -652,6 +656,7 @@ class ArchiveCapture:
                 FROM snapshot_items_effective(CAST(:prior AS uuid)) s WHERE i.snapshot_id=:sid AND i.capture_generation=:gen
                   AND i.state='copy_pending' AND s.item_type='ARCHIVE_ITEM' AND s.external_id=i.external_id'''),
                 self.params(prior=prior_id))
+            await db.execute(text('SET LOCAL enable_nestloop = on'))
         return True
 
     async def _overlay(self, prior_id):

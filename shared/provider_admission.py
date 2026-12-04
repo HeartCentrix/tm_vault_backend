@@ -350,10 +350,18 @@ class ScopedProviderAdmission:
         async def withdraw():
             await self._release_script(keys=release_keys, args=[token, self.limits.lease_seconds])
 
+        # A flag, not only cancel(): a Redis call that swallows the CancelledError would otherwise
+        # keep this renewing forever and the exit below waiting on it (fresh-1 2026-12-05, 2 h hang).
+        stopped = asyncio.Event()
+
         async def renew():
             try:
-                while True:
-                    await asyncio.sleep(self.limits.lease_seconds / 3)
+                while not stopped.is_set():
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(self.limits.lease_seconds / 3):
+                            await stopped.wait()
+                    if stopped.is_set():
+                        return
                     if not await self._renew_script(keys=slots, args=[token, self.limits.lease_seconds]):
                         raise RuntimeError('provider network lease lost')
             except asyncio.CancelledError:
@@ -419,6 +427,7 @@ class ScopedProviderAdmission:
                 raise
         finally:
             if renewer is not None:
+                stopped.set()
                 renewer.cancel()
                 with suppress(asyncio.CancelledError):
                     await renewer
