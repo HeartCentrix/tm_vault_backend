@@ -337,3 +337,30 @@ async def test_no_sla_skip_records_an_empty_list(wired):
     session = await wired(resources=users, inflight_ids=set(), inflight_jobs=0)
     for spec in _specs(session):
         assert spec["sla_skipped_resource_ids"] == []
+
+
+async def test_sla_check_ignores_workloads_the_policy_disables(monkeypatch):
+    """Azure 32-user rehearsal: CRITICAL 'USER_ARCHIVE NEVER backed up' for a policy with
+    backup_exchange_archive=False; dispatch never runs that workload, so it is no violation."""
+    policy = _policy()
+    policy.backup_exchange_archive = False
+    policy.frequency = types.SimpleNamespace(value="DAILY")
+    archive = _resource("USER_ARCHIVE")
+    mail = _resource("USER_MAIL")
+    archive.last_backup_at = mail.last_backup_at = None
+    sent = []
+
+    class _SlaSession(_Session):
+        async def execute(self, q):
+            if q is _Q_INFLIGHT_IDS:
+                return _Result([])
+            return _Result([(archive, policy), (mail, policy)])
+
+    async def send(violations):
+        sent.extend(violations)
+
+    monkeypatch.setattr(sched.dispatch_policy, "build_inflight_resource_ids_query", lambda: _Q_INFLIGHT_IDS)
+    monkeypatch.setattr(sched, "send_violations_to_alert_service", send)
+    monkeypatch.setattr(sched, "async_session_factory", lambda: _SlaSession(policy, [], set(), 0, None))
+    await sched.check_sla_violations()
+    assert [v["resource_type"] for v in sent] == ["USER_MAIL"]

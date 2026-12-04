@@ -3372,6 +3372,10 @@ async def check_sla_violations():
             # violation — prod ships `Manual` with sla_violation_alert on.
             if not dispatch_policy.policy_has_sla_cadence(policy.frequency):
                 continue
+            # Dispatch never runs a workload the policy's flags disable, so it can't
+            # miss a window (rehearsal: CRITICAL "USER_ARCHIVE NEVER backed up").
+            if not resource_type_enabled(resource.type.value, policy):
+                continue
 
             # Shared with the dispatch path so the two can't drift, and
             # so MONTHLY stops falling back to 24h (which reported a
