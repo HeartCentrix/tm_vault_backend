@@ -407,3 +407,100 @@ async def test_messages_of_a_backup_reusing_another_show_that_backups_chats(stor
         result = await snapshot_api.list_snapshot_messages(str(pointer.snapshot_id), page=1, size=10,
             chatId=None, folder=None, search="needle", db=db)
     assert result["totalElements"] == 1 and result["content"][0]["body"] == "pointer needle"
+
+
+def never_captured_child(*, hosted=False):
+    """A child whose bytes Microsoft could not serve at capture (dead share link: Graph 404 itemNotFound)."""
+    from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
+    return CapturedChatItem("CHAT_HOSTED_CONTENT" if hosted else "CHAT_ATTACHMENT", "dead-link", "message-alpha",
+        {"name": "gone.docx", "contentType": "reference", "contentUrl": "https://source.invalid/gone.docx",
+         "size": 4096, SOURCE_UNAVAILABLE_FIELD: True}, None)
+
+
+def export_modules():
+    package = "workers.chat_export_worker"
+    if package not in sys.modules:
+        module = ModuleType(package)
+        module.__path__ = [str(_ROOT / "workers/chat-export-worker")]
+        sys.modules[package] = module
+    return (importlib.import_module(package + ".consumers.thread"),
+            importlib.import_module(package + ".packager.thread_packager"),
+            importlib.import_module(package + ".render.normalizer"))
+
+
+@pytest.mark.parametrize("fmt", ["HTML", "JSON"])
+async def test_never_captured_attachment_exports_chat_with_visible_placeholder_and_count(store, export_scope, fmt):
+    import io
+    import zipfile
+    kept, gone = inline_child(), never_captured_child()
+    scope, _, _ = await store.capture([parent_for(kept, gone, parent=captured_message("body")), kept, gone])
+    async with store.factory.begin() as db:
+        parent = next(i for i in await links(db, scope.snapshot_id) if i.item_type == "TEAMS_CHAT_MESSAGE")
+        resolved = await export_scope.resolve(db, resource_id=scope.resource_id,
+            snapshot_ids=[scope.snapshot_id], thread_path=None, item_ids=[parent.id])
+    consumer, packager, normalizer = export_modules()
+    messages = normalizer.normalize_messages(resolved.messages, attachments_by_msg={}, hosted_by_msg={},
+        layout="single_thread")
+    out = io.BytesIO()
+    result = await packager.ThreadPackager("single_thread", "Chat", "chats/Chat", fmt,
+        consumer.BlobAttachmentSource()).write(messages, attachment_map=resolved.attachment_map,
+            hosted_map=resolved.hosted_map, out=out)
+    assert result["attachment_count"] == 2 and result["unavailable_attachment_count"] == 1
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as zipped:
+        names = zipped.namelist()
+        assert zipped.read("Chat-attachments/captured.png") == b"captured bytes"
+        [placeholder] = [n for n in names if "gone.docx" in n]
+        note = zipped.read(placeholder).decode()
+        assert "Attachment unavailable: not captured at backup time (" in note
+        assert "gone.docx" in note and "4096" in note
+        rendered = zipped.read("Chat." + fmt.lower()).decode()
+        assert "Attachment unavailable: not captured at backup time" in rendered
+
+
+async def test_unresolved_attachment_not_recorded_unavailable_still_refuses_export(store, export_scope):
+    """Bytes we claimed to need but never recorded as source-unavailable are an integrity failure."""
+    from shared.chat_catalogue import ChatCatalogueIntegrityError
+    gone = never_captured_child()
+    scope, _, _ = await store.capture([parent_for(gone, parent=captured_message("body")), gone])
+    async with store.factory.begin() as db:
+        child = next(i for i in await links(db, scope.snapshot_id) if i.item_type == "CHAT_ATTACHMENT")
+        parent = next(i for i in await links(db, scope.snapshot_id) if i.item_type == "TEAMS_CHAT_MESSAGE")
+        [item] = await export_scope.materialize_chat_items(db, [child])
+    from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
+    meta = dict(item.extra_data)
+    meta.pop(SOURCE_UNAVAILABLE_FIELD)
+    async def fake_materialize(_sess, rows):
+        return [SimpleNamespace(**{**vars(item), "extra_data": meta})] if rows and rows[0].item_type == "CHAT_ATTACHMENT" \
+            else await real(_sess, rows)
+    real = export_scope.materialize_chat_items
+    export_scope.materialize_chat_items = fake_materialize
+    try:
+        async with store.factory.begin() as db:
+            with pytest.raises(ChatCatalogueIntegrityError, match="bytes are missing"):
+                await export_scope.resolve(db, resource_id=scope.resource_id,
+                    snapshot_ids=[scope.snapshot_id], thread_path=None, item_ids=[parent.id])
+    finally:
+        export_scope.materialize_chat_items = real
+
+
+async def test_restore_zip_writes_placeholder_for_never_captured_attachment(store):
+    import io
+    import zipfile
+    from shared.chat_catalogue import materialize_chat_items
+    gone = never_captured_child()
+    scope, _, _ = await store.capture([parent_for(gone, parent=captured_message("body")), gone])
+    async with store.factory.begin() as db:
+        child = next(i for i in await links(db, scope.snapshot_id) if i.item_type == "CHAT_ATTACHMENT")
+        [item] = await materialize_chat_items(db, [child])
+    if str(_ROOT / "workers/restore-worker") not in sys.path:
+        sys.path.insert(0, str(_ROOT / "workers/restore-worker"))
+    restore_api = load("unavailable_restore_api", "workers/restore-worker/main.py")
+    worker = restore_api.RestoreWorker.__new__(restore_api.RestoreWorker)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        unavailable = await worker._write_catalogue_zip_item(archive, item, {}, SimpleNamespace(guard=lambda s: s))
+    assert unavailable is True
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as archive:
+        [name] = archive.namelist()
+        assert name.endswith(".UNAVAILABLE.txt")
+        assert "Attachment unavailable: not captured at backup time (" in archive.read(name).decode()

@@ -27,7 +27,8 @@ def _msg_dict(m: RenderMessage) -> dict:
         "body": {"is_html": d["body_is_html"], "content": d["body_html"]},
         "attachments": [
             {"name": a["name"], "local_path": a["local_path"],
-             "content_type": a["content_type"], "size": a["size"]}
+             "content_type": a["content_type"], "size": a["size"],
+             **({"unavailable": a["unavailable"]} if a.get("unavailable") else {})}
             for a in d["attachments"]
         ],
         "mentions": d["mentions"],

@@ -140,7 +140,7 @@ class ThreadPackager:
                 total_bytes += len(placeholder)
                 return len(placeholder), True
 
-        inline_count = 0; attachment_count = 0
+        inline_count = 0; attachment_count = 0; unavailable_count = 0
         used_att_names: dict[str, set] = {}  # att_dir -> lowercased names taken
         for m in messages:
             att_dir = (f"{tsafe}-attachments" if self.layout == "single_thread"
@@ -178,9 +178,10 @@ class ThreadPackager:
                 new_atts.append(AttachmentRef(
                     name=clean_name, local_path=href,
                     content_type="text/plain" if missing else att.get("content_type"),
-                    size=written,
+                    size=written, unavailable=att.get("unavailable"),
                 ))
                 attachment_count += 1
+                unavailable_count += bool(att.get("unavailable"))
             m.attachments = new_atts
             for hc in hosted_map.get(m.external_id, []):
                 ext = hc.get("ext", ".bin")
@@ -196,6 +197,7 @@ class ThreadPackager:
                         ).encode(),
                     )
                 inline_count += 1
+                unavailable_count += bool(hc.get("unavailable"))
 
         # styles.css is only used by HTML exports — the rendered HTML
         # references it via <link rel="stylesheet">. PDF embeds the CSS
@@ -257,4 +259,5 @@ class ThreadPackager:
         zf.close()
 
         return {"attachment_count": attachment_count, "inline_image_count": inline_count,
+                "unavailable_attachment_count": unavailable_count,
                 "total_bytes": total_bytes, "sha256": zip_sha}

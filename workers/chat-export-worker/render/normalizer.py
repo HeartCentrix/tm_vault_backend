@@ -77,6 +77,7 @@ class AttachmentRef:
     local_path: str
     content_type: Optional[str]
     size: int
+    unavailable: Optional[str] = None  # placeholder note: never captured at backup time
 
 
 @dataclass

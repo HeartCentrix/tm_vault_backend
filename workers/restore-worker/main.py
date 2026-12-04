@@ -3050,6 +3050,7 @@ class RestoreWorker:
         zip_buffer = _catalogue_archive if _catalogue_read_lease is not None else io.BytesIO()
         exported_count = 0
         failed_count = 0
+        unavailable_count = 0  # chat attachments never captured at backup time (placeholder written)
 
         # Power Platform package items are binary ZIPs — pack them as .zip inside the
         # outer export ZIP so the user can extract and re-import via the Power Platform
@@ -3082,7 +3083,8 @@ class RestoreWorker:
                     if _catalogue_read_lease is not None:
                         await self._check_catalogue_export_active(message, _catalogue_read_lease)
                     if _catalogue_item(item):
-                        await self._write_catalogue_zip_item(zip_file, item, message, _catalogue_read_lease)
+                        unavailable_count += bool(await self._write_catalogue_zip_item(
+                            zip_file, item, message, _catalogue_read_lease))
                         exported_count += 1
                         continue
                     metadata = self._get_item_metadata(item)
@@ -3284,6 +3286,7 @@ class RestoreWorker:
             "download_url": f"/api/v1/jobs/export/{message.get('jobId')}/download",
             "blob_path": blob_name,
             "file_size": zip_size,
+            "unavailable_attachment_count": unavailable_count,
             **({"chat_inventory_format": 1, "chat_catalogue_format": 1,
                 "container": container_name, "size_bytes": zip_size,
                 "backend_id": upload_result.get("backend_id") or getattr(shard, "backend_id", None),
@@ -3306,7 +3309,7 @@ class RestoreWorker:
 
     async def _write_catalogue_zip_item(self, archive, item, message, lease):
         from shared.chat_catalogue import ChatCatalogueIntegrityError
-        from shared.chat_catalogue_identity import qualified_chat_item_key
+        from shared.chat_catalogue_identity import qualified_chat_item_key, source_unavailable_note
         from shared.storage.router import router
         if lease is None:
             raise ChatCatalogueIntegrityError("catalogue export has no read lease")
@@ -3323,6 +3326,10 @@ class RestoreWorker:
             archive.writestr(base + ".json", json.dumps(raw, ensure_ascii=False, indent=2))
             return
         inline = metadata.get("inline_b64")
+        unavailable = source_unavailable_note(metadata)
+        if unavailable is not None and inline is None and not item.blob_path:
+            archive.writestr(base + ".UNAVAILABLE.txt", unavailable)
+            return True
         if inline is None and not item.blob_path:
             content_type = metadata.get("content_type") or ""
             pointer = content_type in {"messageReference", "forwardedMessageReference", "meetingReference"}

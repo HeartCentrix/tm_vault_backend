@@ -187,3 +187,27 @@ def test_legacy_hosted_archive_keys_preserve_distinct_raw_ids_after_filename_san
     assert all(re.fullmatch("[0-9a-f]{64}", key) for key in keys)
     assert packager._hosted_archive_key("another-parent", {"hc_id": ids[0]}, thread_path="chats/Chat") != keys[0]
     assert packager._hosted_archive_key("parent", {"hc_id": ids[0]}, thread_path="chats/Other") != keys[0]
+
+
+@pytest.mark.asyncio
+async def test_captured_attachment_whose_blob_is_missing_still_fails_export(monkeypatch):
+    """Captured-but-gone bytes (NoSuchKey) must fail loudly, never become an 'unavailable' placeholder."""
+    from shared.storage.seaweedfs import SeaweedStore
+    from shared.storage.router import router
+
+    store = object.__new__(SeaweedStore)
+    store._bucket = lambda container: container
+    store._key = lambda container, path: path
+    class Client:
+        async def get_object(self, **kw):
+            raise FileNotFoundError("NoSuchKey: " + kw["Key"])
+    @asynccontextmanager
+    async def client():
+        yield Client()
+    store._client_ctx = client
+    monkeypatch.setattr(router, "get_store_by_id", lambda backend: store)
+    gone = descriptor(b"captured bytes", name="gone.bin", backend="backend-a", container="c", path="chat-catalogue/gone")
+    with pytest.raises(Exception, match="NoSuchKey"):
+        await packager.ThreadPackager("single_thread", "Chat", "chats/Chat", "JSON",
+            consumer.BlobAttachmentSource()).write(message(), attachment_map={"message-alpha": [gone]},
+                hosted_map={}, out=io.BytesIO())

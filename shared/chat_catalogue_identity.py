@@ -420,6 +420,19 @@ class StageResult:
 # persistent server error) although the listing named it. Coverage treats it as captured
 # metadata, not a missing required binary: PARTIAL is reserved for our own failures.
 SOURCE_UNAVAILABLE_FIELD = "chat_catalogue_source_unavailable"
+
+def source_unavailable_note(payload):
+    """Placeholder text for a child the capture recorded as never captured (SOURCE_UNAVAILABLE_FIELD),
+    else None. Captured bytes later missing or corrupt in storage never qualify: they must fail loudly."""
+    if not isinstance(payload, Mapping) or payload.get(SOURCE_UNAVAILABLE_FIELD) is not True or payload.get("resolved"):
+        return None
+    size = payload.get("size")
+    return ("Attachment unavailable: not captured at backup time (source unavailable: Microsoft 365 could not "
+            "serve the file during backup, e.g. deleted, moved or its sharing link no longer works)\n"
+            f"name: {payload.get('name') or payload.get('id') or 'unknown'}\n"
+            f"size: {f'{size} bytes' if isinstance(size, int) and size > 0 else 'unknown'}\n")
+
+
 # Reply/forward/meeting pointers and Teams tabs (Planner, OneNote, ...) carry no file bytes.
 POINTER_ATTACHMENT_TYPES = frozenset({"messageReference", "forwardedMessageReference", "meetingReference", "tabReference"})
 

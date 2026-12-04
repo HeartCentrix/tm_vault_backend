@@ -17,7 +17,7 @@ from sqlalchemy import select, text, tuple_
 from sqlalchemy.orm import aliased
 from shared.models import SnapshotItem, Snapshot, Resource, SnapshotChatInventory
 from shared.chat_catalogue import materialize_chat_items, ChatCatalogueIntegrityError
-from shared.chat_catalogue_identity import qualified_chat_item_key
+from shared.chat_catalogue_identity import qualified_chat_item_key, source_unavailable_note
 from shared.chat_presentation import (chat_message_statement, captured_chat_path,
     item_chat_id, filter_legacy_children)
 
@@ -77,7 +77,10 @@ async def _catalogue_scope(sess, msgs, *, layout, effective, catalogue_ids):
         seen.add(item.chat_version_id)
         meta = item.extra_data or {}
         metadata_bytes = None
-        if not meta.get("resolved"):
+        unavailable = source_unavailable_note(meta)
+        if unavailable is not None:
+            metadata_bytes = unavailable.encode()
+        elif not meta.get("resolved"):
             content_type = meta.get("content_type") or ""
             pointer = content_type in {"messageReference", "forwardedMessageReference", "meetingReference"}
             card = content_type.startswith("application/vnd.microsoft.card.")
@@ -98,16 +101,18 @@ async def _catalogue_scope(sess, msgs, *, layout, effective, catalogue_ids):
         if metadata_bytes is not None:
             import base64
             import hashlib
-            descriptor.update(name=descriptor["name"] + ".metadata.json", blob_path=None,
-                inline_b64=base64.b64encode(metadata_bytes).decode(), content_type="application/json",
-                sha256=hashlib.sha256(metadata_bytes).hexdigest(), size=len(metadata_bytes))
+            descriptor.update(name=descriptor["name"] + (".UNAVAILABLE.txt" if unavailable else ".metadata.json"),
+                blob_path=None, inline_b64=base64.b64encode(metadata_bytes).decode(),
+                content_type="text/plain" if unavailable else "application/json",
+                sha256=hashlib.sha256(metadata_bytes).hexdigest(), size=len(metadata_bytes), unavailable=unavailable)
         if item.item_type == "CHAT_ATTACHMENT":
             att_map.setdefault(item.parent_external_id, []).append(descriptor)
         else:
             descriptor.update(hc_id=item.external_id,
                 archive_key=qualified_chat_item_key(meta.get("chat_id") or hydrated[0].extra_data["chatId"],
                     "CHAT_HOSTED_CONTENT", item.external_id, item.parent_external_id),
-                ext=mimetypes.guess_extension(meta.get("content_type") or "application/octet-stream") or ".bin")
+                ext=".UNAVAILABLE.txt" if unavailable else
+                    mimetypes.guess_extension(meta.get("content_type") or "application/octet-stream") or ".bin")
             hosted_map.setdefault(item.parent_external_id, []).append(descriptor)
     return ResolvedScope(layout, effective, hydrated, att_map, hosted_map,
         tuple(sorted(catalogue_ids, key=str)))

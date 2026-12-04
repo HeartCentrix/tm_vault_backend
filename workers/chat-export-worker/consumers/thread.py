@@ -369,6 +369,7 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> N
                 "total_msgs": len(render_messages),
                 "total_bytes": summary["total_bytes"],
                 "sha256": summary["sha256"],
+                "unavailable_attachment_count": summary.get("unavailable_attachment_count", 0),
                 **artifact_route,
             },
         )
