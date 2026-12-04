@@ -445,6 +445,11 @@ async def test_chat_hosted_in_another_tenant_is_listed_not_partial(store, source
     source.chats[-1] = {"id": "same-tenant-denied", "topic": "Ours", "chatType": "group"}  # no tenant, ordinary type
     third = await store.new_scope()
     assert (await source_adapter.run(third))["outcome"] == "partial"
+    # Rehearsal 2026-12-04: the failed attempt is GC'd once the snapshot settles, so the
+    # snapshot's own record is the only place left that names the chat it could not read.
+    async with store.factory() as session:
+        record = (await session.get(models.Snapshot, third.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
+    assert record["incomplete_chats"] == ["same-tenant-denied"] and record["completed_chats"] == record["planned_chats"] - 1
 
 
 async def test_worker_preserves_partial_and_failed_source_outcomes(store, source_adapter, worker_entry):
