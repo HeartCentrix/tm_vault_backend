@@ -430,6 +430,8 @@ def chat_folder(chat, principal_id):
 
 
 _POSTPONED = object()
+_REFUSED = object()
+_REFUSED_ELSEWHERE = "hosted in another organization's tenant; Microsoft refuses app access"
 
 
 def _capture_order(chat_ids, principal, first=()):
@@ -489,20 +491,38 @@ async def _refused_elsewhere(source, chat, home_tenant):
     except ChatGraphError as exc:
         if exc.status_code == 403:
             now = datetime.now(timezone.utc)
-            return CaptureResult("failed", None, False, 0, 0, 0, now, now,
-                                 "hosted in another organization's tenant; Microsoft refuses app access")
+            return CaptureResult("failed", None, False, 0, 0, 0, now, now, _REFUSED_ELSEWHERE)
     return None
 
 
+def _message_read_refused(evidence_history) -> bool:
+    """Microsoft refused this chat's messages outright: listing them answered 403 ("Tenant Id mismatch",
+    InsufficientPrivileges, "The chat is no longer accessible"). 401, 429 and 5xx are not refusals."""
+    return any(error.get("phase") == "message_enumeration" and error.get("status_code") == 403
+               for entry in evidence_history or [] if isinstance(entry, dict)
+               for error in entry.get("capture_errors") or [] if isinstance(error, dict))
+
+
 def _refused_in_this_run(state, failure_reason, evidence_history) -> bool:
-    """Microsoft refused this chat's messages (403, e.g. "The chat is no longer accessible") earlier in
-    this snapshot's run: later turns settle it without reading it again (Azure rehearsal 2026-12-04: re-read
-    every turn, 2 paced requests plus waits each). It stays failed, so the snapshot is PARTIAL and names it,
-    and the next backup reads it again. 401, 429 and 5xx are not permanent and are retried."""
-    return state == "FAILED" and any(
-        error.get("phase") == "message_enumeration" and error.get("status_code") == 403
-        for entry in evidence_history or [] if isinstance(entry, dict)
-        for error in entry.get("capture_errors") or [] if isinstance(error, dict))
+    """Refused (above) earlier in this snapshot's run: later turns settle it without reading it again (Azure
+    rehearsal 2026-12-04: re-read every turn, 2 paced requests plus waits each). It stays failed, so the
+    snapshot is PARTIAL and names it, and the next backup reads it again. It still goes to the export sweep
+    (``_refused``) each turn until that captures it."""
+    return state == "FAILED" and _message_read_refused(evidence_history)
+
+
+async def _refused(session_factory, snapshot_id, cid, result) -> bool:
+    """Microsoft refused this chat's messages outright (nothing read): settled from another tenant's
+    listing, or this snapshot's latest attempt failed listing them (``_message_read_refused``)."""
+    if result.outcome != "failed" or result.item_count:
+        return False
+    if result.failure_reason == _REFUSED_ELSEWHERE:
+        return True
+    async with session_factory() as session:
+        history = await session.scalar(select(ChatCaptureAttempt.evidence_history).where(
+            ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.chat_id == cid)
+            .order_by(ChatCaptureAttempt.generation.desc()).limit(1))
+    return _message_read_refused(history)
 
 
 def _delta_enabled() -> bool:
@@ -575,8 +595,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     full_backup: a requested full backup re-reads every chat (no unchanged-chat reuse)."""
     from shared.provider_runtime import (unit_scope, checkpoint_unit, check_provider_turn,
         ProviderTurnDeferred, current_execution, other_provider_work_waiting, yield_provider_turn)
-    from shared.chat_capture import (capture_changed_only, capture_chat_inventory, derive_shared_chat,
-                                     reconcile_unchanged_chat, reuse_unchanged_chat, SHARED_CAPTURE_BUSY)
+    from shared.chat_capture import (capture_changed_only, capture_chat_inventory, capture_from_export, derive_shared_chat,
+                                     export_fallback_enabled, reconcile_unchanged_chat, reuse_unchanged_chat,
+                                     SHARED_CAPTURE_BUSY)
     from shared.provider_admission import ProviderDeferred
     from shared.provider_runtime import defer_provider
     from shared.chat_capture_graph import pinned_chat_source, effective_capture_scope_hash
@@ -643,6 +664,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     # productive for at least this long after its listing before fair checkpoints apply.
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
     errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], []
+    # Chats Microsoft refused directly this turn (403), captured after the loop from one export sweep.
+    refused, export_empty, export_fallback = {}, [], export_fallback_enabled()
     laps, lap_at, processed = {}, [turn_started], 0
     def lap(name):
         now = time.monotonic()
@@ -763,6 +786,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         result = await capture_chat_inventory(scope=scope, graph_client=source, storage=storage,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                    if export_fallback and await _refused(session_factory, snapshot_id, cid, result):
+                        refused[cid] = result   # its unit is settled with the export fallback below
+                        return _REFUSED
                     try:
                         await run_catalogue_transaction(session_factory,
                             lambda session: refresh_catalogue_progress(session, scope))
@@ -795,13 +821,18 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
                             cast(ChatCaptureAttempt.evidence_history, Text).like("%delta_unchanged_since_snapshot%")))).all()) if published else set()
                         since = await session.get(Snapshot, since_snapshot) if since_snapshot else None
-                    known_external = set((((since.extra_data or {}).get("chat_catalogue_scopes") or {}).get("resource") or {})
-                                         .get("external_tenant_chats") or []) if since is not None else set()
+                    known = (((since.extra_data or {}).get("chat_catalogue_scopes") or {}).get("resource") or {}) if since else {}
+                    # With the export fallback, only chats whose export sweep also came back empty are skipped:
+                    # a backup from before it (no such list) tries each once.
+                    known_external = set(known.get("external_tenant_chats") or [])
+                    if export_fallback:
+                        known_external &= set(known.get("export_fallback_empty") or [])
                     home = getattr(source, "home_tenant_id", None)
                     still_external = {cid for cid in (known_external & set(keys)) - changed_chats if _listed_elsewhere(chats[cid], home)}
                     done_before = (linked_before & set(keys)) | still_external
                     completed += len(done_before)
                     external.extend(sorted(still_external))
+                    export_empty.extend(still_external if export_fallback else ())
                     keys = [cid for cid in keys if cid not in done_before]
                 lap("delta")
                 unchanged = [cid for cid in keys if changed is not None and cid not in changed and cid not in published]
@@ -901,6 +932,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     if result is _POSTPONED:
                         postponed.append(cid)
                         continue
+                    if result is _REFUSED:
+                        processed += 1
+                        continue
                     if isinstance(result, asyncio.CancelledError):
                         raise result
                     if isinstance(result, ChatCatalogueWorkLeaseMoved):
@@ -953,6 +987,36 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     for task in workers:
                         task.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
+            if refused:
+                from shared.provider_runtime import ProviderBudgetExhausted
+                try:
+                    fallen = await capture_from_export(scopes={cid: chat_scope(cid) for cid in refused}, source=source,
+                        session_factory=session_factory, storage=storage,
+                        folders={cid: chat_folder(chats[cid], principal) for cid in refused},
+                        filters={cid: filters[cid] for cid in refused})
+                except (ChatCatalogueConflict, ProviderBudgetExhausted):
+                    raise
+                except Exception as exc:
+                    # Best effort: the refused chats keep today's outcome (hosted elsewhere, or failed).
+                    logging.getLogger(__name__).warning("chat_export_fallback_sweep_failed error=%s status=%s",
+                        type(exc).__name__, getattr(exc, "status_code", None))
+                    fallen = {}
+                for cid, failed in sorted(refused.items()):
+                    result = fallen.get(cid, failed)
+                    elsewhere = _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result)
+                    if cid not in fallen:
+                        export_empty.append(cid)
+                    if result.outcome == "complete" or elsewhere:
+                        completed += 1
+                        if result.outcome != "complete":
+                            external.append(cid)
+                    else:
+                        errors.append(result.failure_reason or "chat capture has incomplete coverage")
+                        incomplete.append(cid)
+                    done = result.outcome == "complete" or elsewhere
+                    async with unit_scope(_chat_unit_key(cid), 'chat'):
+                        await checkpoint_unit(receipt_id=str(result.inventory_id), state='COMPLETED' if done else 'FAILED',
+                                              extend=done)
             lap("capture")
             if yield_requested and processed < len(keys):
                 yield_provider_turn()
@@ -1006,6 +1070,11 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
             # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
             "incomplete_chats": sorted(set(incomplete)),
+            # Captured from the user's Teams export (Microsoft refused the direct read): partial fidelity.
+            "export_fallback_chats": sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
+                ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
+                cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all())),
+            "export_fallback_empty": sorted(set(export_empty)),
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}

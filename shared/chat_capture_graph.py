@@ -423,14 +423,29 @@ class StrictChatGraphSource:
         """(chat ids with a message modified in (since, until), pages, messages): one per-user
         getAllMessages sweep (export API, no charge since 2025-08-25, 200 rps/app/tenant) instead of
         one request per chat. Rows are unordered; edits and soft deletes bump lastModifiedDateTime."""
-        window = (f"lastModifiedDateTime gt {since:%Y-%m-%dT%H:%M:%S.000Z}"
-                  f" and lastModifiedDateTime lt {until:%Y-%m-%dT%H:%M:%S.000Z}")
         changed, pages, messages = set(), 0, 0
-        async for page in self._pages(f"/users/{_component(self.principal_id)}/chats/getAllMessages",
-                                      params={"$top": "250", "$filter": window}):
+        async for page in self._export_pages(since, until):
             pages, messages = pages + 1, messages + len(page)
             changed.update(row["chatId"] for row in page if isinstance(row.get("chatId"), str) and row["chatId"])
         return changed, pages, messages
+
+    def _export_pages(self, since, until):
+        # Graph answers 400 unless the filter bounds lastModifiedDateTime on both sides (qfion 2026-12-04).
+        window = (f"lastModifiedDateTime gt {since:%Y-%m-%dT%H:%M:%S.000Z}"
+                  f" and lastModifiedDateTime lt {until:%Y-%m-%dT%H:%M:%S.000Z}")
+        return self._pages(f"/users/{_component(self.principal_id)}/chats/getAllMessages",
+                           params={"$top": "250", "$filter": window})
+
+    async def export_messages(self, since, until, chats):
+        """{chat id: rows} of ``chats`` only, from one getAllMessages sweep over (since, until): the user's
+        own Teams copy, readable when /chats/{id}/messages answers 403 (qfion 2026-12-04: a cross-tenant
+        1:1 refused directly returned all 5 rows, the other tenant's senders included)."""
+        found = {}
+        async for page in self._export_pages(since, until):
+            for row in page:
+                if row.get("chatId") in chats:
+                    found.setdefault(row["chatId"], []).append(row)
+        return found
 
     async def latest_message_change(self, chat_id: str):
         """Modification time of the chat's most recently modified message (None when empty):

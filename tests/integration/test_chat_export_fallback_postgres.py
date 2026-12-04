@@ -1,0 +1,215 @@
+"""Chats Microsoft refuses to read directly (403: another organization's tenant, or a chat the user
+can no longer access) are captured from the user's Teams export (/users/{id}/chats/getAllMessages).
+qfion probe 2026-12-04: a cross-tenant 1:1 answered /chats/{id}/messages 403 InsufficientPrivileges
+while getAllMessages (lastModifiedDateTime gt X and lt Y; both bounds required) returned its 5 rows."""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select
+
+from test_chat_catalogue_postgres import store  # noqa: F401  (fixture)
+from test_chat_catalogue_entry_postgres import delta_source, legacy_scope, source_adapter  # noqa: F401  (fixture)
+from test_chat_catalogue_reads import load
+from test_chat_overlay_postgres import settle
+from shared import models
+
+pytestmark = pytest.mark.integration
+
+T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+
+def row(chat_id, mid, minutes, *, body=None, modified=None, sender="home-user", tenant="home-tenant", **extra):
+    created = T0 + timedelta(minutes=minutes)
+    return {"id": mid, "chatId": chat_id, "messageType": "message", "replyToId": None, "attachments": [],
+            "createdDateTime": created.isoformat().replace("+00:00", "Z"),
+            "lastModifiedDateTime": (modified or created).isoformat().replace("+00:00", "Z"),
+            "body": {"content": body or mid},
+            "from": {"user": {"id": sender, "tenantId": tenant, "userIdentityType": "aadUser"}}, **extra}
+
+
+def blocked_source(source_adapter, export, *, refused=("x-tenant", "removed")):
+    """Graph as probed: direct reads of ``refused`` chats 403, the export holds their rows."""
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+    source.home_tenant_id = "home-tenant"
+    source.chats += [{"id": "x-tenant", "topic": None, "chatType": "oneOnOne", "tenantId": "other-tenant"},
+                     {"id": "removed", "topic": "Old project", "chatType": "group", "tenantId": "home-tenant"}]
+    original_pages, original_latest = source.iter_message_pages, source.latest_message_change
+    denied = lambda: ChatGraphError("Graph capture metadata failed with HTTP 403", status_code=403)
+
+    async def pages(chat_id):
+        if chat_id in refused:
+            raise denied()
+        async for page in original_pages(chat_id):
+            yield page
+
+    async def latest(chat_id):
+        if chat_id in refused:
+            raise denied()
+        return await original_latest(chat_id)
+
+    async def hosted(chat_id, message_id):
+        if chat_id in refused:
+            raise denied()
+        if False:
+            yield {}
+
+    @asynccontextmanager
+    async def open_hosted(chat_id, message_id, hcid):
+        raise denied()
+        yield
+
+    sweeps = []
+
+    async def export_messages(since, until, chats):
+        sweeps.append((since, until, set(chats)))
+        found = {}
+        for record in export:
+            modified = datetime.fromisoformat(record["lastModifiedDateTime"].replace("Z", "+00:00"))
+            if record["chatId"] in chats and since < modified < until:
+                found.setdefault(record["chatId"], []).append(dict(record))
+        return found
+    source.iter_message_pages, source.latest_message_change = pages, latest
+    source.iter_hosted_contents, source.open_hosted, source.export_messages = hosted, open_hosted, export_messages
+    return sweeps
+
+
+async def scope_record(store, snapshot_id):
+    async with store.factory() as session:
+        return (await session.get(models.Snapshot, snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
+
+
+async def chat_items(store, snapshot_id, chat_id):
+    async with store.factory() as session:
+        rows = (await session.execute(select(models.ChatItemVersion.graph_id, models.SnapshotItem.extra_data)
+            .join(models.ChatItemVersion, models.ChatItemVersion.id == models.SnapshotItem.chat_version_id)
+            .where(models.SnapshotItem.snapshot_id == snapshot_id))).all()
+    return {graph_id for graph_id, extra in rows if (extra or {}).get("chat_id") == chat_id}
+
+
+async def test_refused_chats_are_captured_from_one_export_sweep(store, source_adapter):
+    export = [row("x-tenant", "x1", 1, body="old"), row("x-tenant", "x1", 1, body="edited", modified=T0 + timedelta(hours=1)),
+              row("x-tenant", "x2", 2, sender="guest", tenant="other-tenant"),
+              row("x-tenant", "x3", 3, messageType="systemEventMessage", **{"from": None}),
+              row("removed", "r1", 4), row("chat-alpha", "a-export", 5)]
+    sweeps = blocked_source(source_adapter, export)
+    scope = await legacy_scope(store)
+    result = await source_adapter.run(scope)
+    assert result["outcome"] == "complete"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["export_fallback_chats"] == ["removed", "x-tenant"]
+    assert record["external_tenant_chats"] == [] and record["incomplete_chats"] == []
+    assert record["completed_chats"] == record["planned_chats"] == 3
+    assert len(sweeps) == 1 and sweeps[0][2] == {"removed", "x-tenant"}   # one sweep shared by both chats
+    assert await chat_items(store, scope.snapshot_id, "x-tenant") == {"x1", "x2", "x3"}
+    assert await chat_items(store, scope.snapshot_id, "removed") == {"r1"}
+    async with store.factory() as session:
+        history = await session.scalar(select(models.ChatCaptureAttempt.evidence_history).where(
+            models.ChatCaptureAttempt.snapshot_id == scope.snapshot_id, models.ChatCaptureAttempt.chat_id == "x-tenant",
+            models.ChatCaptureAttempt.state == "PUBLISHED"))
+        bodies = [payload["body"]["content"] for payload in (await session.scalars(select(models.ChatItemVersion.payload)
+                  .where(models.ChatItemVersion.graph_id == "x1"))).all()]
+    assert any(entry.get("source") == "export_fallback" for entry in history)
+    assert bodies == ["edited"]   # the newest version of a message listed twice
+
+
+def test_export_records_dedupe_order_and_window():
+    from shared.chat_capture import export_records
+    rows = [row("c", "m1", 1), row("c", "m2", 5), row("c", "m1", 1, body="new", modified=T0 + timedelta(hours=2)),
+            row("c", "m0", 0)]
+    assert [r["id"] for r in export_records(rows, None)] == ["m2", "m1", "m0"]   # newest created first
+    assert export_records(rows, None)[1]["body"]["content"] == "new"
+    assert [r["id"] for r in export_records(rows, T0 + timedelta(hours=1))] == ["m1"]
+
+
+async def test_zero_export_rows_keep_todays_outcome(store, source_adapter):
+    sweeps = blocked_source(source_adapter, [])
+    scope = await legacy_scope(store)
+    assert (await source_adapter.run(scope))["outcome"] == "partial"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["incomplete_chats"] == ["removed"] and record["external_tenant_chats"] == ["x-tenant"]
+    assert record["export_fallback_chats"] == [] and len(sweeps) == 1
+
+
+async def test_flag_off_keeps_the_old_behaviour(store, source_adapter, monkeypatch):
+    monkeypatch.setenv("CHAT_EXPORT_FALLBACK_ENABLED", "false")
+    sweeps = blocked_source(source_adapter, [row("x-tenant", "x1", 1), row("removed", "r1", 2)])
+    scope = await legacy_scope(store)
+    assert (await source_adapter.run(scope))["outcome"] == "partial"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["incomplete_chats"] == ["removed"] and record["external_tenant_chats"] == ["x-tenant"]
+    assert sweeps == []
+
+
+async def test_next_run_reads_only_the_window_since_the_last_capture(store, source_adapter):
+    """Incremental: the export is swept from the fallback capture's read time, and a message absent from
+    that window (the export keeps deleted messages only ~21 days) is never taken as deleted."""
+    export = [row("x-tenant", "x1", 1), row("x-tenant", "x2", 2), row("removed", "r1", 3)]
+    sweeps = blocked_source(source_adapter, export)
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+    full_since = sweeps[0][0]
+    export[:] = [row("x-tenant", "x3", 10, modified=datetime.now(timezone.utc))]
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert len(sweeps) == 2 and sweeps[1][0] > full_since + timedelta(days=365)
+    assert await chat_items(store, second.snapshot_id, "x-tenant") == {"x1", "x2", "x3"}
+    assert await chat_items(store, second.snapshot_id, "removed") == {"r1"}   # unchanged: prior kept
+    assert (await scope_record(store, second.snapshot_id))["export_fallback_chats"] == ["removed", "x-tenant"]
+
+
+async def test_recovery_browses_a_fallback_chat_like_any_other(store, source_adapter):
+    blocked_source(source_adapter, [row("x-tenant", "x1", 1, body="hello"),
+                                    row("x-tenant", "x2", 2, body="from vendor", sender="guest", tenant="other-tenant")],
+                   refused=("x-tenant",))
+    scope = await legacy_scope(store)
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    await settle(store, scope.snapshot_id)
+    api = load("export_fallback_snapshot_api", "services/snapshot-service/main.py")
+    async with store.factory() as db:
+        snapshot = await api._catalogue_snapshot(db, scope.snapshot_id)
+        response = await api._catalogue_message_response(db, snapshot, page=1, size=50, chat_id="x-tenant")
+    assert response["totalElements"] == 2
+    assert {m["externalId"] for m in response["content"]} == {"x1", "x2"}
+
+
+async def test_hosted_image_the_export_names_is_recorded_missing_not_a_failed_chat(store, source_adapter):
+    url = "https://graph.microsoft.com/v1.0/chats/x-tenant/messages/x1/hostedContents/hc-1/$value"
+    blocked_source(source_adapter, [row("x-tenant", "x1", 1, body=f'<img src="{url}">')], refused=("x-tenant",))
+    scope = await legacy_scope(store)
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["export_fallback_chats"] == ["x-tenant"] and record["source_unavailable_items"] == 1
+
+
+async def test_upgrade_tries_chats_an_older_backup_listed_hosted_elsewhere(store, source_adapter, monkeypatch):
+    """TM upgrade: a backup from before the fallback lists the cross-tenant chat hosted elsewhere and the delta
+    feed shows it unchanged. The next run still tries the export once; a chat whose sweep came back empty is
+    then skipped like before (test_delta_run_skips_known_hosted_elsewhere_chats_and_already_linked_chats)."""
+    monkeypatch.setenv("CHAT_EXPORT_FALLBACK_ENABLED", "false")
+    sweeps = blocked_source(source_adapter, [row("x-tenant", "x1", 1)], refused=("x-tenant",))
+    source = source_adapter.source
+    latest = source.latest_message_change
+    feed, rounds, checks = [set(), set()], [], []
+    delta_source(source, feed, rounds, checks, latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    source.latest_message_change = latest
+    old = await legacy_scope(store)
+    assert (await source_adapter.run(old))["outcome"] == "complete"
+    async with store.factory.begin() as session:
+        snapshot = await session.get(models.Snapshot, old.snapshot_id)
+        record = dict(snapshot.extra_data["chat_catalogue_scopes"]["resource"])
+        for key in ("export_fallback_chats", "export_fallback_empty", "incomplete_chats"):
+            record.pop(key)   # written by a build without the fallback
+        snapshot.extra_data = {**snapshot.extra_data, "chat_catalogue_scopes": {"resource": record}}
+        snapshot.status = models.SnapshotStatus.COMPLETED
+    assert record["external_tenant_chats"] == ["x-tenant"] and sweeps == []
+    monkeypatch.setenv("CHAT_EXPORT_FALLBACK_ENABLED", "true")
+    upgraded = await store.new_scope()
+    assert (await source_adapter.run(upgraded))["outcome"] == "complete"
+    record = await scope_record(store, upgraded.snapshot_id)
+    assert record["export_fallback_chats"] == ["x-tenant"] and record["external_tenant_chats"] == []
+    assert len(sweeps) == 1
