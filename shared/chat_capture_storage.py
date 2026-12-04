@@ -9,12 +9,13 @@ import os
 import time
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.chat_catalogue import ChatCatalogueConflict, renew_capture
 from shared.chat_catalogue_identity import ChatContentDescriptor
-from shared.models import ChatBlobObject, EncryptionConfig, Job
+from shared.models import (ChatBlobObject, ChatCaptureAttempt, ChatInventoryItem, ChatItemVersion,
+                           EncryptionConfig, Job, SnapshotItem)
 from shared.db_retry import run_catalogue_transaction
 
 
@@ -28,6 +29,33 @@ class ChatStorageCaptureError(RuntimeError):
 
 def catalogue_container(tenant_id):
     return "chat-catalogue-" + str(tenant_id).replace("-", "")[:8]
+
+
+def same_content_object(scope, sha256, size, *, encrypted):
+    """This tenant's LIVE catalogue object already holding these exact bytes on the
+    capture's backend, and one GC must keep: referenced by a captured version or owned
+    by an active capture. Locked FOR UPDATE (GC claims skip locked rows)."""
+    from shared.chat_catalogue_gc import _ACTIVE_CAPTURE
+    kept = or_(
+        exists().where(ChatItemVersion.object_id == ChatBlobObject.id,
+            or_(exists().where(ChatInventoryItem.version_id == ChatItemVersion.id),
+                exists().where(SnapshotItem.chat_version_id == ChatItemVersion.id))),
+        exists().where(ChatCaptureAttempt.id == ChatBlobObject.capture_attempt_id,
+            ChatCaptureAttempt.state.in_(_ACTIVE_CAPTURE), ChatCaptureAttempt.expires_at > func.clock_timestamp()))
+    query = select(ChatBlobObject).where(ChatBlobObject.tenant_id == scope.tenant_id,
+        ChatBlobObject.sha256 == sha256, ChatBlobObject.size == size,
+        ChatBlobObject.backend_id == scope.backend_id, ChatBlobObject.container == catalogue_container(scope.tenant_id),
+        ChatBlobObject.state == "LIVE", kept)
+    if encrypted:
+        query = query.where(ChatBlobObject.encryption_key_id.is_not(None))
+    return (query.order_by(ChatBlobObject.created_at, ChatBlobObject.id).limit(1)
+            .with_for_update().execution_options(populate_existing=True))
+
+
+def shared_content_descriptor(obj, source):
+    return ChatContentDescriptor(obj.id, obj.backend_id, obj.container, obj.path, obj.sha256, obj.size,
+        obj.encryption_key_id, obj.backup_version, None, source["source_drive_id"], source["source_item_id"],
+        source["source_etag"], source["source_ctag"])
 
 
 async def _retry_pause(attempt):
@@ -117,6 +145,8 @@ async def upload_capture_content(*, scope, lease, spooled, storage, session_fact
                                  source_drive_id=None, source_item_id=None,
                                  source_etag=None, source_ctag=None):
     """Each uncertain upload retry gets a fresh unpublished object generation."""
+    source = dict(source_drive_id=source_drive_id, source_item_id=source_item_id,
+                  source_etag=source_etag, source_ctag=source_ctag)
     store = storage.get_store_by_id(str(scope.backend_id))
     if str(store.backend_id) != str(scope.backend_id):
         raise ChatStorageCaptureError("selected catalogue backend differs from capture scope")
@@ -175,20 +205,29 @@ async def upload_capture_content(*, scope, lease, spooled, storage, session_fact
                         raise ChatStorageCaptureError("encrypted catalogue readback did not match captured bytes")
             async def make_live(session):
                 await renew_capture(session, lease=lease)
+                # Concurrent captures of the same bytes serialise here, so one becomes LIVE.
+                await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                                      {"key": f"chat-blob:{scope.tenant_id}:{spooled.sha256}"})
                 obj = await session.scalar(select(ChatBlobObject).where(ChatBlobObject.id == object_id)
                     .with_for_update().execution_options(populate_existing=True))
                 now = await session.scalar(select(func.clock_timestamp()))
                 if obj is None or obj.state != "STAGING" or obj.capture_attempt_id != lease.attempt_id or now > obj.upload_deadline:
                     raise ChatCatalogueConflict("catalogue upload generation is no longer publishable")
+                shared = await session.scalar(same_content_object(scope, spooled.sha256, spooled.size,
+                                                                  encrypted=key_id is not None))
+                if shared is not None:
+                    # Ours stays STAGING; GC removes it after the upload quiescence window.
+                    return shared_content_descriptor(shared, source)
                 obj.encryption_key_id, obj.backup_version = key_id, frame_version
                 obj.uploaded_bytes = spooled.size
                 obj.state = "LIVE"
-            await run_catalogue_transaction(session_factory, make_live)
+                return descriptor
+            stored = await run_catalogue_transaction(session_factory, make_live)
             phase("make_live")
             if sum(phases.values()) >= 1000:
                 logging.getLogger(__name__).info("chat_upload_timing size=%s %s", spooled.size,
                                                  " ".join(f"{k}_ms={v}" for k, v in phases.items()))
-            return descriptor
+            return stored
         except (asyncio.CancelledError, ChatCatalogueConflict, SQLAlchemyError):
             raise
         except Exception:

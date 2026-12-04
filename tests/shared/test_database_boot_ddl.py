@@ -235,6 +235,13 @@ def test_boot_ddl_creates_the_work_history_prune_indexes(monkeypatch):
         assert any("CREATE INDEX IF NOT EXISTS " + index in s for s in statements), index
 
 
+def test_boot_ddl_creates_the_chat_blob_content_index(monkeypatch):
+    """Migration 0040 builds it concurrently; bootstrap databases need it for attachment reuse."""
+    statements = _boot_statements(monkeypatch)
+    assert any("CREATE INDEX IF NOT EXISTS ix_chat_blob_objects_content ON chat_blob_objects (tenant_id, sha256)" in s
+               for s in statements)
+
+
 def test_boot_ddl_adds_the_inventory_stamp_and_its_index(monkeypatch):
     """Migration 0039 adds snapshots.inventory_stamp and builds its partial index concurrently;
     bootstrap databases need both, with the literal predicate restore_point spells."""

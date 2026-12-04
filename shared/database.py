@@ -1891,6 +1891,8 @@ async def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS ix_archive_item_copy_task ON archive_item_work (copy_task_id) "
         "WHERE copy_task_id IS NOT NULL;",
         "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_chat ON chat_capture_attempts (tenant_id, chat_id, created_at);",
+        # Same-bytes chat attachment reuse; existing databases get it from alembic 0040.
+        "CREATE INDEX IF NOT EXISTS ix_chat_blob_objects_content ON chat_blob_objects (tenant_id, sha256);",
         "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_staged_inventory ON chat_capture_attempts (staged_inventory_id);",
         "CREATE INDEX IF NOT EXISTS ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id);",
         "CREATE INDEX IF NOT EXISTS ix_copy_task_resource_live ON copy_work_tasks (resource_queue_key) "
