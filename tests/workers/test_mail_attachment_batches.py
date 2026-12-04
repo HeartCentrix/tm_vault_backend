@@ -153,6 +153,32 @@ async def test_configured_attachment_batch_size_bounds_each_request(capture, mon
     assert graph.list_calls == []
 
 
+async def test_reuse_probe_batch_never_exceeds_mailbox_concurrency(capture, monkeypatch):
+    """fresh-1 final: 20 probe subrequests on one mailbox; Exchange allows 4 per (app, mailbox)."""
+    from shared import mail_attachment_reuse as reuse
+    async def candidates(tenant_id, imids):
+        return {i: [SimpleNamespace(name="n", graph_size=1, content_type="t", is_inline=False)] for i in imids if i}
+    monkeypatch.setattr(reuse, "load_candidates", candidates)
+    probes = []
+
+    class ProbeGraph(Graph):
+        async def batch(self, requests):
+            if all(reuse.METADATA_SELECT in r.url for r in requests):
+                probes.append(len(requests))
+            return {r.id: response(r.id) for r in requests}
+
+    worker, resource, snapshot, tenant, _ = capture
+    await worker._usermail_backup_attachments(ProbeGraph([]), resource, snapshot, tenant, "user",
+        [{"id": f"m{i}", "internetMessageId": f"<{i}@x>"} for i in range(10)])
+    assert probes and sum(probes) == 10
+    assert max(probes) <= 4
+    monkeypatch.setenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX", "2")
+    probes.clear()
+    await worker._usermail_backup_attachments(ProbeGraph([]), resource, snapshot, tenant, "user",
+        [{"id": f"m{i}", "internetMessageId": f"<{i}@x>"} for i in range(10)])
+    assert probes == [2] * 5
+
+
 @pytest.mark.parametrize("body", [{}, {"value": {"not": "a collection"}}])
 async def test_malformed_batch_collection_is_not_cached_as_complete(capture, body):
     graph = Graph([{"m": BatchResponse("m", 200, {}, body)}], {"m": [attachment("full")]})

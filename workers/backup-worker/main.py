@@ -14550,12 +14550,16 @@ class BackupWorker:
             _cand = {m["id"]: _stored[m["internetMessageId"]] for m in messages_with_attachments
                      if m.get("id") and _stored.get(m.get("internetMessageId") or "")}
             _cand_ids, _probe = list(_cand), {}
-            for start in range(0, len(_cand_ids), batch_limit):
+            # Every probe hits one mailbox: Exchange runs at most 4 per (app, mailbox) and 429s the
+            # rest (fresh-1 final: 20-sub probes, ~16 429s each).
+            probe_limit = min(batch_limit, mailbox_batch_concurrency(
+                os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4))
+            for start in range(0, len(_cand_ids), probe_limit):
                 try:
                     _meta = await graph_client.batch([
                         BatchRequest(id=mid, method="GET",
                                      url=f"/users/{user_id}/messages/{mid}/attachments?$select={_reuse.METADATA_SELECT}")
-                        for mid in _cand_ids[start:start + batch_limit]])
+                        for mid in _cand_ids[start:start + probe_limit]])
                 except (ProviderDeferred, ProviderBudgetExhausted):
                     raise
                 except BatchReadError as be:
