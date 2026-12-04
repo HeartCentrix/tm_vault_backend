@@ -116,6 +116,23 @@ async def test_refused_chats_are_captured_from_one_export_sweep(store, source_ad
     assert bodies == ["edited"]   # the newest version of a message listed twice
 
 
+
+async def test_a_left_group_chat_microsoft_refuses_keeps_its_export_rows(store, source_adapter):
+    """A group chat the user left whose direct read Microsoft refuses: the export (getAllMessages) is the
+    user's own view, so its rows are kept as returned, not hidden by the former-member trim."""
+    export = [row("removed", "r1", 4), row("removed", "r2", 5)]
+    blocked_source(source_adapter, export, refused=("removed",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "x-tenant"]
+    for chat in source_adapter.source.chats:
+        if chat["id"] == "removed":
+            chat["members"] = [{"userId": "someone-else", "displayName": "Other",
+                                "visibleHistoryStartDateTime": "0001-01-01T00:00:00Z"}]
+    scope = await legacy_scope(store)
+    result = await source_adapter.run(scope)
+    assert result["outcome"] == "complete"
+    assert (await scope_record(store, scope.snapshot_id))["export_fallback_chats"] == ["removed"]
+    assert await chat_items(store, scope.snapshot_id, "removed") == {"r1", "r2"}
+
 def test_export_records_dedupe_order_and_window():
     from shared.chat_capture import export_records
     rows = [row("c", "m1", 1), row("c", "m2", 5), row("c", "m1", 1, body="new", modified=T0 + timedelta(hours=2)),

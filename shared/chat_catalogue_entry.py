@@ -823,12 +823,21 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             scope_filter_hash=filters[cid][1], frozen=True)
                     if previous is None and cid not in windows_read:
-                        windows = membership_windows(await _membership_events(source, cid), principal)
-                        if not windows:
-                            logging.getLogger(__name__).warning("chat_membership_unknown resource=%s chat=%s: not a "
-                                "member and no membership event names them; nothing of the chat is kept", resource_id, cid)
-                        filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash, windows)
                         windows_read.add(cid)
+                        from shared.chat_capture_graph import ChatGraphError
+                        try:
+                            windows = membership_windows(await _membership_events(source, cid), principal)
+                        except ChatGraphError as exc:
+                            if exc.status_code != 403:
+                                raise
+                            # Refused: the filter still hides everything; the direct read below records the 403
+                            # (_message_read_refused) and the export fallback takes the chat.
+                            windows = None
+                        if windows is not None:
+                            if not windows:
+                                logging.getLogger(__name__).warning("chat_membership_unknown resource=%s chat=%s: not a "
+                                    "member and no membership event names them; nothing of the chat is kept", resource_id, cid)
+                            filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash, windows)
                 busy = False
                 if previous is None and shared_capture and not resuming:
                     previous = await derive_shared_chat(scope=scope, session_factory=session_factory,
@@ -1069,6 +1078,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     await asyncio.gather(*workers, return_exceptions=True)
             if refused:
                 from shared.provider_runtime import ProviderBudgetExhausted
+                for cid in refused:
+                    # The export (getAllMessages) is already the user's own view: no former-member windows.
+                    filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash)
                 try:
                     fallen = await capture_from_export(scopes={cid: chat_scope(cid) for cid in refused}, source=source,
                         session_factory=session_factory, storage=storage,
