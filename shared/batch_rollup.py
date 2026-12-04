@@ -1436,6 +1436,17 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
     entra_ids = [str(r.id) for r in entra_rows]
     non_entra = [s for s in scope_str if s not in set(entra_ids)]
 
+    # Gate 0: Tier-2 discovery commits a user's mail/OneDrive/... children
+    # before its (slow, paged) chat listing ends, so "has children" no longer
+    # means "discovery done". Any WAITING_DISCOVERY user may still add a chat
+    # child — wait (the watchdog flips stuck rows at deadline_at).
+    if (await session.execute(text("""
+        SELECT 1 FROM batch_pending_users
+         WHERE batch_id = cast(:bid AS uuid) AND state = 'WAITING_DISCOVERY'
+         LIMIT 1
+    """), {"bid": str(batch_id)})).first():
+        return None
+
     # Gate 1: every ENTRA_USER in scope must be reachable from EITHER
     #   (a) at least one non-archived Tier-2 child resource, OR
     #   (b) a batch_pending_users row in a terminal state

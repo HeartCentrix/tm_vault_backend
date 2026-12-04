@@ -52,3 +52,23 @@ async def test_finalizer_ignores_children_their_sla_does_not_back_up(store, arch
     async with store.factory() as session:
         status = await session.scalar(select(models.BackupBatch.status).where(models.BackupBatch.id == batch_id))
     assert status == (expected or "IN_PROGRESS")
+
+
+async def test_finalizer_waits_while_a_scope_user_is_still_in_discovery(store):
+    """Tier-2 discovery commits mail/OneDrive/... before chat paging ends, so a
+    user can own finished children while still WAITING_DISCOVERY. The batch must
+    not finalize until discovery hands off the (possibly slow) chat child."""
+    from shared.batch_rollup import _finalize_batch_if_complete
+    batch_id = await _batch_with_archive(store, archive_enabled=False)
+    async with store.factory.begin() as db:
+        batch = await db.get(models.BackupBatch, batch_id)
+        db.add(models.BatchPendingUser(batch_id=batch_id, user_id=batch.scope_user_ids[0],
+                                       state="WAITING_DISCOVERY",
+                                       deadline_at=datetime.utcnow() + timedelta(hours=1)))
+    async with store.factory() as session:
+        assert await _finalize_batch_if_complete(batch_id, session) is None
+    async with store.factory.begin() as db:
+        row = await db.get(models.BatchPendingUser, (batch_id, batch.scope_user_ids[0]))
+        row.state = "BACKUP_ENQUEUED"
+    async with store.factory() as session:
+        assert await _finalize_batch_if_complete(batch_id, session) == "COMPLETED"

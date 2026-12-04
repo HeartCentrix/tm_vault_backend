@@ -89,6 +89,52 @@ async def run_bounded_user_tasks(
     return await asyncio.gather(*(_run_one(user_id) for user_id in user_ids))
 
 
+# Chat listing pages /users/{id}/chats 50 at a time (a 6,205-chat user is ~125
+# serial calls), so it runs as a second wave: every user's other workloads are
+# persisted and handed to backup first, chats follow with the same final row.
+TIER2_FIRST_WAVE = ("mail", "onedrive", "contacts", "calendar", "archive")
+TIER2_CHAT_WAVE = ("chats",)
+
+
+async def run_tier2_waves(
+    user_ids: Iterable[_T],
+    *,
+    concurrency: int,
+    discover: Callable[[_T, tuple, Optional[tuple]], Awaitable[tuple]],
+    dispatch: Callable[[list], Awaitable[None]],
+) -> List[tuple]:
+    """Discover a message's users in two waves, dispatching after each.
+
+    `discover(uid, workloads, prior)` returns `(live_children, uid_str, outcome)`
+    (`uid_str` None = not an ENTRA_USER); `prior` is the user's first-wave
+    result, None in the first wave. Users skipped or DISCOVERY_FAILED in the
+    first wave never reach the chat wave. Returns each user's final result.
+    """
+    user_ids = list(user_ids)
+    first = await run_bounded_user_tasks(
+        user_ids, concurrency=concurrency,
+        worker=lambda uid: discover(uid, TIER2_FIRST_WAVE, None),
+    )
+    ready = [c for live, _, _ in first for c in live]
+    if ready:
+        await dispatch(ready)
+    chat_idx = [
+        i for i, (_, uid_str, outcome) in enumerate(first)
+        if uid_str is not None and outcome != "DISCOVERY_FAILED"
+    ]
+    second = await run_bounded_user_tasks(
+        chat_idx, concurrency=concurrency,
+        worker=lambda i: discover(user_ids[i], TIER2_CHAT_WAVE, first[i]),
+    )
+    ready = [c for live, _, _ in second for c in live]
+    if ready:
+        await dispatch(ready)
+    final = list(first)
+    for i, result in zip(chat_idx, second):
+        final[i] = result
+    return final
+
+
 def _parent_lock_id(parent_id) -> int:
     """Stable 63-bit advisory-lock key derived from the parent ENTRA_USER's
     UUID (same folding the discovery worker uses for its tenant lock)."""
@@ -186,8 +232,12 @@ async def ensure_tier2_children(
     graph_client: Any,
     *,
     commit: bool = True,
+    workloads: Optional[Iterable[str]] = None,
 ) -> List[Resource]:
     """Materialise the five Tier-2 child rows under `user_resource`.
+
+    `workloads` limits this call to those discover_user_content categories
+    plus "archive" (see TIER2_FIRST_WAVE / TIER2_CHAT_WAVE); None = all.
 
     `user_resource` must be a loaded ENTRA_USER. `graph_client` must expose
     `discover_user_content(user_external_id, user_principal_name,
@@ -221,6 +271,7 @@ async def ensure_tier2_children(
         licensed_services=licensed_services,
         # Archive discovery below owns the allowlist and performs one probe.
         include_archive=False,
+        **({} if workloads is None else {"workloads": tuple(workloads)}),
     )
 
     # `resources` has no unique constraint on (tenant_id, parent_resource_id,
@@ -350,9 +401,10 @@ async def ensure_tier2_children(
         existing.status = child_status
         out.append(existing)
 
-    archive_child = await _ensure_archive_child(db, user_resource, graph_client)
-    if archive_child is not None:
-        out.append(archive_child)
+    if workloads is None or "archive" in workloads:
+        archive_child = await _ensure_archive_child(db, user_resource, graph_client)
+        if archive_child is not None:
+            out.append(archive_child)
 
     if commit:
         await db.commit()

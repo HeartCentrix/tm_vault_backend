@@ -1628,7 +1628,7 @@ async def _consume_tier2_discovery():
     exist before the backup is enqueued, or the backup worker would chase
     ghost UUIDs. The HTTP call is what stitches the two stages safely without
     a separate event channel."""
-    from shared.tier2_discovery import ensure_tier2_children, run_bounded_user_tasks
+    from shared.tier2_discovery import ensure_tier2_children, run_tier2_waves
 
     max_retries = 30
     for attempt in range(max_retries):
@@ -1719,7 +1719,14 @@ async def _consume_tier2_discovery():
                 # closes the 2026-05-15 race where the batch
                 # could pin IN_PROGRESS forever on users whose
                 # discovery never completed.
-                async def _discover_one_user(uid: UUID) -> tuple[list[str], str | None, str | None]:
+                # Called twice per user by run_tier2_waves: the first wave
+                # (`prior` None) persists + returns mail/OneDrive/... for an
+                # early dispatch; the chat wave (`prior` = first result) writes
+                # the batch outcome, so the batch stays WAITING_DISCOVERY until
+                # the chat child is persisted too.
+                async def _discover_one_user(
+                    uid: UUID, workloads: tuple, prior: tuple | None,
+                ) -> tuple[list[str], str | None, str | None]:
                     async with async_session_factory() as db:
                         user = await db.get(Resource, uid)
                         if user is None or user.type != ResourceType.ENTRA_USER:
@@ -1734,7 +1741,7 @@ async def _consume_tier2_discovery():
                         graph = GraphClient(client_id, client_secret, ext_tenant_id)
                         with graph_priority(queue_priority):
                             try:
-                                children = await ensure_tier2_children(db, user, graph, commit=False)
+                                children = await ensure_tier2_children(db, user, graph, commit=False, workloads=workloads)
                             except Exception as gex:
                                 logger.exception("[tier2-discovery] discovery failed for user %s: %s", uid, gex)
                                 try:
@@ -1765,8 +1772,13 @@ async def _consume_tier2_discovery():
                         # BACKUP_ENQUEUED (the thenBackup chain below
                         # actually posts to /backups/trigger-bulk).
                         outcome = (
-                            "BACKUP_ENQUEUED" if live_children else "NO_CONTENT"
+                            "BACKUP_ENQUEUED"
+                            if live_children or (prior and prior[0])
+                            else "NO_CONTENT"
                         )
+                        if prior is None:
+                            await db.commit()
+                            return [str(c.id) for c in live_children], str(uid), outcome
 
                         # Flip pending rows from WAITING_DISCOVERY → terminal
                         # state for batch-chained discovery only. The WHERE
@@ -1788,16 +1800,9 @@ async def _consume_tier2_discovery():
                         await db.commit()
                         return [str(c.id) for c in live_children], str(uid), outcome
 
-                results = await run_bounded_user_tasks(
-                    user_ids,
-                    concurrency=settings.TIER2_DISCOVERY_USER_CONCURRENCY,
-                    worker=_discover_one_user,
-                )
-                all_child_ids: list[str] = []
-                for child_ids, _uid_str, _outcome in results:
-                    all_child_ids.extend(child_ids)
-
-                if then_backup and all_child_ids:
+                async def _dispatch(all_child_ids: list[str]) -> None:
+                    if not then_backup:
+                        return
                     try:
                         import httpx as _httpx
                         async with _httpx.AsyncClient(timeout=15.0) as _c:
@@ -1833,6 +1838,13 @@ async def _consume_tier2_discovery():
                                 )
                     except Exception as e:
                         logger.exception("[tier2-discovery] trigger-bulk call failed: %s", e)
+
+                await run_tier2_waves(
+                    user_ids,
+                    concurrency=settings.TIER2_DISCOVERY_USER_CONCURRENCY,
+                    discover=_discover_one_user,
+                    dispatch=_dispatch,
+                )
 
                 await message.ack()
 

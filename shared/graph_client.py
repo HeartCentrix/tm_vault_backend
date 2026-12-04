@@ -5,7 +5,7 @@ import os
 import httpx
 from contextlib import contextmanager, asynccontextmanager
 from contextvars import ContextVar
-from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, List, Optional, Dict, Any, Set, Tuple, Union
+from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, List, Optional, Dict, Any, Set, Tuple, Union
 from datetime import datetime, timedelta
 import hashlib
 import time
@@ -2662,8 +2662,12 @@ class GraphClient:
         user_display_name: Optional[str] = None,
         licensed_services: Optional[Dict[str, bool]] = None,
         include_archive: bool = True,
+        workloads: Optional[Iterable[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Discover the five fixed content categories for one Entra user.
+
+        `workloads` (mail/onedrive/contacts/calendar/chats) limits the probes;
+        None probes all five.
 
         Returns up to 5 dicts (type ∈ USER_MAIL, USER_ONEDRIVE, USER_CONTACTS,
         USER_CALENDAR, USER_CHATS). For categories where Graph returns
@@ -2979,11 +2983,15 @@ class GraphClient:
         # transient failures with a fresh coroutine each attempt — you
         # cannot await the same coroutine twice.
         probes = [
-            _probe_or_skip("mail", _mail),
-            _probe_or_skip("onedrive", _onedrive),
-            _probe_or_skip("contacts", _contacts),
-            _probe_or_skip("calendar", _calendar),
-            _probe_or_skip("chats", _chats),
+            _probe_or_skip(name, factory)
+            for name, factory in (
+                ("mail", _mail),
+                ("onedrive", _onedrive),
+                ("contacts", _contacts),
+                ("calendar", _calendar),
+                ("chats", _chats),
+            )
+            if workloads is None or name in workloads
         ]
         # Archive is additive and flag-gated: when off, no extra Graph call is
         # made and no USER_ARCHIVE row is emitted (zero prod exposure).
