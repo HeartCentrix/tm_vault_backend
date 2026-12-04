@@ -3,7 +3,7 @@
 A mailbox backed up before inventory stamps existed has no stamped restore point, so Recovery keeps
 unioning its whole history. One complete re-enumeration gives it an origin stamp (shared.snapshot_reuse
 .stamp_origin) and every later carry inherits it. The backup scheduler calls ``queue_rebaseline`` once
-a night in a quiet-hours window for at most ``MAIL_REBASELINE_PER_NIGHT`` mailboxes (default 0 = off):
+a night in a quiet-hours window for at most ``MAIL_REBASELINE_PER_NIGHT`` mailboxes (default 20; 0 = off):
 
   * USER_MAIL: every saved folder cursor is parked in ``resources.metadata.mail_pending_evictions``,
     which the next run evicts before it loads its cursors, so every folder bootstraps;
@@ -70,7 +70,7 @@ RETURNING r.id
 
 def rebaseline_per_night(env=None) -> int:
     try:
-        return max(0, int((os.environ if env is None else env).get("MAIL_REBASELINE_PER_NIGHT", "0") or 0))
+        return max(0, int((os.environ if env is None else env).get("MAIL_REBASELINE_PER_NIGHT", "20") or 0))
     except ValueError:
         return 0
 
