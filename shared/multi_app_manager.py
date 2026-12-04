@@ -63,6 +63,8 @@ def _mailbox_route(url: Optional[str]) -> bool:
     """Exchange throttles per (app, mailbox): such a 429 never says the app is hot."""
     from shared.provider_admission import is_mailbox
     from shared.provider_http import request_context
+    if url and url.startswith("/"):
+        url = "https://graph.microsoft.com/v1.0" + url  # $batch sub-URLs are root-relative
     try:
         return bool(url) and is_mailbox(request_context(_ROUTE_OWNER, url))
     except ValueError:

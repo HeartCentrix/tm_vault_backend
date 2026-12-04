@@ -67,6 +67,26 @@ def test_mailbox_429s_never_throttle_the_app():
     assert not app.is_throttled
 
 
+def test_batched_mailbox_429s_never_throttle_the_app():
+    """fresh-1 final: attachment-metadata $batch (20 subs on one mailbox, root-relative
+    sub-URLs) 429'd past Exchange's 4 per mailbox; graph_batch marked the app with the
+    relative URL, so every worker's app bucket sat at the 0.25/s floor."""
+    m = _mgr()
+    for i in range(60):
+        m.mark_throttled("c0", 2, status_code=429,
+                         resource=f"/users/u{i % 12}/messages/m{i}/attachments?$select=id,name")
+    app = m.apps[0]
+    assert app.bucket._rate == 10.0
+    assert not app.is_throttled
+
+
+def test_batched_non_mailbox_429s_still_feed_aimd():
+    m = _mgr()
+    for d in ("d1", "d2", "d3"):
+        m.mark_throttled("c0", 1, status_code=429, resource=f"/drives/{d}/items/i/versions")
+    assert m.apps[0].bucket._rate == 5.0
+
+
 def test_non_mailbox_429_across_resources_still_feeds_aimd():
     m = _mgr()
     for u in ("u1", "u2", "u3"):
