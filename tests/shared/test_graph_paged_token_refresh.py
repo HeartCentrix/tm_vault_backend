@@ -28,7 +28,7 @@ import pytest
 
 from shared.graph_client import GraphClient
 
-# Graph's expired-token 401: the only 401 a re-mint fixes (others are permanent).
+# Graph's expired-token 401: 2 waited re-mints (any other 401 gets 1).
 EXPIRED = {"error": {"code": "InvalidAuthenticationToken"}}
 
 PAGE1 = {
@@ -404,7 +404,7 @@ def test_iter_pages_delta_cursor_flows_per_stream_not_on_client(monkeypatch):
         assert getattr(g, "_last_delta_link", None) is None, pager_name
 
 
-# ─── expired-token 401: wait between re-mints, bounded; other 401s permanent ───
+# ─── expired-token 401: wait between re-mints, bounded; other 401s one re-mint ───
 # Azure rehearsal 2026-12-04: Graph (sim early401) kept rejecting a URL for ~5 s;
 # back-to-back re-mints all landed in that window and the read failed.
 
@@ -443,9 +443,10 @@ def test_expired_token_401_recovers_after_two_remints(monkeypatch, pager):
 
 
 @pytest.mark.parametrize("pager", sorted(_PAGERS))
-def test_other_401_is_permanent(monkeypatch, pager):
-    g, fake = _bare_client([_FakeResp({"error": {"code": "Unauthorized"}}, status=401), _FakeResp(PAGE2)], monkeypatch)
-    _record_waits(monkeypatch)
+def test_other_401_gets_one_waited_remint_then_fails(monkeypatch, pager):
+    # Real Graph also signals expiry with an empty body or another code: keep one re-mint.
+    g, fake = _bare_client([_FakeResp({}, status=401)] * 2, monkeypatch)
+    waits = _record_waits(monkeypatch)
     with pytest.raises(httpx.HTTPStatusError):
         _run(_PAGERS[pager](g, "https://graph.microsoft.com/beta/x"))
-    assert len(fake.calls) == 1
+    assert len(fake.calls) == 2 and fake.calls[0][1] != fake.calls[1][1] and waits

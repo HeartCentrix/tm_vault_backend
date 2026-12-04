@@ -37,7 +37,7 @@ import pytest
 
 from shared.graph_client import GraphClient, GraphRetryExhaustedError
 
-# Graph's expired-token 401: the only 401 a re-mint fixes (others are permanent).
+# Graph's expired-token 401: 2 waited re-mints (any other 401 gets 1).
 EXPIRED = {"error": {"code": "InvalidAuthenticationToken"}}
 
 PAGE1 = {

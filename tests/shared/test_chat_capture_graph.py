@@ -1230,12 +1230,12 @@ async def test_expired_token_on_chat_list_is_bounded(source_factory, token_waits
     assert caught.value.status_code == 401 and len(_graph_401(requests)) == 3
 
 
-async def test_other_401_on_chat_list_is_permanent(source_factory, token_waits):
+async def test_other_401_on_chat_list_gets_one_remint(source_factory, token_waits):
     make, requests, *_ = source_factory
-    async with make(lambda request: httpx.Response(401, json={"error": {"code": "Unauthorized"}})) as source:
+    async with make(lambda request: httpx.Response(401)) as source:  # empty body
         with pytest.raises(ChatGraphError) as caught:
             _ = [chat async for chat in source.iter_chats()]
-    assert caught.value.status_code == 401 and len(_graph_401(requests)) == 1
+    assert caught.value.status_code == 401 and len(_graph_401(requests)) == 2 and token_waits
 
 
 async def test_expired_token_on_hosted_content_remints_and_retries(source_factory, token_waits):
@@ -1251,7 +1251,7 @@ async def test_expired_token_on_hosted_content_remints_and_retries(source_factor
     assert len(_graph_401(requests)) == 2 and _mints(requests) == 2 and token_waits
 
 
-async def test_expired_token_on_hosted_content_is_bounded_and_other_401_permanent(source_factory, token_waits):
+async def test_expired_token_on_hosted_content_is_bounded_and_other_401_gets_one_remint(source_factory, token_waits):
     make, requests, *_ = source_factory
     async with make(lambda request: httpx.Response(401, json=_EXPIRED)) as source:
         with pytest.raises(ChatGraphError) as caught:
@@ -1263,4 +1263,4 @@ async def test_expired_token_on_hosted_content_is_bounded_and_other_401_permanen
         with pytest.raises(ChatGraphError):
             async with source.open_hosted("chat", "message", "image"):
                 pass
-    assert len(_graph_401(requests)) == 1
+    assert len(_graph_401(requests)) == 2

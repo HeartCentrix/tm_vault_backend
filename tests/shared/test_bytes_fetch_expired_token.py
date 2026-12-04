@@ -62,9 +62,9 @@ async def test_expired_token_401_retry_is_bounded(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_other_401_stays_permanent(monkeypatch):
-    g, seen = _client(monkeypatch, [httpx.Response(401, json={'error': {'code': 'Unauthorized'}}),
-                                    httpx.Response(200, content=b'BYTES')])
+async def test_other_401_gets_one_remint_then_fails(monkeypatch):
+    # Real Graph also signals expiry with an empty body or another code: one waited re-mint.
+    g, seen = _client(monkeypatch, [httpx.Response(401, json={'error': {'code': 'Unauthorized'}})])
     with pytest.raises(httpx.HTTPStatusError):
         await g.get_message_attachment_content('u', 'm', 'a')
-    assert len(seen) == 1
+    assert seen == ['Bearer t0', 'Bearer t1'] and g.waits

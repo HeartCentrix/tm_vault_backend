@@ -22,7 +22,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _is_expired_token
+from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
 
@@ -147,7 +147,6 @@ def effective_capture_scope_hash(base_hash: str, scope_filter_hash: str | None =
 
 
 _RETRIES = 4            # server errors, transport: short fixed waits
-_AUTH_RETRIES = 2       # 401 InvalidAuthenticationToken: re-mint, wait, retry; other 401s are permanent
 _DOWNLOAD_SLOTS = 16    # content streams per source, below the pool's 20 connections
 _THROTTLE_RETRIES = 8   # 429: backoff budget (Teams answers Retry-After 0 and throttles again)
 
@@ -300,7 +299,7 @@ class StrictChatGraphSource:
                 await self._pause(None, attempt)
                 continue
             await self._context()
-            if auth_retries < _AUTH_RETRIES and _is_expired_token(response):
+            if auth_retries < _auth_retry_budget(response):
                 auth_retries += 1
                 await self._expired_token_retry()
                 continue
@@ -599,9 +598,9 @@ class StrictChatGraphSource:
                         redirects += 1
                         continue
                     expired = False
-                    if graph and response.status_code == 401 and auth_retries < _AUTH_RETRIES:
+                    if graph and response.status_code == 401:
                         await response.aread()  # small error body; aiter_bytes below replays it
-                        expired = _is_expired_token(response)
+                        expired = auth_retries < _auth_retry_budget(response)
                     if expired:
                         retry_response = None
                     elif response.status_code in (429, 500, 502, 503, 504) and attempt < _retries(response.status_code, server_retries):
