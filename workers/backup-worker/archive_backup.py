@@ -1698,6 +1698,7 @@ class _DurableArchiveWalker:
     async def run(self):
         from shared.archive_capture import ArchiveConflict, ArchivePageError
         from shared.provider_read import ProviderReadError
+        from shared.provider_runtime import ProviderTurnDeferred
         lock, changed = asyncio.Lock(), asyncio.Event()
         active = 0
 
@@ -1735,6 +1736,15 @@ class _DurableArchiveWalker:
                             params['$select'] = 'id,changeKey,size,type'
                     await self.g._get(scope['next_url'], params, on_activity=self.on_progress, on_page=sink)
                 except ArchiveConflict:
+                    raise
+                except ProviderTurnDeferred as deferred:
+                    # The adapter defers a Microsoft HTTP 500 like a throttle. TM's archive has
+                    # folders that answer 500 every run: re-reading one each turn never ends the
+                    # census. Fail this folder (repair retries it once); the turn still defers.
+                    cause = deferred.__cause__
+                    if getattr(cause, 'status_code', None) == 500:
+                        await self.ledger.fail_scope(scope, ProviderReadError('provider_server_error',
+                            status=500, retry_after=cause.retry_after))
                     raise
                 except (httpx.HTTPError, ArchivePageError, ProviderReadError, asyncio.TimeoutError) as exc:
                     status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
