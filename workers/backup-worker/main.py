@@ -632,8 +632,8 @@ def _extract_http_status(err_text: str) -> Optional[int]:
 
 
 def _classify_onedrive_file_error(err_text: Optional[str]) -> str:
-    """Return one of: "throttle", "auth_expired", "stream_drop",
-    "permanent", "unknown".
+    """Return one of: "throttle", "auth_expired", "source_changed",
+    "stream_drop", "permanent", "unknown".
 
     Used by the OneDrive per-file retry queue to skip permanent
     failures (which would burn retry budget forever) and bias the
@@ -653,6 +653,10 @@ def _classify_onedrive_file_error(err_text: Optional[str]) -> str:
             return "auth_expired"
         if status in _ONEDRIVE_RETRY_PERMANENT_STATUSES:
             return "permanent"
+    # Before stream_drop: "ProviderReadError" contains "readerror". The file
+    # changed under the download; a retry resolves fresh metadata + URL.
+    if _onedrive_source_moved(err_text):
+        return "source_changed"
     if (
         "remoteprotocolerror" in low or "readerror" in low
         or "readtimeout" in low or "stream dropped" in low
@@ -22754,6 +22758,7 @@ class BackupWorker:
                 # resolves a fresh URL, so a short delay is enough.
                 "auth_expired": 45.0,
                 "stream_drop": 30.0,
+                "source_changed": 30.0,
                 "unknown": 60.0,
                 "permanent": 0.0,
             }.get(err_class, 60.0)
@@ -23112,7 +23117,7 @@ class BackupWorker:
                 "rescue": "true", "retry-attempt": str(attempt),
             }, graph_client=graph_client)
         if not upload_result.get("success"):
-            return False, "stream_upload_failed"
+            return False, f"stream_upload_failed: {upload_result.get('error') or ''}"[:300]
         _url, _size, _hash, after = await graph_client.get_download_url(
             drive_id, file_id, include_source_metadata=True)
         if not file_receipt_matches(source=descriptor, current=after, drive_id=drive_id,

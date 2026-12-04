@@ -1503,7 +1503,7 @@ class OneDriveFileRetry(Base):
     file_payload = Column(JSONB, nullable=False)
     attempt_count = Column(Integer, nullable=False, default=0)
     last_error = Column(Text, nullable=True)
-    # "throttle" | "stream_drop" | "permanent" | "unknown"
+    # "throttle" | "auth_expired" | "source_changed" | "stream_drop" | "permanent" | "unknown"
     last_error_class = Column(String(32), nullable=True)
     next_retry_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     # PENDING | IN_PROGRESS | RESCUED | FAILED_PERMANENT

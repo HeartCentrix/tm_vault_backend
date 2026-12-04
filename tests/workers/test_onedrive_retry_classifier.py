@@ -186,8 +186,21 @@ def test_5xx_other_than_503_is_not_permanent():
 def test_only_permanent_maps_to_failed_permanent():
     for cls in (
         "throttle", "stream_drop", "unknown",
+        _classify("ProviderReadError: provider read download_version_changed"),
         _classify("RuntimeError: Graph download HTTP 403 for x.docx: b''"),
     ):
         assert cls != "permanent", (
             "a retryable class must not reach FAILED_PERMANENT"
         )
+
+
+# ─── source changed under the download ────────────────────────────────────
+
+@pytest.mark.parametrize("stage", ["download_source_length_changed",
+                                   "download_version_changed", "download_length_exceeded"])
+def test_source_moved_is_source_changed_not_stream_drop(stage):
+    """Azure rehearsal 2026-12-04: "ProviderReadError: provider read
+    download_source_length_changed" read as stream_drop ("readerror" in the
+    exception name), hiding that the file itself changed."""
+    assert _classify(f"ProviderReadError: provider read {stage}: status=None "
+                     "code=unknown attempts=1") == "source_changed"
