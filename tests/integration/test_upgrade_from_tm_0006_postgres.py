@@ -137,6 +137,12 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
                 "WHERE indexrelid = to_regclass('ix_snapshots_inventory_stamp')"))).one()
         assert stamp == "smallint"
         assert index == (True, "(inventory_stamp IS NOT NULL)")
+
+        # 0040: chat attachment same-bytes lookup index, valid.
+        async with engine.begin() as conn:
+            content = await conn.scalar(text(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('ix_chat_blob_objects_content')"))
+        assert content is True
     finally:
         await engine.dispose()
         async with admin.connect() as conn:

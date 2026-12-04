@@ -1758,6 +1758,7 @@ class ChatBlobObject(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     __table_args__ = (
         UniqueConstraint("backend_id", "container", "path", name="uq_chat_blob_location"),
+        Index("ix_chat_blob_objects_content", "tenant_id", "sha256"),
         CheckConstraint("state IN ('STAGING','LIVE','DELETING','DELETED')", name="ck_chat_blob_state"),
         CheckConstraint("size >= 0 AND uploaded_bytes >= 0 AND deletion_attempts >= 0", name="ck_chat_blob_counts"),
     )

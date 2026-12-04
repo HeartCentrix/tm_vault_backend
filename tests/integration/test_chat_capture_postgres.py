@@ -1707,3 +1707,117 @@ async def test_rereading_a_chat_does_not_retry_hosted_content_recorded_unavailab
     adapters.source.messages.append(hosted_message(1))                    # a new image is captured normally
     _, grown = await run_capture(store, adapters)
     assert grown.outcome == "complete" and grown.item_count == 5 and adapters.source.hosted_downloads > 1
+
+
+async def _attachment_links(store, *scopes):
+    from shared.chat_catalogue import materialize_chat_items
+    async with store.factory() as session:
+        links = list((await session.scalars(select(SnapshotItem).where(SnapshotItem.item_type == "CHAT_ATTACHMENT",
+            SnapshotItem.snapshot_id.in_([s.snapshot_id for s in scopes])))).all())
+        return await materialize_chat_items(session, links)
+
+
+async def _live_attachment_objects(store):
+    async with store.factory() as session:
+        return set((await session.scalars(select(ChatItemVersion.object_id).where(
+            ChatItemVersion.item_type == "CHAT_ATTACHMENT"))).all())
+
+
+async def test_same_file_in_two_chats_is_stored_once_and_both_restore(store, adapters):
+    """Rehearsal c6d7c6e: one SharePoint file attached in 39 chats was stored 46 times
+    (38 GB of 40 GB duplicate chat-attachment bytes came from other chats)."""
+    adapters.source.messages = [message(attached=True)]
+    alpha, first = await run_capture(store, adapters)
+    beta, second = await run_capture(store, adapters, chat_id="chat-beta")
+    assert first.outcome == second.outcome == "complete"
+    assert len(adapters.storage.uploads) == 1 and second.uploaded_bytes == 0
+    assert len(await _live_attachment_objects(store)) == 1
+    restored = await _attachment_links(store, alpha, beta)
+    assert len(restored) == 2 and len({r.blob_path for r in restored}) == 1
+    from shared.chat_capture_storage import catalogue_container
+    assert adapters.storage.objects[(catalogue_container(store.tenant), restored[0].blob_path)] == b"PDF"
+    assert len({r.content_hash for r in restored}) == 1
+
+
+async def test_concurrent_captures_of_the_same_bytes_keep_one_object(store, adapters):
+    adapters.source.messages = [message(attached=True)]
+    upload, started = adapters.storage.upload_from_file, asyncio.Event()
+    calls = 0
+
+    async def overlapping(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            started.set()
+        await asyncio.wait_for(started.wait(), 10)   # both captures are past their lookup
+        return await upload(*args, **kwargs)
+    adapters.storage.upload_from_file = overlapping
+    (alpha, first), (beta, second) = await asyncio.gather(run_capture(store, adapters),
+                                                          run_capture(store, adapters, chat_id="chat-beta"))
+    assert first.outcome == second.outcome == "complete"
+    assert len(await _live_attachment_objects(store)) == 1
+    async with store.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(ChatBlobObject).where(ChatBlobObject.state == "LIVE")) == 1
+    restored = await _attachment_links(store, alpha, beta)
+    assert len({r.blob_path for r in restored}) == 1
+
+
+async def test_shared_object_survives_gc_until_its_last_reference_goes(store, adapters):
+    from sqlalchemy import delete
+    from shared.chat_catalogue_gc import collect_chat_catalogue
+    from shared.models import Snapshot
+    adapters.source.messages = [message(attached=True)]
+    alpha, _ = await run_capture(store, adapters)
+    beta, _ = await run_capture(store, adapters, chat_id="chat-beta")
+    [object_id] = await _live_attachment_objects(store)
+    deleted = []
+
+    class GCStorage:
+        def get_store_by_id(self, backend_id):
+            return self
+
+        async def delete(self, container, path):
+            deleted.append(path)
+
+    async def drop(scope):
+        async with store.factory.begin() as session:
+            await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == scope.snapshot_id))
+            await session.execute(delete(Snapshot).where(Snapshot.id == scope.snapshot_id))
+    await drop(alpha)
+    await collect_chat_catalogue(session_factory=store.factory, storage=GCStorage())
+    assert deleted == []
+    async with store.factory() as session:
+        assert (await session.get(ChatBlobObject, object_id)).state == "LIVE"
+    assert len(await _attachment_links(store, beta)) == 1
+    await drop(beta)
+    await collect_chat_catalogue(session_factory=store.factory, storage=GCStorage())
+    assert len(deleted) == 1
+
+
+async def test_same_bytes_in_another_tenant_are_not_shared(store, adapters):
+    from shared.chat_catalogue_identity import ChatCaptureScope
+    from shared.models import Job, JobStatus, JobType, Resource, ResourceType, Snapshot, Tenant
+    adapters.source.messages = [message(attached=True)]
+    await run_capture(store, adapters)
+    tenant, resource, job, snapshot = uuid4(), uuid4(), uuid4(), uuid4()
+    async with store.factory.begin() as session:
+        org_id = (await session.get(Tenant, store.tenant)).org_id
+        session.add(Tenant(id=tenant, org_id=org_id, display_name="Other synthetic"))
+        await session.flush()
+        session.add(Resource(id=resource, tenant_id=tenant, type=ResourceType.USER_CHATS,
+            external_id="principal-alpha", display_name="Other tenant chats",
+            extra_data={"user_id": "principal-alpha", "chat_inventory_format": 1}))
+        await session.flush()
+        session.add(Job(id=job, type=JobType.BACKUP, tenant_id=tenant, resource_id=resource, status=JobStatus.RUNNING))
+        await session.flush()
+        session.add(Snapshot(id=snapshot, resource_id=resource, job_id=job, backend_id=store.backend,
+            extra_data={"chat_inventory_format": 1}))
+    scope = ChatCaptureScope(snapshot, resource, tenant, "chat-alpha", "principal-alpha", "a" * 64, store.backend)
+    other = await adapters.capture.capture_chat_inventory(scope=scope, graph_client=object(),
+        storage=adapters.storage, session_factory=store.factory)
+    assert other.outcome == "complete"
+    assert len(adapters.storage.uploads) == 2
+    async with store.factory() as session:
+        owners = (await session.execute(select(ChatBlobObject.tenant_id, ChatBlobObject.container)
+            .where(ChatBlobObject.state == "LIVE"))).all()
+    assert {o.tenant_id for o in owners} == {store.tenant, tenant} and len({o.container for o in owners}) == 2

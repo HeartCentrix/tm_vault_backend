@@ -31,7 +31,8 @@ from shared.chat_catalogue_identity import (
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
 from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
-from shared.chat_capture_storage import upload_capture_content, verify_catalogue_content
+from shared.chat_capture_storage import (require_catalogue_write_encryption, same_content_object,
+    shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
 from shared.db_retry import run_catalogue_transaction
 from shared.lease import run_bounded
@@ -351,7 +352,7 @@ async def _remove_staged_item(factory, keeper, scope, key):
 
 
 async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, parent_id,
-                    payload, source, checksum=None, stage=False):
+                    payload, source, checksum=None, size=None, stage=False):
     key = qualified_chat_item_key(scope.chat_id, item_type, graph_id, parent_id)
     if checksum is None and not (source.get("source_etag") or source.get("source_ctag")):
         return None
@@ -385,22 +386,31 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
             query = query.where(ChatItemVersion.content["sha256"].as_string() == checksum)
         version = await session.scalar(query.order_by(ChatItemVersion.created_at.desc()).limit(1))
         if version is None:
-            return None
-        old = catalogue._captured(version)
-        if old.content is None or canonical_version_fingerprint(tenant_id=scope.tenant_id, chat_id=scope.chat_id, item=old) != version.version_sha256:
-            raise catalogue.ChatCatalogueIntegrityError("retained captured content identity differs")
-        content = replace(old.content, **source)
-        if content.backend_id is not None and content.backend_id != scope.backend_id:
-            return None
-        if content.object_id is not None:
-            # GC claims objects FOR UPDATE; a retiring object is not reusable.
-            state = await session.scalar(select(ChatBlobObject.state).where(
-                ChatBlobObject.id == content.object_id).with_for_update())
-            if state != "LIVE":
+            if checksum is None:
                 return None
+            # These verified bytes may already be stored for another chat or message of this
+            # tenant (one file shared in many chats): link that object, never a second copy.
+            encrypted = await require_catalogue_write_encryption(session, storage.get_store_by_id(str(scope.backend_id)))
+            shared = await session.scalar(same_content_object(scope, checksum, size, encrypted=encrypted))
+            if shared is None:
+                return None
+            content, old_payload = shared_content_descriptor(shared, source), {}
+        else:
+            old = catalogue._captured(version)
+            if old.content is None or canonical_version_fingerprint(tenant_id=scope.tenant_id, chat_id=scope.chat_id, item=old) != version.version_sha256:
+                raise catalogue.ChatCatalogueIntegrityError("retained captured content identity differs")
+            content, old_payload = replace(old.content, **source), old.payload
+            if content.backend_id is not None and content.backend_id != scope.backend_id:
+                return None
+            if content.object_id is not None:
+                # GC claims objects FOR UPDATE; a retiring object is not reusable.
+                state = await session.scalar(select(ChatBlobObject.state).where(
+                    ChatBlobObject.id == content.object_id).with_for_update())
+                if state != "LIVE":
+                    return None
         item_payload = dict(payload)
-        if not item_payload.get("captured_content_type") and old.payload.get("captured_content_type"):
-            item_payload["captured_content_type"] = old.payload["captured_content_type"]
+        if not item_payload.get("captured_content_type") and old_payload.get("captured_content_type"):
+            item_payload["captured_content_type"] = old_payload["captured_content_type"]
         item = CapturedChatItem(item_type, graph_id, parent_id, item_payload, content)
         if stage:
             # This transaction acquires ownership before external storage probes.
@@ -522,7 +532,7 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
             mark("refresh")
         retained = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage,
             item_type=item_type, graph_id=graph_id, parent_id=parent_id, payload=payload,
-            source=source, checksum=spooled.sha256, stage=stage and not defer)
+            source=source, checksum=spooled.sha256, size=spooled.size, stage=stage and not defer)
         mark("retained_checksum")
         if retained is not None:
             if defer:
