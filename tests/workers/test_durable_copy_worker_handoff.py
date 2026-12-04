@@ -45,7 +45,17 @@ def workflow(monkeypatch):
     module.verify_copy_resume = AsyncMock(return_value=True)
     module.pending_copy_sql = lambda **kw: "NOT EXISTS (SELECT 1 FROM copy_workflows)"
     monkeypatch.setitem(sys.modules, "shared.copy_workflow", module)
-    return module
+    imported_before = set(sys.modules)
+    yield module
+    # Modules first imported while the fake was installed bound its names at
+    # import (e.g. shared.reclaim's pending_copy_sql). Evict them so later
+    # tests in this process re-import against the real shared.copy_workflow.
+    import shared
+    for name in set(sys.modules) - imported_before:
+        if name.startswith("shared."):
+            del sys.modules[name]
+            if name.count(".") == 1 and hasattr(shared, name[7:]):
+                delattr(shared, name[7:])
 
 
 @pytest.mark.parametrize("name,kind,lane,params", [
