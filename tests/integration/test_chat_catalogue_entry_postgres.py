@@ -445,6 +445,67 @@ async def test_chat_hosted_in_another_tenant_is_listed_not_partial(store, source
     source.chats[-1] = {"id": "same-tenant-denied", "topic": "Ours", "chatType": "group"}  # no tenant, ordinary type
     third = await store.new_scope()
     assert (await source_adapter.run(third))["outcome"] == "partial"
+    # Rehearsal 2026-12-04: the failed attempt is GC'd once the snapshot settles, so the
+    # snapshot's own record is the only place left that names the chat it could not read.
+    async with store.factory() as session:
+        record = (await session.get(models.Snapshot, third.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
+    assert record["incomplete_chats"] == ["same-tenant-denied"] and record["completed_chats"] == record["planned_chats"] - 1
+
+
+@pytest.mark.parametrize("status, reread", [(403, False), (401, True), (429, True), (503, True)])
+async def test_same_tenant_refused_chat_is_read_once_per_snapshot_run(store, source_adapter, status, reread):
+    """Azure rehearsal 2026-12-04: a same-tenant chat Microsoft refuses for good (403 "The chat is no
+    longer accessible") was read again in every turn of the same snapshot (one snapshot 5 generations),
+    two paced requests plus waits each time (~690 such 403s a run). It is read once per snapshot run,
+    still named incomplete (PARTIAL), and read again by the next backup: access may come back.
+    401, 429 and 5xx are not permanent and are retried in the next turn."""
+    from shared.chat_capture_graph import ChatGraphError
+    scope = await legacy_scope(store)
+    source = source_adapter.source
+    source.home_tenant_id = "home-tenant"
+    source.chats.append({"id": "gone", "topic": "Ours", "tenantId": "home-tenant"})
+    original = source.iter_message_pages
+    async def denied(chat_id):
+        if chat_id == "gone":
+            source.message_calls.append(chat_id)
+            raise ChatGraphError("The chat is no longer accessible", status_code=status)
+        async for page in original(chat_id):
+            yield page
+    source.iter_message_pages = denied
+    reads = []
+    for _turn in range(3):
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        reads.append(source.message_calls.count("gone"))
+        async with store.factory() as session:
+            record = (await session.get(models.Snapshot, scope.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
+        assert record["incomplete_chats"] == ["gone"] and not record["complete"]
+    assert (reads[0] < reads[1] < reads[2]) if reread else (0 < reads[0] == reads[1] == reads[2])
+    nxt = await store.new_scope()
+    assert (await source_adapter.run(nxt))["outcome"] == "partial"
+    assert source.message_calls.count("gone") > reads[2]
+
+
+async def test_publish_log_names_the_outcome(store, source_adapter, caplog):
+    """Azure rehearsal 2026-12-04: chat_publish_validated items=N was logged before publish decided,
+    so a refused chat's FAILED publish read like a save. The line now carries the outcome."""
+    import logging
+    from shared.chat_capture_graph import ChatGraphError
+    scope = await legacy_scope(store)
+    source = source_adapter.source
+    source.chats.append({"id": "gone", "topic": "Ours"})
+    original = source.iter_message_pages
+    async def denied(chat_id):
+        if chat_id == "gone":
+            raise ChatGraphError("The chat is no longer accessible", status_code=403)
+        async for page in original(chat_id):
+            yield page
+    source.iter_message_pages = denied
+    with caplog.at_level(logging.INFO, logger="shared.chat_catalogue"):
+        await source_adapter.run(scope)
+    lines = {chat: m for m in caplog.messages if m.startswith("chat_publish_validated")
+             for chat in ("chat-alpha", "gone") if f"chat={chat} " in m}
+    assert "outcome=published" in lines["chat-alpha"]
+    assert "outcome=failed" in lines["gone"] and "reason=" in lines["gone"]
 
 
 async def test_worker_preserves_partial_and_failed_source_outcomes(store, source_adapter, worker_entry):

@@ -494,6 +494,17 @@ async def _refused_elsewhere(source, chat, home_tenant):
     return None
 
 
+def _refused_in_this_run(state, failure_reason, evidence_history) -> bool:
+    """Microsoft refused this chat's messages (403, e.g. "The chat is no longer accessible") earlier in
+    this snapshot's run: later turns settle it without reading it again (Azure rehearsal 2026-12-04: re-read
+    every turn, 2 paced requests plus waits each). It stays failed, so the snapshot is PARTIAL and names it,
+    and the next backup reads it again. 401, 429 and 5xx are not permanent and are retried."""
+    return state == "FAILED" and any(
+        error.get("phase") == "message_enumeration" and error.get("status_code") == 403
+        for entry in evidence_history or [] if isinstance(entry, dict)
+        for error in entry.get("capture_errors") or [] if isinstance(error, dict))
+
+
 def _delta_enabled() -> bool:
     return os.getenv("CHAT_DELTA_BULK_LINK", "true").strip().lower() not in ("0", "false", "no", "off")
 
@@ -631,7 +642,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     # Yielding costs a re-claim and a full chat re-list; keep a fresh turn
     # productive for at least this long after its listing before fair checkpoints apply.
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
-    errors, completed, planned, selected, external = [], 0, 0, set(), []
+    errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], []
     laps, lap_at, processed = {}, [turn_started], 0
     def lap(name):
         now = time.monotonic()
@@ -704,10 +715,14 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     previous = await _published_chat(session, scope)
                     # A suspended capture goes straight to its resume: every fast path begins a capture of
                     # its own (dropping the kept rows) and may then reject, restarting the read at page 1.
-                    resuming = resume_enabled() and tuple((await session.execute(select(
-                        ChatCaptureAttempt.state, ChatCaptureAttempt.failure_reason).where(
+                    latest = (await session.execute(select(ChatCaptureAttempt.state, ChatCaptureAttempt.failure_reason,
+                        ChatCaptureAttempt.evidence_history).where(
                         ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == cid)
-                        .order_by(ChatCaptureAttempt.generation.desc()).limit(1))).first() or ()) == ("SUPERSEDED", RESUMABLE)
+                        .order_by(ChatCaptureAttempt.generation.desc()).limit(1))).first()
+                    resuming = resume_enabled() and latest is not None and tuple(latest[:2]) == ("SUPERSEDED", RESUMABLE)
+                if previous is None and latest is not None and _refused_in_this_run(*latest):
+                    now = datetime.now(timezone.utc)
+                    previous = CaptureResult("failed", None, False, 0, 0, 0, now, now, latest.failure_reason)
                 fast = not full_backup and not resuming
                 if previous is None:
                     previous = await _refused_elsewhere(source, chats[cid], getattr(source, "home_tenant_id", None))
@@ -851,6 +866,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         external.append(cid)
                     else:
                         errors.append(result.failure_reason or "chat capture has incomplete coverage")
+                        incomplete.append(cid)
                     settled.add(cid)
                 keys = [cid for cid in keys if cid not in settled]
                 if settled:
@@ -906,6 +922,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                                     raise ChatCatalogueWorkLeaseMoved("another live capture owns this chat; deferring finalization")
                     if isinstance(result, BaseException):
                         errors.append(f"chat capture did not complete ({type(result).__name__})")
+                        incomplete.append(cid)
                     elif result.outcome == "complete":
                         completed += 1
                     elif _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result):
@@ -913,6 +930,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         external.append(cid)
                     else:
                         errors.append(result.failure_reason or "chat capture has incomplete coverage")
+                        incomplete.append(cid)
                     processed += 1
                     if (not yield_requested and cid not in published and time.monotonic() - turn_started >= min_turn_s
                             and await other_provider_work_waiting()):
@@ -985,6 +1003,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         unavailable = await source_unavailable_items(session, snapshot_id)
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
+            # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
+            # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
+            "incomplete_chats": sorted(set(incomplete)),
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}
