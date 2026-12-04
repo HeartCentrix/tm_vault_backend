@@ -1227,7 +1227,7 @@ async def _changes_already_read(session_factory, candidates) -> set:
 
 
 async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_path=None,
-                               exclude_message=None, scope_filter_hash=None):
+                               exclude_message=None, scope_filter_hash=None, frozen=False):
     """Incremental: a chat with no message modified since this member's last COMPLETE capture of
     the same scope reuses that capture instead of re-reading every page (one Graph request).
 
@@ -1235,7 +1235,8 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     chat changed, when the scope (principal, permissions, visibility filter) differs, or when the
     last full capture is older than CHAT_INCREMENTAL_RECONCILE_HOURS (default 168: a daily SLA still reuses; weekly full read), which also
     covers changes a modification time may not reflect (e.g. linked-file edits). Returns None
-    whenever the caller should capture from Graph.
+    whenever the caller should capture from Graph. ``frozen``: the member's view no longer changes
+    (a former member): that capture is reused whatever changed in the chat since.
     """
     if os.getenv("CHAT_INCREMENTAL_REUSE", "true").strip().lower() not in ("1", "true", "yes", "on"):
         return None
@@ -1248,11 +1249,14 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     attempt, inventory = found
     observed, full = _observed_times(attempt)
     attempt_id, inventory_id, source_snapshot_id, source_evidence = attempt.id, inventory.id, attempt.snapshot_id, attempt.evidence
-    if observed is None or full is None or _reconcile_due(scope.chat_id, full, _sweep_state(attempt)[0], datetime.now(timezone.utc)):
+    if observed is None or full is None or (not frozen and _reconcile_due(
+            scope.chat_id, full, _sweep_state(attempt)[0], datetime.now(timezone.utc))):
         return None
+    latest = None
     try:
-        async with _source(graph_client, scope.principal_id) as source:
-            latest = await source.latest_message_change(scope.chat_id)
+        if not frozen:
+            async with _source(graph_client, scope.principal_id) as source:
+                latest = await source.latest_message_change(scope.chat_id)
     except ChatGraphError as exc:
         logger.warning("chat_incremental_check_failed chat=%s status=%s", scope.chat_id, getattr(exc, "status_code", None))
         return None
