@@ -378,9 +378,63 @@ def visible_history_start(chat, principal_id):
     return None
 
 
-def _visibility_filter(chat, principal_id, exclude_message, scope_filter_hash):
+_JOINED = {"#microsoft.graph.membersAddedEventMessageDetail", "#microsoft.graph.membersJoinedEventMessageDetail"}
+_LEFT = {"#microsoft.graph.membersDeletedEventMessageDetail", "#microsoft.graph.membersLeftEventMessageDetail"}
+
+
+def membership_windows(messages, principal_id):
+    """[(start, end)] spans in which a former member saw the chat, oldest first, from the membersAdded/
+    Joined and membersDeleted/Left system events naming them (self-leave and removal alike). An add opens
+    at its visibleHistoryStartDateTime (None: the whole history Teams shared), a leave closes at its own
+    time so the leave event stays visible, as in the user's own view (getAllMessages). A first event that
+    is a leave means a member from the start. An add never closed ends at the add: the principal is not
+    a member now and nothing says when they stopped seeing the chat."""
+    me, events = (principal_id or "").lower(), []
+    for raw in messages:
+        detail = raw.get("eventDetail") if isinstance(raw, dict) else None
+        kind = detail.get("@odata.type") if isinstance(detail, dict) else None
+        created = _graph_time(raw.get("createdDateTime")) if kind in _JOINED | _LEFT else None
+        if created is not None and me in {str((m or {}).get("id") or "").lower() for m in detail.get("members") or []}:
+            events.append((created, kind in _JOINED, detail))
+    events.sort(key=lambda e: e[0])
+    windows, start, added = [], None, None
+    open_ = bool(events) and not events[0][1]   # left first: a member from the start
+    for created, joined, detail in events:
+        if joined and not open_:
+            shared = detail.get("visibleHistoryStartDateTime")
+            start = None if isinstance(shared, str) and shared.startswith("0001-") else (_graph_time(shared) or created)
+            open_, added = True, created
+        elif not joined and open_:
+            windows.append((start, created))
+            open_, start = False, None
+    if open_:
+        windows.append((start, added))
+    return windows
+
+
+def _departed(chat, principal_id, home_tenant):
+    """A group chat listed for the principal whose known membership no longer includes them: they left
+    or were removed (Graph keeps listing it and app access returns every later message). 1:1 members never
+    change; an empty member list or a chat listed under another tenant (other member identities) is unknown."""
+    return (str(chat.get("chatType") or "").lower() != "oneonone" and bool(chat.get("members"))
+            and (principal_id or "").lower() not in _chat_members(chat) and not _listed_elsewhere(chat, home_tenant))
+
+
+def _visibility_filter(chat, principal_id, exclude_message, scope_filter_hash, windows=None):
     """Per-chat exclusion + stable filter hash combining the configured filter and the
-    principal's visible-history boundary (unchanged when history is fully visible)."""
+    principal's visible-history boundary (unchanged when history is fully visible).
+    ``windows`` (a former member, see membership_windows): only messages inside them; the hash marks
+    a former member's view, not the windows, which are read only when the chat is captured. Windows only
+    grow (a rejoin makes them a member again), so a capture under the same hash never holds too much."""
+    if windows is not None:
+        def outside(raw):
+            created = _graph_time(raw.get("createdDateTime"))
+            if created is not None and not any((start is None or start <= created) and created <= end
+                                               for start, end in windows):
+                return True
+            return bool(exclude_message is not None and exclude_message(raw))
+        return outside, hashlib.sha256(json.dumps(["chat-membership-windows-v1", scope_filter_hash],
+                                                  separators=(",", ":")).encode()).hexdigest()
     boundary = visible_history_start(chat, principal_id)
     if boundary is None:
         return exclude_message, scope_filter_hash
@@ -394,6 +448,15 @@ def _visibility_filter(chat, principal_id, exclude_message, scope_filter_hash):
     digest = hashlib.sha256(json.dumps(["chat-visible-history-v1", scope_filter_hash, boundary.isoformat()],
                                        separators=(",", ":")).encode()).hexdigest()
     return excluded, digest
+
+
+async def _membership_events(source, chat_id):
+    """The chat's membership system events (one read of its pages; only for a former member)."""
+    events = []
+    async for page in source.iter_message_pages(chat_id):
+        events.extend(raw for raw in page if isinstance(raw, dict) and isinstance(raw.get("eventDetail"), dict)
+                      and raw["eventDetail"].get("@odata.type") in _JOINED | _LEFT)
+    return events
 
 
 def chat_folder(chat, principal_id):
@@ -655,8 +718,12 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             owners = {cid: _capture_owner(chats[cid], principal, peers) for cid in selected} if shared_capture else {}
             mine_for_others = {cid for cid, owner in owners.items() if owner == me and _chat_members(chats[cid]) & set(peers)}
             keys = _capture_order(selected, principal, mine_for_others) if shared_capture else sorted(selected)
-            # Each user's backup holds the history Teams shares with that user.
-            filters = {cid: _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash) for cid in keys}
+            # Each user's backup holds the history Teams shares with that user; a former member's, only the
+            # periods they were a member (windows read when the chat is captured; none read hides everything).
+            departed = {cid for cid in keys if _departed(chats[cid], principal, getattr(source, "home_tenant_id", None))}
+            filters = {cid: _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash,
+                                               () if cid in departed else None) for cid in keys}
+            windows_read = set()
             def chat_scope(cid):
                 return ChatCaptureScope(snapshot_id, resource_id, tenant_id, cid, principal,
                     effective_capture_scope_hash(source.permission_scope_hash, filters[cid][1]),
@@ -711,6 +778,19 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 fast = not full_backup and not resuming
                 if previous is None:
                     previous = await _refused_elsewhere(source, chats[cid], getattr(source, "home_tenant_id", None))
+                if previous is None and cid in departed:
+                    if fast and cid not in changed_chats:
+                        # A former member sees nothing new: their own trimmed capture stands, no chat read.
+                        previous = await reuse_unchanged_chat(scope=scope, graph_client=source,
+                            session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
+                            scope_filter_hash=filters[cid][1], frozen=True)
+                    if previous is None and cid not in windows_read:
+                        windows = membership_windows(await _membership_events(source, cid), principal)
+                        if not windows:
+                            logging.getLogger(__name__).warning("chat_membership_unknown resource=%s chat=%s: not a "
+                                "member and no membership event names them; nothing of the chat is kept", resource_id, cid)
+                        filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash, windows)
+                        windows_read.add(cid)
                 busy = False
                 if previous is None and shared_capture and not resuming:
                     previous = await derive_shared_chat(scope=scope, session_factory=session_factory,
