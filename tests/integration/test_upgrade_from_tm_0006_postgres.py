@@ -150,6 +150,13 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
                 "SELECT indisvalid, pg_get_expr(indpred, indrelid) FROM pg_index "
                 "WHERE indexrelid = to_regclass('ix_chat_blob_objects_external_path')"))).one()
         assert external[0] is True and "chat-catalogue/v1/%" in external[1]
+
+        # 0042: OneDrive-linked chat blob source resource, nullable (existing rows read the default store).
+        async with engine.begin() as conn:
+            nullable = await conn.scalar(text(
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'chat_blob_objects' AND column_name = 'source_resource_id'"))
+        assert nullable == "YES"
     finally:
         await engine.dispose()
         async with admin.connect() as conn:

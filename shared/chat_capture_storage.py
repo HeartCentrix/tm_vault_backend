@@ -28,6 +28,20 @@ class ChatStorageCaptureError(RuntimeError):
     """Required content is not verified durable in its selected backend."""
 
 
+def open_chat_blob_store(storage, backend_id, *, tenant_id=None, source_resource_id=None):
+    """The store holding a chat_blob_objects row's bytes. Every chat blob reader opens the
+    row's (container, path) through this (tests/shared/test_chat_blob_readers_guarded.py).
+    A row linking a stored OneDrive file (source_resource_id) reads that resource's shard,
+    where the backup worker wrote it (get_shard_for_resource → shard_for(tenant, resource));
+    any other row the backend's default store."""
+    store = storage.get_store_by_id(str(backend_id))
+    if source_resource_id is None or store is None:
+        return store
+    if not tenant_id:
+        raise ChatStorageCaptureError("linked chat content has no owning tenant to route its shard")
+    return store.shard_for(str(tenant_id), str(source_resource_id))
+
+
 def catalogue_container(tenant_id):
     return "chat-catalogue-" + str(tenant_id).replace("-", "")[:8]
 
@@ -108,10 +122,11 @@ async def link_onedrive_content(*, scope, lease, spooled, storage, session_facto
                                 source_etag=None, source_ctag=None):
     """Descriptor of a stored OneDrive file holding exactly the bytes this capture downloaded,
     or None (then upload as usual). Linked only on Seaweed (Azure containers carry age
-    expiry rules and shards), under the same key a catalogue write would use, after reading
-    the stored bytes back to this capture's sha256 and size. The chat row is not
-    deletable by chat GC; every snapshot blob deleter keeps its path
-    (shared.blob_gc.chat_referenced_paths)."""
+    expiry rules), under the same key a catalogue write would use, when the OneDrive row
+    recorded this capture's sha256 and size. Per attachment: one lifecycle read and one
+    37-byte header read (plaintext: one HEAD), no download. Every snapshot blob deleter keeps
+    a path a live chat row links (shared.blob_gc.chat_referenced_paths); chat GC deletes the
+    bytes only once no snapshot row references them either (chat_catalogue_gc)."""
     source = dict(source_drive_id=source_drive_id, source_item_id=source_item_id,
                   source_etag=source_etag, source_ctag=source_ctag)
     store = storage.get_store_by_id(str(scope.backend_id))
@@ -126,29 +141,23 @@ async def link_onedrive_content(*, scope, lease, spooled, storage, session_facto
     from shared.azure_storage import azure_storage_manager
     container, path = azure_storage_manager.get_container_name(str(scope.tenant_id), "files"), holder.blob_path
     # The backup worker wrote the file via get_shard_for_resource (restore reads it via
-    # get_shard_for_item): store.shard_for(tenant, resource), i.e. the shard's bucket and key
-    # "<container>/<blob_path>". Chat readers (restore, DR, verify) open (backend, container,
-    # path) on the backend's default store, so link only where that is the very same object.
-    # ponytail: Seaweed shards always prefix the key, so this declines on today's layout;
-    # linking needs readers that resolve the OneDrive shard.
-    shard = store.shard_for(str(scope.tenant_id), str(holder.resource_id))
-    if (shard._bucket(container), shard._key(container, path)) != (store._bucket(container), store._key(container, path)):
-        logging.getLogger(__name__).debug("chat_onedrive_link_skipped reason=sharded_layout path=%s", path)
-        return None
+    # get_shard_for_item): store.shard_for(tenant, resource). The row records the resource, so
+    # every chat reader opens that same shard (open_chat_blob_store).
+    shard = open_chat_blob_store(storage, scope.backend_id, tenant_id=scope.tenant_id,
+                                 source_resource_id=holder.resource_id)
     try:
         if not await _never_expires(shard, container, path):
             return None
         key_id, frame_version = await _stored_encryption(shard, container, path)
         if key_id != await _catalogue_write_key_id(scope.tenant_id):
             return None
-        digest, total = hashlib.sha256(), 0
-        async for chunk in shard.download_stream(container, path):
-            digest.update(chunk)
-            total += len(chunk)
-            if total > spooled.size:
+        # The bytes are the row's: the backup worker recorded content_checksum/content_size from
+        # the stream it uploaded (upload_result content_sha256), the holder matched them, and the
+        # header read above found the object under the expected key. Plaintext: its length too.
+        if key_id is None:
+            props = await shard.get_properties(container, path)
+            if props is None or props.size != spooled.size:
                 return None
-        if total != spooled.size or digest.hexdigest() != spooled.sha256:
-            return None
     except Exception as exc:  # any probe failure: upload as usual
         logging.getLogger(__name__).info("chat_onedrive_link_probe_failed path=%s error=%s",
                                          path, type(exc).__name__)
@@ -174,10 +183,12 @@ async def link_onedrive_content(*, scope, lease, spooled, storage, session_facto
                 container=container, path=path, sha256=spooled.sha256, size=spooled.size)
             session.add(obj)
         elif (obj.tenant_id != scope.tenant_id or obj.sha256 != spooled.sha256 or obj.size != spooled.size
-              or obj.state not in {"LIVE", "DELETED"}):
+              or obj.state not in {"LIVE", "DELETED"}
+              or (obj.source_resource_id is not None and obj.source_resource_id != holder.resource_id)):
             return None
         # Released or orphaned: this capture owns it until its version is staged.
         obj.state, obj.deleted_at, obj.capture_attempt_id = "LIVE", None, lease.attempt_id
+        obj.source_resource_id = holder.resource_id
         obj.encryption_key_id, obj.backup_version, obj.uploaded_bytes = key_id, frame_version, spooled.size
         await session.flush()
         return ChatContentDescriptor(obj.id, scope.backend_id, container, path, spooled.sha256,
@@ -211,11 +222,22 @@ async def _stored_encryption(store, container, path, *, encryption_required=Fals
     return None, 1
 
 
-async def verify_catalogue_content(storage, content):
-    """Probe the exact recorded store; ownership must already protect content."""
+async def verify_catalogue_content(storage, content, session_factory=None):
+    """Probe the exact recorded store; ownership must already protect content. Linked
+    OneDrive bytes (not a catalogue path) are read through their row's shard."""
     if content.object_id is None:
         return
-    store = storage.get_store_by_id(str(content.backend_id))
+    tenant_id = source_resource_id = None
+    if not content.path.startswith("chat-catalogue/v1/"):
+        if session_factory is None:
+            raise ChatStorageCaptureError("linked chat content needs its row to route its shard")
+        async with session_factory() as session:
+            row = await session.get(ChatBlobObject, content.object_id)
+        if row is None:
+            raise ChatStorageCaptureError("retained catalogue content is unavailable or changed length")
+        tenant_id, source_resource_id = row.tenant_id, row.source_resource_id
+    store = open_chat_blob_store(storage, content.backend_id, tenant_id=tenant_id,
+                                 source_resource_id=source_resource_id)
     props = await store.get_properties(content.container, content.path)
     if props is None or (content.encryption_key_id is None and props.size != content.size):
         raise ChatStorageCaptureError("retained catalogue content is unavailable or changed length")

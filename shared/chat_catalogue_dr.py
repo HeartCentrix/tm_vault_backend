@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 
 from shared.chat_catalogue import ChatCatalogueIntegrityError
+from shared.chat_capture_storage import open_chat_blob_store
 from shared.chat_catalogue_gc import catalogue_read_pin
 from shared.chat_catalogue_identity import (
     CapturedChatItem, ChatCaptureScope, ChatContentDescriptor, InventoryDigest, _json, _payload,
@@ -255,7 +256,8 @@ async def replicate_catalogue_snapshot(*, session_factory, snapshot_id, tenant_i
                             continue
                         if data["tenant_id"] != str(tenant_id) or data["state"] != "LIVE":
                             raise ChatCatalogueIntegrityError("captured DR object is not LIVE or owned")
-                        store = source_router.get_store_by_id(data["backend_id"])
+                        store = open_chat_blob_store(source_router, data["backend_id"], tenant_id=data["tenant_id"],
+                                                     source_resource_id=data.get("source_resource_id"))
                         expected_kind = {"azure": "azure_blob"}.get(backends.get(data["backend_id"]), backends.get(data["backend_id"]))
                         if (str(store.backend_id) != data["backend_id"] or
                             store.kind not in {"azure_blob", "seaweedfs"} or store.kind != expected_kind):

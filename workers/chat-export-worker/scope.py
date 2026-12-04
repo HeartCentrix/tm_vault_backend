@@ -92,6 +92,7 @@ async def _catalogue_scope(sess, msgs, *, layout, effective, catalogue_ids):
             "inline_b64": meta.get("inline_b64"), "backend_id": str(item.backend_id),
             "container": meta.get("container"), "encryption_key_id": item.encryption_key_id,
             "sha256": meta.get("sha256"), "object_id": meta.get("object_id"),
+            "tenant_id": str(item.tenant_id), "source_resource_id": meta.get("source_resource_id"),
             "snapshot_id": str(item.snapshot_id), "item_id": str(item.id),
             "catalogue": True}
         if metadata_bytes is not None:

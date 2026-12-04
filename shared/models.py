@@ -1745,6 +1745,9 @@ class ChatBlobObject(Base):
     size = Column(BigInteger, nullable=False)
     encryption_key_id = Column(Text)
     backup_version = Column(Integer)
+    # A row linking a stored OneDrive file (0042): its resource, whose shard holds the bytes
+    # (shared.chat_capture_storage.open_chat_blob_store). NULL: the backend's default store.
+    source_resource_id = Column(UUID(as_uuid=True))
     state = Column(String(16), nullable=False, default="STAGING", server_default="STAGING")
     capture_attempt_id = Column(UUID(as_uuid=True), ForeignKey("chat_capture_attempts.id", ondelete="SET NULL"), index=True)
     uploaded_bytes = Column(BigInteger, nullable=False, default=0, server_default=sql_text("0"))

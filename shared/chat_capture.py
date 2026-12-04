@@ -420,7 +420,7 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
     if item is None:
         return None
     try:
-        await verify_catalogue_content(storage, item.content)
+        await verify_catalogue_content(storage, item.content, factory)
     except Exception:
         if stage:
             await _remove_staged_item(factory, keeper, scope, key)
@@ -478,7 +478,7 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         content, content_type = file_versions[cache_key]
         file_versions.move_to_end(cache_key)
         keeper.check()
-        await verify_catalogue_content(storage, content)
+        await verify_catalogue_content(storage, content, factory)
         if content_type:
             payload.setdefault('captured_content_type', content_type)
         captured = CapturedChatItem(item_type, graph_id, parent_id, payload, content)

@@ -62,3 +62,11 @@ def test_inventory_stamp_script_matches_migration_0039():
         r"^CREATE INDEX CONCURRENTLY IF NOT EXISTS (\w+) ON (.+?);$", sql, re.M)}
     assert script == {name: _norm(target) for name, target in module.INDEXES.items()}
     assert "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS inventory_stamp SMALLINT;" in sql
+
+
+def test_chat_blob_source_resource_script_matches_migration_0042():
+    [path] = (ROOT / "alembic" / "versions").glob("0042_*.py")
+    migration = path.read_text()
+    sql = (ROOT / "scripts" / "2026_12_04_chat_blob_source_resource.sql").read_text()
+    statement = "ALTER TABLE chat_blob_objects ADD COLUMN IF NOT EXISTS source_resource_id UUID"
+    assert statement in migration and statement + ";" in sql

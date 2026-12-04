@@ -3,8 +3,8 @@
 Rehearsal (release deaebab): the probe read (default bucket, blob_path) while the backup
 worker wrote the file through get_shard_for_resource → SeaweedStore.shard_for, i.e.
 (shard bucket, "backup-files-<t8>/" + blob_path): NoSuchKey + traceback per attachment.
-Chat readers open (backend, container, path) on the backend's default store, so a link is
-only safe where that default-store location is the very object OneDrive stored."""
+The link probes exactly the shard object OneDrive stored; chat readers then open it there
+(open_chat_blob_store, tests/shared/test_chat_blob_store_routing.py)."""
 import contextlib
 import logging
 from types import SimpleNamespace

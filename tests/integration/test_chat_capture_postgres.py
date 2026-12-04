@@ -1824,13 +1824,27 @@ async def test_same_bytes_in_another_tenant_are_not_shared(store, adapters):
 
 
 class OneDriveSeaweedStorage(EncryptedSeaweedStorage):
-    """Seaweed with a OneDrive files container next to the chat catalogue, laid out so the
-    default store addresses the OneDrive shard's object (real Seaweed sharding does not:
-    tests/shared/test_chat_onedrive_link_layout.py)."""
+    """Seaweed with a OneDrive files container next to the chat catalogue. As real Seaweed
+    sharding (tests/shared/test_chat_blob_store_routing.py), a OneDrive file lives only in its
+    resource's shard: the default store does not hold it."""
     lifecycle = {"Rules": []}
+    parent = None
+
+    def __init__(self, backend):
+        super().__init__(backend)
+        self.shards, self.deleted = {}, []
 
     def shard_for(self, tenant_id, resource_id):
-        return self
+        assert self.parent is None, "a shard is not sharded again"
+        key = (str(tenant_id), str(resource_id))
+        if key not in self.shards:
+            shard = self.shards[key] = type(self)(self.backend_id)
+            shard.parent, shard.dek, shard.key_id, shard.lifecycle = self, self.dek, self.key_id, self.lifecycle
+        return self.shards[key]
+
+    async def delete(self, container, path):
+        self.deleted.append((container, path))
+        self.objects.pop((container, path), None)
 
     @asynccontextmanager
     async def _client_ctx(self):
@@ -1880,8 +1894,11 @@ async def _onedrive_file(store, storage, data=b"PDF", *, tenant=None, key_id=Non
         session.add(SnapshotItem(snapshot_id=snapshot, tenant_id=tenant, external_id="item-1", item_type="ONEDRIVE_FILE",
             name="a.pdf", content_hash=sha, content_checksum=sha, content_size=len(data), blob_path=path,
             backend_id=store.backend))
-    storage.objects[(container, path)] = envelope.encrypt_blob(stored or data, storage.dek, (key_id or storage.key_id).bytes)
-    return SimpleNamespace(snapshot=snapshot, container=container, path=path, sha=sha, tenant=tenant)
+    # Where the backup worker writes it: get_shard_for_resource(resource, tenant).
+    target = storage.shard_for(str(tenant), str(resource)) if isinstance(storage, OneDriveSeaweedStorage) else storage
+    target.objects[(container, path)] = envelope.encrypt_blob(stored or data, storage.dek, (key_id or storage.key_id).bytes)
+    return SimpleNamespace(snapshot=snapshot, container=container, path=path, sha=sha, tenant=tenant,
+                           resource=resource, shard=target)
 
 
 async def _read(storage, container, path):
@@ -1899,7 +1916,9 @@ async def test_chat_attachment_equal_to_a_onedrive_file_links_its_blob_and_resto
     async with store.factory() as session:
         [obj] = (await session.scalars(select(ChatBlobObject).where(ChatBlobObject.state == "LIVE"))).all()
     assert (obj.container, obj.path, obj.encryption_key_id) == (od.container, od.path, str(onedrive.key_id))
-    assert await _read(onedrive, obj.container, obj.path) == b"PDF"
+    assert obj.source_resource_id == od.resource
+    assert (od.container, od.path) not in onedrive.objects       # only the OneDrive shard holds it
+    assert await _chat_read(onedrive, restored) == b"PDF"
     # A second chat with the same file shares the same linked row, still no upload.
     await run_capture(store, adapters, chat_id="chat-beta")
     assert onedrive.uploads == []
@@ -1907,80 +1926,207 @@ async def test_chat_attachment_equal_to_a_onedrive_file_links_its_blob_and_resto
         assert await session.scalar(select(func.count()).select_from(ChatBlobObject)) == 1
 
 
-async def test_linked_onedrive_blob_outlives_its_snapshot_until_no_chat_or_pin_reads_it(store, adapters, onedrive):
+async def _chat_read(storage, item):
+    """A chat reader's bytes: the materialized item through open_chat_blob_store."""
+    from shared.chat_capture_storage import open_chat_blob_store
+    store = open_chat_blob_store(storage, item.backend_id, tenant_id=item.tenant_id,
+                                 source_resource_id=item.extra_data.get("source_resource_id"))
+    return await _read(store, item.extra_data["container"], item.blob_path)
+
+
+async def _expire_snapshot(store, snapshot_id):
+    """Retention/GFS expiry of one restore point: its rows go."""
     from sqlalchemy import delete
-    from shared.backup_cleanup import BlobCandidate, select_deletable_blob_paths
-    from shared.blob_gc import chat_referenced_paths
-    from shared.chat_catalogue_gc import collect_chat_catalogue
-    from shared.models import ChatCataloguePin, Snapshot
-    od = await _onedrive_file(store, onedrive)
-    chat, _ = await run_capture(store, adapters)
-    deleted = []
-
-    class GCStorage:
-        def get_store_by_id(self, backend_id):
-            return self
-
-        async def delete(self, container, path):
-            deleted.append(path)
-
-    async def deletable():
-        async with store.factory() as session:
-            return (await select_deletable_blob_paths(session, doomed_snapshot_ids=[od.snapshot],
-                candidates=[BlobCandidate(od.path, od.snapshot, od.tenant, od.sha, store.backend)])).deletable
-
-    async def drop(snapshot_id):
-        async with store.factory.begin() as session:
-            await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == snapshot_id))
-            await session.execute(delete(Snapshot).where(Snapshot.id == snapshot_id))
-
-    # OneDrive cancel/expiry of the file's snapshot: every deleter keeps the bytes.
-    assert await deletable() == frozenset()
-    async with store.factory() as session:
-        assert await chat_referenced_paths(session, [od.path, "other/path"]) == {od.path}
-    await drop(od.snapshot)
-    [restored] = await _attachment_links(store, chat)
-    assert await _read(onedrive, "backup-files-" + str(store.tenant).replace("-", "")[:8], restored.blob_path) == b"PDF"
-    # A legal hold pin keeps the row after the chat's own snapshot goes.
-    async with store.factory() as session:
-        [obj] = (await session.scalars(select(ChatBlobObject))).all()
-    async with store.factory.begin() as session:
-        session.add(ChatCataloguePin(object_id=obj.id, owner_kind="legal_hold", owner_id=uuid4(), generation=1))
-    await drop(chat.snapshot_id)
-    await collect_chat_catalogue(session_factory=store.factory, storage=GCStorage())
-    async with store.factory() as session:
-        assert (await session.get(ChatBlobObject, obj.id)).state == "LIVE"
-        assert await chat_referenced_paths(session, [od.path]) == {od.path}
-    async with store.factory.begin() as session:
-        await session.execute(delete(ChatCataloguePin))
-    await collect_chat_catalogue(session_factory=store.factory, storage=GCStorage())
-    await collect_chat_catalogue(session_factory=store.factory, storage=GCStorage())
-    # Chat GC never deletes linked bytes; released, the one OneDrive deleter may.
-    assert deleted == []
-    async with store.factory() as session:
-        assert (await session.get(ChatBlobObject, obj.id)).state == "DELETED"
-        assert await chat_referenced_paths(session, [od.path]) == set()
-
-
-async def test_released_link_is_deletable_by_the_onedrive_teardown_once(store, adapters, onedrive):
-    from sqlalchemy import delete
-    from shared.backup_cleanup import BlobCandidate, select_deletable_blob_paths
-    from shared.chat_catalogue_gc import collect_chat_catalogue
     from shared.models import Snapshot
-    od = await _onedrive_file(store, onedrive)
-    chat, _ = await run_capture(store, adapters)
     async with store.factory.begin() as session:
-        await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == chat.snapshot_id))
-        await session.execute(delete(Snapshot).where(Snapshot.id == chat.snapshot_id))
+        await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id == snapshot_id))
+        await session.execute(delete(Snapshot).where(Snapshot.id == snapshot_id))
 
-    class GCStorage:
-        def get_store_by_id(self, backend_id):
-            raise AssertionError("chat GC must not touch linked bytes")
-    await collect_chat_catalogue(session_factory=store.factory, storage=GCStorage())
+
+async def _onedrive_teardown(store, od):
+    """The OneDrive side's expiry: the shared planner (select_deletable_blob_paths, as retention,
+    cancel and the scheduler sweep use) then deletes what it allows through the file's shard
+    (get_shard_for_resource), and the restore point's rows go."""
+    from shared.backup_cleanup import BlobCandidate, select_deletable_blob_paths
     async with store.factory() as session:
         plan = await select_deletable_blob_paths(session, doomed_snapshot_ids=[od.snapshot],
             candidates=[BlobCandidate(od.path, od.snapshot, od.tenant, od.sha, store.backend)])
-    assert plan.deletable == frozenset({od.path})
+    for path in plan.deletable:
+        await od.shard.delete(od.container, path)
+    await _expire_snapshot(store, od.snapshot)
+    return plan.deletable
+
+
+async def _chat_expiry(store, storage, chat):
+    """The Teams side's expiry: the chat restore point goes, then chat GC runs (twice: a
+    second pass must not delete again)."""
+    from shared.chat_catalogue_gc import collect_chat_catalogue
+    await _expire_snapshot(store, chat.snapshot_id)
+    for _ in range(2):
+        await collect_chat_catalogue(session_factory=store.factory, storage=storage)
+
+
+async def _linked_object(store):
+    async with store.factory() as session:
+        [obj] = (await session.scalars(select(ChatBlobObject))).all()
+        return obj
+
+
+async def test_onedrive_expires_teams_backup_still_restores_the_file(store, adapters, onedrive):
+    """Owner scenario 1: the OneDrive backup expires, the Teams backup still exists."""
+    od = await _onedrive_file(store, onedrive)
+    chat, _ = await run_capture(store, adapters)
+    assert await _onedrive_teardown(store, od) == frozenset()
+    assert od.shard.deleted == []
+    [restored] = await _attachment_links(store, chat)
+    assert await _chat_read(onedrive, restored) == b"PDF"
+
+
+async def test_teams_expires_onedrive_backup_still_restores_the_file(store, adapters, onedrive):
+    """Owner scenario 2: the Teams backup expires, the OneDrive backup still exists. Chat GC
+    releases its row and never deletes the OneDrive bytes."""
+    od = await _onedrive_file(store, onedrive)
+    chat, _ = await run_capture(store, adapters)
+    await _chat_expiry(store, onedrive, chat)
+    assert (await _linked_object(store)).state == "DELETED"
+    assert od.shard.deleted == [] and onedrive.deleted == []
+    # OneDrive restore reads the file where it always did (get_shard_for_item).
+    assert await _read(onedrive.shard_for(str(od.tenant), str(od.resource)), od.container, od.path) == b"PDF"
+
+
+@pytest.mark.parametrize("order", ["teams_then_onedrive", "onedrive_then_teams"])
+async def test_both_backups_expired_delete_the_file_exactly_once(store, adapters, onedrive, order):
+    """Owner scenario 3: both expire and nothing else reads the file: it is deleted once,
+    whichever side expires last."""
+    od = await _onedrive_file(store, onedrive)
+    chat, _ = await run_capture(store, adapters)
+    if order == "teams_then_onedrive":
+        await _chat_expiry(store, onedrive, chat)
+        assert od.shard.deleted == []
+        assert await _onedrive_teardown(store, od) == frozenset({od.path})
+    else:
+        assert await _onedrive_teardown(store, od) == frozenset()
+        assert od.shard.deleted == []
+        await _chat_expiry(store, onedrive, chat)
+    assert od.shard.deleted == [(od.container, od.path)] and onedrive.deleted == []
+    assert (await _linked_object(store)).state == "DELETED"
+    async with store.factory() as session:
+        from shared.blob_gc import chat_referenced_paths
+        assert await chat_referenced_paths(session, [od.path]) == set()
+
+
+@pytest.mark.parametrize("order", ["teams_then_onedrive", "onedrive_then_teams"])
+async def test_legal_hold_keeps_the_file_after_both_backups_expire(store, adapters, onedrive, order):
+    """Owner scenario 3b: a legal hold on the chat keeps the bytes and the chat restorable."""
+    from sqlalchemy import delete
+    from shared.models import ChatCataloguePin
+    od = await _onedrive_file(store, onedrive)
+    chat, _ = await run_capture(store, adapters)
+    [restored] = await _attachment_links(store, chat)
+    obj = await _linked_object(store)
+    async with store.factory.begin() as session:
+        session.add(ChatCataloguePin(object_id=obj.id, owner_kind="legal_hold", owner_id=uuid4(), generation=1))
+    if order == "teams_then_onedrive":
+        await _chat_expiry(store, onedrive, chat)
+        assert await _onedrive_teardown(store, od) == frozenset()
+    else:
+        assert await _onedrive_teardown(store, od) == frozenset()
+        await _chat_expiry(store, onedrive, chat)
+    assert od.shard.deleted == [] and (await _linked_object(store)).state == "LIVE"
+    assert await _chat_read(onedrive, restored) == b"PDF"
+    # Hold released: the last side (chat GC; OneDrive already gone) deletes it once.
+    async with store.factory.begin() as session:
+        await session.execute(delete(ChatCataloguePin))
+    await _chat_expiry(store, onedrive, chat)
+    assert od.shard.deleted == [(od.container, od.path)]
+
+
+async def test_linked_row_without_source_resource_is_released_never_deleted(store, adapters, onedrive):
+    """A linked row written before 0042 names no shard: chat GC must not guess where to delete."""
+    from sqlalchemy import update
+    od = await _onedrive_file(store, onedrive)
+    chat, _ = await run_capture(store, adapters)
+    async with store.factory.begin() as session:
+        await session.execute(update(ChatBlobObject).values(source_resource_id=None))
+    assert await _onedrive_teardown(store, od) == frozenset()
+    await _chat_expiry(store, onedrive, chat)
+    assert (await _linked_object(store)).state == "DELETED"
+    assert od.shard.deleted == [] and onedrive.deleted == []
+
+
+async def test_every_chat_reader_reads_linked_bytes_from_the_onedrive_shard(store, adapters, onedrive, monkeypatch):
+    """Recovery preview, restore ZIP, chat export and capture verification all open the linked
+    row through open_chat_blob_store; the default store does not hold the file."""
+    import io
+    import sys
+    import zipfile
+    from shared.storage.router import router
+    od = await _onedrive_file(store, onedrive)
+    chat, _ = await run_capture(store, adapters)
+    monkeypatch.setattr(router, "get_store_by_id", onedrive.get_store_by_id)
+    root = Path(__file__).resolve().parents[2]
+
+    def load(name, rel):
+        spec = importlib.util.spec_from_file_location(name, root / rel)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+    # Recovery content preview.
+    snapshot_api = load("linked_snapshot_api", "services/snapshot-service/main.py")
+    monkeypatch.setattr(snapshot_api, "async_session_factory", store.factory)
+    async with store.factory.begin() as db:
+        item = (await db.scalars(select(SnapshotItem).where(SnapshotItem.snapshot_id == chat.snapshot_id,
+            SnapshotItem.item_type == "CHAT_ATTACHMENT"))).one()
+        response = await snapshot_api.get_item_content(str(chat.snapshot_id), str(item.id), download=False, db=db)
+    assert b"".join([part async for part in response.body_iterator]) == b"PDF"
+    # Restore (catalogue ZIP export).
+    sys.path.insert(0, str(root / "workers/restore-worker"))
+    restore_api = load("linked_restore_api", "workers/restore-worker/main.py")
+    worker = restore_api.RestoreWorker.__new__(restore_api.RestoreWorker)
+    worker.worker_id = "linked-test"
+
+    async def active(*_args):
+        return None
+    worker._check_catalogue_export_active = active
+    lease = SimpleNamespace(guard=lambda stream: stream)
+    [restored] = await _attachment_links(store, chat)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        await worker._write_catalogue_zip_item(archive, restored, {}, lease)
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as archive:
+        assert [archive.read(n) for n in archive.namelist()] == [b"PDF"]
+    # Chat export worker (thread ZIP) descriptor, as scope.py builds it.
+    package = "workers.chat_export_worker"
+    if package not in sys.modules:
+        from types import ModuleType
+        module = ModuleType(package)
+        module.__path__ = [str(root / "workers/chat-export-worker")]
+        sys.modules[package] = module
+    consumer = importlib.import_module(package + ".consumers.thread")
+    meta = restored.extra_data
+    stream, _, size = await consumer.BlobAttachmentSource().open({"catalogue": True, "name": "a.pdf",
+        "blob_path": restored.blob_path, "size": restored.content_size, "inline_b64": None,
+        "backend_id": str(restored.backend_id), "container": meta["container"], "sha256": meta["sha256"],
+        "tenant_id": str(restored.tenant_id), "source_resource_id": meta.get("source_resource_id")})
+    assert b"".join([chunk async for chunk in stream]) == b"PDF" and size == 3
+    # Capture verification of the linked row (reuse by the next capture).
+    from shared.chat_capture_storage import verify_catalogue_content
+    from shared.chat_catalogue import _captured
+    async with store.factory() as session:
+        version = await session.get(ChatItemVersion, restored.chat_version_id)
+    await verify_catalogue_content(onedrive, _captured(version).content, store.factory)
+
+
+async def test_rows_without_a_source_resource_read_the_default_store(store, adapters):
+    """Upgrade: catalogue rows (and every row from before 0042) have no source resource."""
+    adapters.source.messages = [message(attached=True)]
+    chat, _ = await run_capture(store, adapters)
+    [restored] = await _attachment_links(store, chat)
+    assert "source_resource_id" not in restored.extra_data
+    assert (await _linked_object(store)).source_resource_id is None
+    assert await _chat_read(adapters.storage, restored) == adapters.storage.objects[
+        (restored.extra_data["container"], restored.blob_path)]
 
 
 @pytest.mark.parametrize("case", ["other_key", "plaintext_chat", "expiry_rule", "other_bytes", "cancelled",
@@ -1991,8 +2137,8 @@ async def test_onedrive_bytes_are_not_linked_unless_scope_and_bytes_match(store,
     kwargs = {}
     if case == "other_key":
         kwargs["key_id"] = uuid4()
-    if case == "other_bytes":
-        kwargs["stored"] = b"XYZ"
+    if case == "other_bytes":   # the OneDrive row records other bytes (no full readback: its sha256 is trusted)
+        kwargs["data"] = b"XYZ"
     if case == "cancelled":
         kwargs["extra"] = {"cancelled_at": "2026-12-04T00:00:00Z"}
     if case == "other_tenant":

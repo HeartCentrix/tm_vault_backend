@@ -513,7 +513,9 @@ async def _catalogue_blob_response(db, item, *, download):
             closed = True
             await manager.__aexit__(None, None, None)
     try:
-        store = router.get_store_by_id(str(item.backend_id))
+        from shared.chat_capture_storage import open_chat_blob_store
+        store = open_chat_blob_store(router, item.backend_id, tenant_id=item.tenant_id,
+                                     source_resource_id=meta.get("source_resource_id"))
         properties = await store.get_properties(meta["container"], item.blob_path)
         if properties is None:
             raise HTTPException(404, detail="Captured content is missing from storage")

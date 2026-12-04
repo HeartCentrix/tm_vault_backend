@@ -86,6 +86,7 @@ EXPECTED_CHAIN = [
     ('0039', '0036'),            # snapshots inventory stamp (Recovery anchor)
     ('0040', '0039'),            # chat blob content index (attachment dedup)
     ('0041', '0040'),            # chat blob external path index (OneDrive-linked attachments)
+    ('0042', '0041'),            # chat blob source resource (OneDrive-linked attachment shard)
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -124,6 +125,7 @@ PENDING_SUBJECTS = {
     "0039": "Snapshots inventory stamp",
     "0040": "Chat blob content index",
     "0041": "Chat blob external path index",
+    "0042": "Chat blob source resource",
 }
 
 

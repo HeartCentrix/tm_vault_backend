@@ -3343,7 +3343,9 @@ class RestoreWorker:
         else:
             if not metadata.get("container") or not item.backend_id:
                 raise ChatCatalogueIntegrityError("captured attachment storage route is incomplete")
-            source = router.get_store_by_id(str(item.backend_id)).download_stream(metadata["container"], item.blob_path)
+            from shared.chat_capture_storage import open_chat_blob_store
+            source = open_chat_blob_store(router, item.backend_id, tenant_id=item.tenant_id,
+                source_resource_id=metadata.get("source_resource_id")).download_stream(metadata["container"], item.blob_path)
         checksum, size = hashlib.sha256(), 0
         with archive.open(target, "w", force_zip64=True) as entry:
             async for chunk in lease.guard(source):

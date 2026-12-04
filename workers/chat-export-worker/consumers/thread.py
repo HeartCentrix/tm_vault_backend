@@ -69,7 +69,9 @@ class BlobAttachmentSource(AttachmentSource):
                 return inline(), captured.get("content_type") or "application/octet-stream", len(data)
             if not all(captured.get(key) for key in ("backend_id", "container", "blob_path", "sha256")):
                 raise ChatCatalogueIntegrityError("captured attachment storage route is incomplete")
-            store = router.get_store_by_id(str(captured["backend_id"]))
+            from shared.chat_capture_storage import open_chat_blob_store
+            store = open_chat_blob_store(router, captured["backend_id"], tenant_id=captured.get("tenant_id"),
+                                         source_resource_id=captured.get("source_resource_id"))
             stream = store.download_stream(captured["container"], captured["blob_path"])
             if self.read_lease is not None:
                 stream = self.read_lease.guard(stream)

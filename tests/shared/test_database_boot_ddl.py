@@ -249,6 +249,13 @@ def test_boot_ddl_creates_the_chat_blob_external_path_index(monkeypatch):
                "WHERE path NOT LIKE 'chat-catalogue/v1/%'" in s for s in statements)
 
 
+def test_boot_ddl_adds_the_chat_blob_source_resource(monkeypatch):
+    """Migration 0042 adds it; bootstrapped databases need it for OneDrive-linked chat reads."""
+    statements = _boot_statements(monkeypatch)
+    assert any("ALTER TABLE chat_blob_objects ADD COLUMN IF NOT EXISTS source_resource_id UUID" in s
+               for s in statements)
+
+
 def test_boot_ddl_adds_the_inventory_stamp_and_its_index(monkeypatch):
     """Migration 0039 adds snapshots.inventory_stamp and builds its partial index concurrently;
     bootstrap databases need both, with the literal predicate restore_point spells."""

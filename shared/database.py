@@ -1677,6 +1677,8 @@ async def init_db() -> None:
         "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS reuse_chain_root_id UUID REFERENCES snapshots(id) ON DELETE RESTRICT;",
         # Recovery anchor stamp (alembic 0039).
         "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS inventory_stamp SMALLINT;",
+        # Chat rows linking a stored OneDrive file name its resource's shard (alembic 0042).
+        "ALTER TABLE chat_blob_objects ADD COLUMN IF NOT EXISTS source_resource_id UUID;",
         # Overlay mail snapshots (MAIL_OVERLAY_DDL below; docs/mail-overlay-snapshots.md).
         MAIL_OVERLAY_DDL[0] + ";",
         # Chat live progress counts each published chat once (alembic 0033).

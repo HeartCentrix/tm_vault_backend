@@ -259,8 +259,10 @@ async def _claim_object(session, object_id):
         .with_for_update(skip_locked=True).execution_options(populate_existing=True))
     if obj is None:
         return None, 0
-    # Linked bytes of another workload (a stored OneDrive file): never deleted here, only
-    # released once no chat reads them; their snapshot deleters own the bytes.
+    # Linked bytes of another workload (a stored OneDrive file): released once no chat reads
+    # them. While a snapshot row still references the path its deleters own the bytes (they keep
+    # them only while this row is not DELETED); with none left, the OneDrive side already ran
+    # and kept them for this row, so the bytes are this collector's to delete.
     linked = not obj.path.startswith("chat-catalogue/v1/")
     if linked and obj.state == "DELETED":
         return None, 0
@@ -281,7 +283,12 @@ async def _claim_object(session, object_id):
         ChatItemVersion.object_id == obj.id, *_version_unreferenced()).returning(ChatItemVersion.id))).all())
     if await session.scalar(select(exists().where(ChatItemVersion.object_id == obj.id))):
         return None, len(removed)
-    if linked:
+    # A linked row from before 0042 has no shard to address: only ever released.
+    if linked and (obj.source_resource_id is None or await session.scalar(select(exists().where(
+            SnapshotItem.tenant_id == obj.tenant_id, SnapshotItem.content_checksum == obj.sha256,
+            SnapshotItem.blob_path == obj.path)))):
+        # ponytail: a teardown that read this row LIVE and commits after this check keeps the
+        # bytes as a leak (never a loss); a periodic orphan sweep would reclaim them.
         obj.state, obj.deleted_at = "DELETED", now
         await session.flush()
         return None, len(removed)
@@ -290,7 +297,8 @@ async def _claim_object(session, object_id):
     obj.deletion_requested_at = now
     obj.deletion_attempts += 1
     await session.flush()
-    return (obj.id, obj.deletion_task_id, obj.backend_id, obj.container, obj.path), len(removed)
+    return (obj.id, obj.deletion_task_id, obj.backend_id, obj.container, obj.path,
+            obj.tenant_id, obj.source_resource_id), len(removed)
 
 
 async def collect_chat_catalogue(*, session_factory, storage, limit=100):
@@ -335,9 +343,11 @@ async def collect_chat_catalogue(*, session_factory, storage, limit=100):
             versions += removed
         if task is None:
             continue
-        identifier, task_id, backend_id, container, path = task
+        identifier, task_id, backend_id, container, path, tenant_id, source_resource_id = task
+        from shared.chat_capture_storage import open_chat_blob_store
         try:
-            store = storage.get_store_by_id(str(backend_id))
+            store = open_chat_blob_store(storage, backend_id, tenant_id=tenant_id,
+                                         source_resource_id=source_resource_id)
             if store is None:
                 raise RuntimeError("catalogue backend unavailable")
             await store.delete(container, path)

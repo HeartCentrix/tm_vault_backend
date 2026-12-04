@@ -1307,5 +1307,8 @@ async def materialize_chat_items(session, items: list) -> list:
                     encryption_key_id=content.encryption_key_id, backup_version=content.backup_version,
                     backend_id=content.backend_id or snapshots[item.snapshot_id].backend_id)
                 values["extra_data"].update(_descriptor_json(captured.content))
+                if content.object_id is not None and objects[content.object_id].source_resource_id is not None:
+                    # Linked OneDrive bytes: readers route the shard (open_chat_blob_store).
+                    values["extra_data"]["source_resource_id"] = str(objects[content.object_id].source_resource_id)
         result.append(SimpleNamespace(**values))
     return result
