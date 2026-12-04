@@ -236,7 +236,7 @@ def test_hardened_get_throttle_sleep_is_clamped():
     blk = _SRC[idx: _SRC.find("\n    async def ", idx + 10)]
     assert "_sleep_s = min(float(action.sleep_seconds), 120.0)" in blk
     assert "await asyncio.sleep(_sleep_s)" in blk
-    assert "mark_throttled(\n                        self.client_id, int(_sleep_s),\n                    )" in blk
+    assert "mark_throttled(\n                        self.client_id, int(_sleep_s), status_code=resp.status_code, resource=next_url,\n                    )" in blk
     # the UNCLAMPED sleep must not remain on the throttle branch
     throttle = blk[blk.find("(429, 502, 503, 504)"): blk.find("resp.status_code == 401")]
     assert "await asyncio.sleep(action.sleep_seconds)" not in throttle

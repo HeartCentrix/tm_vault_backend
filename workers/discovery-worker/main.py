@@ -1727,6 +1727,10 @@ async def _consume_tier2_discovery():
                             # No outcome row: only ENTRA_USERs are batch
                             # scope candidates.
                             return [], None, None
+                        # End the read txn before minutes of Graph paging:
+                        # an idle-in-transaction session pins a pgbouncer
+                        # server conn. expire_on_commit=False keeps `user`.
+                        await db.commit()
                         graph = GraphClient(client_id, client_secret, ext_tenant_id)
                         with graph_priority(queue_priority):
                             try:

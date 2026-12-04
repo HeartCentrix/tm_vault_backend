@@ -153,6 +153,25 @@ def test_sub_response_502_is_retried(monkeypatch):
     assert [r["id"] for r in poster.calls[1][1]["requests"]] == ["b"]
 
 
+def test_5xx_only_round_marks_scoped_and_429_marks_app_wide(monkeypatch):
+    """One mailbox's 5xx must reach mark_throttled as a scoped 5xx (so it
+    can't halve the app rate for every user); any 429 stays app-wide."""
+    _patch(monkeypatch)
+    marks = []
+    monkeypatch.setattr(
+        "shared.multi_app_manager.multi_app_manager.mark_throttled",
+        lambda *a, **k: marks.append((k.get("status_code"), k.get("resource"))))
+    r1 = {"responses": [{"id": "a", "status": 200, "body": {}},
+                        {"id": "b", "status": 503, "body": {}}]}
+    r2 = {"responses": [{"id": "b", "status": 429, "body": {}}]}
+    r3 = {"responses": [{"id": "b", "status": 200, "body": {}}]}
+    poster = _FakePoster([_Resp(200, r1), _Resp(200, r2), _Resp(200, r3)])
+
+    _run(BatchClient(_FakeGC(poster)).batch(_reqs("a", "b")))
+
+    assert marks == [(503, "/users/b"), (429, "/users/b")]
+
+
 def test_401_re_mints_token_and_replays(monkeypatch):
     _patch(monkeypatch)
     first = {"responses": [{"id": "a", "status": 401, "body": {}}]}

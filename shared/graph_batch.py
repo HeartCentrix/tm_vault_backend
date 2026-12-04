@@ -181,6 +181,9 @@ class BatchClient:
             by_id = {r.id: r for r in pending}
             any_throttle = False
             any_auth = False
+            # (status, url) of the worst sub: any 429 wins (app-wide); a
+            # 5xx-only round is scoped to its resource (see mark_throttled).
+            mark_as = (429, None)
             for resp in responses:
                 # 429/503 (throttle) and 502/504 (gateway transients) are
                 # retryable whether they arrive on a sub-response or as an
@@ -193,6 +196,8 @@ class BatchClient:
                     # Its caller owns idempotency/reconciliation, never this loop.
                     collected[resp.id] = resp
                 elif resp.status in (429, 502, 503, 504):
+                    if not any_throttle or resp.status == 429:
+                        mark_as = (resp.status, by_id[resp.id].url)
                     any_throttle = True
                     ra = parse_retry_after(resp.headers.get("Retry-After"))
                     if ra is not None:
@@ -224,6 +229,7 @@ class BatchClient:
                 # case is the common one with 20 apps registered.
                 multi_app_manager.mark_throttled(
                     current_app_id, int(max(max_retry_after, 1.0)),
+                    status_code=mark_as[0], resource=mark_as[1],
                 )
                 new_token, new_app = await self._gc._try_migrate_app(current_app_id)
                 if new_token and new_app:

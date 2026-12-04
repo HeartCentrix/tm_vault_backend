@@ -7,6 +7,7 @@ import threading
 import hashlib
 from collections import deque
 from typing import Dict, List, Optional
+from urllib.parse import urlsplit
 from shared.config import settings
 from shared.graph_ratelimit import AsyncTokenBucket
 
@@ -58,6 +59,15 @@ _RATE_RECOVERY_QUIET_S = float(__import__("os").getenv("GRAPH_APP_RATE_RECOVER_S
 _RATE_FLOOR = float(__import__("os").getenv("GRAPH_APP_RATE_FLOOR", "0.25"))
 
 
+def _resource_key(url: Optional[str]) -> Optional[str]:
+    """'.../v1.0/users/<id>/contactFolders?..' -> 'users/<id>'."""
+    if not url:
+        return None
+    parts = [p for p in urlsplit(url).path.lower().split("/")
+             if p and p not in ("v1.0", "beta")]
+    return "/".join(parts[:2]) or None
+
+
 class AppRegistry:
     """Tracks usage of a single Graph app registration with adaptive
     health state. State transitions:
@@ -87,6 +97,7 @@ class AppRegistry:
         # Adaptive-throttling state. All written under MultiAppManager._lock.
         self._original_rate: float = float(settings.GRAPH_APP_PACE_REQS_PER_SEC)
         self._recent_429s: deque = deque(maxlen=64)
+        self._recent_5xx: deque = deque(maxlen=64)  # (ts, resource key)
         self._consecutive_bans: int = 0
         self._probation_remaining: int = 0
         self._last_success_at: float = 0.0
@@ -245,23 +256,37 @@ class MultiAppManager:
     def get_app_by_client_id(self, client_id: str) -> Optional[AppRegistry]:
         return self._app_map.get(client_id)
 
-    def mark_throttled(self, client_id: str, retry_after_seconds: int):
-        """Called by graph_client after a 429/503. Window-counts
+    def mark_throttled(self, client_id: str, retry_after_seconds: int,
+                       status_code: int = 429, resource: Optional[str] = None):
+        """Called by graph_client after a 429/5xx. Window-counts
         recent 429s; if threshold crossed, escalates the ban via the
         ladder and halves the per-app rate (multiplicative decrease).
-        Otherwise honors Retry-After only."""
+        Otherwise honors Retry-After only.
+
+        A 5xx is app-wide only once it spans _WINDOW_429_THRESHOLD distinct
+        resources (users/sites/drives/chats) in the window. One mailbox's 5xx
+        gap is a backend fault for that resource: the caller still honors its
+        own Retry-After, but it must not ban/slow the app for every user
+        (2026-12 rehearsal: 50x 503 on one contactFolders pinned discovery
+        tenant-wide at the 0.25/s rate floor)."""
         with self._lock:
             app = self._app_map.get(client_id)
             if not app:
                 return
             now = time.time()
+            if status_code != 429:
+                app._recent_5xx.append((now, _resource_key(resource)))
+                spread = {k for ts, k in app._recent_5xx if k and now - ts < _WINDOW_S}
+                if len(spread) < _WINDOW_429_THRESHOLD:
+                    return
             app._recent_429s.append(now)
             app._success_streak = 0
 
             window_count = sum(
                 1 for ts in app._recent_429s if now - ts < _WINDOW_S
             )
-            if window_count >= _WINDOW_429_THRESHOLD:
+            # A 5xx reaching here already spans the threshold of resources.
+            if window_count >= _WINDOW_429_THRESHOLD or status_code != 429:
                 # Escalate. Step into ban ladder; honor server Retry-
                 # After as a FLOOR (don't return faster than server
                 # asked even if our ladder is lower).
@@ -297,6 +322,9 @@ class MultiAppManager:
             # Reset consecutive-ban escalation after a long success run
             if app._success_streak >= _RECOVERY_SUCCESS_COUNT:
                 app._consecutive_bans = 0
+            # A client pinned to one app never calls get_next_app, so
+            # recover here too or its rate sits at _RATE_FLOOR forever.
+            self._recover_rates_locked()
 
     def _recover_rates_locked(self):
         """Caller MUST hold _lock. Additive-increase: any app that

@@ -686,7 +686,7 @@ class GraphClient:
                         # defeated the migration that avoids sleeping at all.
                         retry_after = _parse_retry_after(resp)
                         from shared.multi_app_manager import multi_app_manager
-                        multi_app_manager.mark_throttled(current_app_id, retry_after)
+                        multi_app_manager.mark_throttled(current_app_id, retry_after, status_code=resp.status_code, resource=url)
                         if retry_count < max_retries:
                             retry_count += 1
                             new_token, new_app = await self._try_migrate_app(current_app_id)
@@ -788,7 +788,7 @@ class GraphClient:
                         # is a worker-wedge (2026-08-12).
                         retry_after = _parse_retry_after(resp)
                         from shared.multi_app_manager import multi_app_manager
-                        multi_app_manager.mark_throttled(current_app_id, retry_after)
+                        multi_app_manager.mark_throttled(current_app_id, retry_after, status_code=resp.status_code, resource=next_url)
                         if retry_count < max_retries:
                             retry_count += 1
                             _activity()  # throttled-but-answered = liveness
@@ -1004,7 +1004,7 @@ class GraphClient:
                     # migration).
                     _sleep_s = min(float(action.sleep_seconds), 120.0)
                     multi_app_manager.mark_throttled(
-                        self.client_id, int(_sleep_s),
+                        self.client_id, int(_sleep_s), status_code=resp.status_code, resource=next_url,
                     )
                     # Multi-app rotation: same reasoning as the legacy
                     # path — sleeping ~30s of Retry-After is wasteful
@@ -1204,7 +1204,7 @@ class GraphClient:
                         # Clamped — see _post_json (2026-08-12 archive wedge).
                         retry_after = _parse_retry_after(resp)
                         from shared.multi_app_manager import multi_app_manager
-                        multi_app_manager.mark_throttled(current_app_id, retry_after)
+                        multi_app_manager.mark_throttled(current_app_id, retry_after, status_code=429)
                         if retry_count < max_retries:
                             retry_count += 1
                             # Try app migration before falling back to sleep.
@@ -1383,7 +1383,7 @@ class GraphClient:
                             f"cumulative cap hit on {next_url}: {action.reason}"
                         )
                     multi_app_manager.mark_throttled(
-                        current_app, int(action.sleep_seconds),
+                        current_app, int(action.sleep_seconds), status_code=resp.status_code, resource=next_url,
                     )
                     # Try to migrate AND obtain a fresh token for the
                     # new app. If successful, skip the sleep entirely —
@@ -4649,7 +4649,7 @@ class GraphClient:
                         try:
                             from shared.multi_app_manager import multi_app_manager
                             multi_app_manager.mark_throttled(
-                                self.client_id, int(retry_after),
+                                self.client_id, int(retry_after), status_code=resp.status_code, resource=url,
                             )
                         except Exception:
                             pass
@@ -4924,7 +4924,7 @@ class GraphClient:
                     try:
                         from shared.multi_app_manager import multi_app_manager
                         multi_app_manager.mark_throttled(
-                            current_app_id, int(retry_after),
+                            current_app_id, int(retry_after), status_code=resp.status_code, resource=url,
                         )
                     except Exception:
                         pass
@@ -5602,7 +5602,7 @@ class GraphClient:
                                     f"version content cap hit on {url[:80]}: {action.reason}"
                                 )
                             multi_app_manager.mark_throttled(
-                                self.client_id, int(action.sleep_seconds),
+                                self.client_id, int(action.sleep_seconds), status_code=resp.status_code, resource=url,
                             )
                             print(f"[GraphClient/version] {resp.status_code} on "
                                   f"{url[:80]} — {action.reason}")
@@ -5633,7 +5633,7 @@ class GraphClient:
                                     f"version content cap hit on {url[:80]}: {action.reason}"
                                 )
                             multi_app_manager.mark_throttled(
-                                self.client_id, int(action.sleep_seconds),
+                                self.client_id, int(action.sleep_seconds), status_code=resp.status_code, resource=url,
                             )
                             print(f"[GraphClient/version] {resp.status_code} on "
                                   f"{url[:80]} — {action.reason}")
@@ -5736,7 +5736,7 @@ class GraphClient:
                             f"version content cap hit on {url[:80]}: {action.reason}"
                         )
                     multi_app_manager.mark_throttled(
-                        self.client_id, int(action.sleep_seconds),
+                        self.client_id, int(action.sleep_seconds), status_code=resp.status_code, resource=url,
                     )
                     print(f"[GraphClient/version] {resp.status_code} on "
                           f"{url[:80]} — {action.reason}")
