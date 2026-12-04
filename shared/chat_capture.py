@@ -1495,12 +1495,14 @@ class _ExportMessages(_FeedMessages):
             raise
 
 
-async def capture_from_export(*, scopes, source, session_factory, storage, folders, filters) -> dict:
-    """{chat id: result} for chats whose direct read Microsoft refused (403), from ONE sweep of the principal's
-    Teams export (getAllMessages, shared by all of them). A chat this member captured COMPLETE before takes
+async def capture_from_export(*, scopes, source, session_factory, storage, folders, filters) -> tuple[dict, set]:
+    """({chat id: result}, ids of chats with no prior capture whose whole-history sweep held no rows) for chats
+    whose direct read Microsoft refused (403), from ONE sweep of the principal's Teams export (getAllMessages,
+    shared by all of them). A chat this member captured COMPLETE before takes
     only the rows modified since that read (less CHAT_INCREMENTAL_OVERLAP_MIN) in place of those messages and
     keeps every other one: the export keeps deleted messages ~21 days, so absence is never deletion. Without
-    a prior capture the whole history is swept. A chat without rows is left out (it stays failed)."""
+    a prior capture the whole history is swept. A chat without rows is left out of the results; with no prior
+    capture it is in the second set (the sweep, _EXPORT_EPOCH..now, finished: an error raises)."""
     from shared.config import settings
     version = settings.CHAT_OBSERVATION_HASH_VERSION
     overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
@@ -1515,7 +1517,7 @@ async def capture_from_export(*, scopes, source, session_factory, storage, folde
     until = datetime.now(timezone.utc)
     since = min(after or _EXPORT_EPOCH for _, after in priors.values())
     rows = await source.export_messages(since, until, set(scopes))
-    results = {}
+    results, empty = {}, set()
     for cid, scope in scopes.items():
         (found, after), (exclude, filter_hash) = priors[cid], filters[cid]
         records = export_records(rows.get(cid) or (), after)
@@ -1539,11 +1541,12 @@ async def capture_from_export(*, scopes, source, session_factory, storage, folde
                 logger.warning("chat_export_fallback_failed chat=%s reason=%s", cid, reason)
         else:
             result = None
+            empty.add(cid)
         logger.info("chat_export_fallback chat=%s rows=%s prior=%s outcome=%s", cid, len(records),
                     bool(found), result.outcome if result else None)
         if result is not None:
             results[cid] = result
-    return results
+    return results, empty
 
 
 def _sliceable(source):
