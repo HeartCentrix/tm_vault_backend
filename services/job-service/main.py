@@ -430,6 +430,7 @@ async def _create_batch_backup_jobs(
                                 "userResourceIds": chunk,
                                 "source": "BULK_TRIGGER",
                                 "thenBackup": True,
+                                "fullBackup": full_backup,
                                 "batchId": batch_id,
                             }, priority=5)
                     except Exception as _pub_err:

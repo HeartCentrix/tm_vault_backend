@@ -202,6 +202,18 @@ def test_only_entra_users_are_deferred(publishes):
     assert jobs, "healthy path must still create jobs"
 
 
+@pytest.mark.parametrize("full", [True, False])
+def test_chained_tier2_discovery_carries_the_triggers_full_flag(publishes, full):
+    """Azure 32-user rehearsal: a fullBackup=true trigger chained tier-2 jobs with
+    fullBackup:false, because the discovery.tier2 publish dropped the flag."""
+    user = _resource(ResourceType.ENTRA_USER)
+    sess = _FakeSession(orm_rows=[SlaPolicy(id=user.sla_policy_id, backup_entra_id=True)])
+    asyncio.run(_js._create_batch_backup_jobs(
+        resources_map={str(user.id): user}, db=sess, batch_id=str(uuid.uuid4()), full_backup=full))
+    tier2_msgs = [m for k, m in publishes if k == "discovery.tier2"]
+    assert [m["fullBackup"] for m in tier2_msgs] == [full]
+
+
 # ---------------------------------------------- finding 1: debounce signature
 
 
