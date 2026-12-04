@@ -69,8 +69,9 @@ RESUMABLE = "resumable"
 
 def resume_enabled() -> bool:
     """CHAT_CAPTURE_RESUME: a suspended chat capture keeps its staged rows and the next turn continues
-    it. Off by default until a tenant probe shows `createdDateTime lt` lists the same messages."""
-    return os.getenv("CHAT_CAPTURE_RESUME", "false").strip().lower() in ("1", "true", "yes", "on")
+    it. On by default since a real-tenant probe (2026-12-04, 135/135 checks) showed `createdDateTime lt` lists
+    exactly the same messages in order. `false` is the kill switch."""
+    return os.getenv("CHAT_CAPTURE_RESUME", "true").strip().lower() in ("1", "true", "yes", "on")
 
 
 async def drop_attempt_links(session, snapshot_id, inventory_id) -> None:
