@@ -115,3 +115,16 @@ def install_robust_loop_handler() -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
     loop.set_exception_handler(_handle)
+
+
+def dump_task_stacks() -> str:
+    """Every asyncio task with the stack it is parked on: `kill -USR1 <pid>` reads a silent
+    hang without py-spy (fresh-1: an archive turn sat 56 min in a pacing queue, no log)."""
+    import io
+    out = io.StringIO()
+    tasks = asyncio.all_tasks()
+    out.write(f"asyncio task dump: {len(tasks)} tasks\n")
+    for task in tasks:
+        out.write(f"--- {task.get_name()} {task.get_coro()!r}\n")
+        task.print_stack(limit=40, file=out)
+    return out.getvalue()

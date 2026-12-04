@@ -12,12 +12,15 @@ import asyncio
 import email.utils
 import logging
 import math
+import os
 from contextlib import asynccontextmanager
 from collections import deque
 import random
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def retry_wait(status: Optional[int], retry_after: Optional[float], attempt: int) -> float:
@@ -232,11 +235,32 @@ class AsyncTokenBucket:
         self._last_refill = now
 
     async def acquire(self, cost: float = 1.0, priority: int = 0) -> None:
-        """Wait for a real token and a fair turn; cancellation leaves no waiter."""
+        """Wait for a real token and a fair turn; cancellation leaves no waiter.
+
+        A provider turn waits at most PROVIDER_PACE_WAIT_S, then defers with a log line. The
+        per-app bucket is shared by every client on the app in this process: on fresh-1, mail
+        attachment 429s held it at the 0.25/s floor behind a FIFO of mail waiters, and an
+        archive turn sat silently in that queue for 56 min with its lease renewed."""
         if not math.isfinite(cost) or cost <= 0 or cost > self._capacity:
             raise ValueError("pacing cost must fit capacity")
         if self._rate <= 0:
             return
+        from shared.provider_runtime import current_execution, defer_provider
+        if current_execution() is None:
+            return await self._acquire(cost, priority)
+        bound = float(os.getenv("PROVIDER_PACE_WAIT_S", "60"))
+        try:
+            async with asyncio.timeout(bound) as timer:
+                return await self._acquire(cost, priority)
+        except TimeoutError:
+            if not timer.expired():
+                raise
+        from shared.provider_admission import ProviderDeferred
+        logger.warning("provider_pace_wait_deferred waited_s=%.1f rate_per_s=%.2f queued=%d",
+            bound, self._rate, sum(len(q) for q in self._waiting.values()))
+        defer_provider(ProviderDeferred(None, 30, stage="app_pace_wait"))
+
+    async def _acquire(self, cost: float, priority: int) -> None:
         priority = min(7, max(0, int(priority)))
         ticket = object()
         async with self._cond:

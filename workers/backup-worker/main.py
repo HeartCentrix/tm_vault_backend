@@ -34509,6 +34509,8 @@ async def _run_until_drained(worker, drain_s):
     loop = asyncio.get_running_loop()
     term = asyncio.Event()
     loop.add_signal_handler(signal.SIGTERM, term.set)
+    from shared.asyncio_handlers import dump_task_stacks
+    loop.add_signal_handler(signal.SIGUSR1, lambda: print(dump_task_stacks(), flush=True))
     run, waiter = asyncio.create_task(worker.start()), asyncio.create_task(term.wait())
     try:
         await asyncio.wait({run, waiter}, return_when=asyncio.FIRST_COMPLETED)
@@ -34526,6 +34528,7 @@ async def _run_until_drained(worker, drain_s):
     finally:
         waiter.cancel()
         loop.remove_signal_handler(signal.SIGTERM)
+        loop.remove_signal_handler(signal.SIGUSR1)
 
 
 async def main():
