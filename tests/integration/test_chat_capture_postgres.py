@@ -43,6 +43,12 @@ def message(body="original", *, attached=False, hosted=False):
     return value
 
 
+def _qxh(data):
+    """Stand-in for Graph's quickXorHash: a content hash, so other bytes give another value."""
+    import hashlib
+    return "qxh-" + hashlib.sha256(data).hexdigest()[:12]
+
+
 class Source:
     permission_scope_hash = "a" * 64
 
@@ -88,7 +94,7 @@ class Source:
         if self.fail_file or url in self.fail_urls:
             raise RuntimeError("source file unavailable")
         return {"id": "file", "parentReference": {"driveId": "drive"}, "eTag": self.etag,
-                "cTag": self.ctag, "size": len(self.data)}
+                "cTag": self.ctag, "size": len(self.data), "file": {"hashes": {"quickXorHash": _qxh(self.data)}}}
 
     async def refresh_file(self, drive_id, item_id):
         return await self.resolve_file("unused")
@@ -1855,12 +1861,14 @@ class OneDriveSeaweedStorage(EncryptedSeaweedStorage):
             yield client
 
 
-@pytest.fixture
-def onedrive(store, adapters, monkeypatch):
+def _onedrive_storage(store, adapters, monkeypatch, *, version_backed_up):
     import shared.chat_capture_storage as storage_module
     from shared.crypto import runtime
     monkeypatch.setattr(runtime, "is_write_enabled", lambda: True)
     adapters.storage = OneDriveSeaweedStorage(store.backend)
+    # The OneDrive backup holds this attachment's exact driveItem version: the capture links it
+    # without downloading (CHAT_ATTACHMENT_SKIP_DOWNLOAD_ENABLED). Otherwise only the bytes match.
+    adapters.storage.version_backed_up = version_backed_up
     adapters.source.messages = [message(attached=True)]
 
     async def write_key(tenant_id):
@@ -1869,7 +1877,18 @@ def onedrive(store, adapters, monkeypatch):
     return adapters.storage
 
 
-async def _onedrive_file(store, storage, data=b"PDF", *, tenant=None, key_id=None, stored=None, extra=None):
+@pytest.fixture(params=["downloaded", "version_backed_up"])
+def onedrive(request, store, adapters, monkeypatch):
+    return _onedrive_storage(store, adapters, monkeypatch, version_backed_up=request.param == "version_backed_up")
+
+
+@pytest.fixture
+def backed_up(store, adapters, monkeypatch):
+    return _onedrive_storage(store, adapters, monkeypatch, version_backed_up=True)
+
+
+async def _onedrive_file(store, storage, data=b"PDF", *, tenant=None, key_id=None, stored=None, extra=None,
+                         download_source=None):
     """A finished OneDrive backup of one file holding ``data``, as the backup worker stores it."""
     import hashlib
     from shared.crypto import envelope
@@ -1878,27 +1897,36 @@ async def _onedrive_file(store, storage, data=b"PDF", *, tenant=None, key_id=Non
     resource, job, snapshot = uuid4(), uuid4(), uuid4()
     container, path = "backup-files-" + str(tenant).replace("-", "")[:8], f"{tenant}/{resource}/{snapshot}/20261204T000000/item-1"
     sha = hashlib.sha256(data).hexdigest()
+    # Version-backed-up shape is TM's: a Tier-2 USER_ONEDRIVE resource naming the drive in its
+    # metadata, the chat's driveItem as the row, and the proven download source the worker records.
+    backed_up = getattr(storage, "version_backed_up", False)
+    drive, item = ("drive", "file") if backed_up else (f"drive-{resource}", "item-1")
+    if download_source is None and backed_up:
+        download_source = {"id": "file", "name": "a.pdf", "size": len(data), "eTag": "etag-v1", "cTag": "ctag-v1",
+                           "parentReference": {"driveId": "drive"}, "file": {"hashes": {"quickXorHash": _qxh(data)}}}
     async with store.factory.begin() as session:
         if await session.get(Tenant, tenant) is None:
             org_id = (await session.get(Tenant, store.tenant)).org_id
             session.add(Tenant(id=tenant, org_id=org_id, display_name="Other synthetic"))
             await session.flush()
-        session.add(Resource(id=resource, tenant_id=tenant, type=ResourceType.ONEDRIVE,
-            external_id=f"drive-{resource}", display_name="OneDrive"))
+        session.add(Resource(id=resource, tenant_id=tenant,
+            type=ResourceType.USER_ONEDRIVE if backed_up else ResourceType.ONEDRIVE,
+            external_id=f"user-{resource}:onedrive" if backed_up else drive, display_name="OneDrive",
+            extra_data={"drive_id": drive}))
         await session.flush()
         session.add(Job(id=job, type=JobType.BACKUP, tenant_id=tenant, resource_id=resource, status=JobStatus.COMPLETED))
         await session.flush()
         session.add(Snapshot(id=snapshot, resource_id=resource, job_id=job, backend_id=store.backend,
             status=SnapshotStatus.COMPLETED, extra_data=extra or {}))
         await session.flush()
-        session.add(SnapshotItem(snapshot_id=snapshot, tenant_id=tenant, external_id="item-1", item_type="ONEDRIVE_FILE",
+        session.add(SnapshotItem(snapshot_id=snapshot, tenant_id=tenant, external_id=item, item_type="ONEDRIVE_FILE",
             name="a.pdf", content_hash=sha, content_checksum=sha, content_size=len(data), blob_path=path,
-            backend_id=store.backend))
+            backend_id=store.backend, extra_data={"onedrive_download_source": download_source} if download_source else {}))
     # Where the backup worker writes it: get_shard_for_resource(resource, tenant).
     target = storage.shard_for(str(tenant), str(resource)) if isinstance(storage, OneDriveSeaweedStorage) else storage
     target.objects[(container, path)] = envelope.encrypt_blob(stored or data, storage.dek, (key_id or storage.key_id).bytes)
     return SimpleNamespace(snapshot=snapshot, container=container, path=path, sha=sha, tenant=tenant,
-                           resource=resource, shard=target)
+                           resource=resource, shard=target, job=job)
 
 
 async def _read(storage, container, path):
@@ -2160,3 +2188,75 @@ async def test_onedrive_bytes_are_not_linked_unless_scope_and_bytes_match(store,
     async with store.factory() as session:
         [obj] = (await session.scalars(select(ChatBlobObject).where(ChatBlobObject.state == "LIVE"))).all()
     assert obj.container == catalogue_container(store.tenant)
+
+
+async def test_backed_up_onedrive_version_is_linked_without_downloading(store, adapters, backed_up):
+    """The attachment's exact driveItem version (eTag, size, quickXorHash) is in the OneDrive
+    backup: link that object, no content download and no post-download refresh."""
+    od = await _onedrive_file(store, backed_up)
+    refreshes = []
+    original = adapters.source.refresh_file
+
+    async def refresh(drive_id, item_id):
+        refreshes.append(item_id)
+        return await original(drive_id, item_id)
+    adapters.source.refresh_file = refresh
+    chat, result = await run_capture(store, adapters)
+    assert result.outcome == "complete"
+    assert adapters.source.downloads == 0 and refreshes == [] and backed_up.uploads == []
+    [restored] = await _attachment_links(store, chat)
+    assert restored.blob_path == od.path and restored.content_hash == od.sha
+    assert (await _linked_object(store)).source_resource_id == od.resource
+    assert await _chat_read(backed_up, restored) == b"PDF"
+
+
+@pytest.mark.parametrize("case", ["etag", "size", "no_quickxor", "other_quickxor", "no_download_source"])
+async def test_any_version_doubt_downloads_as_before(store, adapters, backed_up, case):
+    source = {"id": "file", "name": "a.pdf", "size": 3, "eTag": "etag-v1", "cTag": "ctag-v1",
+              "parentReference": {"driveId": "drive"}, "file": {"hashes": {"quickXorHash": _qxh(b"PDF")}}}
+    if case == "etag":
+        source["eTag"] = "etag-v0"
+    if case == "size":
+        source["size"] = 4
+    if case == "no_quickxor":
+        source["file"] = {}
+    if case == "other_quickxor":
+        source["file"] = {"hashes": {"quickXorHash": _qxh(b"XYZ")}}
+    od = await _onedrive_file(store, backed_up, download_source=source if case != "no_download_source" else {})
+    chat, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and adapters.source.downloads == 1
+    # The downloaded bytes still link the same OneDrive object (by sha256), as before.
+    assert backed_up.uploads == []
+    [restored] = await _attachment_links(store, chat)
+    assert await _chat_read(backed_up, restored) == b"PDF" and restored.blob_path == od.path
+
+
+async def test_lookup_error_downloads_as_before(store, adapters, backed_up, monkeypatch):
+    import shared.chat_capture_storage as storage_module
+    await _onedrive_file(store, backed_up)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("synthetic lookup failure")
+    monkeypatch.setattr(storage_module, "_backed_up_onedrive_rows", broken)
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and adapters.source.downloads == 1
+
+
+async def test_skip_download_can_be_disabled(store, adapters, backed_up, monkeypatch):
+    from shared.config import settings
+    monkeypatch.setattr(settings, "CHAT_ATTACHMENT_SKIP_DOWNLOAD_ENABLED", False)
+    await _onedrive_file(store, backed_up)
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and adapters.source.downloads == 1
+
+
+async def test_version_older_than_the_newest_three_restore_points_is_downloaded(store, adapters, backed_up):
+    """Bounded lookup: only the drive's newest 3 row-owning restore points are checked."""
+    from shared.models import Snapshot, SnapshotStatus
+    od = await _onedrive_file(store, backed_up)
+    async with store.factory.begin() as session:
+        for minutes in (1, 2, 3):
+            session.add(Snapshot(id=uuid4(), resource_id=od.resource, job_id=od.job, backend_id=store.backend,
+                status=SnapshotStatus.COMPLETED, created_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=minutes)))
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and adapters.source.downloads == 1
