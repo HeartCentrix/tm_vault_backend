@@ -175,7 +175,7 @@ class AdmittedHttpClient:
             status=response.status_code)
         if method.upper() in ('GET', 'HEAD') and delay > 1:
             await response.aclose()
-            raise ProviderDeferred(context, delay, stage='provider_throttle')
+            raise ProviderDeferred(context, delay, stage='provider_throttle', status=response.status_code)
 
     async def _batch(self, method, url, **kwargs):
         from shared.provider_runtime import (account_provider_attempt, provider_attempt_scope,

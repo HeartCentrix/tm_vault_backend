@@ -66,8 +66,8 @@ class AdmissionLimits:
 
 
 class ProviderDeferred(ProviderReadError):
-    def __init__(self, context, delay, *, server_time=None, stage='provider_wait', reason=None, scope=None):
-        super().__init__(stage, retry_after=max(0.0, delay))
+    def __init__(self, context, delay, *, server_time=None, stage='provider_wait', reason=None, scope=None, status=None):
+        super().__init__(stage, status=status, retry_after=max(0.0, delay))
         self.context = context
         self.reason = reason
         self.scope = scope

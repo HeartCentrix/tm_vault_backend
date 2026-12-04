@@ -1,5 +1,8 @@
 """Archive coverage reconciliation uses received identities and stable counts."""
+import asyncio
 import pytest
+from types import SimpleNamespace
+from uuid import uuid4
 from sqlalchemy import select
 from test_chat_catalogue_postgres import store
 from test_archive_capture_postgres import capture, BASE
@@ -125,3 +128,65 @@ async def test_auxiliary_child_membership_is_distinct_per_received_listing(store
             models.ArchiveFolderWork.folder_id == 'C', models.ArchiveFolderWork.phase == 'items'))
         target.state = 'excluded'
     assert (await ledger.summary())['folders_failed'] > 0
+
+
+async def test_persistent_http_500_on_one_folder_ends_census_partial_not_deferred_forever(store):
+    """upg-1: Archive — User 00007 sat IN_PROGRESS at 0 items for 3 h. The provider adapter turns a
+    Microsoft HTTP 500 into a turn deferral, which escaped the walker's per-folder tolerance, so each
+    turn re-read the same broken folder (TM: 4 archive folders answer 500 every run). It must fail that
+    one folder; a sibling folder deferred by the same turn must not be failed with it."""
+    import httpx
+    from shared import provider_runtime as runtime
+    from shared.provider_admission import ProviderRequestContext
+    from shared.provider_http import AdmittedHttpClient
+
+    class Limiter:
+        async def cooldown(self, context, delay):
+            pass
+    context = ProviderRequestContext('tenant', 'app', 'exchange', 'mailbox:MBX')
+    adapter = AdmittedHttpClient(None, SimpleNamespace(tenant_id='tenant', client_id='app'), limiter=Limiter())
+    ledger = await capture(store)
+    calls = []
+
+    class Graph:
+        async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+            calls.append(url)
+            async with runtime.provider_request_scope():
+                if url == BASE:
+                    page = {'value': [{'id': 'P', 'childFolderCount': 0, 'totalItemCount': 1},
+                                      {'id': 'Q', 'childFolderCount': 0, 'totalItemCount': 0}]}
+                elif url.endswith('/P/items'):
+                    await asyncio.sleep(0)
+                    response = httpx.Response(500, request=httpx.Request('GET', url))
+                    await adapter._response(response, context, 'GET')
+                else:
+                    await asyncio.sleep(0.01)
+                    page = {'value': []}
+            await on_page(page, url)
+    conf = settings()
+    conf.ARCHIVE_FOLDER_CONCURRENCY = 2
+    walker = archive._DurableArchiveWalker(Graph(), ledger, conf, lambda: None)
+    finished = False
+    for _turn in range(6):
+        marker = runtime._EXECUTION.set(runtime.ProviderExecution(store.factory, SimpleNamespace(work_id=uuid4())))
+        try:
+            await ledger.recover()
+            await walker.run()
+            await ledger.repair()
+            await walker.run()
+            finished = True
+            break
+        except runtime.ProviderTurnDeferred:
+            pass
+        finally:
+            runtime._EXECUTION.reset(marker)
+    assert finished, f'archive census never left its broken folder: {calls.count(BASE + "/P/items")} reads'
+    assert calls.count(BASE + '/P/items') <= 2
+    async with store.factory() as db:
+        rows = {(r.folder_id, r.phase): r for r in (await db.scalars(select(models.ArchiveFolderWork).where(
+            models.ArchiveFolderWork.snapshot_id == ledger.fence.snapshot_id))).all()}
+    assert rows[('P', 'items')].state == 'unresolved'
+    assert rows[('P', 'items')].gap_kind == 'provider_server_error'
+    assert rows[('P', 'items')].evidence['error']['status'] == 500
+    assert rows[('Q', 'items')].state == 'complete'
+    assert (await ledger.summary())['folders_failed'] == 1

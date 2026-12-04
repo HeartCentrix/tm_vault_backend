@@ -331,7 +331,8 @@ def defer_provider(error):
     execution = _EXECUTION.get()
     if execution is None:
         raise error
-    raise execution.defer(error)
+    # The cause is this task's own response; a sibling deferred by the same turn has none.
+    raise execution.defer(error) from error
 
 
 @asynccontextmanager
