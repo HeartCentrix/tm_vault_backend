@@ -1824,8 +1824,13 @@ async def test_same_bytes_in_another_tenant_are_not_shared(store, adapters):
 
 
 class OneDriveSeaweedStorage(EncryptedSeaweedStorage):
-    """Seaweed with a OneDrive files container next to the chat catalogue."""
+    """Seaweed with a OneDrive files container next to the chat catalogue, laid out so the
+    default store addresses the OneDrive shard's object (real Seaweed sharding does not:
+    tests/shared/test_chat_onedrive_link_layout.py)."""
     lifecycle = {"Rules": []}
+
+    def shard_for(self, tenant_id, resource_id):
+        return self
 
     @asynccontextmanager
     async def _client_ctx(self):

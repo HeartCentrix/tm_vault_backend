@@ -63,7 +63,7 @@ def _onedrive_holder(scope, sha256, size):
     """A live OneDrive file row of this tenant on the capture's backend holding these bytes.
     Its snapshot finished and was not cancelled: snapshot blob deleters only tear down
     cancelled/in-progress snapshots, and the link transaction holds both rows FOR SHARE."""
-    return (select(SnapshotItem.id, SnapshotItem.blob_path).join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
+    return (select(SnapshotItem.id, SnapshotItem.blob_path, Snapshot.resource_id).join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
         .where(SnapshotItem.tenant_id == scope.tenant_id, SnapshotItem.content_checksum == sha256,
                SnapshotItem.content_size == size, SnapshotItem.item_type == "ONEDRIVE_FILE",
                SnapshotItem.backend_id == scope.backend_id, SnapshotItem.blob_path.is_not(None),
@@ -125,22 +125,33 @@ async def link_onedrive_content(*, scope, lease, spooled, storage, session_facto
         return None
     from shared.azure_storage import azure_storage_manager
     container, path = azure_storage_manager.get_container_name(str(scope.tenant_id), "files"), holder.blob_path
+    # The backup worker wrote the file via get_shard_for_resource (restore reads it via
+    # get_shard_for_item): store.shard_for(tenant, resource), i.e. the shard's bucket and key
+    # "<container>/<blob_path>". Chat readers (restore, DR, verify) open (backend, container,
+    # path) on the backend's default store, so link only where that is the very same object.
+    # ponytail: Seaweed shards always prefix the key, so this declines on today's layout;
+    # linking needs readers that resolve the OneDrive shard.
+    shard = store.shard_for(str(scope.tenant_id), str(holder.resource_id))
+    if (shard._bucket(container), shard._key(container, path)) != (store._bucket(container), store._key(container, path)):
+        logging.getLogger(__name__).debug("chat_onedrive_link_skipped reason=sharded_layout path=%s", path)
+        return None
     try:
-        if not await _never_expires(store, container, path):
+        if not await _never_expires(shard, container, path):
             return None
-        key_id, frame_version = await _stored_encryption(store, container, path)
+        key_id, frame_version = await _stored_encryption(shard, container, path)
         if key_id != await _catalogue_write_key_id(scope.tenant_id):
             return None
         digest, total = hashlib.sha256(), 0
-        async for chunk in store.download_stream(container, path):
+        async for chunk in shard.download_stream(container, path):
             digest.update(chunk)
             total += len(chunk)
             if total > spooled.size:
                 return None
         if total != spooled.size or digest.hexdigest() != spooled.sha256:
             return None
-    except Exception:
-        logging.getLogger(__name__).warning("chat_onedrive_link_probe_failed path=%s", path, exc_info=True)
+    except Exception as exc:  # any probe failure: upload as usual
+        logging.getLogger(__name__).info("chat_onedrive_link_probe_failed path=%s error=%s",
+                                         path, type(exc).__name__)
         return None
     async def link(session):
         await renew_capture(session, lease=lease)
