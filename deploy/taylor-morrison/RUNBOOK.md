@@ -237,6 +237,19 @@ FROM tm.snapshots
 WHERE status = 'COMPLETED';
 ```
 
+### Upgrade: migrate Job clears stale app backends
+
+A worker killed by the rollout (SIGTERM) can leave its statement running server-side, because
+pgbouncer keeps the server connection; every `CREATE INDEX CONCURRENTLY` then waits for it
+(rehearsal: 0031 waited 4m21s on an orphan DELETE). On an existing database the migrate Job
+(`30-migrate-job.yaml`) first logs and `pg_cancel_backend`s every non-idle backend of its own role
+in its database whose transaction is older than `MIGRATE_CANCEL_OLDER_THAN_S` (default 60), waits
+`MIGRATE_CANCEL_GRACE_S` (default 10), then `pg_terminate_backend`s the survivors (e.g. idle in
+transaction). Cancelled work rolls back and is retried by the app. Each action is a
+`tmvault-migrate: cancelling backend ...` line in the Job log. Set
+`MIGRATE_SKIP_ORPHAN_CANCEL=true` on the Job to skip it (e.g. a long legitimate job you want to keep;
+the concurrent builds then wait for it).
+
 ### Disaster recovery validation
 
 Quarterly: restore a random user fully to a sandbox tenant. Verify

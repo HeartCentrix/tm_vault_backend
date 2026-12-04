@@ -87,6 +87,7 @@ EXPECTED_CHAIN = [
     ('0040', '0039'),            # chat blob content index (attachment dedup)
     ('0041', '0040'),            # chat blob external path index (OneDrive-linked attachments)
     ('0042', '0041'),            # chat blob source resource (OneDrive-linked attachment shard)
+    ('0043', '0042'),            # chat catalogue server defaults (greenfield-at-5b00dad drift)
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -126,6 +127,7 @@ PENDING_SUBJECTS = {
     "0040": "Chat blob content index",
     "0041": "Chat blob external path index",
     "0042": "Chat blob source resource",
+    "0043": "Chat catalogue server defaults",
 }
 
 

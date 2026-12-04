@@ -8742,7 +8742,8 @@ class BackupWorker:
                                         Snapshot, snapshot.id,
                                     )
                                     if snap is not None:
-                                        snap.item_count = _mail_persisted_total
+                                        # Resume / sibling shards restart this counter at 0: never lower the row.
+                                        snap.item_count = max(snap.item_count or 0, _mail_persisted_total)
                                         snap.new_item_count = _mail_persisted_total
                                         snap.bytes_total = _mail_persisted_bytes
                                         # Do NOT touch bytes_added here.
@@ -25117,7 +25118,8 @@ class BackupWorker:
                                     async with async_session_factory() as _s2:
                                         snap = await _s2.get(Snapshot, snapshot.id)
                                         if snap is not None:
-                                            snap.item_count = totals["items"]
+                                            # Resume / sibling shards restart this counter at 0: never lower the row.
+                                            snap.item_count = max(snap.item_count or 0, totals["items"])
                                             snap.new_item_count = totals["items"]
                                             snap.bytes_total = totals["bytes"]
                                             # Do NOT touch bytes_added here.
@@ -25237,7 +25239,8 @@ class BackupWorker:
                                 async with async_session_factory() as _s3:
                                     snap = await _s3.get(Snapshot, snapshot.id)
                                     if snap is not None:
-                                        snap.item_count = totals["items"]
+                                        # Resume / sibling shards restart this counter at 0: never lower the row.
+                                        snap.item_count = max(snap.item_count or 0, totals["items"])
                                         snap.new_item_count = totals["items"]
                                         snap.bytes_total = totals["bytes"]
                                         # See note at the other MAILBOX live

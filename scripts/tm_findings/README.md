@@ -138,12 +138,13 @@ none builds an index on `snapshot_items`, so none is as slow as the earlier `sna
 | `0040` | Index on `chat_blob_objects (tenant_id, sha256)`: a chat attachment already stored for the tenant is linked, not stored again. Railway: `scripts/2026_12_04_chat_blob_content_index.sql`. | Seconds. |
 | `0041` | Partial index on `chat_blob_objects (path)` for chat attachments linked to an already-stored OneDrive file (not stored again); every blob delete checks it. Railway: `scripts/2026_12_04_chat_blob_external_path_index.sql`. | Seconds (only linked rows are indexed). |
 | `0042` | Adds an empty `chat_blob_objects.source_resource_id` column: a chat attachment linked to a stored OneDrive file reads it from that file's storage shard. Existing rows stay NULL and read as before. Railway: `scripts/2026_12_04_chat_blob_source_resource.sql`, applied before the new build starts. | Under a second once it gets its lock. |
+| `0043` | Restores the column defaults of the chat catalogue tables (and respells two copy-work defaults) on a database first installed by an older release, which built those tables without them. Existing rows are not changed; a no-op on Taylor Morrison's 0006 lineage. Railway: `scripts/2026_12_04_chat_catalogue_server_defaults.sql`. | Under a second once it gets its locks. |
 
 The index steps (`0031`, `0032`, `0034`, `0035`) build online: backups keep writing. Each build
 first waits for every transaction already open on its table. A long backup transaction, or a
 session left idle in a transaction, makes the step wait that long. It does not fail; it waits.
 
-`0033`, `0036` and `0039` (its column) need a short table lock. If they cannot get it within `MIGRATION_LOCK_TIMEOUT`
+`0033`, `0036`, `0039` (its column) and `0043` need a short table lock. If they cannot get it within `MIGRATION_LOCK_TIMEOUT`
 (10 s), they stop and change nothing. Just run the migration again, in a quieter moment if needed.
 
 If an index step is stopped part way (job killed, pod restarted, connection lost), Postgres keeps

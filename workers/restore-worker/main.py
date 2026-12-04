@@ -5435,11 +5435,11 @@ class RestoreWorker:
     def _create_eml_from_json(self, email_data: Dict) -> str:
         """Create EML file content from email JSON"""
         subject = email_data.get("subject", "No Subject")
-        body = email_data.get("body", {}).get("content", "")
-        from_addr = email_data.get("from", {}).get("emailAddress", {}).get("address", "unknown@unknown.com")
+        body = (email_data.get("body") or {}).get("content") or ""
+        from_addr = ((email_data.get("from") or {}).get("emailAddress") or {}).get("address") or "unknown@unknown.com"
         to_addrs = ", ".join([
-            r.get("emailAddress", {}).get("address", "")
-            for r in email_data.get("toRecipients", [])
+            ((r or {}).get("emailAddress") or {}).get("address") or ""
+            for r in email_data.get("toRecipients") or []
         ])
         date = email_data.get("sentDateTime", email_data.get("receivedDateTime", ""))
 

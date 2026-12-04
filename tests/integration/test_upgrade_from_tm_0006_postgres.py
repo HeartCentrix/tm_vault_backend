@@ -157,6 +157,14 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
                 "SELECT is_nullable FROM information_schema.columns "
                 "WHERE table_name = 'chat_blob_objects' AND column_name = 'source_resource_id'"))
         assert nullable == "YES"
+
+        # 0043: the chat catalogue NOT NULL columns keep the server defaults a fresh install has.
+        async with engine.begin() as conn:
+            default = await conn.scalar(text(
+                "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef d JOIN pg_attribute a "
+                "ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+                "WHERE d.adrelid = 'chat_blob_objects'::regclass AND a.attname = 'state'"))
+        assert default == "'STAGING'::character varying"
     finally:
         await engine.dispose()
         async with admin.connect() as conn:

@@ -356,15 +356,15 @@ def build_search_text(item: SnapshotItem, raw_data: Dict, structured: Dict) -> s
     if item.item_type == "EMAIL":
         parts.append(raw_data.get("subject", ""))
         parts.append(raw_data.get("bodyPreview", ""))
-        body = raw_data.get("body", {})
-        parts.append(body.get("content", ""))
-        from_addr = raw_data.get("from", {}).get("emailAddress", {})
-        parts.append(from_addr.get("name", ""))
-        parts.append(from_addr.get("address", ""))
-        for recipient in raw_data.get("toRecipients", []):
-            addr = recipient.get("emailAddress", {})
-            parts.append(addr.get("name", ""))
-            parts.append(addr.get("address", ""))
+        body = raw_data.get("body") or {}
+        parts.append(body.get("content") or "")
+        from_addr = (raw_data.get("from") or {}).get("emailAddress") or {}
+        parts.append(from_addr.get("name") or "")
+        parts.append(from_addr.get("address") or "")
+        for recipient in raw_data.get("toRecipients") or []:
+            addr = (recipient or {}).get("emailAddress") or {}
+            parts.append(addr.get("name") or "")
+            parts.append(addr.get("address") or "")
 
     # Add Teams message content
     if item.item_type in ("TEAMS_MESSAGE", "TEAMS_MESSAGE_REPLY", "TEAMS_CHAT_MESSAGE"):
@@ -487,7 +487,7 @@ def build_preview(item: SnapshotItem, raw_data: Dict, query: str) -> str:
 
     if item.item_type == "EMAIL":
         subject = raw_data.get("subject", "")
-        body_preview = raw_data.get("bodyPreview", "") or raw_data.get("body", {}).get("content", "")
+        body_preview = raw_data.get("bodyPreview") or (raw_data.get("body") or {}).get("content") or ""
         # Strip HTML
         body_preview = re.sub(r'<[^>]+>', ' ', body_preview)
         preview_text = f"Subject: {subject}\n{body_preview[:300]}"

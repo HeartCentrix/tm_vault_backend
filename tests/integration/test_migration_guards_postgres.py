@@ -84,3 +84,38 @@ async def test_0009_refuses_an_invalid_index_left_by_an_interrupted_build(schema
     async with schema.connect() as conn:
         with pytest.raises(RuntimeError, match="DROP INDEX CONCURRENTLY uq_resource_tier2_child_per_parent"):
             await conn.run_sync(_upgrade, "0009_uq_tier2_child_per_parent.py")
+
+
+async def test_stale_app_backends_are_cancelled_then_terminated_before_migrating():
+    """An old worker killed at SIGTERM leaves its statement running server-side (pgbouncer keeps the
+    server connection); a concurrent index build then waits for it. The migrate Job cancels stale
+    non-idle backends of its own role and database, and terminates what a cancel did not stop."""
+    import asyncio
+    import asyncpg
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.pool import NullPool
+    from shared.migration_guard import cancel_stale_app_backends
+    url = os.environ.get("TMVAULT_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("requires an explicitly disposable PostgreSQL database")
+    dsn = make_url(url).set(drivername="postgresql").render_as_string(hide_password=False)
+    busy, stubborn, idle = [await asyncpg.connect(dsn) for _ in range(3)]
+    engine = create_async_engine(url, poolclass=NullPool, connect_args={"statement_cache_size": 0})
+    try:
+        pids = {n: c.get_server_pid() for n, c in {"busy": busy, "stubborn": stubborn, "idle": idle}.items()}
+        sleeper = asyncio.ensure_future(busy.execute("SELECT pg_sleep(60)"))
+        # A cancel only ends the current statement: an idle-in-transaction session survives it.
+        await stubborn.execute("BEGIN; SELECT 1")
+        await asyncio.sleep(1.2)
+        async with engine.connect() as me:
+            acted = await cancel_stale_app_backends(me, older_than_s=1, grace_s=1)
+            with pytest.raises(asyncpg.QueryCanceledError):
+                await sleeper
+            assert sorted(acted) == sorted([(pids["busy"], "cancelled"), (pids["stubborn"], "terminated")]), acted
+            await me.execute(text("SELECT pg_stat_clear_snapshot()"))
+            alive = set(await me.scalars(text("SELECT pid FROM pg_stat_activity")))
+            assert pids["idle"] in alive and pids["busy"] in alive and pids["stubborn"] not in alive
+    finally:
+        for c in (busy, stubborn, idle):
+            c.terminate()
+        await engine.dispose()

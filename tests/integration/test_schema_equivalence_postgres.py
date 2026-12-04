@@ -1,7 +1,13 @@
 """Taylor Morrison upgrades from the frozen 0006 bootstrap schema; a greenfield install runs the
 tmvault-migrate FRESH arm (bootstrap init_db, stamp 0006, upgrade head). Both must end with the
-same schema: tables, columns, indexes, constraints, triggers, functions, enums, extensions."""
+same schema: tables, columns, indexes, constraints, triggers, functions, enums, extensions.
+
+A database greenfield-installed by an EARLIER release and then upgraded is a third lineage: that
+release's models, not the migrations, built every table it already had (a migration's
+CREATE TABLE IF NOT EXISTS skips it). The 5b00dad fixture is such a database; it caught chat
+catalogue NOT NULL columns whose server defaults existed only in the models (fixed by 0043)."""
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,7 +21,9 @@ from sqlalchemy.pool import NullPool
 
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = ROOT / "tests/fixtures/tm_0006_bootstrap_schema.sql"
+# (fixture, the alembic revision its schema is at)
+LINEAGES = {"tm_0006": (ROOT / "tests/fixtures/tm_0006_bootstrap_schema.sql", "0006"),
+            "greenfield_5b00dad": (ROOT / "tests/fixtures/tm_5b00dad_fresh_schema.sql", "0029")}
 
 # Every row of every category below, keyed so a renamed/retyped object shows on both sides.
 CATALOG = {
@@ -36,7 +44,10 @@ CATALOG = {
     "function": """SELECT proname, pg_get_function_identity_arguments(oid), pg_get_function_result(oid),
         md5(prosrc) FROM pg_proc p WHERE pronamespace='public'::regnamespace AND NOT EXISTS (
         SELECT 1 FROM pg_depend WHERE classid='pg_proc'::regclass AND objid=p.oid AND deptype='e')""",  # extensions: own row
-    "enum": """SELECT t.typname, string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder) FROM pg_type t
+    # Label SET, not order: a live enum is never reordered (that is a type rewrite of every column
+    # using it), and a 5b00dad greenfield install appended ENTRA_DIRECTORY after USER_ARCHIVE. No
+    # query sorts or compares by an enum column, so the order is unobservable.
+    "enum": """SELECT t.typname, string_agg(e.enumlabel, ',' ORDER BY e.enumlabel) FROM pg_type t
         JOIN pg_enum e ON e.enumtypid=t.oid WHERE t.typnamespace='public'::regnamespace GROUP BY t.typname""",
     "extension": "SELECT extname FROM pg_extension",
 }
@@ -72,10 +83,24 @@ async def _catalog(db_url):
         await engine.dispose()
 
 
+# The same reload respells CHECK constraints `col::text = ANY ((ARRAY['A'::varchar])::text[])` as
+# `ANY (ARRAY[('A'::varchar)::text])`. Compared with casts-to-text, parentheses and spaces dropped.
+# ponytail: blind to a pure regrouping of parentheses; compare parse trees if a constraint ever differs only so.
+_DEF_COLUMN = {"constraint": 3}
+
+
+def _unspelled(cat, rows):
+    i = _DEF_COLUMN.get(cat)
+    if i is None:
+        return rows
+    return {(*r[:i], re.sub(r"::text(\[\])?|[() ]", "", r[i]), *r[i + 1:]) for r in rows}
+
+
 def _diff(fresh, tm):
     out = []
     for cat in CATALOG:
-        only = {"fresh": fresh[cat] - tm[cat], "tm": tm[cat] - fresh[cat]}
+        f, t = _unspelled(cat, fresh[cat]), _unspelled(cat, tm[cat])
+        only = {"fresh": f - t, "tm": t - f}
         if cat == "index":
             same = {(r[0], r[2], r[3]) for r in only["fresh"]} & {(r[0], r[2], r[3]) for r in only["tm"]}
             only = {side: {r for r in rows if not (r[0] in RESPELLED_INDEXES and (r[0], r[2], r[3]) in same)}
@@ -85,7 +110,9 @@ def _diff(fresh, tm):
     return out
 
 
-async def test_tm_0006_upgrade_matches_fresh_install_schema():
+@pytest.mark.parametrize("lineage", sorted(LINEAGES))
+async def test_tm_0006_upgrade_matches_fresh_install_schema(lineage):
+    fixture, at = LINEAGES[lineage]
     url = os.environ.get("TMVAULT_TEST_DATABASE_URL")
     if not url:
         pytest.skip("requires an explicitly disposable PostgreSQL database")
@@ -107,11 +134,11 @@ async def test_tm_0006_upgrade_matches_fresh_install_schema():
         try:
             async with engine.connect() as conn:
                 raw = await conn.get_raw_connection()
-                await raw.driver_connection.execute(FIXTURE.read_text())
+                await raw.driver_connection.execute(fixture.read_text())
         finally:
             await engine.dispose()
-        for env in envs.values():
-            _run(env, "-m", "alembic", "stamp", "0006")
+        for side, env in envs.items():
+            _run(env, "-m", "alembic", "stamp", "0006" if side == "fresh" else at)
             _run(env, "-m", "alembic", "upgrade", "head")
         drift = _diff(await _catalog(urls["fresh"]), await _catalog(urls["tm"]))
         assert drift == [], "\n".join(map(repr, drift))

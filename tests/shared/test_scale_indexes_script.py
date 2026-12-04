@@ -70,3 +70,14 @@ def test_chat_blob_source_resource_script_matches_migration_0042():
     sql = (ROOT / "scripts" / "2026_12_04_chat_blob_source_resource.sql").read_text()
     statement = "ALTER TABLE chat_blob_objects ADD COLUMN IF NOT EXISTS source_resource_id UUID"
     assert statement in migration and statement + ";" in sql
+
+
+def test_chat_catalogue_defaults_script_matches_migration_0043():
+    [path] = (ROOT / "alembic" / "versions").glob("0043_*.py")
+    spec = importlib.util.spec_from_file_location("migration_0043", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sql = (ROOT / "scripts" / "2026_12_04_chat_catalogue_server_defaults.sql").read_text()
+    script = {table: dict(re.findall(r"ALTER COLUMN (\w+) SET DEFAULT ([^,;]+)", alters))
+              for table, alters in re.findall(r"^ALTER TABLE (\w+) (.+);$", sql, re.M)}
+    assert script == module.DEFAULTS

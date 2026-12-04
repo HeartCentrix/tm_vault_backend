@@ -123,3 +123,13 @@ def test_job_still_restart_never_and_bounded():
 def test_job_image_is_digest_pinned():
     c = _job()["spec"]["template"]["spec"]["containers"][0]
     assert "@sha256:" in c["image"], c["image"]
+
+
+def test_existing_path_clears_stale_app_backends_before_upgrading():
+    """A rolling upgrade's killed old worker leaves its statement running server-side; the
+    concurrent index builds then wait on it (TM rehearsal: 4m21s on 0031). Clear those first,
+    unless the operator opts out."""
+    arm = _arms()["EXISTING"]
+    assert "cancel_stale_app_backends" in arm
+    assert arm.index("cancel_stale_app_backends") < arm.index("alembic upgrade")
+    assert "MIGRATE_SKIP_ORPHAN_CANCEL" in arm

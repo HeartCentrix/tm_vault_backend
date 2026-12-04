@@ -2330,6 +2330,22 @@ def _raw(item) -> dict:
     return r if isinstance(r, dict) else {}
 
 
+def _mail_addr(entry) -> str:
+    """Graph recipient -> 'Name <addr>'. Graph sends null for absent parties (``"from": null`` on
+    drafts), so every level may be None."""
+    a = (entry.get("emailAddress") if isinstance(entry, dict) else None) or {}
+    name, addr = (a.get("name") or "").strip(), (a.get("address") or "").strip()
+    return f"{name} <{addr}>" if name and addr else name or addr
+
+
+def _mail_addrs(entries) -> str:
+    return "; ".join(s for s in map(_mail_addr, entries if isinstance(entries, list) else []) if s)
+
+
+def _mail_body(raw: dict) -> dict:
+    return raw.get("body") if isinstance(raw.get("body"), dict) else {}
+
+
 # The sibling-union queries sort ~1M rows for heavy mailboxes; at the
 # default 4MB work_mem those sorts spill hundreds of MB to disk
 # (measured 405MB/232MB on a 1.22M-row mailbox, 2026-08-03). A per-
@@ -2847,22 +2863,19 @@ async def list_snapshot_emails(
         raw = _raw(i)
         if slim:
             raw = {k: v for k, v in raw.items() if k not in HEAVY_RAW_KEYS}
-        from_addr = raw.get("from", {}).get("emailAddress", {})
-        to_list = [r.get("emailAddress", {}) for r in raw.get("toRecipients", [])]
-        cc_list = [r.get("emailAddress", {}) for r in raw.get("ccRecipients", [])]
         return {
             "id": str(i.id),
             "snapshotId": str(i.snapshot_id),
             "externalId": i.external_id,
             "itemType": i.item_type,
             "subject": raw.get("subject") or i.name,
-            "from": f"{from_addr.get('name', '')} <{from_addr.get('address', '')}>".strip(" <>") or None,
-            "to": "; ".join(f"{r.get('name','')} <{r.get('address','')}>".strip(" <>") for r in to_list),
-            "cc": "; ".join(f"{r.get('name','')} <{r.get('address','')}>".strip(" <>") for r in cc_list),
+            "from": _mail_addr(raw.get("from")) or None,
+            "to": _mail_addrs(raw.get("toRecipients")),
+            "cc": _mail_addrs(raw.get("ccRecipients")),
             "date": raw.get("sentDateTime") or raw.get("receivedDateTime") or (i.created_at.isoformat() if i.created_at else None),
             "bodyPreview": raw.get("bodyPreview") or "",
-            "body": raw.get("body", {}).get("content") or "",
-            "bodyContentType": raw.get("body", {}).get("contentType") or "text",
+            "body": _mail_body(raw).get("content") or "",
+            "bodyContentType": _mail_body(raw).get("contentType") or "text",
             "hasAttachments": raw.get("hasAttachments", False),
             "attachments": raw.get("attachments", []),
             "folderPath": i.folder_path,
@@ -3035,9 +3048,6 @@ async def _archive_items_response(db: AsyncSession, items, total: int, page: int
         ed = i.extra_data or {}
         raw = ed.get("raw") or {}
         enriched = ed.get("enrich_status") == "enriched"
-        from_addr = raw.get("from", {}).get("emailAddress", {})
-        to_list = [r.get("emailAddress", {}) for r in raw.get("toRecipients", [])]
-        cc_list = [r.get("emailAddress", {}) for r in raw.get("ccRecipients", [])]
         # Enriched → real subject; else the friendly kind so the row isn't blank.
         display = raw.get("subject") if enriched else None
         display = display or i.name or ed.get("kind") or "Archived item"
@@ -3047,13 +3057,13 @@ async def _archive_items_response(db: AsyncSession, items, total: int, page: int
             "externalId": i.external_id,
             "itemType": i.item_type,  # ARCHIVE_ITEM
             "subject": raw.get("subject") or i.name,
-            "from": f"{from_addr.get('name', '')} <{from_addr.get('address', '')}>".strip(" <>") or None,
-            "to": "; ".join(f"{r.get('name','')} <{r.get('address','')}>".strip(" <>") for r in to_list),
-            "cc": "; ".join(f"{r.get('name','')} <{r.get('address','')}>".strip(" <>") for r in cc_list),
+            "from": _mail_addr(raw.get("from")) or None,
+            "to": _mail_addrs(raw.get("toRecipients")),
+            "cc": _mail_addrs(raw.get("ccRecipients")),
             "date": raw.get("sentDateTime") or raw.get("receivedDateTime") or ed.get("received") or (i.created_at.isoformat() if i.created_at else None),
             "bodyPreview": raw.get("bodyPreview") or "",
-            "body": raw.get("body", {}).get("content") or "",
-            "bodyContentType": raw.get("body", {}).get("contentType") or "text",
+            "body": _mail_body(raw).get("content") or "",
+            "bodyContentType": _mail_body(raw).get("contentType") or "text",
             "hasAttachments": raw.get("hasAttachments", ed.get("has_attachments", False)),
             "attachments": raw.get("attachments", []),
             "folderPath": i.folder_path,

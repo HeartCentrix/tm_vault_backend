@@ -116,6 +116,19 @@ spec:
                 EXISTING)
                   CUR=$(alembic current | awk 'NF{r=$1} END{print r}')
                   echo "tmvault-migrate: current revision = $CUR"
+                  # A worker killed by the rollout leaves its statement running server-side
+                  # (pgbouncer keeps the server connection) and every concurrent index build
+                  # waits for it. Cancel this role's non-idle backends older than
+                  # MIGRATE_CANCEL_OLDER_THAN_S, terminate survivors after MIGRATE_CANCEL_GRACE_S.
+                  # Opt out: MIGRATE_SKIP_ORPHAN_CANCEL=true.
+                  if [ "${MIGRATE_SKIP_ORPHAN_CANCEL:-false}" != "true" ]; then
+                    python -c "import asyncio, os; from shared.database import engine; from shared.migration_guard import cancel_stale_app_backends as c
+              async def main():
+                  async with engine.connect() as conn:
+                      await c(conn, int(os.getenv('MIGRATE_CANCEL_OLDER_THAN_S', '60')), int(os.getenv('MIGRATE_CANCEL_GRACE_S', '10')))
+                  await engine.dispose()
+              asyncio.run(main())"
+                  fi
                   # A re-run past 0017 skips phase 1 (alembic refuses a backwards "upgrade").
                   if [ "${CUR##*_}" -lt 17 ]; then
                     alembic upgrade 0017
