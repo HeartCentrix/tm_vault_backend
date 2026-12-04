@@ -22473,7 +22473,9 @@ class BackupWorker:
 
                 if file_source_conflicts(f, descriptor, drive_id=drive_id):
                     if not refetch:
-                        raise EnumerationFailed("OneDrive source version changed before download")
+                        # The listed version moved before download: re-read this file's metadata like a
+                        # mid-download change, instead of failing every file of the drive or shard.
+                        return _REFETCH
                     # Fresh metadata shows the file really changed mid-run: this file
                     # fails (queued for rescue), the drive settles PARTIAL.
                     state["failed_count"] += 1

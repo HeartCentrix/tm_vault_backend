@@ -51,6 +51,10 @@ async def test_nonpartition_required_content_failure_survives_aggregation_and_si
         install_metadata(env, source)
         if failure == "before_url":
             source["bad"]["eTag"] = "version-2"
+
+            async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
+                return f"https://download.invalid/{file_id}?fresh", 1024, "", dict(source[file_id])
+            env.graph.get_download_url = get_download_url
         else:
             async def stream(**kwargs):
                 if kwargs["metadata"]["source_item_id"] == "bad":
@@ -66,7 +70,10 @@ async def test_nonpartition_required_content_failure_survives_aggregation_and_si
 
     # One file failing while the rest are durable is a PARTIAL restore point, not a failed
     # drive (Azure 32-user rehearsal: 799/800 files stored, snapshot FAILED).
-    partial = landed and failure == "stream_failure"
+    # A file whose version moved before download is re-fetched and, still changed, fails alone: the other
+    # file is durable, so the drive is PARTIAL too (final rehearsal b8f4b55: one moved file failed a shard
+    # of 749 outright). The moved file is never stored and the delta link never advances.
+    partial = (landed and failure == "stream_failure") or failure == "before_url"
     event.listen(store.engine.sync_engine, "before_cursor_execute", reject_link)
     try:
         if partial:

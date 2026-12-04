@@ -47,7 +47,9 @@ async def test_same_size_source_mutation_cannot_publish_download_receipt(store, 
         return {"success": True, "content_sha256": "new-version-digest"}
 
     env.worker._stream_graph_to_backend = stream
-    with pytest.raises(bw.EnumerationFailed, match="source.*changed"):
+    # One file, and it failed: the drive still fails (before_url now re-fetches first, so it fails as the
+    # drive's only required file); either way no receipt is published for the moved version.
+    with pytest.raises(bw.EnumerationFailed, match="source.*changed|required file content"):
         await env.run()
     assert bool(streamed) == (when == "during_stream")
     async with store.factory() as session:
@@ -153,3 +155,32 @@ async def test_required_file_failure_cannot_be_certified_by_retry_enqueue(store,
     async with store.factory() as session:
         row = await session.scalar(select(models.SnapshotItem).where(models.SnapshotItem.snapshot_id == env.scope.snapshot_id))
         assert row.blob_path is None
+
+
+async def test_one_file_changed_before_download_fails_only_that_file(store, bw, monkeypatch):
+    """Final rehearsal b8f4b55: one file whose version moved between listing and download raised
+    EnumerationFailed on its first attempt, so its whole shard failed outright (0 of 749 files stored).
+    Like a mid-download change (0929f59), it now re-fetches fresh metadata; a file that really changed is
+    queued for rescue and only that file fails. No download receipt is published for it."""
+    from test_onedrive_resume_postgres import file_item as item
+    env = await setup_worker(store, bw, monkeypatch, [item("file-1"), item("file-2")])
+    source = {"file-1": deepcopy(item("file-1")), "file-2": deepcopy(item("file-2"))}
+    source["file-2"]["eTag"] = "version-2"
+    install_metadata(env, source)
+
+    async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
+        return f"https://download.invalid/{file_id}?fresh", 1024, "", deepcopy(source[file_id])
+
+    async def stream(**kwargs):
+        return {"success": True, "content_sha256": "d"}
+
+    env.graph.get_download_url = get_download_url
+    env.worker._stream_graph_to_backend = stream
+    with pytest.raises(bw.OneDriveFilesPartlyFailed) as failed:
+        await env.run()
+    assert (failed.value.failed, failed.value.total, failed.value.uploaded) == (1, 2, 1)
+    async with store.factory() as session:
+        rows = {r.external_id: r for r in await session.scalars(select(models.SnapshotItem).where(
+            models.SnapshotItem.snapshot_id == env.scope.snapshot_id))}
+    assert rows["file-1"].blob_path and not rows["file-2"].blob_path
+    assert "onedrive_download_source" not in rows["file-2"].extra_data
