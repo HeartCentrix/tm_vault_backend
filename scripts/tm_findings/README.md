@@ -111,6 +111,7 @@ moving to the catalogue no longer get that lock.
 | `MAIL_REBASELINE_HOUR_UTC` | `2` (new) | The quiet hour (UTC) the re-baseline runs start in. A value that is not 0-23 logs a warning and uses 2. |
 | `MAIL_REBASELINE_RETRY_DAYS` | `7` (new) | See `MAIL_REBASELINE_PER_NIGHT`. |
 | `MAIL_REBASELINE_MAX_ATTEMPTS` | `2` (new) | A mailbox still unmarked after this many re-baselines (it never finishes a full read) is left on the old read for good. |
+| `GRAPH_GLOBAL_RPS` / `GRAPH_GLOBAL_BURST` | unset = `max(200, apps x 90)` / `max(400, 2 x rate)` (was a fixed `200` / `400`) | The one fleet-wide Graph bucket (all apps, all workloads) now grows with the number of configured apps (`APP_n_CLIENT_ID`), because Microsoft's limits are per app: 90 rps per app = 60 (the per-app pace for mail, OneDrive and other work) + 30 (chat at full speed). 1 app stays at 200 / 400; 30 apps get 2,700 / 5,400. A set value still wins. Remove any old override below `apps x 90` (e.g. `200`), or chat across 30 apps is capped by it. |
 | Chat users with legal hold, immutability or a customer key | catalogue writer | These users now use the catalogue writer like everyone else. Their first backup on this build is one full chat capture. The legacy writer is used only if `CHAT_CATALOGUE_WRITER_ENABLED=false` (emergency switch), and only for users never moved to the catalogue. |
 
 ## Data change in this release

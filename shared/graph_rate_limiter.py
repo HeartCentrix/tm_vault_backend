@@ -19,6 +19,7 @@ from shared.provider_read import ProviderReadError
 logger = logging.getLogger(__name__)
 
 _COORDINATOR_ATTEMPTS = 3
+_PER_APP_GLOBAL_RPS = 90  # 60 per-app pace (mail/other) + 30 chat; see GraphRateLimiter.__init__
 
 
 def _validate_cost(cost, capacity):
@@ -143,8 +144,15 @@ class GraphRateLimiter:
 
     def __init__(self) -> None:
         self._enabled = (os.environ.get("GRAPH_RATE_LIMITER_ENABLED", "true").lower() == "true")
-        rate = float(os.environ.get("GRAPH_GLOBAL_RPS", "200"))
-        burst = float(os.environ.get("GRAPH_GLOBAL_BURST", "400"))
+        # Graph limits are per app, so the one fleet-wide bucket must scale with
+        # the app count or it binds below N apps' capacity. Per app: 60 rps
+        # (GRAPH_APP_PACE_REQS_PER_SEC default, the mail/OneDrive/other ceiling)
+        # + 30 rps chat (Teams routes pace on their own per-app buckets; chat at
+        # full speed takes ~30 rps of this one). Explicit env always wins.
+        from shared.config import settings
+        apps = len(settings.GRAPH_APPS)
+        rate = float(os.environ.get("GRAPH_GLOBAL_RPS") or max(200, apps * _PER_APP_GLOBAL_RPS))
+        burst = float(os.environ.get("GRAPH_GLOBAL_BURST") or max(400, 2 * rate))
         self._local = _LocalTokenBucket(rate=rate, capacity=burst)
         self._bucket = self._local  # may be replaced by Redis bucket in ``maybe_init_redis``
         self._rate = rate
