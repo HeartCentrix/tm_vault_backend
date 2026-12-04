@@ -79,3 +79,28 @@ async def test_replica_failure_is_not_replayed_on_primary(ds, monkeypatch):
     with pytest.raises(OSError, match='replica unavailable'):
         await ds._protected_prewarm_pass()
     assert len(calls) == 1
+
+
+async def test_lock_timeout_pass_logs_one_warning_and_loop_continues(ds, monkeypatch, caplog):
+    import logging
+    from asyncpg.exceptions import LockNotAvailableError
+    from sqlalchemy.exc import DBAPIError
+    calls = []
+    async def prewarm():
+        calls.append(1)
+        if len(calls) == 1:
+            raise DBAPIError('UPDATE protected_size_control', {}, LockNotAvailableError('canceling statement due to lock timeout'))
+        if len(calls) == 2:
+            raise LockNotAvailableError('canceling statement due to lock timeout')
+        raise asyncio.CancelledError
+    async def no_sleep(_):
+        return None
+    monkeypatch.setattr(ds, '_protected_prewarm_pass', prewarm)
+    monkeypatch.setattr(ds.asyncio, 'sleep', no_sleep)
+    caplog.set_level(logging.WARNING)
+    with pytest.raises(asyncio.CancelledError):
+        await ds._protected_prewarm_loop()
+    assert len(calls) == 3
+    records = [r for r in caplog.records if 'protected-size' in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.WARNING, logging.WARNING]
+    assert all(r.exc_info is None for r in records)

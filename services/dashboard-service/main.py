@@ -798,6 +798,15 @@ async def _protected_prewarm_pass() -> dict:
     )
 
 
+def _is_lock_timeout(exc) -> bool:
+    # asyncpg LockNotAvailableError, bare or wrapped by SQLAlchemy DBAPIError (.orig / __cause__).
+    while exc is not None:
+        if (getattr(exc, 'sqlstate', None) or getattr(exc, 'pgcode', None)) == '55P03':
+            return True
+        exc = getattr(exc, 'orig', None) or exc.__cause__
+    return False
+
+
 async def _protected_prewarm_loop():
     await asyncio.sleep(random.uniform(.1, 1))
     failures = 0
@@ -810,9 +819,13 @@ async def _protected_prewarm_loop():
             await asyncio.sleep(_REFRESH_IDLE_S if idle else .05)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             failures += 1
-            log.exception('[protected-size] background refresh failed; published totals remain available')
+            if _is_lock_timeout(exc):
+                # Expected contention with backup writers; any lease left behind expires (lease_until).
+                log.warning('[protected-size] background refresh skipped: lock timeout (55P03); retrying next pass')
+            else:
+                log.exception('[protected-size] background refresh failed; published totals remain available')
             await asyncio.sleep(min(30, 2 ** min(failures, 5)))
 
 
