@@ -1180,3 +1180,87 @@ async def test_throttled_chat_page_still_backs_off_with_the_fleet_bucket(source_
         monkeypatch.setattr(source, "_pause", pause)
         assert [page async for page in source.iter_message_pages("chat")] == [[]]
     assert pauses == [(429, "7")] and calls == 2
+
+
+# Azure rehearsal 2026-12-04: a 401 InvalidAuthenticationToken on users/{id}/chats was retried
+# back-to-back; every retry hit the same rejection window, the list failed and the snapshot went
+# PARTIAL with 0 planned chats. Hosted content treated the same 401 as permanent.
+_EXPIRED = {"error": {"code": "InvalidAuthenticationToken", "message": "Access token has expired or is not yet valid."}}
+from shared.chat_capture_graph import ChatGraphError  # noqa: E402
+
+
+@pytest.fixture
+def token_waits(monkeypatch):
+    waits = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds, *args, **kwargs):
+        waits.append(seconds)
+        await real_sleep(0)
+    monkeypatch.setattr("shared.chat_capture_graph.asyncio.sleep", sleep)
+    return waits
+
+
+def _graph_401(requests):
+    return [r for r in requests if r.url.host == "graph.microsoft.com"]
+
+
+def _mints(requests):
+    return sum(r.url.host == "login.microsoftonline.com" for r in requests)
+
+
+async def test_expired_token_on_chat_list_remints_and_waits_out_the_window(source_factory, token_waits):
+    make, requests, *_ = source_factory
+    answers = iter([httpx.Response(401, json=_EXPIRED), httpx.Response(401, json=_EXPIRED)])
+
+    def handler(request):
+        return next(answers, None) or httpx.Response(200, json={"value": [{"id": "c1"}]})
+
+    async with make(handler) as source:
+        assert [chat["id"] async for chat in source.iter_chats()] == ["c1"]
+    assert len(_graph_401(requests)) == 3 and _mints(requests) == 3
+    assert sum(token_waits) >= 5  # retries leave the rejection window, not hammer it
+
+
+async def test_expired_token_on_chat_list_is_bounded(source_factory, token_waits):
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(401, json=_EXPIRED)) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            _ = [chat async for chat in source.iter_chats()]
+    assert caught.value.status_code == 401 and len(_graph_401(requests)) == 3
+
+
+async def test_other_401_on_chat_list_is_permanent(source_factory, token_waits):
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(401, json={"error": {"code": "Unauthorized"}})) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            _ = [chat async for chat in source.iter_chats()]
+    assert caught.value.status_code == 401 and len(_graph_401(requests)) == 1
+
+
+async def test_expired_token_on_hosted_content_remints_and_retries(source_factory, token_waits):
+    make, requests, *_ = source_factory
+    answers = iter([httpx.Response(401, json=_EXPIRED)])
+
+    def handler(request):
+        return next(answers, None) or httpx.Response(200, content=b"image")
+
+    async with make(handler) as source:
+        async with source.open_hosted("chat", "message", "image") as (body, _, _):
+            assert b"".join([chunk async for chunk in body]) == b"image"
+    assert len(_graph_401(requests)) == 2 and _mints(requests) == 2 and token_waits
+
+
+async def test_expired_token_on_hosted_content_is_bounded_and_other_401_permanent(source_factory, token_waits):
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(401, json=_EXPIRED)) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            async with source.open_hosted("chat", "message", "image"):
+                pass
+    assert caught.value.status_code == 401 and len(_graph_401(requests)) == 3
+    requests.clear()
+    async with make(lambda request: httpx.Response(401, json={"error": {"code": "Unauthorized"}})) as source:
+        with pytest.raises(ChatGraphError):
+            async with source.open_hosted("chat", "message", "image"):
+                pass
+    assert len(_graph_401(requests)) == 1

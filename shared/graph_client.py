@@ -118,6 +118,11 @@ def _is_expired_token(resp: httpx.Response) -> bool:
         return False
 
 
+# Between expired-token re-mints. Graph keeps rejecting for a few seconds (rehearsal sim:
+# a 5 s window); back-to-back retries all landed in it. 2 retries span > 5 s.
+EXPIRED_TOKEN_RETRY_WAIT_S = 3.0
+
+
 def _parse_retry_after(resp: httpx.Response, default: float = 30.0, cap: float = 120.0) -> float:
     """Parse Retry-After (seconds or HTTP-date) from a 429/503 response.
 
@@ -4717,6 +4722,7 @@ class GraphClient:
                         auth_retries += 1
                         attempt -= 1
                         self._access_token = None  # bypass the cache: force a fresh mint
+                        await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         token = await self._get_token()
                         continue
                     resp.raise_for_status()

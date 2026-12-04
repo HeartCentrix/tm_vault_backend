@@ -16,7 +16,7 @@ EXPIRED = {'error': {'code': 'InvalidAuthenticationToken',
 
 
 def _client(monkeypatch, responses):
-    seen, minted = [], []
+    seen, minted, waits = [], [], []
 
     def handler(request):
         seen.append(request.headers['Authorization'])
@@ -31,14 +31,15 @@ def _client(monkeypatch, responses):
             g._access_token = minted[-1]
         return g._access_token
 
-    async def no_sleep(_):
-        return None
+    async def no_sleep(seconds):
+        waits.append(seconds)
 
     async def shared():
         return http
     monkeypatch.setattr(g, '_get_token', token)
     monkeypatch.setattr(g, '_get_shared_http', shared)
     monkeypatch.setattr('shared.graph_client.asyncio.sleep', no_sleep)
+    g.waits = waits
     return g, seen
 
 
@@ -56,6 +57,8 @@ async def test_expired_token_401_retry_is_bounded(monkeypatch):
     with pytest.raises(httpx.HTTPStatusError):
         await g.get_message_mime_source('u', 'm')
     assert len(seen) == 3
+    # Rehearsal: two back-to-back re-mints all landed in one rejection window (3 x 401).
+    assert sum(g.waits) >= 5
 
 
 @pytest.mark.asyncio
