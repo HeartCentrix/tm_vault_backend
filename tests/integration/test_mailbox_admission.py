@@ -217,3 +217,142 @@ async def test_redis_down_falls_back_to_in_process_mailbox_slot(redis_client, mo
             pass
     finally:
         await down.aclose()
+
+
+def count_polls(admission):
+    polls = [0]
+    script = admission._grant_script
+
+    async def counted(**kwargs):
+        polls[0] += 1
+        return await script(**kwargs)
+    admission._grant_script = counted
+    return polls
+
+
+async def test_unrelated_mailbox_waiters_are_granted_in_one_round(redis_client):
+    # A2 run: one fleet-wide fair queue granted one waiter per poll round (~110 -> ~7 req/s).
+    from uuid import uuid4
+    import time
+    admission = ScopedProviderAdmission(redis_client, limits=AdmissionLimits(resource_concurrency=1),
+                                        namespace=uuid4().hex)
+    polls = count_polls(admission)
+    n = 40
+    mailboxes = [ctx(f'/users/U{i}/messages') for i in range(n)]
+    release, held, granted = asyncio.Event(), asyncio.Semaphore(0), []
+
+    async def hold(context):
+        async with admission.admit(context, wait_budget=0):
+            held.release()
+            await release.wait()
+
+    async def wait(context):
+        async with admission.admit(context, wait_budget=30):
+            granted.append(time.monotonic())
+
+    holders = [asyncio.create_task(hold(c)) for c in mailboxes]
+    for _ in holders:
+        await held.acquire()
+    waiters = [asyncio.create_task(wait(c)) for c in mailboxes]
+    try:
+        async with asyncio.timeout(5):
+            while polls[0] < 2 * n:
+                await asyncio.sleep(.005)
+        assert not granted
+        before, started = polls[0], time.monotonic()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*waiters), 15)
+        assert max(granted) - started < .5, 'unrelated mailboxes were granted one per poll round'
+        assert polls[0] - before <= 3 * n
+    finally:
+        release.set()
+        for task in waiters:
+            task.cancel()
+        await asyncio.gather(*holders, *waiters, return_exceptions=True)
+
+
+async def test_hot_mailbox_backlog_never_delays_unrelated_scopes(redis_client):
+    # A fleet-wide pending cap (512) once told every caller, mailbox or not, to wait.
+    from uuid import uuid4
+    admission = ScopedProviderAdmission(redis_client, limits=AdmissionLimits(lease_seconds=5),
+                                        namespace=uuid4().hex)
+    polls = count_polls(admission)
+    hot = ctx('/users/HOT/messages')
+    release, held = asyncio.Event(), asyncio.Semaphore(0)
+
+    async def hold():
+        async with admission.admit(hot, wait_budget=0):
+            held.release()
+            await release.wait()
+
+    async def wait():
+        async with admission.admit(hot, wait_budget=30):
+            pass
+
+    holders = [asyncio.create_task(hold()) for _ in range(4)]
+    for _ in holders:
+        await held.acquire()
+    waiters = [asyncio.create_task(wait()) for _ in range(520)]
+    try:
+        async with asyncio.timeout(20):
+            while polls[0] < 524:
+                await asyncio.sleep(.01)
+        for path in ['/users/OTHER/messages', '/drives/D1/items/i/content', '/chats/C1/messages']:
+            async with admission.admit(ctx(path), wait_budget=0):
+                pass
+    finally:
+        release.set()
+        for task in waiters:
+            task.cancel()
+        await asyncio.gather(*holders, *waiters, return_exceptions=True)
+
+
+async def test_mail_attachment_fan_out_never_exceeds_mailbox_cap(redis_client, monkeypatch):
+    # B run: 89k 429s when one message's attachments outran Exchange's 4 per (app, mailbox).
+    import time
+    from uuid import uuid4
+    import httpx
+    from shared.graph_client import GraphClient
+    from shared.graph_rate_limiter import graph_rate_limiter
+    monkeypatch.setenv('PROVIDER_SCOPED_ADMISSION_ENABLED', 'true')
+    monkeypatch.setenv('GRAPH_MAILBOX_CONCURRENCY', '64')  # replicas: the in-process slot cannot see each other
+    monkeypatch.setattr(graph_rate_limiter, '_enabled', False)
+    monkeypatch.setattr(graph_rate_limiter, '_scoped',
+                        ScopedProviderAdmission(redis_client, namespace=uuid4().hex), raising=False)
+    active = peak = throttled = 0
+
+    async def handler(request):
+        nonlocal active, peak, throttled
+        active += 1
+        peak = max(peak, active)
+        try:
+            if active > 4:
+                throttled += 1
+                return httpx.Response(429, headers={'Retry-After': '2'},
+                                      json={'error': {'code': 'ApplicationThrottled'}})
+            await asyncio.sleep(.02)
+            if request.url.path.endswith('/$value'):
+                return httpx.Response(200, content=b'bytes')
+            return httpx.Response(200, json={'value': [{'id': 'a1'}]})
+        finally:
+            active -= 1
+
+    clients = [GraphClient('app', 'secret', 'tenant') for _ in range(2)]
+    for gc in clients:
+        gc._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        async def token():
+            return 'token'
+        monkeypatch.setattr(gc, '_get_token', token)
+    started = time.monotonic()
+    try:
+        results = await asyncio.wait_for(asyncio.gather(*(
+            [gc.list_message_attachments('U1', f'm{i}') for gc in clients for i in range(10)] +
+            [gc.get_message_attachment_content('u1', f'm{i}', f'a{j}')
+             for gc in clients for i in range(10) for j in range(2)])), 30)
+    finally:
+        for gc in clients:
+            await gc.aclose()
+    assert (peak, throttled) == (4, 0)
+    assert results[-1] == b'bytes'
+    assert time.monotonic() - started < 5, 'slot waits turned into retry backoff'

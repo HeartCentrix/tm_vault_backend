@@ -74,3 +74,11 @@ async def test_cancelled_wait_does_not_spend_future_capacity(redis_client):
     started = time.monotonic()
     await bucket.acquire()
     assert time.monotonic() - started < .08
+
+
+async def queued(redis, admission, kind='pending'):
+    """Waiters across every per-scope provider fair queue."""
+    total = 0
+    async for key in redis.scan_iter(admission.prefix + 'fair:*:' + kind):
+        total += await (redis.hlen(key) if kind == 'pending' else redis.zcard(key))
+    return total

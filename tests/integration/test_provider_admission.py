@@ -5,7 +5,7 @@ import importlib
 import time
 
 import pytest
-from test_graph_admission_redis import redis_client
+from test_graph_admission_redis import queued, redis_client
 
 pytestmark = pytest.mark.integration
 
@@ -223,14 +223,14 @@ async def test_ineligible_waiter_does_not_block_other_workloads_and_cancel_clean
     task=asyncio.create_task(wait_mail())
     try:
         async with asyncio.timeout(1):
-            while not await redis_client.hlen(admission.prefix+'fair:pending'):
+            while not await queued(redis_client, admission):
                 await asyncio.sleep(.001)
         async with admission.admit(scope(module,workload='teams'),wait_budget=0): pass
     finally:
         task.cancel()
         await asyncio.gather(task,return_exceptions=True)
-    assert await redis_client.hlen(admission.prefix+'fair:pending')==0
-    assert await redis_client.zcard(admission.prefix+'fair:expiry')==0
+    assert await queued(redis_client, admission)==0
+    assert await queued(redis_client, admission, 'expiry')==0
 
 
 async def test_expired_waiter_is_removed_without_starving_live_requests(redis_client):
@@ -238,10 +238,13 @@ async def test_expired_waiter_is_removed_without_starving_live_requests(redis_cl
     from uuid import uuid4
     module=importlib.import_module('shared.provider_admission')
     admission=module.ScopedProviderAdmission(redis_client,namespace=uuid4().hex)
-    await redis_client.hset(admission.prefix+'fair:pending','dead',json.dumps({'invalid':'expired'}))
-    await redis_client.zadd(admission.prefix+'fair:expiry',{'dead':0})
-    async with admission.admit(scope(module),wait_budget=0): pass
-    assert await redis_client.hlen(admission.prefix+'fair:pending')==0
+    mail=module.ProviderRequestContext('tenant','app','exchange',resource='mailbox:u1')
+    _, slots, _ = admission._keys(mail)
+    queue=admission.prefix+'fair:'+module._hash(*slots)+':'
+    await redis_client.hset(queue+'pending','dead',json.dumps({'invalid':'expired'}))
+    await redis_client.zadd(queue+'expiry',{'dead':0})
+    async with admission.admit(mail,wait_budget=0): pass
+    assert await queued(redis_client, admission)==0
 
 
 async def test_queued_sibling_withdraws_before_waiting_for_drain_receipt(redis_client):
@@ -270,7 +273,7 @@ async def test_queued_sibling_withdraws_before_waiting_for_drain_receipt(redis_c
                 older=asyncio.create_task(request(5))
                 tasks.append(older)
                 async with asyncio.timeout(1):
-                    while await redis_client.hlen(limiter.prefix+'fair:pending') != 1:
+                    while await queued(redis_client, limiter) != 1:
                         await asyncio.sleep(.001)
                 newer=asyncio.create_task(request(0))
                 tasks.append(newer)
@@ -280,7 +283,7 @@ async def test_queued_sibling_withdraws_before_waiting_for_drain_receipt(redis_c
         await asyncio.wait_for(proof_done.wait(),1)
         outcomes = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True),1)
         assert all(isinstance(outcome, runtime.ProviderTurnDeferred) for outcome in outcomes)
-        assert await redis_client.hlen(limiter.prefix+'fair:pending') == 0
+        assert await queued(redis_client, limiter) == 0
     finally:
         if marker is not None: runtime._EXECUTION.reset(marker)
         for task in tasks:

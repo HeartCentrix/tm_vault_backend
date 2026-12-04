@@ -5,7 +5,7 @@ import time
 from uuid import uuid4
 
 import pytest
-from test_graph_admission_redis import redis_client
+from test_graph_admission_redis import queued, redis_client
 
 from shared.provider_admission import (
     AdmissionLimits, ProviderDeferred, ProviderRequestContext, ScopedProviderAdmission,
@@ -80,7 +80,7 @@ async def test_rate_waiter_holds_no_network_slot_or_future_capacity(redis_client
     task = asyncio.create_task(waiting_request())
     try:
         async with asyncio.timeout(.5):
-            while not await redis_client.hlen(admission.prefix + 'fair:pending'):
+            while not await queued(redis_client, admission):
                 await asyncio.sleep(.001)
         assert not entered.is_set()
         _, slots, _ = admission._keys(context)
@@ -92,8 +92,8 @@ async def test_rate_waiter_holds_no_network_slot_or_future_capacity(redis_client
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert not entered.is_set()
-    assert await redis_client.hlen(admission.prefix + 'fair:pending') == 0
-    assert await redis_client.zcard(admission.prefix + 'fair:expiry') == 0
+    assert await queued(redis_client, admission) == 0
+    assert await queued(redis_client, admission, 'expiry') == 0
     # A cancelled waiter must leave the next refill available for a fresh request.
     async with admission.admit(context, wait_budget=1.1):
         pass
@@ -107,7 +107,7 @@ async def test_impossible_paced_request_fails_before_queueing(redis_client, dupl
         async with asyncio.timeout(.2):
             async with admission.admit_many(requirements, wait_budget=30):
                 pytest.fail('impossible paced cost was accepted')
-    assert await redis_client.hlen(admission.prefix + 'fair:pending') == 0
+    assert await queued(redis_client, admission) == 0
 
 
 async def test_generic_chat_batch_preserves_existing_cost_and_burst(redis_client):
@@ -242,7 +242,7 @@ async def test_strict_sources_share_network_pacing_across_pages_and_hosted_conte
             try:
                 await asyncio.wait_for(first_send.wait(), 1)
                 async with asyncio.timeout(.8):
-                    while await redis_client.hlen(admission.prefix + 'fair:pending') != 2:
+                    while await queued(redis_client, admission) != 2:
                         await asyncio.sleep(.001)
                 assert len(sent) == 1
                 assert await redis_client.zcard(admission.prefix + 'active') == 0
@@ -259,7 +259,7 @@ async def test_strict_sources_share_network_pacing_across_pages_and_hosted_conte
         '/v1.0/chats/A/messages/message/hostedContents',
         '/v1.0/chats/A/messages/message/hostedContents/hosted/$value'}
     assert await redis_client.zcard(admission.prefix + 'active') == 0
-    assert await redis_client.hlen(admission.prefix + 'fair:pending') == 0
+    assert await queued(redis_client, admission) == 0
 
 
 async def test_fleet_chat_bucket_caps_rate_across_processes(redis_client):

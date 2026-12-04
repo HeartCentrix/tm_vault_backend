@@ -55,6 +55,26 @@ def test_429_still_feeds_aimd():
     assert m.apps[0].bucket._rate == 5.0
 
 
+def test_mailbox_429s_never_throttle_the_app():
+    """B run: 89k exchange_concurrency 429s (per app+mailbox) halved the whole app
+    to the 0.25/s floor, slowing every mailbox, archive and delta on that worker."""
+    m = _mgr()
+    for i in range(60):
+        m.mark_throttled("c0", 2, status_code=429,
+                         resource=f"https://graph.microsoft.com/v1.0/users/u{i % 12}/messages/m{i}/attachments/a/$value")
+    app = m.apps[0]
+    assert app.bucket._rate == 10.0
+    assert not app.is_throttled
+
+
+def test_non_mailbox_429_across_resources_still_feeds_aimd():
+    m = _mgr()
+    for u in ("u1", "u2", "u3"):
+        m.mark_throttled("c0", 1, status_code=429,
+                         resource=f"https://graph.microsoft.com/v1.0/users/{u}/chats")
+    assert m.apps[0].bucket._rate == 5.0
+
+
 def test_pinned_client_rate_recovers_on_success_without_get_next_app():
     m = _mgr()
     for _ in range(3):
