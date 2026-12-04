@@ -1439,8 +1439,9 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
     # Gate 0: Tier-2 discovery commits a user's mail/OneDrive/... children
     # before its (slow, paged) chat listing ends, so "has children" no longer
     # means "discovery done". Any WAITING_DISCOVERY user may still add a chat
-    # child — wait (the watchdog flips stuck rows at deadline_at).
-    if (await session.execute(text("""
+    # child — wait (the watchdog flips stuck rows at deadline_at). Only
+    # ENTRA_USERs get pending rows.
+    if entra_ids and (await session.execute(text("""
         SELECT 1 FROM batch_pending_users
          WHERE batch_id = cast(:bid AS uuid) AND state = 'WAITING_DISCOVERY'
          LIMIT 1
