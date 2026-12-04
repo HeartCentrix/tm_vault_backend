@@ -179,6 +179,37 @@ async def test_reuse_probe_batch_never_exceeds_mailbox_concurrency(capture, monk
     assert probes == [2] * 5
 
 
+class SizedGraph(Graph):
+    def __init__(self, kind):
+        super().__init__([])
+        self.kind, self.sizes, self.ids = kind, [], set()
+
+    async def batch(self, requests):
+        if all(self.kind(r.url) for r in requests):
+            self.sizes.append(len(requests))
+            self.ids.update(r.id for r in requests)
+        return {r.id: response(r.id) for r in requests}
+
+
+async def test_internet_message_id_lookup_batch_never_exceeds_mailbox_concurrency(capture):
+    graph = SizedGraph(lambda url: url.endswith("?$select=internetMessageId"))
+    await run_capture(capture, graph, [f"m{i}" for i in range(10)])
+    assert graph.ids == {f"m{i}" for i in range(10)}
+    assert max(graph.sizes) <= 4
+
+
+async def test_attachment_listing_batch_never_exceeds_mailbox_concurrency(capture, monkeypatch):
+    monkeypatch.setenv("MAIL_ATTACHMENT_CROSS_MAILBOX_REUSE", "false")
+    graph = SizedGraph(lambda url: url.endswith("/attachments"))
+    assert await run_capture(capture, graph, [f"m{i}" for i in range(10)]) == ([], 0)
+    assert graph.ids == {f"m{i}" for i in range(10)} and graph.list_calls == []
+    assert max(graph.sizes) <= 4
+    monkeypatch.setenv("MAIL_BATCH_PER_MAILBOX", "2")
+    graph = SizedGraph(lambda url: url.endswith("/attachments"))
+    await run_capture(capture, graph, [f"m{i}" for i in range(10)])
+    assert graph.sizes == [2] * 5
+
+
 @pytest.mark.parametrize("body", [{}, {"value": {"not": "a collection"}}])
 async def test_malformed_batch_collection_is_not_cached_as_complete(capture, body):
     graph = Graph([{"m": BatchResponse("m", 200, {}, body)}], {"m": [attachment("full")]})
