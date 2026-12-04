@@ -119,7 +119,11 @@ moving to the catalogue no longer get that lock.
 | `TIER2_DISCOVERY_USER_CONCURRENCY` / `TIER2_DISCOVERY_MESSAGE_CHUNK_SIZE` | `4` / `25` | Users probed at once per discovery worker, and users per dispatch message. At 5,000 users: `10`-`20` users at once, with 2-4 discovery workers. |
 | `PROVIDER_TASK_JOIN_TIMEOUT_S` | `30` (new) | If one stuck Microsoft call ignores a stop, the backup turn waits at most this long, logs `provider_task_join_abandoned` naming the task, and the work resumes later. Late writes from the abandoned task are rejected. |
 | `MIGRATE_CANCEL_OLDER_THAN_S` / `MIGRATE_CANCEL_GRACE_S` / `MIGRATE_SKIP_ORPHAN_CANCEL` | `60` / `10` / unset (new, migrate Job) | Before migrating, the Job cancels the app's queries older than 60 s and terminates them after 10 s, so a forgotten long query cannot stall an index step (seen: 4 min on `0031`). Any app transaction older than 60 s at upgrade time is rolled back. Set `MIGRATE_SKIP_ORPHAN_CANCEL=true` to skip. See RUNBOOK.md. |
-| `PROVIDER_SCOPED_ADMISSION_ENABLED` | `false` — **keep it off** | Tested on 2026-12-04: with `true` Microsoft throttling dropped about 13x but mail backup throughput fell about 15x, because every request in the fleet goes through one shared admission queue that grants about one request at a time. Being redesigned; do not turn it on. |
+| `PROVIDER_SCOPED_ADMISSION_ENABLED` | `false` | Caps concurrent Graph calls per (app, mailbox) at `PROVIDER_RESOURCE_CONCURRENCY` (4, Exchange's limit), so mail attachment downloads stop drawing 429s. Its admission queue is now one queue per contended scope (before: one fleet-wide queue that made backups about 15x slower; fixed in this release, bench: same work 8.3 s off vs 5.2 s on with 0 429s). Leave it `false` until one rehearsal run on your side confirms it, then turn it on. |
+| Mailbox 429s | always on (new) | A 429 on one mailbox's route now backs off that mailbox only (it honours `Retry-After`). Before, three such 429s in 60 s halved the whole app's request rate to 0.25/s for every user and workload on that worker: the main cause of slow mail and of a silent archive stall. 429s that are not tied to one mailbox still slow the app as before. |
+| `PROVIDER_PACE_WAIT_S` | `60` (new) | Inside a backup turn, waiting for the app's request pacing is capped at this; then the turn pauses (`provider_pace_wait_deferred`) and resumes later, instead of waiting silently. `kill -USR1 <worker pid>` prints every task's stack, for diagnosing a stuck worker. |
+| `CHAT_ATTACHMENT_SKIP_DOWNLOAD_ENABLED` | `true` (new) | A chat attachment that is a OneDrive file whose exact version (eTag, size, quickXorHash) is in one of that drive's 3 newest backups is linked to the stored file without downloading it. Any doubt or lookup error downloads as before. `false` turns it off. |
+| Archive folders | always on (new) | A folder answering 500 is retried once, then counted as failed; 502/504 is retried over 3 turns, then counted as failed; the archive backup ends PARTIAL instead of stalling. Reads cut short by the backup's own pauses no longer use up the repair retry, and a transient error re-reading folder counts is retried before the folder is marked unresolved. |
 | Chat membership | always on (new) | A user who left a chat is backed up only up to their leave; if they are added back, from the history Teams shows them again. Older backups that already hold post-leave messages are unchanged. |
 | Chat attachments | always on (new) | An attachment already stored for the tenant (by another chat, or as a OneDrive file at the same version) is linked, not stored again. A linked file is deleted only when no backup of either kind, and no legal hold, still needs it. |
 | Chat export and restore ZIP | always on (new) | A chat with an attachment that was never captured (e.g. its sharing link was already dead) exports with an `<name>.UNAVAILABLE.txt` note in its place, and the job result counts `unavailable_attachment_count`. Before, the whole export was refused. An attachment that was captured but is now missing or damaged in storage still fails the export. |
@@ -129,20 +133,18 @@ moving to the catalogue no longer get that lock.
 
 - Do not add an expiry (lifecycle) rule to a bucket that holds OneDrive backups. Chat attachments now
   link to the same stored files; the backups decide when a shared file may be deleted.
-- Do not turn on `PROVIDER_SCOPED_ADMISSION_ENABLED` (see above).
+- Do not turn on `PROVIDER_SCOPED_ADMISSION_ENABLED` before one rehearsal run with it on (see above).
 
 ## Known limits in this release
 
-- A chat attachment is still downloaded from Teams even when the same file version is already backed
-  up from OneDrive (it is stored only once). Skipping that download needs a new index on
-  `snapshot_items`; planned for a later release.
+- The chat attachment download is skipped only when the OneDrive file was captured in one of that
+  drive's 3 newest backups (an old unchanged file is still downloaded once, then linked).
 - Backups taken before this release can hold chat messages from after a member left. They are kept as
   they are.
-- An archive folder that answers HTTP 500 on every read is retried once, then counted as failed and
-  the archive backup ends PARTIAL (before, it stalled the archive). 502/504 without `Retry-After` are
-  still treated as throttling and retried without a limit.
-- Archive folder reads cut short by the backup's fair time slices count as attempts, so a folder that
-  later fails can miss its one repair retry and the archive ends PARTIAL.
+- A persistent 503 without `Retry-After` on an archive folder is still retried as throttling without a
+  limit (not seen in tests).
+- Mail restore lists the mailbox's restore points once per restore (one index probe per point): about
+  0.2 s at 2,000 points. Flat rows, but not yet flat probes; a later release removes it.
 - A mailbox backed up before the upgrade gets the faster Recovery read only after its nightly full
   re-read (`MAIL_REBASELINE_PER_NIGHT`, 20 a night by default).
 
