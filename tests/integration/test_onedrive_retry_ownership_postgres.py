@@ -150,7 +150,8 @@ async def test_exhausted_retries_stop_saying_queued_for_retry(store, bw, monkeyp
                         attempts=3 if exhausted_by == "reaper" else 2, snapshot_status=models.SnapshotStatus.PARTIAL)
     async with store.factory.begin() as session:
         (await session.get(models.Snapshot, env.scope.snapshot_id)).extra_data = {
-            "degraded_reason": "1 of 800 OneDrive file(s) not captured (queued for retry)"}
+            "degraded_reason": "1 of 800 OneDrive file(s) not captured (queued for retry)",
+            "failure_reason": "1 of 800 OneDrive file(s) not captured (queued for retry)"}
         (await session.get(models.OneDriveFileRetry, env.retry_id)).updated_at = datetime.now(timezone.utc) - timedelta(minutes=10)
 
     async def fail(**kwargs):
@@ -161,6 +162,8 @@ async def test_exhausted_retries_stop_saying_queued_for_retry(store, bw, monkeyp
     row, _, snapshot = await state(store, env)
     assert row.status == "FAILED_PERMANENT"
     assert snapshot.extra_data["degraded_reason"] == "1 OneDrive file(s) could not be captured after retries"
+    # The run copies the reason into failure_reason too (rehearsal 065664a showed both); restate both.
+    assert snapshot.extra_data["failure_reason"] == "1 OneDrive file(s) could not be captured after retries"
 
 
 async def test_verified_receipt_skips_graph_and_does_not_promote_failed_snapshot(store, bw, monkeypatch):

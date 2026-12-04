@@ -9,12 +9,17 @@ class RetryOwnershipLost(RuntimeError):
 
 
 # The run stamped "N of M OneDrive file(s) not captured (queued for retry)"; once none of the snapshot's
-# rows is still queued and some were given up on, the reason says so (owner 2026-12-04).
+# rows is still queued and some were given up on, the reason says so (owner 2026-12-04). Finalize copies the
+# reason into failure_reason as well, so a failure_reason still saying "queued for retry" is restated too.
 _EXHAUSTED = text("""
     UPDATE snapshots s
-    SET extra_data = (coalesce(s.extra_data::jsonb, '{}'::jsonb) || jsonb_build_object('degraded_reason',
-        (SELECT count(*) FROM onedrive_file_retries q WHERE q.snapshot_id = s.id AND q.status = 'FAILED_PERMANENT')
-        || ' OneDrive file(s) could not be captured after retries'))::json
+    SET extra_data = (SELECT CASE WHEN e ->> 'failure_reason' LIKE '%(queued for retry)'
+                                  THEN e || jsonb_build_object('failure_reason', r) ELSE e END
+                      FROM (SELECT coalesce(s.extra_data::jsonb, '{}'::jsonb)
+                                   || jsonb_build_object('degraded_reason', r) AS e, r
+                            FROM (SELECT (SELECT count(*) FROM onedrive_file_retries q
+                                          WHERE q.snapshot_id = s.id AND q.status = 'FAILED_PERMANENT')
+                                         || ' OneDrive file(s) could not be captured after retries' AS r) m) x)::json
     WHERE s.id = ANY(:sids)
       AND s.extra_data::jsonb ->> 'degraded_reason' LIKE '%(queued for retry)'
       AND NOT EXISTS (SELECT 1 FROM onedrive_file_retries q
