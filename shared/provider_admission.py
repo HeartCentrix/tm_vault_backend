@@ -87,6 +87,9 @@ def _hash(*values):
 class ScopedProviderAdmission:
     # KEYS: rate/cooldown buckets, active slots, cancellation and fair queue state.
     # Waiting reserves no active slot or rate token. All keys share one Redis hash tag.
+    # The fair queue is per contended scope (its slot set and paced chat bucket), so
+    # fairness orders only contenders for the same slots; an unqueued request (no slot,
+    # no pacing) is granted as soon as its buckets allow.
     _GRANT = """
     local clock=redis.call('TIME')
     local now=tonumber(clock[1])+tonumber(clock[2])/1000000
@@ -98,31 +101,35 @@ class ScopedProviderAdmission:
     local pending=KEYS[#KEYS-3]
     local expiry=KEYS[#KEYS-2]
     local clock_key=KEYS[#KEYS-1]
+    local queued=ARGV[8]=='1'
     local signals=redis.call('XREVRANGE',KEYS[#KEYS],'+','-','COUNT',1)
     local signal=#signals>0 and signals[1][1] or '0-0'
     redis.call('ZREMRANGEBYSCORE',cancelled,'-inf',now)
     if redis.call('ZSCORE',cancelled,token) then return {'-1','0',tostring(now),'cancelled','0',signal} end
-    for _,old in ipairs(redis.call('ZRANGEBYSCORE',expiry,'-inf',now)) do
-      redis.call('HDEL',pending,old)
-    end
-    redis.call('ZREMRANGEBYSCORE',expiry,'-inf',now)
-    local entry=redis.call('HGET',pending,token)
-    if entry then
-      entry=cjson.decode(entry)
-    else
-      if redis.call('HLEN',pending)>=512 then
-        return {'0','0.5',tostring(now),'concurrency','-1',signal}
+    local entry=nil
+    if queued then
+      for _,old in ipairs(redis.call('ZRANGEBYSCORE',expiry,'-inf',now)) do
+        redis.call('HDEL',pending,old)
       end
-      entry={group=ARGV[5],weight=tonumber(ARGV[6]),born=now,
-             seq=redis.call('HINCRBY',clock_key,'seq',1),buckets={},slots={}}
-      for i,b in ipairs(spec) do entry.buckets[i]={KEYS[i],b[1],b[2],b[3]} end
-      for i,limit in ipairs(slots) do entry.slots[i]={KEYS[#spec+i],limit} end
-      redis.call('HSET',pending,token,cjson.encode(entry))
+      redis.call('ZREMRANGEBYSCORE',expiry,'-inf',now)
+      entry=redis.call('HGET',pending,token)
+      if entry then
+        entry=cjson.decode(entry)
+      else
+        if redis.call('HLEN',pending)>=512 then
+          return {'0','0.5',tostring(now),'concurrency','-1',signal}
+        end
+        entry={group=ARGV[5],weight=tonumber(ARGV[6]),born=now,
+               seq=redis.call('HINCRBY',clock_key,'seq',1),buckets={},slots={}}
+        for i,b in ipairs(spec) do entry.buckets[i]={KEYS[i],b[1],b[2],b[3]} end
+        for i,limit in ipairs(slots) do entry.slots[i]={KEYS[#spec+i],limit} end
+        redis.call('HSET',pending,token,cjson.encode(entry))
+      end
+      redis.call('ZADD',expiry,now+30,token)
+      redis.call('EXPIRE',pending,60)
+      redis.call('EXPIRE',expiry,60)
+      redis.call('EXPIRE',clock_key,600)
     end
-    redis.call('ZADD',expiry,now+30,token)
-    redis.call('EXPIRE',pending,60)
-    redis.call('EXPIRE',expiry,60)
-    redis.call('EXPIRE',clock_key,600)
     local values={}
     local wait=0
     local reason='none'
@@ -150,6 +157,7 @@ class ScopedProviderAdmission:
       end
     end
     if wait>0 then return {'0',tostring(wait),tostring(now),reason,tostring(denied),signal} end
+    if queued then
     local function eligible(e)
       for _,b in ipairs(e.buckets) do
         local last=tonumber(redis.call('HGET',b[1],'last') or now)
@@ -183,6 +191,7 @@ class ScopedProviderAdmission:
     redis.call('SET',entry.group,score+tonumber(ARGV[7])/entry.weight,'EX',600)
     redis.call('HDEL',pending,token)
     redis.call('ZREM',expiry,token)
+    end
     for i,b in ipairs(spec) do redis.call('HSET',KEYS[i],'tokens',values[i]-b[3]) end
     for i,_ in ipairs(slots) do
       redis.call('ZADD',KEYS[#spec+i],now+lease,token)
@@ -309,8 +318,12 @@ class ScopedProviderAdmission:
         if not math.isfinite(wait_budget) or wait_budget < 0:
             raise ValueError('invalid provider wait budget')
         buckets, slots, limits = list(costs), list(slot_limits), list(slot_limits.values())
-        cancelled = self.prefix + 'cancelled'
-        pending, expiry, fair_clock, signals = (self.prefix + 'fair:' + key for key in ('pending', 'expiry', 'clock', 'signals'))
+        cancelled, fair_clock = self.prefix + 'cancelled', self.prefix + 'fair:clock'
+        # ponytail: one queue per slot set; requests whose slot sets only overlap (tenant/global
+        # caps, off by default) share those slots without cross-queue fairness.
+        contended = [*slots, *sorted(paced_buckets)]
+        queue = self.prefix + 'fair:' + _hash(*contended) + ':'
+        pending, expiry, signals = queue + 'pending', queue + 'expiry', queue + 'signals'
         from shared.provider_runtime import current_execution
         execution = current_execution()
         weight = getattr(execution.claim, 'weight', 1) if execution is not None else 1
@@ -358,7 +371,7 @@ class ScopedProviderAdmission:
                     polls += 1
                     granted, delay, clock, reason, denied, signal = await self._grant_script(keys=[*buckets, *slots, cancelled, pending, expiry, fair_clock, signals], args=[
                         json.dumps(bucket_specs),
-                        json.dumps(limits), token, self.limits.lease_seconds, group, weight, max(costs.values())])
+                        json.dumps(limits), token, self.limits.lease_seconds, group, weight, max(costs.values()), '1' if contended else '0'])
                 except Exception:
                     raise ProviderDeferred(context, 5, stage='coordinator_unavailable') from None
                 if int(granted) == -1:

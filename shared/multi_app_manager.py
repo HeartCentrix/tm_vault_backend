@@ -59,6 +59,20 @@ _RATE_RECOVERY_QUIET_S = float(__import__("os").getenv("GRAPH_APP_RATE_RECOVER_S
 _RATE_FLOOR = float(__import__("os").getenv("GRAPH_APP_RATE_FLOOR", "0.25"))
 
 
+def _mailbox_route(url: Optional[str]) -> bool:
+    """Exchange throttles per (app, mailbox): such a 429 never says the app is hot."""
+    from shared.provider_admission import is_mailbox
+    from shared.provider_http import request_context
+    try:
+        return bool(url) and is_mailbox(request_context(_ROUTE_OWNER, url))
+    except ValueError:
+        return False
+
+
+class _ROUTE_OWNER:
+    tenant_id = client_id = "route-only"
+
+
 def _resource_key(url: Optional[str]) -> Optional[str]:
     """'.../v1.0/users/<id>/contactFolders?..' -> 'users/<id>'."""
     if not url:
@@ -274,6 +288,11 @@ class MultiAppManager:
             if not app:
                 return
             now = time.time()
+            if status_code == 429 and _mailbox_route(resource):
+                # Concurrency/window 429 on one mailbox (ApplicationThrottled): the caller
+                # honors Retry-After for that mailbox; banning or halving the app would
+                # slow every other mailbox, archive and delta on it (B run: 0.25/s floor).
+                return
             if status_code != 429:
                 app._recent_5xx.append((now, _resource_key(resource)))
                 spread = {k for ts, k in app._recent_5xx if k and now - ts < _WINDOW_S}

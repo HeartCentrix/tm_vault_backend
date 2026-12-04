@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import event, select
 
 from test_chat_catalogue_postgres import store
-from test_graph_admission_redis import redis_client
+from test_graph_admission_redis import queued as queued_waiters, redis_client
 from test_provider_work_postgres import claim, enqueue
 from shared import models, provider_runtime as runtime, provider_work as work
 from shared.provider_admission import AdmissionLimits, ProviderRequestContext, ScopedProviderAdmission
@@ -115,7 +115,7 @@ async def test_cancelled_admission_waits_reuse_unspent_attempts(store, redis_cli
                         task = asyncio.create_task(client.get(URL))
                         try:
                             async with asyncio.timeout(2):
-                                while not await redis_client.hlen(limiter.prefix + 'fair:pending'):
+                                while not await queued_waiters(redis_client, limiter):
                                     await asyncio.sleep(.001)
                         finally:
                             task.cancel()
@@ -311,7 +311,7 @@ async def test_cancelled_allowance_refund_survives_concurrent_database_refill(st
                         queued = asyncio.create_task(client.get(URL))
                         tasks.append(queued)
                         async with asyncio.timeout(2):
-                            while not await redis_client.hlen(limiter.prefix + 'fair:pending'):
+                            while not await queued_waiters(redis_client, limiter):
                                 await asyncio.sleep(.001)
                         assert unit.remaining == 0
                         async with store.factory.begin() as blocker:
