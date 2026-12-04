@@ -9,6 +9,7 @@ from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator,
 from datetime import datetime, timedelta
 import hashlib
 import time
+import weakref
 from urllib.parse import urlsplit
 
 # SSRF guard (Check-17): every credential-attaching helper below re-issues
@@ -87,6 +88,23 @@ _TOKEN_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
 # Lifetime is process-scoped — clients are never evicted (12 × tenants
 # worth of sockets is bounded and tiny for a single-tenant deployment).
 _MULTI_APP_CLIENT_CACHE: Dict[Tuple[str, str], "GraphClient"] = {}
+
+# Exchange allows 4 concurrent requests per app+mailbox; the 5th is 429'd
+# (Azure 32-user rehearsal: 8 $value downloads per mailbox on one app kept
+# half of them throttled). Callers queue here instead of in Graph.
+# ponytail: in-process only; partitions of one mailbox on other replicas
+# with the same app can still collide (needs a redis semaphore if seen).
+_MAILBOX_SLOTS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _mailbox_slot(client_id: str, mailbox: str) -> asyncio.Semaphore:
+    per_loop = _MAILBOX_SLOTS.setdefault(asyncio.get_running_loop(), {})
+    key = (client_id, (mailbox or "").lower())
+    sem = per_loop.get(key)
+    if sem is None:
+        sem = per_loop[key] = asyncio.Semaphore(
+            max(1, int(os.getenv("GRAPH_MAILBOX_CONCURRENCY", "4"))))
+    return sem
 
 
 def _parse_retry_after(resp: httpx.Response, default: float = 30.0, cap: float = 120.0) -> float:
@@ -4545,8 +4563,10 @@ class GraphClient:
         (no $value blobs) — caller fetches binary content separately for
         fileAttachments. Empty list on 404 (message gone) or 403 (no access)."""
         url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}/attachments"
+        slot = _mailbox_slot(self.client_id, user_id)
         try:
-            result = await self._get(url, params={"$top": "100"})
+            async with slot:
+                result = await self._get(url, params={"$top": "100"})
         except httpx.HTTPStatusError as e:
             if e.response.status_code in (403, 404):
                 return []
@@ -4554,7 +4574,8 @@ class GraphClient:
         items = result.get("value", []) or []
         # Some tenants paginate even for /attachments — follow nextLink defensively.
         while "@odata.nextLink" in result:
-            result = await self._get(result["@odata.nextLink"])
+            async with slot:
+                result = await self._get(result["@odata.nextLink"])
             items.extend(result.get("value", []))
         return items
 
@@ -4563,7 +4584,7 @@ class GraphClient:
     ) -> bytes:
         """Download a fileAttachment's binary content via /$value."""
         url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}/attachments/{attachment_id}/$value"
-        return await self._get_bytes_retrying(url, "graph_message_attachment")
+        return await self._get_bytes_retrying(url, "graph_message_attachment", mailbox=user_id)
 
     async def get_message_mime_source(
         self, user_id: str, message_id: str
@@ -4592,23 +4613,37 @@ class GraphClient:
         that meant most enterprise inline logos/signatures vanished.
         """
         url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}/$value"
-        return await self._get_bytes_retrying(url, "graph_mime_single")
+        return await self._get_bytes_retrying(url, "graph_mime_single", mailbox=user_id)
 
-    async def _get_bytes_retrying(self, url: str, reason: str) -> bytes:
+    async def _get_bytes_retrying(self, url: str, reason: str, mailbox: Optional[str] = None) -> bytes:
         """Binary Graph GET with the retry contract documented on
-        get_message_mime_source (Retry-After on 429/503, bounded attempts)."""
+        get_message_mime_source. 429/503 keep honouring Retry-After until
+        GRAPH_THROTTLE_RETRY_BUDGET_S of waiting is spent (Exchange sends 2 s
+        for minutes under a mailbox storm; five attempts gave up after ~10 s);
+        other transients get 5 attempts. `mailbox` holds one of the app's
+        4 per-mailbox slots for the request only, never during a sleep."""
         from shared.graph_rate_limiter import graph_rate_limiter
         token = await self._get_token()
         max_attempts = 5
+        throttle_budget_s = float(os.getenv("GRAPH_THROTTLE_RETRY_BUDGET_S", "600"))
+        throttled_s = 0.0
         backoff_s = 2.0
         last_err: Optional[Exception] = None
-        for attempt in range(max_attempts):
+        attempt = -1
+        while attempt < max_attempts - 1:
+            attempt += 1
             try:
                 async with self._http_session() as client:
                     await graph_rate_limiter.acquire(reason=reason)
-                    resp = await client.get(
-                        url, headers={"Authorization": f"Bearer {token}"},
-                    )
+                    if mailbox:
+                        async with _mailbox_slot(self.client_id, mailbox):
+                            resp = await client.get(
+                                url, headers={"Authorization": f"Bearer {token}"},
+                            )
+                    else:
+                        resp = await client.get(
+                            url, headers={"Authorization": f"Bearer {token}"},
+                        )
                     if resp.status_code in (429, 503):
                         retry_after = _parse_retry_after(resp, default=30.0, cap=120.0)
                         try:
@@ -4618,7 +4653,9 @@ class GraphClient:
                             )
                         except Exception:
                             pass
-                        if attempt < max_attempts - 1:
+                        if throttled_s + retry_after <= throttle_budget_s:
+                            throttled_s += retry_after
+                            attempt -= 1  # throttle waits spend the time budget, not attempts
                             await asyncio.sleep(retry_after)
                             # Refresh token — it may have expired during sleep
                             # and a stale token would 401 the retry.
@@ -4640,8 +4677,8 @@ class GraphClient:
                 # Permanent 4xx — no retry, raise to caller for failure
                 # recording. 408 is treated transient (request timeout).
                 status = he.response.status_code if he.response is not None else 0
-                if status in (400, 401, 403, 404, 410, 423):
-                    raise
+                if status in (400, 401, 403, 404, 410, 423, 429, 503):
+                    raise  # 429/503 here = throttle budget spent
                 last_err = he
                 if attempt < max_attempts - 1:
                     await asyncio.sleep(backoff_s)
@@ -5420,7 +5457,7 @@ class GraphClient:
     ) -> bytes:
         """Download a calendar event fileAttachment's binary content via /$value."""
         url = f"{self.GRAPH_URL}/users/{user_id}/events/{event_id}/attachments/{attachment_id}/$value"
-        return await self._get_bytes_retrying(url, "graph_event_attachment")
+        return await self._get_bytes_retrying(url, "graph_event_attachment", mailbox=user_id)
 
     # ── File version endpoints ──────────────────────────────────────────────
     # OneDrive/SharePoint files retain a version history when versioning is

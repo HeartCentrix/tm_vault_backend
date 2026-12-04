@@ -302,3 +302,25 @@ async def test_mail_attachment_bytes_go_to_blob_storage_not_the_row(capture, mon
         assert item.content_size == len(content)
     assert by_id["m::mime::inline"].extra_data["content_id"] == "inline"
     assert size == sum(len(c) for c in expected.values())
+
+
+async def test_failed_content_download_is_repaired_before_the_mailbox_settles(capture):
+    """Azure 32-user rehearsal: 39k attachment rows stayed resolved=false and the mailbox settled
+    PARTIAL. The next incremental only carries those rows forward, so the run itself must retry."""
+    atts = [attachment("binary"), attachment("ok")]
+    del atts[0]["contentBytes"]
+    graph = Graph([{"m": response("m", atts)}])
+    calls = []
+
+    async def flaky(user_id, msg_id, att_id):
+        calls.append(att_id)
+        if len(calls) == 1:
+            raise RuntimeError("429 budget spent")
+        return b"abc"
+
+    graph.get_message_attachment_content = flaky
+    items, size = await run_capture(capture, graph, ["m"])
+    assert sorted(item.external_id for item in items) == ["m::binary", "m::ok"]
+    assert all(item.extra_data["resolved"] for item in items)
+    assert capture[-1]["_mail_attachment_gap"](items) == 0
+    assert calls == ["binary", "binary"]

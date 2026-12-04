@@ -14657,7 +14657,8 @@ class BackupWorker:
                     f"{type(e).__name__}: {e}; falling back to per-msg",
                 )
 
-        async def _one_message(msg: Dict[str, Any]) -> Tuple[List[SnapshotItem], int]:
+        async def _one_message(msg: Dict[str, Any], only_att_ids: Optional[set] = None,
+                               ) -> Tuple[List[SnapshotItem], int]:
             msg_id = msg.get("id")
             if not msg_id:
                 return [], 0
@@ -14677,6 +14678,9 @@ class BackupWorker:
                         raise EnumerationFailed(
                             f"required mail attachment listing failed: {type(e).__name__}"
                         ) from None
+                att_lists_cache[msg_id] = attachments
+            if only_att_ids is not None:
+                attachments = [a for a in attachments if a.get("id") in only_att_ids]
 
             local_items: List[SnapshotItem] = []
             local_bytes = 0
@@ -14865,7 +14869,7 @@ class BackupWorker:
             # for every Content-ID-tagged part the body still
             # references.
             body_html = (msg.get("body") or {}).get("content") or ""
-            if "cid:" in body_html or "CID:" in body_html:
+            if only_att_ids is None and ("cid:" in body_html or "CID:" in body_html):
                 body_cids = _extract_cid_refs_from_body(body_html)
                 already_captured = {
                     (it.extra_data or {}).get("content_id", "")
@@ -15053,6 +15057,33 @@ class BackupWorker:
                 items, b = r
                 all_items.extend(items)
                 total_bytes += b
+        # Repair pass: one more try for file attachments whose download failed. The next
+        # incremental only carries resolved=false rows forward (mail carry-forward), it never
+        # refetches them (Azure 32-user rehearsal: 39k unresolved rows, 13 PARTIAL mailboxes).
+        failed: Dict[str, set] = {}
+        for it in all_items:
+            ex = it.extra_data or {}
+            if (it.item_type == "EMAIL_ATTACHMENT" and ex.get("resolved") is False
+                    and str(ex.get("attachment_kind") or "").endswith("fileAttachment")):
+                failed.setdefault(ex.get("parent_item_id"), set()).add(it.external_id.split("::", 1)[-1])
+        if failed:
+            by_id = {m.get("id"): m for m in messages_with_attachments}
+            repaired = await asyncio.gather(
+                *[_one_message(by_id[mid], only_att_ids=ids) for mid, ids in failed.items() if mid in by_id],
+                return_exceptions=True,
+            )
+            fixed: Dict[str, SnapshotItem] = {}
+            for r in repaired:
+                if isinstance(r, (ProviderDeferred, ProviderBudgetExhausted,
+                                  ProviderTurnDeferred, asyncio.CancelledError)):
+                    raise r
+                if isinstance(r, tuple):
+                    total_bytes += r[1]
+                    fixed.update({it.external_id: it for it in r[0] if (it.extra_data or {}).get("resolved")})
+            all_items = [fixed.get(it.external_id, it) if it.item_type == "EMAIL_ATTACHMENT" else it
+                         for it in all_items]
+            print(f"[{self.worker_id}] [ATT-REPAIR] {len(fixed)}/{sum(map(len, failed.values()))} "
+                  f"failed attachment download(s) recovered on retry")
         if _reuse.reuse_enabled() and downloaded:
             # A key seen twice in one message cannot tell its contents apart: never record it.
             _seen: Dict[Tuple[str, tuple], int] = {}
