@@ -84,7 +84,7 @@ async def test_rate_waiter_holds_no_network_slot_or_future_capacity(redis_client
                 await asyncio.sleep(.001)
         assert not entered.is_set()
         _, slots, _ = admission._keys(context)
-        assert [await redis_client.zcard(key) for key in slots] == [0, 0, 0]
+        assert [await redis_client.zcard(key) for key in slots] == [0, 0]  # chats have no per-resource slot
         for workload in ['exchange', 'sharepoint']:
             async with admission.admit(ProviderRequestContext('tenant', 'app', workload), wait_budget=0):
                 pass

@@ -48,8 +48,10 @@ class ProviderRequestContext:
 class AdmissionLimits:
     rate: float = 200
     burst: float = 400
-    global_concurrency: int = 16
-    tenant_concurrency: int = 8
+    # 0 = unlimited. Fleet-wide caps must never bind below apps x per-app
+    # capacity; Microsoft's binding limit is per (app, mailbox).
+    global_concurrency: int = 0
+    tenant_concurrency: int = 0
     resource_concurrency: int = 4
     lease_seconds: float = 30
 
@@ -57,8 +59,9 @@ class AdmissionLimits:
         for value in (self.rate, self.burst, self.lease_seconds):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError('provider admission limits must be positive and finite')
-        for value in (self.global_concurrency, self.tenant_concurrency, self.resource_concurrency):
-            if type(value) is not int or value < 1:
+        for value, floor in ((self.global_concurrency, 0), (self.tenant_concurrency, 0),
+                (self.resource_concurrency, 1)):
+            if type(value) is not int or value < floor:
                 raise ValueError('provider concurrency must be a positive integer')
 
 
@@ -71,6 +74,10 @@ class ProviderDeferred(ProviderReadError):
         self.next_eligible_at = datetime.fromtimestamp(
             (server_time if server_time is not None else time.time()) + self.retry_after,
             timezone.utc)
+
+
+def is_mailbox(context):
+    return context.workload == 'exchange' and (context.resource or '').startswith('mailbox:')
 
 
 def _hash(*values):
@@ -232,13 +239,22 @@ class ScopedProviderAdmission:
         tenant = self.prefix + _hash(context.cloud, context.tenant_id)
         workload = tenant + ':' + _hash(context.workload)
         buckets = [self.prefix + 'rate', tenant, workload, workload + ':' + _hash(context.app_id)]
-        slots = [self.prefix + 'active', tenant + ':active']
-        limits = [self.limits.global_concurrency, self.limits.tenant_concurrency]
+        slots, limits = [], []
+        for key, limit in ((self.prefix + 'active', self.limits.global_concurrency),
+                           (tenant + ':active', self.limits.tenant_concurrency)):
+            if limit:
+                slots.append(key)
+                limits.append(limit)
         if context.resource:
             resource = workload + ':resource:' + _hash(context.resource)
+            if is_mailbox(context):
+                # Microsoft limits concurrency per (app, mailbox) (429 ApplicationThrottled
+                # past ~4 on a real tenant). N apps keep N independent slot sets
+                # (PROVIDER_RESOURCE_CONCURRENCY each); mail, contacts and calendar share one.
+                resource = workload + ':resource:' + _hash(context.app_id, context.resource.lower())
+                slots.append(resource + ':active')
+                limits.append(self.limits.resource_concurrency)
             buckets.append(resource)
-            slots.append(resource + ':active')
-            limits.append(self.limits.resource_concurrency)
             if context.paced_chat:
                 # Shared across app IDs; generic callers must never refill this bucket.
                 buckets.append(resource + ':paced_chat')
@@ -249,7 +265,9 @@ class ScopedProviderAdmission:
             raise ValueError('invalid provider cooldown')
         buckets, _, _ = self._keys(context)
         try:
-            return float(await self._cooldown_script(keys=[buckets[2]], args=[seconds]))
+            # A mailbox throttle is per (app, mailbox); everything else cools the workload.
+            key = buckets[4] if is_mailbox(context) else buckets[2]
+            return float(await self._cooldown_script(keys=[key], args=[seconds]))
         except Exception:
             raise ProviderDeferred(context, max(5, seconds), stage='coordinator_unavailable') from None
 
@@ -278,7 +296,8 @@ class ScopedProviderAdmission:
             if scope.paced_chat:
                 paced_buckets.add(scoped_buckets[-1])
             scopes.update(zip(scoped_buckets, ('global', 'tenant', 'workload', 'app', 'resource', 'resource')))
-            scopes.update(zip(scoped_slots, ('global', 'tenant', 'resource')))
+            scopes.update((key, 'global' if key == self.prefix + 'active' else
+                'resource' if ':resource:' in key else 'tenant') for key in scoped_slots)
             for key in scoped_buckets:
                 costs[key] = costs.get(key, 0) + cost
             for key, limit in zip(scoped_slots, scoped_limits):
@@ -363,9 +382,10 @@ class ScopedProviderAdmission:
                     raise ProviderDeferred(context, 5, stage='invalid_coordinator_reply')
                 if time.monotonic() - started + delay > wait_budget:
                     index = int(denied)
-                    key = buckets[index - 1] if index > 0 else slots[-index - 1]
+                    key = buckets[index - 1] if index > 0 else slots[-index - 1] if slots else None
                     error = ProviderDeferred(context, delay, server_time=float(clock),
-                        reason=reason.decode() if isinstance(reason, bytes) else reason, scope=scopes[key])
+                        reason=reason.decode() if isinstance(reason, bytes) else reason,
+                        scope=scopes.get(key, 'global'))
                     chat_pacing_wait = context.paced_chat and error.reason == 'rate' and key in paced_buckets
                     if (error.reason == 'concurrency' or chat_pacing_wait) and await wait_provider_concurrency(error,
                             wait=asyncio.sleep if chat_pacing_wait else wait_for_release, withdraw=withdraw):

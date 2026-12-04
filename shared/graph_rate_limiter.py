@@ -11,12 +11,25 @@ import logging
 import math
 import os
 import time
-from contextlib import asynccontextmanager
+import weakref
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Optional
 
 from shared.provider_read import ProviderReadError
 
 logger = logging.getLogger(__name__)
+
+_COORDINATOR_DOWN = ('coordinator_unavailable', 'coordinator_unconfigured')
+_LOCAL_MAILBOX_SLOTS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _local_mailbox_slot(context):
+    # ponytail: per-process only; used just while Redis is down.
+    per_loop = _LOCAL_MAILBOX_SLOTS.setdefault(asyncio.get_running_loop(), {})
+    key = (context.tenant_id, context.app_id, context.resource.lower())
+    if key not in per_loop:
+        per_loop[key] = asyncio.Semaphore(max(1, int(os.environ.get("PROVIDER_RESOURCE_CONCURRENCY", "4"))))
+    return per_loop[key]
 
 _COORDINATOR_ATTEMPTS = 3
 
@@ -154,6 +167,10 @@ class GraphRateLimiter:
         self._admission_wait_s = float(os.environ.get('PROVIDER_ADMISSION_WAIT_SECONDS', '5'))
         if not math.isfinite(self._admission_wait_s) or not 0 <= self._admission_wait_s <= 30:
             raise ValueError('provider admission wait must be between 0 and 30 seconds')
+        # A busy mailbox frees a slot within seconds; waiting beats deferring the shard.
+        self._mailbox_wait_s = float(os.environ.get('PROVIDER_MAILBOX_WAIT_SECONDS', '60'))
+        if not math.isfinite(self._mailbox_wait_s) or not 0 <= self._mailbox_wait_s <= 600:
+            raise ValueError('provider mailbox wait must be between 0 and 600 seconds')
 
     @property
     def scoped_enabled(self):
@@ -172,8 +189,8 @@ class GraphRateLimiter:
             raise ProviderDeferred(context, 5, stage="coordinator_unconfigured")
         self._scoped = ScopedProviderAdmission(self._bucket._redis,
             limits=AdmissionLimits(rate=self._rate, burst=self._burst,
-                global_concurrency=int(os.environ.get("PROVIDER_GLOBAL_CONCURRENCY", "16")),
-                tenant_concurrency=int(os.environ.get("PROVIDER_TENANT_CONCURRENCY", "8")),
+                global_concurrency=int(os.environ.get("PROVIDER_GLOBAL_CONCURRENCY", "0")),
+                tenant_concurrency=int(os.environ.get("PROVIDER_TENANT_CONCURRENCY", "0")),
                 resource_concurrency=int(os.environ.get("PROVIDER_RESOURCE_CONCURRENCY", "4"))),
             namespace=os.environ.get("PROVIDER_ADMISSION_NAMESPACE", "tmvault"))
         logger.info('provider_network_limits global=%s tenant=%s resource=%s rate=%s burst=%s local_wait_s=%s',
@@ -183,12 +200,7 @@ class GraphRateLimiter:
 
     @asynccontextmanager
     async def admit(self, context, *, cost=1, wait_budget=None):
-        if not self.scoped_enabled:
-            yield
-            return
-        coordinator = await self._scoped_coordinator(context)
-        async with coordinator.admit(context, cost=cost,
-                wait_budget=self._admission_wait_s if wait_budget is None else wait_budget):
+        async with self.admit_many([(context, cost)], wait_budget=wait_budget):
             yield
 
     @asynccontextmanager
@@ -196,15 +208,33 @@ class GraphRateLimiter:
         if not self.scoped_enabled:
             yield
             return
-        coordinator = await self._scoped_coordinator(requirements[0][0])
-        async with coordinator.admit_many(requirements,
-                wait_budget=self._admission_wait_s if wait_budget is None else wait_budget):
+        from shared.provider_admission import ProviderDeferred, is_mailbox
+        mailboxes = sorted({(c.tenant_id, c.app_id, c.resource.lower()): c
+            for c, _ in requirements if is_mailbox(c)}.items())
+        if wait_budget is None:
+            wait_budget = max(self._admission_wait_s, self._mailbox_wait_s if mailboxes else 0)
+        async with AsyncExitStack() as stack:
+            try:
+                coordinator = await self._scoped_coordinator(requirements[0][0])
+                await stack.enter_async_context(coordinator.admit_many(requirements, wait_budget=wait_budget))
+            except ProviderDeferred as error:
+                if error.stage not in _COORDINATOR_DOWN or any(c.paced_chat for c, _ in requirements):
+                    raise
+                logger.warning('provider_admission_local_fallback stage=%s', error.stage)
+                for _, context in mailboxes:
+                    await stack.enter_async_context(_local_mailbox_slot(context))
             yield
 
     async def cooldown(self, context, seconds):
         if self.scoped_enabled:
-            coordinator = await self._scoped_coordinator(context)
-            return await coordinator.cooldown(context, seconds)
+            from shared.provider_admission import ProviderDeferred
+            try:
+                coordinator = await self._scoped_coordinator(context)
+                return await coordinator.cooldown(context, seconds)
+            except ProviderDeferred as error:
+                # Redis down: the caller still sees the 429 and its Retry-After.
+                if error.stage not in _COORDINATOR_DOWN or context.paced_chat:
+                    raise
 
     async def maybe_init_redis(self) -> None:
         """Promote using the explicit URL or enabled shared Redis settings.

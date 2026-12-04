@@ -86,7 +86,8 @@ def request_context(owner, url, *, operation=None):
                     i = parts.index(kind)
                     resource = kind[:-1] + ':' + parts[i+1] if len(parts) > i+1 else None
                     break
-        elif any(p in parts for p in ('messages', 'mailFolders', 'contacts', 'contactFolders', 'events', 'calendars', 'mailboxSettings', 'mailbox')):
+        elif any(p in parts for p in ('messages', 'mailFolders', 'contacts', 'contactFolders', 'events', 'calendars',
+                'calendar', 'calendarView', 'mailboxSettings', 'mailbox')):
             workload = 'exchange'
             if 'users' in parts:
                 i = parts.index('users')
