@@ -85,6 +85,7 @@ EXPECTED_CHAIN = [
     ('0036', '0035'),            # SLA Teams chats default on
     ('0039', '0036'),            # snapshots inventory stamp (Recovery anchor)
     ('0040', '0039'),            # chat blob content index (attachment dedup)
+    ('0041', '0040'),            # chat blob external path index (OneDrive-linked attachments)
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -122,6 +123,7 @@ PENDING_SUBJECTS = {
     "0036": "SLA Teams chats default on",
     "0039": "Snapshots inventory stamp",
     "0040": "Chat blob content index",
+    "0041": "Chat blob external path index",
 }
 
 

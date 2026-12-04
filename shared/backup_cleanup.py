@@ -141,7 +141,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models import ChatUrlCache, Snapshot, SnapshotItem, SnapshotStatus, SnapshotChatInventory
-from shared.blob_gc import is_catalogue_blob_path
+from shared.blob_gc import chat_referenced_paths, is_catalogue_blob_path
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +340,7 @@ RETAIN_FOREIGN_OWNER = "foreign_owner"
 RETAIN_SHARED_REFERENCE = "shared_reference"
 RETAIN_REUSE_DESCENDANT = "reuse_chain_descendant"
 RETAIN_UNVERIFIABLE = "unverifiable"
+RETAIN_CHAT_REFERENCE = "chat_reference"
 
 
 class BlobCleanupGuardUnavailable(RuntimeError):
@@ -901,6 +902,8 @@ async def select_deletable_blob_paths(
          live descendant (see ``resolve_protected_reuse_roots``).
       3. **Sharer gate.** No ``snapshot_items`` row outside the doomed
          set references the same path.
+      4. **Chat gate.** No chat attachment links the path
+         (``shared.blob_gc.chat_referenced_paths``).
 
     Gate 3 takes one of TWO paths per candidate, decided purely by
     whether that candidate carries a ``content_checksum``. Both do the
@@ -978,6 +981,10 @@ async def select_deletable_blob_paths(
             survivors.add(path)
 
     await _retain_pending_copy_blobs(session, survivors, retained)
+    # A chat attachment may read these exact bytes (OneDrive-linked); never theirs to delete.
+    for path in await chat_referenced_paths(session, survivors):
+        survivors.discard(path)
+        retained[path] = RETAIN_CHAT_REFERENCE
     keyed, unkeyed = _classify_blob_probe_keys(by_path, survivors)
     await _probe_keyed_blob_references(session, keyed, doomed_set, protected_roots, survivors, retained)
     unkeyed = _bound_unkeyed_paths(unkeyed, unkeyed_probe_budget, survivors, retained)

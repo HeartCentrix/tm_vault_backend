@@ -22,6 +22,24 @@ def is_catalogue_blob_path(path: str) -> bool:
     return isinstance(path, str) and path.startswith("chat-catalogue/v1/")
 
 
+async def chat_referenced_paths(session, paths: Optional[Iterable[str]]) -> Set[str]:
+    """The ``paths`` a chat still reads: a chat attachment whose bytes equal a stored OneDrive
+    file links that file's blob (shared.chat_capture_storage.link_onedrive_content) instead of
+    a copy. Every deleter of snapshot blobs drops these paths, whatever snapshot_items say;
+    chat GC never deletes them either, so such bytes outlive both owners only as a leak.
+
+    Uses ix_chat_blob_objects_external_path (alembic 0041). DB errors propagate: the caller
+    keeps the bytes."""
+    wanted = sorted({p for p in paths or () if p and not is_catalogue_blob_path(p)})
+    if not wanted:
+        return set()
+    from sqlalchemy import text
+    rows = await session.execute(text(
+        "SELECT DISTINCT path FROM chat_blob_objects WHERE path = ANY(CAST(:paths AS text[])) "
+        "AND path NOT LIKE 'chat-catalogue/v1/%' AND state <> 'DELETED'"), {"paths": wanted})
+    return {row[0] for row in rows.all()}
+
+
 def blobs_safe_to_delete(
     candidate_blob_paths: Optional[Iterable[str]],
     still_referenced_blob_paths: Optional[Iterable[str]],

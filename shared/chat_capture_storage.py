@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import timedelta
 import inspect
 import logging
@@ -15,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from shared.chat_catalogue import ChatCatalogueConflict, renew_capture
 from shared.chat_catalogue_identity import ChatContentDescriptor
 from shared.models import (ChatBlobObject, ChatCaptureAttempt, ChatInventoryItem, ChatItemVersion,
-                           EncryptionConfig, Job, SnapshotItem)
+                           EncryptionConfig, Job, Snapshot, SnapshotItem, SnapshotStatus)
 from shared.db_retry import run_catalogue_transaction
 
 
@@ -42,10 +43,10 @@ def same_content_object(scope, sha256, size, *, encrypted):
                 exists().where(SnapshotItem.chat_version_id == ChatItemVersion.id))),
         exists().where(ChatCaptureAttempt.id == ChatBlobObject.capture_attempt_id,
             ChatCaptureAttempt.state.in_(_ACTIVE_CAPTURE), ChatCaptureAttempt.expires_at > func.clock_timestamp()))
+    # Catalogue objects and linked OneDrive blobs alike (link_onedrive_content).
     query = select(ChatBlobObject).where(ChatBlobObject.tenant_id == scope.tenant_id,
         ChatBlobObject.sha256 == sha256, ChatBlobObject.size == size,
-        ChatBlobObject.backend_id == scope.backend_id, ChatBlobObject.container == catalogue_container(scope.tenant_id),
-        ChatBlobObject.state == "LIVE", kept)
+        ChatBlobObject.backend_id == scope.backend_id, ChatBlobObject.state == "LIVE", kept)
     if encrypted:
         query = query.where(ChatBlobObject.encryption_key_id.is_not(None))
     return (query.order_by(ChatBlobObject.created_at, ChatBlobObject.id).limit(1)
@@ -56,6 +57,121 @@ def shared_content_descriptor(obj, source):
     return ChatContentDescriptor(obj.id, obj.backend_id, obj.container, obj.path, obj.sha256, obj.size,
         obj.encryption_key_id, obj.backup_version, None, source["source_drive_id"], source["source_item_id"],
         source["source_etag"], source["source_ctag"])
+
+
+def _onedrive_holder(scope, sha256, size):
+    """A live OneDrive file row of this tenant on the capture's backend holding these bytes.
+    Its snapshot finished and was not cancelled: snapshot blob deleters only tear down
+    cancelled/in-progress snapshots, and the link transaction holds both rows FOR SHARE."""
+    return (select(SnapshotItem.id, SnapshotItem.blob_path).join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
+        .where(SnapshotItem.tenant_id == scope.tenant_id, SnapshotItem.content_checksum == sha256,
+               SnapshotItem.content_size == size, SnapshotItem.item_type == "ONEDRIVE_FILE",
+               SnapshotItem.backend_id == scope.backend_id, SnapshotItem.blob_path.is_not(None),
+               SnapshotItem.is_deleted.is_not(True),
+               Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]),
+               Snapshot.extra_data["cancelled_at"].as_string().is_(None)))
+
+
+async def _catalogue_write_key_id(tenant_id):
+    """The key a new catalogue object of this tenant would be sealed with (None: plaintext)."""
+    from shared.crypto import runtime
+    if not runtime.is_write_enabled():
+        return None
+    key_id, _ = await runtime._dek_manager.active_dek(str(tenant_id))
+    return str(UUID(bytes=key_id))
+
+
+async def _never_expires(store, container, path):
+    """No bucket lifecycle rule may expire or archive this key: a chat can outlive OneDrive's
+    retention. Unknown answers refuse the link."""
+    from botocore.exceptions import ClientError
+    bucket, key = store._bucket(container), store._key(container, path)
+    async with store._client_ctx() as client:
+        try:
+            rules = (await client.get_bucket_lifecycle_configuration(Bucket=bucket)).get("Rules", [])
+        except ClientError as exc:
+            return exc.response.get("Error", {}).get("Code") in {"NoSuchLifecycleConfiguration", "NotImplemented"}
+    for rule in rules:
+        if rule.get("Status") != "Enabled":
+            continue
+        archive = any(t.get("StorageClass") in {"GLACIER", "DEEP_ARCHIVE", "GLACIER_IR"} for t in rule.get("Transitions", []))
+        if not (rule.get("Expiration") or archive):
+            continue
+        prefix = (rule.get("Filter") or {}).get("Prefix", rule.get("Prefix"))
+        if prefix is None or key.startswith(prefix):
+            return False
+    return True
+
+
+async def link_onedrive_content(*, scope, lease, spooled, storage, session_factory,
+                                source_drive_id=None, source_item_id=None,
+                                source_etag=None, source_ctag=None):
+    """Descriptor of a stored OneDrive file holding exactly the bytes this capture downloaded,
+    or None (then upload as usual). Linked only on Seaweed (Azure containers carry age
+    expiry rules and shards), under the same key a catalogue write would use, after reading
+    the stored bytes back to this capture's sha256 and size. The chat row is not
+    deletable by chat GC; every snapshot blob deleter keeps its path
+    (shared.blob_gc.chat_referenced_paths)."""
+    source = dict(source_drive_id=source_drive_id, source_item_id=source_item_id,
+                  source_etag=source_etag, source_ctag=source_ctag)
+    store = storage.get_store_by_id(str(scope.backend_id))
+    if store.kind != "seaweedfs" or str(store.backend_id) != str(scope.backend_id):
+        return None
+    async def find(session):
+        await require_catalogue_write_encryption(session, store)
+        return (await session.execute(_onedrive_holder(scope, spooled.sha256, spooled.size).limit(1))).first()
+    holder = await run_catalogue_transaction(session_factory, find)
+    if holder is None:
+        return None
+    from shared.azure_storage import azure_storage_manager
+    container, path = azure_storage_manager.get_container_name(str(scope.tenant_id), "files"), holder.blob_path
+    try:
+        if not await _never_expires(store, container, path):
+            return None
+        key_id, frame_version = await _stored_encryption(store, container, path)
+        if key_id != await _catalogue_write_key_id(scope.tenant_id):
+            return None
+        digest, total = hashlib.sha256(), 0
+        async for chunk in store.download_stream(container, path):
+            digest.update(chunk)
+            total += len(chunk)
+            if total > spooled.size:
+                return None
+        if total != spooled.size or digest.hexdigest() != spooled.sha256:
+            return None
+    except Exception:
+        logging.getLogger(__name__).warning("chat_onedrive_link_probe_failed path=%s", path, exc_info=True)
+        return None
+    async def link(session):
+        await renew_capture(session, lease=lease)
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                              {"key": f"chat-blob:{scope.tenant_id}:{spooled.sha256}"})
+        held = await session.scalar(_onedrive_holder(scope, spooled.sha256, spooled.size)
+            .where(SnapshotItem.id == holder.id, SnapshotItem.blob_path == path)
+            .with_for_update(read=True))
+        if held is None:
+            return None
+        shared = await session.scalar(same_content_object(scope, spooled.sha256, spooled.size,
+                                                          encrypted=key_id is not None))
+        if shared is not None:
+            return shared_content_descriptor(shared, source)
+        obj = await session.scalar(select(ChatBlobObject).where(ChatBlobObject.backend_id == scope.backend_id,
+            ChatBlobObject.container == container, ChatBlobObject.path == path)
+            .with_for_update().execution_options(populate_existing=True))
+        if obj is None:
+            obj = ChatBlobObject(id=uuid4(), tenant_id=scope.tenant_id, backend_id=scope.backend_id,
+                container=container, path=path, sha256=spooled.sha256, size=spooled.size)
+            session.add(obj)
+        elif (obj.tenant_id != scope.tenant_id or obj.sha256 != spooled.sha256 or obj.size != spooled.size
+              or obj.state not in {"LIVE", "DELETED"}):
+            return None
+        # Released or orphaned: this capture owns it until its version is staged.
+        obj.state, obj.deleted_at, obj.capture_attempt_id = "LIVE", None, lease.attempt_id
+        obj.encryption_key_id, obj.backup_version, obj.uploaded_bytes = key_id, frame_version, spooled.size
+        await session.flush()
+        return ChatContentDescriptor(obj.id, scope.backend_id, container, path, spooled.sha256,
+            spooled.size, key_id, frame_version, None, **source)
+    return await run_catalogue_transaction(session_factory, link)
 
 
 async def _retry_pause(attempt):

@@ -9,7 +9,7 @@ import logging
 import time
 from uuid import UUID, uuid4
 
-from sqlalchemy import any_, bindparam, delete, exists, func, or_, select, text, union_all
+from sqlalchemy import and_, any_, bindparam, delete, exists, func, or_, select, text, union_all
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
 from shared.chat_catalogue import RESUMABLE, ChatCatalogueIntegrityError, drop_attempt_links
@@ -257,7 +257,12 @@ def _version_unreferenced():
 async def _claim_object(session, object_id):
     obj = await session.scalar(select(ChatBlobObject).where(ChatBlobObject.id == object_id)
         .with_for_update(skip_locked=True).execution_options(populate_existing=True))
-    if obj is None or not obj.path.startswith("chat-catalogue/v1/"):
+    if obj is None:
+        return None, 0
+    # Linked bytes of another workload (a stored OneDrive file): never deleted here, only
+    # released once no chat reads them; their snapshot deleters own the bytes.
+    linked = not obj.path.startswith("chat-catalogue/v1/")
+    if linked and obj.state == "DELETED":
         return None, 0
     now = await session.scalar(select(func.clock_timestamp()))
     if obj.state == "DELETED" and (obj.deleted_at is None or obj.deleted_at > now - timedelta(days=1)):
@@ -275,6 +280,10 @@ async def _claim_object(session, object_id):
     removed = list((await session.scalars(delete(ChatItemVersion).where(
         ChatItemVersion.object_id == obj.id, *_version_unreferenced()).returning(ChatItemVersion.id))).all())
     if await session.scalar(select(exists().where(ChatItemVersion.object_id == obj.id))):
+        return None, len(removed)
+    if linked:
+        obj.state, obj.deleted_at = "DELETED", now
+        await session.flush()
         return None, len(removed)
     obj.state = "DELETING"
     obj.deletion_task_id = obj.deletion_task_id or uuid4()
@@ -306,7 +315,8 @@ async def collect_chat_catalogue(*, session_factory, storage, limit=100):
             await session.execute(delete(ChatItemVersion).where(ChatItemVersion.id.in_(inline_ids), *_version_unreferenced()))
         # Oldest first, so a bounded pass makes progress through an orphan backlog.
         candidates = list((await session.scalars(select(ChatBlobObject.id).where(
-            or_(ChatBlobObject.state != "DELETED", ChatBlobObject.deleted_at <= func.clock_timestamp() - timedelta(days=1)),
+            or_(ChatBlobObject.state != "DELETED", and_(ChatBlobObject.path.startswith("chat-catalogue/v1/"),
+                ChatBlobObject.deleted_at <= func.clock_timestamp() - timedelta(days=1))),
             ~exists().where(ChatCataloguePin.object_id == ChatBlobObject.id, _pin_live(func.clock_timestamp())),
             ~exists().where(ChatItemVersion.object_id == ChatBlobObject.id,
                 or_(exists().where(ChatInventoryItem.version_id == ChatItemVersion.id),

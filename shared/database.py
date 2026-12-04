@@ -1893,6 +1893,9 @@ async def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_chat ON chat_capture_attempts (tenant_id, chat_id, created_at);",
         # Same-bytes chat attachment reuse; existing databases get it from alembic 0040.
         "CREATE INDEX IF NOT EXISTS ix_chat_blob_objects_content ON chat_blob_objects (tenant_id, sha256);",
+        # Chat rows linking OneDrive blobs, checked by every blob deleter; existing databases get it from alembic 0041.
+        "CREATE INDEX IF NOT EXISTS ix_chat_blob_objects_external_path ON chat_blob_objects (path) "
+        "WHERE path NOT LIKE 'chat-catalogue/v1/%';",
         "CREATE INDEX IF NOT EXISTS ix_chat_capture_attempts_staged_inventory ON chat_capture_attempts (staged_inventory_id);",
         "CREATE INDEX IF NOT EXISTS ix_snapshot_chat_inventories_attempt ON snapshot_chat_inventories (capture_attempt_id);",
         "CREATE INDEX IF NOT EXISTS ix_copy_task_resource_live ON copy_work_tasks (resource_queue_key) "

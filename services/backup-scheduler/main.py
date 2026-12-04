@@ -1273,7 +1273,7 @@ async def startup():
     #      handler (see workers/backup-worker/main.py).
     async def _sweep_cancelled_snapshots() -> None:
         from shared.storage.router import router as _storage_router
-        from shared.blob_gc import blobs_safe_to_delete, container_candidates
+        from shared.blob_gc import blobs_safe_to_delete, chat_referenced_paths, container_candidates
 
         try:
             async with async_session_factory() as session:
@@ -1439,6 +1439,9 @@ async def startup():
                             )).all()
                         still_referenced = {r[0] for r in ref_rows}
                         safe_paths = blobs_safe_to_delete(doomed_paths, still_referenced)
+                        async with async_session_factory() as ds:
+                            # Bytes a chat attachment links stay (shared.blob_gc).
+                            safe_paths -= await chat_referenced_paths(ds, safe_paths)
                         shared_kept = len(set(doomed_paths)) - len(safe_paths)
                         if shared_kept > 0:
                             print(

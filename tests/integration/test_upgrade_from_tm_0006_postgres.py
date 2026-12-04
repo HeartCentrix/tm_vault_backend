@@ -143,6 +143,13 @@ async def test_tm_0006_bootstrap_schema_upgrades_to_head_and_verifies():
             content = await conn.scalar(text(
                 "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('ix_chat_blob_objects_content')"))
         assert content is True
+
+        # 0041: OneDrive-linked chat blob path index, valid and partial.
+        async with engine.begin() as conn:
+            external = (await conn.execute(text(
+                "SELECT indisvalid, pg_get_expr(indpred, indrelid) FROM pg_index "
+                "WHERE indexrelid = to_regclass('ix_chat_blob_objects_external_path')"))).one()
+        assert external[0] is True and "chat-catalogue/v1/%" in external[1]
     finally:
         await engine.dispose()
         async with admin.connect() as conn:

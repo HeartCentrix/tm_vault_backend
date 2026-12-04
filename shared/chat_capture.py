@@ -31,8 +31,8 @@ from shared.chat_catalogue_identity import (
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
 from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
-from shared.chat_capture_storage import (require_catalogue_write_encryption, same_content_object,
-    shared_content_descriptor, upload_capture_content, verify_catalogue_content)
+from shared.chat_capture_storage import (link_onedrive_content, require_catalogue_write_encryption,
+    same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
 from shared.db_retry import run_catalogue_transaction
 from shared.lease import run_bounded
@@ -539,9 +539,14 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
                 deferred.append(retained)
             return report(retained)
         if stage:
-            content = await upload_capture_content(scope=scope, lease=keeper.lease,
+            # Bytes already stored as a OneDrive file of this tenant are linked, not copied.
+            content = await link_onedrive_content(scope=scope, lease=keeper.lease,
                 spooled=spooled, storage=storage, session_factory=factory, **source)
-            mark("upload")
+            mark("onedrive_link")
+            if content is None:
+                content = await upload_capture_content(scope=scope, lease=keeper.lease,
+                    spooled=spooled, storage=storage, session_factory=factory, **source)
+                mark("upload")
         else:
             # Reconciliation hashes semantic bytes; this location is never
             # persisted, uploaded or used for reads.
