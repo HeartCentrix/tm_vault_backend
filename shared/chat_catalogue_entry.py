@@ -856,8 +856,10 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     if not final:
                         return _POSTPONED
                     if current_execution() is not None:
-                        # Hand the turn back; on resume this chat derives from the finished capture.
-                        defer_provider(ProviderDeferred(None, 15 if busy else 60, stage="shared_chat_wait"))
+                        # The turn hands back after the other postponed chats (some are ready by
+                        # now); on resume this chat derives from the finished capture.
+                        waiting.append(cid)
+                        return _POSTPONED
                 async with unit_scope(_chat_unit_key(cid), 'chat'):
                     result = previous
                     if result is None and cid in changed_chats and fast:
@@ -997,7 +999,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     except Exception as exc:
                         logging.getLogger(__name__).warning("chat live progress refresh failed (%s)", type(exc).__name__)
                 await cancel_check()  # with nothing left to capture, no worker checks before the final re-list
-            remaining, postponed = iter(keys), []
+            remaining, postponed, waiting = iter(keys), [], []
             yield_requested, processed = False, 0
             # A turn handed back for fairness still waits for captures already running. Free
             # slots keep working until exactly those captures finish (Railway 2026-11-04 22:18:
@@ -1109,6 +1111,12 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     async with unit_scope(_chat_unit_key(cid), 'chat'):
                         await checkpoint_unit(receipt_id=str(result.inventory_id), state='COMPLETED' if done else 'FAILED',
                                               extend=done)
+            if waiting:
+                # Re-check soon: the capturing member usually publishes within seconds. Jitter spreads the
+                # members waiting on one capture. Each re-check re-lists this member's chats.
+                from shared.graph_ratelimit import jittered
+                defer_provider(ProviderDeferred(None, jittered(float(os.getenv("CHAT_SHARED_WAIT_SECONDS", "15")), 0.2),
+                                                stage="shared_chat_wait"))
             lap("capture")
             if yield_requested and processed < len(keys):
                 yield_provider_turn()
