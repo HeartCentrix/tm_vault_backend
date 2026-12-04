@@ -107,6 +107,17 @@ def _mailbox_slot(client_id: str, mailbox: str) -> asyncio.Semaphore:
     return sem
 
 
+def _is_expired_token(resp: httpx.Response) -> bool:
+    """401 InvalidAuthenticationToken: Graph rejected a token our cache still
+    trusts (expired / clock skew). A fresh mint fixes it; other 401s don't."""
+    if resp.status_code != 401:
+        return False
+    try:
+        return resp.json()["error"]["code"] == "InvalidAuthenticationToken"
+    except Exception:
+        return False
+
+
 def _parse_retry_after(resp: httpx.Response, default: float = 30.0, cap: float = 120.0) -> float:
     """Parse Retry-After (seconds or HTTP-date) from a 429/503 response.
 
@@ -4619,7 +4630,8 @@ class GraphClient:
         Transient httpx errors (read/connect timeout, RemoteProtocolError)
         also retry with capped exponential backoff. Permanent 4xx
         (400/401/403/404/410/423) raise immediately — they will not
-        succeed on retry and the caller needs to record the failure.
+        succeed on retry (except a 401 InvalidAuthenticationToken, which
+        re-mints the token and retries up to twice) and the caller needs to record the failure.
         Without this, every 429 silently dropped the inline image for
         that email; at TM scale (heavy mailboxes + tenant-wide throttle)
         that meant most enterprise inline logos/signatures vanished.
@@ -4640,6 +4652,7 @@ class GraphClient:
         throttle_budget_s = float(os.getenv("GRAPH_THROTTLE_RETRY_BUDGET_S", "600"))
         throttled_s = 0.0
         backoff_s = 2.0
+        auth_retries = 0
         last_err: Optional[Exception] = None
         attempt = -1
         while attempt < max_attempts - 1:
@@ -4674,6 +4687,12 @@ class GraphClient:
                             token = await self._get_token()
                             continue
                         resp.raise_for_status()
+                    if auth_retries < 2 and _is_expired_token(resp):
+                        auth_retries += 1
+                        attempt -= 1
+                        self._access_token = None  # bypass the cache: force a fresh mint
+                        token = await self._get_token()
+                        continue
                     resp.raise_for_status()
                     try:
                         from shared.multi_app_manager import multi_app_manager
