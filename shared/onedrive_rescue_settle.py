@@ -1,12 +1,13 @@
 """Settle a partitioned OneDrive snapshot whose lost files the per-file retry queue rescued.
 
-A shard that loses even one file finalizes FAILED (EnumerationFailed "OneDrive required file
-content failed for N file(s)") and hands the file to onedrive_file_retries, which later writes
+A shard that loses some files finalizes COMPLETED with failure_state.files_failed (before
+2026-12-04: FAILED, EnumerationFailed "OneDrive required file content failed for N file(s)") and
+hands the files to onedrive_file_retries, which later writes
 the bytes into the SAME snapshot. Nothing re-derived the snapshot afterwards, so on Railway
 2026-11-06 "OneDrive — Amit Mishra" stayed FAILED with 788/788 files blobbed: hidden from
 Recovery (COMPLETED/PARTIAL only), delta cursor never promoted, and AUTO_RETRY re-copied 127 GiB.
 
-Settles only on proof: every retry row RESCUED, every shard either COMPLETED clean or FAILED
+Settles only on proof: every retry row RESCUED, every shard either COMPLETED clean or lossy/FAILED
 for file content alone, and every non-empty ONEDRIVE_FILE row carrying a blob.
 """
 from sqlalchemy import text
@@ -31,12 +32,13 @@ _ELIGIBLE = text("""
               WHERE p.snapshot_id = s.id
                 AND (p.partition_type <> 'ONEDRIVE_FILES'
                      OR p.status NOT IN ('COMPLETED', 'FAILED')
-                     OR (p.status = 'FAILED'
+                     -- FAILED shard (legacy) or lossy COMPLETED shard: file content only
+                     OR ((p.status = 'FAILED'
+                          OR (jsonb_typeof(p.failure_state::jsonb -> 'files_failed') = 'number'
+                              AND (p.failure_state::jsonb ->> 'files_failed')::bigint > 0))
                          AND coalesce(p.failure_state::jsonb ->> 'message', '')
                              NOT LIKE 'OneDrive required file content failed for %')
-                     OR coalesce((p.failure_state::jsonb ->> 'enumeration_incomplete')::boolean, false)
-                     OR (jsonb_typeof(p.failure_state::jsonb -> 'files_failed') = 'number'
-                         AND (p.failure_state::jsonb ->> 'files_failed')::bigint > 0)))
+                     OR coalesce((p.failure_state::jsonb ->> 'enumeration_incomplete')::boolean, false)))
        AND NOT EXISTS (
              SELECT 1 FROM snapshot_items i
               WHERE i.snapshot_id = s.id
@@ -64,7 +66,9 @@ _SHARDS = text("""
        SET status = 'COMPLETED',
            failure_state = jsonb_build_object('rescued_after_finalize', now()::text,
                                               'previous', failure_state::jsonb)::json
-     WHERE snapshot_id = :sid AND status = 'FAILED'
+     WHERE snapshot_id = :sid
+       AND (status = 'FAILED' OR (jsonb_typeof(failure_state::jsonb -> 'files_failed') = 'number'
+                                  AND (failure_state::jsonb ->> 'files_failed')::bigint > 0))
 """)
 
 # The Activity panel shows any job with a FAILED/PARTIAL provider_work leaf as "Partial — Some backup

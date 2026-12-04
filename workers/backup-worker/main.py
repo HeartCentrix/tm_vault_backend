@@ -20167,14 +20167,25 @@ class BackupWorker:
                         expected_snapshot_token=getattr(snapshot, "lease_token", None),
                         expected_job_token=message.get("_job_lease_token"),
                     ):
-                        uploaded, uploaded_bytes = await self._useronedrive_backup_files(
-                            graph_client, resource, snapshot, tenant, drive_id, file_items,
-                            expected_job_token=message.get("_job_lease_token"),
-                        )
+                        files_lost = None
+                        try:
+                            uploaded, uploaded_bytes = await self._useronedrive_backup_files(
+                                graph_client, resource, snapshot, tenant, drive_id, file_items,
+                                expected_job_token=message.get("_job_lease_token"),
+                            )
+                        except OneDriveFilesPartlyFailed as exc:
+                            # The rest of the shard is durable and the lost files are in the
+                            # retry queue: a lossy COMPLETED shard (failure_state.files_failed),
+                            # so the parent derives PARTIAL, never promotes the cursor, and
+                            # onedrive_rescue_settle can still complete it. Every file failing
+                            # raises plain EnumerationFailed and stays a FAILED shard.
+                            uploaded, uploaded_bytes = exc.uploaded, exc.bytes_uploaded
+                            files_lost = {"files_failed": exc.failed, "message": str(exc)}
                         waiting = await self._seal_copy_handoff(snapshot, {
                             "resume_kind": "partition", "partition_id": str(partition_id),
                             "partition_type": partition_type,
-                            "result": {"item_count": int(uploaded or 0), "bytes_added": int(uploaded_bytes or 0)},
+                            "result": {"item_count": int(uploaded or 0), "bytes_added": int(uploaded_bytes or 0),
+                                       "files_failed": (files_lost or {}).get("files_failed", 0)},
                         })
                         if waiting is not None:
                             copy_handoff = True
@@ -20183,9 +20194,10 @@ class BackupWorker:
                 partition_id, status="COMPLETED",
                 files_uploaded=int(uploaded or 0),
                 bytes_uploaded=int(uploaded_bytes or 0),
+                failure_state=files_lost,
             )
             await self._emit_partition_audit(
-                "PARTITION_COMPLETED", "SUCCESS",
+                "PARTITION_COMPLETED", "PARTIAL" if files_lost else "SUCCESS",
                 tenant_id=str(tenant_id), resource_id=str(resource_id),
                 snapshot_id=snapshot_id, job_id=job_id,
                 partition_id=partition_id, partition_type=partition_type,
