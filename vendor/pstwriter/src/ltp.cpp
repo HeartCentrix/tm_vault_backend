@@ -545,6 +545,172 @@ TcRgib computeTcRgib(const TcColumn* cols, size_t colCount) noexcept
 }
 
 // ----------------------------------------------------------------------------
+// Multi-block Heap-on-Node ([MS-PST] §2.3.1): an HN larger than one data
+// block spans several, each an HN "page" with its own HNPAGEMAP. Page 0
+// starts with HNHDR, page 8 and every 128th page after it with
+// HNBITMAPHDR, all others with HNPAGEHDR. HIDs carry the page number in
+// hidBlockIndex.
+//
+// Every page except the last is filled to exactly kMaxBlockPayload bytes
+// (an unreferenced filler allocation absorbs the slack, like the M11-H
+// alignment phantom), so callers can store the returned bytes through
+// their normal payload path: chunking at 8176 bytes yields one HN page
+// per data block under an XBLOCK/XXBLOCK.
+// ----------------------------------------------------------------------------
+namespace {
+
+constexpr size_t kBthRecsPerAlloc = kHnAllocMax / 8u;  // 447 eight-byte BTH records
+
+size_t hnPageHeaderSize(size_t page) noexcept
+{
+    if (page == 0) return kHnHdrSize;
+    if (page == 8 || (page > 8 && (page - 8) % 128 == 0)) return 2 + 64;  // HNBITMAPHDR
+    return 2;                                                          // HNPAGEHDR
+}
+
+uint8_t hnFillLevel(size_t freeBytes) noexcept
+{
+    static const size_t kMin[15] = {3584, 2560, 2048, 1792, 1536, 1280, 1024,
+                                    768, 512, 256, 128, 64, 32, 16, 8};
+    for (uint8_t i = 0; i < 15; ++i) {
+        if (freeBytes >= kMin[i]) return i;
+    }
+    return 0xF;
+}
+
+// Assign allocations (by size, in order) to pages. Returns the index of
+// the first allocation on each page. Reserves room for up to two filler
+// allocations, DWORD alignment and the page map.
+vector<size_t> planHnPages(const vector<size_t>& sizes)
+{
+    vector<size_t> first{0};
+    size_t page = 0, n = 0, cursor = hnPageHeaderSize(0);
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const bool fits = n < 2000u
+            && cursor + sizes[i] + 5u + kHnPageMapHdrSize
+                   + kHnPageMapEntrySize * (n + 4u) <= kMaxHnBodyBytes;
+        if (n > 0 && !fits) {
+            ++page;
+            first.push_back(i);
+            n = 0;
+            cursor = hnPageHeaderSize(page);
+        }
+        cursor += sizes[i];
+        ++n;
+    }
+    if (first.size() > 0xFFFFu) {
+        throw std::length_error("heap-on-node exceeds 65535 data blocks");
+    }
+    return first;
+}
+
+uint32_t hnHidFor(const vector<size_t>& first, size_t allocIdx) noexcept
+{
+    const size_t page = static_cast<size_t>(
+        std::upper_bound(first.begin(), first.end(), allocIdx) - first.begin()) - 1u;
+    return makeHid(static_cast<uint16_t>(allocIdx - first[page] + 1u),
+                   static_cast<uint16_t>(page));
+}
+
+vector<uint8_t> emitMultiPageHn(const vector<HnAllocation>& allocs,
+                                const vector<size_t>&       first,
+                                uint8_t                     bClientSig,
+                                uint32_t                    hidUserRoot)
+{
+    const size_t nPages = first.size();
+    vector<vector<uint8_t>> pages(nPages);
+    vector<size_t> freeBytes(nPages, 0);
+
+    for (size_t p = 0; p < nPages; ++p) {
+        const size_t b = first[p];
+        const size_t e = (p + 1 < nPages) ? first[p + 1] : allocs.size();
+        const size_t n = e - b;
+        vector<size_t> ib;
+        size_t cursor = hnPageHeaderSize(p);
+        uint16_t cFree = 0;
+        for (size_t i = b; i < e; ++i) {
+            ib.push_back(cursor);
+            cursor += allocs[i].size;
+            if (allocs[i].size == 0) ++cFree;
+        }
+        size_t ibHnpm;
+        if (p + 1 < nPages) {
+            // Fill to exactly 8176: map = 4 + 2*(k+1) bytes at a DWORD-aligned
+            // ibHnpm requires an odd allocation count k.
+            const size_t k = ((n + 1u) % 2u == 1u) ? n + 1u : n + 2u;
+            ibHnpm = kMaxHnBodyBytes - kHnPageMapHdrSize - kHnPageMapEntrySize * (k + 1u);
+            if (k == n + 2u) { ib.push_back(cursor); cursor += 1u; }
+            ib.push_back(cursor);
+        } else {
+            ibHnpm = (cursor + 3u) & ~size_t{3u};
+            if (ibHnpm != cursor) ib.push_back(cursor);   // M11-H phantom
+        }
+        ib.push_back(ibHnpm);                              // sentinel
+        const size_t cAlloc = ib.size() - 1u;
+        const size_t total  = ibHnpm + kHnPageMapHdrSize + kHnPageMapEntrySize * (cAlloc + 1u);
+        vector<uint8_t> page(total, 0u);
+        for (size_t i = b; i < e; ++i) {
+            if (allocs[i].size) std::memcpy(page.data() + ib[i - b], allocs[i].data, allocs[i].size);
+        }
+        writeU16(page.data(), 0, static_cast<uint16_t>(ibHnpm));
+        writeU16(page.data(), ibHnpm + 0, static_cast<uint16_t>(cAlloc));
+        writeU16(page.data(), ibHnpm + 2, cFree);
+        for (size_t i = 0; i <= cAlloc; ++i) {
+            writeU16(page.data(), ibHnpm + kHnPageMapHdrSize + i * kHnPageMapEntrySize,
+                     static_cast<uint16_t>(ib[i]));
+        }
+        freeBytes[p] = kMaxHnBodyBytes - total;
+        pages[p] = std::move(page);
+    }
+
+    // Fill-level maps: HNHDR covers pages 0..7, each HNBITMAPHDR the next 128.
+    auto writeFill = [&](uint8_t* dst, size_t fromPage, size_t count) {
+        for (size_t j = 0; j < count && fromPage + j < nPages; ++j) {
+            const uint8_t lvl = hnFillLevel(freeBytes[fromPage + j]);
+            dst[j / 2] = static_cast<uint8_t>(dst[j / 2] | ((j % 2) ? (lvl << 4) : lvl));
+        }
+    };
+    writeU8 (pages[0].data(), 2, kHnSignature);
+    writeU8 (pages[0].data(), 3, bClientSig);
+    writeU32(pages[0].data(), 4, hidUserRoot);
+    writeFill(pages[0].data() + 8, 0, 8);
+    for (size_t p = 8; p < nPages; p += 128) writeFill(pages[p].data() + 2, p, 128);
+
+    size_t totalBytes = 0;
+    for (const auto& pg : pages) totalBytes += pg.size();
+    vector<uint8_t> out;
+    out.reserve(totalBytes);
+    for (auto& pg : pages) {
+        out.insert(out.end(), pg.begin(), pg.end());
+        vector<uint8_t>().swap(pg);
+    }
+    return out;
+}
+
+// Row Matrix in a data tree: every block but the last MUST be a full 8192
+// bytes holding an integral number of rows ([MS-PST] §2.3.4.4). Pad each
+// group of rows-per-block to 8176 payload bytes so chunking at 8176
+// lines up with row boundaries.
+vector<uint8_t> padRowMatrixToBlocks(vector<uint8_t> rows, size_t rowSize)
+{
+    if (rowSize == 0 || rows.size() <= kMaxBlockPayload) return rows;
+    const size_t perBlock = kMaxBlockPayload / rowSize;
+    const size_t perBlockBytes = perBlock * rowSize;
+    if (perBlockBytes == kMaxBlockPayload) return rows;
+    vector<uint8_t> out;
+    out.reserve((rows.size() / perBlockBytes + 1u) * kMaxBlockPayload);
+    for (size_t off = 0; off < rows.size(); off += perBlockBytes) {
+        const size_t take = std::min(perBlockBytes, rows.size() - off);
+        out.insert(out.end(), rows.begin() + static_cast<ptrdiff_t>(off),
+                   rows.begin() + static_cast<ptrdiff_t>(off + take));
+        if (off + take < rows.size()) out.resize(out.size() + (kMaxBlockPayload - perBlockBytes), 0u);
+    }
+    return out;
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
 // buildTableContext — emit a single-block TC HN.
 //
 // HN layout (deterministic; reader-side is HID-agnostic per Amendment 1):
@@ -683,9 +849,12 @@ TcResult buildTableContext(const TcColumn* cols, size_t colCount,
             VarlenAlloc va;
             va.rowMatrixOffset = s * rg.endBm + c.ibData;
             va.data            = v.bytes;
-            va.size            = v.size;
+            // A heap allocation holds at most 3580 bytes ([MS-PST]
+            // §2.3.3.3); longer cell values (e.g. a DisplayTo over a
+            // huge recipient list) are truncated for the table view.
+            va.size            = std::min(v.size, kHnAllocMax);
             varlenAllocs.push_back(va);
-            totalVarlenBytes += v.size;
+            totalVarlenBytes += va.size;
         }
     }
 
@@ -726,6 +895,12 @@ TcResult buildTableContext(const TcColumn* cols, size_t colCount,
 
     const size_t estIfInline = estimateHnSize(/*promoted=*/false);
     bool promote = false;
+    // Multi-block HN (TM-10): needed once the RowIndex outgrows one heap
+    // allocation (> 447 rows) or the promoted layout outgrows one block.
+    // Requires a subnode for the row matrix.
+    const bool multi = rowCount > 0u && firstSubnodeNid.value != 0u
+        && (rowCount > kBthRecsPerAlloc
+            || estimateHnSize(/*promoted=*/true) > kMaxHnBodyBytes);
     // Round L: backup.pst byte-diff shows real Outlook ALWAYS puts the
     // Contents Table row matrix in a subnode (hnidRows=NID, not HID),
     // even for small tables that would fit in HN. scanpst's
@@ -733,7 +908,7 @@ TcResult buildTableContext(const TcColumn* cols, size_t colCount,
     // Force promotion whenever rows exist and a subnode NID is provided.
     if (rowCount > 0u && firstSubnodeNid.value != 0u) {
         const size_t estIfPromoted = estimateHnSize(/*promoted=*/true);
-        if (estIfPromoted > kMaxHnBodyBytes) {
+        if (!multi && estIfPromoted > kMaxHnBodyBytes) {
             throw std::length_error(
                 "buildTableContext: HN body exceeds single-block cap (8176) "
                 "even after row-matrix promotion — varlen payloads in the "
@@ -748,10 +923,40 @@ TcResult buildTableContext(const TcColumn* cols, size_t colCount,
             "row-matrix-as-subnode promotion per [MS-PST] §2.3.4.4.1");
     }
 
+    // ---- Multi-block layout: allocation order is BTHHEADER, TCINFO,
+    // RowIndex leaves (447 records each), intermediate RowIndex levels
+    // (bottom-up), then varlen cells. BTHHEADER and TCINFO land at HID
+    // 0x20 / 0x40 exactly as in the single-block layout.
+    vector<size_t> mSizes, mFirst;
+    vector<std::pair<size_t, size_t>> mLevels;   // (first alloc idx, count) per BTH level
+    size_t mVarStart = 0;
+    if (multi) {
+        mSizes.push_back(8u);
+        mSizes.push_back(tcInfoSize);
+        size_t count = (rowCount + kBthRecsPerAlloc - 1u) / kBthRecsPerAlloc;
+        size_t items = rowCount;
+        for (;;) {
+            mLevels.emplace_back(mSizes.size(), count);
+            for (size_t j = 0; j < count; ++j) {
+                mSizes.push_back(8u * std::min(kBthRecsPerAlloc, items - j * kBthRecsPerAlloc));
+            }
+            if (count == 1u) break;
+            items = count;
+            count = (count + kBthRecsPerAlloc - 1u) / kBthRecsPerAlloc;
+        }
+        mVarStart = mSizes.size();
+        for (const auto& v : varlenAllocs) mSizes.push_back(v.size);
+        mFirst = planHnPages(mSizes);
+        for (size_t j = 0; j < varlenAllocs.size(); ++j) {
+            detail::writeU32(rowMatrix.data() + varlenAllocs[j].rowMatrixOffset, 0,
+                             hnHidFor(mFirst, mVarStart + j));
+        }
+    }
+
     // ---- Patch row-matrix varlen HIDs with the right slot start ----
     // Without promotion: row matrix is HN slot 4, varlens start at 5.
     // With promotion: row matrix moves to a subnode, varlens shift to 4.
-    {
+    if (!multi) {
         uint16_t nextVarlenSlot = static_cast<uint16_t>(promote ? 4u : 5u);
         for (auto& v : varlenAllocs) {
             const uint32_t hid = makeHid(nextVarlenSlot++);
@@ -807,11 +1012,51 @@ TcResult buildTableContext(const TcColumn* cols, size_t colCount,
     }
 
     TcResult out;
-    out.hnBytes = buildHeapOnNode(allocs.data(), allocs.size(),
-                                  /*bClientSig=*/kBClientSigTC,
-                                  /*hidUserRoot=*/makeHid(2));    // TCINFO at HID 0x40
+    if (multi) {
+        // Intermediate RowIndex records: {first key of child, child HID}.
+        vector<vector<uint8_t>> inter;
+        for (size_t L = 1; L < mLevels.size(); ++L) {
+            const size_t childFirst = mLevels[L - 1].first;
+            const size_t childCount = mLevels[L - 1].second;
+            for (size_t j = 0; j < mLevels[L].second; ++j) {
+                const size_t c0 = j * kBthRecsPerAlloc;
+                const size_t cn = std::min(kBthRecsPerAlloc, childCount - c0);
+                vector<uint8_t> recs(cn * 8u);
+                for (size_t c = 0; c < cn; ++c) {
+                    const size_t childIdx = childFirst + c0 + c;
+                    // First key of the child allocation.
+                    uint32_t key;
+                    if (L == 1) {
+                        key = detail::readU32(rowIdxLeaf.data(), (c0 + c) * kBthRecsPerAlloc * 8u);
+                    } else {
+                        key = detail::readU32(inter[childIdx - mLevels[1].first].data(), 0);
+                    }
+                    detail::writeU32(recs.data(), c * 8u, key);
+                    detail::writeU32(recs.data(), c * 8u + 4u, hnHidFor(mFirst, childIdx));
+                }
+                inter.push_back(std::move(recs));
+            }
+        }
+        const auto bthHdr = encodeBthHeader(/*cbKey=*/4, /*cbEnt=*/4,
+            static_cast<uint8_t>(mLevels.size() - 1u),
+            hnHidFor(mFirst, mLevels.back().first));
+        vector<HnAllocation> mAllocs;
+        mAllocs.reserve(mSizes.size());
+        mAllocs.push_back({bthHdr.data(), bthHdr.size()});
+        mAllocs.push_back({tcInfo.data(), tcInfo.size()});
+        for (size_t j = 0; j < mLevels[0].second; ++j) {
+            mAllocs.push_back({rowIdxLeaf.data() + j * kBthRecsPerAlloc * 8u, mSizes[2u + j]});
+        }
+        for (const auto& r : inter) mAllocs.push_back({r.data(), r.size()});
+        for (const auto& v : varlenAllocs) mAllocs.push_back({v.data, v.size});
+        out.hnBytes = emitMultiPageHn(mAllocs, mFirst, kBClientSigTC, makeHid(2));
+    } else {
+        out.hnBytes = buildHeapOnNode(allocs.data(), allocs.size(),
+                                      /*bClientSig=*/kBClientSigTC,
+                                      /*hidUserRoot=*/makeHid(2));    // TCINFO at HID 0x40
+    }
 
-    if (out.hnBytes.size() > kMaxHnBodyBytes) {
+    if (!multi && out.hnBytes.size() > kMaxHnBodyBytes) {
         // Defensive: estimateHnSize should match buildHeapOnNode bytes
         // exactly; throwing here means the estimator drifted from the
         // builder. Catch it loudly rather than ship a corrupt HN.
@@ -835,7 +1080,7 @@ TcResult buildTableContext(const TcColumn* cols, size_t colCount,
         // see ltp.hpp.)
         out.subnodes.push_back({firstSubnodeNid, /*pidTagId=*/0u,
                                 /*data=*/nullptr, /*size=*/0u});
-        out.ownedSubnodeBytes.push_back(std::move(rowMatrix));
+        out.ownedSubnodeBytes.push_back(padRowMatrixToBlocks(std::move(rowMatrix), rg.endBm));
         out.subnodes.back().data = out.ownedSubnodeBytes.back().data();
         out.subnodes.back().size = out.ownedSubnodeBytes.back().size();
     }

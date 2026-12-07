@@ -15,6 +15,13 @@ for _flag in LEGACY_PATH_FLAGS:
 
 
 @pytest.fixture(autouse=True)
+def fresh_server_error_counts(monkeypatch):
+    """The admitted client's per-worker 5xx pause count is process state; no test inherits another's."""
+    from shared import provider_http
+    monkeypatch.setattr(provider_http, "_SERVER_ERRORS", {})
+
+
+@pytest.fixture(autouse=True)
 def isolated_unit_graph_admission(request, monkeypatch):
     """Unit tests must not inherit Redis connections owned by another event loop.
 

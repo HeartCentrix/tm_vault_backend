@@ -56,6 +56,7 @@ Register **12 apps** in Taylor's Entra ID tenant. Naming convention:
 | `User.Read.All`, `Group.Read.All` | User + group discovery |
 | `Directory.Read.All` | Entra metadata |
 | `DeviceManagementManagedDevices.Read.All` | Intune (optional) |
+| `Policy.Read.All` | Conditional Access policies + security defaults (optional; without it they are recorded as an optional Entra coverage gap and not captured) |
 
 ### Why 12 apps in customer tenant is fine
 
@@ -192,6 +193,8 @@ The first sync is the painful one. Plan for **3 weeks total**.
 - Auto-tier policies move 30-day-old blobs to Cool tier.
 
 ---
+
+> Upgrading or installing this release: see `UPGRADE_AND_FRESH_INSTALL.md`.
 
 ## 5. Day-2 operations
 

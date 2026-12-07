@@ -157,30 +157,82 @@ async def test_required_file_failure_cannot_be_certified_by_retry_enqueue(store,
         assert row.blob_path is None
 
 
-async def test_one_file_changed_before_download_fails_only_that_file(store, bw, monkeypatch):
-    """Final rehearsal b8f4b55: one file whose version moved between listing and download raised
-    EnumerationFailed on its first attempt, so its whole shard failed outright (0 of 749 files stored).
-    Like a mid-download change (0929f59), it now re-fetches fresh metadata; a file that really changed is
-    queued for rescue and only that file fails. No download receipt is published for it."""
+async def test_file_edited_before_download_is_backed_up_at_its_current_version(store, bw, monkeypatch):
+    """Rehearsal f96e548: a user edit between listing and download (sim download.version_changed)
+    failed the file and left the drive PARTIAL for good: the rescue queue only accepts the listed
+    version, which no longer exists. Fresh metadata proves the new version; back that up, as the
+    next incremental would (b8f4b55 / 0929f59 failed it)."""
     from test_onedrive_resume_postgres import file_item as item
     env = await setup_worker(store, bw, monkeypatch, [item("file-1"), item("file-2")])
-    source = {"file-1": deepcopy(item("file-1")), "file-2": deepcopy(item("file-2"))}
-    source["file-2"]["eTag"] = "version-2"
+    source = {"file-1": deepcopy(item("file-1")), "file-2": deepcopy(item("file-2", eTag="version-2", size=2048))}
     install_metadata(env, source)
+    streamed = {}
 
     async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
-        return f"https://download.invalid/{file_id}?fresh", 1024, "", deepcopy(source[file_id])
+        return f"https://download.invalid/{file_id}?fresh", source[file_id]["size"], "", deepcopy(source[file_id])
 
     async def stream(**kwargs):
+        streamed[kwargs["download_url"]] = kwargs["expected_size"]
         return {"success": True, "content_sha256": "d"}
 
     env.graph.get_download_url = get_download_url
     env.worker._stream_graph_to_backend = stream
-    with pytest.raises(bw.OneDriveFilesPartlyFailed) as failed:
-        await env.run()
-    assert (failed.value.failed, failed.value.total, failed.value.uploaded) == (1, 2, 1)
+    assert await env.run() == (2, 1024 + 2048)
+    assert streamed["https://download.invalid/file-2?fresh"] == 2048
     async with store.factory() as session:
         rows = {r.external_id: r for r in await session.scalars(select(models.SnapshotItem).where(
             models.SnapshotItem.snapshot_id == env.scope.snapshot_id))}
-    assert rows["file-1"].blob_path and not rows["file-2"].blob_path
-    assert "onedrive_download_source" not in rows["file-2"].extra_data
+    edited = rows["file-2"]
+    assert edited.blob_path and edited.content_size == 2048
+    assert edited.extra_data["raw"]["eTag"] == "version-2"
+    assert edited.extra_data["onedrive_download_source"]["eTag"] == "version-2"
+
+
+async def test_file_edited_mid_download_is_backed_up_at_its_current_version(store, bw, monkeypatch):
+    """The CDN served the edited (longer) file: download_source_length_changed. The re-fetch sees
+    the edit, so the new version is captured and the drive completes."""
+    from test_onedrive_resume_postgres import file_item as item
+    env = await setup_worker(store, bw, monkeypatch, [item("file-1")])
+    source = {"file-1": deepcopy(item("file-1"))}
+    install_metadata(env, source)
+    streams = []
+
+    async def stream(**kwargs):
+        streams.append(kwargs["expected_size"])
+        if len(streams) == 1:
+            source["file-1"].update(eTag="version-2", size=2048)
+            return {"success": False, "error": "ProviderReadError: provider read download_source_length_changed"}
+        return {"success": True, "content_sha256": "d"}
+
+    async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
+        return f"https://download.invalid/{file_id}?fresh", source[file_id]["size"], "", deepcopy(source[file_id])
+
+    env.graph.get_download_url = get_download_url
+    env.worker._stream_graph_to_backend = stream
+    assert await env.run() == (1, 2048)
+    assert streams == [1024, 2048]
+
+
+async def test_refetch_waits_for_the_edit_to_reach_item_metadata(store, bw, monkeypatch):
+    """Item metadata trails the CDN by a few seconds after an edit (rehearsal: two immediate
+    re-fetches still saw the old size, the file failed). Each re-fetch waits first."""
+    from test_onedrive_resume_postgres import file_item as item
+    env = await setup_worker(store, bw, monkeypatch, [item("file-1")])
+    monkeypatch.setattr(bw, "_ONEDRIVE_REFETCH_DELAY_S", 0.2, raising=False)
+    install_metadata(env, {"file-1": deepcopy(item("file-1"))})
+    failed_at, fetched_at = [], []
+
+    async def stream(**kwargs):
+        if not failed_at:
+            failed_at.append(asyncio.get_running_loop().time())
+            return {"success": False, "error": "ProviderReadError: provider read download_source_length_changed"}
+        return {"success": True, "content_sha256": "d"}
+
+    async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
+        fetched_at.append(asyncio.get_running_loop().time())
+        return f"https://download.invalid/{file_id}?fresh", 1024, "", deepcopy(item(file_id))
+
+    env.graph.get_download_url = get_download_url
+    env.worker._stream_graph_to_backend = stream
+    assert await env.run() == (1, 1024)
+    assert fetched_at[0] - failed_at[0] >= 0.2

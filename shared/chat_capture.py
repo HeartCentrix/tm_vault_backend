@@ -30,7 +30,7 @@ from shared.chat_catalogue_identity import (
     _digest, _payload, authentication_context_fingerprint, canonical_version_fingerprint, metadata_only_attachment,
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
-from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
+from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, ChatContentInterrupted, ChatContentLengthChanged, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
 from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
     same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
@@ -242,6 +242,8 @@ class _Pass:
 
 
 class _CaptureLeaseKeeper:
+    interval = 30   # seconds between capture lease renewals
+
     def __init__(self, factory, lease):
         self.factory, self.lease, self.failure = factory, lease, None
 
@@ -254,7 +256,7 @@ class _CaptureLeaseKeeper:
     async def run(self):
         try:
             while True:
-                await asyncio.sleep(30)
+                await asyncio.sleep(self.interval)
                 async with self.factory.begin() as session:
                     self.lease = await catalogue.renew_capture(session, lease=self.lease)
         except asyncio.CancelledError:
@@ -438,11 +440,37 @@ def _hosted_marker(message):
                                                         separators=(",", ":")).encode()).hexdigest()
 
 
+async def _known_file(factory, scope, graph_id):
+    """(drive id, item id) an earlier capture of this attachment downloaded, or None."""
+    async def find(session):
+        return (await session.execute(select(ChatItemVersion.content).where(
+            ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
+            ChatItemVersion.item_type == "CHAT_ATTACHMENT", func.md5(ChatItemVersion.graph_id) == hashlib.md5(graph_id.encode()).hexdigest(),
+            ChatItemVersion.graph_id == graph_id, ChatItemVersion.object_id.is_not(None))
+            .order_by(ChatItemVersion.created_at.desc()).limit(1))).scalar()
+    content = await run_catalogue_transaction(factory, find)
+    known = (content.get("source_drive_id"), content.get("source_item_id")) if isinstance(content, dict) else (None,)
+    return known if all(isinstance(part, str) and part for part in known) else None
+
+
+async def _resolve_attachment(factory, scope, source_client, graph_id, payload):
+    """A file link Microsoft refuses (403) or no longer finds (404): a renamed or moved file keeps its
+    driveItem id, so the id an earlier capture stored still opens it (dev tenant 2026-12-07). By id,
+    404 means deleted (recorded unavailable) and 403 a drive we cannot read (stays unresolved)."""
+    try:
+        return await source_client.resolve_file(payload.get("contentUrl"))
+    except ChatGraphError as exc:
+        if (getattr(exc, "status_code", None) not in (403, 404) or getattr(exc, "code", None) == EXTERNAL_TENANT_FILE
+                or (known := await _known_file(factory, scope, graph_id)) is None):
+            raise
+    return await source_client.refresh_file(*known)
+
+
 async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
                   graph_id, parent_id, payload, stage, file_versions=None, hosted_marker=None, file_inflight=None,
                   deferred=None):
     file = item_type == "CHAT_ATTACHMENT"
-    raw = await source_client.resolve_file(payload.get("contentUrl")) if file else None
+    raw = await _resolve_attachment(factory, scope, source_client, graph_id, payload) if file else None
     payload = dict(payload)
     if file and isinstance(raw.get("file"), dict) and isinstance(raw["file"].get("mimeType"), str):
         payload["captured_content_type"] = raw["file"]["mimeType"]
@@ -548,13 +576,27 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         mark("onedrive_version_lookup")
         if backed_up is not None and (item := await reused(backed_up)) is not None:
             return item
-    opened = source_client.open_file(raw) if file else source_client.open_hosted(scope.chat_id, parent_id, graph_id)
     async with AsyncExitStack() as spools:
-        async with opened as (chunks, expected_size, content_type):
-            if isinstance(content_type, str) and content_type:
-                payload.setdefault("captured_content_type", content_type)
-            spooled = await spools.enter_async_context(
-                spool_chat_content(keeper.guard(chunks), expected_size=expected_size))
+        # A connection dropped mid-body (hosted $value cannot resume) is read again from byte 0:
+        # one reset must not leave the chat PARTIAL (rehearsal 2026-12-06).
+        for tries_left in reversed(range(3)):
+            opened = source_client.open_file(raw) if file else source_client.open_hosted(scope.chat_id, parent_id, graph_id)
+            try:
+                async with opened as (chunks, expected_size, content_type):
+                    if isinstance(content_type, str) and content_type:
+                        payload.setdefault("captured_content_type", content_type)
+                    spooled = await spools.enter_async_context(
+                        spool_chat_content(keeper.guard(chunks), expected_size=expected_size))
+                break
+            except ChatContentInterrupted:
+                if not tries_left:
+                    raise
+            except ChatContentLengthChanged as exc:
+                # Edited between resolve and download: movement, like an edit seen by the refresh
+                # below, so the capture restarts with the new version (rehearsal f96e548).
+                if file:
+                    raise ChatSourceMovement("required file changed before download") from exc
+                raise
         mark("download")
         # Verified EOF closes the provider response before refresh/upload work.
         if file:
@@ -1165,11 +1207,11 @@ async def _publish_copy(*, scope, session_factory, inventory_id, folder_path, ex
                                  started=started, label=label, provenance=provenance)
 
 
-async def _reject(scope, session_factory, lease, label, provenance):
+async def _reject(scope, session_factory, lease, label, provenance, verdict="rejected"):
     async def discard(session):
-        await _discard_attempt(session, lease, scope, f"{label} rejected")
+        await _discard_attempt(session, lease, scope, f"{label} {verdict}")
     await run_catalogue_transaction(session_factory, discard)
-    logger.warning("%s_rejected chat=%s provenance=%s", label, scope.chat_id, provenance)
+    logger.warning("%s_%s chat=%s provenance=%s", label, verdict, scope.chat_id, provenance)
     return None
 
 
@@ -1516,7 +1558,16 @@ class _ExportMessages(_FeedMessages):
             raise
 
 
-async def capture_from_export(*, scopes, source, session_factory, storage, folders, filters) -> tuple[dict, set]:
+async def capture_from_export(**kwargs) -> tuple[dict, set]:
+    """_capture_from_export holding the turn: once begun, a sweep or capture handed back mid-way starts over
+    from nothing next turn (26k rows on a throttled tenant never fit one turn), so provider deferrals are
+    slept out in place (provider_hold_turn_scope, bounded by GRAPH_MAX_CUMULATIVE_WAIT_SECONDS)."""
+    from shared.provider_runtime import provider_hold_turn_scope
+    async with provider_hold_turn_scope():
+        return await _capture_from_export(**kwargs)
+
+
+async def _capture_from_export(*, scopes, source, session_factory, storage, folders, filters) -> tuple[dict, set]:
     """({chat id: result}, ids of chats with no prior capture whose whole-history sweep held no rows) for chats
     whose direct read Microsoft refused (403), from ONE sweep of the principal's Teams export (getAllMessages,
     shared by all of them). A chat this member captured COMPLETE before takes
@@ -1649,8 +1700,10 @@ async def _rebuild(*, scope, source, storage, session_factory, version, attempt,
                                        started=started, label=label, provenance=provenance)
     except (asyncio.CancelledError, ProviderTurnDeferred):
         # A capture deadline, a handed-back turn or shutdown: free the fence (bounded) so a later attempt can start.
+        # "interrupted", not "rejected": the next turn retries it (only a rejection waits for the next backup).
         with suppress(Exception, asyncio.CancelledError):
-            await run_bounded(_reject(scope, session_factory, keeper.lease, label, provenance), timeout_s=10)
+            await run_bounded(_reject(scope, session_factory, keeper.lease, label, provenance, "interrupted"),
+                              timeout_s=10)
         raise
     except catalogue.ChatCatalogueConflict:
         raise

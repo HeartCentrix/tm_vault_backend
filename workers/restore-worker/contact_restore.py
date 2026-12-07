@@ -21,7 +21,8 @@ Handles USER_CONTACT snapshot items at scale:
 
 Mode semantics mirror MailRestoreEngine:
     MODE_SEPARATE  — restore into a timestamped subfolder under the
-                     target user's root contactFolders ("Restored by TMvault/…").
+                     target user's root contactFolders ("Restored by TMvault/…"),
+                     each source folder (nested ones too) recreated under it.
                      Leaves existing contacts untouched; default.
     MODE_OVERWRITE — restore directly into the original folder_path.
                      Duplicates across retries are possible; upstream
@@ -37,7 +38,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -70,6 +71,7 @@ class _ContactTask:
     dest_folder_path: str
     dest_folder_id: Optional[str] = None
     attempts: int = 0
+    item: Any = None
 
 
 @dataclass
@@ -88,7 +90,51 @@ class _RunStats:
     skipped: int = 0
     folders_ensured: int = 0
     batches_sent: int = 0
+    photos_failed: int = 0
     items: List[_Outcome] = field(default_factory=list)
+
+
+async def load_contact_photo(item) -> Optional[Tuple[bytes, str]]:
+    """``(bytes, contentType)`` of the photo backup stored for this contact
+    (``extra_data["photo"]``), or None when it has none / the blob is gone
+    or unreadable."""
+    meta = getattr(item, "extra_data", None) or {}
+    photo = meta.get("photo") if isinstance(meta, dict) else None
+    if not isinstance(photo, dict) or not photo.get("blob_path"):
+        return None
+    from shared.azure_storage import azure_storage_manager
+    from mail_fetch import _download_first_hit
+    try:
+        data, _ = await _download_first_hit(
+            azure_storage_manager.get_shard_for_item(item),
+            [photo.get("container")], photo["blob_path"],
+        )
+    except Exception as e:  # a photo never fails the export / restore it rides on
+        print(f"[CONTACT-PHOTO] {photo['blob_path']}: {type(e).__name__}: {e}")
+        return None
+    return (data, photo.get("contentType") or "image/jpeg") if data else None
+
+
+async def restore_contact_photo(graph, user_id: str, contact_id: Optional[str],
+                                item, worker_id: str) -> Optional[bool]:
+    """PUT the stored photo onto a restored contact. None = no photo to
+    restore, True = restored, False = failed (logged; never raises — a
+    missing photo must not fail the contact)."""
+    meta = getattr(item, "extra_data", None) or {}
+    if not isinstance(meta, dict) or not isinstance(meta.get("photo"), dict):
+        return None
+    try:
+        if not contact_id:
+            raise ValueError("create returned no contact id")
+        photo = await load_contact_photo(item)
+        if photo is None:
+            raise FileNotFoundError(f"photo blob {meta['photo'].get('blob_path')} not found")
+        await graph.put_contact_photo(user_id, contact_id, photo[0], photo[1])
+        return True
+    except Exception as e:
+        print(f"[{worker_id}] [CONTACT-RESTORE] photo for contact={contact_id} "
+              f"failed: {type(e).__name__}: {e}")
+        return False
 
 
 def _normalize_folder(path: Optional[str]) -> str:
@@ -96,8 +142,9 @@ def _normalize_folder(path: Optional[str]) -> str:
     either ``""`` (default folder) or the folder's displayName (e.g.
     ``"Contacts"`` or ``"Vendors"``). We treat ``""`` and ``"Contacts"``
     as the default folder since Graph's default folder is named
-    ``Contacts`` in every locale we ship to."""
-    s = (path or "").strip()
+    ``Contacts`` in every locale we ship to. A ``/`` separates the levels
+    of a nested folder (``"Vendors/Key Accounts"``); empty levels drop."""
+    s = "/".join(p.strip() for p in (path or "").split("/") if p.strip())
     if not s or s.lower() == "contacts":
         return ""
     return s
@@ -131,8 +178,8 @@ class ContactRestoreEngine:
         # back-to-back restores to the same root still get unique folders
         # instead of collapsing into one.
         if self.mode == MODE_SEPARATE:
-            if separate_folder_root and separate_folder_root.strip("/"):
-                self._separate_root = separate_folder_root.strip("/")
+            if _normalize_folder(separate_folder_root):
+                self._separate_root = _normalize_folder(separate_folder_root)
             else:
                 stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
                 self._separate_root = f"{_SEPARATE_ROOT_DEFAULT}/{stamp}"
@@ -141,10 +188,12 @@ class ContactRestoreEngine:
         self._global_sem = global_sem or asyncio.Semaphore(32)
         self._per_user_sem = per_user_sem or asyncio.Semaphore(4)
         self._max_retries = max(1, int(max_retries))
-        # Folder name -> folder_id cache. Seeded by a single GET on first
-        # access so we don't create duplicates across retries or across
-        # parallel jobs for the same user.
+        # Folder path -> folder_id cache. Seeded by a single GET on first
+        # access (top level; a parent's children are listed once, the first
+        # time a nested path under it is needed) so we don't create
+        # duplicates across retries or across parallel jobs for the same user.
         self._folder_cache: Dict[str, Optional[str]] = {}
+        self._children_loaded: set = set()
         self._folder_cache_loaded = False
         self._folder_lock = asyncio.Lock()
 
@@ -165,14 +214,19 @@ class ContactRestoreEngine:
                     f"failed for user={self.user_id}: {e}; assuming empty"
                 )
                 existing = []
+            # A reload (stale id / 409) drops nested entries too: they re-list on next use.
+            self._folder_cache.clear()
+            self._children_loaded.clear()
             for f in existing:
                 name = (f.get("displayName") or "").strip()
                 if name:
                     self._folder_cache[name] = f.get("id")
             self._folder_cache_loaded = True
 
-    async def _ensure_folder(self, name: str) -> Optional[str]:
-        """Return the folder_id for ``name``, creating it if missing.
+    async def _ensure_folder(self, path: str) -> Optional[str]:
+        """Return the folder_id for ``path``, creating it if missing; a
+        nested path ensures its parent first and creates the last level
+        under it (``/contactFolders/{parent}/childFolders``).
         Returns ``None`` when the caller should fall back to the default
         Contacts folder (name empty, no permission, or a benign failure).
 
@@ -181,21 +235,37 @@ class ContactRestoreEngine:
         create failure, which deadlocked because asyncio ``Lock`` is
         non-reentrant. Classify and return instead of re-listing under
         the lock."""
-        if not name:
+        if not path:
             return None
         await self._load_folder_cache()
-        fid = self._folder_cache.get(name)
+        fid = self._folder_cache.get(path)
         if fid is not None:
             return fid
+        parent_path, _, name = path.rpartition("/")
+        parent_id = await self._ensure_folder(parent_path) if parent_path else None
+        if parent_path and parent_id is None:
+            return None  # parent unavailable: default folder, as for a top-level failure
         async with self._folder_lock:
+            if parent_id and parent_id not in self._children_loaded:
+                self._children_loaded.add(parent_id)
+                try:
+                    for f in await self.graph.list_contact_folders(self.user_id, parent_folder_id=parent_id):
+                        n = (f.get("displayName") or "").strip()
+                        if n:
+                            self._folder_cache.setdefault(f"{parent_path}/{n}", f.get("id"))
+                except Exception as e:
+                    print(f"[{self.worker_id}] [CONTACT-RESTORE] listing children of "
+                          f"{parent_path!r} failed: {e}; assuming none")
             # Double-check under the lock in case another task populated.
-            fid = self._folder_cache.get(name)
+            fid = self._folder_cache.get(path)
             if fid is not None:
                 return fid
             try:
-                created = await self.graph.create_contact_folder(self.user_id, name)
+                created = await (
+                    self.graph.create_contact_folder(self.user_id, name, parent_folder_id=parent_id)
+                    if parent_id else self.graph.create_contact_folder(self.user_id, name))
                 fid = created.get("id")
-                self._folder_cache[name] = fid
+                self._folder_cache[path] = fid
                 return fid
             except httpx.HTTPStatusError as e:
                 status = e.response.status_code if e.response is not None else 0
@@ -205,10 +275,10 @@ class ContactRestoreEngine:
                     # the rest of the batch falls back to the default
                     # folder (or also fails there) without another
                     # round-trip per task.
-                    self._folder_cache[name] = None
+                    self._folder_cache[path] = None
                     print(
                         f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                        f"{name!r} denied (status={status}); falling back to default folder"
+                        f"{path!r} denied (status={status}); falling back to default folder"
                     )
                     return None
                 if status == 409:
@@ -218,7 +288,7 @@ class ContactRestoreEngine:
                     self._folder_cache_loaded = False
                     print(
                         f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                        f"{name!r} conflict (409); will refresh on next access"
+                        f"{path!r} conflict (409); will refresh on next access"
                     )
                     return None
                 # Other HTTP errors (429/5xx): BatchClient retries at the
@@ -226,35 +296,29 @@ class ContactRestoreEngine:
                 # exception from create_contact_folder. Log and fall back.
                 print(
                     f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                    f"{name!r} http error {status}: {e}; falling back to default folder"
+                    f"{path!r} http error {status}: {e}; falling back to default folder"
                 )
-                self._folder_cache[name] = None
+                self._folder_cache[path] = None
                 return None
             except Exception as e:
                 print(
                     f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                    f"{name!r} unexpected: {type(e).__name__}: {e}; "
+                    f"{path!r} unexpected: {type(e).__name__}: {e}; "
                     f"falling back to default folder"
                 )
-                self._folder_cache[name] = None
+                self._folder_cache[path] = None
                 return None
 
     async def _resolve_dest_folder(self, task: _ContactTask) -> None:
         """Populate ``task.dest_folder_id`` based on mode + source folder."""
         src = _normalize_folder(task.source_folder_path)
         if self.mode == MODE_SEPARATE:
-            # Collapse everything into the timestamped root so restores
-            # don't collide with existing contacts in the user's default
-            # folder. The (admittedly lossy) source folder is encoded
-            # into the displayName prefix for traceability.
-            target = self._separate_root
+            # Rebuild the source tree under the target root (like mail's
+            # separate-folder mode) so restores don't collide with existing
+            # contacts and nested folders keep their nesting.
+            target = f"{self._separate_root}/{src}" if src else self._separate_root
             task.dest_folder_path = target
             task.dest_folder_id = await self._ensure_folder(target)
-            if src:
-                # Preserve provenance in displayName so a user can tell
-                # which original folder a restored row came from.
-                dn = task.payload.get("displayName") or task.display_name
-                task.payload["displayName"] = f"[{src}] {dn}"
             return
         # OVERWRITE — route back into the original folder if named,
         # else the default Contacts folder.
@@ -300,16 +364,29 @@ class ContactRestoreEngine:
                         self._record_failure(t, f"batch submit: {e}")
                     return
 
-        # Per-subrequest bookkeeping. 429/503 have already been retried
-        # inside BatchClient; if they're still here the retry budget
-        # ran out.
+        # Per-subrequest bookkeeping. BatchClient never replays a non-GET
+        # sub-request, so a throttled create (429: Graph did not run it)
+        # is sent again here after its Retry-After.
         retry_bucket: List[_ContactTask] = []
+        throttled: List[_ContactTask] = []
+        photo_puts: List[tuple] = []
+        wait_s = 1.0
         for sub_id, resp in responses.items():
             t = by_id.get(sub_id)
             if t is None:
                 continue
             if 200 <= resp.status < 300:
                 self._record_created(t)
+                if isinstance((getattr(t.item, "extra_data", None) or {}).get("photo"), dict):
+                    photo_puts.append((t, resp.body.get("id") if isinstance(resp.body, dict) else None))
+                continue
+            if resp.status == 429 and t.attempts < self._max_retries:
+                t.attempts += 1
+                throttled.append(t)
+                try:
+                    wait_s = max(wait_s, float((resp.headers or {}).get("Retry-After") or 0))
+                except ValueError:
+                    pass
                 continue
             if resp.status == 404 and t.dest_folder_id is not None:
                 # Folder id may be stale (deleted by the user between
@@ -326,11 +403,22 @@ class ContactRestoreEngine:
                 f"status={resp.status} body={_resp_snippet(resp.body)}",
             )
 
+        # Photos go on after the create, under the same mailbox gates.
+        for t, new_id in photo_puts:
+            async with self._global_sem:
+                async with self._per_user_sem:
+                    ok = await restore_contact_photo(self.graph, self.user_id, new_id, t.item, self.worker_id)
+            if ok is False:
+                self._stats.photos_failed += 1
+
         # Re-enqueue 404-bucket items via single-item batches so a stale
         # folder reference doesn't sink a full batch of 20.
         for t in retry_bucket:
             await self._resolve_dest_folder(t)
             await self._send_batch([t])
+        if throttled:
+            await asyncio.sleep(min(wait_s, 120.0))
+            await self._send_batch(throttled)
 
     def _record_created(self, t: _ContactTask) -> None:
         self._stats.created += 1
@@ -402,6 +490,7 @@ class ContactRestoreEngine:
                 payload=raw,
                 source_folder_path=str(getattr(it, "folder_path", None) or ""),
                 dest_folder_path="",
+                item=it,
             ))
 
         # Folder-ensure phase — dedupe by destination before calling Graph
@@ -434,7 +523,8 @@ class ContactRestoreEngine:
             f"[{self.worker_id}] [CONTACT-RESTORE] summary user={self.user_id} "
             f"created={self._stats.created} failed={self._stats.failed} "
             f"skipped={self._stats.skipped} folders_ensured={self._stats.folders_ensured} "
-            f"batches={self._stats.batches_sent} mode={self.mode}",
+            f"batches={self._stats.batches_sent} photos_failed={self._stats.photos_failed} "
+            f"mode={self.mode}",
             flush=True,
         )
         return self._serialize()
@@ -446,6 +536,7 @@ class ContactRestoreEngine:
             "skipped": self._stats.skipped,
             "folders_ensured": self._stats.folders_ensured,
             "batches_sent": self._stats.batches_sent,
+            "photos_failed": self._stats.photos_failed,
             "items": [
                 {
                     "item_id": o.item_id,

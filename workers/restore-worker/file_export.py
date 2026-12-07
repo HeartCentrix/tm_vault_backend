@@ -111,7 +111,13 @@ class FileFolderExportTask:
                     )
                 continue
 
-            blob_path = await self._resolve_blob_path(item)
+            extra = getattr(item, "extra_data", None) or getattr(item, "metadata", None) or {}
+            typed_list_row = (
+                getattr(item, "item_type", None) == "SHAREPOINT_LIST_ITEM"
+                and isinstance(extra, dict) and extra.get("typed_list_item") is True
+            )
+            # These rows deliberately have no file bytes. Don't search storage for an old pseudo-file.
+            blob_path = None if typed_list_row else await self._resolve_blob_path(item)
             if not blob_path:
                 # No blob_path doesn't always mean "not backed up" — some
                 # item types hold their payload directly in
@@ -123,11 +129,13 @@ class FileFolderExportTask:
                 # selections (files + list items in one folder) produce
                 # a complete archive.
                 raw_payload = None
-                extra = getattr(item, "extra_data", None) or getattr(item, "metadata", None) or {}
                 if isinstance(extra, dict):
                     candidate = extra.get("raw")
                     if isinstance(candidate, (dict, list)) and candidate:
                         raw_payload = candidate
+                    elif typed_list_row:
+                        raw_payload = {"fields": extra.get("fields_raw") or {},
+                                       "columns": extra.get("columns") or {}}
                 if raw_payload is not None:
                     item_folder = (getattr(item, "folder_path", None) or self.folder_name or "").strip("/")
                     item_name = name or ext_id

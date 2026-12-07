@@ -30,6 +30,7 @@ from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
 from shared._graph_retry import _is_retryable, _retry_after_seconds  # noqa: F401  (re-exported so mail tests work unchanged)
+from shared.provider_read import ProviderReadBudget, ProviderReadError
 
 
 # ----- Mode enum-ish ---------------------------------------------------
@@ -56,7 +57,8 @@ class MailRestorePlan:
 class ItemOutcome:
     item_id: str
     external_id: str
-    outcome: str             # "created" | "updated" | "skipped" | "failed"
+    outcome: str             # "created" | "updated" | "skipped" | "failed" | "partial"
+    attachments_failed: int = 0
     graph_message_id: Optional[str] = None
     reason: Optional[str] = None
 
@@ -330,12 +332,12 @@ class MailRestoreEngine:
         from_obj = raw.get("from") or raw.get("sender") or {}
         ea = (from_obj or {}).get("emailAddress") or {}
         try:
-            await self.graph.patch_sender_extended_properties(
+            await self._throttled(lambda: self.graph.patch_sender_extended_properties(
                 self.graph_user_id,
                 new_id,
                 sender_name=ea.get("name"),
                 sender_address=ea.get("address"),
-            )
+            ))
         except Exception as e:
             print(f"[{self.worker_id}] [MAIL-RESTORE] sender patch failed: {type(e).__name__}: {e}")
 
@@ -344,12 +346,12 @@ class MailRestoreEngine:
         # fields, which would otherwise show every restored mail as
         # "today" in Outlook.
         try:
-            await self.graph.patch_original_timestamps(
+            await self._throttled(lambda: self.graph.patch_original_timestamps(
                 self.graph_user_id,
                 new_id,
                 sent_iso=raw.get("sentDateTime"),
                 received_iso=raw.get("receivedDateTime"),
-            )
+            ))
         except Exception as e:
             print(f"[{self.worker_id}] [MAIL-RESTORE] timestamp patch failed: {type(e).__name__}: {e}")
 
@@ -362,13 +364,17 @@ class MailRestoreEngine:
 
         moved_id = new_id
 
+        # Message stays (it exists in the mailbox) but missing attachments
+        # make it "partial": run() counts it as created AND failed so the
+        # job ends PARTIAL instead of COMPLETED.
         reason = f"attachments_failed={att_failed}" if att_failed else None
         return ItemOutcome(
             item_id=str(msg_item.id),
             external_id=msg_item.external_id,
-            outcome="created",
+            outcome="partial" if att_failed else "created",
             graph_message_id=moved_id,
             reason=reason,
+            attachments_failed=att_failed,
         )
 
     # ---- MIME builder ----
@@ -588,7 +594,7 @@ class MailRestoreEngine:
                         failed += 1
                         continue
                     if len(content_bytes) >= large_threshold:
-                        await self.graph.upload_large_attachment(
+                        await self._throttled(lambda: self.graph.upload_large_attachment(
                             self.graph_user_id,
                             new_message_id,
                             name=name,
@@ -596,7 +602,7 @@ class MailRestoreEngine:
                             content_bytes=content_bytes,
                             content_type=ed.get("content_type"),
                             is_inline=bool(ed.get("is_inline")),
-                        )
+                        ))
                     else:
                         att_payload = {
                             "@odata.type": "#microsoft.graph.fileAttachment",
@@ -611,11 +617,11 @@ class MailRestoreEngine:
                         cid = ed.get("content_id") or ed.get("contentId")
                         if cid:
                             att_payload["contentId"] = cid.strip("<>")
-                        await self.graph.post_small_attachment(
+                        await self._throttled(lambda: self.graph.post_small_attachment(
                             self.graph_user_id,
                             new_message_id,
                             att_payload,
-                        )
+                        ))
                 elif "itemattachment" in kind:
                     raw_bytes = await self._read_attachment_blob(att)
                     inner = {}
@@ -624,7 +630,7 @@ class MailRestoreEngine:
                             inner = json.loads(raw_bytes.decode("utf-8"))
                         except Exception:
                             inner = {}
-                    await self.graph.post_small_attachment(
+                    await self._throttled(lambda: self.graph.post_small_attachment(
                         self.graph_user_id,
                         new_message_id,
                         {
@@ -632,13 +638,13 @@ class MailRestoreEngine:
                             "name": name,
                             "item": inner,
                         },
-                    )
+                    ))
                 elif "referenceattachment" in kind:
                     source_url = ed.get("source_url")
                     if not source_url:
                         failed += 1
                         continue
-                    await self.graph.post_small_attachment(
+                    await self._throttled(lambda: self.graph.post_small_attachment(
                         self.graph_user_id,
                         new_message_id,
                         {
@@ -649,7 +655,7 @@ class MailRestoreEngine:
                             "permission": "view",
                             "isFolder": False,
                         },
-                    )
+                    ))
                 else:
                     failed += 1
             except Exception as e:
@@ -682,12 +688,37 @@ class MailRestoreEngine:
                 return data
         return None
 
+    @staticmethod
+    async def _throttled(call):
+        """Await ``call()``, retrying 429 / 5xx. Exchange throttling
+        (4 concurrent requests per app per mailbox) is load, not failure:
+        Retry-After is honoured and the budget is time waited, not tries —
+        5 tries with 1-16 s backoff gave up after ~40 s and dropped mail
+        (rehearsal 2026-12). Re-raises the last HTTP error when spent."""
+        budget = ProviderReadBudget(max_attempts=settings.MAIL_RESTORE_MAX_RETRIES,
+                                    max_wait=900.0, max_elapsed=1800.0, max_throttle_attempts=64)
+        while True:
+            try:
+                return await call()
+            except Exception as e:
+                if not _is_retryable(e):
+                    raise
+                try:
+                    delay = budget.retry_delay(ProviderReadError(
+                        "mail_restore", status=e.response.status_code,
+                        retry_after=_retry_after_seconds(e)))
+                except ProviderReadError:
+                    raise e from None
+                budget.attempts += 1
+                await asyncio.sleep(delay)
+
     async def run(self, items: List[SnapshotItem]) -> Dict[str, Any]:
         """Top-level driver — plan → ensure → sieve → concurrent
         create/patch → aggregate."""
         plan = self.build_plan(items)
         if not plan.messages:
-            return {"created": 0, "updated": 0, "skipped": 0, "failed": 0, "items": []}
+            return {"created": 0, "updated": 0, "skipped": 0, "failed": 0,
+                    "partial": 0, "attachments_failed": 0, "items": []}
 
         folder_map = await self.ensure_folders(plan)
         sieve = await self.build_sieve(folder_map)
@@ -697,29 +728,20 @@ class MailRestoreEngine:
 
         async def one(msg, folder_id):
             async with global_sem, per_mailbox_sem:
-                attempt = 0
-                while True:
-                    try:
-                        return await self.restore_one_message(
-                            msg,
-                            folder_id=folder_id,
-                            sieve=sieve,
-                            attachments=plan.attachments.get(msg.external_id, []),
-                        )
-                    except Exception as e:
-                        if _is_retryable(e) and attempt < settings.MAIL_RESTORE_MAX_RETRIES:
-                            delay = _retry_after_seconds(e)
-                            if delay is None:
-                                delay = min(1.0 * (2 ** attempt), 16.0)
-                            await asyncio.sleep(delay)
-                            attempt += 1
-                            continue
-                        return ItemOutcome(
-                            item_id=str(msg.id),
-                            external_id=msg.external_id,
-                            outcome="failed",
-                            reason=f"exhausted: {type(e).__name__}: {e}",
-                        )
+                try:
+                    return await self._throttled(lambda: self.restore_one_message(
+                        msg,
+                        folder_id=folder_id,
+                        sieve=sieve,
+                        attachments=plan.attachments.get(msg.external_id, []),
+                    ))
+                except Exception as e:
+                    return ItemOutcome(
+                        item_id=str(msg.id),
+                        external_id=msg.external_id,
+                        outcome="failed",
+                        reason=f"exhausted: {type(e).__name__}: {e}",
+                    )
 
         tasks: List[asyncio.Task] = []
         for bucket_key, msgs in plan.messages.items():
@@ -728,8 +750,14 @@ class MailRestoreEngine:
                 tasks.append(asyncio.create_task(one(msg, folder_id)))
         outcomes: List[ItemOutcome] = await asyncio.gather(*tasks)
 
-        summary = {"created": 0, "updated": 0, "skipped": 0, "failed": 0}
+        summary = {"created": 0, "updated": 0, "skipped": 0, "failed": 0,
+                   "partial": 0, "attachments_failed": 0}
         for o in outcomes:
             summary[o.outcome] = summary.get(o.outcome, 0) + 1
+            summary["attachments_failed"] += o.attachments_failed
+        # A partial message was created (kept) but lost attachments: it is in
+        # both counts, so callers' created+updated / failed yield PARTIAL.
+        summary["created"] += summary["partial"]
+        summary["failed"] += summary["partial"]
         summary["items"] = [o.__dict__ for o in outcomes]
         return summary

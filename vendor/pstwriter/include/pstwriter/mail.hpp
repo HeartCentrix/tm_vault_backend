@@ -145,7 +145,10 @@ MailPcResult buildMailPc(const graph::GraphMessage& msg,
 // Returns a TC HN body. The recipient TC always lives in a subnode of
 // the message PC (the message's bidSub references its block).
 // ============================================================================
-TcResult buildRecipientTc(const std::vector<graph::Recipient>& recipients);
+// rowMatrixSubnode != 0 moves the row matrix to that subnode (needed past
+// one heap block, e.g. a message with hundreds of recipients).
+TcResult buildRecipientTc(const std::vector<graph::Recipient>& recipients,
+                          Nid rowMatrixSubnode = Nid{0u});
 
 // ============================================================================
 // Attachment TC builder
@@ -159,7 +162,8 @@ struct AttachmentTcRow {
     const graph::Attachment*  attachment;
 };
 
-TcResult buildAttachmentTc(const std::vector<AttachmentTcRow>& rows);
+TcResult buildAttachmentTc(const std::vector<AttachmentTcRow>& rows,
+                           Nid rowMatrixSubnode = Nid{0u});
 
 // ============================================================================
 // Attachment PC builder

@@ -42,7 +42,7 @@ def test_failure_without_a_drive_id_holds_back_every_drive():
 
 
 def test_consumer_records_the_failing_drive():
-    body = _SRC[_SRC.index("async def drive_consumer():"):_SRC.index("async def rest_consumer():")]
+    body = _SRC[_SRC.index("async def drive_item(item):"):_SRC.index("async def rest_item(work):")]
     assert body.count('stats["drive_fail"] += 1') == body.count('failed_drive_ids", set()).add(item.get("_drive_id"))') == 2
 
 

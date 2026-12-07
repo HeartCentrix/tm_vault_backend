@@ -31,7 +31,8 @@ def capture(monkeypatch):
     names = {"_usermail_backup_attachments", "_record_enumeration_failure",
              "EnumerationFailed", "enumeration_failure_extra_data", "reconcile_enumeration_failure_status",
              "mailbox_batch_concurrency", "_mail_needs_attachments", "_mail_attachment_candidates",
-             "_mail_attachment_gap", "_degrade_for_attachment_gap", "_maybe_inline_attachment"}
+             "_mail_attachment_gap", "_degrade_for_attachment_gap", "_maybe_inline_attachment",
+             "small_attachment_reader", "mail_attachment_batch_max_bytes"}
     nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
              and n.name in names]
     snapshot = SimpleNamespace(id=uuid.uuid4(), status=SnapshotStatus.IN_PROGRESS,
@@ -58,12 +59,17 @@ def capture(monkeypatch):
                                              build_blob_path=lambda *parts: "/".join(map(str, parts))),
         # These tests predate blob-backed mail attachments; they keep the old inline threshold.
         _INLINE_ATTACHMENT_MAX_BYTES=256 * 1024, _MAIL_ATTACHMENT_INLINE_MAX_BYTES=256 * 1024,
-        _extract_cid_refs_from_body=lambda body: {"inline"},
+        _extract_cid_refs_from_body=lambda body: {"inline"}, _MAIL_ATT_BATCH_BYTES=11 * 1024 * 1024,
         ProviderDeferred=ProviderDeferred, ProviderBudgetExhausted=ProviderBudgetExhausted,
         ProviderTurnDeferred=ProviderTurnDeferred,
         JobCancelledMidFlight=type("JobCancelledMidFlight", (Exception,), {}),
         ChatCatalogueWorkLeaseMoved=type("ChatCatalogueWorkLeaseMoved", (Exception,), {}),
         RunAbandoned=type("RunAbandoned", (Exception,), {}))
+    async def no_parents_done(snapshot_id): return set()
+    async def save_nothing(items): pass
+    async def heal_nothing(*args): return []
+    namespace.update(_mail_attachment_parents_done=no_parents_done, _save_mail_attachment_items=save_nothing,
+                     _mail_attachments_to_heal=heal_nothing)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     worker = SimpleNamespace(worker_id="test-mail", ledger={})
     worker._shard_failure_ledger = lambda: worker.ledger
@@ -111,6 +117,8 @@ class Graph:
         if all(r.url.endswith("?$select=internetMessageId") for r in requests):
             # internetMessageId lookup for cross-mailbox reuse: none known, so these copies download.
             return {r.id: BatchResponse(r.id, 200, {}, {"id": r.id}) for r in requests}
+        if all("/attachments/" in r.url for r in requests):
+            return {}   # small-file content batch not served: these tests read each $value
         self.batch_calls.append([r.id for r in requests])
         result = self.batches.pop(0)
         if isinstance(result, BaseException): raise result
@@ -163,7 +171,7 @@ async def test_reuse_probe_batch_never_exceeds_mailbox_concurrency(capture, monk
 
     class ProbeGraph(Graph):
         async def batch(self, requests):
-            if all(reuse.METADATA_SELECT in r.url for r in requests):
+            if all(r.url.endswith(f"$select={reuse.METADATA_SELECT}") for r in requests):
                 probes.append(len(requests))
             return {r.id: response(r.id) for r in requests}
 
@@ -200,12 +208,12 @@ async def test_internet_message_id_lookup_batch_never_exceeds_mailbox_concurrenc
 
 async def test_attachment_listing_batch_never_exceeds_mailbox_concurrency(capture, monkeypatch):
     monkeypatch.setenv("MAIL_ATTACHMENT_CROSS_MAILBOX_REUSE", "false")
-    graph = SizedGraph(lambda url: url.endswith("/attachments"))
+    graph = SizedGraph(lambda url: url.endswith("/attachments?$select=id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId"))
     assert await run_capture(capture, graph, [f"m{i}" for i in range(10)]) == ([], 0)
     assert graph.ids == {f"m{i}" for i in range(10)} and graph.list_calls == []
     assert max(graph.sizes) <= 4
     monkeypatch.setenv("MAIL_BATCH_PER_MAILBOX", "2")
-    graph = SizedGraph(lambda url: url.endswith("/attachments"))
+    graph = SizedGraph(lambda url: url.endswith("/attachments?$select=id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId"))
     await run_capture(capture, graph, [f"m{i}" for i in range(10)])
     assert graph.sizes == [2] * 5
 
@@ -381,3 +389,161 @@ async def test_failed_content_download_is_repaired_before_the_mailbox_settles(ca
     assert all(item.extra_data["resolved"] for item in items)
     assert capture[-1]["_mail_attachment_gap"](items) == 0
     assert calls == ["binary", "binary"]
+
+
+async def test_paused_turn_keeps_finished_messages_and_resume_skips_them(capture):
+    """A pause (pace wait, 429, mailbox limit) threw away every message's attachments and the
+    resumed turn started again from the first message: big attachment-heavy mailboxes never
+    finished (fresh-1 2026-12-04: 11 turns, 0 attachments saved)."""
+    worker, resource, snapshot, tenant, ns = capture
+    saved = []
+
+    async def save(items): saved.extend(items)
+    async def parents_done(snapshot_id): return {i.extra_data["parent_item_id"] for i in saved}
+    ns["_save_mail_attachment_items"], ns["_mail_attachment_parents_done"] = save, parents_done
+    slow = attachment("b")
+    del slow["contentBytes"]
+    pause = [ProviderDeferred(None, 30)]
+
+    async def content(user_id, message_id, attachment_id):
+        if pause:
+            raise pause.pop()
+        return b"xyz"
+
+    first = Graph([{"m1": response("m1", [attachment("a")]), "m2": response("m2", [slow])}])
+    first.get_message_attachment_content = content
+    with pytest.raises(ProviderDeferred):
+        await run_capture(capture, first, ["m1", "m2"])
+    assert [i.external_id for i in saved] == ["m1::a"]
+
+    second = Graph([{"m2": response("m2", [slow])}])
+    second.get_message_attachment_content = content
+    items, _ = await run_capture(capture, second, ["m1", "m2"])
+    assert second.batch_calls == [["m2"]]
+    assert [i.external_id for i in items] == ["m2::b"] and items[0].extra_data["resolved"] is True
+
+
+async def test_large_attachment_is_listed_without_content_and_fetched_alone(capture, monkeypatch):
+    """First real tenant (2026-12-06): a mailbox with a 25 MB attachment took 24.5 min (others ~40 s).
+    Its $batch listing pulled the bytes inline as base64 (response_byte_limit, then batch_transport
+    twice at ~3 min each). Listings now ask for metadata only (contentId via the fileAttachment cast,
+    probed live: 1.3 KB for that message) and each file's bytes come from its own $value."""
+    monkeypatch.setenv("MAIL_ATTACHMENT_CROSS_MAILBOX_REUSE", "false")
+    big = {"id": "big", "@odata.type": "#microsoft.graph.fileAttachment", "name": "big.bin",
+           "contentType": "application/octet-stream", "size": 26214605, "contentId": None, "isInline": False}
+    urls, fetched = [], []
+
+    class LiveGraph(Graph):
+        async def batch(self, requests):
+            urls.extend(r.url for r in requests)
+            if any("$select=" not in r.url for r in requests):
+                raise BatchReadError("response_byte_limit", {})   # inline base64 of 25 MB
+            return {r.id: response(r.id, [big]) for r in requests}
+
+    async def content(user_id, message_id, attachment_id):
+        fetched.append(attachment_id)
+        return b"z" * 1024
+
+    graph = LiveGraph([])
+    graph.get_message_attachment_content = content
+    items, size = await run_capture(capture, graph, ["m"])
+    assert urls == ["/users/user/messages/m/attachments?$select=id,name,contentType,size,isInline,"
+                    "microsoft.graph.fileAttachment/contentId"]
+    assert fetched == ["big"] and graph.list_calls == []
+    assert [i.external_id for i in items] == ["m::big"] and items[0].extra_data["resolved"] is True
+
+
+async def test_single_message_listing_asks_for_metadata_only(monkeypatch):
+    from shared.graph_client import GraphClient
+    gc, seen = GraphClient("app", "secret", "tenant"), []
+
+    async def get(url, params=None, **kw):
+        seen.append(params)
+        return {"value": []}
+    monkeypatch.setattr(gc, "_get", get)
+    await gc.list_message_attachments("user", "m")
+    assert seen == [{"$top": "100", "$select": "id,name,contentType,size,isInline,"
+                                               "microsoft.graph.fileAttachment/contentId"}]
+
+
+class ContentGraph:
+    """Metadata listings (3bf8d70) carry no contentBytes; small files come back in $batch, large via $value."""
+    def __init__(self, sizes, refuse=()):
+        self.sizes, self.refuse = sizes, set(refuse)
+        self.content_batches, self.values = [], []
+
+    async def batch(self, requests):
+        if all("/attachments?$select=" in r.url for r in requests):
+            return {r.id: response(r.id, [
+                {"id": aid, "@odata.type": "#microsoft.graph.fileAttachment", "name": aid,
+                 "contentType": "application/octet-stream", "size": size}
+                for aid, size in self.sizes.items()]) for r in requests}
+        if all("/attachments/" in r.url for r in requests):
+            self.content_batches.append([r.url.rsplit("/", 1)[-1] for r in requests])
+            return {r.id: BatchResponse(r.id, 403, {}, {}) if r.url.rsplit("/", 1)[-1] in self.refuse else
+                    BatchResponse(r.id, 200, {}, {"contentBytes": base64.b64encode(
+                        r.url.rsplit("/", 1)[-1].encode()).decode()}) for r in requests}
+        return {r.id: BatchResponse(r.id, 200, {}, {"id": r.id}) for r in requests}
+
+    async def get_message_attachment_content(self, user_id, message_id, att_id):
+        self.values.append(att_id)
+        return att_id.encode()
+
+
+async def test_small_file_attachments_come_back_in_batches_of_the_mailbox_cap(capture, monkeypatch):
+    monkeypatch.setenv("MAIL_BATCH_PER_MAILBOX", "20")
+    graph = ContentGraph({f"a{i}": 1000 for i in range(20)})
+    items, size = await run_capture(capture, graph, ["m"])
+    assert [len(b) for b in graph.content_batches] == [20] and graph.values == []
+    assert all(i.extra_data["resolved"] for i in items) and len(items) == 20
+    monkeypatch.delenv("MAIL_BATCH_PER_MAILBOX")
+    graph = ContentGraph({f"a{i}": 1000 for i in range(20)})
+    await run_capture(capture, graph, ["m"])
+    assert [len(b) for b in graph.content_batches] == [4] * 5 and graph.values == []
+
+
+async def test_a_large_file_attachment_streams_from_its_value_never_inline(capture):
+    graph = ContentGraph({"big": 5 * 1024 * 1024})
+    items, size = await run_capture(capture, graph, ["m"])
+    assert graph.content_batches == [] and graph.values == ["big"]
+    assert items[0].extra_data["resolved"]
+
+
+async def test_attachment_batches_stay_under_the_response_byte_budget(capture, monkeypatch):
+    monkeypatch.setenv("MAIL_BATCH_PER_MAILBOX", "20")
+    graph = ContentGraph({f"a{i}": 3 * 1024 * 1024 for i in range(4)})
+    await run_capture(capture, graph, ["m"])
+    assert sorted(len(b) for b in graph.content_batches) == [1, 3] and graph.values == []
+
+
+async def test_a_refused_batched_attachment_falls_back_to_its_value(capture):
+    graph = ContentGraph({"ok": 10, "no": 10}, refuse={"no"})
+    items, size = await run_capture(capture, graph, ["m"])
+    assert graph.values == ["no"] and all(i.extra_data["resolved"] for i in items)
+
+
+async def test_malformed_batched_file_falls_back_to_its_value(capture):
+    class MalformedContentGraph(ContentGraph):
+        async def batch(self, requests):
+            result = await super().batch(requests)
+            if all("/attachments/" in r.url for r in requests):
+                return {r.id: BatchResponse(r.id, 200, {}, {"contentBytes": "!!!!!!!!"}) for r in requests}
+            return result
+
+    graph = MalformedContentGraph({"file": 4})
+    items, _ = await run_capture(capture, graph, ["m"])
+    assert graph.values == ["file"]
+    assert items[0].content_size == 4
+
+
+async def test_batch_turn_pause_does_not_fetch_peers_individually(capture):
+    class PausedContentGraph(ContentGraph):
+        async def batch(self, requests):
+            if all("/attachments/" in r.url for r in requests):
+                raise ProviderTurnDeferred(SimpleNamespace(next_eligible_at=None))
+            return await super().batch(requests)
+
+    graph = PausedContentGraph({"a": 1, "b": 1})
+    with pytest.raises(ProviderTurnDeferred):
+        await run_capture(capture, graph, ["m"])
+    assert graph.values == []

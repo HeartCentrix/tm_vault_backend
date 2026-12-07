@@ -7,6 +7,7 @@ Handles different restore types:
 """
 import asyncio
 import json
+import re
 import uuid
 import zipfile
 import io
@@ -14,8 +15,10 @@ import base64
 import hashlib
 import tempfile
 from datetime import datetime
+from collections import Counter
 from typing import Dict, List, Any, Optional, Tuple, NamedTuple
 from pathlib import Path
+from time import monotonic
 import aio_pika
 from aio_pika import Message, IncomingMessage
 import httpx
@@ -47,6 +50,8 @@ from contact_restore import (
     ContactRestoreEngine,
     MODE_OVERWRITE as CONTACT_MODE_OVERWRITE,
     MODE_SEPARATE as CONTACT_MODE_SEPARATE,
+    load_contact_photo,
+    restore_contact_photo,
 )
 
 # This worker logs via print(); shared.* modules log via logging — without a
@@ -75,6 +80,27 @@ _SIBLING_EXCLUDED_STATES = (
 )
 
 
+async def _picked_snapshots(session, picked_uuids, explicit=False):
+    """``(picks newest first, superseded pick ids)``: one pick per resource - its newest listed point.
+    Each pick reads its resource's whole point (history included), so two listed points of one mailbox
+    exported every item twice. With ``explicit`` item ids the older points stay, marked superseded:
+    they contribute only the explicitly picked rows (a picked row may live only in an older point).
+    Chat-catalogue picks read their exact snapshot (no history) and are all kept."""
+    rows = (await session.execute(select(Snapshot).where(Snapshot.id.in_(picked_uuids))
+                                  .order_by(Snapshot.created_at.desc(), Snapshot.id.desc()))).scalars().all()
+    seen: set = set()
+    picked, superseded = [], set()
+    for row in rows:
+        if (row.extra_data or {}).get("chat_inventory_format") != 1:
+            if row.resource_id in seen:
+                if not explicit:
+                    continue
+                superseded.add(row.id)
+            seen.add(row.resource_id)
+        picked.append(row)
+    return picked, superseded
+
+
 async def _point_read(session, picked):
     """The Recovery anchor read of restore point ``picked`` - the same restore point, row source, dedup key
     and live rule as browse (shared.snapshot_reuse.restore_point) - as ``(entity, key, family types,
@@ -92,6 +118,94 @@ async def _point_read(session, picked):
     other = sorted(await resource_item_types(session, sibling_ids) - set(point.fam))
     entity = point_entity(point, sibling_ids, other)
     return entity, func.coalesce(entity.external_id, cast(entity.id, String)), point.fam, sibling_ids
+
+
+async def _sibling_export_snapshots(session, picked_snapshot_id, needed_resource_types) -> list:
+    """Snapshot ids a "Download all" adds for the picked snapshot's sibling resources (same user
+    parent) whose type is in ``needed_resource_types``; the picked resource itself is never added.
+    One restore point per sibling - its newest usable snapshot, what its Recovery tab shows: each
+    pick streams its whole point (history included), so adding older points duplicated every item."""
+    from sqlalchemy import or_
+    first_snap = await session.get(Snapshot, uuid.UUID(str(picked_snapshot_id)))
+    picked_resource = first_snap and await session.get(Resource, first_snap.resource_id)
+    if not picked_resource:
+        return []
+    parent_id = getattr(picked_resource, "parent_resource_id", None) or picked_resource.id
+    sibling_rows = (await session.execute(select(Resource).where(
+        or_(Resource.parent_resource_id == parent_id, Resource.id == parent_id)))).scalars().all()
+    added: list = []
+    for sib in sibling_rows:
+        sib_type = sib.type.value if hasattr(sib.type, "value") else str(sib.type)
+        if sib_type not in needed_resource_types or sib.id == picked_resource.id:
+            continue
+        newest = (await session.execute(
+            select(Snapshot.id).where(Snapshot.resource_id == sib.id,
+                                      Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES))
+            .order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(1)
+        )).scalar()
+        if newest is not None:
+            added.append(str(newest))
+    return added
+
+
+# Resource types holding each exported item type: what a "Download all" adds from the user's siblings.
+_EXPORT_ITEM_RESOURCE_TYPES = {
+    "EMAIL": {"USER_MAIL", "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "M365_GROUP"},
+    "CALENDAR_EVENT": {"USER_CALENDAR", "M365_GROUP"},
+    "USER_CONTACT": {"USER_CONTACTS"},
+    "ARCHIVE_ITEM": {"USER_ARCHIVE"},
+    # Non-PST workloads - files come through verbatim into the zip.
+    "ONEDRIVE_FILE": {"USER_ONEDRIVE", "ONEDRIVE"},
+    "FILE": {"USER_ONEDRIVE", "ONEDRIVE", "SHAREPOINT_SITE"},
+}
+
+
+async def _with_sibling_export_snapshots(session, snapshot_ids, item_types) -> list:
+    """``snapshot_ids`` plus what a "Download all" of ``item_types`` adds: each needed sibling resource
+    of the picked one (Mail / Calendar / Contacts / OneDrive are separate resources under one user),
+    from its newest usable point (_sibling_export_snapshots). Best-effort: on error, the picks alone."""
+    snapshot_ids = [str(s) for s in snapshot_ids]
+    needed = set().union(*(_EXPORT_ITEM_RESOURCE_TYPES.get(t, set()) for t in item_types))
+    if not snapshot_ids or not needed:
+        return snapshot_ids
+    try:
+        added = await _sibling_export_snapshots(session, snapshot_ids[0], needed)
+    except Exception as exc:
+        print(f"sibling-resource expansion failed (non-fatal): {exc}", flush=True)
+        return snapshot_ids
+    added = [s for s in added if s not in snapshot_ids]
+    if added:
+        print(f"expanded snapshots for cross-workload export: {len(added)} added", flush=True)
+    return snapshot_ids + added
+
+
+async def _export_resource_labels(session, snapshot_ids):
+    """``(label by snapshot, snapshot -> resource, label by resource, primary resource id)`` for the
+    export's snapshots: one human-readable label (and one PST filename) per resource. Maps every
+    snapshot of those resources - a restore point's rows carry older snapshots' ids."""
+    by_snapshot: Dict[str, str] = {}
+    to_resource: Dict[str, str] = {}
+    by_resource: Dict[str, str] = {}
+    primary = ""
+    rows = (await session.execute(
+        select(Snapshot.id, Snapshot.resource_id, Resource.display_name, Resource.email)
+        .join(Resource, Resource.id == Snapshot.resource_id)
+        .where(Snapshot.resource_id.in_(select(Snapshot.resource_id).where(
+            Snapshot.id.in_([uuid.UUID(str(s)) for s in snapshot_ids]))))
+    )).all()
+    for sid, rid, dn, email in rows:
+        raw = (
+            (email.split("@")[0] if email else None)
+            or (dn.split("—")[-1].strip() if dn and "—" in dn else dn)
+            or ""
+        )
+        label = "".join(ch for ch in (raw or "") if ch.isalnum() or ch in "-_") or str(sid)[:8]
+        by_snapshot[str(sid)] = label
+        to_resource[str(sid)] = str(rid)
+        by_resource[str(rid)] = label
+        if not primary and rid:
+            primary = str(rid)
+    return by_snapshot, to_resource, by_resource, primary
 
 
 def _point_latest(entity, key, *columns):
@@ -262,6 +376,12 @@ def _safe_name(name: str) -> str:
     return s[:120]
 
 
+def _contact_zip_dir(folder: str) -> str:
+    """Zip directory for a contact folder_path: one sanitised dir per level of
+    a nested folder ("Vendors/Key Accounts")."""
+    return "/".join(_safe_name(p) for p in (folder or "").split("/") if p.strip()) or "Contacts"
+
+
 def _html_escape(value: Any) -> str:
     """Minimal HTML escape for calendar provenance banners.
     We only ship four chars into rendered HTML (name, email, subject,
@@ -291,7 +411,7 @@ _EVENT_STRIP_FIELDS = {
     # identity-bound — owned by the target user after restore
     "organizer", "isOrganizer", "responseStatus",
     # series relationship — only valid on the original series
-    "seriesMasterId", "occurrenceId",
+    "seriesMasterId", "occurrenceId", "cancelledOccurrences",
     # attendees go into the body banner (afi-parity: no invite storm)
     "attendees",
 }
@@ -455,7 +575,221 @@ def _series_children_restored_by_master(items, raw_of):
             if it.item_type == "CALENDAR_EVENT" and (raw_of(it) or {}).get("seriesMasterId") in masters}
 
 
-def _event_to_ics(event: dict) -> str:
+def _ics_recurrence_rule(event: dict, start_ics: str, start_tz: str) -> Optional[str]:
+    """Convert a Graph series pattern and range to one iCalendar recurrence rule."""
+    if not start_ics:
+        return None
+    recurrence = event.get("recurrence") or {}
+    pattern = recurrence.get("pattern") or {}
+    date_range = recurrence.get("range") or {}
+    pattern_type = pattern.get("type")
+    frequency = {
+        "daily": "DAILY",
+        "weekly": "WEEKLY",
+        "absoluteMonthly": "MONTHLY",
+        "relativeMonthly": "MONTHLY",
+        "absoluteYearly": "YEARLY",
+        "relativeYearly": "YEARLY",
+    }.get(pattern_type)
+    interval = pattern.get("interval", 1)
+    if not frequency or not isinstance(interval, int) or interval < 1:
+        return None
+
+    parts = [f"FREQ={frequency}", f"INTERVAL={interval}"]
+    weekdays = dict(zip(
+        ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"),
+        ("MO", "TU", "WE", "TH", "FR", "SA", "SU"),
+    ))
+    if pattern_type in ("weekly", "relativeMonthly", "relativeYearly"):
+        days = [weekdays.get(day.lower()) for day in pattern.get("daysOfWeek") or []]
+        if not days or not all(days):
+            return None
+        parts.append("BYDAY=" + ",".join(days))
+    if pattern_type == "weekly":
+        first = (pattern.get("firstDayOfWeek") or "sunday").lower()
+        parts.append(f"WKST={weekdays.get(first, 'SU')}")
+    elif pattern_type in ("relativeMonthly", "relativeYearly"):
+        index = {"first": 1, "second": 2, "third": 3, "fourth": 4, "last": -1}
+        position = index.get(pattern.get("index") or "first")
+        if position is None:
+            return None
+        parts.append(f"BYSETPOS={position}")
+    elif pattern_type in ("absoluteMonthly", "absoluteYearly"):
+        day = pattern.get("dayOfMonth")
+        if not isinstance(day, int) or not 1 <= day <= 31:
+            return None
+        parts.append(f"BYMONTHDAY={day}")
+    if frequency == "YEARLY":
+        month = pattern.get("month")
+        if not isinstance(month, int) or not 1 <= month <= 12:
+            return None
+        parts.append(f"BYMONTH={month}")
+
+    range_type = date_range.get("type")
+    if range_type == "numbered":
+        count = date_range.get("numberOfOccurrences")
+        if not isinstance(count, int) or count < 1:
+            return None
+        parts.append(f"COUNT={count}")
+    elif range_type == "endDate":
+        from datetime import datetime, time, timezone
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            last_day = datetime.combine(datetime.strptime(date_range["endDate"], "%Y-%m-%d"), time(23, 59, 59))
+        except (KeyError, TypeError, ValueError):
+            return None
+        zone_name = date_range.get("recurrenceTimeZone") or start_tz
+        if event.get("isAllDay"):
+            parts.append(last_day.strftime("UNTIL=%Y%m%d"))
+        elif not start_tz and not start_ics.endswith("Z"):
+            parts.append(last_day.strftime("UNTIL=%Y%m%dT%H%M%S"))
+        else:
+            try:
+                zone = timezone.utc if zone_name.lower() in {
+                    "", "utc", "gmt", "coordinated universal time",
+                } else ZoneInfo(zone_name)
+            except (ZoneInfoNotFoundError, ValueError):
+                # Graph can supply a Windows zone or a tzone:// URI. COUNT preserves the inclusive
+                # wall-date boundary without guessing that zone's UTC offset.
+                from dateutil.rrule import rrulestr
+
+                try:
+                    first_day = datetime.strptime(date_range["startDate"], "%Y-%m-%d")
+                    local_until = last_day.strftime("UNTIL=%Y%m%dT%H%M%S")
+                    count = rrulestr(";".join([*parts, local_until]), dtstart=first_day).count()
+                except (KeyError, TypeError, ValueError):
+                    return None
+                if not count:
+                    return None
+                parts.append(f"COUNT={count}")
+            else:
+                until = last_day.replace(tzinfo=zone).astimezone(timezone.utc)
+                parts.append(until.strftime("UNTIL=%Y%m%dT%H%M%SZ"))
+    elif range_type != "noEnd":
+        return None
+    return "RRULE:" + ";".join(parts)
+
+
+def _calendar_cancelled_dates(event: dict):
+    """Read recurrence wall dates from the captured master's occurrence IDs."""
+    from datetime import date
+
+    ids = event.get("cancelledOccurrences")
+    if not isinstance(ids, list):
+        return None
+    if not ids:
+        return []
+    master_id = event.get("id")
+    if not isinstance(master_id, str) or not master_id:
+        return None
+    prefix = f"OID.{master_id}."
+    dates = []
+    for occurrence in ids:
+        if not isinstance(occurrence, str) or not occurrence.startswith(prefix):
+            return None
+        suffix = occurrence[len(prefix):]
+        try:
+            day = date.fromisoformat(suffix)
+        except ValueError:
+            return None
+        if day.isoformat() != suffix:
+            return None
+        dates.append(day)
+    return dates
+
+
+def _ics_cancelled_occurrences(event: dict, start_ics: str, start_tz: str):
+    """Return EXDATE lines only when captured exclusions are complete and representable."""
+    days = _calendar_cancelled_dates(event)
+    if days is None:
+        return None
+    # The RRULE repeats DTSTART's wall time, and an OID date belongs to the
+    # recurrence zone. A UTC-projected start of a series kept in another zone
+    # would drift by an hour across DST, so only expand when the zones match.
+    range_zone = (((event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
+                  or event.get("originalStartTimeZone") or start_tz)
+    utc_zones = {"utc", "gmt", "coordinated universal time"}
+    if not isinstance(range_zone, str):
+        return None
+    start_zone, series_zone = start_tz.lower(), range_zone.strip().lower()
+    if not start_zone or (start_zone != series_zone and not {start_zone, series_zone} <= utc_zones):
+        return None
+    if not re.fullmatch(r"\d{8}T\d{6}Z?", start_ics):
+        return None
+
+    dates = []
+    for day in days:
+        if event.get("isAllDay"):
+            dates.append(day.strftime("EXDATE;VALUE=DATE:%Y%m%d"))
+        else:
+            param = "" if start_ics.endswith("Z") else f";TZID={_ics_escape(start_tz)}"
+            dates.append(f"EXDATE{param}:{day:%Y%m%d}{start_ics[8:]}")
+    return dates
+
+
+def _ics_moved_exclusion(event: dict, master: dict):
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    original = event.get("originalStart")
+    if not isinstance(original, str):
+        return None
+    original = _ics_datetime({"dateTime": original, "timeZone": "UTC"})
+    if not re.fullmatch(r"\d{8}T\d{6}Z", original):
+        return None
+    if not master.get("isAllDay"):
+        return f"EXDATE:{original}"
+    zone_name = (master["start"].get("timeZone") or "").strip()
+    try:
+        zone = timezone.utc if zone_name.lower() in {"utc", "gmt", "coordinated universal time"} else ZoneInfo(zone_name)
+        day = datetime.strptime(original, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).astimezone(zone)
+        return day.strftime("EXDATE;VALUE=DATE:%Y%m%d")
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _ics_series_members(items, raw_of):
+    """Ordinary occurrences covered by an exported series, and moved originals to exclude."""
+    calendar_items = []
+    for item in items:
+        if item.item_type == "CALENDAR_EVENT":
+            event = raw_of(item)
+            if isinstance(event, dict):
+                calendar_items.append((item, event))
+    masters, incomplete = {}, set()
+    for item, event in calendar_items:
+        if event.get("type") != "seriesMaster":
+            continue
+        # An inherited master is still complete: canceling an occurrence changes the
+        # master's changeKey, so the backup re-captures it at that point.
+        start = event.get("start")
+        if isinstance(start, dict):
+            stamp = _ics_datetime(start)
+            zone = (start.get("timeZone") or "").strip()
+            if _ics_recurrence_rule(event, stamp, zone) and _ics_cancelled_occurrences(event, stamp, zone) is not None:
+                masters[item.external_id] = (item.id, event)
+
+    children, exclusions = [], {}
+    for item, event in calendar_items:
+        match = masters.get(event.get("seriesMasterId"))
+        if match is None:
+            continue
+        master_id, master = match
+        if event.get("type") == "occurrence":
+            children.append((item.id, master_id))
+        elif event.get("type") == "exception":
+            exclusion = _ics_moved_exclusion(event, master)
+            if exclusion:
+                exclusions.setdefault(master_id, set()).add(exclusion)
+            else:
+                incomplete.add(master_id)
+    for master_id in incomplete:
+        exclusions[master_id] = None
+    return {child_id for child_id, master_id in children if master_id not in incomplete}, exclusions
+
+
+def _event_to_ics(event: dict, *, excluded_starts=()) -> str:
     """Serialize a Graph event dict to a minimal VCALENDAR/VEVENT block."""
     if not isinstance(event, dict):
         return ""
@@ -485,15 +819,25 @@ def _event_to_ics(event: dict) -> str:
         f"SUMMARY:{_ics_escape(summary)}",
     ]
     if start_ics:
-        if start_tz and not start_ics.endswith("Z"):
+        if event.get("isAllDay"):
+            lines.append(f"DTSTART;VALUE=DATE:{start_ics[:8]}")
+        elif start_tz and not start_ics.endswith("Z"):
             lines.append(f"DTSTART;TZID={_ics_escape(start_tz)}:{start_ics}")
         else:
             lines.append(f"DTSTART:{start_ics}")
     if end_ics:
-        if end_tz and not end_ics.endswith("Z"):
+        if event.get("isAllDay"):
+            lines.append(f"DTEND;VALUE=DATE:{end_ics[:8]}")
+        elif end_tz and not end_ics.endswith("Z"):
             lines.append(f"DTEND;TZID={_ics_escape(end_tz)}:{end_ics}")
         else:
             lines.append(f"DTEND:{end_ics}")
+    recurrence_rule = _ics_recurrence_rule(event, start_ics, start_tz)
+    if recurrence_rule and excluded_starts is not None:
+        cancellations = _ics_cancelled_occurrences(event, start_ics, start_tz)
+        if cancellations is not None:
+            lines.append(recurrence_rule)
+            lines.extend(sorted(set(cancellations).union(excluded_starts)))
     if location:
         lines.append(f"LOCATION:{_ics_escape(location)}")
     if organizer:
@@ -521,9 +865,10 @@ def _vcard_escape(value: str) -> str:
     )
 
 
-def _contact_to_vcard(raw: dict, folder: str = "") -> str:
+def _contact_to_vcard(raw: dict, folder: str = "", photo=None) -> str:
     """vCard 3.0 representation of a Microsoft Graph contact resource.
-    Outlook + Google + Apple all import 3.0 reliably; 4.0 has Outlook quirks."""
+    Outlook + Google + Apple all import 3.0 reliably; 4.0 has Outlook quirks.
+    ``photo`` = ``(bytes, contentType)`` embeds a PHOTO, folded at 75 octets."""
     if not isinstance(raw, dict):
         raw = {}
     lines = ["BEGIN:VCARD", "VERSION:3.0"]
@@ -575,6 +920,12 @@ def _contact_to_vcard(raw: dict, folder: str = "") -> str:
 
     if folder:
         lines.append(f"X-MS-OL-DESIGN:folder={_vcard_escape(folder)}")
+
+    if photo and photo[0]:
+        kind = "PNG" if "png" in (photo[1] or "").lower() else "JPEG"
+        line = f"PHOTO;ENCODING=b;TYPE={kind}:" + base64.b64encode(photo[0]).decode("ascii")
+        # RFC 2425 §5.8.1 folding: CRLF + one space, each physical line <= 75 octets.
+        lines.append("\r\n ".join([line[:75]] + [line[i:i + 74] for i in range(75, len(line), 74)]))
 
     lines.append("END:VCARD")
     return "\r\n".join(lines) + "\r\n"
@@ -638,6 +989,41 @@ def _event_to_csv_row(event: dict) -> dict:
 _EXPORT_RESTORE_TYPES = frozenset({"EXPORT_ZIP", "EXPORT_PST", "DOWNLOAD"})
 
 
+# List templates whose rows are files: restored through the drive, never POSTed as list items.
+_SP_LIBRARY_TEMPLATES = frozenset({
+    "documentlibrary", "sitepages", "webpagelibrary", "picturelibrary", "masterpagecatalog",
+    "themecatalog", "solutioncatalog", "webtemplatecatalog", "webpartcatalog",
+})
+# Read-only / system list fields Graph refuses (or that must not be replayed) on a new list item.
+_SP_LIST_SYSTEM_FIELDS = frozenset(n.lower() for n in (
+    "Id", "Created", "Modified", "Author", "Editor", "Attachments", "FileRef", "FileLeafRef", "FileDirRef",
+    "FSObjType", "FileSystemObjectType", "UniqueId", "GUID", "owshiddenversion", "LinkTitle", "LinkTitleNoMenu",
+    "LinkTitle2", "Edit", "DocIcon", "ItemChildCount", "FolderChildCount", "AppAuthor", "AppEditor", "Order",
+    "MetaInfo", "WorkflowVersion", "ComplianceAssetId", "SelectTitle", "PermMask",
+))
+
+
+def _sp_field_value(facet: str, text: str) -> Any:
+    """A FieldValuesAsText string as Graph wants it for the column type; None = not convertible."""
+    # ponytail: en-US text only. Rows backed up with fields_raw restore typed values instead
+    # (_sp_list_item_typed_fields); this path is for older, text-only rows.
+    if facet in ("number", "currency"):
+        try:
+            return float(re.sub(r"[^\d.\-]", "", text))
+        except ValueError:
+            return None
+    if facet == "boolean":
+        return text.strip().lower() in ("yes", "true", "1")
+    if facet == "dateTime":
+        for fmt, out in (("%m/%d/%Y %I:%M %p", "%Y-%m-%dT%H:%M:%S"), ("%m/%d/%Y", "%Y-%m-%d")):
+            try:
+                return datetime.strptime(text.strip(), fmt).strftime(out)
+            except ValueError:
+                pass
+        return None
+    return text
+
+
 class RestoreOutcome(NamedTuple):
     """Terminal decision for one restore/export job — see
     decide_restore_terminal_status."""
@@ -650,6 +1036,28 @@ class RestoreOutcome(NamedTuple):
     failed: int
 
 
+_SP_SITE_LOCAL_ID_SKIP = "ids belong to the source site"
+
+
+def _sp_list_row_partially_restored(skips: List[str]) -> bool:
+    # Site-local relationships intentionally do not reuse ambiguous ids on another site.
+    return any(not reason.endswith(f"{_SP_SITE_LOCAL_ID_SKIP})") for reason in skips)
+
+
+def _sp_list_skip_actions(skips: Counter) -> List[str]:
+    """The result's manual_actions entry for list column values left out of restored list items."""
+    if not skips:
+        return []
+    return ["SharePoint list items restored without some column values: "
+            + "; ".join(f"{col} x{n}" for col, n in sorted(skips.items()))]
+
+
+def _mail_attachment_failure_actions(n: int) -> List[str]:
+    """The result's manual_actions entry for ``n`` mail attachments that did not restore."""
+    return [f"{n} mail attachment(s) could not be restored; their messages were "
+            "restored without them and counted as failed."] if n else []
+
+
 def decide_restore_terminal_status(restore_type: str, result: Dict) -> RestoreOutcome:
     """Map a handler's result counts onto the job's terminal state.
 
@@ -660,7 +1068,7 @@ def decide_restore_terminal_status(restore_type: str, result: Dict) -> RestoreOu
     for every type:
 
       succeeded == 0 and (failed > 0 or export) -> FAILED,    audit FAILURE
-      succeeded  > 0 and failed > 0             -> COMPLETED, audit PARTIAL,
+      succeeded  > 0 and failed > 0             -> PARTIAL,   audit PARTIAL,
                                                    done_with_errors=True
       otherwise                                 -> COMPLETED, audit SUCCESS
 
@@ -690,8 +1098,10 @@ def decide_restore_terminal_status(restore_type: str, result: Dict) -> RestoreOu
             JobStatus.FAILED, "FAILURE", "RESTORE_FAILED", error_message, False, succeeded, failed,
         )
     if failed > 0:
+        # JobStatus.PARTIAL, not COMPLETED: the activity feed shows it as
+        # "Partial" (10 of 11 mails restored read "Completed" before).
         return RestoreOutcome(
-            JobStatus.COMPLETED, "PARTIAL", "RESTORE_COMPLETED", None, True, succeeded, failed,
+            JobStatus.PARTIAL, "PARTIAL", "RESTORE_COMPLETED", None, True, succeeded, failed,
         )
     return RestoreOutcome(
         JobStatus.COMPLETED, "SUCCESS", "RESTORE_COMPLETED", None, False, succeeded, failed,
@@ -910,6 +1320,11 @@ class RestoreWorker:
                     # of mailbox size). All other handlers continue with the
                     # bulk-load contract that gives them a List[SnapshotItem].
                     if restore_type == "EXPORT_PST":
+                        # "Download all" from one tab: count the user's sibling workloads too,
+                        # so an empty tab with a full mailbox is not "No snapshot items".
+                        snapshot_ids = await _with_sibling_export_snapshots(
+                            session, snapshot_ids, set().union(*self._pst_export_item_types(spec)))
+                        message = {**message, "snapshotIds": snapshot_ids}
                         # Fast count check: don't materialize 100GB worth of
                         # SnapshotItem rows. Hand a stream descriptor to the
                         # PST handler — it streams items group-by-group.
@@ -926,6 +1341,14 @@ class RestoreWorker:
                             raise ValueError("No snapshot items found to restore")
                         items_to_restore = []  # PST handler ignores; uses stream
                     else:
+                        workloads = spec.get("workloads")
+                        if (restore_type == "EXPORT_ZIP" and workloads and not item_ids
+                                and not spec.get("folderPaths") and not spec.get("chatId")):
+                            # MBOX / EML / ZIP "Download all" from one tab: the user's other
+                            # requested workloads are sibling resources, as for PST.
+                            snapshot_ids = await _with_sibling_export_snapshots(session, snapshot_ids, set().union(
+                                *(self.WORKLOAD_ITEM_TYPES.get(w, set()) for w in workloads)))
+                            message = {**message, "snapshotIds": snapshot_ids}
                         items_to_restore = await self.fetch_snapshot_items(
                             session, snapshot_ids, item_ids,
                             folder_paths=spec.get("folderPaths") or [],
@@ -938,7 +1361,6 @@ class RestoreWorker:
                         # Workload filter (from RestoreModal checkboxes). When spec.workloads is
                         # None, skip filtering — back-compat for jobs submitted without the field
                         # and for Azure/Power-platform restores that don't use the M365 checkboxes.
-                        workloads = spec.get("workloads")
                         if workloads:
                             allowed: set = set()
                             for w in workloads:
@@ -1103,11 +1525,7 @@ class RestoreWorker:
             return []
 
         picked_uuids = [uuid.UUID(sid) for sid in snapshot_ids]
-        picked_rows = (
-            await session.execute(
-                select(Snapshot).where(Snapshot.id.in_(picked_uuids))
-            )
-        ).scalars().all()
+        picked_rows, superseded = await _picked_snapshots(session, picked_uuids, bool(item_ids))
 
         # ── Sibling-snapshot union ──────────────────────────────────────
         # Delta-based backups: a single INCREMENTAL snapshot only contains
@@ -1135,7 +1553,7 @@ class RestoreWorker:
                     # A stamped restore point restores exactly what browse shows of it.
                     entity, key, fam, _ = read
                     stmt = _point_latest(entity, key).execution_options(populate_existing=True)
-                    selection = _selection_clause(entity, item_ids, folder_paths)
+                    selection = _selection_clause(entity, item_ids, [] if picked.id in superseded else folder_paths)
                     if selection is not None:
                         stmt = stmt.where(selection)
                     point_rows += [r for r in (await session.execute(stmt)).scalars().all() if _point_live(r, fam)]
@@ -1170,7 +1588,8 @@ class RestoreWorker:
 
         rows = list((await session.execute(base_stmt)).scalars().all()) if sibling_ids else []
         # Newest-wins first, then drop items whose newest row is a deletion (a file deleted by then).
-        rows = [r for r in rows if not _is_file_tombstone(r)] + point_rows
+        # An explicitly picked row read from two listed points of its resource exports once.
+        rows = [r for r in rows if not _is_file_tombstone(r)] + list({r.id: r for r in point_rows}.values())
         if catalogue_ids:
             # A chat overlay's unchanged chats are its base's rows (snapshot_items_effective).
             from shared.snapshot_reuse import chat_rows
@@ -1210,7 +1629,9 @@ class RestoreWorker:
         catalogue_ids = {sid for sid, snap in snapshots.items() if (snap.extra_data or {}).get("chat_inventory_format") == 1}
         if not catalogue_ids:
             return rows
-        requested = {uuid.UUID(str(sid)) for sid in snapshot_ids or []}
+        # A reuse pointer (every chat unchanged) reads its root's rows: scope is the snapshots holding rows.
+        from shared.snapshot_reuse import resolve_snapshot_ids
+        requested = {uuid.UUID(str(sid)) for sid in await resolve_snapshot_ids(session, snapshot_ids or [])}
         if requested and not catalogue_ids <= requested:
             # Rows picked by id from a chat overlay's inherited chats carry the base's id: read
             # them back as the requested snapshot's own (no-op unless a requested id is an overlay).
@@ -1284,13 +1705,12 @@ class RestoreWorker:
             return 0
 
         picked_uuids = [uuid.UUID(sid) for sid in snapshot_ids]
-        picked_rows = (await session.execute(
-            select(Snapshot).where(Snapshot.id.in_(picked_uuids))
-        )).scalars().all()
+        picked_rows, superseded = await _picked_snapshots(session, picked_uuids, bool(item_ids))
 
         sibling_ids: set = set()
         catalogue_ids = set()
         point_total = 0
+        explicit_seen: set = set()
         point_picked = False
         if picked_rows:
             for picked in picked_rows:
@@ -1302,13 +1722,24 @@ class RestoreWorker:
                 if read is not None:
                     entity, key, fam, _ = read
                     inner = _point_latest(entity, key, entity.id, entity.item_type, entity.is_deleted)
-                    selection = _selection_clause(entity, item_ids, folder_paths)
+                    older = picked.id in superseded
+                    selection = _selection_clause(entity, item_ids, [] if older else folder_paths)
                     if selection is not None:
                         inner = inner.where(selection)
                     latest = inner.subquery()
-                    point_total += int((await session.execute(select(func.count()).select_from(latest).where(
-                        ~(latest.c.is_deleted.is_(True)
-                          & latest.c.item_type.in_(sorted(set(fam) | set(_FILE_TOMBSTONE_TYPES))))))).scalar_one() or 0)
+                    live = ~(latest.c.is_deleted.is_(True)
+                             & latest.c.item_type.in_(sorted(set(fam) | set(_FILE_TOMBSTONE_TYPES))))
+                    if older:
+                        # Only explicit ids the newer point of the resource did not already count.
+                        found = set((await session.execute(select(latest.c.id).where(live))).scalars().all())
+                        point_total += len(found - explicit_seen)
+                        explicit_seen |= found
+                    else:
+                        point_total += int((await session.execute(
+                            select(func.count()).select_from(latest).where(live))).scalar_one() or 0)
+                        if superseded:
+                            explicit_seen |= set((await session.execute(select(latest.c.id).where(
+                                live, latest.c.id.in_([uuid.UUID(i) for i in item_ids])))).scalars().all())
                     point_picked = True
                     continue
                 rows = (await session.execute(
@@ -1382,9 +1813,7 @@ class RestoreWorker:
         # Resolve sibling snapshot set ONCE, in its own short-lived session.
         async with session_factory() as session:
             picked_uuids = [uuid.UUID(sid) for sid in snapshot_ids]
-            picked_rows = (await session.execute(
-                select(Snapshot).where(Snapshot.id.in_(picked_uuids))
-            )).scalars().all()
+            picked_rows, superseded = await _picked_snapshots(session, picked_uuids, bool(item_ids))
 
             sibling_ids: set = set()
             # Each stamped restore point streams exactly what browse shows of it (the entity is plain
@@ -1395,7 +1824,7 @@ class RestoreWorker:
                 for picked in picked_rows:
                     read = await _point_read(session, picked)
                     if read is not None:
-                        point_reads.append(read)
+                        point_reads.append((read, picked.id in superseded))
                         continue
                     rows = (await session.execute(
                         select(Snapshot.id).where(
@@ -1408,7 +1837,7 @@ class RestoreWorker:
             if not sibling_ids and not point_reads:
                 sibling_ids = set(picked_uuids)
         # Series masters of picked occurrences live in any of the picks' histories.
-        master_sibling_ids = set(sibling_ids).union(*(read[3] for read in point_reads))
+        master_sibling_ids = set(sibling_ids).union(*(read[3] for read, _ in point_reads))
 
         excluded_uuids = (
             {uuid.UUID(iid) for iid in (excluded_item_ids or [])}
@@ -1481,7 +1910,11 @@ class RestoreWorker:
 
         from sqlalchemy import tuple_ as _tuple
 
-        async def _stream(point_read):
+        # Explicitly picked rows streamed so far: one may be read from two listed points of its resource.
+        explicit_ids = {uuid.UUID(i) for i in item_ids or []}
+        streamed_explicit: set = set()
+
+        async def _stream(point_read, older=False):
             last_ext = ""
             last_point = ("", "")
             while True:
@@ -1506,11 +1939,11 @@ class RestoreWorker:
                     clauses = []
                     if item_ids:
                         clauses.append(E.id.in_([uuid.UUID(i) for i in item_ids]))
-                    for prefix in prefixes:
+                    for prefix in ([] if older else prefixes):
                         # Escaped pattern — declare the ESCAPE char so a
                         # folder like /HR_2026 can't sweep in /HRX2026.
                         clauses.append(E.folder_path.like(prefix, escape=LIKE_ESCAPE))
-                    if exacts:
+                    if exacts and not older:
                         clauses.append(E.folder_path.in_(exacts))
                     if clauses:
                         inner = inner.where(_or(*clauses))
@@ -1531,14 +1964,35 @@ class RestoreWorker:
                     batch = [r for r in batch if r.id not in excluded_uuids and _point_live(r, point_read[2])]
                 else:
                     batch = [r for r in batch if r.id not in excluded_uuids and not _is_file_tombstone(r)]
+                if explicit_ids:
+                    batch = [r for r in batch if r.id not in streamed_explicit]
+                    streamed_explicit.update(r.id for r in batch if r.id in explicit_ids)
                 if batch:
                     yield batch
 
-        for point_read in list(point_reads) + ([None] if sibling_ids else []):
-            async for batch in _stream(point_read):
+        for point_read, older in list(point_reads) + ([(None, False)] if sibling_ids else []):
+            async for batch in _stream(point_read, older):
                 yield batch
 
     # ==================== Restore Handlers ====================
+
+    async def _with_email_attachments(self, mail_items: List[SnapshotItem]) -> List[SnapshotItem]:
+        """Captured attachment rows carry no folder path, so a folder- or message-scoped selection
+        holds the messages without them; add each picked message's attachments the way the export
+        pre-fetch finds them (fresh-1 2026-12-06: a folder restore created 11 messages bare)."""
+        held = {(getattr(i, "extra_data", None) or {}).get("parent_item_id")
+                for i in mail_items if i.item_type == "EMAIL_ATTACHMENT"}
+        missing = {i.external_id for i in mail_items if i.item_type == "EMAIL"} - held
+        if not missing:
+            return mail_items
+        found: List[SnapshotItem] = []
+        async for batch in self.stream_snapshot_items_by_group(
+            async_session_factory,
+            snapshot_ids=sorted({str(i.snapshot_id) for i in mail_items if i.item_type == "EMAIL"}),
+            item_ids=[], item_types={"EMAIL_ATTACHMENT"},
+        ):
+            found += [a for a in batch if (getattr(a, "extra_data", None) or {}).get("parent_item_id") in missing]
+        return list(mail_items) + found
 
     async def restore_in_place(
         self,
@@ -1565,6 +2019,14 @@ class RestoreWorker:
         # Cross-resource accumulator: Teams messages are a platform limit, surface them
         # in the aggregate manual_actions even if multiple resources contribute.
         total_teams_skipped = 0
+        total_entra_skipped = 0
+        total_entra_membership_gaps = 0
+        total_entra_members_preserved = 0
+        total_entra_members_not_captured = 0
+        total_entra_members_legacy = 0
+        mail_attachment_failures = 0
+        incomplete_calendar_series = 0
+        sp_list_skips: Counter = Counter()
 
         for resource_id, resource_items in resource_groups.items():
             # Fetch resource
@@ -1673,7 +2135,7 @@ class RestoreWorker:
                     worker_id=self.worker_id,
                     graph_user_id=graph_user_id,
                 )
-                mail_summary = await engine.run(mail_items)
+                mail_summary = await engine.run(await self._with_email_attachments(mail_items))
                 restored_count += mail_summary["created"] + mail_summary["updated"]
                 failed_count += mail_summary["failed"]
                 print(
@@ -1684,8 +2146,10 @@ class RestoreWorker:
                     f"skipped={mail_summary.get('skipped',0)}",
                     flush=True,
                 )
+                if mail_summary.get("attachments_failed"):
+                    mail_attachment_failures += mail_summary["attachments_failed"]
                 for o in mail_summary.get("items", []):
-                    if o.get("outcome") == "failed":
+                    if o.get("outcome") in ("failed", "partial"):
                         print(
                             f"[{self.worker_id}] [MAIL-RESTORE FAIL] "
                             f"ext_id={o.get('external_id')} "
@@ -1821,7 +2285,14 @@ class RestoreWorker:
                     + entra_summary.get("updated", 0)
                     + entra_summary.get("unchanged", 0)
                 )
-                failed_count += entra_summary.get("failed", 0)
+                entra_skipped = entra_summary.get("skipped", 0)
+                membership_gaps = entra_summary.get("members_skipped", 0) + entra_summary.get("members_failed", 0)
+                total_entra_skipped += entra_skipped
+                total_entra_membership_gaps += membership_gaps
+                total_entra_members_preserved += entra_summary.get("members_preserved", 0)
+                total_entra_members_not_captured += entra_summary.get("members_not_captured", 0)
+                total_entra_members_legacy += entra_summary.get("members_legacy_additive", 0)
+                failed_count += entra_summary.get("failed", 0) + entra_skipped + membership_gaps
 
             # Archive (opaque MAPI) items restore via the Graph Import/Export
             # API — replay each blob VERBATIM into its origin folder through a
@@ -1853,7 +2324,10 @@ class RestoreWorker:
             for item in resource_items:
                 try:
                     if item.item_type in ("EMAIL",):
-                        await self._restore_email_to_mailbox(graph_client, resource, item, session=session)
+                        att_failed = await self._restore_email_to_mailbox(graph_client, resource, item, session=session)
+                        if att_failed:   # message kept: restored AND failed, like MailRestoreEngine.run
+                            failed_count += 1
+                            mail_attachment_failures += att_failed
                     elif self._is_sharepoint_file(resource, item):
                         await self._restore_file_to_sharepoint(
                             graph_client, resource, item,
@@ -1863,6 +2337,11 @@ class RestoreWorker:
                         )
                     elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
                         await self._restore_file_to_onedrive(graph_client, resource, item, conflict_mode=conflict_mode)
+                    elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
+                        column_skips = await self._restore_sharepoint_list_item(
+                            graph_client, resource, item, target_site_id=sp_target_site_id)
+                        sp_list_skips.update(column_skips)
+                        failed_count += _sp_list_row_partially_restored(column_skips)
                     elif item.item_type in ("SHAREPOINT_FILE", "SHAREPOINT_LIST_ITEM"):
                         await self._restore_file_to_sharepoint(
                             graph_client, resource, item,
@@ -1873,7 +2352,12 @@ class RestoreWorker:
                     elif item.item_type == "CALENDAR_EVENT":
                         if item.id in series_children:
                             continue  # its series master recreates this occurrence
-                        await self._restore_event_to_calendar(session, graph_client, resource, item)
+                        cancellation_failed = await self._restore_event_to_calendar(
+                            session, graph_client, resource, item,
+                        )
+                        if cancellation_failed:
+                            failed_count += 1  # The series exists, with incomplete exclusions.
+                            incomplete_calendar_series += 1
                     elif item.item_type == "USER_CONTACT":
                         await self._restore_contact_to_mailbox(graph_client, resource, item)
                     elif item.item_type == "FILE_VERSION":
@@ -1893,7 +2377,7 @@ class RestoreWorker:
                         # missing handler. Counted as skipped, not failed.
                         teams_skipped += 1
                         continue
-                    elif item.item_type in ("ENTRA_USER_PROFILE",):
+                    elif item.item_type in ("ENTRA_USER_PROFILE", "USER_PROFILE"):
                         await self._restore_entra_user(graph_client, resource, item)
                     elif item.item_type in ("ENTRA_GROUP_META",):
                         await self._restore_entra_group(graph_client, resource, item)
@@ -1927,7 +2411,30 @@ class RestoreWorker:
 
             total_teams_skipped += teams_skipped
 
-        manual_actions: List[str] = []
+        manual_actions = _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips)
+        if incomplete_calendar_series:
+            manual_actions.append(
+                f"Cancellation replay was incomplete for {incomplete_calendar_series} restored calendar "
+                "series. Review the series for extra occurrences."
+            )
+        if total_entra_skipped:
+            manual_actions.append(f"{total_entra_skipped} selected Entra item(s) are download-only. Export them as JSON.")
+        if total_entra_membership_gaps:
+            manual_actions.append(
+                f"{total_entra_membership_gaps} Entra membership operation(s) could not be completed. Review the affected memberships."
+            )
+        if total_entra_members_preserved:
+            manual_actions.append(f"Preserved {total_entra_members_preserved} live Entra membership(s) outside the backup.")
+        if total_entra_members_not_captured:
+            manual_actions.append(
+                f"Administrative unit membership is not part of the backup ({total_entra_members_not_captured} "
+                "administrative unit(s)); their live members were left unchanged."
+            )
+        if total_entra_members_legacy:
+            manual_actions.append(
+                f"{total_entra_members_legacy} group(s) came from an older backup without a completeness marker; "
+                "missing members were added and no live member was removed."
+            )
         if total_teams_skipped:
             manual_actions.append(
                 f"{total_teams_skipped} Teams message(s) skipped — Microsoft Graph has no app-only API "
@@ -1955,6 +2462,8 @@ class RestoreWorker:
 
         restored_count = 0
         failed_count = 0
+        mail_attachment_failures = 0
+        sp_list_skips: Counter = Counter()
 
         # Fetch target resource. Accept either a Resource.id (DB UUID,
         # sent by the UI's mailbox picker — unambiguous when multiple
@@ -2027,9 +2536,10 @@ class RestoreWorker:
                 worker_id=self.worker_id,
                 graph_user_id=_mail_graph_user_id(target_resource),
             )
-            mail_summary = await engine.run(mail_items)
+            mail_summary = await engine.run(await self._with_email_attachments(mail_items))
             restored_count += mail_summary["created"] + mail_summary["updated"]
             failed_count += mail_summary["failed"]
+            mail_attachment_failures += mail_summary.get("attachments_failed", 0)
 
         # Contact cross-user — same batched engine as IN_PLACE. Target
         # user id resolves through _contact_graph_user_id, which strips
@@ -2119,13 +2629,22 @@ class RestoreWorker:
         for item in items:
             try:
                 if item.item_type in ("EMAIL",):
-                    await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
+                    att_failed = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
+                    if att_failed:
+                        failed_count += 1
+                        mail_attachment_failures += att_failed
                 elif self._is_sharepoint_file(target_resource, item):
                     await self._restore_file_to_sharepoint(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
                         source_site_id=await self._item_source_site_id(session, item), session=session)
                 elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
                     await self._restore_file_to_onedrive(graph_client, target_resource, item)
+                elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
+                    column_skips = await self._restore_sharepoint_list_item(
+                        graph_client, target_resource, item, target_site_id=target_resource.external_id,
+                        source_site_id=await self._item_source_site_id(session, item))
+                    sp_list_skips.update(column_skips)
+                    failed_count += _sp_list_row_partially_restored(column_skips)
                 elif item.item_type in ("SHAREPOINT_FILE",):
                     await self._restore_file_to_sharepoint(graph_client, target_resource, item, session=session)
                 else:
@@ -2141,6 +2660,7 @@ class RestoreWorker:
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
+            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips),
             "restore_type": "CROSS_USER",
             "target_resource_id": target_user_id,
         }
@@ -2160,6 +2680,8 @@ class RestoreWorker:
         # Similar to cross-user but allows different resource types
         restored_count = 0
         failed_count = 0
+        mail_attachment_failures = 0
+        sp_list_skips: Counter = Counter()
 
         target_resource = await session.get(Resource, uuid.UUID(target_resource_id))
         if not target_resource:
@@ -2174,10 +2696,20 @@ class RestoreWorker:
         for item in items:
             try:
                 # Restore based on target resource type
-                if target_resource.type.value in ("MAILBOX", "SHARED_MAILBOX"):
-                    await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
+                if target_resource.type.value in ("MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"):
+                    att_failed = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
+                    if att_failed:
+                        failed_count += 1
+                        mail_attachment_failures += att_failed
                 elif target_resource.type.value == "ONEDRIVE":
                     await self._restore_file_to_onedrive(graph_client, target_resource, item)
+                elif (target_resource.type.value == "SHAREPOINT_SITE" and item.item_type == "SHAREPOINT_LIST_ITEM"
+                      and self._is_sharepoint_list_row(item)):
+                    column_skips = await self._restore_sharepoint_list_item(
+                        graph_client, target_resource, item, target_site_id=target_resource.external_id,
+                        source_site_id=await self._item_source_site_id(session, item))
+                    sp_list_skips.update(column_skips)
+                    failed_count += _sp_list_row_partially_restored(column_skips)
                 elif target_resource.type.value == "SHAREPOINT_SITE":
                     await self._restore_file_to_sharepoint(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
@@ -2194,8 +2726,21 @@ class RestoreWorker:
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
+            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips),
             "restore_type": "CROSS_RESOURCE",
         }
+
+    def _pst_export_item_types(self, spec: Dict):
+        """``(PST item types, raw-file item types)`` a PST export of ``spec`` carries; raw files (OneDrive
+        etc. from the selected workloads) travel into the final zip as plain blob members."""
+        raw_file_types: set = set()
+        # Archive is PST-capable (enriched archive → mail writer), so it must
+        # NOT fall into raw_file_types — else its opaque MAPI blob would be
+        # dumped into the zip as a file instead of converted to a .pst.
+        for w in (spec or {}).get("workloads") or []:
+            if w not in ("Mail", "Contacts", "Calendar", "Archive"):
+                raw_file_types |= self.WORKLOAD_ITEM_TYPES.get(w, set())
+        return set((spec or {}).get("pstIncludeTypes") or []), raw_file_types
 
     async def export_as_pst(
         self,
@@ -2345,99 +2890,12 @@ class RestoreWorker:
         _batch_size = int(_os.environ.get("PST_FETCH_BATCH_SIZE", "1000"))
 
         # ── Cross-resource expansion for "Download all" ──────────────────
-        # Each user's Mail / Calendar / Contacts / OneDrive live in
-        # SEPARATE resources under one ENTRA_USER parent. The UI sends ONE
-        # snapshot id (the currently-viewed tab), but workloads may span
-        # multiple. Find sibling resources of the same parent and add
-        # their latest snapshots so a "Download all" with multi-workload
-        # actually covers everything.
-        ITEM_TYPE_TO_RESOURCE_TYPES = {
-            "EMAIL": {"USER_MAIL", "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "M365_GROUP"},
-            "CALENDAR_EVENT": {"USER_CALENDAR", "M365_GROUP"},
-            "USER_CONTACT": {"USER_CONTACTS"},
-            "ARCHIVE_ITEM": {"USER_ARCHIVE"},
-            # Non-PST workloads — files come through verbatim into the zip.
-            "ONEDRIVE_FILE": {"USER_ONEDRIVE", "ONEDRIVE"},
-            "FILE": {"USER_ONEDRIVE", "ONEDRIVE", "SHAREPOINT_SITE"},
-        }
-        pst_include_types = set(_spec.get("pstIncludeTypes") or [])
-        # Non-PST item types from selected workloads (OneDrive files etc).
-        # These travel into the final zip as raw blob members.
-        raw_file_types: set = set()
-        if wl:
-            # Archive is PST-capable (enriched archive → mail writer), so it must
-            # NOT fall into raw_file_types — else its opaque MAPI blob would be
-            # dumped into the zip as a file instead of converted to a .pst.
-            non_pst_workloads = [w for w in wl if w not in ("Mail", "Contacts", "Calendar", "Archive")]
-            for w in non_pst_workloads:
-                raw_file_types |= self.WORKLOAD_ITEM_TYPES.get(w, set())
-        # Run sibling expansion if any cross-workload type (PST or raw) is requested.
-        all_needed_types = pst_include_types | raw_file_types
-        if snapshot_ids_stream and all_needed_types:
-            try:
-                from sqlalchemy import or_ as _or
-                # Resolve the picked snapshot's resource → parent
-                first_snap_uuid = _uuid.UUID(str(snapshot_ids_stream[0]))
-                first_snap = await session.get(Snapshot, first_snap_uuid)
-                if first_snap:
-                    picked_resource = await session.get(Resource, first_snap.resource_id)
-                    if picked_resource:
-                        parent_id = (
-                            getattr(picked_resource, "parent_resource_id", None)
-                            or picked_resource.id
-                        )
-                        # Find every sibling resource (incl. picked) under
-                        # the same parent.
-                        sibling_rows = (await session.execute(
-                            select(Resource).where(
-                                _or(
-                                    Resource.parent_resource_id == parent_id,
-                                    Resource.id == parent_id,
-                                )
-                            )
-                        )).scalars().all()
-
-                        # Determine which resource types are needed for
-                        # the requested item types (PST and raw both).
-                        needed_resource_types: set = set()
-                        for it in all_needed_types:
-                            needed_resource_types |= ITEM_TYPE_TO_RESOURCE_TYPES.get(it, set())
-
-                        # For each needed resource (other than picked),
-                        # add ALL its sibling snapshots so the streaming
-                        # fetch's newest-wins dedup runs across history.
-                        # If we only added the latest, items only modified
-                        # in earlier snapshots would be missed.
-                        existing_ids = {str(s) for s in snapshot_ids_stream}
-                        added_ids: list = []
-                        for sib in sibling_rows:
-                            sib_type = sib.type.value if hasattr(sib.type, "value") else str(sib.type)
-                            if sib_type not in needed_resource_types:
-                                continue
-                            if str(sib.id) == str(picked_resource.id):
-                                continue   # already covered
-                            sib_snaps = (await session.execute(
-                                select(Snapshot.id)
-                                .where(Snapshot.resource_id == sib.id)
-                                .order_by(Snapshot.created_at.desc())
-                            )).scalars().all()
-                            for sn_id in sib_snaps:
-                                sn_str = str(sn_id)
-                                if sn_str in existing_ids:
-                                    continue
-                                snapshot_ids_stream = list(snapshot_ids_stream) + [sn_str]
-                                existing_ids.add(sn_str)
-                                added_ids.append((sib_type, sn_str))
-                        if added_ids:
-                            print(
-                                f"[{self.worker_id}] expanded snapshots for cross-workload export: {len(added_ids)} added",
-                                flush=True,
-                            )
-            except Exception as _exp_exc:
-                print(
-                    f"[{self.worker_id}] sibling-resource expansion failed (non-fatal): {_exp_exc}",
-                    flush=True,
-                )
+        # The UI sends ONE snapshot id (the currently-viewed tab), but the
+        # workloads may span the user's sibling resources.
+        pst_include_types, raw_file_types = self._pst_export_item_types(_spec)
+        # Idempotent when process_restore_message already expanded the picks.
+        snapshot_ids_stream = await _with_sibling_export_snapshots(
+            session, snapshot_ids_stream, pst_include_types | raw_file_types)
 
         # Resolve human-readable resource label PER RESOURCE (not per
         # snapshot) so all sibling snapshots of the same user collapse
@@ -2452,24 +2910,8 @@ class RestoreWorker:
         primary_resource_id: str = ""
         if snapshot_ids_stream:
             try:
-                snap_uuids = [_uuid.UUID(str(s)) for s in snapshot_ids_stream]
-                rows = (await session.execute(
-                    select(Snapshot.id, Snapshot.resource_id, Resource.display_name, Resource.email)
-                    .join(Resource, Resource.id == Snapshot.resource_id)
-                    .where(Snapshot.id.in_(snap_uuids))
-                )).all()
-                for sid, rid, dn, email in rows:
-                    raw = (
-                        (email.split("@")[0] if email else None)
-                        or (dn.split("—")[-1].strip() if dn and "—" in dn else dn)
-                        or ""
-                    )
-                    label = "".join(ch for ch in (raw or "") if ch.isalnum() or ch in "-_") or str(sid)[:8]
-                    resource_label_by_snapshot[str(sid)] = label
-                    snapshot_to_resource[str(sid)] = str(rid)
-                    resource_label_by_resource[str(rid)] = label
-                    if not primary_resource_id and rid:
-                        primary_resource_id = str(rid)
+                (resource_label_by_snapshot, snapshot_to_resource, resource_label_by_resource,
+                 primary_resource_id) = await _export_resource_labels(session, snapshot_ids_stream)
             except Exception as _label_exc:
                 print(
                     f"[{self.worker_id}] resource label lookup failed (non-fatal): {_label_exc}",
@@ -2505,6 +2947,24 @@ class RestoreWorker:
         # item_types={"EMAIL_ATTACHMENT"} so sibling-snapshot resolution and
         # DISTINCT ON external_id newest-wins behave identically to the main
         # stream.
+        # Archive rows convert only once enriched: stage the selection's un-enriched ones now,
+        # before the attachment index (enrichment adds ARCHIVE_ATTACHMENT rows) and the stream.
+        if snapshot_ids_stream and ("ARCHIVE_ITEM" in pst_include_types or "Archive" in (wl or [])):
+            try:
+                async for _batch in self.stream_snapshot_items_by_group(
+                    async_session_factory,
+                    snapshot_ids=[str(s) for s in snapshot_ids_stream],
+                    item_ids=[str(i) for i in item_ids_stream],
+                    folder_paths=folder_paths_stream,
+                    excluded_item_ids=excluded_stream,
+                    item_types={"ARCHIVE_ITEM"},
+                    batch_size=_batch_size,
+                ):
+                    await self._enrich_archive_for_export(_batch)
+            except Exception as _arc_exc:
+                print(f"[{self.worker_id}] [ARCHIVE_EXPORT] staging pass failed (non-fatal): "
+                      f"{type(_arc_exc).__name__}: {_arc_exc}", flush=True)
+
         attachment_index: Dict[str, List[SnapshotItem]] = {}
         if snapshot_ids_stream:
             try:
@@ -2631,7 +3091,9 @@ class RestoreWorker:
                     SnapshotItem.id.in_({item.id for item in items})).execution_options(populate_existing=True))).scalars().all())
                 if {item.id for item in physical} != {item.id for item in items}:
                     raise ChatCatalogueIntegrityError("selected catalogue export items were removed")
-                prepared = await self._materialize_catalogue_selection(session, physical, include_children=False)
+                # Physical rows of an overlay's inherited chats carry the base's id: read them back as the selection's.
+                prepared = await self._materialize_catalogue_selection(session, physical, snapshot_ids=list(snapshot_ids),
+                    include_children=False)
                 if any(_catalogue_item(item) and item.snapshot_id not in snapshot_ids for item in prepared):
                     raise ChatCatalogueIntegrityError("catalogue export snapshot ownership changed")
                 with tempfile.TemporaryDirectory(prefix="catalogue-export-") as directory:
@@ -2710,6 +3172,7 @@ class RestoreWorker:
             if t == "ARCHIVE_ITEM":
                 return bool((getattr(it, "extra_data", None) or {}).get("raw"))
             return False
+        await self._enrich_archive_for_export(items)
         _email_items = [it for it in items if _is_exportable_mail(it)]
         # Un-enriched archive rows can't be exported (opaque blob only) → they get
         # skipped above (not in _email_items). Nudge preview-enrichment for them so
@@ -2769,6 +3232,9 @@ class RestoreWorker:
             if _eml_att_index:
                 for _it in _email_items:
                     _it._email_attachment_items = _eml_att_index.get(_it.external_id, [])
+            # Archive rows staging could not convert are failures, not silently shorter output.
+            _unconverted = sum(1 for _it in items if getattr(_it, "item_type", None) == "ARCHIVE_ITEM"
+                               and not _is_exportable_mail(_it))
             # Drop attachment rows — they're handled inline by the orchestrator.
             items = _email_items
             from mail_export import MailExportOrchestrator
@@ -2927,7 +3393,7 @@ class RestoreWorker:
 
             return {
                 "exported_count": result["exported_count"],
-                "failed_count": result["failed_count"],
+                "failed_count": result["failed_count"] + _unconverted,
                 "export_type": fmt,
                 "blob_path": result["blob_path"],
                 "manifest": result.get("manifest"),
@@ -3063,6 +3529,7 @@ class RestoreWorker:
             if item_type.startswith("POWER_APP"): return "power-apps"
             if item_type.startswith("POWER_FLOW"): return "power-automate"
             if item_type.startswith("POWER_DLP"): return "power-dlp"
+            if item_type.startswith("ARCHIVE_"): return "archive"  # archive_backup.ARCHIVE_WORKLOAD
             return "files"
 
         # Per-request export-format selector. Calendar uses ICS | CSV
@@ -3076,9 +3543,17 @@ class RestoreWorker:
 
         # Optional folder filter for USER_CONTACT items. Empty/missing = include all.
         contact_folder_filter = set(_zip_spec.get("contactFolders") or [])
+        if fmt == "ICS":
+            covered_occurrences, ics_exclusions = _ics_series_members(
+                items, lambda item: self._get_item_metadata(item).get("raw"),
+            )
+        else:
+            covered_occurrences, ics_exclusions = set(), {}
 
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             for item in items:
+                if item.id in covered_occurrences:
+                    continue
                 try:
                     if _catalogue_read_lease is not None:
                         await self._check_catalogue_export_active(message, _catalogue_read_lease)
@@ -3131,9 +3606,13 @@ class RestoreWorker:
                         # CSV = all events aggregated into one
                         # calendar.csv; anything else = JSON fallback.
                         if fmt == "ICS":
+                            name = _safe_name(item.name or item.external_id)
+                            member = f"calendar/{name}.ics"
+                            if member in zip_file.NameToInfo:
+                                member = f"calendar/{name}_{item.id}.ics"
                             zip_file.writestr(
-                                f"calendar/{_safe_name(item.name or item.external_id)}.ics",
-                                _event_to_ics(raw_data),
+                                member,
+                                _event_to_ics(raw_data, excluded_starts=ics_exclusions.get(item.id, ())),
                             )
                         elif fmt == "CSV":
                             if not hasattr(self, "_calendar_csv_rows"):
@@ -3147,6 +3626,7 @@ class RestoreWorker:
                     elif item.item_type == "USER_CONTACT":
                         folder = (
                             (metadata.get("structured") or {}).get("parentFolderName")
+                            or getattr(item, "folder_path", None)
                             or "Contacts"
                         )
                         if contact_folder_filter and folder not in contact_folder_filter:
@@ -3158,11 +3638,11 @@ class RestoreWorker:
                                 _contact_to_csv_row(raw_data, folder)
                             )
                         else:
-                            safe_folder = _safe_name(folder)
                             safe_name = _safe_name(item.name or item.external_id)
                             zip_file.writestr(
-                                f"contacts/{safe_folder}/{safe_name}.vcf",
-                                _contact_to_vcard(raw_data, folder=folder),
+                                f"contacts/{_contact_zip_dir(folder)}/{safe_name}.vcf",
+                                _contact_to_vcard(raw_data, folder=folder,
+                                                  photo=await load_contact_photo(item)),
                             )
                     elif item.item_type in ("TEAMS_MESSAGE", "TEAMS_MESSAGE_REPLY", "TEAMS_CHAT_MESSAGE"):
                         # Export Teams message as JSON
@@ -3393,11 +3873,12 @@ class RestoreWorker:
             if not (it.item_type and it.item_type.startswith("ENTRA_DIR_")):
                 continue
             ed = it.extra_data or {}
+            raw = ed.get("raw") or {}
             if it.item_type == "ENTRA_DIR_APPLICATION":
-                bucket = ed.get("_app_bucket")
+                bucket = raw.get("_app_bucket") or ed.get("_app_bucket")
                 label = "service_principals" if bucket == "Enterprise Applications" else "applications"
             elif it.item_type == "ENTRA_DIR_SECURITY":
-                b = ed.get("_sec_bucket") or ""
+                b = raw.get("_sec_bucket") or ed.get("_sec_bucket")
                 label = {
                     "Conditional Access": "conditional_access_policies",
                     "Authentication Contexts": "auth_contexts",
@@ -3408,14 +3889,14 @@ class RestoreWorker:
                     "Alerts": "security_alerts",
                 }.get(b, "conditional_access_policies")
             elif it.item_type == "ENTRA_DIR_INTUNE":
-                b = ed.get("_intune_bucket") or ""
+                b = raw.get("_intune_bucket") or ed.get("_intune_bucket")
                 label = {
                     "Devices": "intune_devices",
                     "Compliance Policies": "intune_compliance",
                     "Configuration Profiles": "intune_configuration",
                 }.get(b, "intune_compliance")
             elif it.item_type == "ENTRA_DIR_AUDIT":
-                b = ed.get("_audit_bucket") or ""
+                b = raw.get("_audit_bucket") or ed.get("_audit_bucket")
                 label = "sign_in_logs" if b == "Sign-In Logs" else "audit_logs"
             else:
                 label = label_of_item_type.get(it.item_type, "other")
@@ -3567,7 +4048,7 @@ class RestoreWorker:
         _body_tenant = str(getattr(item, "tenant_id", None) or getattr(resource, "tenant_id", None))
         raw_data = await load_mail_raw(item, email_blob_reader(
             lambda: azure_storage_manager.get_shard_for_item(item), _body_tenant))
-        user_id = resource.external_id
+        user_id = _mail_graph_user_id(resource)   # USER_MAIL rows carry a ':mail' suffix
 
         # Pull the EMAIL_ATTACHMENT children for this message so we can
         # inline their bytes into the MIME. Match on parent_item_id.
@@ -3585,6 +4066,7 @@ class RestoreWorker:
             ]
 
         attachments_with_bytes: List[tuple] = []
+        att_failed = 0   # unreadable or refused attachments; returned so callers count the message failed too
         for att in att_items:
             # Inline path: small attachments (signatures, logos,
             # thumbnails) live in extra_data.inline_b64 instead of
@@ -3600,6 +4082,7 @@ class RestoreWorker:
                     attachments_with_bytes.append((att, blob_bytes))
                 except Exception as e:
                     print(f"[{self.worker_id}] inline_b64 decode failed for {att.external_id}: {type(e).__name__}: {e}")
+                    att_failed += 1
                 continue
             if not getattr(att, "blob_path", None):
                 continue
@@ -3613,6 +4096,7 @@ class RestoreWorker:
                 attachments_with_bytes.append((att, blob_bytes))
             except Exception as e:
                 print(f"[{self.worker_id}] attachment read failed for {att.external_id}: {type(e).__name__}: {e}")
+                att_failed += 1
 
         # Hybrid JSON-create + extended-property overlay — same path
         # MailRestoreEngine uses. Message lands non-draft with original
@@ -3629,7 +4113,7 @@ class RestoreWorker:
             user_id, target_folder, payload,
         )
         if not new_id:
-            return
+            raise RuntimeError(f"mail create returned no message id for item {item.id}")
 
         # Overwrite sender via MAPI tags so From column shows the original
         # sender, not the mailbox owner.
@@ -3673,6 +4157,7 @@ class RestoreWorker:
                 elif "referenceattachment" in kind:
                     source_url = ed.get("source_url")
                     if not source_url:
+                        att_failed += 1
                         continue
                     await graph_client.post_small_attachment(user_id, new_id, {
                         "@odata.type": "#microsoft.graph.referenceAttachment",
@@ -3697,6 +4182,8 @@ class RestoreWorker:
                     await graph_client.post_small_attachment(user_id, new_id, att_payload)
             except Exception as e:
                 print(f"[{self.worker_id}] attachment replay failed {att.name}: {type(e).__name__}: {e}")
+                att_failed += 1
+        return att_failed
 
     @staticmethod
     def _conflict_path_prefix(conflict_mode: str) -> str:
@@ -3929,18 +4416,241 @@ class RestoreWorker:
         cache = self.__dict__.setdefault("_sp_list_drive_ids", {})
         list_id = md.get("list_id") if same_site else None
         if not list_id and library:
-            key = (site_id, "name", library)
-            if key not in cache:
-                lists = (await graph_client._get(f"{graph_client.GRAPH_URL}/sites/{graph_site}/lists",
-                                                 params={"$select": "id,displayName,system", "$top": "999"})).get("value") or []
-                cache[key] = next((l["id"] for l in lists if l.get("displayName") == library), None)
-            list_id = cache[key]
+            list_id = await self._sharepoint_list_id_by_name(graph_client, site_id, library)
         if not list_id:
             return None
         key = (site_id, "drive", list_id)
         if key not in cache:
             cache[key] = (await graph_client._get(f"{graph_client.GRAPH_URL}/sites/{graph_site}/lists/{list_id}/drive")).get("id")
         return cache[key]
+
+    async def _sharepoint_list_id_by_name(self, graph_client, site_id: str, name: Optional[str]) -> Optional[str]:
+        """The id of the site's list or library with this display name (system lists included), cached per site."""
+        if not name:
+            return None
+        cache = self.__dict__.setdefault("_sp_list_drive_ids", {})
+        key = (site_id, "name", name)
+        if key not in cache:
+            lists = (await graph_client._get(f"{graph_client.GRAPH_URL}/sites/{site_id.replace('/', ',')}/lists",
+                                             params={"$select": "id,displayName,system", "$top": "999"})).get("value") or []
+            cache[key] = next((l["id"] for l in lists if l.get("displayName") == name), None)
+        return cache[key]
+
+    @staticmethod
+    def _is_sharepoint_list_row(item) -> bool:
+        """A list-pass row that is a real list item, not a library file whose bytes were not captured
+        (those keep their file metadata, or sit in a library template, and stay on the file path)."""
+        md = getattr(item, "extra_data", None) or {}
+        return not md.get("file") and str(md.get("template") or "").lower() not in _SP_LIBRARY_TEMPLATES
+
+    @staticmethod
+    def _sp_list_item_fields(columns_text: Optional[Dict[str, Any]], column_defs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Graph listItem fields from a row's captured FieldValuesAsText: only the target list's writable,
+        visible text/choice/number/boolean/date columns, never system fields. FieldValuesAsText escapes '_'
+        as '_x005f_' and prefixes a leading '_' with 'OData_'."""
+        writable = {c.get("name"): c for c in column_defs if not c.get("readOnly") and not c.get("hidden")}
+        fields: Dict[str, Any] = {}
+        for key, text in (columns_text or {}).items():
+            name = key.replace("_x005f_", "_")
+            if name.startswith("OData__"):
+                name = name[len("OData_"):]
+            col = writable.get(name)
+            if (col is None or text in (None, "") or name.startswith("_") or "@" in name or "." in name
+                    or name.lower() in _SP_LIST_SYSTEM_FIELDS or name.startswith("ContentType")):
+                continue
+            facet = next((f for f in ("text", "choice", "number", "currency", "boolean", "dateTime") if f in col), None)
+            value = _sp_field_value(facet, str(text)) if facet else None
+            if value is not None:
+                fields[name] = value
+        return fields
+
+    @staticmethod
+    def _sp_list_term_values(value, display_text):
+        terms = value if isinstance(value, list) else [value]
+        if not terms or not all(isinstance(term, dict) and term.get("TermGuid") for term in terms):
+            return []
+        text_labels = str(display_text or "").split(";")
+        if len(text_labels) != len(terms):
+            text_labels = [""] * len(terms)
+        result = []
+        for text_label, term in zip(text_labels, terms):
+            labels = [text_label.strip(), str(term.get("Label") or "").strip()]
+            label = next((label for label in labels if label and not label.isdecimal()), None)
+            result.append((str(term["TermGuid"]), label))
+        return result
+
+    @staticmethod
+    def _sp_list_item_typed_fields(columns_text: Optional[Dict[str, Any]], raw: Dict[str, Any],
+                                   column_defs: List[Dict[str, Any]], same_site: bool,
+                                   term_labels: Optional[Dict[str, str]] = None
+                                   ) -> Tuple[Dict[str, Any], List[str], List[Dict[str, str]]]:
+        """Graph listItem fields from a row's captured typed values (fields_raw, SharePoint REST shape), the
+        columns left out with why, and SharePoint REST ValidateUpdateListItem formValues for what Graph cannot
+        write (hyperlink, managed metadata, people on another site). Columns without a typed value keep their
+        text value. Person/lookup ids ('<Name>Id') are site-local: '<Name>LookupId' only on the source site;
+        on another site a person goes by its captured login ('<Name>': {EMail, Name}), a lookup is skipped."""
+        fields = RestoreWorker._sp_list_item_fields(columns_text, column_defs)
+        values = {(k[len("OData_"):] if k.startswith("OData__") else k): v for k, v in raw.items()}
+        texts = {(k[len("OData_"):] if k.startswith("OData__") else k): v
+                 for k, v in ((k.replace("_x005f_", "_"), v) for k, v in (columns_text or {}).items())}
+        skipped: List[str] = []
+        rest: List[Dict[str, str]] = []
+        for col in column_defs:
+            name = col.get("name") or ""
+            if (col.get("readOnly") or col.get("hidden") or name.startswith("_") or "@" in name or "." in name
+                    or name.lower() in _SP_LIST_SYSTEM_FIELDS or name.startswith("ContentType")):
+                continue
+            ref = "person" if "personOrGroup" in col else "lookup" if "lookup" in col else None
+            value = values.get(name + "Id") if ref else values.get(name)
+            if value is None or value == [] or value == "":
+                continue
+            people = values.get(name) if ref == "person" and not same_site else None
+            people = people if isinstance(people, list) else [people] if isinstance(people, dict) else []
+            logins = [p.get("Name") or p.get("EMail") for p in people if isinstance(p, dict)]
+            if people and all(logins):
+                rest.append({"FieldName": name, "FieldValue": json.dumps([{"Key": k} for k in logins])})
+            elif ref and not same_site:
+                skipped.append(f"{name} ({ref}: {_SP_SITE_LOCAL_ID_SKIP})")
+            elif ref and isinstance(value, list):
+                fields[f"{name}LookupId@odata.type"] = "Collection(Edm.Int32)"
+                fields[f"{name}LookupId"] = [int(v) for v in value]
+            elif ref:
+                fields[f"{name}LookupId"] = int(value)
+            elif "hyperlinkOrPicture" in col and isinstance(value, dict) and value.get("Url"):
+                url = str(value["Url"]).replace(",", ",,")      # SPFieldUrlValue: "url, description"
+                rest.append({"FieldName": name, "FieldValue": f"{url}, {value.get('Description') or url}"})
+            elif "term" in col:
+                terms = RestoreWorker._sp_list_term_values(value, texts.get(name))
+                labels = [label or (term_labels or {}).get(guid.lower()) for guid, label in terms]
+                if terms and all(labels):
+                    rest.append({"FieldName": name, "FieldValue": "".join(
+                        f"{label}|{guid};" for (guid, _), label in zip(terms, labels))})
+                else:
+                    skipped.append(f"{name} (taxonomy label unavailable)")
+            elif isinstance(value, list) and "choice" in col:
+                fields[f"{name}@odata.type"] = "Collection(Edm.String)"
+                fields[name] = [str(v) for v in value]
+            elif ("number" in col or "currency" in col) and not isinstance(value, (bool, dict, list)):
+                fields[name] = float(value)
+            elif any(f in col for f in ("text", "choice", "boolean", "dateTime")) and not isinstance(value, (dict, list)):
+                fields[name] = value                     # ISO UTC dates and booleans as SharePoint returned them
+            elif name not in fields:
+                skipped.append(f"{name} (column type Graph cannot write)")
+        return fields, skipped, rest
+
+    async def _sp_list_web_url(self, graph_client, site_id: str):
+        urls = self.__dict__.setdefault("_sp_site_web_urls", {})
+        if site_id not in urls:
+            site = site_id.replace("/", ",")
+            urls[site_id] = (await graph_client._get(
+                f"{graph_client.GRAPH_URL}/sites/{site}", params={"$select": "webUrl"},
+            )).get("webUrl")
+        return urls[site_id]
+
+    async def _sp_list_restore_schema(self, graph_client, site_id, list_id, column_defs, raw):
+        facets = {"URL": "hyperlinkOrPicture", "TaxonomyFieldType": "term", "TaxonomyFieldTypeMulti": "term"}
+        candidates = {name.removeprefix("OData_") if name.startswith("OData__") else name
+                      for name, value in raw.items()
+                      if (isinstance(value, dict) and value.get("Url")) or self._sp_list_term_values(value, None)}
+        recognized = {col["name"] for col in column_defs
+                      if col.get("name") and any(facet in col for facet in facets.values())}
+        missing = candidates - recognized
+        if not missing:
+            return column_defs
+
+        cache = self.__dict__.setdefault("_sp_rest_field_types", {})
+        key = (site_id, list_id)
+        if key not in cache or cache[key][0] <= monotonic():
+            try:
+                url = await self._sp_list_web_url(graph_client, site_id)
+                rest_fields = await graph_client.get_sharepoint_rest_field_types(url, list_id)
+            except Exception as exc:
+                print(f"[{self.worker_id}] SharePoint REST fields unavailable for {list_id}: {type(exc).__name__}")
+                rest_fields = {}
+            cache[key] = (monotonic() + 300, rest_fields)
+        columns = {col["name"]: col for col in column_defs if col.get("name")}
+        for name in missing:
+            facet = facets.get(cache[key][1].get(name))
+            if facet and not any(columns.get(name, {}).get(flag) for flag in ("hidden", "readOnly")):
+                columns[name] = {"name": name, facet: {}}
+        return list(columns.values())
+
+    async def _sp_list_lookup_term_labels(self, graph_client, source_site_id, column_defs, raw, columns_text):
+        cache = self.__dict__.setdefault("_sp_taxonomy_labels", {})
+        labels = {}
+        for col in column_defs:
+            if "term" not in col or col.get("hidden") or col.get("readOnly"):
+                continue
+            name = col["name"]
+            value = raw.get(name, raw.get("OData_" + name))
+            text = (columns_text or {}).get(name, (columns_text or {}).get("OData_" + name))
+            for guid, label in self._sp_list_term_values(value, text):
+                if label:
+                    continue
+                key = (source_site_id, guid.lower())
+                if key not in cache or cache[key][0] <= monotonic():
+                    try:
+                        url = await self._sp_list_web_url(graph_client, source_site_id)
+                        resolved = await graph_client.get_sharepoint_taxonomy_label(url, guid)
+                    except Exception as exc:
+                        print(f"[{self.worker_id}] SharePoint taxonomy label unavailable: {type(exc).__name__}")
+                        resolved = None
+                    cache[key] = (monotonic() + 300, resolved)
+                if cache[key][1]:
+                    labels[guid.lower()] = cache[key][1]
+        return labels
+
+    async def _restore_sharepoint_list_item(self, graph_client, resource, item, target_site_id: Optional[str] = None,
+                                            source_site_id: Optional[str] = None) -> List[str]:
+        """Recreate a list row via POST /sites/{site}/lists/{list}/items: in place into its own (sub)site's
+        list; on another site into the list with the same name, else the original list id there."""
+        md = self._get_item_metadata(item)
+        origin = source_site_id or resource.external_id
+        same_site = target_site_id is None or target_site_id == origin
+        site_id = (md.get("site_id") or origin) if same_site else target_site_id
+        list_id = md.get("list_id")
+        if not same_site:
+            list_id = await self._sharepoint_list_id_by_name(graph_client, site_id, md.get("list_name")) or list_id
+        if not list_id:
+            raise RuntimeError(f"no list id captured for {item.external_id}")
+        base = f"{graph_client.GRAPH_URL}/sites/{site_id.replace('/', ',')}/lists/{list_id}"
+        cols = self.__dict__.setdefault("_sp_list_columns", {})
+        if base not in cols:
+            cols[base] = (await graph_client._get(f"{base}/columns")).get("value") or []
+        skipped: List[str] = []
+        rest: List[Dict[str, str]] = []
+        if md.get("fields_raw"):
+            raw, display = md["fields_raw"], md.get("columns")
+            column_defs = await self._sp_list_restore_schema(graph_client, site_id, list_id, cols[base], raw)
+            labels = await self._sp_list_lookup_term_labels(
+                graph_client, md.get("site_id") or origin, column_defs, raw, display,
+            )
+            fields, skipped, rest = self._sp_list_item_typed_fields(display, raw, column_defs, same_site, labels)
+        else:
+            fields = self._sp_list_item_fields(md.get("columns"), cols[base])
+        if not fields:
+            raise RuntimeError(f"no writable captured fields for list item {item.external_id}")
+        created = await graph_client._post(f"{base}/items", {"fields": fields})
+        if rest:
+            skipped += await self._sp_validate_update(graph_client, site_id, list_id, (created or {}).get("id"), rest)
+        if skipped:
+            print(f"[{getattr(self, 'worker_id', '?')}] list item {item.external_id}: "
+                  f"{len(skipped)} column(s) not restored: {', '.join(skipped)}")
+        return skipped
+
+    async def _sp_validate_update(self, graph_client, site_id: str, list_id: str, item_id,
+                                  form_values: List[Dict[str, str]]) -> List[str]:
+        """Set columns Graph cannot write on the just-created item via SharePoint REST ValidateUpdateListItem;
+        returns the columns not set, with why. The item stays restored either way."""
+        try:
+            url = await self._sp_list_web_url(graph_client, site_id)
+            results = await graph_client.validate_update_sharepoint_list_item(url, list_id, item_id, form_values)
+        except Exception as exc:
+            print(f"[{getattr(self, 'worker_id', '?')}] ValidateUpdateListItem failed for {list_id}/{item_id}: "
+                  f"{type(exc).__name__}: {str(exc)[:200]}")
+            return [f"{v['FieldName']} (SharePoint REST update failed)" for v in form_values]
+        return [f"{r.get('FieldName')} (SharePoint rejected it: {str(r.get('ErrorMessage') or 'no reason given')[:80]})"
+                for r in results if r.get("HasException")]
 
     async def _sharepoint_default_drive_id(
         self, graph_client: GraphClient, site_id: str,
@@ -4050,6 +4760,8 @@ class RestoreWorker:
         # captured trail). Unresolvable libraries fall back to the default library under '{library}/sub'.
         library, folder_trail = self._sharepoint_library_and_folder(item, await self._sharepoint_library_root(session, item))
         same_site = target_site_id is None or target_site_id == (source_site_id or resource.external_id)
+        if same_site and metadata.get("site_id"):
+            site_id = metadata["site_id"]   # list-pass rows: their list belongs to their own (sub)site
         drive_id = await self._sharepoint_restore_drive(graph_client, item, site_id, same_site, library)
         if library and drive_id is None:
             folder_trail = "/".join(p for p in (library, folder_trail) if p)
@@ -4259,26 +4971,16 @@ class RestoreWorker:
         graph_client: GraphClient,
         resource: Resource,
         event_item: SnapshotItem,
-    ) -> None:
-        """Restore a calendar event AND its captured attachments.
+    ) -> int:
+        """Create an event, then replay its cancellations and attachments against the new ID.
 
-        Two-step:
-          1. POST /users/{id}/events with the captured event payload — Graph
-             generates a new event_id (we can't re-use the original because
-             the original event was either deleted or still exists).
-          2. For each EVENT_ATTACHMENT SnapshotItem with parent_item_id ==
-             original event_id, fetch its blob bytes and POST to
-             /events/{newId}/attachments.
-
-        afi notes that on restore "attendees are added as a list in the event
-        body" rather than as real recipients (to avoid sending notifications);
-        we preserve the original attendees field as-is — the Graph default of
-        sending invitations is acceptable for tenant-scoped restore."""
+        Return the number of cancellation failures so the caller can report partial success.
+        """
         meta = self._get_item_metadata(event_item)
         raw_event = meta.get("raw") or {}
         if not raw_event:
             print(f"[{self.worker_id}] CALENDAR_EVENT {event_item.id} has no raw payload")
-            return
+            return 0
 
         original_event_id = raw_event.get("id")
         # Tier 2 USER_CALENDAR resources carry external_id = "{user}:calendar";
@@ -4323,11 +5025,31 @@ class RestoreWorker:
                 f"{raw_event.get('subject', original_event_id)}"
             )
 
+        cancellation_failures = 0
+        if raw_event.get("type") == "seriesMaster" and raw_event.get("cancelledOccurrences") is not None:
+            cancelled_dates = _calendar_cancelled_dates(raw_event)
+            series_zone = (
+                ((raw_event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
+                or raw_event.get("originalStartTimeZone")
+                or (raw_event.get("start") or {}).get("timeZone")
+            )
+            if cancelled_dates is None:
+                cancellation_failures = 1
+            for day in sorted(set(cancelled_dates or [])):
+                try:
+                    if await graph_client.cancel_restored_calendar_occurrence(
+                        graph_user_id, new_event_id, day, series_zone,
+                    ):
+                        continue
+                except Exception as exc:
+                    print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
+                cancellation_failures += 1
+
         # Find captured EVENT_ATTACHMENT rows linked to the original event.
         # External ID convention from backup-worker._backup_event_attachments:
         #   "{event_id}::{attachment_id}"
         if not original_event_id:
-            return
+            return cancellation_failures
         att_stmt = (
             select(SnapshotItem)
             .where(
@@ -4338,7 +5060,7 @@ class RestoreWorker:
         )
         attachments = (await session.execute(att_stmt)).scalars().all()
         if not attachments:
-            return
+            return cancellation_failures
 
         applied = 0
         for att in attachments:
@@ -4361,6 +5083,7 @@ class RestoreWorker:
 
         if applied:
             print(f"[{self.worker_id}] [EVENT RESTORE] {raw_event.get('subject', original_event_id)} → {applied} attachment(s) restored")
+        return cancellation_failures
 
     async def _restore_contact_to_mailbox(
         self,
@@ -4392,6 +5115,7 @@ class RestoreWorker:
         except Exception as e:
             print(f"[{self.worker_id}] contact create failed: {type(e).__name__}: {e}")
             raise
+        await restore_contact_photo(graph_client, user_id, (created or {}).get("id"), contact_item, self.worker_id)
 
     async def _restore_file_version(
         self,
@@ -4489,6 +5213,31 @@ class RestoreWorker:
         except Exception as e:
             print(f"[{self.worker_id}] [DOWNLOAD] failed for {item.blob_path}: {type(e).__name__}: {e}")
             return None
+
+    async def _enrich_archive_for_export(self, items) -> int:
+        """Stage the selection's un-enriched ARCHIVE_ITEM rows now so EML/MBOX/PST can convert them
+        (shared.archive_enrichment.enrich_selected). TM runs no enrichment-worker: an export that
+        waited on one skipped every archive item. Never raises."""
+        from shared import archive_enrichment
+        from shared.azure_storage import upload_blob_with_dedup
+
+        async def _graph_client(resource):
+            async with async_session_factory() as s:
+                tenant = await s.get(Tenant, resource.tenant_id)
+            return await self.get_graph_client(tenant)
+
+        def _upload_for(resource):
+            shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(resource.tenant_id))
+
+            async def _upload(tenant_id, content_hash, container, blob_path, data):
+                return await upload_blob_with_dedup(tenant_id, content_hash, container, blob_path, data,
+                                                    shard, max_retries=3)
+            return _upload
+
+        return await archive_enrichment.enrich_selected(
+            items, session_factory=async_session_factory, graph_client_for=_graph_client,
+            download_blob=self._download_archive_blob, upload_attachment_for=_upload_for,
+            worker_id=self.worker_id)
 
     async def _download_archive_blob(self, item: SnapshotItem) -> Optional[bytes]:
         """Fetch an ARCHIVE_ITEM's OPAQUE MAPI blob from the dedicated ``archive``
@@ -4613,16 +5362,12 @@ class RestoreWorker:
 
         # PATCH user properties
         # Note: Some properties cannot be restored (e.g., createdDateTime)
-        update_payload = {
-            "displayName": raw_data.get("displayName"),
-            "givenName": raw_data.get("givenName"),
-            "surname": raw_data.get("surname"),
-            "jobTitle": raw_data.get("jobTitle"),
-            "department": raw_data.get("department"),
-            "officeLocation": raw_data.get("officeLocation"),
-            "mobilePhone": raw_data.get("mobilePhone"),
-            "businessPhones": raw_data.get("businessPhones", []),
-        }
+        # Only fields the backup captured: a PATCH with null clears the live value.
+        update_payload = {k: raw_data[k] for k in (
+            "displayName", "givenName", "surname", "jobTitle", "department",
+            "officeLocation", "mobilePhone", "businessPhones") if k in raw_data}
+        if not update_payload:
+            raise ValueError(f"{item.item_type} {item.id} has no restorable profile fields")
 
         await graph_client._patch(
             f"{graph_client.GRAPH_URL}/users/{user_id}",
@@ -5484,9 +6229,9 @@ class RestoreWorker:
         error_message: Optional[str] = None,
     ):
         """Update job status"""
-        if result and result.get("chat_inventory_format") == 1 and status in {JobStatus.COMPLETED, JobStatus.FAILED}:
+        if result and result.get("chat_inventory_format") == 1 and status in {JobStatus.COMPLETED, JobStatus.PARTIAL, JobStatus.FAILED}:
             values = {"status": status, "result": result, "completed_at": datetime.utcnow()}
-            if status == JobStatus.COMPLETED:
+            if status != JobStatus.FAILED:
                 values["progress_pct"] = 100
             if error_message:
                 values["error_message"] = error_message
@@ -5498,7 +6243,7 @@ class RestoreWorker:
         job = await session.get(Job, job_id)
         if job:
             job.status = status
-            if status == JobStatus.COMPLETED:
+            if status in (JobStatus.COMPLETED, JobStatus.PARTIAL):
                 job.completed_at = datetime.utcnow()
                 job.progress_pct = 100
             elif status == JobStatus.FAILED:

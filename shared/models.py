@@ -1117,6 +1117,8 @@ class DiscoveryRun(Base):
 
 class ResourceDiscoveryStaging(Base):
     __tablename__ = "resource_discovery_staging"
+    __table_args__ = (UniqueConstraint("run_id", "tenant_id", "resource_type", "external_id",
+                                       name="uq_staging_run_resource"),)  # discovery's ON CONFLICT key
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     run_id = Column(UUID(as_uuid=True), ForeignKey("discovery_runs.id"), nullable=False, index=True)
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id"), nullable=False, index=True)

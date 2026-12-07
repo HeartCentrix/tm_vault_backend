@@ -281,6 +281,81 @@ async def item_in_snapshot(session: AsyncSession, item_id: UUIDLike, snapshot_id
         {"sid": str(sid), "iid": str(iid)}))
 
 
+# Recovery browse's cross-resource swap (snapshot-service _swap_resource): a tab of these types opened on
+# a point of ANOTHER of the user's resources (the ENTRA_USER parent or a Tier-2 sibling) reads the user's
+# Tier-2 child of the type instead, every run of it, no time cap. Keys = the item types each browse
+# endpoint lists (mail + its attachments, archive, OneDrive, calendar, contacts).
+BROWSE_CHILD_TYPE = {
+    "EMAIL": "USER_MAIL", "EMAIL_ATTACHMENT": "USER_MAIL", "ARCHIVE_ITEM": "USER_ARCHIVE",
+    "FILE": "USER_ONEDRIVE", "ONEDRIVE_FILE": "USER_ONEDRIVE", "FILE_VERSION": "USER_ONEDRIVE",
+    "CALENDAR_EVENT": "USER_CALENDAR", "USER_CONTACT": "USER_CONTACTS", "CONTACT": "USER_CONTACTS",
+}
+
+
+async def _browse_resource(session: AsyncSession, sid: uuid.UUID, item_type: str):
+    """(resource id, swapped) Recovery browse reads ``item_type`` from at point ``sid``, or None for an
+    unknown point. Mirrors snapshot-service _swap_resource; same tenant only."""
+    x = (await session.execute(text(
+        "SELECT r.id, r.type::text AS type, r.parent_resource_id, r.tenant_id FROM snapshots x "
+        "JOIN resources r ON r.id = x.resource_id WHERE x.id = :s"), {"s": str(sid)})).first()
+    if x is None:
+        return None
+    child = BROWSE_CHILD_TYPE.get(item_type)
+    parent = x.id if x.type == "ENTRA_USER" else x.parent_resource_id
+    if child is None or x.type == child or parent is None:
+        return x.id, False
+    sibling = (await session.execute(text(
+        "SELECT id FROM resources WHERE parent_resource_id = :p AND type::text = :t AND tenant_id = :tn"),
+        {"p": str(parent), "t": child, "tn": str(x.tenant_id)})).scalars().all()
+    return (sibling[0], True) if len(sibling) == 1 else (x.id, False)
+
+
+async def item_in_point_union(session: AsyncSession, item_id: UUIDLike, snapshot_id: UUIDLike) -> bool:
+    """True when Recovery's browse of restore point ``snapshot_id`` shows the row ``item_id``: the newest
+    live row of its item (newest-wins as _paged_latest_items) in the point's rows - the anchor read for
+    the mail / archive families (restore_point), otherwise the union of the same resource's settled
+    snapshots up to the point (an unchanged item of an incremental point lives in an earlier snapshot).
+    A point of another of the user's resources reads the user's Tier-2 child of the item's type, every
+    run (BROWSE_CHILD_TYPE, as browse swaps). Any other resource, a later run of the same resource, an
+    edited, removed or deleted item: False. Chats keep the exact snapshot (their browse reads the
+    captured inventory, not a union)."""
+    try:
+        iid, sid = _coerce_uuid(item_id), _coerce_uuid(snapshot_id)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    item = (await session.execute(text("SELECT item_type, external_id FROM snapshot_items WHERE id = :i"),
+                                  {"i": str(iid)})).first()
+    if item is None or item.item_type in CHAT_FAMILY_TYPES + ("CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"):
+        return False
+    browse = await _browse_resource(session, sid, item.item_type)
+    if browse is None:
+        return False
+    rid, swap = browse
+    params = {"iid": str(iid), "sid": str(sid), "ty": item.item_type, "ext": item.external_id,
+              "rid": str(rid), "swap": swap}
+    point = await restore_point(session, sid, [item.item_type], resource_id=rid)
+    if point is not None:
+        source = point_rows_sql(point, other=False)
+        params.update(point_params(point))
+    else:
+        # A swap reads every settled run of the child, no cap (_resolve_sibling_snapshot_ids).
+        source = ("SELECT u.* FROM snapshots x JOIN snapshots n ON n.resource_id = CAST(:rid AS uuid) "
+                  "AND (CAST(:swap AS boolean) OR n.created_at <= x.created_at) "
+                  "AND (n.id = x.id OR n.status NOT IN ('FAILED', 'PENDING_DELETION')) "
+                  "JOIN snapshot_items u ON u.snapshot_id = n.id WHERE x.id = CAST(:sid AS uuid)")
+    return bool(await session.scalar(text(
+        # An overlay at or before the point that hid the item (snapshot_overlay_removals) removed it.
+        f"SELECT r.id = CAST(:iid AS uuid) AND r.is_deleted IS NOT TRUE AND NOT EXISTS (SELECT 1 "
+        "FROM snapshot_overlay_removals o JOIN snapshots n ON n.id = o.snapshot_id "
+        "JOIN snapshots x ON x.id = CAST(:sid AS uuid) JOIN snapshots s ON s.id = r.snapshot_id "
+        "WHERE o.item_type = r.item_type AND o.external_id = r.external_id "
+        "AND n.resource_id = CAST(:rid AS uuid) "
+        "AND n.created_at > s.created_at AND (CAST(:swap AS boolean) OR n.created_at <= x.created_at) "
+        "AND n.status NOT IN ('FAILED', 'PENDING_DELETION')) "
+        f"FROM ({source}) r "
+        "WHERE r.item_type = :ty AND r.external_id = :ext ORDER BY r.created_at DESC, r.id DESC LIMIT 1"), params))
+
+
 async def items_snapshot_id(session: AsyncSession, snapshot_id: UUIDLike) -> uuid.UUID:
     """``resolve_snapshot_items_target(...).target_id``, or the id itself when the snapshot row is
     gone (callers keep their own not-found handling)."""

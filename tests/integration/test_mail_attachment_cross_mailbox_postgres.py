@@ -26,7 +26,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
@@ -64,9 +64,14 @@ class Graph:
         self.calls = 0
         self.bytes = 0
         self.id_lookups = 0
+        self.content_batches = []
+        self.value_reads = []
 
     async def batch(self, requests):
         out = {}
+        content_requests = [r for r in requests if "/attachments/" in r.url]
+        if content_requests:
+            self.content_batches.append(len(content_requests))
         for r in requests:
             self.calls += 1
             if "/attachments" not in r.url:     # GET message ?$select=internetMessageId
@@ -74,22 +79,28 @@ class Graph:
                 assert r.url.endswith("?$select=internetMessageId"), r.url
                 out[r.id] = BatchResponse(r.id, 200, {}, {"id": r.id, "internetMessageId": self.internet_message_id})
                 continue
-            metadata_only = "$select=" in r.url
+            if "/attachments/" in r.url:  # GET one small attachment with contentBytes
+                attachment_id = r.url.rsplit("/", 1)[-1]
+                att = next(a for a in self.attachments if a["id"] == attachment_id)
+                self.bytes += len(base64.b64decode(att["contentBytes"]))
+                out[r.id] = BatchResponse(r.id, 200, {}, att)
+                continue
+            assert "$select=" in r.url, r.url
+            selected = r.url.split("$select=", 1)[1].split("&")[0].split(",")
             value = []
             for att in self.attachments:
-                att = dict(att)
-                if metadata_only:
-                    selected = r.url.split("$select=", 1)[1].split("&")[0].split(",")
-                    att = {k: v for k, v in att.items() if k in selected or k == "@odata.type"}
-                else:
-                    self.bytes += len(base64.b64decode(att["contentBytes"]))
-                value.append(att)
+                value.append({k: v for k, v in att.items() if k in selected or k == "@odata.type"
+                              or f"microsoft.graph.fileAttachment/{k}" in selected})
             out[r.id] = BatchResponse(r.id, 200, {}, {"value": value})
         return out
 
     async def get_message_attachment_content(self, user_id, message_id, attachment_id):
+        # Large attachments and content-batch fallback stream from $value.
         self.calls += 1
-        raise AssertionError("contentBytes were listed; no $value fetch expected")
+        self.value_reads.append((message_id, attachment_id))
+        data = base64.b64decode(next(a["contentBytes"] for a in self.attachments if a["id"] == attachment_id))
+        self.bytes += len(data)
+        return data
 
 
 class Store:
@@ -134,9 +145,12 @@ async def env(monkeypatch):
 
     path = Path(__file__).resolve().parents[2] / "workers/backup-worker/main.py"
     tree = ast.parse(path.read_text())
-    names = {"_usermail_backup_attachments", "EnumerationFailed", "mailbox_batch_concurrency"}
+    names = {"_usermail_backup_attachments", "EnumerationFailed", "mailbox_batch_concurrency",
+             "_mail_attachment_parents_done", "small_attachment_reader", "mail_attachment_batch_max_bytes"}
     nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
              and n.name in names]
+    nodes.insert(0, next(n for n in tree.body if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == "_MAIL_ATT_BATCH_BYTES" for t in n.targets)))
     ns = dict(asyncio=asyncio, os=os, hashlib=hashlib, time=time, json=json, uuid=uuid, datetime=datetime,
               Dict=Dict, List=List, Optional=Optional, Tuple=Tuple, Any=Any, GraphClient=object, Resource=object,
               Snapshot=object, Tenant=object, SnapshotItem=models.SnapshotItem,
@@ -148,6 +162,16 @@ async def env(monkeypatch):
               _extract_cid_refs_from_body=lambda body: set(),
               ProviderDeferred=ProviderDeferred, ProviderBudgetExhausted=ProviderBudgetExhausted,
               ProviderTurnDeferred=ProviderTurnDeferred)
+    saved_early = []
+
+    async def save_early(items):
+        # The worker's own upsert; here, the same rows a caller persists (with this test's backend).
+        async with factory.begin() as s:
+            for item in items:
+                item.backend_id = backend
+                s.add(item)
+        saved_early.extend(items)
+    ns.update(async_session_factory=factory, select=select, _save_mail_attachment_items=save_early)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
     worker = SimpleNamespace(worker_id="test-mail-reuse")
     worker._usermail_backup_attachments = MethodType(ns["_usermail_backup_attachments"], worker)
@@ -189,7 +213,8 @@ async def env(monkeypatch):
                 s.add(item)
         return items
 
-    yield SimpleNamespace(backup=backup, store=store, factory=factory)
+    yield SimpleNamespace(backup=backup, store=store, factory=factory, worker=worker, tenant=tenant,
+                          backend=backend, saved_early=saved_early)
     async with engine.begin() as conn:
         await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
     await engine.dispose()
@@ -220,10 +245,11 @@ async def _three_mailboxes(env):
 async def test_same_message_in_three_mailboxes_downloads_attachments_once(env):
     graphs = await _three_mailboxes(env)
     one_copy = len(REPORT) + len(LOGO)
-    # Before: 3 list sub-requests carrying 3 copies of the bytes. After: 3 list sub-requests,
-    # only the first carries bytes; bob and carol list metadata only.
+    # All copies list metadata. Only Alice downloads attachment content.
     assert [g.bytes for g in graphs] == [one_copy, 0, 0]
-    assert [g.calls for g in graphs] == [1, 1, 1]
+    assert [g.calls for g in graphs] == [3, 1, 1]  # one listing + two content sub-requests for Alice
+    assert [g.content_batches for g in graphs] == [[2], [], []]
+    assert all(not g.value_reads for g in graphs)
     async with env.factory() as s:
         rows = (await s.execute(text("SELECT external_id, blob_path FROM snapshot_items "
                                      "WHERE item_type = 'EMAIL_ATTACHMENT'"))).all()
@@ -347,3 +373,61 @@ async def test_without_the_contents_table_reuse_stays_off(env, monkeypatch):
     bob = Graph("bob")
     await env.backup("bob", bob)
     assert bob.bytes == len(REPORT) + len(LOGO)
+
+
+async def test_paused_turn_resumes_after_the_messages_it_stored(env, monkeypatch):
+    """fresh-1 2026-12-05: a paused turn threw away every finished message and the next turn
+    started again from the first one, so big mailboxes never finished. The resumed turn reads
+    which messages are already stored from this snapshot's rows (real Postgres lookup)."""
+    tid = await env.tenant()
+    rid, jid, sid = uuid4(), uuid4(), uuid4()
+    async with env.factory.begin() as s:
+        s.add(models.Resource(id=rid, tenant_id=tid, type=models.ResourceType.USER_MAIL,
+                              external_id="mbx", display_name="mbx"))
+        await s.flush()
+        s.add(models.Job(id=jid, type=models.JobType.BACKUP, tenant_id=tid, resource_id=rid,
+                         status=models.JobStatus.RUNNING))
+        await s.flush()
+        s.add(models.Snapshot(id=sid, resource_id=rid, job_id=jid, backend_id=env.backend,
+                              status=models.SnapshotStatus.IN_PROGRESS))
+    monkeypatch.setenv("MAIL_ATT_BATCH_MAX_BYTES", "65536")
+    slow_bytes = b"x" * 131072
+    slow = {"id": "m2-att", "@odata.type": "#microsoft.graph.fileAttachment", "name": "big.bin",
+            "contentType": "application/octet-stream", "size": len(slow_bytes), "isInline": False}
+
+    class PausingGraph(Graph):
+        def __init__(self):
+            super().__init__("mbx")
+            self.listed, self.pause = [], [ProviderDeferred(None, 30)]
+
+        async def batch(self, requests):
+            ordinary = [r for r in requests if "/messages/m2/attachments?" not in r.url]
+            out = await super().batch(ordinary)
+            for r in requests:
+                if "/attachments?" in r.url:
+                    self.listed.append(r.id)
+                if "/messages/m2/attachments?" in r.url:
+                    out[r.id] = BatchResponse(r.id, 200, {}, {"value": [slow]})
+            return out
+
+        async def get_message_attachment_content(self, user_id, message_id, attachment_id):
+            self.value_reads.append((message_id, attachment_id))
+            if self.pause:
+                raise self.pause.pop()
+            return slow_bytes
+
+    graph = PausingGraph()
+
+    def turn():
+        return env.worker._usermail_backup_attachments(graph, SimpleNamespace(id=rid), SimpleNamespace(id=sid),
+            SimpleNamespace(id=tid), "mbx", [{"id": "m1"}, {"id": "m2"}])
+
+    with pytest.raises(ProviderDeferred):
+        await turn()
+    assert {i.extra_data["parent_item_id"] for i in env.saved_early} == {"m1"}
+    items, _ = await turn()
+    assert graph.listed == ["m1", "m2", "m2"]
+    assert graph.content_batches == [2]
+    assert graph.value_reads == [("m2", "m2-att"), ("m2", "m2-att")]
+    assert [i.external_id for i in items] == ["m2::m2-att"] and items[0].extra_data["resolved"] is True
+    assert items[0].content_size == len(slow_bytes)

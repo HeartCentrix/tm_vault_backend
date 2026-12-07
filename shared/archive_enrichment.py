@@ -355,3 +355,66 @@ async def enrich_resource(
 
     n = await ae.enrich_items(stager, pending, _apply)
     return {"enriched": n, "pending": len(pending)}
+
+
+async def enrich_selected(items, *, session_factory, graph_client_for, download_blob,
+                          upload_attachment_for=None, **engine_kw) -> int:
+    """EXPORT enriches its own selection, now: :func:`enrich_resource` over exactly the
+    un-enriched ARCHIVE_ITEM rows of ``items`` (never the whole archive), then the staged
+    raw/name are set on ``items`` as committed values (the caller's session stays clean) so
+    the enriched mail path converts them to EML/MBOX/PST. Without it an export waited on an
+    enrichment-worker TM does not deploy and skipped every archive item. ``download_blob``
+    must read the row's own ``blob_path`` (reuse/overlay rows keep a prior snapshot's key).
+    A resource that cannot be staged is logged; its rows stay un-enriched. Never raises.
+    Returns the rows enriched."""
+    from sqlalchemy.orm.attributes import set_committed_value
+    from shared.models import Resource
+    pending = [it for it in items or [] if getattr(it, "item_type", None) == ARCHIVE_ITEM_TYPE
+               and not (getattr(it, "extra_data", None) or {}).get("raw")]
+    if not pending:
+        return 0
+    by_resource: Dict[Any, List[Any]] = {}
+    resources: Dict[Any, Any] = {}
+    snap_to_rid: Dict[Any, Any] = {}
+    enriched = 0
+    try:
+        async with session_factory() as s:
+            for it in pending:
+                if it.snapshot_id not in snap_to_rid:
+                    snap = await s.get(Snapshot, it.snapshot_id)
+                    snap_to_rid[it.snapshot_id] = getattr(snap, "resource_id", None)
+                rid = snap_to_rid[it.snapshot_id]
+                if rid is not None:
+                    by_resource.setdefault(rid, []).append(it)
+            for rid in by_resource:
+                resources[rid] = await s.get(Resource, rid)
+            try:
+                s.expunge_all()
+            except Exception:  # noqa: BLE001 - fakes
+                pass
+        for rid, rows in by_resource.items():
+            resource = resources.get(rid)
+            if resource is None:
+                continue
+            try:
+                res = await enrich_resource(
+                    session_factory=session_factory, resource=resource,
+                    gc=await graph_client_for(resource), download_blob=download_blob,
+                    upload_attachment=upload_attachment_for(resource) if upload_attachment_for else None,
+                    _load_pending=lambda _s, _rid, rows=rows: _rows_coro(rows), **engine_kw)
+                enriched += res.get("enriched", 0)
+            except Exception as e:  # noqa: BLE001 - the export goes on without these rows
+                print(f"[archive_enrich] export staging failed for resource {rid}: {type(e).__name__}: {e}")
+        async with session_factory() as s:
+            for it in pending:
+                row = await s.get(SnapshotItem, it.id)
+                if row is not None and (row.extra_data or {}).get("raw"):
+                    set_committed_value(it, "extra_data", dict(row.extra_data))
+                    set_committed_value(it, "name", row.name)
+    except Exception as e:  # noqa: BLE001 - never break the export
+        print(f"[archive_enrich] export enrichment skipped: {type(e).__name__}: {e}")
+    return enriched
+
+
+async def _rows_coro(rows):
+    return rows

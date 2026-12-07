@@ -156,3 +156,18 @@ async def test_batch_drilldown_treats_a_partial_job_as_terminal(store, monkeypat
     children = [c["type"] for r in body["resources"] for c in (r.get("children") or [])]
     # Terminal batch: the never-run Mail child is hidden, the chats child stays.
     assert children == ["USER_CHATS"]
+
+
+async def test_activity_details_of_a_partial_restore_say_why(store, monkeypatch):
+    """A PARTIAL restore has no snapshots: its reason is its own stored result (live check, 29a427b)."""
+    restore = uuid4()
+    async with store.factory.begin() as db:
+        db.add(models.Job(id=restore, type=models.JobType.RESTORE, tenant_id=store.tenant,
+                          resource_id=store.resource, status=models.JobStatus.PARTIAL, completed_at=datetime.utcnow(),
+                          spec={}, result={"restored_count": 9, "failed_count": 1, "done_with_errors": True,
+                                           "manual_actions": ["1 mail attachment(s) could not be restored"]}))
+    async with store.factory() as db:
+        [row] = await _as._batch_job_activity_rows(db, tenant_id=str(store.tenant), start_date=None, end_date=None,
+                                                    operation="RESTORE", limit=50, status=None)
+    assert row["id"] == str(restore) and row["status"] == "Partial"
+    assert row["details"].endswith("1 of 10 items failed · 1 mail attachment(s) could not be restored")

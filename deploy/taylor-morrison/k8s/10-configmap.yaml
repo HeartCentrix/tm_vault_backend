@@ -50,6 +50,8 @@ data:
   REDIS_ENABLED: "true"
   REDIS_HOST: "tmvault-redis.itops.svc.cluster.local"
   REDIS_PORT: "6379"
+  # Keep on: holds all workers to Exchange's 4 requests at a time per app per mailbox (needs Redis).
+  PROVIDER_SCOPED_ADMISSION_ENABLED: "true"
   # --- gateway upstreams ---
   AUTH_SERVICE_URL: "http://auth-service:8001"
   TENANT_SERVICE_URL: "http://tenant-service:8002"

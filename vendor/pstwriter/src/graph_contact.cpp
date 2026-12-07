@@ -92,6 +92,11 @@ GraphContact extractContact(const JsonValue& obj)
 
     c.categories = getStringArray(obj, "categories");
 
+    if (const JsonValue* ph = find(obj, "_photo"); ph && ph->type == JsonType::Object) {
+        c.photo            = base64DecodeBinary(getStr(*ph, "contentBytes"));
+        c.photoContentType = getStr(*ph, "contentType");
+    }
+
     return c;
 }
 

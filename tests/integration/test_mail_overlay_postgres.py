@@ -819,3 +819,145 @@ async def test_overlay_new_item_count_reads_only_the_overlays_own_rows(twin):
         read = await _tuples_read(session) - before
     assert got == (await box.counters(sid))[2:]          # same answer the settle stored
     assert read < base_rows, f"read {read} snapshot_items tuples for {base_rows} base rows"
+
+
+# ── Attachments a PARTIAL backup never captured ─────────────────────────────────────────────────
+
+async def _gap_history(db, base_status, *, overlay=False):
+    """b and d declare attachments; only a (resolved) and d (unresolved) have rows. b's attachment
+    phase died with its run, the gap the next incremental must retry."""
+    rid = await db.resource()
+    base, _ = await db.snapshot(rid, base_status)
+    raw = lambda m, att, fid="F1": {"raw": {"id": m, "hasAttachments": att, "parentFolderId": fid}}
+    await db.item(base, "a", metadata=raw("a", True))
+    await db.item(base, "b", metadata=raw("b", True))
+    await db.item(base, "c", metadata=raw("c", False))
+    await db.item(base, "d", metadata=raw("d", True))
+    await db.item(base, "e", metadata=raw("e", True, "F2"))
+    await db.item(base, "a::1", "EMAIL_ATTACHMENT", parent="a", metadata={"resolved": True})
+    await db.item(base, "d::1", "EMAIL_ATTACHMENT", parent="d", metadata={"resolved": False})
+    prior = base
+    if overlay:
+        prior, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, overlay_base_id=base)
+        await db.item(prior, "f", metadata=raw("f", False))
+    target, job = await db.snapshot(rid)
+    return rid, target, job
+
+
+async def _heal(db, rid, target, job, **kw):
+    from shared.mail_snapshot_reuse import mail_attachments_to_heal
+    async with db.factory() as session:
+        rows = await mail_attachments_to_heal(session, resource_id=rid, target_snapshot_id=target,
+                                              current_job_id=job, **kw)
+    return sorted(r["id"] for r in rows)
+
+
+@pytest.mark.parametrize("overlay", [False, True])
+async def test_incremental_retries_attachments_its_partial_history_never_captured(db, overlay):
+    rid, target, job = await _gap_history(db, models.SnapshotStatus.PARTIAL, overlay=overlay)
+    assert await _heal(db, rid, target, job) == ["b", "e"]
+    assert await _heal(db, rid, target, job, folder_ids=["F1"]) == ["b"]   # a shard heals its own folders
+    assert await _heal(db, rid, target, job, limit=1) in (["b"], ["e"])
+
+
+async def test_complete_history_costs_no_attachment_scan(db):
+    rid, target, job = await _gap_history(db, models.SnapshotStatus.COMPLETED)
+    assert await _heal(db, rid, target, job) == []
+
+
+def test_attachment_heal_cap_is_a_setting(monkeypatch):
+    from shared.mail_snapshot_reuse import mail_attachment_heal_max
+    monkeypatch.delenv("MAIL_ATTACHMENT_HEAL_MAX", raising=False)
+    assert mail_attachment_heal_max() == 1000
+    monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "250")
+    assert mail_attachment_heal_max() == 250
+    monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "junk")
+    assert mail_attachment_heal_max() == 1000
+
+
+# ── A paused mail turn resumes the folders it already stored ────────────────────────────────────
+
+async def _resume_state(db, sid, paths):
+    from shared.mail_turn_resume import folders_drained_earlier
+    async with db.factory() as session:
+        return await folders_drained_earlier(session, sid, paths)
+
+
+async def _record(db, sid, fid, **kw):
+    from shared.mail_turn_resume import record_folder_drained
+    async with db.factory.begin() as session:
+        await record_folder_drained(session, sid, fid, **kw)
+
+
+async def test_resumed_turn_skips_only_folders_whose_rows_are_all_still_stored(db):
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid)
+    for m in ("a", "b"):
+        await db.item(sid, m, folder="Inbox")
+    await db.item(sid, "c", folder="Sent")
+    await _record(db, sid, "F1", token="tok-1", rows=2, fresh=True)
+    await _record(db, sid, "F2", token="tok-2", rows=3, fresh=False)   # a row has gone since: read it again
+    await _record(db, sid, "F3", token="tok-3", rows=0, fresh=False)   # another shard's folder
+    got = await _resume_state(db, sid, {"F1": "Inbox", "F2": "Sent"})
+    assert got == {"F1": {"token": "tok-1", "rows": 2, "fresh": True}}
+
+
+async def test_settled_snapshot_offers_no_resume(db):
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid)
+    await _record(db, sid, "F1", token="tok-1", rows=0, fresh=True)
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET status = 'COMPLETED' WHERE id = :s"), {"s": sid})
+    assert await _resume_state(db, sid, {"F1": "Inbox"}) == {}
+
+
+async def test_resumed_folders_requeue_messages_still_waiting_for_attachments(db):
+    from shared.mail_turn_resume import messages_awaiting_attachments
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid)
+    raw = lambda m, **k: {"raw": {"id": m, **k}}
+    await db.item(sid, "a", folder="Inbox", metadata=raw("a", hasAttachments=True))
+    await db.item(sid, "b", folder="Inbox", metadata=raw("b", hasAttachments=True))
+    await db.item(sid, "b::1", "EMAIL_ATTACHMENT", parent="b")
+    await db.item(sid, "c", folder="Inbox", metadata=raw("c", hasAttachments=False, body={"content": '<img src="cid:x">'}))
+    await db.item(sid, "d", folder="Inbox", metadata=raw("d", hasAttachments=False, body={"content": "plain"}))
+    await db.item(sid, "e", folder="Sent", metadata=raw("e", hasAttachments=True))
+    async with db.factory() as session:
+        rows = await messages_awaiting_attachments(session, sid, ["Inbox"])
+    assert sorted(r["id"] for r in rows) == ["a", "c"]
+
+
+async def test_folder_scoped_mail_restore_hands_the_engine_each_messages_attachments(db, monkeypatch):
+    """fresh-1 2026-12-06: restoring /Inbox/Folder 019 created 11 messages with no attachments
+    (COMPLETED); captured attachment rows carry no folder path, so the folder-scoped selection
+    never held them, while an export of the same folder pre-fetches them."""
+    restore = _load("overlay_restore_worker", "workers/restore-worker/main.py")
+    worker = restore.RestoreWorker.__new__(restore.RestoreWorker)
+    worker.worker_id = "test"
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED)
+    await db.item(sid, "a", folder="Inbox/F")
+    await db.item(sid, "a::1", "EMAIL_ATTACHMENT", folder=None, metadata={"parent_item_id": "a"})
+    await db.item(sid, "z", folder="Inbox/Other")
+    await db.item(sid, "z::1", "EMAIL_ATTACHMENT", folder=None, metadata={"parent_item_id": "z"})
+    handed = []
+
+    class Engine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def run(self, items):
+            handed.extend(sorted((i.item_type, i.external_id) for i in items))
+            return {"created": 1, "updated": 0, "failed": 0, "skipped": 0, "items": []}
+
+    async def graph_client(tenant):
+        return object()
+    monkeypatch.setattr(restore, "MailRestoreEngine", Engine)
+    monkeypatch.setattr(restore, "async_session_factory", db.factory)
+    monkeypatch.setattr(worker, "get_graph_client", graph_client, raising=False)
+    monkeypatch.setattr(restore.settings, "MAIL_RESTORE_V2_ENABLED", True)
+    async with db.factory() as session:
+        picked = await worker.fetch_snapshot_items(session, [str(sid)], [], folder_paths=["Inbox/F"])
+        assert [i.external_id for i in picked] == ["a"]
+        await worker.restore_in_place(session, picked, {}, {})
+    assert handed == [("EMAIL", "a"), ("EMAIL_ATTACHMENT", "a::1")]

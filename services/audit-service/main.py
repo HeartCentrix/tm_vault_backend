@@ -36,6 +36,7 @@ from shared.db_retry import first_db_sqlstate
 from shared.models import AuditEvent, Resource, Tenant, Organization, Job, JobStatus, SlaPolicy, ResourceType
 from shared.config import settings
 from shared.batch_rollup import SNAPSHOT_REASON_SQL, job_issues_sql
+from shared.job_outcome import job_outcome
 from shared.graph_client import GraphClient
 from shared.multi_app_manager import multi_app_manager
 from shared.message_bus import message_bus
@@ -82,14 +83,18 @@ def _fmt_bytes(b: int) -> str:
 
 
 async def _job_issue_texts(db, jobs) -> Dict[str, str]:
-    """Why each PARTIAL job is partial (TM #35), keyed by job id."""
-    ids = [str(j.id) for j in jobs if j.status == JobStatus.PARTIAL]
+    """Why each PARTIAL job is partial (TM #35), keyed by job id. A backup's reason is its PARTIAL/FAILED
+    snapshots'; a RESTORE/EXPORT job has none - its reason is its own stored result."""
+    partial = [j for j in jobs if j.status == JobStatus.PARTIAL]
+    texts = {str(j.id): (job_outcome(j) or {}).get("summary") for j in partial}
+    texts = {k: v for k, v in texts.items() if v}
+    ids = [str(j.id) for j in partial if str(j.id) not in texts]
     if not ids:
-        return {}
+        return texts
     rows = (await db.execute(text(
         "SELECT x.id::text AS job_id, i.* FROM unnest(CAST(:ids AS uuid[])) AS x(id) "
         "CROSS JOIN LATERAL (" + job_issues_sql("j.id = x.id") + ") i"), {"ids": ids})).all()
-    return {r.job_id: _ab_mod.issue_text(r) for r in rows}
+    return {**texts, **{r.job_id: _ab_mod.issue_text(r) for r in rows}}
 
 
 def _compute_details(job: Job, issue: str = "") -> str:

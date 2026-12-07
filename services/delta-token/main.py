@@ -65,7 +65,13 @@ WORKER_CURSOR_KEYS: tuple = (
     "drive_delta_tokens_by_site",    # SHAREPOINT_SITE per-site map
     "calendar_delta_tokens",         # USER_CALENDAR default-calendar map
     "calendar_subcalendar_fetched_at",  # USER_CALENDAR sub-calendar throttle
+    "contacts_deltas",               # USER_CONTACTS active per-folder map
+    "channel_delta_tokens",          # TEAMS_CHANNEL / M365_GROUP per-channel delta links
+    "channel_modified_since",        # TEAMS_CHANNEL / M365_GROUP per-channel watermarks
 )
+
+# Also invalidate staged contacts cursors so an older snapshot cannot restore them.
+CONTACTS_PENDING_CURSOR_KEYS = ("contacts_deltas_pending", "contacts_deltas_pending_snapshot")
 
 # extra_data cursor maps keyed by a sub-container id (mail folder, drive,
 # chat, calendar). A folder-scoped invalidation pops just that one entry.
@@ -75,6 +81,10 @@ PER_FOLDER_CURSOR_MAPS: tuple = (
     "drive_delta_tokens_by_site",
     "chat_delta_tokens",
     "calendar_delta_tokens",
+    "contacts_deltas",
+    "contacts_deltas_pending",
+    "channel_delta_tokens",
+    "channel_modified_since",
 )
 
 
@@ -377,7 +387,7 @@ async def invalidate_delta_token(
                         }
                         cleared["resource_cursor_keys"] += 1
             else:
-                for key in WORKER_CURSOR_KEYS:
+                for key in WORKER_CURSOR_KEYS + CONTACTS_PENDING_CURSOR_KEYS:
                     if key in extra:
                         extra.pop(key)
                         cleared["resource_cursor_keys"] += 1

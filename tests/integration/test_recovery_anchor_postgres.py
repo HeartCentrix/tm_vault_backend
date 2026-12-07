@@ -493,6 +493,208 @@ async def test_multi_snapshot_export_reads_each_restore_point(db, carry, monkeyp
     assert not [i for i in streamed if i.external_id.startswith("m2")]
 
 
+
+async def test_download_all_from_a_sibling_tab_exports_each_resource_point_once(db, api, restore):
+    """PST "Download all" started from the Calendar tab adds the user's mailbox: it exports the mailbox
+    exactly as its Recovery browse shows it (newest restore point, no FAILED run, each mail once), and
+    every streamed row groups under its own resource (one PST per resource and type)."""
+    import sys
+    module = sys.modules[type(restore).__module__]
+    parent = await db.resource(models.ResourceType.ENTRA_USER)
+    mail = await db.resource()
+    cal = await db.resource(models.ResourceType.USER_CALENDAR)
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE resources SET parent_resource_id = :p WHERE id IN (:m, :c)"),
+                              {"p": parent, "m": mail, "c": cal})
+    for _ in range(5):                                   # five stamped restore points of two mails
+        newest, _ = await db.snapshot(mail, models.SnapshotStatus.COMPLETED, inventory_stamp=1)
+        for m in ("m1", "m2"):
+            await db.item(newest, m)
+        await db.item(newest, "m1::1", "EMAIL_ATTACHMENT", parent="m1", metadata={"parent_item_id": "m1"})
+    failed, _ = await db.snapshot(mail, models.SnapshotStatus.FAILED, inventory_stamp=1)
+    await db.item(failed, "m3")
+    older_cal, _ = await db.snapshot(cal, models.SnapshotStatus.COMPLETED)
+    await db.item(older_cal, "e0", "CALENDAR_EVENT", folder="Calendar")
+    picked, _ = await db.snapshot(cal, models.SnapshotStatus.COMPLETED)
+    await db.item(picked, "e1", "CALENDAR_EVENT", folder="Calendar")
+
+    async with db.factory() as session:
+        snaps = [str(picked)] + await module._sibling_export_snapshots(
+            session, picked, {"USER_MAIL", "USER_CALENDAR", "USER_CONTACTS"})
+        to_resource = (await module._export_resource_labels(session, snaps))[1]
+
+    async def stream(types):
+        return [i async for b in restore.stream_snapshot_items_by_group(db.factory, snaps, [], item_types=types)
+                for i in b]
+    streamed = await stream({"EMAIL", "CALENDAR_EVENT"})
+    attachments = await stream({"EMAIL_ATTACHMENT"})
+    assert sorted(i.external_id for i in streamed if i.item_type == "EMAIL") == sorted(
+        (await _views(api, restore, db, newest)).browse) == ["m1", "m2"]
+    assert sorted(i.external_id for i in streamed if i.item_type == "CALENDAR_EVENT") == ["e0", "e1"]
+    assert [i.external_id for i in attachments] == ["m1::1"]
+    assert {(to_resource.get(str(i.snapshot_id)), i.item_type) for i in streamed} == {
+        (str(mail), "EMAIL"), (str(cal), "CALENDAR_EVENT")}
+
+
+async def _download_all_from_calendar_tab(db, restore, monkeypatch, fmt):
+    """Run a "Download all" (Mail+Contacts+Calendar) job started from the Calendar tab through
+    process_restore_message; returns the (item_type, external_id) rows the export handler got."""
+    import asyncio
+    import sys
+    module = sys.modules[type(restore).__module__]
+    parent = await db.resource(models.ResourceType.ENTRA_USER)
+    mail = await db.resource()
+    cal = await db.resource(models.ResourceType.USER_CALENDAR)
+    contacts = await db.resource(models.ResourceType.USER_CONTACTS)
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE resources SET parent_resource_id = :p WHERE id IN (:m, :c, :k)"),
+                              {"p": parent, "m": mail, "c": cal, "k": contacts})
+    for _ in range(3):                                   # three stamped restore points of two mails
+        point, _ = await db.snapshot(mail, models.SnapshotStatus.COMPLETED, inventory_stamp=1)
+        for m in ("m1", "m2"):
+            await db.item(point, m)
+        await db.item(point, "m1::1", "EMAIL_ATTACHMENT", parent="m1", metadata={"parent_item_id": "m1"})
+    failed, _ = await db.snapshot(mail, models.SnapshotStatus.FAILED, inventory_stamp=1)
+    await db.item(failed, "m3")
+    contact_point, _ = await db.snapshot(contacts, models.SnapshotStatus.COMPLETED)
+    await db.item(contact_point, "c1", "USER_CONTACT", folder="Contacts")
+    picked, _ = await db.snapshot(cal, models.SnapshotStatus.COMPLETED)
+    await db.item(picked, "e1", "CALENDAR_EVENT", folder="Calendar")
+
+    got = {}
+
+    async def handler(session, items, message, spec):
+        got["rows"] = sorted((i.item_type, i.external_id) for i in items)
+        got["snapshot_ids"] = message["snapshotIds"]
+        return {"exported_count": len(items), "failed_count": 0}
+
+    async def noop(*a, **kw):
+        return None
+
+    monkeypatch.setattr(module, "async_session_factory", db.factory)
+    for name in ("update_job_status", "log_audit_event"):
+        monkeypatch.setattr(restore, name, noop, raising=False)
+    monkeypatch.setattr(restore, "export_as_zip", handler, raising=False)
+    restore.semaphore = asyncio.Semaphore(1)
+    await restore.process_restore_message({
+        "jobId": str(uuid4()), "restoreType": "EXPORT_ZIP", "snapshotIds": [str(picked)], "itemIds": [],
+        "spec": {"exportFormat": fmt, "workloads": ["Mail", "Contacts", "Calendar"]}})
+    return got
+
+
+@pytest.mark.parametrize("fmt", ["MBOX", "EML"])
+async def test_mbox_and_eml_download_all_from_a_sibling_tab_export_every_requested_workload(
+        db, restore, monkeypatch, fmt):
+    """MBOX/EML "Download all" from the Calendar tab exported only the calendar; like PST it must add the
+    user's mailbox and contacts, each from its newest valid restore point, every item once."""
+    got = await _download_all_from_calendar_tab(db, restore, monkeypatch, fmt)
+    assert got["rows"] == [("CALENDAR_EVENT", "e1"), ("EMAIL", "m1"), ("EMAIL", "m2"),
+                           ("EMAIL_ATTACHMENT", "m1::1"), ("USER_CONTACT", "c1")]
+    assert len(got["snapshot_ids"]) == 3
+
+
+@pytest.mark.parametrize("stamped", [True, False], ids=["restore-points", "legacy-union"])
+async def test_two_listed_points_of_one_mailbox_export_it_once_from_the_newest(db, api, restore, stamped):
+    """Export listing two points of the SAME mailbox streamed/fetched each point's whole read, so every
+    mail came out twice. Each resource exports once, from its newest listed point (PST stream, ZIP /
+    EML / MBOX fetch and the count all agree)."""
+    mail = await db.resource()
+    extra = {"inventory_stamp": 1} if stamped else {}
+    older, _ = await db.snapshot(mail, models.SnapshotStatus.COMPLETED, **extra)
+    for m in ("m1", "m2"):
+        await db.item(older, m)
+    newer, _ = await db.snapshot(mail, models.SnapshotStatus.COMPLETED, **extra)
+    for m in ("m1", "m2", "m3"):
+        await db.item(newer, m)
+    picks = [str(older), str(newer)]
+    streamed = [i async for b in restore.stream_snapshot_items_by_group(db.factory, picks, []) for i in b]
+    async with db.factory() as session:
+        fetched = await restore.fetch_snapshot_items(session, picks, [])
+        counted = await restore.count_snapshot_items(session, picks, [])
+    expected = sorted((await _views(api, restore, db, newer)).export)
+    assert expected == ["m1", "m2", "m3"]
+    assert sorted(i.external_id for i in streamed) == sorted(i.external_id for i in fetched) == expected
+    assert {i.snapshot_id for i in streamed} == {newer}
+    assert counted == 3
+
+
+@pytest.mark.parametrize("folders", [[], ["Inbox"]], ids=["ids-only", "ids-and-folder"])
+async def test_explicit_item_ids_across_two_points_of_one_mailbox_each_export_once(db, restore, folders):
+    """Collapsing to the newest listed point must not drop explicitly picked items: an id whose row is
+    only in the older point exports too, each id once; folder matches come from the newest point only."""
+    mail = await db.resource()
+    older, _ = await db.snapshot(mail, models.SnapshotStatus.COMPLETED, inventory_stamp=1)
+    for m in ("m1", "m2"):
+        await db.item(older, m)
+    newer, _ = await db.snapshot(mail, models.SnapshotStatus.COMPLETED, inventory_stamp=1)
+    for m in ("m2", "m3"):
+        await db.item(newer, m)
+    async with db.factory() as session:
+        ids = {(sid, ext): str(rid) for rid, sid, ext in (await session.execute(
+            text("SELECT id, snapshot_id, external_id FROM snapshot_items"))).all()}
+    item_ids = [ids[(older, "m1")], ids[(newer, "m3")]]
+    picks = [str(older), str(newer)]
+    # An excluded id that matches nothing forces the snapshot resolution path in fetch.
+    excluded = [str(uuid4())]
+    streamed = [i async for b in restore.stream_snapshot_items_by_group(
+        db.factory, picks, item_ids, folder_paths=folders, excluded_item_ids=excluded) for i in b]
+    async with db.factory() as session:
+        fetched = await restore.fetch_snapshot_items(session, picks, item_ids, folder_paths=folders,
+                                                     excluded_item_ids=excluded)
+        counted = await restore.count_snapshot_items(session, picks, item_ids, folder_paths=folders,
+                                                     excluded_item_ids=excluded)
+    expected = ["m1", "m2", "m3"] if folders else ["m1", "m3"]
+    assert sorted(i.external_id for i in streamed) == sorted(i.external_id for i in fetched) == expected
+    assert counted == len(expected)
+
+
+async def test_pst_download_all_from_an_empty_tab_counts_the_siblings(db, restore, monkeypatch):
+    """PST "Download all" from an empty Calendar tab failed 'No snapshot items' although the user's
+    mailbox had mail: the empty check ran before sibling expansion. It fails only when all are empty."""
+    import asyncio
+    import sys
+    module = sys.modules[type(restore).__module__]
+    parent = await db.resource(models.ResourceType.ENTRA_USER)
+    mail = await db.resource()
+    cal = await db.resource(models.ResourceType.USER_CALENDAR)
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE resources SET parent_resource_id = :p WHERE id IN (:m, :c)"),
+                              {"p": parent, "m": mail, "c": cal})
+    picked, _ = await db.snapshot(cal, models.SnapshotStatus.COMPLETED)
+    got, failures = {}, []
+
+    async def handler(session, items, message, spec):
+        got["snapshot_ids"] = message["snapshotIds"]
+        return {"exported_count": 1, "failed_count": 0}
+
+    async def noop(*a, **kw):
+        return None
+
+    async def failure(session, job_id, exc, **kw):
+        failures.append(str(exc))
+
+    monkeypatch.setattr(module, "async_session_factory", db.factory)
+    for name in ("update_job_status", "log_audit_event"):
+        monkeypatch.setattr(restore, name, noop, raising=False)
+    monkeypatch.setattr(restore, "handle_restore_failure", failure, raising=False)
+    monkeypatch.setattr(restore, "export_as_pst", handler, raising=False)
+    restore.semaphore = asyncio.Semaphore(1)
+
+    def run():
+        return restore.process_restore_message({
+            "jobId": str(uuid4()), "restoreType": "EXPORT_PST", "snapshotIds": [str(picked)], "itemIds": [],
+            "spec": {"exportFormat": "PST", "pstIncludeTypes": ["EMAIL", "CALENDAR_EVENT", "USER_CONTACT"],
+                     "workloads": ["Mail", "Contacts", "Calendar"]}})
+
+    with pytest.raises(ValueError, match="No snapshot items"):
+        await run()                                      # tab and every sibling empty
+    point, _ = await db.snapshot(mail, models.SnapshotStatus.COMPLETED)
+    await db.item(point, "m1")
+    await run()
+    assert got["snapshot_ids"] == [str(picked), str(point)]
+    assert len(failures) == 1
+
+
 async def _inventory_owners(db, sid):
     """Snapshot ids whose rows make up ``sid``'s inventory (itself, its base or pointer root)."""
     async with db.factory() as session:

@@ -376,3 +376,15 @@ def test_tier1_reason_splits_primary_and_secondary_persist_failures():
 def test_tier1_force_full_eviction_is_labeled():
     body = _method_src("_backup_mailbox_delta")
     assert 'evict_reason=("force_full rebuild"' in body
+
+
+def test_delta_path_resumes_stored_folders_and_heals_partial_history():
+    """Shared/room mailboxes get the USER_MAIL resume + heal fixes (test VM 2026-12-05)."""
+    body = _method_src("_backup_mailbox_delta")
+    assert "folders_drained_earlier(" in body and "to_drain = [f for f in fids if f not in earlier]" in body
+    assert "record_folder_drained(" in body and 'not res.get("tombstoned")' in body
+    assert "messages_awaiting_attachments(" in body and "_mail_attachments_to_heal(" in body
+    assert "attachment_only=att_candidates + attachment_only" in body
+    assert "on_page=lambda msgs, f=f: _store_page(f, msgs)" in body   # pages stored as read
+    i = body.index("_drain_store_record(f)) for f in to_drain")
+    assert body.index("check_provider_turn()", i) < body.index("bootstrapped.add(fid)", i)   # a pause is never a failed folder

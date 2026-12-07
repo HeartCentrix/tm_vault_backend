@@ -20,10 +20,8 @@ Two defects, one column.
           row *is* the chain base — so the newest restore point assembles
           ZERO artifacts. BACKUP_SKIP_CONCURRENT_JOBS defaults true.
         * resource types whose handlers ignore force-full entirely:
-          USER_MAIL skips unchanged folders by per-folder fingerprint
-          (USER_MAIL_FULL_RESCAN_DAYS=3), SHAREPOINT_SITE and USER_CHATS
-          never read the flag. Labelling those a retention baseline is a
-          lie in exactly the direction that loses data.
+          some handlers reuse earlier coverage regardless of the flag.
+          Marking incomplete inventory as a retention baseline can lose data.
 
 Fix: ``create_snapshot`` stays INCREMENTAL-by-default (mistyping a real
 full walk INCREMENTAL is the *safe* direction — the Power BI chain then
@@ -406,8 +404,8 @@ def test_incremental_onedrive_walk_stays_incremental(monkeypatch):
 
 
 def test_force_full_on_a_type_that_ignores_it_stays_incremental(monkeypatch):
-    # USER_CONTACTS (like USER_MAIL / SHAREPOINT_SITE / USER_CHATS) never
-    # reads the force-full flag, so its walk is unchanged by it.
+    # A Contacts full request controls enumeration but does not decide
+    # whether the common constructor may mark a standalone baseline.
     marked, _snap, _res, _graph = _run_tier2(
         monkeypatch, kind="USER_CONTACTS",
         message={"type": "FULL", "forceFullBackup": True},

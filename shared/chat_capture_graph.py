@@ -51,6 +51,14 @@ class ChatGraphError(RuntimeError):
         return result
 
 
+class ChatContentInterrupted(ChatGraphError):
+    """The connection dropped mid-body and could not resume: no verdict on the item, read it again."""
+
+
+class ChatContentLengthChanged(ChatGraphError):
+    """The download's length is not the size Graph just reported: the file changed in between."""
+
+
 class _PinnedGraphClient(GraphClient):
     provider_chat_pacing = True
 
@@ -217,6 +225,7 @@ class StrictChatGraphSource:
         self._pacing_policy = client._policy
         self._resource_buckets: dict[tuple[str, str, str], AsyncTokenBucket] = {}
         self._foreign_hosts: dict[str, bool] = {}
+        self._site_drives: dict[tuple, dict | int] = {}
         self._downloads = asyncio.Semaphore(_DOWNLOAD_SLOTS)
 
     async def _context(self) -> str:
@@ -284,15 +293,26 @@ class StrictChatGraphSource:
         self._client._access_token = None  # the next _context() mints a fresh token
         await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
 
+    async def _held(self, url, send):
+        """Pace and send; under provider_hold_turn_scope a deferral (Microsoft's 429 Retry-After, an admission
+        or pacing wait) is slept out and the request sent again, instead of handing the turn back."""
+        from shared.provider_runtime import ProviderTurnDeferred, wait_held_deferral
+        while True:
+            try:
+                await self._pace(url)
+                return await send()
+            except ProviderTurnDeferred as deferred:
+                await wait_held_deferral(deferred)
+
     async def _json(self, url: str, *, params=None) -> dict:
         _target(url, graph=True)
         auth_retries = 0
         for attempt in range(_THROTTLE_RETRIES + 1):
             token = await self._context()
             client = await self._client._get_shared_http()
-            await self._pace(url)
             try:
-                response = await client.get(url, params=params, headers={"Authorization": f"Bearer {token}"}, follow_redirects=False)
+                response = await self._held(url, lambda: client.get(url, params=params,
+                    headers={"Authorization": f"Bearer {token}"}, follow_redirects=False))
             except httpx.TransportError:
                 if attempt >= _RETRIES:
                     raise ChatGraphError("Graph capture transport retries exhausted") from None
@@ -545,24 +565,41 @@ class StrictChatGraphSource:
         return self._foreign_hosts[host]
 
     async def _resolve_by_path(self, source_url: str, denied: ChatGraphError) -> dict:
-        """Graph answers a revoked or expired sharing link with 403 even when the file is still
-        in a library this app can read. Look it up by path in the owning site's default library:
-        found -> back it up; 404 -> the file (or its whole site, e.g. a deleted user's
-        OneDrive) is gone; site refuses us -> the 403 stands as a permission problem."""
+        """Graph answers a revoked or expired sharing link, and one to a deleted or renamed file, with
+        403 accessDenied even when the library is readable (dev tenant 2026-12-07). Look the file up by
+        path in whichever of the owning site's libraries holds it: found -> back it up; 404 -> the file
+        (or its whole site, e.g. a deleted user's OneDrive) is gone; site or library list refuses us ->
+        the 403 stands as a permission problem. Each site and its libraries are read once per source."""
         parsed = urlsplit(source_url)
         segments = [unquote(part) for part in parsed.path.split("/") if part]
-        if (len(segments) < 4 or segments[0] not in ("personal", "sites") or
-                segments[2] not in ("Documents", "Shared Documents")):
+        if len(segments) < 4 or segments[0] not in ("personal", "sites"):
             raise denied
-        site_path = "/".join(quote(part, safe="") for part in segments[:2])
-        try:
-            site = await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
-        except ChatGraphError as exc:
-            if exc.status_code == 404:
-                raise
-            raise denied from None
-        relative = "/".join(quote(part, safe="") for part in segments[3:])
-        return await self._json(f"{self._client.GRAPH_URL}/sites/{_component(site.get('id'))}/drive/root:/{relative}")
+        key = (parsed.hostname, *segments[:2])
+        if key not in self._site_drives:
+            site_path = "/".join(quote(part, safe="") for part in segments[:2])
+            try:
+                site = await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
+                # ponytail: first page only (200 libraries); follow nextLink if a site ever holds more.
+                listed = await self._json(f"{self._client.GRAPH_URL}/sites/{_component(site.get('id'))}/drives",
+                                          params={"$select": "id,webUrl"})
+            except ChatGraphError as exc:
+                if exc.status_code not in (403, 404):
+                    raise denied from None   # throttling/outage: not cached, the next link asks again
+                self._site_drives[key] = exc.status_code
+            else:
+                self._site_drives[key] = {
+                    tuple(unquote(part).lower() for part in urlsplit(drive.get("webUrl") or "").path.split("/") if part):
+                    drive.get("id") for drive in listed.get("value") or [] if isinstance(drive, dict)}
+        drives = self._site_drives[key]
+        if drives == 404:
+            raise ChatGraphError("Graph capture metadata failed with HTTP 404", status_code=404)
+        if isinstance(drives, dict):
+            for size in range(len(segments) - 1, 2, -1):
+                drive = drives.get(tuple(part.lower() for part in segments[:size]))   # SharePoint paths ignore case
+                if isinstance(drive, str) and drive:
+                    relative = "/".join(quote(part, safe="") for part in segments[size:])
+                    return await self._json(f"{self._client.GRAPH_URL}/drives/{_component(drive)}/root:/{relative}")
+        raise denied
 
     async def refresh_file(self, drive_id: str, item_id: str) -> dict:
         item = await self._json(f"{self._client.GRAPH_URL}/drives/{_component(drive_id)}/items/{_component(item_id)}")
@@ -572,6 +609,7 @@ class StrictChatGraphSource:
 
     @asynccontextmanager
     async def _stream(self, url: str, *, graph: bool, expected_size: int | None = None, server_retries: int = _RETRIES):
+        from shared.provider_runtime import ProviderTurnDeferred, wait_held_deferral
         token = await self._context()
         client = await self._client._get_shared_http()
         headers = {"Accept-Encoding": "identity"}
@@ -585,8 +623,8 @@ class StrictChatGraphSource:
             _target(url, graph=graph)
             if graph:
                 headers["Authorization"] = f"Bearer {await self._context()}"
-            await self._pace(url)
             try:
+                await self._pace(url)
                 async with self._downloads, client.stream("GET", url, headers=headers, follow_redirects=False) as response:
                     await self._context()
                     if response.status_code in (301, 302, 303, 307, 308):
@@ -623,7 +661,7 @@ class StrictChatGraphSource:
                             raise ChatGraphError("unexpected capture content encoding")
                         length = _content_length(response)
                         if length is not None and expected_size is not None and length != expected_size:
-                            raise ChatGraphError("capture content length changed")
+                            raise ChatContentLengthChanged("capture content length changed")
                         expected = expected_size if expected_size is not None else length
                         # A dropped file download continues from the bytes already handed out (the
                         # caller spools them), for the same version only: If-Range ETag, and only a
@@ -653,7 +691,7 @@ class StrictChatGraphSource:
                                         break
                                     except httpx.HTTPError:
                                         if not resumable or total >= expected or resumes >= _RETRIES:
-                                            raise ChatGraphError("capture content stream interrupted") from None
+                                            raise ChatContentInterrupted("capture content stream interrupted") from None
                                     await resumed.aclose()
                                     await self._pause(None, resumes)
                                     resumes, current = resumes + 1, None
@@ -675,6 +713,11 @@ class StrictChatGraphSource:
                     continue
                 await self._pause(retry_response, attempt)
                 attempt += 1
+            except ProviderTurnDeferred as deferred:
+                # Before the body is handed out: under provider_hold_turn_scope wait it out and send again.
+                if yielded:
+                    raise
+                await wait_held_deferral(deferred)
             except httpx.HTTPError:
                 # Before the body is handed out (no free connection, connect/reset): try again.
                 if yielded or attempt >= _RETRIES:

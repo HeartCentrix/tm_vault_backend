@@ -154,3 +154,34 @@ async def test_archive_exports_keep_only_stored_change_keys_and_folder_paths(bac
     assert rows[0]["blob_path"] == "shared/content"
     assert rows[0]["folder_path"] == "Archive/Parent/Leaf"
     assert rows[0]["extra_data"]["change_key"] == "good-version"
+
+
+async def test_file_stream_refetches_metadata_when_sharepoint_serves_a_new_length(backup_module, backup, monkeypatch, tmp_path):
+    # First real tenant (2026-12-06, Mark 8 "TMV Docs"): Audit_00.docx listed 8965 B, SharePoint
+    # served 12010 B (content-type properties demoted into the file on read; size then persisted,
+    # same version 1.0). The strict length check failed the file with no retry.
+    from shared.provider_read import ProviderReadError
+    monkeypatch.setattr(backup_module, "_ONEDRIVE_REFETCH_DELAY_S", 0)
+    path = tmp_path / "captured.part"
+    path.write_bytes(b"x" * 12010)
+    sizes = []
+
+    async def download(*, download_url, expected_size, file_name, graph_client):
+        sizes.append(expected_size)
+        if expected_size == 8965:
+            raise ProviderReadError("download_source_length_changed")
+        return str(path), "sha256"
+
+    backup._download_to_temp_resumable = download
+    backup._create_file_snapshot_item = AsyncMock()
+    backup._capture_file_version_history = AsyncMock()
+    monkeypatch.setattr(backup_module, "upload_blob_with_retry_from_file", AsyncMock(return_value={"success": True}))
+    graph = SimpleNamespace(get_download_url=AsyncMock(side_effect=[
+        ("https://graph.invalid/a", 8965, "qx1"), ("https://graph.invalid/b", 12010, "qx2")]))
+    result = await backup._stream_file_snapshot(
+        object(), object(), {"size": 8965}, graph, "drive", "file", "Audit_00.docx",
+        "container", "blob", object(), "etag",
+    )
+    assert result["success"] is True and result["size"] == 12010
+    assert sizes == [8965, 12010]
+    assert backup._create_file_snapshot_item.await_args.args[4] == 12010

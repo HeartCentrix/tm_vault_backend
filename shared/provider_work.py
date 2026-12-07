@@ -458,7 +458,12 @@ async def record_unit_checkpoint(session, claim, *, unit_key, kind, state='PENDI
         await session.refresh(row, ['deadline_at'])
     if row.state == 'COMPLETED':
         if state == 'COMPLETED' and receipt_id is not None and row.receipt_id != receipt_id:
-            raise ProviderWorkConflict('provider receipt changed')
+            # A chat done without an inventory ('None': refused or hosted elsewhere) may gain its first
+            # one later in the run (export fallback, incl. units left by 5b00dad); that is no change.
+            if row.receipt_id not in (None, 'None'):
+                raise ProviderWorkConflict('provider receipt changed')
+            row.receipt_id = receipt_id
+            await session.flush()
         return row
     row.state = state
     row.attempts += attempts

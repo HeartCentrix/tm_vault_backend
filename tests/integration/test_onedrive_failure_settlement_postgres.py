@@ -18,7 +18,9 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.parametrize("landed,record_failure", [(False, True), (True, True), (False, False)])
-@pytest.mark.parametrize("failure", ["flush", "before_url", "during_stream", "stream_failure"])
+# A file edited before download is no failure: its current version is captured
+# (test_file_edited_before_download_is_backed_up_at_its_current_version).
+@pytest.mark.parametrize("failure", ["flush", "during_stream", "stream_failure"])
 @pytest.mark.parametrize("v2", [False, True], ids=["legacy", "v2"])
 async def test_nonpartition_required_content_failure_survives_aggregation_and_single_wrapper(
         store, bw, monkeypatch, landed, record_failure, failure, v2):
@@ -46,21 +48,15 @@ async def test_nonpartition_required_content_failure_survives_aggregation_and_si
     env.graph._get = AsyncMock(return_value={"value": [good, bad], "@odata.deltaLink": "https://graph.invalid/delta-final"})
     if not record_failure:
         worker._record_enumeration_failure = AsyncMock(return_value="not_recorded")
-    if failure in ("before_url", "during_stream"):
+    if failure == "during_stream":
         source = {"good": dict(good), "bad": dict(bad)}
         install_metadata(env, source)
-        if failure == "before_url":
-            source["bad"]["eTag"] = "version-2"
 
-            async def get_download_url(drive_id, file_id, *, include_source_metadata=False):
-                return f"https://download.invalid/{file_id}?fresh", 1024, "", dict(source[file_id])
-            env.graph.get_download_url = get_download_url
-        else:
-            async def stream(**kwargs):
-                if kwargs["metadata"]["source_item_id"] == "bad":
-                    source["bad"]["eTag"] = "version-2"
-                return {"success": True, "content_sha256": "content-digest"}
-            worker._stream_graph_to_backend = stream
+        async def stream(**kwargs):
+            if kwargs["metadata"]["source_item_id"] == "bad":
+                source["bad"]["eTag"] = "version-2"
+            return {"success": True, "content_sha256": "content-digest"}
+        worker._stream_graph_to_backend = stream
     elif failure == "stream_failure":
         worker._stream_graph_to_backend = AsyncMock(return_value={"success": False, "error": "synthetic upload failure"})
 
@@ -70,10 +66,8 @@ async def test_nonpartition_required_content_failure_survives_aggregation_and_si
 
     # One file failing while the rest are durable is a PARTIAL restore point, not a failed
     # drive (Azure 32-user rehearsal: 799/800 files stored, snapshot FAILED).
-    # A file whose version moved before download is re-fetched and, still changed, fails alone: the other
-    # file is durable, so the drive is PARTIAL too (final rehearsal b8f4b55: one moved file failed a shard
-    # of 749 outright). The moved file is never stored and the delta link never advances.
-    partial = (landed and failure == "stream_failure") or failure == "before_url"
+    # The failed file is never stored and the delta link never advances.
+    partial = landed and failure == "stream_failure"
     event.listen(store.engine.sync_engine, "before_cursor_execute", reject_link)
     try:
         if partial:

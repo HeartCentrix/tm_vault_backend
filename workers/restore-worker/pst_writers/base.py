@@ -30,10 +30,11 @@ from pathlib import Path
 from typing import Optional
 
 # Per-attachment hard cap (used by the mail writer to skip oversize
-# attachments rather than OOM the worker). Retained from the Aspose era;
-# applied in mail.py before base64-inlining.
+# attachments rather than OOM the worker); applied in mail.py before
+# base64-inlining. Default covers Exchange Online's 150 MB message limit —
+# the writer stores attachments of any size in XBLOCK/XXBLOCK data trees.
 MAX_ATTACHMENT_BYTES = int(
-    os.environ.get("PST_MAX_ATTACHMENT_BYTES", str(50 * 1024 * 1024))
+    os.environ.get("PST_MAX_ATTACHMENT_BYTES", str(150 * 1024 * 1024))
 )
 
 # Make the shared/ tree importable when this module is loaded outside
@@ -85,15 +86,11 @@ class PstWriterBase:
     # node IDs, padding) but ``split_gb * 0.95`` already builds in slack.
     _DEFAULT_PER_ITEM_BYTES = 8 * 1024
 
-    # Per-PST block budget. The vendored writer's BBT supports at most
-    # 400 data blocks (kBbtMaxEntriesPerLeaf × kBtMaxEntriesPerPage =
-    # 20 × 20). Reserve ~20 blocks for the folder tree + IPM Subtree +
-    # store-level nodes, leaving ~380 for message data. We chunk by
-    # *estimated blocks per item* rather than item count so light
-    # attachment-free mail packs hundreds of messages into one PST while
-    # attachment-heavy mail naturally splits across several. This is the
-    # "one PST when feasible, multi-PST only when truly needed" target.
-    _MAX_BLOCKS_PER_CHUNK = 380
+    # Optional per-PST block budget (0 = none; PST_MAX_BLOCKS_PER_CHUNK
+    # overrides for live tuning). The vendored writer has no block cap —
+    # multi-level NBT/BBT, multi-block tables and XBLOCK data trees for
+    # mail, calendar and contacts — so chunks split by size only.
+    _MAX_BLOCKS_PER_CHUNK = 0
 
     # Per-item PST data-block estimate.
     #   * Each message PC + Recipient TC ~= 2 structural blocks
@@ -108,7 +105,7 @@ class PstWriterBase:
         self,
         group,                 # PstGroup from pst_export.py
         workdir: Path,
-        split_gb: float = 45.0,
+        split_gb: float = 20.0,
         shard=None,
         source_container: str = "",
     ) -> PstWriteResult:
@@ -295,14 +292,7 @@ class PstWriterBase:
         split_bytes: int,
     ) -> list[list]:
         """Greedy bin-pack items into chunks bounded by both ``split_bytes``
-        AND ``cls._MAX_BLOCKS_PER_CHUNK``.
-
-        The block cap reflects the vendored pstwriter's 400-block BBT
-        ceiling — once a chunk's estimated block consumption would
-        exceed it, we start a new chunk. This lets:
-          * light attachment-free mail pack hundreds of messages into one PST
-          * attachment-heavy mail naturally split across several PSTs
-          * a single PST always span multiple folders when they fit
+        AND ``cls._MAX_BLOCKS_PER_CHUNK`` (when non-zero).
 
         Sort by ``_folderPath`` first so each chunk keeps related folders
         together. Falls back to original order for non-mail items.

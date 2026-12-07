@@ -37,15 +37,22 @@ def pacing_clock(monkeypatch):
     module = importlib.import_module("shared.graph_ratelimit")
     clock = {"now": 0.0}
 
-    async def refill_timeout(awaitable, *, timeout):
-        awaitable.close()
-        clock["now"] += timeout
-        raise asyncio.TimeoutError
+    class refill_timeout:
+        """The bucket's wait for a token: advance the clock by it and time out at once."""
+        def __init__(self, delay):
+            self.delay = delay
+
+        async def __aenter__(self):
+            clock["now"] += self.delay
+            raise TimeoutError
+
+        async def __aexit__(self, *exc):
+            return False
 
     monkeypatch.setattr(module, "time", SimpleNamespace(
         monotonic=lambda: clock["now"], time=module.time.time))
     monkeypatch.setattr(module, "asyncio", SimpleNamespace(
-        Condition=asyncio.Condition, wait_for=refill_timeout, TimeoutError=asyncio.TimeoutError))
+        Condition=asyncio.Condition, timeout=refill_timeout, TimeoutError=asyncio.TimeoutError))
     return clock
 
 
@@ -567,7 +574,10 @@ def _dead_link_handler(*, site_status=200, item_status=200, share_status=403, ho
             return httpx.Response(host_status, json={"id": "root"} if host_status == 200 else {"error": {"code": "invalidRequest"}})
         if path == "/v1.0/sites/tenant-my.sharepoint.com:/personal/harsh_tenant_com":
             return httpx.Response(site_status, json={"id": "host,site-guid,web-guid"} if site_status == 200 else {})
-        if path == "/v1.0/sites/host,site-guid,web-guid/drive/root:/Microsoft Teams Chat Files/Budget 2026#v2.xlsx":
+        if path == "/v1.0/sites/host,site-guid,web-guid/drives":
+            return httpx.Response(200, json={"value": [
+                {"id": "docs", "webUrl": "https://tenant-my.sharepoint.com/personal/harsh_tenant_com/Documents"}]})
+        if path == "/v1.0/drives/docs/root:/Microsoft Teams Chat Files/Budget 2026#v2.xlsx":
             return httpx.Response(item_status, json={"id": "item", "parentReference": {"driveId": "drive"}}
                                   if item_status == 200 else {"error": {"code": "itemNotFound"}})
         return httpx.Response(418)
@@ -581,7 +591,7 @@ async def test_dead_sharing_link_falls_back_to_the_file_path(source_factory):
     handler, requested = _dead_link_handler()
     async with make(handler) as source:
         assert (await source.resolve_file(DEAD_LINK))["id"] == "item"
-    assert len(requested) == 4
+    assert len(requested) == 5
 
 
 async def test_dead_sharing_link_to_a_deleted_file_is_404(source_factory):
@@ -592,6 +602,84 @@ async def test_dead_sharing_link_to_a_deleted_file_is_404(source_factory):
         with pytest.raises(ChatGraphError) as raised:
             await source.resolve_file(DEAD_LINK)
     assert raised.value.status_code == 404
+
+
+LIBRARY_LINK = "https://tenant.sharepoint.com/sites/Team/tmv%20docs/Plans/Plan%20v2.docx"   # SharePoint ignores case
+
+
+def _library_handler(*, item_status=200, site_status=200, drives_status=200):
+    """A link into a site library other than "Shared Documents" (dev tenant 2026-12-07: "TMV Docs")."""
+    requested = []
+
+    def handler(request):
+        path = request.url.path
+        requested.append(path)
+        if path.startswith("/v1.0/shares/"):
+            return httpx.Response(403, json={"error": {"code": "accessDenied"}})
+        if path == "/v1.0/sites/tenant.sharepoint.com":
+            return httpx.Response(200, json={"id": "root"})
+        if path == "/v1.0/sites/tenant.sharepoint.com:/sites/Team":
+            return httpx.Response(site_status, json={"id": "host,site,web"} if site_status == 200 else {})
+        if path == "/v1.0/sites/host,site,web/drives":
+            return httpx.Response(drives_status, json={"value": [
+                {"id": "shared", "webUrl": "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"},
+                {"id": "tmv", "webUrl": "https://tenant.sharepoint.com/sites/Team/TMV%20Docs"}]}
+                if drives_status == 200 else {"error": {"code": "accessDenied"}})
+        if path == "/v1.0/drives/tmv/root:/Plans/Plan v2.docx":
+            return httpx.Response(item_status, json={"id": "item", "parentReference": {"driveId": "tmv"}}
+                                  if item_status == 200 else {"error": {"code": "itemNotFound"}})
+        return httpx.Response(418)
+    return handler, requested
+
+
+async def test_dead_link_into_a_named_library_is_found_by_path(source_factory):
+    """Graph answers a sharing link to a deleted or renamed file with 403 accessDenied (dev tenant
+    2026-12-07, live probe). A file still at its path in any of the site's libraries is backed up;
+    the site and its libraries are read once per source, not once per link."""
+    make, *_ = source_factory
+    handler, requested = _library_handler()
+    async with make(handler) as source:
+        assert (await source.resolve_file(LIBRARY_LINK))["id"] == "item"
+        assert (await source.resolve_file(LIBRARY_LINK))["id"] == "item"
+    assert requested.count("/v1.0/sites/host,site,web/drives") == 1
+    assert requested.count("/v1.0/sites/tenant.sharepoint.com:/sites/Team") == 1
+
+
+async def test_deleted_file_in_a_named_library_is_unavailable(source_factory):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    handler, _ = _library_handler(item_status=404)
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as raised:
+            await source.resolve_file(LIBRARY_LINK)
+    assert raised.value.status_code == 404 and _source_unavailable(raised.value)
+
+
+@pytest.mark.parametrize("site_status, drives_status", [(403, 200), (200, 403)])
+async def test_unreadable_site_or_library_list_keeps_the_403(source_factory, site_status, drives_status):
+    """The app cannot read the site (or its libraries) at all: a real permission gap, so it stays
+    unresolved (the chat PARTIAL). That verdict is cached too: one probe per site."""
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    handler, requested = _library_handler(site_status=site_status, drives_status=drives_status)
+    async with make(handler) as source:
+        for _ in range(2):
+            with pytest.raises(ChatGraphError) as raised:
+                await source.resolve_file(LIBRARY_LINK)
+            assert raised.value.status_code == 403 and not _source_unavailable(raised.value)
+    assert requested.count("/v1.0/sites/tenant.sharepoint.com:/sites/Team") == 1
+
+
+async def test_link_outside_every_listed_library_keeps_the_403(source_factory):
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    handler, _ = _library_handler()
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as raised:
+            await source.resolve_file("https://tenant.sharepoint.com/sites/Team/Other%20Lib/x.docx")
+    assert raised.value.status_code == 403
 
 
 @pytest.mark.parametrize("site_status, expected", [(403, 403), (404, 404)])
@@ -1011,9 +1099,10 @@ async def test_file_resume_never_mixes_versions(source_factory, no_backoff, stat
 
 
 async def test_download_without_etag_is_not_resumed(source_factory, no_backoff):
+    from shared.chat_capture_graph import ChatContentInterrupted
     make, requests, *_ = source_factory
     async with make(lambda request: httpx.Response(200, stream=Dropping([b"abc"]), headers={"Content-Length": "6"})) as source:
-        with pytest.raises(RuntimeError, match="interrupted"):
+        with pytest.raises(ChatContentInterrupted, match="interrupted"):
             async with source.open_file(FILE) as (stream, _, _):
                 _ = [chunk async for chunk in stream]
     assert sum(r.url.host == "tenant.sharepoint.com" for r in requests) == 1
@@ -1264,3 +1353,50 @@ async def test_expired_token_on_hosted_content_is_bounded_and_other_401_gets_one
             async with source.open_hosted("chat", "message", "image"):
                 pass
     assert len(_graph_401(requests)) == 2
+
+
+@pytest.mark.parametrize("request_type", ["page", "content"])
+async def test_held_capture_waits_out_microsoft_throttle_and_continues(source_factory, monkeypatch, request_type):
+    """A refused chat's export capture holds its turn (provider_hold_turn_scope): Microsoft's 429 Retry-After
+    is slept out in place and the same request sent again, instead of handing the turn back mid-export."""
+    from shared.graph_rate_limiter import graph_rate_limiter
+    from shared.chat_capture_graph import StrictChatGraphSource
+    from shared.provider_runtime import provider_hold_turn_scope
+    monkeypatch.setenv("PROVIDER_SCOPED_ADMISSION_ENABLED", "true")
+    sleeps, real_sleep, answers = [], asyncio.sleep, iter([429, 429, 200])
+
+    @asynccontextmanager
+    async def admit(context, **kwargs):
+        yield
+
+    async def cooldown(context, delay):
+        pass
+
+    async def fake_sleep(seconds, *args, **kwargs):
+        sleeps.append(seconds)
+        await real_sleep(0)
+
+    async def pause(*args):
+        pytest.fail("a held throttle is waited out once, not retried by the source's own backoff")
+
+    monkeypatch.setattr(graph_rate_limiter, "admit", admit)
+    monkeypatch.setattr(graph_rate_limiter, "cooldown", cooldown)
+    monkeypatch.setattr(StrictChatGraphSource, "_pause", pause)
+
+    def handler(request):
+        status = next(answers)
+        if status == 429:
+            return httpx.Response(429, headers={"Retry-After": "900"})
+        return httpx.Response(200, content=b"hosted") if request_type == "content" else httpx.Response(200, json={"value": []})
+
+    make, requests, *_ = source_factory
+    async with make(handler) as source, provider_hold_turn_scope():
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        if request_type == "page":
+            assert [page async for page in source.iter_message_pages("chat")] == [[]]
+        else:
+            async with source.open_hosted("chat", "message", "hosted") as (body, _, _):
+                assert b"".join([chunk async for chunk in body]) == b"hosted"
+        monkeypatch.setattr(asyncio, "sleep", real_sleep)
+    assert [round(seconds) for seconds in sleeps if seconds > 1] == [900, 900]
+    assert sum(request.url.host == "graph.microsoft.com" for request in requests) == 3

@@ -57,3 +57,24 @@ def test_plan_groups_only_enriched_archive_with_archive_suffix():
     assert g.item_type == "ARCHIVE_ITEM"
     assert [it.external_id for it in g.items] == ["a"]
     assert g.pst_filename.endswith("-archive.pst")
+
+
+def test_streamed_archive_items_that_cannot_convert_count_as_failed(tmp_path):
+    """An archive PST export whose rows staging could not enrich ended FAILED with '0 failed':
+    the stream counted them skipped. Like EML/MBOX, they are failures ('0 exported, 3 failed')."""
+    import asyncio
+    import pst_export
+
+    items = [_Item("ARCHIVE_ITEM", external_id=f"a{i}") for i in range(3)]
+
+    async def stream():
+        yield items
+
+    orch = pst_export.PstExportOrchestrator(
+        job_id="test-job", items=[], spec={"pstGranularity": "MAILBOX", "pstIncludeTypes": ["ARCHIVE_ITEM"]},
+        storage_shard=object(), dest_container="exports", source_container="backup-archive-test",
+        tenant_id="", item_stream_factory=stream)
+    orch.workdir = tmp_path / "pst-work"
+    result = asyncio.run(orch.run())
+    assert result["failed_counts_by_type"] == {"ARCHIVE_ITEM": 3}
+    assert "ARCHIVE_ITEM" not in result["skipped_counts_by_type"]

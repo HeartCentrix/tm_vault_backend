@@ -4,6 +4,8 @@
 
 #include "contact.hpp"
 
+#include "data_tree.hpp"
+
 #include "block.hpp"
 #include "graph_contact.hpp"
 #include "graph_convert.hpp"
@@ -405,7 +407,10 @@ MailPcResult buildContactPc(const graph::GraphContact& c,
     //   * 0x3FFD PR_MESSAGE_CODEPAGE  = 1252 (Windows-1252)
     //   * 0x4038 PR_CREATOR_SIMPLE_DISPLAY_NAME = displayName
     //   * 0x4039 PR_LAST_MODIFIER_SIMPLE_DISPLAY_NAME = displayName
-    pb.addUnicodeString(pid_contact::kBody, std::string());
+    // Graph personalNotes are the contact's Notes, which Outlook shows as
+    // PR_BODY (they were parsed but dropped before TM-10). Long notes are
+    // promoted to a subnode by the PC builder.
+    pb.addUnicodeString(pid_contact::kBody, c.personalNotes);
     pb.addUnicodeString(pid_contact::kCreatorName,           displayName);
     pb.addInt32        (pid_contact::kMessageCodepage,       1252u);
     pb.addUnicodeString(pid_contact::kCreatorSimpleDisplay,  displayName);
@@ -496,6 +501,8 @@ MailPcResult buildContactPc(const graph::GraphContact& c,
     if (!displayName.empty()) {
         pb.addUnicodeString(kLidFileUnder, displayName);
     }
+    // PidLidHasPicture — the contact's photo attachment (writeM8Pst) exists.
+    if (!c.photo.empty()) pb.addBoolean(kLidHasPicture, true);
 
     // M12.12 — PidLidContactItemData (dispid 0x8007 under PSETID_Address,
     // local 0x800A). REF (Outlook-exported contacts.pst) carries this
@@ -640,20 +647,11 @@ struct M8NodeBuild {
     Nid             nidParent;
     Bid             bidData;
     Bid             bidSub;
-    vector<uint8_t> bodyBytes;
 };
 
 struct M8DataBlock {
     Bid             bid;
     vector<uint8_t> bodyBytes;
-};
-
-// A scheduled SLBLOCK (subnode index for one node) — same shape as the
-// M9 calendar writer. Folder bidSubs reference these so the import wizard
-// can recurse into Hierarchy/Contents/FAI tables.
-struct M8SlBlock {
-    Bid             bid;
-    vector<SlEntry> entries;
 };
 
 } // namespace
@@ -662,8 +660,12 @@ WriteResult writeM8Pst(const M8PstConfig& config) noexcept
 {
     try {
         uint64_t nextDataBidIdx     = 1u;
+        uint64_t nextInternalBidIdx = 1u;
         auto allocDataBid = [&]() noexcept {
             return Bid::makeData(nextDataBidIdx++);
+        };
+        auto allocInternalBid = [&]() noexcept {
+            return Bid::makeInternal(nextInternalBidIdx++);
         };
 
         M5Allocator alloc;
@@ -679,32 +681,40 @@ WriteResult writeM8Pst(const M8PstConfig& config) noexcept
 
         const Nid kDummySub{0x00000041u};
 
-        vector<M8NodeBuild> nodes;
-        vector<M8DataBlock> dataBlocks;
-        vector<M8SlBlock>   slBlocks;
-        // nid → bidData lookup; retained for future folder-bidSub work
-        // (the M11 minimal revert dropped the post-pass; see comments in
-        // the per-folder loop). scheduleNode keeps writing to it so we
-        // can re-enable wiring without rewiring the helper.
-        std::unordered_map<uint32_t, Bid> nidToBid;
+        vector<M8NodeBuild>      nodes;
+        vector<M8DataBlock>      dataBlocks;
+        vector<SubnodeBlockPlan> slBlocks;
+        vector<XBlockPlan>       xBlocks;
+
+        auto scheduleDataBlock = [&](vector<uint8_t> body) -> Bid {
+            M8DataBlock b;
+            b.bid       = allocDataBid();
+            b.bodyBytes = std::move(body);
+            dataBlocks.push_back(std::move(b));
+            return dataBlocks.back().bid;
+        };
+        // Any size: one data block, or an XBLOCK/XXBLOCK data tree.
+        auto schedulePayload = [&](vector<uint8_t> body) -> Bid {
+            return scheduleDataTree(std::move(body), scheduleDataBlock,
+                                    allocInternalBid, xBlocks);
+        };
 
         auto scheduleNode = [&](Nid nid, Nid parent,
                                 vector<uint8_t> body,
                                 Bid bidSub = Bid{0u}) {
-            M8DataBlock b;
-            b.bid       = allocDataBid();
-            b.bodyBytes = body;
-            const Bid bidData = b.bid;
-            dataBlocks.push_back(std::move(b));
-
             M8NodeBuild n;
             n.nid       = nid;
             n.nidParent = parent;
-            n.bidData   = bidData;
+            n.bidData   = schedulePayload(std::move(body));
             n.bidSub    = bidSub;
-            n.bodyBytes = std::move(body);
-            nodes.push_back(std::move(n));
-            nidToBid[nid.value] = bidData;
+            nodes.push_back(n);
+        };
+
+        // Subnodes (promoted row matrix or large property values) under
+        // one subnode tree; returns its BID (0 if none).
+        auto scheduleSubnodes = [&](vector<SlEntry> sl) -> Bid {
+            if (sl.empty()) return Bid{0u};
+            return scheduleSubnodeTree(std::move(sl), allocInternalBid, slBlocks);
         };
 
         // Round B: empty basic queue node — bidData=0, no block. See mail.cpp.
@@ -985,12 +995,28 @@ WriteResult writeM8Pst(const M8PstConfig& config) noexcept
             // If buildFolderContentsTc throws std::length_error for a
             // large enough contact set, the caller (pst_export.py's
             // bisect-retry loop) will split the chunk and retry.
-            auto ctcTc = buildFolderContentsTc(
-                ctcRows.empty() ? nullptr : ctcRows.data(),
-                ctcRows.size(),
-                Nid{0u});
+            //
+            // TM-10: a folder too big for one heap block (more than a few
+            // dozen contacts) now moves the row matrix to a subnode and
+            // spans heap blocks — small folders keep the M11 layout.
+            TcResult ctcTc;
+            try {
+                ctcTc = buildFolderContentsTc(
+                    ctcRows.empty() ? nullptr : ctcRows.data(),
+                    ctcRows.size(), Nid{0u});
+            } catch (const std::length_error&) {
+                ctcTc = buildFolderContentsTc(ctcRows.data(), ctcRows.size(),
+                    Nid{(static_cast<uint32_t>(NidType::LtpReserved)) | (1u << 5)});
+            }
+            vector<SlEntry> ctcSl;
+            for (auto& sn : ctcTc.subnodes) {
+                ctcSl.emplace_back(sn.nid,
+                                   schedulePayload(vector<uint8_t>(sn.data, sn.data + sn.size)),
+                                   Bid{0u});
+            }
+            const Bid ctcSub = scheduleSubnodes(std::move(ctcSl));
             scheduleNode(rec.contentsNid, Nid{0u},
-                         std::move(ctcTc.hnBytes));
+                         std::move(ctcTc.hnBytes), ctcSub);
 
             scheduleNode(rec.faiNid, Nid{0u},
                          buildFolderFaiContentsTc().hnBytes);
@@ -1096,7 +1122,47 @@ WriteResult writeM8Pst(const M8PstConfig& config) noexcept
             ctx.messageRowVer   = cr.rowVer;              // M12.20: PC's PR_LtpRowVer must match row's
 
             MailPcResult pc = buildContactPc(*cr.src, ctx);
-            scheduleNode(cr.contactNid, cr.folder->folderNid, std::move(pc.hnBytes));
+            // Large values (long notes) live in subnodes; without these
+            // SLENTRYs their HNIDs dangle.
+            vector<SlEntry> sl;
+            for (auto& sn : pc.subnodes) {
+                sl.emplace_back(sn.nid, schedulePayload(std::move(sn.bytes)), Bid{0u});
+            }
+            // Contact photo ([MS-OXOCNTC] 2.2.1.8): one by-value attachment
+            // flagged PidTagAttachmentContactPhoto, named ContactPicture.jpg,
+            // plus the attachment table (0x671) in the contact's subnode tree.
+            if (!cr.src->photo.empty()) {
+                const auto& photo = cr.src->photo;
+                graph::Attachment meta;
+                meta.name = "ContactPicture.jpg";
+                meta.size = static_cast<int32_t>(photo.size());
+                PropBuilder ab;
+                ab.addInt32(0x0E20u, static_cast<uint32_t>(photo.size()));        // AttachSize
+                ab.addInt32(0x3705u, 1u);                                         // afByValue
+                ab.addInt32(0x370Bu, 0xFFFFFFFFu);                                // RenderingPosition
+                ab.addUnicodeString(0x3001u, meta.name);                          // DisplayName
+                ab.addUnicodeString(0x3703u, ".jpg");                             // AttachExtension
+                ab.addUnicodeString(0x3704u, meta.name);                          // AttachFilename
+                ab.addUnicodeString(0x3707u, meta.name);                          // AttachLongFilename
+                ab.addUnicodeString(0x370Eu, cr.src->photoContentType.empty()
+                                             ? string("image/jpeg") : cr.src->photoContentType);
+                ab.addBoolean(0x7FFFu, true);                                     // AttachmentContactPhoto
+                ab.addBinary(0x3701u, photo);                                     // AttachDataBinary
+                const auto& aprops = ab.props();
+                PcResult apc = buildPropertyContext(aprops.data(), aprops.size(),
+                                                    Nid{static_cast<uint32_t>(NidType::Internal) | (1u << 5)});
+                vector<SlEntry> asl;
+                for (const auto& sn : apc.subnodes) {
+                    asl.emplace_back(sn.nid, schedulePayload(vector<uint8_t>(sn.data, sn.data + sn.size)), Bid{0u});
+                }
+                const Nid attNid(NidType::Attachment, 1u);
+                sl.emplace_back(attNid, schedulePayload(std::move(apc.hnBytes)), scheduleSubnodes(std::move(asl)));
+                vector<AttachmentTcRow> rows{AttachmentTcRow{attNid, &meta}};
+                TcResult tc = buildAttachmentTc(rows, Nid{0u});
+                sl.emplace_back(Nid{0x00000671u}, schedulePayload(std::move(tc.hnBytes)), Bid{0u});
+            }
+            const Bid bidSub = scheduleSubnodes(std::move(sl));
+            scheduleNode(cr.contactNid, cr.folder->folderNid, std::move(pc.hnBytes), bidSub);
         }
 
         // ============================================================
@@ -1114,31 +1180,32 @@ WriteResult writeM8Pst(const M8PstConfig& config) noexcept
 
         uint64_t cursorIb = kBlocksStart;
 
-        for (const auto& blk : dataBlocks) {
-            const auto encoded = buildDataBlock(
-                blk.bodyBytes.data(), blk.bodyBytes.size(),
-                blk.bid, Ib{cursorIb}, CryptMethod::Permute);
+        for (auto& blk : dataBlocks) {
             M5DataBlockSpec spec;
             spec.bid          = blk.bid;
-            spec.encodedBlock = encoded;
+            spec.encodedBlock = buildDataBlock(
+                blk.bodyBytes.data(), blk.bodyBytes.size(),
+                blk.bid, Ib{cursorIb}, CryptMethod::Permute);
             spec.cb           = static_cast<uint16_t>(blk.bodyBytes.size());
+            cursorIb += spec.encodedBlock.size();
             m5Blocks.push_back(std::move(spec));
-            cursorIb += encoded.size();
+            vector<uint8_t>().swap(blk.bodyBytes);
         }
-
-        // SLBLOCKs after data blocks. Ordering is for deterministic
-        // layout; the M5 layer indexes by BID so file position is free.
+        for (const auto& xb : xBlocks) {
+            M5DataBlockSpec spec;
+            spec.bid          = xb.bid;
+            spec.encodedBlock = encodeXBlockPlan(xb, Ib{cursorIb});
+            spec.cb           = xBlockPlanCb(xb);
+            cursorIb += spec.encodedBlock.size();
+            m5Blocks.push_back(std::move(spec));
+        }
         for (const auto& sl : slBlocks) {
-            const auto encoded = buildSlBlock(
-                sl.entries.data(), sl.entries.size(),
-                sl.bid, Ib{cursorIb});
             M5DataBlockSpec spec;
             spec.bid          = sl.bid;
-            spec.encodedBlock = encoded;
-            // SLBLOCK structured-body size: 8-byte header + 24-byte entries.
-            spec.cb = static_cast<uint16_t>(8 + sl.entries.size() * 24);
+            spec.encodedBlock = encodeSubnodeBlockPlan(sl, Ib{cursorIb});
+            spec.cb           = subnodeBlockPlanCb(sl);
+            cursorIb += spec.encodedBlock.size();
             m5Blocks.push_back(std::move(spec));
-            cursorIb += encoded.size();
         }
 
         for (const auto& n : nodes) {

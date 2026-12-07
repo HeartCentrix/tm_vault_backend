@@ -87,6 +87,7 @@ class _Item:
         self.content_size = kw.get("content_size", 0)
         self.extra_data = kw.get("extra_data") or {}
         self.created_at = kw.get("created_at", 0)
+        self.backend_id = kw.get("backend_id")
 
 
 # ── criteria evaluator ────────────────────────────────────────────────────
@@ -426,3 +427,31 @@ def test_dedupe_prefers_the_newest_copy():
     atts = scope.attachment_map["m1"]
     assert len(atts) == 1, atts
     assert atts[0]["blob_path"] == "blob/new", atts
+
+
+def test_channel_thread_exports_its_inline_images_from_where_the_backup_stored_them():
+    """First real tenant: channel inline images were never captured. The channel drain now writes
+    CHAT_HOSTED_CONTENT rows in the teams container on the resource's shard; a channel thread
+    (rows keyed by channelId, written before and after that change) resolves and routes them there."""
+    thread = "channels/General"
+    common = dict(snapshot_id=S_NEW, snapshot_resource_id=R1, snapshot_resource_tenant_id=T1, tenant_id=T1,
+                  folder_path=thread)
+    root = _Item(id="i-r1", external_id="r1", item_type="TEAMS_MESSAGE", name="r1",
+                 extra_data={"raw": {"id": "r1"}, "channelId": "c1", "channelName": "General", "isReply": False},
+                 **common)
+    reply = _Item(id="i-p1", external_id="p1", item_type="TEAMS_MESSAGE_REPLY", name="p1",
+                  extra_data={"raw": {"id": "p1", "replyToId": "r1"}, "channelId": "c1", "isReply": True}, **common)
+    hosted = _Item(id="i-h1", external_id="p1:aGM5", parent_external_id="p1", item_type="CHAT_HOSTED_CONTENT",
+                   name="inline-aGM5", blob_path="t/r/s/ts/ch_c1_msg_p1_hosted_aGM5", content_size=8,
+                   backend_id="backend-1",
+                   extra_data={"content_type": "image/png", "source_message_id": "p1", "chat_id": "c1",
+                               "container": "backup-teams-t1", "sha256": "ab" * 32,
+                               "source_resource_id": R1}, **common)
+    sess = _FakeSession([root, reply, hosted])
+    scope = asyncio.run(_scope.resolve(sess, resource_id=R1, snapshot_ids=[S_NEW], thread_path=thread, item_ids=[]))
+    assert {m.external_id for m in scope.messages} == {"r1", "p1"}
+    [h] = scope.hosted_map["p1"]
+    assert h["hc_id"] == "aGM5" and h["ext"] == ".png" and h["catalogue"] is True
+    assert (h["backend_id"], h["container"], h["blob_path"], h["sha256"], h["size"]) == (
+        "backend-1", "backup-teams-t1", "t/r/s/ts/ch_c1_msg_p1_hosted_aGM5", "ab" * 32, 8)
+    assert (h["tenant_id"], h["source_resource_id"]) == (T1, R1)

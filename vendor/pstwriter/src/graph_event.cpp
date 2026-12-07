@@ -157,6 +157,38 @@ GraphEvent extractEvent(const JsonValue& obj)
     e.seriesMasterId        = getStr(obj, "seriesMasterId");
     e.originalStartTimeZone = getStr(obj, "originalStartTimeZone");
     e.originalEndTimeZone   = getStr(obj, "originalEndTimeZone");
+    e.originalStart         = getStr(obj, "originalStart");
+
+    if (const JsonValue* rec = find(obj, "recurrence"); rec && rec->type == JsonType::Object) {
+        if (const JsonValue* p = find(*rec, "pattern"); p && p->type == JsonType::Object) {
+            e.pattern.type           = getStr(*p, "type");
+            e.pattern.interval       = getInt(*p, "interval", 1);
+            e.pattern.month          = getInt(*p, "month");
+            e.pattern.dayOfMonth     = getInt(*p, "dayOfMonth");
+            e.pattern.daysOfWeek     = getStringArray(*p, "daysOfWeek");
+            e.pattern.firstDayOfWeek = getStr(*p, "firstDayOfWeek");
+            e.pattern.index          = getStr(*p, "index");
+        }
+        if (const JsonValue* r = find(*rec, "range"); r && r->type == JsonType::Object) {
+            e.range.type                = getStr(*r, "type");
+            e.range.startDate           = getStr(*r, "startDate");
+            e.range.endDate             = getStr(*r, "endDate");
+            e.range.numberOfOccurrences = getInt(*r, "numberOfOccurrences");
+            e.range.recurrenceTimeZone  = getStr(*r, "recurrenceTimeZone");
+        }
+        e.hasRecurrence = !e.pattern.type.empty() && !e.range.startDate.empty();
+    }
+    if (const JsonValue* xs = find(obj, "_exceptions"); xs && xs->type == JsonType::Array) {
+        for (const auto& x : xs->arr) {
+            if (x.type == JsonType::Object) e.exceptions.push_back(extractEvent(x));
+        }
+    }
+    if (const JsonValue* os = find(obj, "_occurrences"); os && os->type == JsonType::Array) {
+        for (const auto& o : os->arr) {
+            if (o.type == JsonType::String) e.occurrenceStarts.push_back({o.s, ""});
+            else if (o.type == JsonType::Object) e.occurrenceStarts.push_back(extractDtTz(o));
+        }
+    }
 
     if (const JsonValue* org = find(obj, "organizer")) {
         if (const JsonValue* ea = find(*org, "emailAddress")) {

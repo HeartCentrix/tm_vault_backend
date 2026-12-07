@@ -40,6 +40,7 @@ add_library(pstwriter STATIC
     src/contact.cpp
     src/graph_event.cpp
     src/event.cpp
+    src/recurrence.cpp
     src/pst_baseline.cpp
 )
 

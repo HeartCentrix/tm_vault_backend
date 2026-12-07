@@ -137,9 +137,10 @@ NOT_EMAIL_BODY = {
     "_flatten_members_rows": "Entra rows",
     "format_section_csv": "Entra rows",
     "format_section_json": "Entra rows",
+    "build_plan": "Entra directory restore rows",
+    "_export_entra_zip": "Entra directory export rows",
     "_dispatch_one": "Entra rows",
-    "_reconcile_group_memberships": "Entra rows",
-    "_reconcile_au_memberships": "Entra rows",
+    "_replay_memberships": "Entra rows",
     "run": "file export rows",
     "_single_raw_stream_result": "file export rows",
     "stream_snapshot_items_by_group": "CALENDAR_EVENT seriesMasterId",
@@ -161,6 +162,7 @@ NOT_EMAIL_BODY = {
     "upload_one": "OneDrive rows",
     "_archive_pst_exportable": "ARCHIVE_ITEM enrichment check",
     "_collect_graph_item": "calendar/contact PST writers (mail's goes through fetch_message)",
+    "_index_series_children": "CALENDAR_EVENT rows (calendar PST writer)",
 }
 
 

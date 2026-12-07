@@ -115,6 +115,7 @@ class Source:
     hosted_error = None
 
     hosted_delay, hosted_in_flight, hosted_peak = 0, 0, 0
+    hosted_drops = 0
 
     @asynccontextmanager
     async def open_hosted(self, chat_id, message_id, hcid):
@@ -127,8 +128,13 @@ class Source:
             self.hosted_in_flight -= 1
         if self.hosted_error is not None:
             raise self.hosted_error
+        drop, self.hosted_drops = self.hosted_drops > 0, max(0, self.hosted_drops - 1)
         async def chunks():
-            yield b"PNG"
+            yield b"P"
+            if drop:
+                from shared.chat_capture_graph import ChatContentInterrupted
+                raise ChatContentInterrupted("capture content stream interrupted")
+            yield b"NG"
         yield chunks(), 3, "image/png"
 
 
@@ -351,6 +357,27 @@ async def test_movement_retries_new_generation_and_keeps_older_snapshot(store, a
         new_rows = list((await session.scalars(select(SnapshotItem).where(SnapshotItem.snapshot_id == new_scope.snapshot_id))).all())
     assert sorted(states) == ["FAILED", "PUBLISHED"]
     assert len(old_rows) == len(new_rows) == 1
+
+
+async def test_file_edited_before_its_download_restarts_the_capture(store, adapters):
+    """Rehearsal f96e548: a chat file edited between resolve and download (the CDN served the new
+    length) stayed an unresolved item and left the chat PARTIAL; an edit seen after the download
+    already restarts the capture with the new version."""
+    from shared.chat_capture_graph import ChatContentLengthChanged
+    adapters.source.messages = [message(attached=True)]
+    original = adapters.source.open_file
+
+    @asynccontextmanager
+    async def edited_once(item):
+        if adapters.source.etag == "etag-v1":
+            adapters.source.etag, adapters.source.data = "etag-v2", b"PDF v2"
+            raise ChatContentLengthChanged("capture content length changed")
+        async with original(item) as opened:
+            yield opened
+
+    adapters.source.open_file = edited_once
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and adapters.source.downloads >= 1
 
 
 async def test_continuing_source_movement_is_bounded_partial(store, adapters):
@@ -1670,6 +1697,24 @@ async def test_new_counts_after_a_pointer_backup_count_only_new_versions(store, 
     assert (counts["new_item_count"], counts["bytes_added"]) == (0, 0)
 
 
+async def test_hosted_content_dropped_mid_body_is_downloaded_again(store, adapters):
+    """Rehearsal 2026-12-06: one connection reset mid-body on a new image's $value left the
+    chat PARTIAL (unresolved=1, status=None "stream interrupted"); the next member's capture got
+    the same bytes. A dropped download starts again from byte 0 instead of failing the item."""
+    adapters.source.messages = [message(hosted=True)]
+    adapters.source.hosted_drops = 1
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and result.item_count == 2
+    assert adapters.source.hosted_downloads == 3     # pass 1: drop + retry; pass 2: one read
+
+
+async def test_hosted_content_that_keeps_dropping_stays_unresolved(store, adapters):
+    adapters.source.messages = [message(hosted=True)]
+    adapters.source.hosted_drops = 99
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "partial" and adapters.source.hosted_downloads == 6   # 3 reads in each pass
+
+
 async def test_unavailable_content_does_not_make_a_chat_changed(store, adapters, monkeypatch):
     """Railway 2026-11-06: a 1:1 chat holding a call recording Microsoft never serves (its hosted video
     answers 404/500) was recorded byte-less and unavailable. That record alone must leave the chat
@@ -2199,7 +2244,7 @@ async def test_backed_up_onedrive_version_is_linked_without_downloading(store, a
 
     async def refresh(drive_id, item_id):
         refreshes.append(item_id)
-        return await original(drive_id, item_id)
+        return await original("unused")
     adapters.source.refresh_file = refresh
     chat, result = await run_capture(store, adapters)
     assert result.outcome == "complete"
@@ -2260,3 +2305,50 @@ async def test_version_older_than_the_newest_three_restore_points_is_downloaded(
                 status=SnapshotStatus.COMPLETED, created_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=minutes)))
     _, result = await run_capture(store, adapters)
     assert result.outcome == "complete" and adapters.source.downloads == 1
+
+
+def _graph_error(status):
+    from shared.chat_capture_graph import ChatGraphError
+    return ChatGraphError(f"Graph capture metadata failed with HTTP {status}", status_code=status)
+
+
+@pytest.mark.parametrize("by_id, outcome, same_inventory", [
+    (200, "complete", True),     # renamed or moved: its stored drive item still opens
+    (404, "complete", False),    # deleted: recorded unavailable, not PARTIAL
+    (403, "partial", False)])    # the app cannot read that drive: a real permission gap
+async def test_dead_file_link_retries_the_drive_item_an_earlier_capture_stored(store, adapters, by_id, outcome, same_inventory):
+    """Dev tenant 2026-12-07: a renamed file's sharing link (and its old path) answer 403/404, while its
+    stable driveItem id still opens it. An earlier capture stored that id; it decides the link."""
+    first_scope, first = await run_capture(store, adapters)
+    assert first.outcome == "complete"
+    original, asked = adapters.source.resolve_file, []
+
+    async def gone(url):
+        raise _graph_error(404)
+
+    async def refresh(drive_id, item_id):
+        asked.append((drive_id, item_id))
+        if by_id != 200:
+            raise _graph_error(by_id)
+        return await original("unused")
+    adapters.source.resolve_file, adapters.source.refresh_file = gone, refresh
+    _, second = await run_capture(store, adapters, chat_id=first_scope.chat_id)
+    assert second.outcome == outcome
+    assert (second.inventory_id == first.inventory_id) is same_inventory
+    assert asked and asked[0] == ("drive", "file")
+
+
+async def test_chat_whose_only_gap_is_a_deleted_file_link_settles_and_is_reused(store, adapters, monkeypatch):
+    """A deleted file's link (403 accessDenied, settled 404 by the path lookup) is recorded unavailable:
+    the chat is COMPLETE, so the next incremental reuses it instead of reading the whole chat again."""
+    monkeypatch.setenv("CHAT_INCREMENTAL_REUSE", "true")
+    adapters.source.messages = [message(attached=True)]
+
+    async def gone(url):
+        raise _graph_error(404)
+    adapters.source.resolve_file = gone
+    first_scope, first = await run_capture(store, adapters)
+    assert first.outcome == "complete"
+    adapters.source.latest_change = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    reused = await reuse(adapters, store, replace(await store.new_scope(), chat_id=first_scope.chat_id))
+    assert reused is not None and reused.outcome == "complete" and reused.inventory_id == first.inventory_id

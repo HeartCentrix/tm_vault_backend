@@ -110,7 +110,10 @@ class ArchiveCapture:
 
     async def lock(self, db):
         f = self.fence
-        job = await db.get(Job, f.job_id, with_for_update=True, populate_existing=True)
+        # The job row is only validated, never written here: KEY SHARE keeps sibling progress/lease
+        # UPDATEs flowing (a FOR UPDATE held across _overlay's removals INSERT blocked 39 sessions for
+        # 12 min live) while cancellation (FOR UPDATE) still waits, as in provider_work._parents.
+        job = await db.get(Job, f.job_id, with_for_update={'read': True, 'key_share': True}, populate_existing=True)
         snap = await db.get(Snapshot, f.snapshot_id, with_for_update=True, populate_existing=True)
         part = await db.get(SnapshotPartition, f.partition_id, with_for_update=True, populate_existing=True) if f.partition_id else None
         resource = await db.get(Resource, f.resource_id)
@@ -645,6 +648,10 @@ class ArchiveCapture:
                 logger.warning('[ARCHIVE] reused PARTIAL prior %s: unchanged items and the same %d failed folder(s) '
                                'as last run (%s); the gap stays recorded on this backup', prior_id, len(gaps),
                                ', '.join(f'{path or "/"} [{kind}]' for _, path, kind in gaps[:5]))
+            # This run's rows were written after archive_item_work was last analyzed: the planner
+            # thought ~1 row and nested-looped the prior's items per row (fresh-1 2026-12-05: 137k x 116k,
+            # 47 min at full CPU, holding the job row). A hash join is linear whatever the statistics.
+            await db.execute(text('SET LOCAL enable_nestloop = off'))
             await db.execute(text('''UPDATE archive_item_work i SET state='stored', receipt_item_id=s.id,
                 receipt=json_build_object('kind','reuse','change_key',i.change_key,'hash',s.content_hash,'size',s.content_size,
                     'blob_path',s.blob_path,'backend_id',s.backend_id::text,'encryption_key_id',s.encryption_key_id,
@@ -652,6 +659,7 @@ class ArchiveCapture:
                 FROM snapshot_items_effective(CAST(:prior AS uuid)) s WHERE i.snapshot_id=:sid AND i.capture_generation=:gen
                   AND i.state='copy_pending' AND s.item_type='ARCHIVE_ITEM' AND s.external_id=i.external_id'''),
                 self.params(prior=prior_id))
+            await db.execute(text('SET LOCAL enable_nestloop = on'))
         return True
 
     async def _overlay(self, prior_id):
@@ -685,6 +693,9 @@ class ArchiveCapture:
                 snap = await self.lock(db)
                 if snap.overlay_base_id is not None:
                     return True     # built by an earlier attempt of this capture
+                # Plan each statement with its literal ids: a cached generic plan of the removals INSERT
+                # (fast hash anti-join with literals) ran 12 min live for 14 changed items.
+                await db.execute(text('SET LOCAL plan_cache_mode = force_custom_plan'))
                 prior = (await db.execute(text("""SELECT id, overlay_base_id FROM snapshots WHERE id=:prior
                     AND resource_id=:rid AND status IN ('COMPLETED','PARTIAL') AND extra_data->>'cancelled_at' IS NULL
                     AND COALESCE(extra_data->>'copy_required_failed','false')<>'true' FOR SHARE"""),

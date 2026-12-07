@@ -18,8 +18,7 @@ The fix is narrow ON PURPOSE. rest_fail cannot leave a hole in the DRIVE
 delta — the two are disjoint object spaces fed by different enumerations, and
 the REST walk carries no token and re-enumerates in full every run. So REST
 failures no longer gate. drive_fail and enum_fail still do, because advancing
-past an undownloaded DRIVE item makes it permanently absent and SharePoint has
-neither a retry ledger nor forceFullBackup support to recover it.
+past an undownloaded DRIVE item can leave it absent until another full backup.
 
 An earlier attempt at this fix was rejected in review for classifying
 404/410/423 as "gone" and releasing the cursor on the DRIVE side as well. 423
@@ -81,9 +80,8 @@ def test_the_run_still_reports_every_failure_honestly():
 # ── the narrowness, which is the safety-critical half ────────────────────
 
 def test_drive_failures_still_block_the_cursor():
-    """Advancing past an undownloaded DRIVE item makes it permanently absent:
-    an unchanged file never reappears in a later delta stream, and SharePoint
-    has no retry ledger and does not honour forceFullBackup."""
+    """An unchanged file skipped by an advancing drive cursor may not
+    reappear in a later incremental."""
     assert blocking({"drive_fail": 1, "rest_fail": 0, "enum_fail": 0}) == 1
 
 

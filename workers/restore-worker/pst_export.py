@@ -32,6 +32,12 @@ from pathlib import Path
 #                                               must be set on RabbitMQ side
 # PST_PROGRESS_GROUP_TIMEOUT_S (default 7200) — kill group writers exceeding
 #                                               this wall-clock seconds
+# PST_SPLIT_GB                 (default 20)   — Outlook-style part size when the
+#                                               job spec has no pstSplitSizeGb
+# PST_GROUP_FLUSH_AT           (default 50000)— items per group before a PST part
+# PST_GROUP_FLUSH_BYTES        (default 1GiB) — est. bytes per group before a part
+# PST_TOTAL_ACCUMULATED_CAP    (default 100000) / PST_TOTAL_ACCUMULATED_BYTES
+#                              (default 2GiB) — across groups: flush the largest
 # ---------------------------------------------------------------------------
 _PST_WRITE_SEMAPHORE: asyncio.Semaphore | None = None
 _PST_WRITE_SEMAPHORE_LIMIT = int(os.environ.get("PST_WRITE_CONCURRENCY", "1"))
@@ -447,7 +453,10 @@ class PstExportOrchestrator:
         # format AND OneDrive checked produces ONE zip containing both.
         self.raw_file_types: set = set()
         self.granularity = spec.get("pstGranularity", "MAILBOX").upper()
-        self.split_gb = float(spec.get("pstSplitSizeGb", 45))
+        _split = spec.get("pstSplitSizeGb")
+        self.split_gb = float(
+            _split if _split is not None else os.environ.get("PST_SPLIT_GB", "20")
+        )
         self.include_types = set(
             spec.get("pstIncludeTypes", ["EMAIL", "CALENDAR_EVENT", "USER_CONTACT", "ARCHIVE_ITEM"])
         )
@@ -590,8 +599,22 @@ class PstExportOrchestrator:
         # Map of group_key -> filename + item_type for flushing.
         group_metadata: dict[tuple, dict] = {}
 
-        flush_threshold = int(os.environ.get("PST_GROUP_FLUSH_AT", "1000"))
-        total_accumulated_cap = int(os.environ.get("PST_TOTAL_ACCUMULATED_CAP", "5000"))
+        # A flush writes one PST part, so flushes are bounded by estimated
+        # bytes (what drives writer memory), with a generous item cap — a
+        # whole mailbox lands in one PST unless it is genuinely large.
+        flush_threshold = int(os.environ.get("PST_GROUP_FLUSH_AT", "50000"))
+        flush_bytes = int(os.environ.get("PST_GROUP_FLUSH_BYTES", str(1 << 30)))
+        total_accumulated_cap = int(os.environ.get("PST_TOTAL_ACCUMULATED_CAP", "100000"))
+        total_accumulated_bytes = int(
+            os.environ.get("PST_TOTAL_ACCUMULATED_BYTES", str(2 << 30))
+        )
+        accumulated_bytes: dict = defaultdict(int)
+
+        def _est_bytes(item) -> int:
+            size = int(getattr(item, "content_size", 0) or 0)
+            for att in self.attachment_index.get(getattr(item, "external_id", None), ()):
+                size += int(getattr(att, "content_size", 0) or 0)
+            return size
 
         writer_map = {
             "EMAIL": MailPstWriter,
@@ -617,6 +640,7 @@ class PstExportOrchestrator:
                 flush=True,
             )
             items_to_write = accumulated.pop(group_key, [])
+            accumulated_bytes.pop(group_key, None)
             if not items_to_write:
                 return
             meta = group_metadata.get(group_key)
@@ -930,20 +954,23 @@ class PstExportOrchestrator:
 
                 if item.item_type not in self.include_types:
                     continue
-                # Un-enriched archive rows have no Graph JSON to convert —
-                # skip (counted) rather than crash the mail writer on the blob.
+                # Un-enriched archive rows (staging could not convert them) have no Graph
+                # JSON: count them failed, as EML/MBOX do, never crash the writer on the blob.
                 if not _archive_pst_exportable(item):
-                    skipped_counts["ARCHIVE_ITEM"] += 1
+                    failed_counts["ARCHIVE_ITEM"] += 1
                     continue
                 group_key = _compute_group_key(item)
                 if group_key in completed_keys:
                     continue
                 _register_metadata(group_key, item)
                 accumulated[group_key].append(item)
+                accumulated_bytes[group_key] += _est_bytes(item)
                 items_seen += 1
 
                 # Per-group flush
-                if len(accumulated[group_key]) >= flush_threshold:
+                if (len(accumulated[group_key]) >= flush_threshold
+                        or (flush_bytes > 0
+                            and accumulated_bytes[group_key] >= flush_bytes)):
                     await _flush_group(group_key)
                     await _memory_pressure_check(items_seen)
 
@@ -966,12 +993,19 @@ class PstExportOrchestrator:
 
             # Total-memory cap: if many small folders accumulate, flush
             # the largest group to bound RAM.
-            total_acc = sum(len(v) for v in accumulated.values())
-            while total_acc > total_accumulated_cap and accumulated:
-                largest_key = max(accumulated, key=lambda k: len(accumulated[k]))
+            def _over_total() -> bool:
+                return bool(accumulated) and (
+                    sum(len(v) for v in accumulated.values()) > total_accumulated_cap
+                    or (total_accumulated_bytes > 0
+                        and sum(accumulated_bytes.values()) > total_accumulated_bytes)
+                )
+            while _over_total():
+                largest_key = max(
+                    accumulated,
+                    key=lambda k: (accumulated_bytes.get(k, 0), len(accumulated[k])),
+                )
                 await _flush_group(largest_key)
                 await _memory_pressure_check(items_seen)
-                total_acc = sum(len(v) for v in accumulated.values())
 
             # Progress: smear 5%→80% across the stream by item count.
             # We don't know the total upfront, so scale logarithmically.

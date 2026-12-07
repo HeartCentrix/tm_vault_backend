@@ -216,3 +216,18 @@ def test_encryption_routes_reach_tenant_service(method, path):
     assert response.status_code == 200
     assert len(fake.sent) == 1
     assert str(fake.sent[0].url) == _gw.SERVICES["tenant"] + path
+
+
+@pytest.mark.parametrize("path", [
+    # The Download dialog's contact-folder choice (snapshot-service list_snapshot_contact_folders).
+    "/api/v1/resources/snapshots/snap-1/contact-folders",
+    # Recovery's Online Archive tab browse (snapshot-service, same unrouted gap).
+    "/api/v1/resources/snapshots/snap-1/archive",
+])
+def test_snapshot_browse_routes_reach_snapshot_service(path):
+    def responder(req):
+        return httpx.Response(200, headers=[("content-type", "application/json")], stream=_UpstreamBody([b"{}"]))
+    tc, fake = _client_with(responder)
+    response = tc.get(path + "?page=1")
+    assert response.status_code == 200
+    assert [str(r.url) for r in fake.sent] == [_gw.SERVICES["snapshot"] + path + "?page=1"]

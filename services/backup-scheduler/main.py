@@ -2904,6 +2904,7 @@ async def _dispatch_policy_backups_impl(
             overlap_held_resource_ids=overlap_held_resource_ids,
             sla_skipped_resource_ids=[str(r.id) for r in skipped_resources],
             wave=1,
+            recheck_inflight=overlap_hold,
         )
 
         # Report the queues actually used — resources fan out across
@@ -2925,6 +2926,7 @@ async def _dispatch_resources(
     overlap_held_resource_ids: List[str],
     sla_skipped_resource_ids: Sequence[str] = (),
     wave: int = 1,
+    recheck_inflight: bool = False,
 ) -> Tuple[int, set]:
     """Build one QUEUED Job per ``type:tenant`` group (1000-resource
     batches), COMMIT, then publish each job's message.
@@ -2940,6 +2942,21 @@ async def _dispatch_resources(
     ``resources`` may be ORM rows or light Row projections: only ``id``,
     ``type``, ``tenant_id`` and ``last_backup_at`` are read.
     """
+    if recheck_inflight and resources:
+        # Same per-tenant lock job-service's trigger dedup takes, held from this
+        # re-check until the commit below, so a manual trigger and this dispatch
+        # serialize both ways (the earlier in-flight partition ran unlocked, before
+        # Graph prefilters and audits, and could miss a job committed meanwhile).
+        from shared.backup_inflight import lock_backup_trigger_tenants
+        await lock_backup_trigger_tenants(session, (r.tenant_id for r in resources))
+        inflight = {str(row[0]) for row in (await session.execute(
+            dispatch_policy.build_inflight_resource_ids_query())).all() if row[0] is not None}
+        late = [str(r.id) for r in resources if str(r.id) in inflight]
+        if late:
+            print(f"[SCHEDULER] {len(late)} resource(s) went in flight before commit, held: {late[:5]}")
+            resources = [r for r in resources if str(r.id) not in inflight]
+            overlap_held_resource_ids = list(overlap_held_resource_ids) + late
+
     groups: Dict[str, List[Any]] = {}
     for resource in resources:
         rtype = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
@@ -3285,6 +3302,7 @@ async def drain_policy_cycle(
                     dispatch_policy.build_sla_skipped_ids_query(policy.id, enabled_types)
                 )).all()],
                 wave=wave,
+                recheck_inflight=True,
             )
             details = dispatch_policy.wave_audit_details(
                 policy, batch_id=batch_id, wave=wave, dispatched=total,

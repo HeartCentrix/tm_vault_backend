@@ -4,6 +4,8 @@
 
 #include "event.hpp"
 
+#include "data_tree.hpp"
+
 #include "block.hpp"
 #include "graph_convert.hpp"
 #include "graph_event.hpp"
@@ -12,6 +14,7 @@
 #include "mail.hpp"
 #include "messaging.hpp"
 #include "pst_baseline.hpp"
+#include "recurrence.hpp"
 #include "types.hpp"
 #include "writer.hpp"
 
@@ -137,6 +140,18 @@ public:
         addProp(tag, PropType::Binary, ptr, size);
     }
 
+    // PtypObject: HN value is {NID of the subnode holding the object, size}
+    // ([MS-PST] 2.3.3.5).
+    void addObject(uint16_t tag, Nid nid, uint32_t size)
+    {
+        vector<uint8_t> v(8);
+        detail::writeU32(v.data(), 0, nid.value);
+        detail::writeU32(v.data(), 4, size);
+        const uint8_t* ptr = v.data();
+        bufs_.emplace_back(std::move(v));
+        addProp(tag, PropType::Object, ptr, 8u);
+    }
+
     const vector<PcProperty>& props() const noexcept { return props_; }
 
 private:
@@ -176,18 +191,22 @@ vector<uint8_t> u16le(const string& s)
     return graph::utf8ToUtf16le(s);
 }
 
-// Compose a Graph dateTimeTimeZone into an ISO-8601 string suitable for
-// graph::isoToFiletimeTicks. Graph's `dateTime` field comes WITHOUT a
-// trailing 'Z' or offset. When `timeZone == "UTC"`, append 'Z'; for any
-// non-UTC zone we treat as UTC (the spec's offset would require a tz
-// database — out of scope for M9).
-string toIso(const graph::DateTimeTimeZone& dtz)
-{
-    if (dtz.dateTime.empty()) return "";
-    if (dtz.timeZone == "UTC") return dtz.dateTime + "Z";
-    // Non-UTC: assume UTC; KNOWN_UNVERIFIED M9-2 (timezone handling).
-    return dtz.dateTime + "Z";
-}
+// Exception embedded message ([MS-OXOCAL] 2.2.10.1.3): message class and
+// the original start of the occurrence it replaces.
+struct ExceptionExtra {
+    uint64_t originalStartUtc {0};
+    bool     exceptionalBody  {false};
+    uint64_t startUtc {0};
+    uint64_t endUtc   {0};
+};
+
+constexpr const char* kExceptionMessageClass =
+    "IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}";
+
+MailPcResult buildEventPcImpl(const graph::GraphEvent&  e,
+                              const MailPcBuildContext& ctx,
+                              const recur::Series*      series,
+                              const ExceptionExtra*     exc);
 
 } // namespace
 
@@ -197,6 +216,17 @@ string toIso(const graph::DateTimeTimeZone& dtz)
 MailPcResult buildEventPc(const graph::GraphEvent&  e,
                           const MailPcBuildContext& ctx)
 {
+    const recur::Series series = recur::buildSeries(e);
+    return buildEventPcImpl(e, ctx, series.ok ? &series : nullptr, nullptr);
+}
+
+namespace {
+
+MailPcResult buildEventPcImpl(const graph::GraphEvent&  e,
+                              const MailPcBuildContext& ctx,
+                              const recur::Series*      series,
+                              const ExceptionExtra*     exc)
+{
     if (ctx.subnodeStart.type() == NidType::HID) {
         throw std::invalid_argument(
             "buildEventPc: ctx.subnodeStart must have nidType != HID");
@@ -205,7 +235,7 @@ MailPcResult buildEventPc(const graph::GraphEvent&  e,
     PropBuilder pb;
 
     // Message class
-    pb.addUnicodeString(pid_event::kMessageClass, "IPM.Appointment");
+    pb.addUnicodeString(pid_event::kMessageClass, exc ? kExceptionMessageClass : "IPM.Appointment");
 
     // Subject + body
     if (!e.subject.empty())
@@ -239,15 +269,24 @@ MailPcResult buildEventPc(const graph::GraphEvent&  e,
     // Name-to-Id Map registered at NID 0x61 by buildNameToIdMapPc).
     uint64_t startTicks = 0;
     uint64_t endTicks   = 0;
+    if (exc && exc->startUtc) {
+        startTicks = exc->startUtc;
+        endTicks   = exc->endUtc;
+        pb.addSystemTime(pid_event::kStartDate, startTicks);
+        pb.addSystemTime(kLidAppointmentStartWhole, startTicks);
+        pb.addSystemTime(pid_event::kEndDate, endTicks);
+        pb.addSystemTime(kLidAppointmentEndWhole, endTicks);
+    } else {
     if (!e.start.dateTime.empty()) {
-        startTicks = graph::isoToFiletimeTicks(toIso(e.start));
+        startTicks = recur::dtzToUtcTicks(e.start);
         pb.addSystemTime(pid_event::kStartDate, startTicks);
         pb.addSystemTime(kLidAppointmentStartWhole, startTicks);
     }
     if (!e.end.dateTime.empty()) {
-        endTicks = graph::isoToFiletimeTicks(toIso(e.end));
+        endTicks = recur::dtzToUtcTicks(e.end);
         pb.addSystemTime(pid_event::kEndDate, endTicks);
         pb.addSystemTime(kLidAppointmentEndWhole, endTicks);
+    }
     }
 
     // PidLidAppointmentDuration (minutes between start and end).
@@ -277,6 +316,26 @@ MailPcResult buildEventPc(const graph::GraphEvent&  e,
         if (locStr) {
             pb.addUnicodeString(kLidLocation, *locStr);
         }
+    }
+
+    // Recurring series master: pattern, deleted/modified instances and
+    // the series time zone ([MS-OXOCAL] 2.2.1.44, 2.2.1.39-41).
+    pb.addBoolean(kLidRecurring, series != nullptr);
+    if (series) {
+        const auto& sp = series->props;
+        pb.addBinary(kLidAppointmentRecur, sp.appointmentRecur);
+        pb.addInt32(kLidRecurrenceType, static_cast<uint32_t>(sp.recurrenceType));
+        pb.addSystemTime(kLidClipStart, sp.clipStart);
+        pb.addSystemTime(kLidClipEnd, sp.clipEnd);
+        pb.addBinary(kLidTimeZoneStruct, sp.timeZoneStruct);
+        pb.addUnicodeString(kLidTimeZoneDescription, sp.timeZoneName);
+        pb.addBinary(kLidTzDefRecur, sp.tzDefRecur);
+        pb.addBinary(kLidTzDefStartDisplay, sp.tzDefDisplay);
+        pb.addBinary(kLidTzDefEndDisplay, sp.tzDefDisplay);
+    }
+    if (exc) {
+        pb.addSystemTime(kLidExceptionReplaceTime, exc->originalStartUtc);
+        pb.addBoolean(kLidFExceptionalBody, exc->exceptionalBody);
     }
 
     // Server-time bookkeeping — always emit. scanpst rejects messages
@@ -351,6 +410,8 @@ MailPcResult buildEventPc(const graph::GraphEvent&  e,
     return out;
 }
 
+} // namespace
+
 // ============================================================================
 // writeM9Pst — Phase C end-to-end PST writer for events.
 //
@@ -364,20 +425,11 @@ struct M9NodeBuild {
     Nid             nidParent;
     Bid             bidData;
     Bid             bidSub;
-    vector<uint8_t> bodyBytes;
 };
 
 struct M9DataBlock {
     Bid             bid;
     vector<uint8_t> bodyBytes;
-};
-
-// A scheduled SLBLOCK (subnode index for one node) — same shape as
-// M7SlBlock in mail.cpp. Folder bidSubs reference these so the import
-// wizard can recurse into Hierarchy/Contents/FAI tables.
-struct M9SlBlock {
-    Bid                bid;
-    vector<SlEntry>    entries;
 };
 
 } // namespace
@@ -401,29 +453,65 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
 
         const Nid kDummySub{0x00000041u};
 
-        vector<M9NodeBuild> nodes;
-        vector<M9DataBlock> dataBlocks;
-        vector<M9SlBlock>   slBlocks;
-        // nid → bidData lookup for the folder-bidSub post-pass below.
-        std::unordered_map<uint32_t, Bid> nidToBid;
+        vector<M9NodeBuild>      nodes;
+        vector<M9DataBlock>      dataBlocks;
+        vector<SubnodeBlockPlan> slBlocks;
+        vector<XBlockPlan>       xBlocks;
+
+        auto scheduleDataBlock = [&](vector<uint8_t> body) -> Bid {
+            M9DataBlock b;
+            b.bid       = allocDataBid();
+            b.bodyBytes = std::move(body);
+            dataBlocks.push_back(std::move(b));
+            return dataBlocks.back().bid;
+        };
+        // Any size: one data block, or an XBLOCK/XXBLOCK data tree.
+        auto schedulePayload = [&](vector<uint8_t> body) -> Bid {
+            return scheduleDataTree(std::move(body), scheduleDataBlock,
+                                    allocInternalBid, xBlocks);
+        };
 
         auto scheduleNode = [&](Nid nid, Nid parent,
                                 vector<uint8_t> body,
                                 Bid bidSub = Bid{0u}) {
-            M9DataBlock b;
-            b.bid       = allocDataBid();
-            b.bodyBytes = body;
-            const Bid bidData = b.bid;
-            dataBlocks.push_back(std::move(b));
-
             M9NodeBuild n;
             n.nid       = nid;
             n.nidParent = parent;
-            n.bidData   = bidData;
+            n.bidData   = schedulePayload(std::move(body));
             n.bidSub    = bidSub;
-            n.bodyBytes = std::move(body);
-            nodes.push_back(std::move(n));
-            nidToBid[nid.value] = bidData;
+            nodes.push_back(n);
+        };
+
+        // Row-matrix subnode NID — same convention as mail.cpp.
+        const Nid kRowMatrixSubnode{
+            (static_cast<uint32_t>(NidType::LtpReserved)) | (1u << 5)};
+
+        // A TC whose row matrix moved to a subnode: schedule those bytes
+        // under the table's subnode tree; returns its BID (0 if none).
+        auto scheduleTcSubnodes = [&](TcResult& tc) -> Bid {
+            if (tc.subnodes.empty()) return Bid{0u};
+            vector<SlEntry> sl;
+            for (auto& sn : tc.subnodes) {
+                sl.emplace_back(sn.nid,
+                                schedulePayload(vector<uint8_t>(sn.data, sn.data + sn.size)),
+                                Bid{0u});
+            }
+            return scheduleSubnodeTree(std::move(sl), allocInternalBid, slBlocks);
+        };
+
+        // Hierarchy TC: inline when small (historical layout); a folder
+        // with hundreds of child calendars spills to a subnode + a
+        // multi-block heap.
+        auto scheduleHierarchyTc = [&](Nid nid, Nid parent,
+                                       const HierarchyTcRow* rows, size_t n) {
+            TcResult tc;
+            try {
+                tc = buildFolderHierarchyTc(rows, n);
+            } catch (const std::length_error&) {
+                tc = buildFolderHierarchyTc(rows, n, kRowMatrixSubnode);
+            }
+            const Bid bidSub = scheduleTcSubnodes(tc);
+            scheduleNode(nid, parent, std::move(tc.hnBytes), bidSub);
         };
 
         // Round B: empty basic queue node — bidData=0, no block. See mail.cpp.
@@ -590,9 +678,8 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
             }
             const HierarchyTcRow* childRowsPtr =
                 childRows.empty() ? nullptr : childRows.data();
-            scheduleNode(rec.hierarchyNid, rec.folderNid,
-                         buildFolderHierarchyTc(childRowsPtr,
-                                                childRows.size()).hnBytes);
+            scheduleHierarchyTc(rec.hierarchyNid, rec.folderNid,
+                                childRowsPtr, childRows.size());
 
             // Per-folder Contents TC: one populated row per event the
             // folder owns. Outlook's calendar view enumerates this TC
@@ -672,55 +759,13 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
                 row.changeKeySize               = b.changeKey.size();
                 evtRows.push_back(row);
             }
-            // Row matrix subnode NID — same convention as mail.cpp uses
-            // for the contents TC.
-            const Nid kEvtRowMatrixSubnode{
-                (static_cast<uint32_t>(NidType::LtpReserved)) | (1u << 5)};
             auto evtTc = buildFolderContentsTc(
                 evtRows.empty() ? nullptr : evtRows.data(),
                 evtRows.size(),
-                kEvtRowMatrixSubnode);
-
-            Bid evtContentsBidSub{0u};
-            if (!evtTc.subnodes.empty()) {
-                vector<SlEntry> contentsSl;
-                contentsSl.reserve(evtTc.subnodes.size());
-                for (auto& s : evtTc.subnodes) {
-                    M9DataBlock db;
-                    db.bid       = allocDataBid();
-                    db.bodyBytes.assign(s.data, s.data + s.size);
-                    const Bid sBid = db.bid;
-                    dataBlocks.push_back(std::move(db));
-                    contentsSl.emplace_back(s.nid, sBid, Bid{0u});
-                }
-                std::sort(contentsSl.begin(), contentsSl.end(),
-                          [](const SlEntry& a, const SlEntry& b) {
-                              return a.nid.value < b.nid.value;
-                          });
-                M9SlBlock slb;
-                slb.bid     = allocInternalBid();
-                slb.entries = std::move(contentsSl);
-                evtContentsBidSub = slb.bid;
-                slBlocks.push_back(std::move(slb));
-            }
-            // scheduleNode helper auto-allocates a data BID; manually
-            // schedule here so we can attach the bidSub for the row
-            // matrix subnode.
-            {
-                M9DataBlock b;
-                b.bid       = allocDataBid();
-                b.bodyBytes = evtTc.hnBytes;
-                const Bid bidData = b.bid;
-                dataBlocks.push_back(std::move(b));
-                M9NodeBuild n;
-                n.nid       = rec.contentsNid;
-                n.nidParent = rec.folderNid;
-                n.bidData   = bidData;
-                n.bidSub    = evtContentsBidSub;
-                n.bodyBytes = std::move(evtTc.hnBytes);
-                nodes.push_back(std::move(n));
-                nidToBid[rec.contentsNid.value] = bidData;
-            }
+                kRowMatrixSubnode);
+            const Bid evtContentsBidSub = scheduleTcSubnodes(evtTc);
+            scheduleNode(rec.contentsNid, rec.folderNid,
+                         std::move(evtTc.hnBytes), evtContentsBidSub);
 
             scheduleNode(rec.faiNid, rec.folderNid,
                          buildFolderFaiContentsTc().hnBytes);
@@ -762,8 +807,7 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
                 ipmHier.push_back(row);
             }
             const HierarchyTcRow* rowsPtr = ipmHier.empty() ? nullptr : ipmHier.data();
-            auto tc = buildFolderHierarchyTc(rowsPtr, ipmHier.size());
-            scheduleNode(Nid{0x0000802Du}, Nid{0u}, std::move(tc.hnBytes));
+            scheduleHierarchyTc(Nid{0x0000802Du}, Nid{0u}, rowsPtr, ipmHier.size());
 
             // IPM Subtree Contents (0x802E) + FAI (0x802F). The import
             // wizard walks IPM Subtree's bidSub looking for all three
@@ -775,6 +819,85 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
             scheduleNode(Nid{0x0000802Fu}, Nid{0u},
                          buildFolderFaiContentsTc().hnBytes);
         }
+
+        // Exception attachments of a series master ([MS-OXOCAL] 2.2.10.1):
+        // one hidden attachment per modified occurrence, its embedded
+        // message (PidTagAttachDataObject -> subnode in the attachment's own
+        // subnode tree) carrying the changed subject/time/location/body,
+        // plus the attachment table (0x671) in the master's subnode tree.
+        auto scheduleExceptions = [&](const graph::GraphEvent& master, const recur::Series& series,
+                                      const MailPcBuildContext& ctx, vector<SlEntry>& sl) {
+            const size_t n = series.exceptions.size();
+            vector<graph::Attachment> meta(n);
+            vector<AttachmentTcRow>   rows(n);
+            const Nid embNid{static_cast<uint32_t>(NidType::NormalMessage) | (1u << 5)};
+            for (size_t i = 0; i < n; ++i) {
+                const recur::ExceptionPlan& p = series.exceptions[i];
+                graph::GraphEvent x = *p.src;
+                if (x.subject.empty()) x.subject = master.subject;
+                if (x.location.displayName.empty() && x.locations.empty()) {
+                    x.location = master.location; x.locations = master.locations;
+                }
+                if (x.body.content.empty()) { x.body = master.body; x.bodyPreview = master.bodyPreview; }
+                if (!x.hasOrganizer) { x.organizer = master.organizer; x.hasOrganizer = master.hasOrganizer; }
+                if (x.iCalUId.empty()) x.iCalUId = master.iCalUId + "|" + std::to_string(p.originalStartUtc);
+                x.hasRecurrence = false;
+                x.exceptions.clear();
+                x.occurrenceStarts.clear();
+
+                ExceptionExtra xx;
+                xx.originalStartUtc = p.originalStartUtc;
+                xx.exceptionalBody  = !p.src->body.content.empty() && p.src->body.content != master.body.content;
+                xx.startUtc = p.startUtc;
+                xx.endUtc   = p.endUtc;
+                MailPcBuildContext ectx = ctx;
+                ectx.subnodeStart = Nid{static_cast<uint32_t>(NidType::Internal) | (1u << 5)};
+                MailPcResult epc = buildEventPcImpl(x, ectx, nullptr, &xx);
+                vector<SlEntry> esl;
+                for (auto& sn : epc.subnodes) {
+                    esl.emplace_back(sn.nid, schedulePayload(std::move(sn.bytes)), Bid{0u});
+                }
+                const Bid embSub = esl.empty() ? Bid{0u}
+                                               : scheduleSubnodeTree(std::move(esl), allocInternalBid, slBlocks);
+                const uint32_t embSize = static_cast<uint32_t>(epc.hnBytes.size());
+                const Bid embBid = schedulePayload(std::move(epc.hnBytes));
+
+                PropBuilder ab;
+                ab.addInt32(0x0E20u, embSize);                         // PidTagAttachSize
+                ab.addInt32(0x3705u, 5u);                              // afEmbeddedMessage
+                ab.addInt32(0x370Bu, 0xFFFFFFFFu);                     // RenderingPosition
+                ab.addUnicodeString(0x3001u, x.subject);               // DisplayName
+                ab.addInt32(0x7FFAu, 0u);                              // AttachmentLinkId
+                ab.addSystemTime(0x7FF9u, p.originalStartUtc);         // ExceptionReplaceTime (UTC)
+                ab.addSystemTime(0x7FFBu, recur::minutesToTicks(p.startLocal));  // ExceptionStartTime (local)
+                ab.addSystemTime(0x7FFCu, recur::minutesToTicks(p.endLocal));    // ExceptionEndTime (local)
+                ab.addInt32(0x7FFDu, 0x00000002u);                     // afException
+                ab.addBoolean(0x7FFEu, true);                          // AttachmentHidden
+                ab.addObject(0x3701u, embNid, embSize);                // AttachDataObject
+                const auto& aprops = ab.props();
+                PcResult apc = buildPropertyContext(aprops.data(), aprops.size(),
+                                                    Nid{static_cast<uint32_t>(NidType::Internal) | (2u << 5)});
+                vector<SlEntry> asl;
+                asl.emplace_back(embNid, embBid, embSub);
+                for (const auto& sn : apc.subnodes) {
+                    asl.emplace_back(sn.nid, schedulePayload(vector<uint8_t>(sn.data, sn.data + sn.size)), Bid{0u});
+                }
+                const Nid attNid(NidType::Attachment, static_cast<uint32_t>(i + 1));
+                sl.emplace_back(attNid, schedulePayload(std::move(apc.hnBytes)),
+                                scheduleSubnodeTree(std::move(asl), allocInternalBid, slBlocks));
+                meta[i].kind = graph::AttachmentKind::Item;
+                meta[i].size = static_cast<int32_t>(embSize);
+                rows[i] = AttachmentTcRow{attNid, &meta[i]};
+            }
+            TcResult tc;
+            try {
+                tc = buildAttachmentTc(rows, Nid{0u});
+            } catch (const std::length_error&) {
+                tc = buildAttachmentTc(rows, kRowMatrixSubnode);
+            }
+            const Bid tcSub = scheduleTcSubnodes(tc);
+            sl.emplace_back(Nid{0x00000671u}, schedulePayload(std::move(tc.hnBytes)), tcSub);
+        };
 
         // ============================================================
         // 6. Per event: event PC. Reuses the NIDs we pre-allocated
@@ -788,8 +911,20 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
             ctx.providerUid  = config.providerUid;
             ctx.subnodeStart = Nid{(er.eventNid.value & ~uint32_t{0x1Fu}) + 0x10000u + 0x1u};
 
-            MailPcResult pc = buildEventPc(ev, ctx);
-            scheduleNode(er.eventNid, er.folder->folderNid, std::move(pc.hnBytes));
+            const recur::Series series = recur::buildSeries(ev);
+            MailPcResult pc = buildEventPcImpl(ev, ctx, series.ok ? &series : nullptr, nullptr);
+            // Properties too big for the heap (long invite bodies) live in
+            // subnodes; without these SLENTRYs their HNIDs dangle.
+            vector<SlEntry> sl;
+            for (auto& sn : pc.subnodes) {
+                sl.emplace_back(sn.nid, schedulePayload(std::move(sn.bytes)), Bid{0u});
+            }
+            if (series.ok && !series.exceptions.empty()) {
+                scheduleExceptions(ev, series, ctx, sl);
+            }
+            const Bid bidSub = sl.empty() ? Bid{0u}
+                                          : scheduleSubnodeTree(std::move(sl), allocInternalBid, slBlocks);
+            scheduleNode(er.eventNid, er.folder->folderNid, std::move(pc.hnBytes), bidSub);
         }
 
         // ============================================================
@@ -801,6 +936,11 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
         // (0x122) is skipped; user folders + IPM Subtree (0x8022) get
         // wired here.
         // ============================================================
+        // nid -> {bidData, bidSub}: a table's SLENTRY keeps its row-matrix
+        // subnode tree.
+        std::unordered_map<uint32_t, std::pair<Bid, Bid>> nidToBid;
+        nidToBid.reserve(nodes.size());
+        for (const auto& n : nodes) nidToBid[n.nid.value] = {n.bidData, n.bidSub};
         for (auto& fnode : nodes) {
             if (fnode.nid.type() != NidType::NormalFolder) continue;
             if (fnode.nid.value == 0x00000122u) continue;
@@ -811,24 +951,16 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
             vector<SlEntry> entries;
             entries.reserve(3);
             if (auto it = nidToBid.find(hierNid.value); it != nidToBid.end()) {
-                entries.emplace_back(hierNid, it->second, Bid{0u});
+                entries.emplace_back(hierNid, it->second.first, it->second.second);
             }
             if (auto it = nidToBid.find(contNid.value); it != nidToBid.end()) {
-                entries.emplace_back(contNid, it->second, Bid{0u});
+                entries.emplace_back(contNid, it->second.first, it->second.second);
             }
             if (auto it = nidToBid.find(faiNid.value); it != nidToBid.end()) {
-                entries.emplace_back(faiNid, it->second, Bid{0u});
+                entries.emplace_back(faiNid, it->second.first, it->second.second);
             }
             if (entries.empty()) continue;
-            std::sort(entries.begin(), entries.end(),
-                      [](const SlEntry& a, const SlEntry& b) {
-                          return a.nid.value < b.nid.value;
-                      });
-            M9SlBlock fslb;
-            fslb.bid     = allocInternalBid();
-            fslb.entries = std::move(entries);
-            fnode.bidSub = fslb.bid;
-            slBlocks.push_back(std::move(fslb));
+            fnode.bidSub = scheduleSubnodeTree(std::move(entries), allocInternalBid, slBlocks);
         }
 
         // ============================================================
@@ -847,31 +979,32 @@ WriteResult writeM9Pst(const M9PstConfig& config) noexcept
 
         uint64_t cursorIb = kBlocksStart;
 
-        for (const auto& blk : dataBlocks) {
-            const auto encoded = buildDataBlock(
-                blk.bodyBytes.data(), blk.bodyBytes.size(),
-                blk.bid, Ib{cursorIb}, CryptMethod::Permute);
+        for (auto& blk : dataBlocks) {
             M5DataBlockSpec spec;
             spec.bid          = blk.bid;
-            spec.encodedBlock = encoded;
+            spec.encodedBlock = buildDataBlock(
+                blk.bodyBytes.data(), blk.bodyBytes.size(),
+                blk.bid, Ib{cursorIb}, CryptMethod::Permute);
             spec.cb           = static_cast<uint16_t>(blk.bodyBytes.size());
+            cursorIb += spec.encodedBlock.size();
             m5Blocks.push_back(std::move(spec));
-            cursorIb += encoded.size();
+            vector<uint8_t>().swap(blk.bodyBytes);
         }
-
-        // SLBLOCKs after data blocks. Ordering is for deterministic
-        // layout; the M5 layer indexes by BID so file position is free.
+        for (const auto& xb : xBlocks) {
+            M5DataBlockSpec spec;
+            spec.bid          = xb.bid;
+            spec.encodedBlock = encodeXBlockPlan(xb, Ib{cursorIb});
+            spec.cb           = xBlockPlanCb(xb);
+            cursorIb += spec.encodedBlock.size();
+            m5Blocks.push_back(std::move(spec));
+        }
         for (const auto& sl : slBlocks) {
-            const auto encoded = buildSlBlock(
-                sl.entries.data(), sl.entries.size(),
-                sl.bid, Ib{cursorIb});
             M5DataBlockSpec spec;
             spec.bid          = sl.bid;
-            spec.encodedBlock = encoded;
-            // SLBLOCK structured-body size: 8-byte header + 24-byte entries.
-            spec.cb = static_cast<uint16_t>(8 + sl.entries.size() * 24);
+            spec.encodedBlock = encodeSubnodeBlockPlan(sl, Ib{cursorIb});
+            spec.cb           = subnodeBlockPlanCb(sl);
+            cursorIb += spec.encodedBlock.size();
             m5Blocks.push_back(std::move(spec));
-            cursorIb += encoded.size();
         }
 
         for (const auto& n : nodes) {

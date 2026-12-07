@@ -29,17 +29,22 @@ except Exception as exc:  # pragma: no cover
     pytest.skip(f"backup-worker module failed to import: {exc}", allow_module_level=True)
 
 
-def test_group_channels_resume_and_save_per_channel_delta_tokens(monkeypatch):
-    stored = SimpleNamespace(extra_data={"channel_delta_tokens": {"c1": "old-c1"}})
+@pytest.mark.parametrize("force_full", [False, True])
+def test_group_channels_resume_and_save_per_channel_delta_tokens(monkeypatch, force_full):
+    stored = SimpleNamespace(extra_data={"channel_delta_tokens": {"c1": "old-c1"}, "channel_history_listed": {"c1": True}})
     seen = {}
 
     class _Graph:
         async def get_teams_channels(self, team_id):
             return {"value": [{"id": "c1", "displayName": "A"}, {"id": "c2", "displayName": "B"}]}
 
-        async def get_channel_messages(self, team_id, ch_id, delta_token=None):
+        async def get_channel_messages(self, team_id, ch_id, delta_token=None, modified_since=None):
             seen[ch_id] = delta_token
             return {"value": [], "@odata.deltaLink": f"new-{ch_id}"}
+
+        async def list_channel_messages(self, team_id, ch_id):   # first backup: all history
+            seen[ch_id] = "listed"
+            return {"value": []}
 
     class _Sess:
         async def __aenter__(self):
@@ -54,16 +59,19 @@ def test_group_channels_resume_and_save_per_channel_delta_tokens(monkeypatch):
         async def commit(self):
             pass
 
-        async def get(self, model, rid):
+        async def get(self, model, rid, **kwargs):
             return stored
 
     monkeypatch.setattr(_bw, "async_session_factory", _Sess)
+    monkeypatch.setattr(_bw, "fetch_channel_replies", lambda *a, **k: asyncio.sleep(0, {}))
     monkeypatch.setattr(_bw.azure_storage_manager, "get_shard_for_resource", lambda *a: None)
     monkeypatch.setattr(_bw.azure_storage_manager, "get_container_name", lambda *a: "c")
     resource = SimpleNamespace(id=uuid.uuid4(), display_name="G",
-                               extra_data={"channel_delta_tokens": {"c1": "old-c1"}})
+                               extra_data={"channel_delta_tokens": {"c1": "old-c1"}, "channel_history_listed": {"c1": True}})
+    kwargs = {"force_full": True} if force_full else {}
     asyncio.run(_bw.BackupWorker._backup_team_channels(
         SimpleNamespace(worker_id="t"), resource, SimpleNamespace(id=uuid.uuid4()),
-        SimpleNamespace(id=uuid.uuid4()), _Graph(), "team"))
-    assert seen == {"c1": "old-c1", "c2": None}
-    assert stored.extra_data["channel_delta_tokens"] == {"c1": "new-c1", "c2": "new-c2"}
+        SimpleNamespace(id=uuid.uuid4()), _Graph(), "team", **kwargs))
+    assert seen == {"c1": "listed" if force_full else "old-c1", "c2": "listed"}
+    assert stored.extra_data["channel_delta_tokens"] == ({} if force_full else {"c1": "new-c1"})
+    assert set(stored.extra_data["channel_modified_since"]) == {"c1", "c2"}

@@ -132,6 +132,8 @@ class _FakeGraph:
             if self.folders_fail:
                 raise RuntimeError("503 Service Unavailable")
             return {"value": [{"id": "f1", "displayName": "Vendors"}]}
+        if url.endswith("/childFolders"):
+            return {"value": []}
         if "/contacts/delta" in url:
             return {
                 "value": [{"id": "c1", "displayName": "Ada", "parentFolderId": "root"}],

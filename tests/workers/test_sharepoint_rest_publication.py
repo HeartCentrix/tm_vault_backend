@@ -24,7 +24,7 @@ def run_row():
     path = Path(__file__).parents[2] / "workers/backup-worker/main.py"
     tree = ast.parse(path.read_text())
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_backup_sp_rest_row")
-    helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_sp_row_version", "_sp_content_key", "_reusable_sp_copy")]
+    helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_sp_row_version", "_sp_content_key", "_reusable_sp_copy", "_sp_fields_raw")]
     state = {"uploads": [], "rows": [], "db_fail": False, "metadata_calls": 0}
     stats = {k: 0 for k in ("rest_rows", "rest_fail", "rest_files_ok", "rest_bytes")}
 
@@ -50,20 +50,25 @@ def run_row():
           "SnapshotItem": SnapshotItem, "async_session_factory": session,
           "upload_blob_with_retry_from_file": upload, "logger": logging.getLogger(__name__),
           "azure_storage_manager": SimpleNamespace(build_blob_path=lambda *args: "blob"),
+          "_ONEDRIVE_SOURCE_REFETCHES": 2, "_ONEDRIVE_REFETCH_DELAY_S": 0,
           "record_sp_rest_failure": lambda stats, *args, **kwargs: (stats.update(rest_fail=stats['rest_fail'] + 1) or "failed")}
     # Execute the production method unchanged; replace only its external seams.
     exec(compile(ast.Module(body=[*helpers, fn], type_ignores=[]), str(path), "exec"), ns)
 
-    async def run(*, metadata=None, chunks=(b"abc",), metadata_error=None, after=None, listed=None, previous=None):
+    async def run(*, metadata=None, chunks=(b"abc",), metadata_error=None, after=None, listed=None, previous=None, row=None,
+                  metadata_seq=None, chunk_seq=None, file_rows=True):
         if metadata is None:
             metadata = {"Length": "3", "ETag": '"v1"', "UniqueId": "file", "UIVersionLabel": "1.0"}
         async def get_meta(*args):
             state["metadata_calls"] += 1
             if metadata_error:
                 raise metadata_error
+            if metadata_seq:
+                return metadata_seq[min(state["metadata_calls"], len(metadata_seq)) - 1]
             return after if after is not None and state["metadata_calls"] > 1 else metadata
         async def stream(*args, **kwargs):
-            for chunk in chunks:
+            state.setdefault("streams", []).append(kwargs.get("expected_size"))
+            for chunk in (chunk_seq.pop(0) if chunk_seq else chunks):
                 if isinstance(chunk, Exception):
                     raise chunk
                 yield chunk
@@ -73,8 +78,9 @@ def run_row():
                 get_sharepoint_file_metadata_via_rest=get_meta, stream_sharepoint_file_via_rest=stream),
             shard=None, container="container", stats=stats, work={
                 "row": {"Id": 1, "FileRef": "/sites/a/x", "FileLeafRef": "x", "FileSystemObjectType": 0,
-                        **({"File": listed} if listed is not None else {})},
+                        **({"File": listed} if listed is not None else {}), **(row or {})},
                 "previous": previous, "lst_id": "list", "list_display": "List", "site_id": "site", "site_label": "Site",
+                "file_rows": file_rows,
                 "sp_hostname": "tenant.sharepoint.com", "sp_site_web_url": "https://tenant.sharepoint.com/sites/a"})
         return state, stats
     return run, state, stats
@@ -168,3 +174,75 @@ async def test_file_whose_content_version_moved_is_downloaded(run_row):
                 "ghosted": False, "file": {**listed, "ContentTag": "{F},23,3"}}
     await run(listed=listed, previous=previous)
     assert len(state["uploads"]) == 1 and state["rows"][0]["blob_path"] == "blob"
+
+
+async def test_list_row_keeps_its_typed_column_values_from_the_same_page(run_row):
+    """Restore needs typed values (person/lookup ids, ISO dates, numbers): FieldValuesAsText is display text
+    (locale-formatted, person = display name). The page already carries them (no $select): store them bounded."""
+    run, state, stats = run_row
+    typed = {"Title": "Ship it", "AssignedToId": 12, "ReviewersId": [12, 13], "ProjectId": 4,
+             "Website": {"Description": "Home", "Url": "https://x.example"}, "Amount": 1234.5,
+             "DueDate": "2026-12-06T08:00:00Z", "Done": False,
+             "Category": {"Label": "Ops", "TermGuid": "t-1", "WssId": 3}, "Tags": {"results": ["a", "b"]}}
+    await run(row={**typed, "AssignedToStringId": "12", "Empty": None, "Huge": "x" * 10000,
+                   "FieldValuesAsText": {"Title": "Ship it", "Amount": "1,234.5"},
+                   "odata.etag": "\"3\"", "Author@odata.navigationLinkUrl": "x", "ContentTypeId": "0x01"})
+    raw = state["rows"][0]["metadata"]["fields_raw"]
+    assert raw == {**typed, "Tags": ["a", "b"]}
+    assert state["rows"][0]["metadata"]["columns"] == {"Title": "Ship it", "Amount": "1,234.5"}
+
+
+async def test_list_row_keeps_expanded_person_logins_next_to_their_ids(run_row):
+    """The page expands person columns (EMail/Name/Title): restore to another site resolves people by login."""
+    run, state, stats = run_row
+    amit = {"EMail": "amit@x.example", "Name": "i:0#.f|membership|amit@x.example", "Title": "Amit S"}
+    await run(row={"AssignedToId": 10, "AssignedTo": amit, "ReviewersId": [10], "Reviewers": [amit]})
+    raw = state["rows"][0]["metadata"]["fields_raw"]
+    assert raw["AssignedTo"] == amit and raw["Reviewers"] == [amit] and raw["AssignedToId"] == 10
+
+
+async def test_list_row_read_without_person_logins_says_so_in_its_metadata(run_row):
+    """A list whose person page failed is backed up without logins; restore to another site then notes it."""
+    run, state, stats = run_row
+    await run(row={"AssignedToId": 10, "_person_logins_unavailable": True})
+    md = state["rows"][0]["metadata"]
+    assert md["person_logins"] == "unavailable" and md["fields_raw"] == {"AssignedToId": 10}
+
+
+@pytest.mark.parametrize("with_prior_file", [False, True])
+async def test_custom_list_row_with_a_pseudo_file_keeps_typed_values(run_row, with_prior_file):
+    run, state, stats = run_row
+    listed = {"Length": "3", "ETag": '"v1"', "UniqueId": "pseudo-file", "ContentTag": "{F},1,1"}
+    previous = {"blob_path": "old/pseudo", "content_size": 3, "file": listed} if with_prior_file else None
+    await run(file_rows=False, listed=listed, metadata=listed, previous=previous, row={
+        "FileRef": "/sites/a/Lists/Tasks/1_.000", "FileLeafRef": "1_.000",
+        "Title": "Ship it", "Amount": 7, "FieldValuesAsText": {"Title": "Ship it", "Amount": "7"},
+    })
+    captured = state["rows"][0]
+    assert captured["item_type"] == "SHAREPOINT_LIST_ITEM"
+    assert captured["name"] == "Ship it"
+    assert captured["metadata"]["typed_list_item"] is True
+    assert captured["metadata"]["fields_raw"] == {"Title": "Ship it", "Amount": 7}
+    assert captured["content_size"] == 0 and captured["blob_path"] is None
+    assert not state["uploads"] and not state["metadata_calls"]
+    assert stats["rest_rows"] == 1 and stats["rest_fail"] == 0
+
+
+async def test_library_file_with_dot_000_extension_still_streams(run_row):
+    run, state, stats = run_row
+    await run(file_rows=True, row={"FileRef": "/sites/a/Docs/1_.000", "FileLeafRef": "1_.000"})
+    assert state["uploads"] == [b"abc"] and stats["rest_files_ok"] == 1
+    assert state["rows"][0]["item_type"] == "SHAREPOINT_FILE"
+    assert "typed_list_item" not in state["rows"][0]["metadata"]
+
+
+async def test_office_file_served_at_a_new_length_is_refetched_and_stored(run_row):
+    # First real tenant (2026-12-06): SharePoint demotes properties into Office files on read, so a
+    # list file listed at 3 B is served at 5 B; fresh metadata then agrees. Same retry as the library path.
+    run, state, stats = run_row
+    v1 = {"Length": "3", "ETag": '"v1"', "UniqueId": "file", "UIVersionLabel": "1.0"}
+    v2 = {"Length": "5", "ETag": '"v1"', "UniqueId": "file", "UIVersionLabel": "1.0"}
+    await run(metadata_seq=[v1, v2, v2], chunk_seq=[(b"abcde",), (b"abcde",)])
+    assert state["streams"] == [3, 5]
+    assert state["uploads"] == [b"abcde"] and stats["rest_fail"] == 0 and stats["rest_files_ok"] == 1
+    assert state["rows"][0]["content_size"] == 5

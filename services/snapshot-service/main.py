@@ -22,6 +22,7 @@ from shared.models import Snapshot, SnapshotItem, Resource, SnapshotType, Snapsh
 from shared.chat_catalogue import materialize_chat_items, ChatCatalogueIntegrityError
 from shared.copy_executor import nul_safe_metadata
 from shared.snapshot_reuse import (SnapshotNotFound, chat_rows, items_snapshot_id, items_scope, item_in_snapshot,
+                                   item_in_point_union,
                                    CHAT_FAMILY_TYPES, anchor_families, point_params, point_rows_sql,
                                    restore_point)
 from shared.audit import internal_audit_headers
@@ -877,6 +878,7 @@ async def list_snapshots(
                 itemCount=s.item_count or 0,
                 jobId=str(s.job_id) if s.job_id else None,
                 batchId=batch_id_raw or None,
+                entraCoverageGaps=(s.extra_data or {}).get("entra_coverage_gaps"),
             )
             for (s, batch_id_raw) in rows
         ],
@@ -1321,6 +1323,7 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(get_db)):
         jobId=str(snapshot.job_id) if snapshot.job_id else None,
         batchId=batch_id_raw or None,
         partitions=partitions_block,
+        entraCoverageGaps=(snapshot.extra_data or {}).get("entra_coverage_gaps"),
     )
 
 
@@ -2073,13 +2076,18 @@ async def get_snapshot_item_detail(snapshot_id: str, item_id: str, db: AsyncSess
             raise HTTPException(status_code=404, detail="Snapshot item not found")
         return _item_to_response(item)
 
-    # Row X "in snapshot S": S's own row, the row of the snapshot a pointer names, or a base row
-    # an overlay inherits.
+    # Row X "in snapshot S": S's own row, the row of the snapshot a pointer names, a base row
+    # an overlay inherits, or the row S's Recovery browse shows from an earlier run.
     started = _time.monotonic()
     item = await db.get(SnapshotItem, UUID(item_id))
-    if not item or not await item_in_snapshot(db, item.id, snapshot_id):
+    if not item:
         raise HTTPException(status_code=404, detail="Snapshot item not found")
-    if item.chat_version_id is not None or (await _catalogue_snapshot(db, snapshot_id)) is not None:
+    read_sid = snapshot_id
+    if not await item_in_snapshot(db, item.id, snapshot_id):
+        if not await item_in_point_union(db, item.id, snapshot_id):
+            raise HTTPException(status_code=404, detail="Snapshot item not found")
+        read_sid = str(item.snapshot_id)   # read with the row's own context (see get_item_content)
+    if item.chat_version_id is not None or (await _catalogue_snapshot(db, read_sid)) is not None:
         item = (await materialize_chat_items(db, [item]))[0]
     response = _item_to_response(item)
     if item.item_type == "EMAIL":
@@ -2088,7 +2096,7 @@ async def get_snapshot_item_detail(snapshot_id: str, item_id: str, db: AsyncSess
         if style == "blob":
             # Built on a copy: the ORM row is never touched (get_db commits after the request).
             metadata = {k: v for k, v in (item.extra_data or {}).items() if k != MAIL_RAW_MARKER}
-            metadata["raw"] = await _load_mail_raw_or_502(db, snapshot_id, item)
+            metadata["raw"] = await _load_mail_raw_or_502(db, read_sid, item)
             response.metadata = metadata
         end = _time.monotonic()
         logger.info("[MAIL_OPEN] item=%s style=%s db_ms=%d blob_ms=%d total_ms=%d outcome=ok", item.id, style,
@@ -2103,7 +2111,7 @@ async def _load_mail_raw_or_502(db: AsyncSession, snapshot_id: str, item: Snapsh
     """The full message of a body-in-blob EMAIL row, read from the email container only, within
     MAIL_OPEN_TIMEOUT_S. Anything else is a 502 MAIL_BODY_UNAVAILABLE: the Recovery page shows its
     "Couldn't load" state and never a slim or empty body."""
-    shard, tenant_id, _ = await _load_blob_context(db, snapshot_id, require_azure_shards=False)
+    shard, tenant_id, _ = await _load_blob_context(db, snapshot_id)
     try:
         if shard is None:
             raise MailRawUnavailable(item.id, "unreachable")
@@ -2116,7 +2124,7 @@ async def _load_mail_raw_or_502(db: AsyncSession, snapshot_id: str, item: Snapsh
 # ==================== Content-Type-Specific Endpoints ====================
 
 
-async def _load_blob_context(db: AsyncSession, snapshot_id: str, *, require_azure_shards: bool = True):
+async def _load_blob_context(db: AsyncSession, snapshot_id: str):
     """Load the snapshot + resource + prepared shard/workload hints needed to read blobs
     for every item in this snapshot. Returns (shard, tenant_id, candidates) or (None, None, ()).
 
@@ -2126,12 +2134,12 @@ async def _load_blob_context(db: AsyncSession, snapshot_id: str, *, require_azur
     if not snapshot:
         return None, None, ()
     resource = await db.get(Resource, snapshot.resource_id)
-    if not resource or (require_azure_shards and not azure_storage_manager.shards):
-        return None, str(resource.tenant_id) if resource else None, ()
+    if not resource:
+        return None, None, ()
     resource_type = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
     # Router-aware (SeaweedFS/Wasabi included); it raises only when there is no router and no
-    # Azure shard at all. Body-in-blob mail skips the `.shards` gate (require_azure_shards=False),
-    # which would otherwise refuse every non-Azure deployment; other callers keep it unchanged.
+    # Azure shard at all. Never gate on `azure_storage_manager.shards`: S3/SeaweedFS-only
+    # deployments (TM) have none, and every blob read answered "source: none".
     try:
         shard = azure_storage_manager.get_shard_for_resource(
             str(resource.id), str(resource.tenant_id)
@@ -4705,6 +4713,11 @@ async def list_snapshot_contacts(
     }
 
 
+# Rows whose blob is the item's binary content (the row's raw, if any, is only metadata about it).
+_BINARY_ITEM_TYPES = frozenset({"FILE", "ONEDRIVE_FILE", "SHAREPOINT_FILE", "FILE_VERSION",
+                                "ONENOTE_RESOURCE", "CHAT_HOSTED_CONTENT"})
+
+
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/items/{item_id}/content")
 async def get_item_content(
     snapshot_id: str,
@@ -4729,9 +4742,14 @@ async def get_item_content(
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
 
+    read_sid = snapshot_id
     if not await item_in_snapshot(db, item.id, snapshot_id):
-        raise HTTPException(status_code=404, detail="Item not found")
-    catalogue = await _catalogue_snapshot(db, snapshot_id)
+        if not await item_in_point_union(db, item.id, snapshot_id):
+            raise HTTPException(status_code=404, detail="Item not found")
+        # A row the point's browse shows from another run or the user's other resource: read it with
+        # its own snapshot's context (resource shard / containers; never a chat-catalogue row).
+        read_sid = str(item.snapshot_id)
+    catalogue = await _catalogue_snapshot(db, read_sid)
     if catalogue is not None:
         item = (await materialize_chat_items(db, [item]))[0]
         if item.blob_path:
@@ -4758,15 +4776,27 @@ async def get_item_content(
 
     if data is None and raw_in_blob(item):
         # Same response as a row-held message; a miss is a 502, never the slim row raw.
-        return {"source": "metadata", "content": await _load_mail_raw_or_502(db, snapshot_id, item)}
+        return {"source": "metadata", "content": await _load_mail_raw_or_502(db, read_sid, item)}
 
-    if data is None and item.blob_path and azure_storage_manager.shards:
-        shard, tenant_id, candidates = await _load_blob_context(db, snapshot_id)
+    # Azure keeps its blob-first answer. Without Azure shards (S3/SeaweedFS: TM) a mail/event/contact
+    # row holding its own raw still answers from the row (its content IS that JSON); a file-type row
+    # (its raw is only Graph metadata) or a blob-only row (attachment, archive item) reads through the
+    # router - a file download used to save the metadata JSON, a blob-only row {"source": "none"}.
+    _row_raw = _ed_for_inline.get("raw") or _ed_for_inline.get("structured")
+    _binary = item.item_type in _BINARY_ITEM_TYPES or (item.item_type or "").endswith("_ATTACHMENT")
+    # An enriched archive row carries preview JSON in raw; its download is still the captured item.
+    _archive_download = download and item.item_type == "ARCHIVE_ITEM"
+    if data is None and item.blob_path and (azure_storage_manager.shards or _binary or not _row_raw
+                                            or _archive_download):
+        shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
         try:
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
             source = "blob"
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Blob read failed: {e}")
+        if data is None and _binary and _row_raw:
+            # Never hand back the metadata JSON as the file's bytes.
+            raise HTTPException(status_code=502, detail="Stored file content is unavailable")
     if data is not None:
             import json as _json
             meta = item.extra_data or {}
@@ -4954,9 +4984,13 @@ async def get_item_attachments(
     # for an overlay includes inherited base rows) so callers can't
     # enumerate other snapshots' items by guessing a stray item_id.
     if not await item_in_snapshot(db, parent.id, _requested):
-        raise HTTPException(status_code=404, detail="Item not found")
+        if not await item_in_point_union(db, parent.id, _requested):
+            raise HTTPException(status_code=404, detail="Item not found")
+        # An earlier run's (or the user's other resource's) message the point shows: its attachments
+        # were captured with it, and it is never a chat-catalogue row.
+        _requested = _sid = parent.snapshot_id
 
-    catalogue = await _catalogue_snapshot(db, snapshot_id)
+    catalogue = await _catalogue_snapshot(db, _requested)
     if catalogue is not None:
         if parent.chat_version_id is None:
             raise ChatCatalogueIntegrityError("new-format message has no captured version")

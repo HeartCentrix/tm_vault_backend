@@ -428,7 +428,8 @@ inline void setCebBit(uint8_t* ceb, unsigned iBit) noexcept
 
 } // namespace
 
-TcResult buildFolderHierarchyTc(const HierarchyTcRow* rows, size_t rowCount)
+TcResult buildFolderHierarchyTc(const HierarchyTcRow* rows, size_t rowCount,
+                                Nid rowMatrixSubnode)
 {
     vector<array<uint8_t, kHierarchyRowSize>> rowBuffers(rowCount);
     vector<TcRow>                             tcRows(rowCount);
@@ -520,7 +521,7 @@ TcResult buildFolderHierarchyTc(const HierarchyTcRow* rows, size_t rowCount)
     }
 
     return buildTableContext(kHierarchyCols, 15,
-                             tcRows.data(), rowCount);
+                             tcRows.data(), rowCount, rowMatrixSubnode);
 }
 
 // ----------------------------------------------------------------------------
@@ -861,6 +862,21 @@ constexpr NamedPropEntry kNamedProps[] = {
     { 0x8028u, kLidAbProviderEmailList,          kPsetidAddressWGuid     },
     { 0x8029u, kLidAbProviderArrayType,          kPsetidAddressWGuid     },
     { 0x8085u, kLidEmail1OriginalEntryId,        kPsetidAddressWGuid     },
+    // ---- TM-10: recurrence + exceptions (PSETID_Appointment) ----
+    { 0x8216u, kLidAppointmentRecur,             kPsetidAppointmentWGuid },
+    { 0x8223u, kLidRecurring,                    kPsetidAppointmentWGuid },
+    { 0x8231u, kLidRecurrenceType,               kPsetidAppointmentWGuid },
+    { 0x8235u, kLidClipStart,                    kPsetidAppointmentWGuid },
+    { 0x8236u, kLidClipEnd,                      kPsetidAppointmentWGuid },
+    { 0x8233u, kLidTimeZoneStruct,               kPsetidAppointmentWGuid },
+    { 0x8234u, kLidTimeZoneDescription,          kPsetidAppointmentWGuid },
+    { 0x8260u, kLidTzDefRecur,                   kPsetidAppointmentWGuid },
+    { 0x825Eu, kLidTzDefStartDisplay,            kPsetidAppointmentWGuid },
+    { 0x825Fu, kLidTzDefEndDisplay,              kPsetidAppointmentWGuid },
+    { 0x8228u, kLidExceptionReplaceTime,         kPsetidAppointmentWGuid },
+    { 0x8206u, kLidFExceptionalBody,             kPsetidAppointmentWGuid },
+    // ---- TM-10: contact photo (PSETID_Address) ----
+    { 0x8015u, kLidHasPicture,                   kPsetidAddressWGuid     },
 };
 constexpr size_t kNamedPropsCount =
     sizeof(kNamedProps) / sizeof(kNamedProps[0]);

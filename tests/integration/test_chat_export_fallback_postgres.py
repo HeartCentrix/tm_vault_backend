@@ -254,3 +254,185 @@ async def test_upgrade_tries_chats_an_older_backup_listed_hosted_elsewhere(store
     record = await scope_record(store, upgraded.snapshot_id)
     assert record["export_fallback_chats"] == ["x-tenant"] and record["external_tenant_chats"] == []
     assert len(sweeps) == 1
+
+
+async def test_rejected_export_fallback_is_not_retried_every_turn(store, source_adapter, monkeypatch):
+    """fresh-1 2026-12-05: a refused 26k-message meeting chat went to the export sweep every turn, its
+    publish was rejected every time (FAILED 'chat_export_fallback rejected', evidence = provenance only), so
+    the refused-this-run rule never matched and the backup re-read it for good. Once per snapshot run."""
+    from shared import chat_capture
+    sweeps = blocked_source(source_adapter, [row("removed", "r1", 4)], refused=("removed",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "x-tenant"]
+
+    async def rejecting(*, scope, session_factory, lease, label, provenance, **_):
+        return await chat_capture._reject(scope, session_factory, lease, label, provenance)  # validation disagreed
+    monkeypatch.setattr(chat_capture, "_publish_staged", rejecting)
+    scope = await legacy_scope(store)
+    for _turn in range(3):
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == ["removed"]
+    assert len(sweeps) == 1   # the export was tried once this run, not every turn
+
+
+def graph_requests(source, *, deferrals):
+    """The export's own Graph requests through the real StrictChatGraphSource paging (getAllMessages sweep,
+    hostedContents listing) over a fake HTTP client. ``deferrals``: {path fragment: [seconds, ...]}, each a
+    provider deferral (Microsoft 429 Retry-After / admission wait) raised through provider_request_scope
+    before the request is answered; a listing of the refused chat's hosted contents then answers 403."""
+    import httpx
+    from types import SimpleNamespace
+    from shared.chat_capture_graph import StrictChatGraphSource
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import provider_request_scope
+    export, raised = source.export_messages, []
+
+    class Http:
+        async def get(self, url, *, params=None, **_):
+            for fragment, waits in deferrals.items():
+                if fragment in url and waits:
+                    raised.append((fragment, waits[0]))
+                    async with provider_request_scope():
+                        raise ProviderDeferred(None, waits.pop(0), stage="provider_throttle", status=429)
+            if "hostedContents" in url:
+                return httpx.Response(403, json={"error": {"code": "Forbidden"}})
+            window = params["$filter"]
+            since, until = (datetime.strptime(part.split(" ")[-1], "%Y-%m-%dT%H:%M:%S.000Z").replace(tzinfo=timezone.utc)
+                            for part in window.split(" and "))
+            rows = [row for rows in (await export(since, until, {"x-tenant", "removed"})).values() for row in rows]
+            return httpx.Response(200, json={"value": rows})
+
+    async def http():
+        return Http()
+
+    async def token():
+        return "token"
+
+    async def unpaced(_url):
+        return None
+    source._client = SimpleNamespace(GRAPH_URL="https://graph.microsoft.com/v1.0", _get_shared_http=http)
+    source._context, source._pace = token, unpaced
+    source.export_messages = StrictChatGraphSource.export_messages.__get__(source)
+    source.iter_hosted_contents = StrictChatGraphSource.iter_hosted_contents.__get__(source)
+
+    async def no_delta(*_, **__):
+        raise RuntimeError("no delta sweep in these tests")
+    source.changed_chats_since = source.message_delta = no_delta
+    return raised
+
+
+async def interrupted_attempts(store, snapshot_id):
+    async with store.factory() as session:
+        return list((await session.scalars(select(models.ChatCaptureAttempt.chat_id).where(
+            models.ChatCaptureAttempt.snapshot_id == snapshot_id,
+            models.ChatCaptureAttempt.failure_reason == "chat_export_fallback interrupted"))).all())
+
+
+async def test_export_fallback_waits_out_handed_back_requests_and_finishes_in_the_same_turn(store, source_adapter):
+    """fresh-1 2026-12-05/06: a 26k-row refused chat's export capture was cut short by every rate wait that handed
+    the turn back, dropped its staged rows and restarted at page 1 next turn, three times, then stayed PARTIAL.
+    Once started it now waits each deferral out in place (the sweep's and the capture's own requests) and finishes."""
+    url = "https://graph.microsoft.com/v1.0/chats/x-tenant/messages/x1/hostedContents/hc-1/$value"
+    blocked_source(source_adapter, [row("x-tenant", "x1", 1, body=f'<img src="{url}">'), row("x-tenant", "x2", 2)],
+                   refused=("x-tenant",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "removed"]
+    raised = graph_requests(source_adapter.source, deferrals={"getAllMessages": [0.05], "hostedContents": [0.05] * 4})
+    scope = await legacy_scope(store)
+    result = await source_adapter.run(scope)
+    assert result["outcome"] == "complete"
+    assert [fragment for fragment, _ in raised] == ["getAllMessages"] + ["hostedContents"] * 4
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["export_fallback_chats"] == ["x-tenant"] and record["incomplete_chats"] == []
+    assert await chat_items(store, scope.snapshot_id, "x-tenant") == {"x1", "x2", "hc-1"}   # hc-1: recorded unavailable
+    assert record["source_unavailable_items"] == 1
+    assert await interrupted_attempts(store, scope.snapshot_id) == []   # nothing staged was dropped
+
+
+async def test_export_fallback_keeps_its_capture_lease_while_it_waits(store, source_adapter, monkeypatch):
+    """Waiting a deferral out in place outlasts no lease: the capture lease keeps being renewed meanwhile."""
+    from shared import chat_capture
+    url = "https://graph.microsoft.com/v1.0/chats/x-tenant/messages/x1/hostedContents/hc-1/$value"
+    blocked_source(source_adapter, [row("x-tenant", "x1", 1, body=f'<img src="{url}">')], refused=("x-tenant",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "removed"]
+    graph_requests(source_adapter.source, deferrals={"hostedContents": [0.4]})
+    monkeypatch.setattr(chat_capture._CaptureLeaseKeeper, "interval", 0.05)
+    renew, renewals = chat_capture.catalogue.renew_capture, []
+
+    async def counted(session, **kwargs):
+        renewals.append(1)
+        return await renew(session, **kwargs)
+    monkeypatch.setattr(chat_capture.catalogue, "renew_capture", counted)
+    scope = await legacy_scope(store)
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    assert len(renewals) >= 4
+
+
+async def test_export_fallback_cut_short_by_a_handed_back_turn_is_retried_next_turn(store, source_adapter, monkeypatch):
+    """fresh-1 2026-12-05: a turn hand-back that reaches the export capture (its in-place waits outlasted
+    GRAPH_MAX_CUMULATIVE_WAIT_SECONDS) was recorded as 'chat_export_fallback rejected', so the once-per-run rule
+    never retried it and the chat stayed PARTIAL every run. It is 'interrupted': the next turn retries it."""
+    from shared import chat_capture
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import ProviderTurnDeferred
+    sweeps = blocked_source(source_adapter, [row("removed", "r1", 4)], refused=("removed",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "x-tenant"]
+    publish, calls = chat_capture._publish_staged, []
+
+    async def handed_back_once(**kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ProviderTurnDeferred(ProviderDeferred(None, 1))
+        return await publish(**kwargs)
+    monkeypatch.setattr(chat_capture, "_publish_staged", handed_back_once)
+    scope = await legacy_scope(store)
+    with pytest.raises(ProviderTurnDeferred):
+        await source_adapter.run(scope)
+    assert await interrupted_attempts(store, scope.snapshot_id) == ["removed"]
+    result = await source_adapter.run(scope)
+    assert result["outcome"] == "complete"
+    assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == []
+    assert len(sweeps) == 2
+
+
+async def test_export_fallback_interrupted_every_turn_stops_after_three_tries(store, source_adapter, monkeypatch):
+    """A chat whose export capture is really interrupted every turn (shutdown, deploy, crash loop) must not restart
+    from page 1 for good: three interrupted tries in one run, then it waits for the next backup."""
+    import asyncio
+    from shared import chat_capture
+    sweeps = blocked_source(source_adapter, [row("removed", "r1", 4)], refused=("removed",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "x-tenant"]
+
+    async def shut_down(**_):
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(chat_capture, "_publish_staged", shut_down)
+    scope = await legacy_scope(store)
+    for _turn in range(3):
+        with pytest.raises(asyncio.CancelledError):
+            await source_adapter.run(scope)
+    assert await interrupted_attempts(store, scope.snapshot_id) == ["removed"] * 3
+    for _turn in range(2):
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == ["removed"]
+    assert len(sweeps) == 3
+
+
+async def test_export_fallback_cut_short_three_times_on_a_chat_hosted_elsewhere_is_named_incomplete(
+        store, source_adapter, monkeypatch):
+    """fresh-1 2026-12-06: the 26k-row meeting chat is hosted in another tenant; after three interrupted export
+    tries the snapshot listed it as hosted elsewhere and reported complete. Microsoft let us read it (the export
+    ran), so it is ours to finish: named incomplete, snapshot PARTIAL, read again next backup."""
+    import asyncio
+    from shared import chat_capture
+    blocked_source(source_adapter, [row("x-tenant", "x1", 4)], refused=("x-tenant",))
+    source_adapter.source.chats = [chat for chat in source_adapter.source.chats if chat["id"] != "removed"]
+
+    async def shut_down(**_):
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(chat_capture, "_publish_staged", shut_down)
+    scope = await legacy_scope(store)
+    for _turn in range(3):
+        with pytest.raises(asyncio.CancelledError):
+            await source_adapter.run(scope)
+    assert (await source_adapter.run(scope))["outcome"] == "partial"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["incomplete_chats"] == ["x-tenant"]
+    assert "x-tenant" not in (record.get("external_tenant_chats") or [])

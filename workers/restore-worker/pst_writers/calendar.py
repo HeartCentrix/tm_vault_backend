@@ -5,8 +5,13 @@ Like :mod:`contact`, this is a thin pass-through: pstwriter parses the
 full Microsoft Graph event resource (see
 ``vendor/pstwriter/src/graph_event.cpp``).
 
-Series children (``seriesMasterId`` non-null) are still skipped — the
-master carries the recurrence rule and pstwriter expands it on read.
+Recurring series: the master carries the recurrence rule and pstwriter
+writes it as one recurring appointment (PidLidAppointmentRecur). Series
+children (``seriesMasterId`` set) are folded into their master instead of
+being written: modified occurrences (``type == "exception"``) ride along as
+``_exceptions`` (exception attachments), plain occurrences only as their
+original start in ``_occurrences`` (pattern dates missing from both are the
+cancelled ones). Children whose master is not in the group stay skipped.
 """
 from __future__ import annotations
 
@@ -33,6 +38,23 @@ class CalendarPstWriter(PstWriterBase):
     # subnode-promoted body or attachment is added.
     # _PER_ITEM_BASE_BLOCKS inherited from PstWriterBase (2).
     standard_folder_type = "Calendar"   # informational; matches old API
+
+    async def write(self, group, *args, **kwargs):
+        self._children = self._index_series_children(group.items)
+        return await super().write(group, *args, **kwargs)
+
+    @staticmethod
+    def _index_series_children(items) -> dict:
+        """Series children (raw) by master id, so each master collects its own.
+        ponytail: a group flushed in parts can split a master from its
+        children; those children then stay out like orphans."""
+        children: dict = {}
+        for item in items:
+            extra = getattr(item, "extra_data", None) or {}
+            raw = extra.get("raw") if isinstance(extra, dict) else None
+            if isinstance(raw, dict) and raw.get("seriesMasterId"):
+                children.setdefault(raw["seriesMasterId"], []).append(raw)
+        return children
 
     async def _collect_graph_item(self, item, shard, source_container: str) -> Optional[dict]:
         extra = getattr(item, "extra_data", None) or {}
@@ -74,5 +96,12 @@ class CalendarPstWriter(PstWriterBase):
         if item_folder_path:
             raw = dict(raw)
             raw["_folderPath"] = str(item_folder_path)
+
+        children = getattr(self, "_children", {}).get(raw.get("id")) if raw.get("recurrence") else None
+        if children:
+            raw = dict(raw)
+            raw["_exceptions"] = [c for c in children if c.get("type") == "exception"]
+            raw["_occurrences"] = [c.get("originalStart") or c.get("start") for c in children
+                                   if c.get("type") != "exception" and (c.get("originalStart") or c.get("start"))]
 
         return raw

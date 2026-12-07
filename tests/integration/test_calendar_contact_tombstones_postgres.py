@@ -170,3 +170,56 @@ async def _boom(url, params=None):
     raise httpx.HTTPStatusError("503", request=httpx.Request("GET", url),
                                 response=httpx.Response(503, request=httpx.Request("GET", url)))
     yield {}
+
+
+async def test_a_stored_series_master_without_cancellations_is_not_reported_unchanged(db, monkeypatch):
+    """Masters stored before cancellation capture (TM 94a3b99/5b00dad), or whose lookup failed, have no
+    cancelledOccurrences key: report no changeKey for them so the sweep keeps the row and looks them up once."""
+    bw = _load("caltomb_bw", "workers/backup-worker/main.py")
+    monkeypatch.setattr(bw, "async_session_factory", db.factory)
+    rid = await db.resource(models.ResourceType.USER_CALENDAR)
+    old, _ = await db.snapshot(rid, OK, item_count=1)
+    for ext, raw in (("legacy", {"type": "seriesMaster"}),
+                     ("captured", {"type": "seriesMaster", "cancelledOccurrences": []}),
+                     ("solo", {"type": "singleInstance"})):
+        await db.item(old, ext, "CALENDAR_EVENT", folder="Calendar/Calendar", metadata=_ev(ext, changeKey="v1", **raw))
+    cur, _ = await db.snapshot(rid)
+    assert await bw._stored_calendar_change_keys(rid, cur, ["legacy", "captured", "solo"]) == \
+        {"captured": "v1", "solo": "v1"}
+
+
+async def test_a_complete_full_contacts_walk_tombstones_contacts_it_no_longer_sees(db, monkeypatch):
+    """A full Contacts walk restarts delta from scratch, so a contact deleted since the last run never comes back
+    as @removed. Contacts the newest earlier restore point shows live but the walk did not return get is_deleted
+    rows (keeping their folder), so Recovery and restore hide them from this restore point on."""
+    api, worker = _readers(monkeypatch, db)
+    bw = _load("caltomb_bw", "workers/backup-worker/main.py")
+    monkeypatch.setattr(bw, "async_session_factory", db.factory)
+    rid = await db.resource(models.ResourceType.USER_CONTACTS)
+    old, _ = await db.snapshot(rid, OK, item_count=1)
+    for ext, folder in (("live", "Contacts"), ("gone", "Friends"), ("was-deleted", "Contacts"),
+                        ("binned", "Deleted Items"), ("purged", "Recoverable Items")):
+        await db.item(old, ext, "USER_CONTACT", folder=folder, metadata={"raw": {"id": ext, "displayName": ext}})
+    mid, _ = await db.snapshot(rid, OK, item_count=1)
+    await _tomb(db, mid, "was-deleted", "USER_CONTACT")
+    failed, _ = await db.snapshot(rid, models.SnapshotStatus.FAILED, item_count=1)
+    await db.item(failed, "never-kept", "USER_CONTACT", folder="Contacts", metadata={"raw": {"id": "never-kept"}})
+    cur, _ = await db.snapshot(rid)
+    async with db.factory() as session:
+        snapshot = await session.get(models.Snapshot, cur)
+
+    tombs = await bw._unseen_contact_tombstones(snapshot, {"live"})
+    assert [(t[0], t[2], t[4]) for t in tombs] == [("USER_CONTACT", "gone", "Friends")]
+    assert all(bw._records_deletion(t[0], t[3]) for t in tombs)
+    for item_type, name, ext, extra, folder in tombs:     # what the persist step writes for each row
+        await db.item(cur, ext, item_type, folder=folder, size=0, name=name, metadata=extra)
+        async with db.factory.begin() as session:
+            await session.execute(text("UPDATE snapshot_items SET is_deleted = true WHERE snapshot_id = :s "
+                                       "AND external_id = :e"), {"s": cur, "e": ext})
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET status = 'COMPLETED' WHERE id = :s"), {"s": cur})
+    assert await _restored(db, worker, cur) == ["binned", "live", "purged"]
+    assert await _restored(db, worker, old) == ["binned", "gone", "live", "purged", "was-deleted"]
+
+    monkeypatch.setenv("CONTACTS_RECORD_DELETIONS", "false")    # legacy switch: no tombstones at all
+    assert await bw._unseen_contact_tombstones(snapshot, {"live"}) == []

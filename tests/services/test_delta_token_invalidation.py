@@ -119,6 +119,9 @@ def _cursor_laden_resource():
             "drive_delta_tokens_by_site": {"s1": "tokC"},
             "chat_delta_tokens": {"c1": "tokD"},
             "calendar_delta_tokens": {"cal1": "tokE"},
+            "contacts_deltas": {"f1": "contactA", "f2": "contactB"},
+            "contacts_deltas_pending": {"f1": "pendingA", "f2": "pendingB"},
+            "contacts_deltas_pending_snapshot": "owning-contacts-snapshot",
             "mail_folder_fingerprints": {"f1": {"n": 1}},
             "onedrive_delta_link": "https://graph/delta?token=corrupt",
         }
@@ -147,6 +150,9 @@ def test_resource_wide_invalidation_clears_worker_cursors():
     # Every worker cursor key stripped; non-cursor metadata survives.
     for key in _mod.WORKER_CURSOR_KEYS:
         assert key not in resource.extra_data, key
+    assert "contacts_deltas" not in resource.extra_data
+    assert "contacts_deltas_pending" not in resource.extra_data
+    assert "contacts_deltas_pending_snapshot" not in resource.extra_data
     assert resource.extra_data["user_id"] == "u-keep-me"
     assert resp["cleared"]["resource_cursor_keys"] >= 6
 
@@ -192,6 +198,9 @@ def test_folder_scoped_invalidation_pops_only_that_folder():
     # Only f1 dropped from the per-folder maps; f2's cursor is intact.
     assert "f1" not in resource.extra_data["mail_delta_tokens_by_folder"]
     assert resource.extra_data["mail_delta_tokens_by_folder"]["f2"] == "tokB"
+    assert resource.extra_data["contacts_deltas"] == {"f2": "contactB"}
+    assert resource.extra_data["contacts_deltas_pending"] == {"f2": "pendingB"}
+    assert resource.extra_data["contacts_deltas_pending_snapshot"] == "owning-contacts-snapshot"
     # Generic/resource-level cursors untouched on a folder-scoped call.
     assert resource.extra_data["delta_token"] == "corrupt-generic"
 
@@ -208,3 +217,19 @@ def test_folder_scoped_invalidation_pops_only_that_folder():
     # Latest-snapshot cursor still cleared.
     assert snapshot.delta_token is None
     assert resp["cleared"]["snapshot_rows"] == 1
+
+
+def test_channel_scoped_invalidation_pops_that_channels_cursors():
+    """A folder_id naming a Teams channel drops its delta link and watermark, so its next run
+    re-lists the channel's whole history; other channels keep theirs."""
+    rid = str(uuid.uuid4())
+    resource = SimpleNamespace(extra_data={
+        "channel_delta_tokens": {"ch1": "dl1", "ch2": "dl2"},
+        "channel_modified_since": {"ch1": "2026-12-07T00:00:00Z", "ch2": "2026-12-07T00:00:00Z"}})
+    session = FakeSession(resource=resource, latest_snapshot=SimpleNamespace(delta_token=None))
+    _mod.async_session_factory = lambda: session
+    _mod.redis_client = FakeRedis()
+    asyncio.run(_mod.invalidate_delta_token(rid, _fake_request(), folder_id="ch1",
+                                            confirm="force-full-sync", x_internal_api_key="k"))
+    assert resource.extra_data["channel_delta_tokens"] == {"ch2": "dl2"}
+    assert set(resource.extra_data["channel_modified_since"]) == {"ch2"}

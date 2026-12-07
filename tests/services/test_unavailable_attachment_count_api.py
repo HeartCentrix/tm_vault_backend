@@ -36,7 +36,8 @@ def test_activity_row_carries_the_count():
 def test_generic_job_response_carries_the_count():
     from shared.schemas import JobResponse
     build = _helper("services/job-service/main.py", "_build_job_response", JobResponse=JobResponse,
-                    Optional=__import__("typing").Optional, Dict=dict, _project_job_progress=lambda job, roll: 100)
+                    Optional=__import__("typing").Optional, Dict=dict, _project_job_progress=lambda job, roll: 100,
+                    job_outcome=lambda job: None)
     assert build(_job({"unavailable_attachment_count": 2}), None).unavailableAttachmentCount == 2
     assert build(_job(None), None).unavailableAttachmentCount == 0
 

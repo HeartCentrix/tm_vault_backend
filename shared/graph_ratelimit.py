@@ -275,9 +275,12 @@ class AsyncTokenBucket:
                         self._turn = (turn + 1) % len(self._turns)
                         return
                     wait = max((cost - self._tokens) / self._rate, 0.01)
+                    # In-task timeout, not wait_for: on 3.11 wait_for runs cond.wait() as its own task and
+                    # can swallow a cancel, wedging the lock (fresh-1 2026-12-05: a mail turn hung 2 h).
                     try:
-                        await asyncio.wait_for(self._cond.wait(), timeout=wait)
-                    except asyncio.TimeoutError:
+                        async with asyncio.timeout(wait):
+                            await self._cond.wait()
+                    except TimeoutError:
                         pass
             finally:
                 queue.remove(ticket)

@@ -353,3 +353,108 @@ def test_pending_rows_stmt_compiles_distinct_on_external_id():
 # ── tiny async helper (avoid importing asyncio just for a coroutine) ──────
 async def _async_return(v):
     return v
+
+
+# ── enrich_selected: EXPORT enriches its own selection (TM runs no enrichment-worker) ──
+class _KeyedSession:
+    """get() keyed by (model name, id): snapshot → resource lookups + the write/read-back rows."""
+    def __init__(self, store):
+        self.store = store
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    def expunge_all(self):
+        pass
+
+    async def get(self, model, key):
+        return self.store.get((model.__name__, key))
+
+    def add(self, obj):
+        self.store.setdefault("added", []).append(obj)
+
+    async def execute(self, stmt):
+        return None
+
+    async def commit(self):
+        pass
+
+
+def _archive_row(**kw):
+    import uuid as _uuid
+    from shared.models import SnapshotItem
+    return SnapshotItem(id=_uuid.uuid4(), tenant_id=_uuid.uuid4(), name=kw.pop("name", "Email"), **kw)
+
+
+@pytest.mark.asyncio
+async def test_enrich_selected_stages_only_the_selected_unenriched_rows_and_updates_them_in_place():
+    """No enrichment-worker → export must enrich its own selection: exactly the un-enriched
+    ARCHIVE_ITEM rows it was handed (a reuse row whose blob sits under a PRIOR snapshot
+    included), staged by reading each row's own blob_path, and the export's in-memory rows
+    then carry the Graph JSON so the enriched mail path converts them."""
+    import uuid as _uuid
+    sid, prior_sid, rid = _uuid.uuid4(), _uuid.uuid4(), _uuid.uuid4()
+    pending = _archive_row(snapshot_id=sid, item_type="ARCHIVE_ITEM", external_id="A",
+                           blob_path=f"t/{rid}/{prior_sid}/A", extra_data={"kind": "Email"})
+    done = _archive_row(snapshot_id=sid, item_type="ARCHIVE_ITEM", external_id="B",
+                        blob_path="t/r/s/B", extra_data={"raw": {"subject": "old"}})
+    mail = _archive_row(snapshot_id=sid, item_type="EMAIL", external_id="C", extra_data={})
+    db_copy = _archive_row(snapshot_id=sid, item_type="ARCHIVE_ITEM", external_id="A", extra_data={})
+    db_copy.id = pending.id
+    resource = _Resource(rid, {"user_id": "u", "primary_mailbox_id": "p"})
+    from types import SimpleNamespace
+    store = {("Snapshot", sid): SimpleNamespace(resource_id=rid), ("Resource", rid): resource,
+             ("SnapshotItem", pending.id): db_copy}
+    downloads, staged, gcs = [], [], []
+
+    async def _download(item):
+        downloads.append(item.blob_path)
+        return b"opaque-mapi"
+
+    class _Stager:
+        def __init__(self, download_blob):
+            self.download_blob = download_blob
+
+        async def stage_and_map(self, items):
+            for it in items:
+                staged.append(it.external_id)
+                assert await self.download_blob(it) == b"opaque-mapi"
+                yield it, {"id": "scratch", "subject": "Board pack"}
+
+    async def _gc_for(res):
+        gcs.append(res.id)
+        return object()
+
+    n = await eng.enrich_selected(
+        [pending, done, mail], session_factory=lambda: _KeyedSession(store),
+        graph_client_for=_gc_for, download_blob=_download,
+        _stager_factory=lambda **kw: _Stager(kw["download_blob"]),
+    )
+    assert n == 1
+    assert staged == ["A"] and gcs == [rid]
+    assert downloads == [f"t/{rid}/{prior_sid}/A"]
+    assert pending.extra_data["raw"]["subject"] == "Board pack"
+    assert pending.name == "Board pack"
+    assert done.extra_data["raw"] == {"subject": "old"}
+
+
+@pytest.mark.asyncio
+async def test_enrich_selected_never_raises_when_a_resource_cannot_be_staged():
+    import uuid as _uuid
+    sid, rid = _uuid.uuid4(), _uuid.uuid4()
+    row = _archive_row(snapshot_id=sid, item_type="ARCHIVE_ITEM", external_id="A",
+                       blob_path="t/r/s/A", extra_data={})
+    from types import SimpleNamespace
+    store = {("Snapshot", sid): SimpleNamespace(resource_id=rid),
+             ("Resource", rid): _Resource(rid, {"user_id": "u", "primary_mailbox_id": "p"})}
+
+    async def _gc_for(res):
+        raise RuntimeError("graph down")
+
+    n = await eng.enrich_selected([row], session_factory=lambda: _KeyedSession(store),
+                                  graph_client_for=_gc_for, download_blob=None)
+    assert n == 0
+    assert "raw" not in row.extra_data

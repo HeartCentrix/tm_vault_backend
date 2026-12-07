@@ -109,6 +109,11 @@ def test_user_mail_baseline_timestamp_recognised():
     assert has_cursor({"mail_folder_baseline_at": "2026-05-15T00:00:00"}) is True
 
 
+def test_contacts_delta_map_signals_an_incremental_backup():
+    assert has_cursor({"contacts_deltas": {"__root__": "saved-cursor"}}) is True
+    assert has_cursor({"contacts_deltas_pending": {"__root__": "uncommitted-cursor"}}) is False
+
+
 def test_user_chats_per_chat_map_recognised():
     assert has_cursor({"chat_delta_tokens": {"chat-1": "tok"}}) is True
 
@@ -174,3 +179,20 @@ def test_all_recognised_keys_are_in_constant():
         "calendar_subcalendar_fetched_at",
     }
     assert expected.issubset(set(KEYS))
+
+
+def test_team_channel_cursors_recognised():
+    """TEAMS_CHANNEL / M365_GROUP channels: per-channel delta links and the
+    modified-since watermarks that drive their incrementals."""
+    assert has_cursor({"channel_delta_tokens": {"ch-1": "deltaLink"}}) is True
+    assert has_cursor({"channel_modified_since": {"ch-1": "2026-12-07T00:00:00Z"}}) is True
+
+
+def test_keys_match_the_delta_token_invalidation_list():
+    """services/delta-token clears WORKER_CURSOR_KEYS on a force-full-sync; a cursor missing
+    there keeps the next "full" backup incremental on the token being invalidated."""
+    import ast as _ast
+    src = (_BW_MAIN.parents[2] / "services" / "delta-token" / "main.py").read_text()
+    node = next(n for n in _ast.walk(_ast.parse(src)) if isinstance(n, _ast.AnnAssign)
+                and getattr(n.target, "id", None) == "WORKER_CURSOR_KEYS")
+    assert set(_ast.literal_eval(node.value)) == set(KEYS)

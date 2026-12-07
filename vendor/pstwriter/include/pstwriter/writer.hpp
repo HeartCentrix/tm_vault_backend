@@ -108,8 +108,9 @@ WriteResult writeXBlockPst(const string&  path,
 //   * Block BIDs are unique and well-formed (data BIDs for data blocks,
 //     internal BIDs for XBLOCK/SLBLOCK/etc.).
 //
-// Returns failure if NBT or BBT count exceeds the M5 single-intermediate
-// cap (300 nodes / 400 blocks).
+// NBT and BBT are multi-level B-trees, so there is no node/block cap.
+// `blocks` is consumed: wSig is patched in place and each buffer is
+// released once written (keeps peak memory near one copy of the data).
 // ============================================================================
 struct M5DataBlockSpec {
     Bid             bid;
@@ -124,8 +125,8 @@ struct M5Node {
     Nid nidParent {};
 };
 
-WriteResult writeM5Pst(const string&                  path,
-                       const vector<M5DataBlockSpec>& blocks,
-                       const vector<M5Node>&          nodes) noexcept;
+WriteResult writeM5Pst(const string&            path,
+                       vector<M5DataBlockSpec>& blocks,
+                       const vector<M5Node>&    nodes) noexcept;
 
 } // namespace pstwriter

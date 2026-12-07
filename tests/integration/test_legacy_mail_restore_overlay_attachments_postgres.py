@@ -41,5 +41,5 @@ async def test_legacy_mail_restore_finds_base_attachments_of_an_overlay_owned_me
     async with db.factory() as session:
         item = (await session.execute(select(models.SnapshotItem).where(
             models.SnapshotItem.snapshot_id == overlay))).scalar_one()
-        await worker._restore_email_to_mailbox(Graph(), SimpleNamespace(external_id="u"), item, session)
+        await worker._restore_email_to_mailbox(Graph(), SimpleNamespace(external_id="u", type=SimpleNamespace(value="MAILBOX")), item, session)
     assert posted == ["a.txt"]

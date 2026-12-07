@@ -408,11 +408,19 @@ async def resolve(sess, *, resource_id, snapshot_ids, thread_path: str | None,
             ctype = ed.get("content_type") or "application/octet-stream"
             ext = mimetypes.guess_extension(ctype) or ".bin"
             hc_id = h.external_id.split(":", 1)[1] if ":" in h.external_id else h.external_id
-            hosted_map.setdefault(h.parent_external_id, []).append({
+            descriptor = {
                 "hc_id": hc_id,
                 "blob_path": h.blob_path,
                 "ext": ext,
                 "content_type": ctype,
-            })
+            }
+            if ed.get("container") and getattr(h, "backend_id", None):
+                # Channel inline images record where the backup stored them (teams container,
+                # the resource's shard): read them through that route.
+                descriptor.update(catalogue=True, backend_id=str(h.backend_id), container=ed["container"],
+                    sha256=ed.get("sha256"), size=h.content_size or 0, inline_b64=None,
+                    tenant_id=str(h.tenant_id) if h.tenant_id else None,
+                    source_resource_id=ed.get("source_resource_id"))
+            hosted_map.setdefault(h.parent_external_id, []).append(descriptor)
     return ResolvedScope(layout=layout, thread_path=effective, messages=msgs,
                          attachment_map=att_map, hosted_map=hosted_map)

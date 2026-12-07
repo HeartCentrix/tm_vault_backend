@@ -363,6 +363,9 @@ async def job(request: Request):
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/emails")
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/messages")
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/calendar")
+@app.get("/api/v1/resources/snapshots/{snapshot_id}/archive")
+# Download dialog: USER_CONTACT folder choices.
+@app.get("/api/v1/resources/snapshots/{snapshot_id}/contact-folders")
 # Power BI / generic "all items" listing — consumed by the Recovery page's
 # Files view for resource kinds outside the five fixed tabs.
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/files")

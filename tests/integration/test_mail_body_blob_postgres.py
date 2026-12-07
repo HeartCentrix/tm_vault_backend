@@ -440,7 +440,7 @@ async def _exports(vault, sid):
         async def patch_original_timestamps(self, user, mid, **kw):
             sent.append(json.dumps(kw))
 
-    target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant)
+    target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant, type=SimpleNamespace(value="MAILBOX"))
     engine = mail_restore.MailRestoreEngine(Graph(), target, mail_restore.MODE_SEPARATE, separate_folder_root="/R")
     for e in order:
         outcome = await engine.restore_one_message(rows[e], folder_id="f1", sieve={}, attachments=[])
@@ -486,7 +486,7 @@ async def test_restore_and_export_fail_the_item_when_the_body_is_gone(vault, mon
             posted.append(a)
             return "new-id"
 
-    target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant)
+    target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant, type=SimpleNamespace(value="MAILBOX"))
     engine = mail_restore.MailRestoreEngine(Graph(), target, mail_restore.MODE_SEPARATE, separate_folder_root="/R")
     outcome = await engine.restore_one_message(gone, folder_id="f1", sieve={}, attachments=[])
     assert (outcome.outcome, outcome.reason) == ("failed", "body_unavailable")
@@ -616,7 +616,7 @@ async def test_restore_to_mailbox_reads_from_the_items_own_backend(vault, monkey
         async def patch_original_timestamps(self, *a, **k):
             pass
 
-    target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant)
+    target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant, type=SimpleNamespace(value="MAILBOX"))
     engine = mail_restore.MailRestoreEngine(Graph(), target, mail_restore.MODE_SEPARATE, separate_folder_root="/R")
     outcome = await engine.restore_one_message(rows["AAMk-1"], folder_id="f1", sieve={}, attachments=[])
     assert outcome.outcome == "created"

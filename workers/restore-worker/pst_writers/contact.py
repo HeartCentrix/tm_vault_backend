@@ -4,10 +4,13 @@ pstwriter ``pst_convert contacts``.
 The backup pipeline already stores the full Microsoft Graph contact
 resource in ``SnapshotItem.extra_data["raw"]``; pstwriter parses that
 shape natively (see ``vendor/pstwriter/src/graph_contact.cpp``). This
-writer is a thin pass-through — no field mapping, no MAPI wrangling.
+writer is a thin pass-through — no field mapping, no MAPI wrangling —
+except the contact photo: backup keeps it as a blob (``extra_data["photo"]``),
+injected here as ``_photo`` for pstwriter's photo attachment.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import sys
@@ -39,4 +42,10 @@ class ContactPstWriter(PstWriterBase):
                 getattr(item, "external_id", "?"),
             )
             return None
+        if isinstance(extra.get("photo"), dict):
+            import contact_restore  # restore-worker module; lazy (httpx import chain)
+            photo = await contact_restore.load_contact_photo(item)
+            if photo:  # unreadable blob: the contact still exports, without photo
+                raw = {**raw, "_photo": {"contentBytes": base64.b64encode(photo[0]).decode("ascii"),
+                                         "contentType": photo[1]}}
         return raw

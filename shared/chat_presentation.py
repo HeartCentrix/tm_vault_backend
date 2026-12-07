@@ -71,8 +71,9 @@ def message_chat_id(item=SnapshotItem):
     # A reply's parent can be another message; only top-level pointers use
     # their parent as chat identity. Explicit provenance wins for replies.
     parent = case((item.item_type.in_(MESSAGE_TYPES[:2]), func.nullif(item.parent_external_id, "")))
+    channel = func.nullif(item.extra_data["channelId"].as_string(), "")   # channel messages
     return case((snake.is_not(None) & camel.is_not(None) & (snake != camel), None),
-        else_=func.coalesce(snake, camel, parent))
+        else_=func.coalesce(snake, camel, channel, parent))
 
 
 def _ids(values):
@@ -155,7 +156,8 @@ def item_chat_id(item):
     snake, camel = metadata.get('chat_id'), metadata.get('chatId')
     if snake and camel and snake != camel:
         raise ChatSelectionError('CHAT_IDENTITY_UNAVAILABLE')
-    identity = snake or camel
+    # Channel messages carry their channel (thread) id as channelId.
+    identity = snake or camel or metadata.get('channelId')
     if not identity and item.item_type in MESSAGE_TYPES[:2]:
         identity = item.parent_external_id
     if not isinstance(identity, str) or not identity:

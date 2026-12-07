@@ -912,4 +912,15 @@ def test_sharepoint_list_producer_reads_only_rows_changed_since_a_modified_only_
     assert "sp_list_changed_since(_sig, prior_lists.get(lst_id)" in flat
     read = flat.index("modified_since=_since")
     copy = flat.index("skip_external_ids=_changed_ids", read)
-    assert copy < flat.index("iter_sharepoint_list_items_via_rest( sp_hostname, sp_site_web_url, lst_id, )", copy)
+    assert copy < flat.index("iter_sharepoint_list_items_via_rest( sp_hostname, sp_site_web_url, lst_id, person_fields=_people, )", copy)
+
+
+def test_sharepoint_list_producer_reads_person_columns_once_per_list_and_expands_them_on_the_rows():
+    """Restore to another site needs each person's login: one fields request per list read (after the
+    carry-forward, so an unchanged list costs nothing), never per row; both row reads expand them."""
+    flat = re.sub(r"\s+", " ", _SRC)
+    assert flat.count("get_sharepoint_person_fields(") == 1
+    start = flat.index("previous_rows = await self._previous_sp_rest_rows(snapshot, site_id)")
+    people = flat.index("_people = await graph_client.get_sharepoint_person_fields(sp_hostname, sp_site_web_url, lst_id)", start)
+    assert flat.index("overlay=sp_overlay)", start) < people < flat.index("iter_sharepoint_list_items_via_rest(", start)
+    assert "lst_id, modified_since=_since, person_fields=_people, )" in flat

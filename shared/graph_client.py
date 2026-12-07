@@ -1,16 +1,18 @@
 """Microsoft Graph API client for resource discovery"""
 import asyncio
+import json
 import logging
 import os
 import httpx
 from contextlib import contextmanager, asynccontextmanager
 from contextvars import ContextVar
 from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, List, Optional, Dict, Any, Set, Tuple, Union
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import time
 import weakref
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+from uuid import UUID
 
 # SSRF guard (Check-17): every credential-attaching helper below re-issues
 # URLs that can originate from Graph response bodies (@odata.context,
@@ -182,6 +184,11 @@ def _sharepoint_budget():
     return ProviderReadBudget(max_attempts=8, max_wait=900.0, max_elapsed=1800.0, max_throttle_attempts=64)
 
 
+def _sharepoint_quick_budget():
+    """Optional extras (person logins): one quick retry, then the caller goes on without them."""
+    return ProviderReadBudget(max_attempts=2, max_wait=10.0, max_elapsed=60.0)
+
+
 # SharePoint throttles an app across the whole tenant: one throttle per (app, host) per process.
 _SHAREPOINT_THROTTLES: Dict[Tuple[str, str], HostThrottle] = {}
 # Microsoft "Avoid getting throttled or blocked in SharePoint Online": decorated traffic is
@@ -213,6 +220,42 @@ class _SharedPause:
     async def put(self, deadline: float) -> None:
         ttl_ms = max(1000, int((deadline - time.time()) * 1000))
         await (await self._client()).set(self.key, repr(deadline), px=ttl_ms)
+
+
+class _FreshPoolOnBrokenConnection(httpx.AsyncBaseTransport):
+    """A request that fails with LocalProtocolError hit a pooled connection already dead (HTTP/2 state
+    CLOSED); every retry would reuse it. The next request gets a new pool; the old one closes once its
+    in-flight streams had time to finish. fresh-1 2026-12-06: 3 workers failed every request for 25+ min."""
+
+    def __init__(self, factory, close_after_s=600.0):
+        self._factory, self._close_after_s = factory, close_after_s
+        self._inner, self._closing = factory(), set()
+
+    async def handle_async_request(self, request):
+        inner = self._inner
+        try:
+            return await inner.handle_async_request(request)
+        except httpx.LocalProtocolError:
+            if self._inner is inner:
+                self._inner = self._factory()
+                task = asyncio.get_running_loop().create_task(self._close_later(inner))
+                self._closing.add(task)
+                task.add_done_callback(self._closing.discard)
+            raise
+
+    async def _close_later(self, inner):
+        await asyncio.sleep(self._close_after_s)
+        await inner.aclose()
+
+    async def aclose(self):
+        await self._inner.aclose()
+
+_MIME_BULK_ATTEMPTS = 2
+# Attachment listings carry metadata only; each file's bytes come from its own $value. Inline
+# base64 made one 25 MB attachment's $batch listing fail for minutes (first real tenant 2026-12-06).
+# contentId needs the type cast (plain contentId 400s on microsoft.graph.attachment, probed live).
+ATTACHMENT_METADATA_SELECT = "id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId"
+
 
 class GraphClient:
     """Client for Microsoft Graph API calls with multi-app support"""
@@ -328,18 +371,19 @@ class GraphClient:
             # concurrency after the throughput overhaul (folder
             # parallelism + multi-app concurrent MIME fetch). No prior
             # commit documented a smaller value being load-bearing.
+            limits = httpx.Limits(
+                max_connections=200,
+                max_keepalive_connections=100,
+                # Under the ~4 min idle cutoff of cloud NAT/load balancers
+                # (Azure 4 min): a socket idle past it is dropped silently
+                # and the next request on it fails with ReadError.
+                keepalive_expiry=120.0,
+            )
             self._http = httpx.AsyncClient(
-                http2=use_http2,
+                transport=_FreshPoolOnBrokenConnection(
+                    lambda: httpx.AsyncHTTPTransport(http2=use_http2, limits=limits)),
                 timeout=httpx.Timeout(
                     connect=30.0, read=600.0, write=300.0, pool=30.0,
-                ),
-                limits=httpx.Limits(
-                    max_connections=200,
-                    max_keepalive_connections=100,
-                    # Under the ~4 min idle cutoff of cloud NAT/load balancers
-                    # (Azure 4 min): a socket idle past it is dropped silently
-                    # and the next request on it fails with ReadError.
-                    keepalive_expiry=120.0,
                 ),
                 # Several SharePoint/CDN download sites need 3xx
                 # redirect following (referenceAttachment shared URLs,
@@ -1500,25 +1544,29 @@ class GraphClient:
                 req_headers.update(headers)
             resp = await client.post(url, headers=req_headers, json=payload)
             resp.raise_for_status()
-            return resp.json()
+            return resp.json() if resp.content else {}  # $ref writes answer 204 with no body
 
     async def _put(self, url: str, content: Any, headers: Optional[Dict] = None) -> Dict[str, Any]:
-        """Make authenticated PUT request (for file uploads)"""
+        """Make authenticated PUT request (file bytes, or a JSON body such as a $ref)"""
         _assert_graph_target(url)
         token = await self._get_token()
         async with self._http_session() as client:
             req_headers = {"Authorization": f"Bearer {token}"}
             if headers:
                 req_headers.update(headers)
+            elif isinstance(content, dict):
+                req_headers["Content-Type"] = "application/json"
             else:
                 req_headers["Content-Type"] = "application/octet-stream"
 
-            if isinstance(content, str):
+            if isinstance(content, dict):
+                content = json.dumps(content).encode('utf-8')
+            elif isinstance(content, str):
                 content = content.encode('utf-8')
 
             resp = await client.put(url, headers=req_headers, content=content)
             resp.raise_for_status()
-            return resp.json()
+            return resp.json() if resp.content else {}
 
     async def _patch(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Make authenticated PATCH request"""
@@ -1528,7 +1576,7 @@ class GraphClient:
             req_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
             resp = await client.patch(url, headers=req_headers, json=payload)
             resp.raise_for_status()
-            return resp.json()
+            return resp.json() if resp.content else {}  # PATCH /users answers 204 with no body
 
     async def _delete(self, url: str) -> None:
         """Make authenticated DELETE request"""
@@ -3594,14 +3642,14 @@ class GraphClient:
             logger.warning("SharePoint supplemental list discovery failed: %s", type(exc).__name__)
         graph_result["_site_web_url"] = site_web_url
 
-        # Merge — prefer Graph's shape when both sources have the same id, keeping
-        # the REST item-change signal (Graph's list date does not track items).
+        # Keep Graph's shape and the REST base type and item-change signal.
         merged = list(graph_lists)
         by_id = {gl.get("id"): gl for gl in merged if isinstance(gl, dict)}
         for rl in sp_lists:
             rl_id = rl.get("id")
             if rl_id in by_id:
                 by_id[rl_id]["_rest_signature"] = rl.get("_rest_signature")
+                by_id[rl_id]["_rest_base_type"] = rl.get("_rest_base_type")
             elif rl_id and rl_id not in seen_ids:
                 merged.append(rl)
                 seen_ids.add(rl_id)
@@ -3790,7 +3838,7 @@ class GraphClient:
         """
         url = f"{site_web_url.rstrip('/')}/_api/web/lists"
         params = {"$top": "1000",
-            "$select": "Id,Title,Description,DefaultViewUrl,Created,LastItemModifiedDate,LastItemDeletedDate,ItemCount,BaseTemplate,Hidden,IsCatalog,IsSystemList"}
+            "$select": "Id,Title,Description,DefaultViewUrl,Created,LastItemModifiedDate,LastItemDeletedDate,ItemCount,BaseTemplate,BaseType,Hidden,IsCatalog,IsSystemList"}
         raw = []
         async for row in self._iter_sharepoint_rest_rows(hostname, url, params=params, stage="list_collection"):
             raw.append(row)
@@ -3819,6 +3867,7 @@ class GraphClient:
                 "lastModifiedDateTime": lst.get("LastItemModifiedDate"),
                 # Item-level change signal: an incremental carries an unchanged list forward.
                 "_rest_signature": {"modified": lst.get("LastItemModifiedDate"), "deleted": lst.get("LastItemDeletedDate"), "count": lst.get("ItemCount"), "title": lst.get("Title")},
+                "_rest_base_type": lst.get("BaseType"),
                 "lastModifiedBy": None,
                 "system": bool(lst.get("IsSystemList")),
                 "list": {
@@ -3853,10 +3902,16 @@ class GraphClient:
         page_size: int = 1000,
         all_fields: bool = True,
         modified_since: Optional[str] = None,
+        person_fields: Optional[List[str]] = None,
     ):
         """Streaming page-by-page iterator over SP REST list items.
 
         ``modified_since`` (ISO UTC, e.g. 2026-11-06T08:04:35Z) reads only rows modified at or after it.
+        ``person_fields`` (get_sharepoint_person_fields): each person's EMail / Name (login) / Title is
+        merged into its row by Id: restore to another site resolves people by login, not by the
+        site-local '<Name>Id'. Read first on a separate Id-only page (SharePoint Online answers HTTP 500
+        "Unknown Error" to a person expand next to $expand=FieldValuesAsText, 8wkpkx 2026-12-07); any
+        failure there marks every row '_person_logins_unavailable' instead of failing the list.
 
         Why: libraries on a heavy tenant can hold millions of rows; the old
         buffered wrapper kept every row in memory before returning. This
@@ -3901,20 +3956,96 @@ class GraphClient:
             }
         since = {"$filter": f"Modified ge datetime'{modified_since}'"} if modified_since else {}
         params.update(since)
+        # ponytail: first 8 person columns only; SharePoint's list view lookup threshold is 12 per query.
+        people = list(person_fields or [])[:8] if all_fields else []
+        logins = await self._sharepoint_person_logins(hostname, url, list_id, people, page_size, since) if people else {}
+        extra = {"_person_logins_unavailable": True} if logins is None else None
         yielded = False
         try:
             async for row in self._iter_sharepoint_rest_rows(hostname, url, params=params, stage="list_page"):
                 yielded = True
-                yield row
+                yield {**row, **(extra or logins.get(row.get("Id"), {}))}
         except ProviderReadError as exc:
             # A list type that rejects $expand=File (none of 333 live lists did) is read as before.
             if yielded or not all_fields or exc.status_code != 400:
                 raise
             params = {"$top": str(page_size), "$expand": "FieldValuesAsText", **since}
             async for row in self._iter_sharepoint_rest_rows(hostname, url, params=params, stage="list_page"):
-                yield row
+                yield {**row, **(extra or logins.get(row.get("Id"), {}))}
 
-    async def _iter_sharepoint_rest_rows(self, hostname, url, *, params, stage):
+    async def _sharepoint_person_logins(self, hostname, url, list_id, people, page_size, since):
+        """{item Id: {<P>: person or [people]}} from Id-only pages, or None if any page fails (quick budget).
+        ponytail: held in memory for the list read (person lists only); rows created between this read and
+        the rows read carry no logins (restore notes them)."""
+        logins: Dict[Any, Dict[str, Any]] = {}
+        try:
+            async for row in self._iter_sharepoint_rest_rows(hostname, url, stage="list_people", params={
+                "$top": str(page_size), **since,
+                "$select": "Id," + ",".join(f"{p}/{a}" for p in people for a in ("EMail", "Name", "Title")),
+                "$expand": ",".join(people),
+            }, budget=_sharepoint_quick_budget, timeout=60.0):
+                found = {p: row[p] for p in people if row.get(p) not in (None, [])}
+                if found and row.get("Id") is not None:
+                    logins[row["Id"]] = found
+        except ProviderReadError as exc:
+            logger.warning("sp_person_logins_unavailable list=%s: %s", list_id, exc)
+            return None
+        return logins
+
+    async def get_sharepoint_person_fields(self, hostname: str, site_web_url: str, list_id: str) -> List[str]:
+        """Internal names of a list's writable person/group columns (one request per list)."""
+        url = f"{site_web_url.rstrip('/')}/_api/web/lists(guid'{list_id}')/fields"
+        data = await self._sharepoint_rest_json(hostname, url, stage="list_fields", params={
+            "$filter": "(TypeAsString eq 'User' or TypeAsString eq 'UserMulti') and ReadOnlyField eq false and Hidden eq false",
+            "$select": "InternalName"})
+        rows = data.get("value") if "value" in data else (data.get("d") or {}).get("results")
+        return [r["InternalName"] for r in rows or [] if isinstance(r, dict) and r.get("InternalName")]
+
+    async def get_sharepoint_rest_field_types(self, site_web_url: str, list_id: str) -> Dict[str, str]:
+        """REST-only facets omitted by Graph columnDefinition on some tenants."""
+        hostname = urlsplit(site_web_url).hostname or ""
+        url = f"{site_web_url.rstrip('/')}/_api/web/lists(guid'{list_id}')/fields"
+        data = await self._sharepoint_rest_json(hostname, url, stage="list_fields", budget=_sharepoint_quick_budget, params={
+            "$filter": "(TypeAsString eq 'URL' or TypeAsString eq 'TaxonomyFieldType' or TypeAsString eq "
+                       "'TaxonomyFieldTypeMulti') and ReadOnlyField eq false and Hidden eq false",
+            "$select": "InternalName,TypeAsString",
+            "$top": "500",
+        })
+        rows = data.get("value") if "value" in data else (data.get("d") or {}).get("results")
+        return {row["InternalName"]: row["TypeAsString"] for row in rows or []
+                if isinstance(row, dict) and row.get("InternalName") and row.get("TypeAsString")}
+
+    async def get_sharepoint_taxonomy_label(self, site_web_url: str, term_guid: str) -> Optional[str]:
+        """Read a stable term GUID's label from the site collection, independent of any list item."""
+        try:
+            term_guid = str(UUID(term_guid))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        hostname = urlsplit(site_web_url).hostname or ""
+        url = f"{site_web_url.rstrip('/')}/_api/site/rootweb/lists/getbytitle('TaxonomyHiddenList')/items"
+        data = await self._sharepoint_rest_json(hostname, url, stage="list_fields", budget=_sharepoint_quick_budget, params={
+            "$select": "IdForTerm,Term", "$filter": f"IdForTerm eq '{term_guid}'", "$top": "10",
+        })
+        rows = data.get("value") if "value" in data else (data.get("d") or {}).get("results")
+        for row in rows or []:
+            if (isinstance(row, dict) and str(row.get("IdForTerm") or "").lower() == term_guid
+                    and isinstance(row.get("Term"), str) and row["Term"].strip()):
+                return row["Term"].strip()
+        return None
+
+    async def validate_update_sharepoint_list_item(self, site_web_url: str, list_id: str, item_id,
+                                                   form_values: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+        """Set list item columns Graph cannot write (hyperlink, managed metadata, a person by login) via
+        SharePoint REST ValidateUpdateListItem; returns its per-field results (HasException / ErrorMessage)."""
+        hostname = urlsplit(site_web_url).hostname or ""
+        url = (f"{site_web_url.rstrip('/')}/_api/web/lists(guid'{list_id}')/items({int(item_id)})"
+               "/ValidateUpdateListItem")
+        data = await self._sharepoint_rest_json(hostname, url, stage="list_item_validate", json_body={
+            "formValues": form_values, "bNewDocumentUpdate": False})
+        rows = data.get("value") if "value" in data else ((data.get("d") or {}).get("ValidateUpdateListItem") or {}).get("results")
+        return [r for r in rows or [] if isinstance(r, dict)]
+
+    async def _iter_sharepoint_rest_rows(self, hostname, url, *, params, stage, **request):
         next_url, seen = url, set()
         while next_url:
             parsed = urlsplit(next_url)
@@ -3925,7 +4056,7 @@ class GraphClient:
             if fingerprint in seen:
                 raise ProviderReadError("page_cursor_cycle")
             seen.add(fingerprint)
-            data = await self._sharepoint_rest_json(hostname, next_url, params=params, stage=stage)
+            data = await self._sharepoint_rest_json(hostname, next_url, params=params, stage=stage, **request)
             rows = data.get("value")
             if rows is None and isinstance(data.get("d"), dict):
                 rows = data["d"].get("results")
@@ -3968,21 +4099,28 @@ class GraphClient:
         else:
             await asyncio.sleep(delay)
 
-    async def _sharepoint_rest_json(self, hostname: str, url: str, *, params=None, stage: str):
+    async def _sharepoint_rest_json(self, hostname: str, url: str, *, params=None, stage: str, json_body=None,
+                                    budget=_sharepoint_budget, timeout=None):
         self._assert_sharepoint_target(hostname, url)
-        budget = _sharepoint_budget()
+        budget = budget()
+        limit = {"timeout": timeout} if timeout else {}
         throttle = self._sharepoint_throttle(hostname)
         while True:
             budget.attempts += 1
             try:
                 async with throttle.slot():
                     token = await self._get_sharepoint_token(hostname)
+                    headers = {
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/json;odata=nometadata",
+                        "User-Agent": _SHAREPOINT_USER_AGENT,
+                    }
                     async with self._http_session() as client:
-                        response = await client.get(url, params=params, headers={
-                            "Authorization": f"Bearer {token}",
-                            "Accept": "application/json;odata=nometadata",
-                            "User-Agent": _SHAREPOINT_USER_AGENT,
-                        })
+                        if json_body is None:
+                            response = await client.get(url, params=params, headers=headers, **limit)
+                        else:   # ValidateUpdateListItem: idempotent, so the retries below are safe
+                            response = await client.post(url, params=params, json=json_body, headers={
+                                **headers, "Content-Type": "application/json;odata=nometadata"})
                 if response.status_code >= 400:
                     error = ProviderReadError.from_response(response, stage, attempts=budget.attempts)
                     if response.status_code not in (429, 500, 502, 503, 504):
@@ -4137,18 +4275,33 @@ class GraphClient:
         result["value"] = all_value
         return result
 
-    async def get_channel_messages(self, team_id: str, channel_id: str, delta_token: str = None) -> Dict[str, Any]:
+    async def get_channel_messages(self, team_id: str, channel_id: str, delta_token: str = None,
+                                   modified_since: Optional[str] = None) -> Dict[str, Any]:
         """
         Get messages from a Teams channel using delta API.
         Graph API: GET /teams/{team-id}/channels/{channel-id}/messages/delta
+
+        ``modified_since`` asks for every reply chain (root and replies) created or changed after
+        that time: a saved deltaLink returns changed roots only, so a new reply under an old root
+        was never read. A refused filter falls back to ``delta_token``.
         """
         base = f"{self.GRAPH_URL}/teams/{team_id}/channels/{channel_id}/messages/delta"
         url = delta_token or base
 
         # $top=50 is Graph's max for channel messages — $top>50 returns 400.
         params = None if delta_token else {"$top": "50"}
+        result = None
+        if modified_since:
+            try:
+                result = await self._get(base, params={
+                    "$top": "50", "$filter": f"lastModifiedDateTime gt {modified_since}"})
+            except httpx.HTTPStatusError as e:
+                if getattr(e.response, "status_code", None) != 400:
+                    raise
+                print(f"[GraphClient] channel delta $filter refused (400) — saved token {channel_id[:12]}")
         try:
-            result = await self._get(url, params=params)
+            if result is None:
+                result = await self._get(url, params=params)
         except httpx.HTTPStatusError as e:
             # Expired/invalid delta token → Graph returns 410 (or 400 per the
             # _PERMANENT_STATUSES note). Conservative FULL resync from the base
@@ -4171,6 +4324,17 @@ class GraphClient:
 
         result["value"] = all_value
         return result
+
+    async def list_channel_messages(self, team_id: str, channel_id: str) -> Dict[str, Any]:
+        """Every root message of a channel, all history (GET .../messages, paged). The channel
+        delta only reaches back ~8 months, so a channel's first backup lists instead."""
+        result = await self._get(f"{self.GRAPH_URL}/teams/{team_id}/channels/{channel_id}/messages",
+                                 params={"$top": "50"})
+        value = list(result.get("value", []))
+        while result.get("@odata.nextLink"):
+            result = await self._get(result["@odata.nextLink"])
+            value.extend(result.get("value", []))
+        return {"value": value}
 
     async def get_channel_messages_replies(self, team_id: str, channel_id: str, message_id: str) -> Dict[str, Any]:
         """
@@ -4630,7 +4794,7 @@ class GraphClient:
         slot = _mailbox_slot(self.client_id, user_id)
         try:
             async with slot:
-                result = await self._get(url, params={"$top": "100"})
+                result = await self._get(url, params={"$top": "100", "$select": ATTACHMENT_METADATA_SELECT})
         except httpx.HTTPStatusError as e:
             if e.response.status_code in (403, 404):
                 return []
@@ -4651,7 +4815,7 @@ class GraphClient:
         return await self._get_bytes_retrying(url, "graph_message_attachment", mailbox=user_id)
 
     async def get_message_mime_source(
-        self, user_id: str, message_id: str
+        self, user_id: str, message_id: str, *, attempts: int = 5,
     ) -> bytes:
         """Fetch a message as RFC822 MIME source bytes.
 
@@ -4678,9 +4842,20 @@ class GraphClient:
         that meant most enterprise inline logos/signatures vanished.
         """
         url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}/$value"
-        return await self._get_bytes_retrying(url, "graph_mime_single", mailbox=user_id)
+        return await self._get_bytes_retrying(url, "graph_mime_single", mailbox=user_id, max_attempts=attempts)
 
-    async def _get_bytes_retrying(self, url: str, reason: str, mailbox: Optional[str] = None) -> bytes:
+    async def get_contact_photo(self, user_id: str, contact_id: str) -> Tuple[bytes, Optional[str]]:
+        """A contact's photo bytes and Content-Type (404 when it has none)."""
+        url = f"{self.GRAPH_URL}/users/{user_id}/contacts/{contact_id}/photo/$value"
+        return await self._get_bytes_retrying(url, "graph_contact_photo", mailbox=user_id, with_content_type=True)
+
+    async def put_contact_photo(self, user_id: str, contact_id: str, data: bytes,
+                                content_type: str = "image/jpeg") -> None:
+        await self._put(f"{self.GRAPH_URL}/users/{user_id}/contacts/{contact_id}/photo/$value",
+                        data, headers={"Content-Type": content_type})
+
+    async def _get_bytes_retrying(self, url: str, reason: str, mailbox: Optional[str] = None,
+                                  with_content_type: bool = False, max_attempts: int = 5):
         """Binary Graph GET with the retry contract documented on
         get_message_mime_source. 429/503 keep honouring Retry-After until
         GRAPH_THROTTLE_RETRY_BUDGET_S of waiting is spent (Exchange sends 2 s
@@ -4689,7 +4864,6 @@ class GraphClient:
         4 per-mailbox slots for the request only, never during a sleep."""
         from shared.graph_rate_limiter import graph_rate_limiter
         token = await self._get_token()
-        max_attempts = 5
         throttle_budget_s = float(os.getenv("GRAPH_THROTTLE_RETRY_BUDGET_S", "600"))
         throttled_s = 0.0
         backoff_s = 2.0
@@ -4745,6 +4919,8 @@ class GraphClient:
                         multi_app_manager.mark_success(self.client_id, _lat_ms)
                     except Exception:
                         pass
+                    if with_content_type:
+                        return resp.content, resp.headers.get("content-type")
                     return resp.content
             except httpx.HTTPStatusError as he:
                 # Permanent 4xx — no retry, raise to caller for failure
@@ -4776,6 +4952,9 @@ class GraphClient:
             raise last_err
         raise RuntimeError(f"{reason}: exhausted retries")
 
+    # A bulk MIME fetch gives a failure one retry, then the caller's single-message fetch (full
+    # retries, fresh pool) takes the message: first real tenant 2026-12-06, 9 of 11 bulk fetches
+    # spent 15 min in 5-attempt backoffs on RemoteProtocolError; singly they took 5 s.
     async def get_messages_mime_concurrent(
         self,
         user_id: str,
@@ -4885,7 +5064,7 @@ class GraphClient:
             async with sem:
                 try:
                     data = await client.get_message_mime_source(
-                        user_id, msg_id,
+                        user_id, msg_id, attempts=_MIME_BULK_ATTEMPTS,
                     )
                     results[msg_id] = data
                 except Exception as e:
@@ -4927,7 +5106,7 @@ class GraphClient:
             async with sem:
                 try:
                     out[msg_id] = await self.get_message_mime_source(
-                        user_id, msg_id,
+                        user_id, msg_id, attempts=_MIME_BULK_ATTEMPTS,
                     )
                 except Exception as e:
                     out[msg_id] = e
@@ -4936,7 +5115,8 @@ class GraphClient:
         return out
 
     async def get_hosted_content(
-        self, chat_id: str, message_id: str, hc_id: str, chunk_size: int = 1024 * 1024
+        self, chat_id: str, message_id: str, hc_id: str, chunk_size: int = 1024 * 1024,
+        *, url: Optional[str] = None,
     ) -> Tuple[AsyncGenerator[bytes, None], str, int]:
         """Stream the raw bytes of a chat message's hostedContent.
 
@@ -4961,7 +5141,9 @@ class GraphClient:
         the inline image (sticker / emoji / pasted screenshot) from
         the chat — same durability bug as get_message_mime_source.
         """
-        url = f"{self.GRAPH_URL}/chats/{chat_id}/messages/{message_id}/hostedContents/{hc_id}/$value"
+        # Channel messages pass their own Graph URL (.../teams/{t}/channels/{c}/messages/...).
+        if url is None or not url.startswith(f"{self.GRAPH_URL}/teams/"):
+            url = f"{self.GRAPH_URL}/chats/{chat_id}/messages/{message_id}/hostedContents/{hc_id}/$value"
         token = await self._get_token()
         max_attempts = 5
         backoff_s = 2.0
@@ -5875,6 +6057,58 @@ class GraphClient:
         clean = {k: v for k, v in event_payload.items() if k not in readonly}
         return await self._post(url, clean)
 
+    async def cancel_restored_calendar_occurrence(
+        self, user_id: str, master_id: str, day: date, series_zone: Optional[str],
+    ) -> bool:
+        """Delete one unambiguous occurrence of a newly created series."""
+        if not isinstance(series_zone, str) or not series_zone.strip():
+            return False
+        if not series_zone.isascii() or not series_zone.isprintable() or '"' in series_zone:
+            return False
+        series_zone = series_zone.strip()
+        events_url = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events"
+        master_url = f"{events_url}/{quote(master_id, safe='')}"
+        midnight = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+        # Span this wall date across offsets from UTC-14 to UTC+14.
+        params = {
+            "startDateTime": (midnight - timedelta(hours=14)).isoformat(),
+            "endDateTime": (midnight + timedelta(hours=38)).isoformat(),
+            "$select": "id,type,seriesMasterId,occurrenceId,start",
+        }
+        headers = {"Prefer": f'outlook.timezone="{series_zone}"'}
+        expected_oid = f"OID.{master_id}.{day.isoformat()}"
+        wanted_zone = series_zone.casefold()
+        utc_zones = {"utc", "gmt", "coordinated universal time", "etc/utc"}
+        matches = set()
+        async for page in self._iter_pages(f"{master_url}/instances", params=params, headers=headers):
+            for instance in page.get("value", []):
+                instance_id = instance.get("id")
+                if (instance.get("type") != "occurrence" or instance.get("seriesMasterId") != master_id
+                        or not isinstance(instance_id, str) or not instance_id or instance_id == master_id):
+                    continue
+                oid = instance.get("occurrenceId")
+                if oid is not None and oid != expected_oid:
+                    continue
+                start = instance.get("start") or {}
+                projected_zone = str(start.get("timeZone") or "").strip().casefold()
+                if projected_zone == wanted_zone or {projected_zone, wanted_zone} <= utc_zones:
+                    try:
+                        if datetime.fromisoformat(start.get("dateTime", "")).date() != day:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                elif oid != expected_oid:
+                    # The provider can omit occurrenceId. In that case only
+                    # compare wall dates in the verified recurrence timezone.
+                    continue
+                matches.add(instance_id)
+                if len(matches) > 1:
+                    return False
+        if not matches:
+            return False
+        await self._delete(f"{events_url}/{quote(matches.pop(), safe='')}")
+        return True
+
     CONTACT_READONLY_FIELDS = {
         "id", "createdDateTime", "lastModifiedDateTime", "changeKey",
         "@odata.etag", "@odata.context", "parentFolderId",
@@ -5902,14 +6136,19 @@ class GraphClient:
         url = f"{self.GRAPH_URL}/users/{user_id}/contactFolders/{folder_id}/contacts"
         return await self._post(url, self.clean_contact_payload(contact_payload))
 
-    async def list_contact_folders(self, user_id: str) -> List[Dict[str, Any]]:
-        """GET /users/{id}/contactFolders — used by the restore engine to
-        map snapshot `folder_path` values to folder ids. Single page is
-        always enough in practice (Outlook caps custom contact folders at
-        128 per mailbox); the $top=100 limit follows the discovery
-        probe."""
+    async def list_contact_folders(
+        self, user_id: str, parent_folder_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """GET /users/{id}/contactFolders (or a folder's /childFolders) — used
+        by the restore engine to map snapshot `folder_path` values to folder
+        ids. Single page is always enough in practice (Outlook caps custom
+        contact folders at 128 per mailbox); the $top=100 limit follows the
+        discovery probe."""
+        url = f"{self.GRAPH_URL}/users/{user_id}/contactFolders"
+        if parent_folder_id:
+            url += f"/{parent_folder_id}/childFolders"
         resp = await self._get(
-            f"{self.GRAPH_URL}/users/{user_id}/contactFolders",
+            url,
             params={"$top": "100", "$select": "id,displayName,parentFolderId"},
         )
         return (resp or {}).get("value", []) or []

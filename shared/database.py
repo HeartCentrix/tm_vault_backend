@@ -211,7 +211,7 @@ async def _has_required_columns(conn) -> bool:
 
 
 async def _has_required_catalogue_constraints(conn) -> bool:
-    """Tables/columns alone cannot conceal an unapplied or failed 0011 migration."""
+    """Tables/columns alone cannot conceal an unapplied or failed 0011 (or 0045) migration."""
     result = await conn.execute(text("""
         SELECT EXISTS (
             SELECT 1 FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
@@ -233,6 +233,12 @@ async def _has_required_catalogue_constraints(conn) -> bool:
             JOIN pg_namespace n ON n.oid=x.relnamespace
             WHERE n.nspname=:schema AND x.relname='ix_chat_item_versions_parent_lookup'
               AND i.indisvalid
+        ) AND EXISTS (  -- discovery's ON CONFLICT key (0045's check)
+            SELECT 1 FROM pg_index i WHERE i.indrelid=to_regclass(quote_ident(:schema) || '.resource_discovery_staging')
+              AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnatts=4
+              AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM pg_attribute a
+                   WHERE a.attrelid=i.indrelid AND a.attnum=ANY(i.indkey))
+                  = ARRAY['external_id','resource_type','run_id','tenant_id']
         )
     """), {"schema": settings.DB_SCHEMA})
     return bool(result.scalar())
@@ -1003,7 +1009,9 @@ async def init_db() -> None:
             azure_resource_group VARCHAR,
             azure_region VARCHAR,
             discovered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            -- the discovery worker's ON CONFLICT key (migrations 20260616_0004 / 0045)
+            CONSTRAINT uq_staging_run_resource UNIQUE (run_id, tenant_id, resource_type, external_id)
         )
         """,
         """
@@ -1434,7 +1442,6 @@ async def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS idx_discovery_runs_tenant_started ON discovery_runs(tenant_id, started_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_discovery_runs_status ON discovery_runs(status)",
         "CREATE INDEX IF NOT EXISTS idx_discovery_stage_run ON resource_discovery_staging(run_id)",
-        "CREATE INDEX IF NOT EXISTS idx_discovery_stage_lookup ON resource_discovery_staging(run_id, tenant_id, resource_type, external_id)",
         # vm_file_index — hot lookup is (snapshot, volume, parent_path)
         # driving per-folder listings in the Volumes tab.
         "CREATE INDEX IF NOT EXISTS idx_vm_file_index_lookup ON vm_file_index(snapshot_id, volume_item_id, parent_path)",

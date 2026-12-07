@@ -4,6 +4,8 @@
 
 #include "mail.hpp"
 
+#include "data_tree.hpp"
+
 #include "block.hpp"
 #include "graph_convert.hpp"
 #include "graph_message.hpp"
@@ -596,7 +598,8 @@ constexpr uint8_t kRecipientCebByte1 = 0xFCu;
 
 } // namespace
 
-TcResult buildRecipientTc(const vector<graph::Recipient>& recipients)
+TcResult buildRecipientTc(const vector<graph::Recipient>& recipients,
+                          Nid rowMatrixSubnode)
 {
     const size_t rowCount = recipients.size();
 
@@ -680,7 +683,8 @@ TcResult buildRecipientTc(const vector<graph::Recipient>& recipients)
         tcRows[r].varlenCount = cells.size();
     }
 
-    return buildTableContext(kRecipientCols, 14, tcRows.data(), rowCount);
+    return buildTableContext(kRecipientCols, 14, tcRows.data(), rowCount,
+                             rowMatrixSubnode);
 }
 
 // ============================================================================
@@ -708,7 +712,8 @@ constexpr uint8_t kAttachmentCebByte0 = 0xFCu;
 
 } // namespace
 
-TcResult buildAttachmentTc(const vector<AttachmentTcRow>& rows)
+TcResult buildAttachmentTc(const vector<AttachmentTcRow>& rows,
+                           Nid rowMatrixSubnode)
 {
     const size_t rowCount = rows.size();
 
@@ -751,7 +756,8 @@ TcResult buildAttachmentTc(const vector<AttachmentTcRow>& rows)
         tcRows[r].varlenCount = perRowVarlen[r].size();
     }
 
-    return buildTableContext(kAttachmentCols, 6, tcRows.data(), rowCount);
+    return buildTableContext(kAttachmentCols, 6, tcRows.data(), rowCount,
+                             rowMatrixSubnode);
 }
 
 // ============================================================================
@@ -897,7 +903,6 @@ struct M7Node {
     Nid             nidParent;
     Bid             bidData;
     Bid             bidSub;       // 0 if no subnode tree
-    vector<uint8_t> bodyBytes;    // pre-encryption HN bytes / payload
 };
 
 // A scheduled data block (HN body or subnode payload).
@@ -905,30 +910,6 @@ struct M7Block {
     Bid             bid;
     vector<uint8_t> bodyBytes;
 };
-
-// A scheduled SLBLOCK (subnode index for one node).
-struct M7SlBlock {
-    Bid                bid;
-    vector<SlEntry>    entries;
-};
-
-// A scheduled X/XXBLOCK (BID-list block chaining data blocks). cLevel=1
-// produces XBLOCK pointing to data blocks; cLevel=2 produces XXBLOCK
-// pointing to XBLOCKs. lcbTotal is the sum of indirected payload bytes.
-struct M7XBlock {
-    Bid              bid;
-    uint8_t          cLevel;
-    uint32_t         lcbTotal;
-    vector<Bid>      childBids;
-};
-
-// XBLOCK / XXBLOCK header is 8 bytes; each child entry is 8 bytes.
-// kMaxBlockPayload = 8176, so one XBLOCK can index up to (8176-8)/8 =
-// 1021 children. One XXBLOCK indirecting through XBLOCKs can index up
-// to 1021 × 1021 ≈ 1.04M data blocks ≈ 8.5 GB raw payload.
-constexpr size_t kXBlockHeaderSize  = 8;
-constexpr size_t kXBlockMaxChildren =
-    (kMaxBlockPayload - kXBlockHeaderSize) / kXBlockEntrySize;
 
 } // namespace
 
@@ -965,27 +946,8 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
         // Output collections
         vector<M7Node>    nodes;
         vector<M7Block>   dataBlocks;
-        vector<M7SlBlock> slBlocks;
-        vector<M7XBlock>  xBlocks;
-
-        // Helper: schedule a data block & node.
-        auto scheduleNode = [&](Nid nid, Nid parent,
-                                vector<uint8_t> body,
-                                Bid             bidSub = Bid{0u}) {
-            M7Block b;
-            b.bid       = allocDataBid();
-            b.bodyBytes = body;
-            const Bid bidData = b.bid;
-            dataBlocks.push_back(std::move(b));
-
-            M7Node n;
-            n.nid       = nid;
-            n.nidParent = parent;
-            n.bidData   = bidData;
-            n.bidSub    = bidSub;
-            n.bodyBytes = std::move(body);  // unused after this; informational
-            nodes.push_back(std::move(n));
-        };
+        vector<SubnodeBlockPlan> slBlocks;
+        vector<XBlockPlan>       xBlocks;
 
         // Round B: empty basic queue node ([MS-PST] §2.4.8.3) — NBT entry
         // with bidData=0 and no block in the BBT. Used for SMQ (0x1E1),
@@ -1018,74 +980,75 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
         // attachment data, large TC row matrix) is bigger than a single
         // data block can hold. Per [MS-PST] §2.2.2.8.3.2.{1,2}.
         auto schedulePayload = [&](vector<uint8_t> body) -> Bid {
-            const size_t total = body.size();
-            if (total <= kMaxBlockPayload) {
-                return scheduleDataBlock(std::move(body));
-            }
+            return scheduleDataTree(std::move(body), scheduleDataBlock,
+                                    allocInternalBid, xBlocks);
+        };
 
-            // Step 1: chunk into data blocks of ≤ kMaxBlockPayload each.
-            const size_t nChunks =
-                (total + kMaxBlockPayload - 1u) / kMaxBlockPayload;
-            vector<Bid>      chunkBids;     chunkBids.reserve(nChunks);
-            vector<uint32_t> chunkSizes;    chunkSizes.reserve(nChunks);
-            size_t off = 0;
-            while (off < total) {
-                const size_t cz = (total - off > kMaxBlockPayload)
-                                    ? kMaxBlockPayload : (total - off);
-                vector<uint8_t> chunk(body.begin() + off,
-                                      body.begin() + off + cz);
-                chunkBids.push_back(scheduleDataBlock(std::move(chunk)));
-                chunkSizes.push_back(static_cast<uint32_t>(cz));
-                off += cz;
-            }
+        // Helper: schedule a node's data (one block, or an XBLOCK/XXBLOCK
+        // data tree when it outgrows one — e.g. a multi-block table HN for
+        // a folder with thousands of messages) and its NBT entry.
+        auto scheduleNode = [&](Nid nid, Nid parent,
+                                vector<uint8_t> body,
+                                Bid             bidSub = Bid{0u}) {
+            M7Node n;
+            n.nid       = nid;
+            n.nidParent = parent;
+            n.bidData   = schedulePayload(std::move(body));
+            n.bidSub    = bidSub;
+            nodes.push_back(std::move(n));
+        };
 
-            // Step 2: build XBLOCK(s) over the data chunks. If we need
-            // more than one XBLOCK (>1021 chunks), wrap them under an
-            // XXBLOCK.
-            auto makeBlock = [&](uint8_t cLevel, vector<Bid> children,
-                                 uint32_t lcbTotal) -> Bid {
-                M7XBlock x;
-                x.bid       = allocInternalBid();
-                x.cLevel    = cLevel;
-                x.childBids = std::move(children);
-                x.lcbTotal  = lcbTotal;
-                const Bid out = x.bid;
-                xBlocks.push_back(std::move(x));
-                return out;
-            };
+        // Subnode NID for a table's row matrix. Backup.pst byte-diff
+        // (Round L) shows real Outlook uses NidType::LtpReserved (0x1F)
+        // here, not Internal (0x01). NID 0x3F = idx 1, type 0x1F.
+        const Nid kRowMatrixSubnode{
+            (static_cast<uint32_t>(NidType::LtpReserved)) | (1u << 5)};
 
-            if (chunkBids.size() <= kXBlockMaxChildren) {
-                return makeBlock(/*cLevel=*/1u,
-                                 std::move(chunkBids),
-                                 static_cast<uint32_t>(total));
+        // A TC whose row matrix moved to a subnode: schedule those bytes
+        // (data tree when > 8176) under a one-entry SLBLOCK and return its
+        // BID for the table node's bidSub (0 when nothing was promoted).
+        auto scheduleTcSubnodes = [&](TcResult& tc) -> Bid {
+            if (tc.subnodes.empty()) return Bid{0u};
+            vector<SlEntry> sl;
+            sl.reserve(tc.subnodes.size());
+            for (auto& sn : tc.subnodes) {
+                sl.emplace_back(sn.nid,
+                                schedulePayload(vector<uint8_t>(sn.data, sn.data + sn.size)),
+                                Bid{0u});
             }
+            return scheduleSubnodeTree(std::move(sl), allocInternalBid, slBlocks);
+        };
 
-            // Need XXBLOCK over multiple XBLOCKs.
-            vector<Bid> xblockBids;
-            const size_t nXBlocks =
-                (chunkBids.size() + kXBlockMaxChildren - 1u)
-                    / kXBlockMaxChildren;
-            xblockBids.reserve(nXBlocks);
-            size_t xbOff = 0;
-            while (xbOff < chunkBids.size()) {
-                const size_t take = (chunkBids.size() - xbOff
-                                       > kXBlockMaxChildren)
-                                      ? kXBlockMaxChildren
-                                      : (chunkBids.size() - xbOff);
-                uint32_t lcb = 0;
-                vector<Bid> children;
-                children.reserve(take);
-                for (size_t i = 0; i < take; ++i) {
-                    children.push_back(chunkBids[xbOff + i]);
-                    lcb += chunkSizes[xbOff + i];
-                }
-                xblockBids.push_back(makeBlock(/*cLevel=*/1u,
-                                               std::move(children), lcb));
-                xbOff += take;
+        // A message's recipient / attachment table: inline when it fits one
+        // heap block (historical layout); otherwise the row matrix moves to
+        // the table's own subnode tree and the heap spans blocks (a message
+        // to hundreds of recipients, or with hundreds of attachments).
+        // Returns {bidData, bidSub} for the table's SLENTRY.
+        auto scheduleMessageTc = [&](auto&& build) -> std::pair<Bid, Bid> {
+            TcResult tc;
+            try {
+                tc = build(Nid{0u});
+            } catch (const std::length_error&) {
+                tc = build(kRowMatrixSubnode);
             }
-            return makeBlock(/*cLevel=*/2u,
-                             std::move(xblockBids),
-                             static_cast<uint32_t>(total));
+            const Bid sub = scheduleTcSubnodes(tc);
+            return {schedulePayload(std::move(tc.hnBytes)), sub};
+        };
+
+        // Hierarchy TC node. Small tables keep the historical inline row
+        // matrix; a folder with hundreds of child folders overflows one
+        // heap block, so its row matrix moves to a subnode and the heap
+        // spans blocks (TM-10).
+        auto scheduleHierarchyTc = [&](Nid nid, Nid parent,
+                                       const HierarchyTcRow* rows, size_t n) {
+            TcResult tc;
+            try {
+                tc = buildFolderHierarchyTc(rows, n);
+            } catch (const std::length_error&) {
+                tc = buildFolderHierarchyTc(rows, n, kRowMatrixSubnode);
+            }
+            const Bid bidSub = scheduleTcSubnodes(tc);
+            scheduleNode(nid, parent, std::move(tc.hnBytes), bidSub);
         };
 
         // 1. Mandatory baseline nodes (excludes 0x802D/0x802E/0x802F).
@@ -1253,9 +1216,8 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
             }
             const HierarchyTcRow* childRowsPtr =
                 childRows.empty() ? nullptr : childRows.data();
-            scheduleNode(rec.hierarchyNid, rec.folderNid,
-                         buildFolderHierarchyTc(childRowsPtr,
-                                                childRows.size()).hnBytes);
+            scheduleHierarchyTc(rec.hierarchyNid, rec.folderNid,
+                                childRowsPtr, childRows.size());
 
             // Contents TC — populated rows below.
             // (Defer to message-building loop; we'll patch the slot.)
@@ -1426,41 +1388,11 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
                 contentRows.push_back(row);
             }
 
-            // Subnode NID for the row matrix. Backup.pst byte-diff
-            // (Round L) shows real Outlook uses NidType::LtpReserved
-            // (0x1F) here, not Internal (0x01). NID 0x3F = idx 1, type 0x1F.
-            const Nid kRowMatrixSubnode{
-                (static_cast<uint32_t>(NidType::LtpReserved)) | (1u << 5)};
-
             auto tc = buildFolderContentsTc(
                 contentRows.empty() ? nullptr : contentRows.data(),
                 contentRows.size(),
                 kRowMatrixSubnode);
-
-            Bid contentsBidSub{0u};
-            if (!tc.subnodes.empty()) {
-                // Row matrix overflowed HN — schedule its bytes (with
-                // XBLOCK chaining if rowMatrixSize > 8176) and emplace
-                // an SLENTRY pointing at the resulting BID. Build a
-                // single-entry SLBLOCK and use it as the contentsNid's
-                // bidSub.
-                vector<SlEntry> contentsSl;
-                contentsSl.reserve(tc.subnodes.size());
-                for (auto& s : tc.subnodes) {
-                    vector<uint8_t> bytes(s.data, s.data + s.size);
-                    const Bid sBid = schedulePayload(std::move(bytes));
-                    contentsSl.emplace_back(s.nid, sBid, Bid{0u});
-                }
-                std::sort(contentsSl.begin(), contentsSl.end(),
-                          [](const SlEntry& a, const SlEntry& b) {
-                              return a.nid.value < b.nid.value;
-                          });
-                M7SlBlock slb;
-                slb.bid     = allocInternalBid();
-                slb.entries = std::move(contentsSl);
-                contentsBidSub = slb.bid;
-                slBlocks.push_back(std::move(slb));
-            }
+            const Bid contentsBidSub = scheduleTcSubnodes(tc);
             scheduleNode(rec.contentsNid, rec.folderNid,
                          std::move(tc.hnBytes), contentsBidSub);
         }
@@ -1540,8 +1472,7 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
             }
             const HierarchyTcRow* rowsPtr =
                 ipmHierRows.empty() ? nullptr : ipmHierRows.data();
-            auto tc = buildFolderHierarchyTc(rowsPtr, ipmHierRows.size());
-            scheduleNode(Nid{0x0000802Du}, Nid{0u}, std::move(tc.hnBytes));
+            scheduleHierarchyTc(Nid{0x0000802Du}, Nid{0u}, rowsPtr, ipmHierRows.size());
             // IPM Subtree's CONTENTS / FAI tables. The mail writer
             // historically only emitted 0x802D and let scanpst tolerate
             // the missing siblings; Outlook's import wizard recursion,
@@ -1614,9 +1545,10 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
             for (const auto& r : m.bccRecipients) allRecipients.push_back(r);
 
             {
-                auto recipTc = buildRecipientTc(allRecipients);
-                const Bid recipBid = scheduleDataBlock(std::move(recipTc.hnBytes));
-                slEntries.emplace_back(Nid{0x00000692u}, recipBid, Bid{0u});
+                const auto recip = scheduleMessageTc([&](Nid sub) {
+                    return buildRecipientTc(allRecipients, sub);
+                });
+                slEntries.emplace_back(Nid{0x00000692u}, recip.first, recip.second);
             }
 
             // 5c. Attachments — Round I: always emit the attachment TC
@@ -1642,9 +1574,10 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
                         attRows.push_back(row);
                     }
                 }
-                auto attTc = buildAttachmentTc(attRows);
-                const Bid attTcBid = scheduleDataBlock(std::move(attTc.hnBytes));
-                slEntries.emplace_back(Nid{0x00000671u}, attTcBid, Bid{0u});
+                const auto attTc = scheduleMessageTc([&](Nid sub) {
+                    return buildAttachmentTc(attRows, sub);
+                });
+                slEntries.emplace_back(Nid{0x00000671u}, attTc.first, attTc.second);
             }
             if (!m.attachments.empty()) {
 
@@ -1684,17 +1617,8 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
                             const Bid sBid = schedulePayload(std::move(s.bytes));
                             attSubEntries.emplace_back(s.nid, sBid, Bid{0u});
                         }
-                        // SLENTRY array sorted ascending by NID per
-                        // [MS-PST] §2.2.2.8.3.3.1.
-                        std::sort(attSubEntries.begin(), attSubEntries.end(),
-                                  [](const SlEntry& a, const SlEntry& b) {
-                                      return a.nid.value < b.nid.value;
-                                  });
-                        M7SlBlock attSlb;
-                        attSlb.bid     = allocInternalBid();
-                        attSlb.entries = std::move(attSubEntries);
-                        attBidSub      = attSlb.bid;
-                        slBlocks.push_back(std::move(attSlb));
+                        attBidSub = scheduleSubnodeTree(std::move(attSubEntries),
+                                                        allocInternalBid, slBlocks);
                     }
 
                     // Attachment PC SLENTRY in the parent SLBLOCK now
@@ -1722,17 +1646,10 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
             // 5e. Build SLBLOCK if there are any subnode entries.
             Bid bidSub{0u};
             if (!slEntries.empty()) {
-                // SLENTRY array must be sorted ascending by NID per
-                // [MS-PST] §2.2.2.8.3.3.1.
-                std::sort(slEntries.begin(), slEntries.end(),
-                          [](const SlEntry& a, const SlEntry& b) {
-                              return a.nid.value < b.nid.value;
-                          });
-                M7SlBlock slb;
-                slb.bid     = allocInternalBid();
-                slb.entries = std::move(slEntries);
-                bidSub      = slb.bid;
-                slBlocks.push_back(std::move(slb));
+                // SLBLOCK, or SLBLOCKs under an SIBLOCK past 340 entries
+                // (e.g. a message with hundreds of attachments).
+                bidSub = scheduleSubnodeTree(std::move(slEntries),
+                                             allocInternalBid, slBlocks);
             }
 
             // 5f. NBT entry for the message.
@@ -1762,10 +1679,12 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
         // turns root-level "Include subfolders" into the same one-click
         // import that real Outlook PSTs (e.g. scanpst output) support.
         {
-            std::unordered_map<uint32_t, Bid> nidToBid;
+            // nid -> {bidData, bidSub}: a table whose row matrix lives in a
+            // subnode must keep that subnode tree on its SLENTRY too.
+            std::unordered_map<uint32_t, std::pair<Bid, Bid>> nidToBid;
             nidToBid.reserve(nodes.size());
             for (const auto& n : nodes) {
-                nidToBid[n.nid.value] = n.bidData;
+                nidToBid[n.nid.value] = {n.bidData, n.bidSub};
             }
             for (auto& fnode : nodes) {
                 if (fnode.nid.type() != NidType::NormalFolder) continue;
@@ -1784,24 +1703,17 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
                 vector<SlEntry> entries;
                 entries.reserve(3);
                 if (auto it = nidToBid.find(hierNid.value); it != nidToBid.end()) {
-                    entries.emplace_back(hierNid, it->second, Bid{0u});
+                    entries.emplace_back(hierNid, it->second.first, it->second.second);
                 }
                 if (auto it = nidToBid.find(contNid.value); it != nidToBid.end()) {
-                    entries.emplace_back(contNid, it->second, Bid{0u});
+                    entries.emplace_back(contNid, it->second.first, it->second.second);
                 }
                 if (auto it = nidToBid.find(faiNid.value); it != nidToBid.end()) {
-                    entries.emplace_back(faiNid, it->second, Bid{0u});
+                    entries.emplace_back(faiNid, it->second.first, it->second.second);
                 }
                 if (entries.empty()) continue;
-                std::sort(entries.begin(), entries.end(),
-                          [](const SlEntry& a, const SlEntry& b) {
-                              return a.nid.value < b.nid.value;
-                          });
-                M7SlBlock fslb;
-                fslb.bid     = allocInternalBid();
-                fslb.entries = std::move(entries);
-                fnode.bidSub = fslb.bid;
-                slBlocks.push_back(std::move(fslb));
+                fnode.bidSub = scheduleSubnodeTree(std::move(entries),
+                                                   allocInternalBid, slBlocks);
             }
         }
 
@@ -1826,54 +1738,37 @@ WriteResult writeM7Pst(const M7PstConfig& config) noexcept
 
         uint64_t cursorIb = kBlocksStart;
 
-        for (const auto& blk : dataBlocks) {
-            const auto encoded = buildDataBlock(
-                blk.bodyBytes.data(), blk.bodyBytes.size(),
-                blk.bid, Ib{cursorIb}, CryptMethod::Permute);
+        for (auto& blk : dataBlocks) {
             M5DataBlockSpec spec;
             spec.bid          = blk.bid;
-            spec.encodedBlock = encoded;
+            spec.encodedBlock = buildDataBlock(
+                blk.bodyBytes.data(), blk.bodyBytes.size(),
+                blk.bid, Ib{cursorIb}, CryptMethod::Permute);
             spec.cb           = static_cast<uint16_t>(blk.bodyBytes.size());
+            cursorIb += spec.encodedBlock.size();
             m5Blocks.push_back(std::move(spec));
-            cursorIb += encoded.size();
+            vector<uint8_t>().swap(blk.bodyBytes);   // keep ~one copy in memory
         }
+        vector<M7Block>().swap(dataBlocks);
 
         // X/XXBLOCKs are written before SLBLOCKs (no inter-dependency,
         // ordering is just for deterministic file layout).
         for (const auto& xb : xBlocks) {
-            vector<uint8_t> encoded;
-            if (xb.cLevel == 1u) {
-                encoded = buildXBlock(xb.childBids.data(),
-                                      xb.childBids.size(),
-                                      xb.lcbTotal, xb.bid, Ib{cursorIb});
-            } else {
-                encoded = buildXXBlock(xb.childBids.data(),
-                                       xb.childBids.size(),
-                                       xb.lcbTotal, xb.bid, Ib{cursorIb});
-            }
             M5DataBlockSpec spec;
             spec.bid          = xb.bid;
-            spec.encodedBlock = encoded;
-            // XBLOCK / XXBLOCK structured-body size:
-            //   kXBlockHeaderSize (= 8) + cEnt * kXBlockEntrySize (= 8)
-            spec.cb = static_cast<uint16_t>(
-                kXBlockHeaderSize + xb.childBids.size() * kXBlockEntrySize);
+            spec.encodedBlock = encodeXBlockPlan(xb, Ib{cursorIb});
+            spec.cb           = xBlockPlanCb(xb);
+            cursorIb += spec.encodedBlock.size();
             m5Blocks.push_back(std::move(spec));
-            cursorIb += encoded.size();
         }
 
         for (const auto& sl : slBlocks) {
-            const auto encoded = buildSlBlock(
-                sl.entries.data(), sl.entries.size(),
-                sl.bid, Ib{cursorIb});
             M5DataBlockSpec spec;
             spec.bid          = sl.bid;
-            spec.encodedBlock = encoded;
-            // SLBLOCK structured-body size:
-            //   8-byte header + cEnt * 24
-            spec.cb = static_cast<uint16_t>(8 + sl.entries.size() * 24);
+            spec.encodedBlock = encodeSubnodeBlockPlan(sl, Ib{cursorIb});
+            spec.cb           = subnodeBlockPlanCb(sl);
+            cursorIb += spec.encodedBlock.size();
             m5Blocks.push_back(std::move(spec));
-            cursorIb += encoded.size();
         }
 
         for (const auto& n : nodes) {

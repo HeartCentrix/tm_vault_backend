@@ -156,3 +156,49 @@ def test_small_group_keeps_clean_single_filename(monkeypatch, tmp_path):
     filename = _RecordingWriter.calls[0][0]
     assert filename.endswith("-mail.pst")
     assert "part" not in filename
+
+
+# ---------------------------------------------------------------------------
+# TM-10: the writer no longer caps a PST at 400 blocks, so a mailbox should
+# land in ONE PST (Outlook-style parts only past a large size threshold).
+# Flushes are bounded by bytes, not by a small item count.
+# ---------------------------------------------------------------------------
+
+def test_default_flush_keeps_a_large_mailbox_in_one_pst(monkeypatch, tmp_path):
+    for var in ("PST_GROUP_FLUSH_AT", "PST_GROUP_FLUSH_BYTES",
+                "PST_TOTAL_ACCUMULATED_CAP", "PST_TOTAL_ACCUMULATED_BYTES"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    monkeypatch.setattr(_RecordingWriter, "calls", [])
+
+    items = [_mk_item(i) for i in range(12_700)]
+    orch = _mk_orchestrator(items, [], tmp_path, batch_size=500)
+    result = asyncio.run(orch.run())
+
+    assert result["item_counts_by_type"] == {"EMAIL": 12_700}
+    assert len(_RecordingWriter.calls) == 1
+    assert "part" not in _RecordingWriter.calls[0][0]
+
+
+def test_flush_is_bounded_by_accumulated_bytes(monkeypatch, tmp_path):
+    monkeypatch.setenv("PST_GROUP_FLUSH_BYTES", str(10 * 1024 * 1024))
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    monkeypatch.setattr(_RecordingWriter, "calls", [])
+
+    items = [_mk_item(i) for i in range(10)]
+    for it in items:
+        it.content_size = 4 * 1024 * 1024  # 10 x 4 MB → parts of <= ~12 MB
+    orch = _mk_orchestrator(items, [], tmp_path)
+    result = asyncio.run(orch.run())
+
+    assert result["item_counts_by_type"] == {"EMAIL": 10}
+    written = [ext for _, exts in _RecordingWriter.calls for ext in exts]
+    assert sorted(written) == sorted(it.external_id for it in items)
+    assert len(_RecordingWriter.calls) >= 3
+
+
+def test_split_threshold_defaults_to_20_gb_and_is_configurable(monkeypatch, tmp_path):
+    monkeypatch.delenv("PST_SPLIT_GB", raising=False)
+    assert _mk_orchestrator([], [], tmp_path).split_gb == 20.0
+    monkeypatch.setenv("PST_SPLIT_GB", "50")
+    assert _mk_orchestrator([], [], tmp_path).split_gb == 50.0

@@ -108,6 +108,8 @@ class _Session:
             return _Result([(self.policy.id,)])
         if q is _Q_SLA_SKIPPED:
             return _Result([(rid,) for rid in self.sla_skipped])
+        if "pg_advisory_xact_lock" in str(q):   # per-tenant trigger lock before the commit
+            return _Result([])
         raise AssertionError(f"unexpected query {q!r}")
 
     def add(self, obj):

@@ -274,3 +274,43 @@ async def test_pst_inline_b64_file_attachment_included(monkeypatch):
     atts = msg_json["attachments"]
     assert [(a["name"], a["contentId"], a["isInline"]) for a in atts] == [("tiny.png", "tiny@x", True)]
     assert base64.b64decode(atts[0]["contentBytes"]) == b"tiny"
+
+
+# ---------------------------------------------- captured bytes, storage outage
+# A row with blob_path WAS captured: a read that raises or misses is a storage
+# failure, not "never captured". The message must fail (counted in failed_count
+# -> export ends PARTIAL), never ship silently without the attachment.
+
+
+@pytest.mark.parametrize("kind", ["#microsoft.graph.fileAttachment", "#microsoft.graph.itemAttachment"])
+async def test_eml_captured_attachment_unreadable_fails_the_message(monkeypatch, kind):
+    _patch_common(monkeypatch, None)
+    item = _Item([_Att(kind, blob_path="gone/blob", name="lost.pdf")])
+    with pytest.raises(mail_fetch.AttachmentUnavailable):
+        await _folder_task(item)._build_eml_for_item(item)
+
+
+@pytest.mark.parametrize("kind", ["#microsoft.graph.fileAttachment", "#microsoft.graph.itemAttachment"])
+async def test_pst_captured_attachment_unreadable_fails_the_message(monkeypatch, kind):
+    _patch_common(monkeypatch, None)
+    from pst_writers.mail import MailPstWriter
+
+    item = _Item([_Att(kind, blob_path="gone/blob", name="lost.pdf")])
+    with pytest.raises(mail_fetch.AttachmentUnavailable):
+        await MailPstWriter()._collect_graph_item(item, _FakeShard(), "src-c")
+
+
+async def test_eml_legacy_attachment_path_unreadable_fails_the_message(monkeypatch):
+    _patch_common(monkeypatch, None)
+
+    class _DeadShard(_FakeShard):
+        async def download_blob_stream(self, container, path):
+            raise OSError("storage down")
+            yield b""  # pragma: no cover
+
+    item = _Item([])
+    item.attachment_blob_paths = ["t/r/s/att/legacy.bin"]
+    task = _folder_task(item)
+    task.shard = _DeadShard()
+    with pytest.raises(mail_fetch.AttachmentUnavailable):
+        await task._build_eml_for_item(item)

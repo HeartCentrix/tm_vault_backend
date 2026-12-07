@@ -76,9 +76,11 @@ def test_live_restore_with_nothing_restored_and_failures_is_FAILED(restore_type)
 
 
 @pytest.mark.parametrize("restore_type", LIVE_TYPES)
-def test_live_restore_with_some_failures_is_COMPLETED_done_with_errors(restore_type):
+def test_live_restore_with_some_failures_is_PARTIAL_done_with_errors(restore_type):
+    """10 of 11 mails restored, 1 throttled out: the job must read Partial
+    (activity feed maps JobStatus.PARTIAL -> "Partial"), not Completed."""
     d = decide(restore_type, {"restored_count": 5, "failed_count": 1})
-    assert d.status is JobStatus.COMPLETED
+    assert d.status is JobStatus.PARTIAL
     assert d.audit_outcome == "PARTIAL"
     assert d.audit_action == "RESTORE_COMPLETED"
     assert d.done_with_errors is True
@@ -123,9 +125,9 @@ def test_export_with_nothing_exported_is_FAILED_even_without_failures(restore_ty
 
 
 @pytest.mark.parametrize("restore_type", EXPORT_TYPES)
-def test_partial_export_is_COMPLETED_done_with_errors(restore_type):
+def test_partial_export_is_PARTIAL_done_with_errors(restore_type):
     d = decide(restore_type, {"exported_count": 3, "failed_count": 2})
-    assert d.status is JobStatus.COMPLETED
+    assert d.status is JobStatus.PARTIAL
     assert d.audit_outcome == "PARTIAL"
     assert d.done_with_errors is True
 
@@ -200,6 +202,17 @@ def test_update_job_status_COMPLETED_unchanged():
     assert job.progress_pct == 100
     assert job.error_message is None
     assert isinstance(job.completed_at, dt.datetime)
+
+
+def test_update_job_status_PARTIAL_is_terminal():
+    job = _job()
+    asyncio.run(_worker().update_job_status(
+        _FakeSession(job), uuid.uuid4(), JobStatus.PARTIAL, {"restored_count": 10, "failed_count": 1},
+    ))
+    assert job.status is JobStatus.PARTIAL
+    assert job.progress_pct == 100
+    assert isinstance(job.completed_at, dt.datetime)
+    assert job.result["failed_count"] == 1
 
 
 def test_update_job_status_RUNNING_does_not_stamp_completed_at():

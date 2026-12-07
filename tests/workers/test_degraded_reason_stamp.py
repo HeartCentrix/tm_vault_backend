@@ -166,9 +166,11 @@ def test_both_honesty_gates_use_the_atomic_stamp():
 def test_mail_drained_ok_requires_walk_and_persist():
     """`_mail_folders_drained_ok` feeds BOTH the fingerprint gate and the
     cursor gate, so its membership rule is load-bearing."""
-    i = _SRC.find("_mail_folders_drained_ok.add(fid)")
-    assert i != -1
-    blk = _SRC[i - 700: i]
+    adds = [m.start() for m in __import__("re").finditer(r"_mail_folders_drained_ok\.add\(fid\)", _SRC)]
+    assert len(adds) == 2
+    # The resumed-turn path: proof is the earlier turn of this snapshot that walked and persisted it.
+    assert "_earlier = _mail_drained_earlier.get(fid)" in _SRC[adds[0] - 700: adds[0]]
+    blk = _SRC[adds[1] - 700: adds[1]]
     assert "_folder_walk_ok" in blk
     assert "_folder_persisted_ok" in blk
     assert "not _mail_streaming_enabled" in blk

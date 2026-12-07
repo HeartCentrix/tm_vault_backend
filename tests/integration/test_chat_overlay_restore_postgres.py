@@ -83,3 +83,74 @@ async def test_overlay_restore_count_matches_copy(store, source_adapter, monkeyp
         async with store.factory() as session:
             counts.append(await worker.count_snapshot_items(session, [str(sid)], []))
     assert counts[0] == counts[1] == 8
+
+
+async def pointer_to(store, root_id):
+    """A backup whose every chat was unchanged: no rows of its own, reads ``root_id``'s (reuse pointer)."""
+    from datetime import timedelta
+    from shared import models
+    pointer, job = uuid4(), uuid4()
+    async with store.factory.begin() as session:
+        root = await session.get(models.Snapshot, root_id)
+        session.add(models.Job(id=job, type=models.JobType.BACKUP, tenant_id=store.tenant,
+                               resource_id=root.resource_id, status=models.JobStatus.COMPLETED))
+        await session.flush()
+        session.add(models.Snapshot(id=pointer, resource_id=root.resource_id, job_id=job, backend_id=root.backend_id,
+                                    status=root.status, type=root.type, extra_data=dict(root.extra_data or {}),
+                                    created_at=root.created_at + timedelta(hours=1), started_at=root.started_at,
+                                    reuse_of_snapshot_id=root_id, reuse_chain_root_id=root_id))
+    return pointer
+
+
+async def zip_export(store, restore_api, worker, monkeypatch, items):
+    """(entry name, bytes) of the restore-worker EXPORT_ZIP archive of ``items``."""
+    import io
+    import zipfile
+    from types import SimpleNamespace
+    from shared import models
+    export_id, uploaded = uuid4(), []
+    async with store.factory.begin() as session:
+        session.add(models.Job(id=export_id, tenant_id=store.tenant, type=models.JobType.EXPORT,
+                               status=models.JobStatus.RUNNING))
+
+    async def upload_file(_container, _path, filename, **kwargs):
+        uploaded.append(Path(filename).read_bytes())
+        return {"success": True}
+    shard = SimpleNamespace(backend_id=str(store.backend), upload_blob_from_file=upload_file)
+    monkeypatch.setattr(restore_api.azure_storage_manager, "get_default_shard", lambda: shard)
+    async with store.factory() as session:
+        result = await worker.export_as_zip(session, items, {"jobId": str(export_id)}, {})
+    assert result["failed_count"] == 0 and len(uploaded) == 1, result
+    with zipfile.ZipFile(io.BytesIO(uploaded[0])) as archive:
+        return sorted((name.split("/")[-1], archive.read(name)) for name in archive.namelist())
+
+
+async def chat_selection(worker, store, sid, **kwargs):
+    async with store.factory() as session:
+        return await worker.fetch_snapshot_items(session, [str(sid)], [], **kwargs)
+
+
+async def test_overlay_chat_zip_export_of_an_inherited_chat_matches_copy(store, source_adapter, monkeypatch,
+                                                                       restore_api, worker):
+    _, overlay, twin = await overlay_and_twin(store, source_adapter, monkeypatch)
+    archives = []
+    for sid in (overlay, twin):
+        items = await chat_selection(worker, store, sid, chat_id="chat-alpha")
+        assert len(norm(items, sid)) == 2
+        archives.append(await zip_export(store, restore_api, worker, monkeypatch, items))
+    assert archives[0] == archives[1] and len(archives[0]) == 2
+
+
+@pytest.mark.parametrize("root", ["overlay", "twin"])
+async def test_reuse_pointer_chat_selection_and_zip_export_match_its_root(store, source_adapter, monkeypatch,
+                                                                         restore_api, worker, root):
+    _, overlay, twin = await overlay_and_twin(store, source_adapter, monkeypatch)
+    root_id = {"overlay": overlay, "twin": twin}[root]
+    pointer = await pointer_to(store, root_id)
+    for kwargs in ({}, {"chat_id": "chat-alpha"}):
+        seen = [norm(await chat_selection(worker, store, sid, **kwargs), root_id) for sid in (pointer, root_id)]
+        assert seen[0] == seen[1] and seen[0]
+    archives = [await zip_export(store, restore_api, worker, monkeypatch,
+                                 await chat_selection(worker, store, sid, chat_id="chat-alpha"))
+                for sid in (pointer, root_id)]
+    assert archives[0] == archives[1] and len(archives[0]) == 2

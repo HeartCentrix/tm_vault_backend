@@ -283,6 +283,8 @@ class JobResponse(BaseModel):
     copy_work: Optional[Dict[str, Any]] = None
     # Export/restore: attachments never captured at backup time, written as placeholders.
     unavailableAttachmentCount: Optional[int] = None
+    # RESTORE/EXPORT: counts, manual actions and why it ended PARTIAL (shared.job_outcome).
+    outcome: Optional[Dict[str, Any]] = None
 
 
 class JobListResponse(BaseModel):
@@ -353,6 +355,8 @@ class SnapshotResponse(BaseModel):
     # Backend-only contract: ops/audit consumers read it; the UI
     # treats it as opaque.
     partitions: Optional[dict] = None
+    # Failed standalone Entra reads, keyed by Graph collection path.
+    entraCoverageGaps: Optional[dict] = None
 
 
 class SnapshotItemResponse(BaseModel):

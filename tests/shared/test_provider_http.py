@@ -321,3 +321,82 @@ def test_regular_chat_clients_keep_existing_admission_context():
     context = request_context(Owner(), 'https://graph.microsoft.com/v1.0/chats/chat-A/messages')
     assert context.resource == 'chat:chat-A'
     assert not getattr(context, 'paced_chat', False)
+
+
+async def test_a_route_that_keeps_failing_stops_pausing_and_reaches_the_callers_retry(monkeypatch):
+    """Test VM 2026-12-05, PROVIDER_SCOPED_ADMISSION_ENABLED=true: a permanent 503 on one user's
+    contactFolders paused its contacts backup 7,315 times over 6 hours (job RUNNING forever, a new
+    stuck snapshot stacked per scheduled run). With admission off the same fault settled PARTIAL."""
+    from shared.provider_http import AdmittedHttpClient, _defer_server_error
+    from shared.provider_admission import ProviderDeferred
+    monkeypatch.delenv("PROVIDER_5XX_DEFERRALS", raising=False)
+    assert [_defer_server_error("k") for _ in range(6)] == [True] * 5 + [False]   # default 5
+    monkeypatch.setenv("PROVIDER_5XX_DEFERRALS", "2")
+    status = {"code": 503}
+    async def handler(request):
+        return httpx.Response(status["code"], json={})
+    url = 'https://graph.microsoft.com/v1.0/users/a/contactFolders'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+        client = AdmittedHttpClient(raw, Owner(), limiter=Limiter())
+        for _ in range(2):
+            with pytest.raises(ProviderDeferred):
+                await client.get(url)
+        assert (await client.get(url)).status_code == 503        # the caller's bounded retry decides now
+        status["code"] = 200
+        assert (await client.get(url)).status_code == 200        # success clears the count
+        status["code"] = 503
+        with pytest.raises(ProviderDeferred):
+            await client.get(url)
+        status["code"] = 429                                      # throttling always pauses
+        for _ in range(5):
+            with pytest.raises(ProviderDeferred):
+                await client.get(url)
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.d = {}
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.d:
+            return False
+        self.d[key] = value
+        return True
+    async def get(self, key):
+        return self.d.get(key)
+    async def unlink(self, key):
+        self.d.pop(key, None)
+
+
+async def test_a_route_failing_past_the_give_up_time_fails_for_good_across_turns(monkeypatch):
+    """Test VM 2026-12-05: the per-turn retry budget restarted with every new turn (~90 turns per
+    35 min), so the contacts backup still never settled. The give-up clock is fleet-wide (Redis):
+    once a request has answered 5xx for PROVIDER_5XX_GIVE_UP_S it raises the same
+    GraphRetryExhaustedError the admission-off path raises, and the backup records it as failed."""
+    from shared import provider_http
+    from shared.provider_http import AdmittedHttpClient
+    from shared.provider_admission import ProviderDeferred
+    from shared.graph_ratelimit import GraphRetryExhaustedError
+    redis, clock = _FakeRedis(), [1000.0]
+    monkeypatch.setattr(provider_http.time, "time", lambda: clock[0])
+    monkeypatch.setenv("PROVIDER_5XX_GIVE_UP_S", "900")
+    class RedisLimiter(Limiter):
+        async def redis(self):
+            return redis
+    status = {"code": 503}
+    async def handler(request):
+        return httpx.Response(status["code"], json={})
+    url = 'https://graph.microsoft.com/v1.0/users/a/contactFolders'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+        turn1 = AdmittedHttpClient(raw, Owner(), limiter=RedisLimiter())
+        with pytest.raises(ProviderDeferred):
+            await turn1.get(url)
+        provider_http._SERVER_ERRORS.clear()                    # a new turn on another worker
+        clock[0] += 901
+        turn2 = AdmittedHttpClient(raw, Owner(), limiter=RedisLimiter())
+        with pytest.raises(GraphRetryExhaustedError):
+            await turn2.get(url)
+        status["code"] = 200                                    # recovered: the clock resets
+        assert (await turn2.get(url)).status_code == 200
+        status["code"] = 503
+        with pytest.raises(ProviderDeferred):
+            await turn2.get(url)

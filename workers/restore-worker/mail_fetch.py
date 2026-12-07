@@ -49,6 +49,22 @@ def _normalize_containers(source_container: ContainerCandidates,
     return tuple(out)
 
 
+def _row_containers(row) -> List[str]:
+    """Per-row extra containers: dedup relocations, the legacy mailbox fallback,
+    and — for ARCHIVE_* rows — the archive container, where
+    shared/archive_enrichment.py stores archive attachment bytes. Callers pass
+    only mail containers as ``source_container``, so without this every archive
+    item with a file attachment failed EML/MBOX export."""
+    extra = list(getattr(row, "_source_container_candidates", None) or ())
+    if getattr(row, "_mailbox_fallback_container", None):
+        extra.append(row._mailbox_fallback_container)
+    tenant_id = getattr(row, "tenant_id", None)
+    if tenant_id and str(getattr(row, "item_type", "") or "").startswith("ARCHIVE_"):
+        from shared.azure_storage import azure_storage_manager
+        extra.append(azure_storage_manager.get_container_name(str(tenant_id), "archive"))
+    return extra
+
+
 async def _download_first_hit(shard, containers: Sequence[str], blob_path: str):
     """Try each container in order; return (bytes, container) on first hit
     or (None, None) on miss across all candidates. ``download_blob`` returns
@@ -76,6 +92,13 @@ from shared.mime_builder import AttachmentRef  # noqa: E402
 from shared.mail_raw import email_blob_reader, load_mail_raw  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+
+class AttachmentUnavailable(RuntimeError):
+    """A captured attachment (it has ``blob_path``) could not be read back —
+    storage outage or lost blob. Fails the whole message so the export
+    counts it and ends PARTIAL; rows the backup never captured (no
+    ``blob_path`` / ``inline_b64``) are still skipped quietly."""
 
 
 async def fetch_message(item, shard, source_container: ContainerCandidates) -> Optional[dict]:
@@ -115,11 +138,7 @@ async def fetch_message(item, shard, source_container: ContainerCandidates) -> O
     # (RESOURCE_TYPE_TO_WORKLOADS), plus any per-item fallback the call
     # site stamped (legacy `_mailbox_fallback_container` is still honored
     # but the canonical attribute is `_source_container_candidates`).
-    item_extra = list(getattr(item, "_source_container_candidates", None) or ())
-    legacy_fb = getattr(item, "_mailbox_fallback_container", None)
-    if legacy_fb:
-        item_extra.append(legacy_fb)
-    container_candidates = _normalize_containers(source_container, item_extra)
+    container_candidates = _normalize_containers(source_container, _row_containers(item))
 
     # Legacy fallback — some SnapshotItem rows were created before blob_path
     # was persisted. Reconstruct by listing blobs under the snapshot's prefix
@@ -230,7 +249,7 @@ async def gather_item_attachments(
         return []
 
     max_bytes = int(
-        _os.environ.get("PST_MAX_ATTACHMENT_BYTES", str(50 * 1024 * 1024))
+        _os.environ.get("PST_MAX_ATTACHMENT_BYTES", str(150 * 1024 * 1024))
     )
     out: List[AttachmentRef] = []
     for att in email_att_rows:
@@ -251,14 +270,10 @@ async def gather_item_attachments(
                 # ponytail: uses the folder shard for nested-email blobs;
                 # add per-att backend resolution if cross-backend toggles
                 # ever split a nested-email blob from its parent message.
-                item_extra = list(
-                    getattr(att, "_source_container_candidates", None) or ()
-                )
-                legacy_fb = getattr(att, "_mailbox_fallback_container", None)
-                if legacy_fb:
-                    item_extra.append(legacy_fb)
-                containers = _normalize_containers(source_container, item_extra)
+                containers = _normalize_containers(source_container, _row_containers(att))
                 raw, _hit = await _download_first_hit(shard, containers, blob_path)
+                if raw is None:
+                    raise AttachmentUnavailable(f"itemAttachment {name}: stored bytes unreadable")
             elif inline_b64:
                 raw = _b64.b64decode(inline_b64)
             if not raw:
@@ -274,6 +289,8 @@ async def gather_item_attachments(
                 continue
             nested = _json.loads(raw.decode("utf-8"))
             out.append(build_nested_message_attachment(nested))
+        except AttachmentUnavailable:
+            raise
         except Exception as exc:
             logger.warning(
                 "gather_item_attachments: skipping itemAttachment %s: %s: %s",
@@ -287,7 +304,8 @@ async def _file_attachment_ref(att, ed: dict, source_container: ContainerCandida
     """A stored ``fileAttachment`` row as an :class:`AttachmentRef`. Bytes come
     from ``extra_data.inline_b64`` (small attachments) or the row's own backend
     via ``blob_path``. Rows the backup could not resolve carry neither and are
-    skipped; the backup already marked that snapshot PARTIAL."""
+    skipped; the backup already marked that snapshot PARTIAL. A captured row
+    whose bytes cannot be read raises :class:`AttachmentUnavailable`."""
     import base64 as _b64
 
     name = getattr(att, "name", None) or "attachment"
@@ -297,17 +315,15 @@ async def _file_attachment_ref(att, ed: dict, source_container: ContainerCandida
             raw = _b64.b64decode(ed["inline_b64"])
         elif getattr(att, "blob_path", None):
             from shared.azure_storage import azure_storage_manager
-            extra = list(getattr(att, "_source_container_candidates", None) or ())
-            if getattr(att, "_mailbox_fallback_container", None):
-                extra.append(att._mailbox_fallback_container)
             raw, _hit = await _download_first_hit(
                 azure_storage_manager.get_shard_for_item(att),
-                _normalize_containers(source_container, extra),
+                _normalize_containers(source_container, _row_containers(att)),
                 att.blob_path,
             )
     except Exception as exc:
-        logger.warning("file attachment %s: %s: %s", name, type(exc).__name__, exc)
-        return None
+        raise AttachmentUnavailable(f"file attachment {name}: {type(exc).__name__}: {exc}") from exc
+    if raw is None and getattr(att, "blob_path", None) and not ed.get("inline_b64"):
+        raise AttachmentUnavailable(f"file attachment {name}: stored bytes unreadable")
     if not raw:
         logger.warning("file attachment %s: no stored bytes, skipped", name)
         return None
@@ -347,7 +363,7 @@ async def gather_attachments(
     """
     import os as _os
     max_bytes = int(
-        _os.environ.get("PST_MAX_ATTACHMENT_BYTES", str(50 * 1024 * 1024))
+        _os.environ.get("PST_MAX_ATTACHMENT_BYTES", str(150 * 1024 * 1024))
     )
     if not include_attachments or not att_paths:
         return []
@@ -414,9 +430,9 @@ async def gather_attachments(
                         "attachment stream miss container=%s path=%s: %s: %s",
                         cand, p, type(exc).__name__, exc,
                     )
-            # All candidates failed — yield nothing so the writer sees an
-            # empty stream rather than crashing.
-            return
+            # All candidates failed: the bytes were captured, so this is a
+            # storage failure — fail the message rather than ship it empty.
+            raise AttachmentUnavailable(f"attachment {p}: stored bytes unreadable")
         out.append(AttachmentRef(
             name=name,
             content_type="application/octet-stream",

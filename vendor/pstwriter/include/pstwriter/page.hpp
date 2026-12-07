@@ -46,6 +46,11 @@ array<uint8_t, kPageSize> buildAMap(Ib ibAMap, uint64_t fileSize) noexcept;
 // ============================================================================
 array<uint8_t, kPageSize> buildEmptyPMap(uint64_t ibPMap) noexcept;
 
+// Legacy map page (PMap / FMap / FPMap, [MS-PST] §2.2.2.7.3-6) at `ib`:
+// body bytes all `fill`, PAGETRAILER.bid == ib. Still mandatory at their
+// fixed intervals even though readers use the DList instead.
+array<uint8_t, kPageSize> buildMapPage(uint8_t pageType, uint64_t ib, uint8_t fill) noexcept;
+
 // ============================================================================
 // buildDListPage — emit the DLISTPAGE at file offset 0x4200 ([MS-PST]
 // §2.2.2.7.4). Without it, scanpst surfaces "PMap page @17920" errors

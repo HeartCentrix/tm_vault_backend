@@ -51,6 +51,7 @@ async def setup_worker(store, bw, monkeypatch, items, *, blob=False, legacy=Fals
     monkeypatch.setenv("ONEDRIVE_FLUSH_INTERVAL_S", "60")
     monkeypatch.setenv("ONEDRIVE_FLUSH_BACKLOG_CAP", "1000")
     monkeypatch.setenv("ONEDRIVE_RETRY_QUEUE_ENABLED", "false")
+    monkeypatch.setattr(bw, "_ONEDRIVE_REFETCH_DELAY_S", 0, raising=False)
     calls = []
 
     source_items = {item["id"]: deepcopy(item) for item in items}

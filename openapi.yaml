@@ -3846,7 +3846,7 @@ components:
           description: "PST only: grouping unit for output files (AFI parity)"
         pstSplitSizeGb:
           type: integer
-          default: 45
+          default: 20
           minimum: 5
           maximum: 49
           description: "PST only: auto-rotate threshold below the 50 GB Unicode PST cap"

@@ -424,6 +424,22 @@ def test_generic_export_download_still_works_for_its_owner():
     assert r.status_code == _NOT_READY
 
 
+def test_partial_export_is_downloadable(monkeypatch):
+    """A restore-worker export with some failed items ends PARTIAL; its file
+    is still served (not 409 "not ready"). result={} has no blob -> 422."""
+    from shared.azure_storage import azure_storage_manager
+    monkeypatch.setattr(azure_storage_manager, "get_default_shard", lambda: object())
+    parent, chats, snap = _chats_world(VICTIM)
+    job = _generic_export_job(TENANT_A, status=JobStatus.PARTIAL, resource=chats, snapshot=snap)
+    sess = _FakeSession(
+        jobs=[job], tenants=[_tenant(TENANT_A, ORG_A)],
+        resources=[parent, chats], snapshots=[snap],
+    )
+    user = _token(tenant_ids=[TENANT_A], email=VICTIM)
+    r = _client(sess, user).get(f"/api/v1/jobs/export/{job.id}/download")
+    assert r.status_code == 422
+
+
 def test_generic_export_download_still_tenant_scoped():
     job = _generic_export_job(TENANT_B)
     sess = _FakeSession(jobs=[job], tenants=[_tenant(TENANT_A, ORG_A), _tenant(TENANT_B, ORG_B)])

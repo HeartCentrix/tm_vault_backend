@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import UUID
 
 from shared.config import settings
 from shared.graph_client import GraphClient
@@ -35,13 +36,6 @@ UI_SECTION_TO_ITEM_TYPE: Dict[str, str] = {
     "security": "ENTRA_DIR_SECURITY",
     "adminunits": "ENTRA_DIR_ADMIN_UNIT",
     "intune": "ENTRA_DIR_INTUNE",
-}
-
-# Buckets within multi-bucket sections that are read-only (download
-# only). Dropped from the plan even if selected.
-_READ_ONLY_BUCKETS: Dict[str, set] = {
-    "ENTRA_DIR_SECURITY": {"Alerts", "Risky Users"},
-    "ENTRA_DIR_INTUNE": {"Devices"},
 }
 
 # Section restore order — earlier sections' objects may be referenced
@@ -63,6 +57,7 @@ SECTION_ORDER: Tuple[str, ...] = (
 class EntraPlan:
     """Phase-1 output: items bucketed by item_type."""
     sections: Dict[str, List[Any]] = field(default_factory=dict)
+    export_only: int = 0
 
 
 @dataclass
@@ -123,15 +118,33 @@ class EntraRestoreEngine:
 
         for it in items:
             kind = getattr(it, "item_type", None)
-            if kind not in SECTION_SPECS:  # read-only section (AUDIT, etc.)
-                continue
             if allowed_types is not None and kind not in allowed_types:
                 continue
-            # Drop read-only buckets within multi-bucket sections.
-            if kind in _READ_ONLY_BUCKETS:
-                extra = getattr(it, "extra_data", None) or {}
-                bucket_key = "_sec_bucket" if kind == "ENTRA_DIR_SECURITY" else "_intune_bucket"
-                if extra.get(bucket_key) in _READ_ONLY_BUCKETS[kind]:
+            extra = getattr(it, "extra_data", None) or {}
+            raw = extra.get("raw") or {}
+            if kind not in SECTION_SPECS or extra.get("entra_export_only"):
+                plan.export_only += 1
+                continue
+            if kind == "ENTRA_DIR_ROLE" and (raw.get("isBuiltIn") is not False or raw.get("roleTemplateId")):
+                plan.export_only += 1
+                continue
+            if kind == "ENTRA_DIR_APPLICATION" and (
+                (raw.get("_app_bucket") or extra.get("_app_bucket")) == "Enterprise Applications"
+                or raw.get("servicePrincipalType")
+                or raw.get("@odata.type") == "#microsoft.graph.servicePrincipal"
+            ):
+                plan.export_only += 1
+                continue
+            # The security writer only targets Conditional Access policies.
+            if kind == "ENTRA_DIR_SECURITY" and (raw.get("_sec_bucket") or extra.get("_sec_bucket")) != "Conditional Access":
+                plan.export_only += 1
+                continue
+            if kind == "ENTRA_DIR_INTUNE":
+                bucket = raw.get("_intune_bucket") or extra.get("_intune_bucket")
+                # The existence sieve targets compliance; the writer picks its
+                # route from @odata.type. Require both routes to agree.
+                if bucket != "Compliance Policies" or "compliance" not in (raw.get("@odata.type") or "").lower():
+                    plan.export_only += 1
                     continue
             plan.sections.setdefault(kind, []).append(it)
         return plan
@@ -333,7 +346,7 @@ class EntraRestoreEngine:
 
     async def run(self, items: List[Any]) -> Dict[str, Any]:
         plan = self.build_plan(items, self.sections)
-        summary = {"unchanged": 0, "updated": 0, "created": 0, "failed": 0, "skipped": 0}
+        summary = {"unchanged": 0, "updated": 0, "created": 0, "failed": 0, "skipped": plan.export_only}
         all_outcomes: List[EntraOutcome] = []
 
         global_sem = asyncio.Semaphore(settings.ENTRA_RESTORE_GLOBAL_POOL)
@@ -383,14 +396,13 @@ class EntraRestoreEngine:
 
             if item_type == "ENTRA_DIR_GROUP" and self.include_group_membership:
                 rb = await self._reconcile_group_memberships(outcomes, section_items)
-                summary["members_added"] = summary.get("members_added", 0) + rb["added"]
-                summary["members_removed"] = summary.get("members_removed", 0) + rb["removed"]
-                summary["members_failed"] = summary.get("members_failed", 0) + rb["failed"]
             elif item_type == "ENTRA_DIR_ADMIN_UNIT" and self.include_au_membership:
                 rb = await self._reconcile_au_memberships(outcomes, section_items)
-                summary["members_added"] = summary.get("members_added", 0) + rb["added"]
-                summary["members_removed"] = summary.get("members_removed", 0) + rb["removed"]
-                summary["members_failed"] = summary.get("members_failed", 0) + rb["failed"]
+            else:
+                continue
+            for key, count in rb.items():
+                counter = f"members_{key}"
+                summary[counter] = summary.get(counter, 0) + count
 
         summary["items"] = [o.__dict__ for o in all_outcomes]
         return summary
@@ -400,98 +412,92 @@ class EntraRestoreEngine:
     async def _reconcile_group_memberships(
         self, group_outcomes: List[EntraOutcome], snap_items: List[Any],
     ) -> Dict[str, int]:
-        """Reconcile membership for each successfully-restored group.
-        Adds missing members, removes extras. Counts rolled into
-        summary at the run-level."""
         from shared.graph_entra import set_group_members
-        from shared.graph_batch import BatchRequest, batch_requests
-
-        snap_by_ext = {s.external_id: s for s in snap_items}
-        to_rebind = []
-        for o in group_outcomes:
-            if o.outcome in ("failed", "skipped"):
-                continue
-            snap = snap_by_ext.get(o.external_id)
-            if not snap:
-                continue
-            raw = (snap.extra_data or {}).get("raw") or {}
-            desired = self._extract_member_ids(raw.get("members") or [])
-            to_rebind.append((o.graph_id or o.external_id, desired))
-
-        if not to_rebind:
-            return {"added": 0, "removed": 0, "failed": 0}
-
-        # Fetch live members via /$batch. One request per group.
-        reqs = [
-            BatchRequest(id=f"members-{i}", method="GET",
-                         url=f"/groups/{gid}/members?$select=id")
-            for i, (gid, _) in enumerate(to_rebind)
-        ]
-        responses = await batch_requests(self.graph._post, reqs)
-        totals = {"added": 0, "removed": 0, "failed": 0}
-        for (gid, desired), resp in zip(to_rebind, responses):
-            body = (resp or {}).get("body") or {}
-            live_ids = [m.get("id") for m in (body.get("value") or []) if m.get("id")]
-            result = await set_group_members(
-                self.graph, group_id=gid,
-                desired_member_ids=desired, live_member_ids=live_ids,
-            )
-            for k in totals:
-                totals[k] += result.get(k, 0)
-        return totals
+        return await self._replay_memberships(
+            group_outcomes, snap_items, "/groups", set_group_members, "group_id",
+        )
 
     async def _reconcile_au_memberships(
         self, au_outcomes: List[EntraOutcome], snap_items: List[Any],
     ) -> Dict[str, int]:
         from shared.graph_entra import set_admin_unit_members
-        from shared.graph_batch import BatchRequest, batch_requests
+        return await self._replay_memberships(
+            au_outcomes, snap_items, "/directory/administrativeUnits", set_admin_unit_members, "au_id",
+        )
 
+    async def _replay_memberships(
+        self, outcomes: List[EntraOutcome], snap_items: List[Any], collection: str,
+        set_members, id_arg: str,
+    ) -> Dict[str, int]:
+        """Add captured missing members after verifying both inventories.
+
+        Never removes a live member. Rows from older builds (``_members``
+        without ``_members_complete``) are replayed the same additive way and
+        counted as ``legacy_additive``. Admin units whose membership was never
+        captured count as ``not_captured``. Neither is a failure.
+        """
+        totals = {"added": 0, "removed": 0, "failed": 0, "skipped": 0, "preserved": 0,
+                  "legacy_additive": 0, "not_captured": 0}
         snap_by_ext = {s.external_id: s for s in snap_items}
-        to_rebind = []
-        for o in au_outcomes:
-            if o.outcome in ("failed", "skipped"):
+        for outcome in outcomes:
+            if outcome.outcome in ("failed", "skipped"):
                 continue
-            snap = snap_by_ext.get(o.external_id)
-            if not snap:
+            snap = snap_by_ext.get(outcome.external_id)
+            raw = (getattr(snap, "extra_data", None) or {}).get("raw")
+            desired = None
+            legacy = False
+            if isinstance(raw, dict) and "_members" in raw:
+                desired = self._membership_ids(raw.get("_members"))
+                legacy = raw.get("_members_complete") is not True
+            if desired is None:
+                not_captured = (collection == "/directory/administrativeUnits"
+                                and isinstance(raw, dict) and "_members" not in raw
+                                and "_members_complete" not in raw)
+                totals["not_captured" if not_captured else "skipped"] += 1
                 continue
-            raw = (snap.extra_data or {}).get("raw") or {}
-            desired = self._extract_member_ids(raw.get("members") or [])
-            to_rebind.append((o.graph_id or o.external_id, desired))
-
-        if not to_rebind:
-            return {"added": 0, "removed": 0, "failed": 0}
-
-        reqs = [
-            BatchRequest(id=f"au-members-{i}", method="GET",
-                         url=f"/directory/administrativeUnits/{aid}/members?$select=id")
-            for i, (aid, _) in enumerate(to_rebind)
-        ]
-        responses = await batch_requests(self.graph._post, reqs)
-        totals = {"added": 0, "removed": 0, "failed": 0}
-        for (aid, desired), resp in zip(to_rebind, responses):
-            body = (resp or {}).get("body") or {}
-            live_ids = [m.get("id") for m in (body.get("value") or []) if m.get("id")]
-            result = await set_admin_unit_members(
-                self.graph, au_id=aid,
-                desired_member_ids=desired, live_member_ids=live_ids,
-            )
-            for k in totals:
-                totals[k] += result.get(k, 0)
+            try:
+                object_id = str(UUID(outcome.graph_id or outcome.external_id))
+                url = f"{self.graph.GRAPH_URL}{collection}/{object_id}/members"
+                live: set[str] = set()
+                next_links: set[str] = set()
+                complete = False
+                async for page in self.graph._iter_pages(url, params={"$select": "id"}):
+                    member_ids = self._membership_ids(page.get("value"))
+                    if complete or member_ids is None:
+                        raise ValueError("invalid membership page")
+                    live.update(member_ids)
+                    complete = "@odata.nextLink" not in page
+                    if not complete:
+                        link = page["@odata.nextLink"]
+                        if not isinstance(link, str) or not link or link in next_links:
+                            raise ValueError("invalid membership continuation")
+                        next_links.add(link)
+                if not complete:
+                    raise ValueError("membership inventory ended before its final page")
+                # The v1.0 group endpoint may omit service-principal members.
+                # Keep every live link and add only proven missing captured links.
+                result = await set_members(
+                    self.graph, desired_member_ids=sorted(desired | live),
+                    live_member_ids=sorted(live), **{id_arg: object_id},
+                )
+                totals["added"] += result["added"]
+                totals["failed"] += result["failed"]
+                totals["preserved"] += len(live - desired)
+                totals["legacy_additive"] += legacy
+            except Exception:
+                totals["failed"] += 1
         return totals
 
     @staticmethod
-    def _extract_member_ids(members_field: Any) -> List[str]:
-        """Flatten snapshot member lists. Accepts either a list of
-        dicts ({"id": "..."}) or a list of odata.bind URLs ending in
-        the object id. Returns a plain list of ids."""
-        out: List[str] = []
-        if isinstance(members_field, list):
-            for m in members_field:
-                if isinstance(m, dict) and "id" in m:
-                    out.append(m["id"])
-                elif isinstance(m, str):
-                    if "directoryObjects/" in m:
-                        out.append(m.rsplit("/", 1)[-1])
-                    else:
-                        out.append(m)
-        return out
+    def _membership_ids(rows: Any) -> Optional[set[str]]:
+        if not isinstance(rows, list):
+            return None
+        ids = set()
+        for member in rows:
+            if not isinstance(member, dict) or not isinstance(member.get("id"), str):
+                return None
+            try:
+                ids.add(str(UUID(member["id"])))
+            except ValueError:
+                return None
+        return ids

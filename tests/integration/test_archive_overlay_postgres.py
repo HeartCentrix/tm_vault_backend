@@ -165,3 +165,45 @@ async def test_durable_copy_compaction_reads_an_overlay_priors_whole_inventory(s
         summary = await archive_final_gate(db, snap, generation=ledger.generation)
     assert await _inventory(store, ledger.fence.snapshot_id) == _expected(items3, {'m00': '1'})
     assert (summary['files_succeeded'], summary['files_failed']) == (39, 0)
+
+
+async def test_overlay_removals_insert_leaves_job_row_writable_and_plans_custom(store, monkeypatch):
+    """Live 29a427b: the removals INSERT ran 12 min (bad generic plan) inside the transaction that held the
+    job row FOR UPDATE, blocking 39 sibling progress/lease writes. The job row is only validated (KEY SHARE),
+    and the INSERT plans with its literal ids (force_custom_plan)."""
+    import asyncio
+    from sqlalchemy.exc import DBAPIError
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'true')
+    await _run(store, ITEMS)
+    ledger = await capture(store)
+    await _observe(ledger, {**ITEMS, 'm01': '2'})
+    prior, _ = await ledger.baseline()
+    async with store.factory.begin() as db:
+        await db.execute(text('CREATE TABLE plan_probe (mode text)'))
+        await db.execute(text("""CREATE FUNCTION slow_removals() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                INSERT INTO plan_probe VALUES (current_setting('plan_cache_mode')); PERFORM pg_sleep(1.5); RETURN NULL;
+            END $$"""))
+        await db.execute(text('CREATE TRIGGER slow_removals BEFORE INSERT ON snapshot_overlay_removals '
+                              'FOR EACH STATEMENT EXECUTE FUNCTION slow_removals()'))
+    classify = asyncio.create_task(ledger.classify(prior))
+    async with store.factory() as db:
+        for _ in range(100):
+            if await db.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() "
+                                    "AND query LIKE '%INSERT INTO snapshot_overlay_removals%' AND state = 'active'")):
+                break
+            await db.rollback()
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail('removals INSERT never started')
+    try:
+        async with store.factory.begin() as db:
+            await db.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            await db.execute(text('UPDATE jobs SET progress_pct = 42 WHERE id = :id'), {'id': ledger.fence.job_id})
+        blocked = False
+    except DBAPIError as exc:
+        assert 'lock timeout' in str(exc).lower()
+        blocked = True
+    await classify
+    assert not blocked, 'job row write blocked while the removals INSERT ran'
+    async with store.factory() as db:
+        assert (await db.execute(text('SELECT mode FROM plan_probe'))).scalars().all() == ['force_custom_plan']

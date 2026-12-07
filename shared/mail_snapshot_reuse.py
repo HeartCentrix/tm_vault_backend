@@ -7,6 +7,8 @@ yet each copied its whole mailbox (Rohit 7,085 rows: 280 s wall for 31 s of copy
 """
 from __future__ import annotations
 
+import os
+
 from sqlalchemy import text
 
 from shared.copy_executor import newest_first, nul_safe_metadata
@@ -68,6 +70,43 @@ async def reuse_unchanged_mail_snapshot(session, *, resource_id, target_snapshot
     pointed = await point_at(session, target_snapshot_id=target_snapshot_id, prior_snapshot_id=prior.id,
                              marker="mail_reused_prior")
     return prior.id if pointed else None
+
+
+def mail_attachment_heal_max(env=None) -> int:
+    """``MAIL_ATTACHMENT_HEAL_MAX``: messages per mailbox (per shard) whose missed attachments one run
+    re-fetches; default 1000. A run that hits it settles PARTIAL so the next run carries on."""
+    try:
+        return max(1, int((os.environ if env is None else env).get("MAIL_ATTACHMENT_HEAL_MAX") or 1000))
+    except ValueError:
+        return 1000
+
+
+async def mail_attachments_to_heal(session, *, resource_id, target_snapshot_id, current_job_id,
+                                   folder_ids=None, limit=1000):
+    """Raw messages of the prior inventory that declare attachments but own no attachment row at all,
+    when that inventory rests on a PARTIAL snapshot: its attachment phase can die part-way, and later
+    incrementals fetch only changed mail, so those attachments were never retried while every newer
+    backup said COMPLETED. A row with resolved=false is a recorded failure, not a gap. ``folder_ids``
+    keeps a mail shard to its own folders. A history with no PARTIAL snapshot costs no scan."""
+    p = {"rid": str(resource_id), "tsid": str(target_snapshot_id),
+         "jid": str(current_job_id) if current_job_id else None}
+    prior = (await session.execute(text(
+        "SELECT p.id FROM snapshots p LEFT JOIN snapshots b ON b.id = p.overlay_base_id "
+        f"WHERE p.id = {MAIL_PRIOR_SNAPSHOT_SQL} AND 'PARTIAL' IN (p.status::text, b.status::text)"), p)).first()
+    if prior is None:
+        return []
+    p.update(prior=str(prior.id), lim=int(limit), whitelist=folder_ids is not None,
+             fids=[str(f) for f in (folder_ids or []) if f])
+    m = nul_safe_metadata("e")
+    rows = await session.scalars(text(
+        f"SELECT {m}->'raw' FROM snapshot_items_effective(CAST(:prior AS uuid)) e "
+        f"WHERE e.item_type = 'EMAIL' AND ({m}->'raw'->>'hasAttachments') = 'true' "
+        f"AND (NOT :whitelist OR ({m}->'raw'->>'parentFolderId') = ANY(CAST(:fids AS TEXT[]))) "
+        "AND e.external_id NOT IN (SELECT COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1)) "
+        "    FROM snapshot_items_effective(CAST(:prior AS uuid)) a WHERE a.item_type = 'EMAIL_ATTACHMENT' "
+        "    AND COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1)) IS NOT NULL) "
+        "LIMIT :lim"), p)
+    return [r for r in rows if isinstance(r, dict)]
 
 
 def mail_unchanged_reuse_enabled(env=None) -> bool:

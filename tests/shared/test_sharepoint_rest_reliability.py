@@ -1,6 +1,7 @@
 """REST pagination and streaming must fail closed without replaying bytes."""
 from contextlib import asynccontextmanager
 import os
+import json
 import secrets
 
 import httpx
@@ -183,6 +184,25 @@ async def test_list_discovery_preserves_exact_subweb_and_reports_rest_failure(mo
     assert called == [('tenant.sharepoint.com', 'https://tenant.sharepoint.com/sites/main/sub')]
 
 
+async def test_list_discovery_keeps_the_rest_base_type_on_graph_and_rest_only_lists(client_factory, monkeypatch):
+    def route(request, _):
+        assert "BaseType" in request.url.params["$select"].split(",")
+        return httpx.Response(200, json={"value": [
+            {"Id": "list", "BaseType": 0, "BaseTemplate": 100},
+            {"Id": "library", "BaseType": 1, "BaseTemplate": 109},
+        ]})
+
+    async with client_factory(route) as (client, _):
+        async def graph(url, **kwargs):
+            if url.endswith("/lists"):
+                return {"value": [{"id": "list", "list": {"template": "genericList"}}]}
+            return {"webUrl": WEB}
+
+        monkeypatch.setattr(client, "_get", graph)
+        result = await client.get_sharepoint_site_lists(f"{HOST},collection,web", strict_rest=True)
+    assert {row["id"]: row["_rest_base_type"] for row in result["value"]} == {"list": 0, "library": 1}
+
+
 async def test_rest_collection_follows_all_pages_and_detects_multi_page_cycle(monkeypatch):
     gc = GraphClient('app', 'secret', 'tenant')
     calls = []
@@ -287,3 +307,144 @@ async def test_list_items_can_be_read_from_a_modified_date(client_factory):
         assert rows == [{"Id": 1}]
         _ = [x async for x in client.iter_sharepoint_list_items_via_rest(HOST, WEB, "list")]
     assert seen == ["Modified ge datetime'2026-11-06T08:03:35Z'", None]
+
+
+async def test_person_fields_of_a_list_come_from_one_filtered_fields_request(client_factory):
+    seen = []
+    def route(req, n):
+        seen.append((req.method, req.url.path, dict(req.url.params)))
+        return httpx.Response(200, json={"value": [{"InternalName": "AssignedTo"}, {"InternalName": "Reviewers"}]})
+    async with client_factory(route) as (client, _):
+        assert await client.get_sharepoint_person_fields(HOST, WEB, "list") == ["AssignedTo", "Reviewers"]
+    assert seen == [("GET", "/sites/a/child/_api/web/lists(guid'list')/fields", {
+        "$filter": "(TypeAsString eq 'User' or TypeAsString eq 'UserMulti') and ReadOnlyField eq false and Hidden eq false",
+        "$select": "InternalName"})]
+
+
+async def test_validate_update_list_item_posts_form_values_and_returns_per_field_results(client_factory):
+    seen = []
+    def route(req, n):
+        seen.append((req.method, req.url.path, req.headers.get("content-type"), json.loads(req.content)))
+        return httpx.Response(200, json={"value": [
+            {"FieldName": "Website", "HasException": False, "ErrorMessage": None},
+            {"FieldName": "Owner", "HasException": True, "ErrorMessage": "The user does not exist or is not unique."}]})
+    form = [{"FieldName": "Website", "FieldValue": "https://x, X"}, {"FieldName": "Owner", "FieldValue": '[{"Key": "o@x"}]'}]
+    async with client_factory(route) as (client, _):
+        results = await client.validate_update_sharepoint_list_item(WEB, "list", "7", form)
+    assert seen == [("POST", "/sites/a/child/_api/web/lists(guid'list')/items(7)/ValidateUpdateListItem",
+                     "application/json;odata=nometadata", {"formValues": form, "bNewDocumentUpdate": False})]
+    assert [r["HasException"] for r in results] == [False, True]
+
+
+async def test_validate_update_list_item_reads_the_verbose_shape_and_fails_loudly(client_factory):
+    def route(req, n):
+        if n == 1:
+            return httpx.Response(200, json={"d": {"ValidateUpdateListItem": {"results": [{"FieldName": "A", "HasException": False}]}}})
+        return httpx.Response(403, json={"error": {"code": "-2147024891", "message": "Access denied."}})
+    async with client_factory(route) as (client, _):
+        assert await client.validate_update_sharepoint_list_item(WEB, "list", 7, []) == [{"FieldName": "A", "HasException": False}]
+        with pytest.raises(Exception):
+            await client.validate_update_sharepoint_list_item(WEB, "list", 7, [])
+
+
+PEOPLE_SELECT = ("Id,AssignedTo/EMail,AssignedTo/Name,AssignedTo/Title,"
+                 "Reviewers/EMail,Reviewers/Name,Reviewers/Title")
+AMIT = {"EMail": "amit@x", "Name": "i:0#.f|membership|amit@x", "Title": "Amit"}
+ROWS = [{"Id": 1, "FieldValuesAsText": {"Title": "a"}, "AssignedToId": 10, "ReviewersId": [10]},
+        {"Id": 2, "FieldValuesAsText": {"Title": "b"}}]
+
+
+def _real_sharepoint(seen, person=None):
+    """Mirrors SharePoint Online (8wkpkx 2026-12-07): $expand=FieldValuesAsText with a person column expand is
+    HTTP 500 'Unknown Error'; a person expand not named in $select is 400; Id + person props page is 200."""
+    def route(req, n):
+        sel, exp = req.url.params.get("$select"), req.url.params.get("$expand", "")
+        seen.append((sel, exp, req.url.params.get("$filter")))
+        expanded = [p for p in ("AssignedTo", "Reviewers") if p in exp.split(",")]
+        if expanded and "FieldValuesAsText" in exp:
+            return httpx.Response(500, json={"odata.error": {"code": "-1, System.Exception", "message": {"value": "Unknown Error"}}})
+        if expanded and not all(f"{p}/" in (sel or "") for p in expanded):
+            return httpx.Response(400, json={"odata.error": {"code": "-1", "message": {"value": "The query to field is not valid."}}})
+        if expanded:
+            return person(req, n) if person else httpx.Response(200, json={"value": [
+                {"Id": 1, "AssignedTo": AMIT, "Reviewers": [AMIT]}, {"Id": 2}]})
+        return httpx.Response(200, json={"value": [dict(r) for r in ROWS]})
+    return route
+
+
+async def test_person_logins_come_from_a_separate_id_page_merged_into_the_proven_rows_page(client_factory):
+    seen = []
+    async with client_factory(_real_sharepoint(seen)) as (client, _):
+        rows = [x async for x in client.iter_sharepoint_list_items_via_rest(
+            HOST, WEB, "list", person_fields=["AssignedTo", "Reviewers"])]
+    assert seen == [(PEOPLE_SELECT, "AssignedTo,Reviewers", None), (None, "FieldValuesAsText,File", None)]
+    assert rows == [{**ROWS[0], "AssignedTo": AMIT, "Reviewers": [AMIT]}, ROWS[1]]
+
+
+async def test_changed_rows_read_filters_the_person_page_the_same_way(client_factory):
+    seen = []
+    async with client_factory(_real_sharepoint(seen)) as (client, _):
+        rows = [x async for x in client.iter_sharepoint_list_items_via_rest(
+            HOST, WEB, "list", modified_since="2026-12-07T00:00:00Z", person_fields=["AssignedTo"])]
+    assert [f for _, _, f in seen] == ["Modified ge datetime'2026-12-07T00:00:00Z'"] * 2
+    assert rows[0]["AssignedTo"] == AMIT
+
+
+def _person_failure(kind):
+    def person(req, n):
+        if kind == "timeout":
+            raise httpx.ReadTimeout("slow")
+        if kind == "500 on page 2" and "$skiptoken" not in req.url.params:
+            return httpx.Response(200, json={"value": [{"Id": 1, "AssignedTo": AMIT}], "odata.nextLink": str(
+                req.url.copy_merge_params({"$skiptoken": "Paged=TRUE&p_ID=1"}))})
+        return httpx.Response(400 if kind == "400" else 500, json={"error": {"code": "-1", "message": "Unknown Error"}})
+    return person
+
+
+@pytest.mark.parametrize("kind,person_calls", [("500", 2), ("400", 1), ("timeout", 2), ("500 on page 2", 3)])
+async def test_a_failing_person_page_backs_the_list_up_promptly_without_logins(client_factory, caplog, kind, person_calls):
+    """Never the 900 s server-error give-up: one quick retry, then every row without logins (never a mix)."""
+    seen = []
+    async with client_factory(_real_sharepoint(seen, _person_failure(kind))) as (client, state):
+        rows = [x async for x in client.iter_sharepoint_list_items_via_rest(
+            HOST, WEB, "list", person_fields=["AssignedTo", "Reviewers"])]
+    assert rows == [{**r, "_person_logins_unavailable": True} for r in ROWS]
+    assert [e for _, e, _ in seen].count("AssignedTo,Reviewers") == person_calls
+    assert sum(state["sleeps"]) <= 10
+    assert "sp_person_logins_unavailable list=list" in caplog.text
+
+
+async def test_lists_without_person_columns_read_exactly_as_before(client_factory):
+    seen = []
+    async with client_factory(_real_sharepoint(seen)) as (client, _):
+        rows = [x async for x in client.iter_sharepoint_list_items_via_rest(HOST, WEB, "list", person_fields=[])]
+    assert seen == [(None, "FieldValuesAsText,File", None)] and rows == ROWS
+
+
+async def test_rest_list_schema_and_taxonomy_term_are_metadata_only(client_factory):
+    term_guid = "dd0b6962-9844-5943-b3e9-d7e7ecc0cbf2"
+    seen = []
+
+    def route(req, n):
+        seen.append((req.method, req.url.path, dict(req.url.params)))
+        if n == 1:
+            return httpx.Response(200, json={"value": [
+                {"InternalName": "Link", "TypeAsString": "URL"},
+                {"InternalName": "Region", "TypeAsString": "TaxonomyFieldType"},
+            ]})
+        return httpx.Response(200, json={"d": {"results": [
+            {"IdForTerm": term_guid, "Term": "Global"},
+        ]}})
+
+    async with client_factory(route) as (client, _):
+        assert await client.get_sharepoint_rest_field_types(WEB, "list") == {
+            "Link": "URL", "Region": "TaxonomyFieldType",
+        }
+        assert await client.get_sharepoint_taxonomy_label(WEB, term_guid.upper()) == "Global"
+        assert await client.get_sharepoint_taxonomy_label(WEB, "7") is None
+    assert len(seen) == 2
+    assert seen[0][0:2] == ("GET", "/sites/a/child/_api/web/lists(guid'list')/fields")
+    assert seen[0][2]["$select"] == "InternalName,TypeAsString"
+    assert seen[1] == ("GET", "/sites/a/child/_api/site/rootweb/lists/getbytitle('TaxonomyHiddenList')/items", {
+        "$select": "IdForTerm,Term", "$filter": f"IdForTerm eq '{term_guid}'", "$top": "10",
+    })

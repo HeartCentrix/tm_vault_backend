@@ -27,6 +27,7 @@ from shared.schemas import (
 from shared.message_bus import message_bus, create_backup_message, create_restore_message
 from shared.batch_pending import classify_scope, BatchPendingState
 from shared.audit import emit_backup_triggered, internal_audit_headers
+from shared.job_outcome import job_outcome
 from shared.security import get_current_user_from_token
 from shared.sla_workloads import filter_resource_map_by_policy_flags
 from shared.tier2_discovery import chunk_user_ids
@@ -578,7 +579,12 @@ async def _create_batch_backup_jobs(
     try:
         requested_ids = list(resources_map.keys())
         async with db.begin_nested():
-            inflight_rows = (await db.execute(
+            # Serialize triggers per tenant until this transaction commits its
+            # Job rows (the final db.commit below), so two concurrent triggers
+            # can't both pass this check before either job is visible.
+            from shared.backup_inflight import lock_backup_trigger_tenants
+            await lock_backup_trigger_tenants(db, (r.tenant_id for r in resources_map.values()))
+            inflight_rows = list((await db.execute(
                 text(
                     """
                     SELECT DISTINCT s.resource_id, s.job_id
@@ -586,18 +592,22 @@ async def _create_batch_backup_jobs(
                     WHERE s.resource_id = ANY(:rids)
                       AND s.status = 'IN_PROGRESS'
                       AND s.started_at > NOW() - INTERVAL '1 hour'
-                    UNION
-                    SELECT DISTINCT bid AS resource_id, j.id AS job_id
-                      FROM jobs j
-                      CROSS JOIN LATERAL unnest(
-                          COALESCE(j.batch_resource_ids, ARRAY[]::uuid[])
-                      ) AS bid
-                     WHERE j.status::text IN ('QUEUED','RUNNING')
-                       AND bid = ANY(cast(:rids AS uuid[]))
-                       AND COALESCE(j.spec->>'batch_id', '') = COALESCE(:bid, '')
                     """
                 ),
-                {"rids": requested_ids, "bid": batch_id or ''},
+                {"rids": requested_ids},
+            )).all())
+            # Any BACKUP job, ANY batch (scheduled, manual, retry) still owing
+            # this resource — the scheduler's own in-flight definition. It was
+            # limited to this request's batch_id, so a scheduled job queued <1 s
+            # earlier (no snapshot yet) was missed and both captured the same
+            # chats in parallel.
+            from shared.backup_inflight import inflight_members, member_in_flight
+            _m = inflight_members()
+            inflight_rows += (await db.execute(
+                select(_m.c.resource_id, _m.c.job_id).where(
+                    member_in_flight(_m),
+                    _m.c.resource_id.in_([UUID(r) for r in requested_ids]),
+                ).distinct()
             )).all()
         if inflight_rows:
             inflight_resource_ids = {str(r[0]) for r in inflight_rows}
@@ -907,7 +917,14 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
         snapshotsInProgress=(roll or {}).get("snapshots_in_progress"),
         copy_work=copy_work,
         unavailableAttachmentCount=(job.result or {}).get("unavailable_attachment_count", 0),
+        outcome=job_outcome(job),
     )
+
+
+def _job_status_body(job) -> dict:
+    """The restore/export status the UI polls: state, progress and the outcome (why PARTIAL)."""
+    return {"jobId": str(job.id), "status": job.status.value if hasattr(job.status, 'value') else str(job.status),
+            "progress": job.progress_pct or 0, "outcome": job_outcome(job)}
 
 
 @app.get("/api/v1/jobs", dependencies=[Depends(require_principal)])
@@ -2405,7 +2422,7 @@ async def trigger_restore(
 
     Authorization (see export_authz): this is an export-producing path too —
     `files_export_or_restore` forwards restoreType=EXPORT_ZIP here and
-    `/api/v1/jobs/export/{id}/download` serves any COMPLETED job that has a
+    `/api/v1/jobs/export/{id}/download` serves any COMPLETED/PARTIAL job that has a
     blob_path regardless of Job.type. So it takes the same gate: every
     requested snapshot/item, plus EVERY destination the restore engines steer
     by, must resolve to a resource the caller is entitled to and owns (or holds
@@ -2689,7 +2706,7 @@ async def get_restore_status(
     # /jobs/export/{id}/status so one spelling of "status" is not laxer than
     # the other.
     await ensure_job_access(db, user, job)
-    return {"jobId": str(job.id), "status": job.status.value if hasattr(job.status, 'value') else str(job.status), "progress": job.progress_pct or 0}
+    return _job_status_body(job)
 
 
 @app.get("/api/v1/jobs/restore/history", dependencies=[Depends(require_principal)])
@@ -3127,7 +3144,7 @@ async def get_export_status(
     # Job ids are enumerable (GET /api/v1/jobs), so this route leaked the
     # existence and progress of anyone's export until it grew a gate.
     await ensure_job_access(db, user, job)
-    return {"jobId": str(job.id), "status": job.status.value if hasattr(job.status, 'value') else str(job.status), "progress": job.progress_pct or 0}
+    return _job_status_body(job)
 
 
 @app.get("/api/v1/jobs/export/{job_id}/download")
@@ -3141,7 +3158,7 @@ async def download_export_zip(
     Restore-worker uploads the built ZIP to the `exports` Azure container at
     `exports/{job_id}/export_{timestamp}.zip` and stores the path in
     `Job.spec.result.blob_path`. We:
-      1. Look up the job + verify it's COMPLETED + EXPORT_ZIP-typed
+      1. Look up the job + verify it's COMPLETED/PARTIAL + EXPORT_ZIP-typed
       2. Download the blob bytes from `exports`
       3. Stream them back as a ZIP attachment
 
@@ -3159,7 +3176,7 @@ async def download_export_zip(
         raise HTTPException(status_code=404, detail="Job not found")
     await ensure_job_access(db, user, job)
     status_val = job.status.value if hasattr(job.status, "value") else str(job.status)
-    if status_val != "COMPLETED":
+    if status_val not in ("COMPLETED", "PARTIAL"):  # PARTIAL: some items failed, file still served
         raise HTTPException(status_code=409, detail=f"Export not ready (status={status_val})")
 
     # Worker persists upload metadata in Job.result (not Job.spec).

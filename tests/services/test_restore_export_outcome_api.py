@@ -1,0 +1,94 @@
+"""A PARTIAL restore/export says why (live check on 29a427b): the reason (failed_count,
+manual_actions, error) lived only in Job.result. Activity details read backup snapshots only, and the
+job/restore/export status APIs returned status + progress. Now every one of them carries the outcome."""
+from __future__ import annotations
+
+import ast
+import asyncio
+import pathlib
+import sys
+from types import SimpleNamespace
+from typing import Dict, Optional
+
+from shared.job_outcome import job_outcome
+from shared.models import JobStatus
+from shared.schemas import JobResponse
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+RESTORE_RESULT = {"restored_count": 8, "failed_count": 2, "restore_type": "IN_PLACE",
+                  "manual_actions": ["2 mail attachment(s) could not be restored; their messages were restored "
+                                     "without them and counted as failed."], "done_with_errors": True}
+
+
+def _helper(path, name, **globs):
+    tree = ast.parse((ROOT / path).read_text())
+    fn = next(n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name)
+    module = type(sys)(f"under_test_{name}")
+    module.__dict__.update(globs)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(ROOT / path), "exec"), module.__dict__)
+    return getattr(module, name)
+
+
+def _job(jtype, result, status=JobStatus.PARTIAL):
+    return SimpleNamespace(id="00000000-0000-0000-0000-000000000001", type=SimpleNamespace(value=jtype),
+                           status=status, created_at=None, updated_at=None, completed_at=None, resource_id=None,
+                           tenant_id=None, error_message=None, bytes_processed=0, result=result, spec={},
+                           progress_pct=100)
+
+
+def test_partial_restore_outcome_counts_actions_and_summary():
+    assert job_outcome(_job("RESTORE", RESTORE_RESULT)) == {
+        "restoredCount": 8, "failedCount": 2, "skippedCount": 0,
+        "manualActions": RESTORE_RESULT["manual_actions"],
+        "summary": "2 of 10 items failed · " + RESTORE_RESULT["manual_actions"][0]}
+
+
+def test_partial_export_outcome_counts_exported_items():
+    out = job_outcome(_job("EXPORT", {"exported_count": 5, "failed_count": 1, "skipped_count": 2,
+                                      "error": "1 item's blob is missing"}))
+    assert out["exportedCount"] == 5 and "restoredCount" not in out
+    assert out["summary"] == "1 of 6 items failed, 2 skipped · 1 item's blob is missing"
+
+
+def test_clean_restore_has_counts_but_no_summary_and_backups_have_no_outcome():
+    assert job_outcome(_job("RESTORE", {"restored_count": 3, "failed_count": 0}, JobStatus.COMPLETED))["summary"] is None
+    assert job_outcome(_job("BACKUP", {"total_bytes": 9})) is None
+    assert job_outcome(_job("RESTORE", None)) is None
+
+
+def test_long_summary_is_capped():
+    out = job_outcome(_job("RESTORE", {"restored_count": 1, "failed_count": 1, "manual_actions": ["x" * 900, "y"]}))
+    assert len(out["summary"]) <= 300 and out["summary"].endswith("(+1 more)")
+
+
+def test_job_response_carries_the_outcome():
+    build = _helper("services/job-service/main.py", "_build_job_response", JobResponse=JobResponse,
+                    Optional=Optional, Dict=Dict, _project_job_progress=lambda job, roll: 100,
+                    job_outcome=job_outcome)
+    assert build(_job("RESTORE", RESTORE_RESULT), None).outcome["failedCount"] == 2
+    assert build(_job("BACKUP", {}), None).outcome is None
+
+
+def test_restore_and_export_status_bodies_carry_the_outcome():
+    body = _helper("services/job-service/main.py", "_job_status_body", job_outcome=job_outcome)
+    out = body(_job("RESTORE", RESTORE_RESULT))
+    assert out["status"] == "PARTIAL" and out["progress"] == 100
+    assert out["outcome"]["summary"].startswith("2 of 10 items failed")
+    src = (ROOT / "services/job-service/main.py").read_text()
+    for route in ("get_restore_status", "get_export_status"):
+        fn = src[src.index(f"async def {route}("):]
+        assert "return _job_status_body(job)" in fn[:fn.index("\n@app.")]
+
+
+class _NoSnapshotIssues:
+    async def execute(self, *a, **k):
+        return SimpleNamespace(all=lambda: [])
+
+
+def test_activity_details_of_a_partial_restore_say_why():
+    texts = _helper("services/audit-service/main.py", "_job_issue_texts", JobStatus=JobStatus, Dict=Dict,
+                    text=lambda s: s, job_issues_sql=lambda m: "", _ab_mod=None, job_outcome=job_outcome)
+    restore, backup = _job("RESTORE", RESTORE_RESULT), _job("BACKUP", RESTORE_RESULT)
+    backup.id = "00000000-0000-0000-0000-000000000002"
+    out = asyncio.run(texts(_NoSnapshotIssues(), [restore, backup]))
+    assert out == {restore.id: job_outcome(restore)["summary"]}   # backup issue text unchanged (snapshots only)

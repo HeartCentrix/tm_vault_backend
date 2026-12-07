@@ -23,6 +23,7 @@ _PREPAID_STORAGE = ContextVar('prepaid_storage_bytes', default=None)
 _TRANSFER = ContextVar('provider_logical_transfer', default=None)
 _RECEIPT = ContextVar('provider_receipt_drain', default=None)
 _LIVE_WAIT = ContextVar('provider_live_wait', default=None)
+_HOLD = ContextVar('provider_hold_turn', default=None)
 _DRAIN_EXPIRED = 'provider_concurrency_drain_expired'
 CONCURRENCY_DRAIN_SECONDS = 300
 
@@ -327,8 +328,56 @@ def check_provider_turn():
         raise ProviderBudgetExhausted('provider unit original deadline exhausted')
 
 
+@asynccontextmanager
+async def provider_hold_turn_scope():
+    """Work that starts over when cut short (a refused chat's export capture: its staged rows are dropped and
+    the next turn re-reads the whole export; fresh-1 2026-12-05, 26k rows, never finished): a provider deferral
+    raised inside is this task's own (defer_provider), slept out by the request that met it
+    (wait_held_deferral) and the request sent again, for at most GRAPH_MAX_CUMULATIVE_WAIT_SECONDS in all.
+    Past that the turn is handed back as before; cancellation (shutdown, lost work lease) still stops it."""
+    execution = current_execution()
+    marker = _HOLD.set((execution, [float(os.getenv('GRAPH_MAX_CUMULATIVE_WAIT_SECONDS', '14400'))]))
+    try:
+        if execution is None:
+            yield
+        else:
+            # Local admission contention waits in place too (no turn-wide congestion drain).
+            async with provider_live_wait_scope():
+                yield
+    finally:
+        _HOLD.reset(marker)
+
+
+def _held(execution):
+    hold = _HOLD.get()
+    return hold is not None and hold[0] is execution
+
+
+async def wait_held_deferral(deferred):
+    """Sleep until ``deferred``'s next eligible time (Microsoft's Retry-After, the admission rate window) so its
+    request can be sent again; a deferral outside provider_hold_turn_scope, or past its wait budget, ends the turn."""
+    execution = current_execution()
+    wait = max(0.0, (deferred.next_eligible_at - datetime.now(timezone.utc)).total_seconds())
+    if not _held(execution):
+        raise deferred
+    left = _HOLD.get()[1]
+    if wait > left[0]:
+        if execution is None:
+            raise deferred.error
+        raise execution.defer(deferred.error) from deferred.error
+    left[0] -= wait
+    check_provider_turn()
+    logger.info('provider_held_wait stage=%s wait_s=%.1f budget_left_s=%.0f',
+                getattr(deferred.error, 'stage', None), wait, left[0])
+    await asyncio.sleep(wait)
+    check_provider_turn()
+
+
 def defer_provider(error):
     execution = _EXECUTION.get()
+    if _held(execution):
+        # This task's own wait (wait_held_deferral), not the turn's: siblings and later requests go on.
+        raise ProviderTurnDeferred(error) from error
     if execution is None:
         raise error
     # The cause is this task's own response; a sibling deferred by the same turn has none.

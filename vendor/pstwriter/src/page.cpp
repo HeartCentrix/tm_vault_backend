@@ -80,9 +80,14 @@ array<uint8_t, kPageSize> buildAMap(Ib ibAMap, uint64_t fileSize) noexcept
 // ============================================================================
 array<uint8_t, kPageSize> buildEmptyPMap(uint64_t ibPMap) noexcept
 {
+    return buildMapPage(ptype::kPMap, ibPMap, 0xFFu);
+}
+
+array<uint8_t, kPageSize> buildMapPage(uint8_t pageType, uint64_t ib, uint8_t fill) noexcept
+{
     array<uint8_t, kPageSize> page{};
-    for (size_t i = 0; i < kPageBodySize; ++i) page[i] = 0xFFu;
-    writePageTrailer(page, ptype::kPMap, Bid::makeAmap(ibPMap), Ib{ibPMap});
+    for (size_t i = 0; i < kPageBodySize; ++i) page[i] = fill;
+    writePageTrailer(page, pageType, Bid::makeAmap(ib), Ib{ib});
     return page;
 }
 
@@ -166,17 +171,21 @@ array<uint8_t, kPageSize> buildDListPageMulti(uint64_t                     ibDLi
         return page;
     }
 
-    const uint64_t ibAMap0 = amapIbs.front();
+    // dwPageNum is the AMap's absolute index (AMap[0] at 0x4400), so a
+    // caller may pass just the tail AMaps of a large file (<= 119 fit).
+    const uint64_t ibAMap0 = 0x4400u;
 
     page[0] = 0;                                              // bFlags
-    page[1] = static_cast<uint8_t>(amapIbs.size());           // cEntDList
+    // rgDListPageEnt holds at most 476 / 4 = 119 entries.
+    const size_t nEnt = amapIbs.size() < 119u ? amapIbs.size() : 119u;
+    page[1] = static_cast<uint8_t>(nEnt);                     // cEntDList
     // [2..3] wPadding — left zero
     writeU32(page.data(), 4, 0u);                             // ulCurrentPage = AMap[0]
 
     // rgEntDList[N], 4 bytes each, packed as
     //   bits  0..19 dwPageNum   (= (ibAMapN - ibAMap0) / kAMapCoverage)
     //   bits 20..31 dwFreeSlots (free 64-byte slots in that AMap)
-    for (size_t i = 0; i < amapIbs.size(); ++i) {
+    for (size_t i = 0; i < nEnt; ++i) {
         const uint64_t ibN          = amapIbs[i];
         const uint32_t pageNum      = static_cast<uint32_t>(
                                           (ibN - ibAMap0) / kAMapCoverage);

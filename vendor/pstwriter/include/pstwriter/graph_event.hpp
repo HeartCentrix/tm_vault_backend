@@ -86,6 +86,25 @@ enum class ShowAs : uint8_t {
 // ============================================================================
 // GraphEvent — root event object. Subset of Graph "event" resource.
 // ============================================================================
+// Graph patternedRecurrence (recurrencePattern + recurrenceRange).
+struct RecurrencePattern {
+    std::string type;               // daily | weekly | absoluteMonthly | relativeMonthly | absoluteYearly | relativeYearly
+    int32_t     interval   {1};
+    int32_t     month      {0};     // 1..12 (yearly)
+    int32_t     dayOfMonth {0};     // 1..31 (absolute*)
+    std::vector<std::string> daysOfWeek;
+    std::string firstDayOfWeek;     // default sunday
+    std::string index;              // first | second | third | fourth | last (relative*)
+};
+
+struct RecurrenceRange {
+    std::string type;               // endDate | noEnd | numbered
+    std::string startDate;          // YYYY-MM-DD
+    std::string endDate;            // YYYY-MM-DD
+    int32_t     numberOfOccurrences {0};
+    std::string recurrenceTimeZone;
+};
+
 struct GraphEvent {
     // Identity
     std::string id;
@@ -129,6 +148,19 @@ struct GraphEvent {
     std::string seriesMasterId;
     std::string originalStartTimeZone;
     std::string originalEndTimeZone;
+    std::string originalStart;      // exception/occurrence: original start (UTC DateTimeOffset)
+
+    // Series master: Graph `recurrence` (hasRecurrence false when null).
+    bool              hasRecurrence {false};
+    RecurrencePattern pattern;
+    RecurrenceRange   range;
+    // Exporter-injected on a series master: its modified occurrences
+    // (``_exceptions``, full Graph event JSON) and the original starts of
+    // its plain occurrences (``_occurrences``: originalStart strings or
+    // dateTimeTimeZone objects) — the deleted (cancelled) instance dates
+    // are the pattern dates missing from both.
+    std::vector<GraphEvent>       exceptions;
+    std::vector<DateTimeTimeZone> occurrenceStarts;
 
     // Organizer + attendees
     EmailAddress         organizer;

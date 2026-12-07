@@ -245,7 +245,8 @@ struct HierarchyTcRow {
 // by sub-folder Hierarchy tables that have no children.
 // ============================================================================
 TcResult buildFolderHierarchyTc(const HierarchyTcRow* rows,
-                                size_t                rowCount);
+                                size_t                rowCount,
+                                Nid                   rowMatrixSubnode = Nid{0u});
 
 // ============================================================================
 // ContentsTcRow — input to the row-populated buildFolderContentsTc(...).
@@ -441,6 +442,23 @@ constexpr uint16_t kLidContactItemData        = 0x800A;  // dispid 0x8007 — Pt
 constexpr uint16_t kLidAbProviderEmailList    = 0x800B;  // dispid 0x8028 — PtypMultipleInteger32
 constexpr uint16_t kLidAbProviderArrayType    = 0x800C;  // dispid 0x8029 — PtypInteger32
 constexpr uint16_t kLidEmail1OriginalEntryId  = 0x800D;  // dispid 0x8085 — PtypBinary
+
+// TM-10 — recurring series ([MS-OXOCAL] 2.2.1.44 / 2.2.1.39-41) and
+// exception embedded messages (2.2.10.1), PSETID_Appointment.
+constexpr uint16_t kLidAppointmentRecur       = 0x800E;  // dispid 0x8216 — PtypBinary
+constexpr uint16_t kLidRecurring              = 0x800F;  // dispid 0x8223 — PtypBoolean
+constexpr uint16_t kLidRecurrenceType         = 0x8010;  // dispid 0x8231 — PtypInteger32
+constexpr uint16_t kLidClipStart              = 0x8011;  // dispid 0x8235 — PtypTime
+constexpr uint16_t kLidClipEnd                = 0x8012;  // dispid 0x8236 — PtypTime
+constexpr uint16_t kLidTimeZoneStruct         = 0x8013;  // dispid 0x8233 — PtypBinary
+constexpr uint16_t kLidTimeZoneDescription    = 0x8014;  // dispid 0x8234 — PtypString
+constexpr uint16_t kLidTzDefRecur             = 0x8015;  // dispid 0x8260 — PtypBinary
+constexpr uint16_t kLidTzDefStartDisplay      = 0x8016;  // dispid 0x825E — PtypBinary
+constexpr uint16_t kLidTzDefEndDisplay        = 0x8017;  // dispid 0x825F — PtypBinary
+constexpr uint16_t kLidExceptionReplaceTime   = 0x8018;  // dispid 0x8228 — PtypTime
+constexpr uint16_t kLidFExceptionalBody       = 0x8019;  // dispid 0x8206 — PtypBoolean
+// Contact photo ([MS-OXOCNTC] 2.2.1.8.1), PSETID_Address.
+constexpr uint16_t kLidHasPicture             = 0x801A;  // dispid 0x8015 — PtypBoolean
 
 // ============================================================================
 // buildNameToIdMapPc — emit the §2.4.7 NID_NAME_TO_ID_MAP PC (NID 0x0061).

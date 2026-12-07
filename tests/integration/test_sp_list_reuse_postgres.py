@@ -82,6 +82,18 @@ def test_a_list_whose_only_change_is_its_modified_date_reads_rows_changed_since_
     assert changed_since(touched, None, NOW) is None and changed_since(None, prior, NOW) is None
 
 
+def test_typed_list_rows_are_reread_before_the_old_file_inventory_can_be_carried():
+    worker = _worker()
+    walked = (NOW - timedelta(days=2)).isoformat()
+    prior = {"rest_signature": SIG, "rest_walked_at": walked}
+    typed = {**SIG, "row_format": "typed_list_item"}
+    modified = {**typed, "modified": "2026-11-06T08:04:35Z"}
+    assert worker.sp_list_reusable(typed, prior, NOW) is None
+    assert worker.sp_list_changed_since(modified, prior, NOW) is None
+    assert worker.sp_list_reusable(typed, {**prior, "rest_signature": typed}, NOW) == walked
+    assert worker.sp_list_changed_since(modified, {**prior, "rest_signature": typed}, NOW) == (walked, "2026-11-01T09:59:00Z")
+
+
 async def test_rows_read_again_are_left_out_of_the_carry_forward(store, monkeypatch):
     worker_module = _worker()
     monkeypatch.setattr(worker_module, "async_session_factory", store.factory)

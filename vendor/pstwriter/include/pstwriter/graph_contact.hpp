@@ -92,6 +92,12 @@ struct GraphContact {
 
     // Categories (string array — Graph)
     std::vector<std::string> categories;
+
+    // Contact photo, injected by the exporter as
+    // ``_photo: {contentBytes (base64), contentType}`` (Graph keeps it at
+    // /contacts/{id}/photo/$value, not on the resource).
+    std::vector<uint8_t> photo;
+    std::string          photoContentType;
 };
 
 // ============================================================================

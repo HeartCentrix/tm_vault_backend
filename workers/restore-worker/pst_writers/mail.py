@@ -45,10 +45,6 @@ class MailPstWriter(PstWriterBase):
     item_type = "EMAIL"
     collect_batch = 16         # same order of fan-out as the MBOX/EML exporter's fetch batch
     cli_kind = "mail"
-    # Block budget defaults from the base class (3 blocks/msg for PC +
-    # Recipient TC + body subnode; attachment data adds blocks based on
-    # per-item byte size). No item-count cap — the chunker bin-packs by
-    # estimated block consumption against ``_MAX_BLOCKS_PER_CHUNK``.
     # Retained so callers / tests that introspect ``standard_folder_type``
     # (the Aspose-era field) keep working. pstwriter's CLI hard-codes the
     # folder name to "Inbox" for mail; this string is informational only.
@@ -120,6 +116,9 @@ class MailPstWriter(PstWriterBase):
                     item_extra.append(legacy_fb)
                 containers = _normalize_containers(source_container, item_extra)
                 raw, _hit = await _download_first_hit(att_shard, containers, blob_path)
+                if raw is None:
+                    from mail_fetch import AttachmentUnavailable
+                    raise AttachmentUnavailable(f"itemAttachment {_name}: stored bytes unreadable")
             elif inline_b64:
                 raw = base64.b64decode(inline_b64)
             if not raw:
@@ -143,6 +142,9 @@ class MailPstWriter(PstWriterBase):
                 "isInline": False,
             }
         except Exception as exc:
+            from mail_fetch import AttachmentUnavailable
+            if isinstance(exc, AttachmentUnavailable):
+                raise
             print(
                 f"[mail.collect] itemAttachment rebuild failed att={_name}: "
                 f"{type(exc).__name__}: {exc}",
@@ -319,10 +321,15 @@ class MailPstWriter(PstWriterBase):
             )
         except Exception as exc:
             print(f"[mail.collect] DOWNLOAD_EXC att={_att_name}: {type(exc).__name__}: {exc}", flush=True)
-            return None
+            data = None
         print(
             f"[mail.collect] att={_att_name} "
             f"download_returned={'None' if data is None else f'{len(data)} bytes from {hit_container}'}",
             flush=True,
         )
+        if data is None:
+            # Captured (blob_path set) but unreadable: storage failure, not
+            # "never captured" — fail the message so failed_count shows it.
+            from mail_fetch import AttachmentUnavailable
+            raise AttachmentUnavailable(f"file attachment {_att_name}: stored bytes unreadable")
         return data

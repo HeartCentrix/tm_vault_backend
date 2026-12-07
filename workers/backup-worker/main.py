@@ -356,6 +356,45 @@ async def _bulk_upsert_snapshot_items(session, rows: List[Dict[str, Any]]) -> in
     return total
 
 
+async def _mail_attachment_parents_done(snapshot_id) -> set:
+    """Messages whose attachments an earlier, paused turn of this snapshot already stored."""
+    async with async_session_factory() as session:
+        rows = await session.scalars(select(SnapshotItem.extra_data["parent_item_id"].as_string()).where(
+            SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == "EMAIL_ATTACHMENT").distinct())
+        return {r for r in rows if r}
+
+
+async def _mail_attachments_to_heal(snapshot, resource_id, message, limit) -> list:
+    """Messages whose attachments a PARTIAL backup in this mailbox's history never captured."""
+    from shared.mail_snapshot_reuse import mail_attachments_to_heal
+    try:
+        async with async_session_factory() as session:
+            return await mail_attachments_to_heal(
+                session, resource_id=resource_id, target_snapshot_id=snapshot.id, current_job_id=snapshot.job_id,
+                folder_ids=((message or {}).get("partitionFilter") or {}).get("folderIds"), limit=limit)
+    except Exception as exc:
+        print(f"[USER_MAIL] attachment heal skipped for {resource_id}: {type(exc).__name__}: {exc}")
+        return []
+
+
+async def _mail_rows_stored(snapshot_id, ids) -> dict:
+    """{external_id: content_hash} of EMAIL rows an earlier, paused turn of this snapshot stored."""
+    ids = sorted({str(i) for i in ids if i})
+    if not ids:
+        return {}
+    async with async_session_factory() as session:
+        rows = await session.execute(select(SnapshotItem.external_id, SnapshotItem.content_hash).where(
+            SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == "EMAIL",
+            SnapshotItem.external_id.in_(ids)))
+        return {r[0]: r[1] for r in rows}
+
+
+async def _save_mail_attachment_items(items) -> None:
+    from shared.snapshot_item_writes import snapshot_item_rows
+    async with async_session_factory() as session:
+        await _bulk_upsert_snapshot_items(session, snapshot_item_rows(items))
+
+
 async def _persist_entra_snapshot_items(session, items):
     """Provider resumption may replay records already committed by an earlier turn."""
     from shared.snapshot_item_writes import snapshot_item_rows
@@ -2320,6 +2359,9 @@ INCREMENTAL_CURSOR_KEYS: tuple = (
     "drive_delta_tokens_by_site",    # SHAREPOINT_SITE per-site map
     "calendar_delta_tokens",         # USER_CALENDAR default-calendar map
     "calendar_subcalendar_fetched_at",  # USER_CALENDAR sub-calendar throttle
+    "contacts_deltas",               # USER_CONTACTS active per-folder map
+    "channel_delta_tokens",          # TEAMS_CHANNEL / M365_GROUP per-channel delta links
+    "channel_modified_since",        # TEAMS_CHANNEL / M365_GROUP per-channel watermarks
 )
 
 
@@ -2540,8 +2582,10 @@ class EnumerationFailed(Exception):
 
 # The CDN served a different length/version than the item metadata promised (file edited
 # mid-download, stale replica). Re-fetch fresh metadata + downloadUrl this many times before
-# failing the file (Azure 32-user rehearsal: one such file failed a whole drive).
+# failing the file (Azure 32-user rehearsal: one such file failed a whole drive). Item metadata
+# trails the CDN for a few seconds after an edit, so each re-fetch waits first (delay x attempt).
 _ONEDRIVE_SOURCE_REFETCHES = 2
+_ONEDRIVE_REFETCH_DELAY_S = 5.0
 _REFETCH = object()
 
 
@@ -2786,6 +2830,7 @@ def promote_pending_cursors_for_type(
 CHATS_LIST_PAGE_SIZE = 50
 
 SNAPSHOT_DEGRADED_REASON_KEY = "degraded_reason"
+ENTRA_COVERAGE_DEGRADED_REASON = "Entra directory collections could not be captured"
 
 # Per-shard ceiling on full tracebacks logged for dead chat coroutines. A
 # systemic fault (pool exhaustion, a claim-step TypeError) kills EVERY chat
@@ -3412,6 +3457,98 @@ def mailbox_batch_concurrency(raw: Optional[str], default: int = 4) -> int:
     return max(1, value)
 
 
+# A $batch response is read under a 16 MiB byte budget (shared.provider_http); contentBytes is base64
+# (4/3), so one batch of attachments asks for at most this many listed bytes.
+_MAIL_ATT_BATCH_BYTES = 11 * 1024 * 1024
+
+
+def mail_attachment_batch_max_bytes() -> int:
+    """``MAIL_ATT_BATCH_MAX_BYTES`` (default 3 MiB): file attachments up to this listed size are read
+    with their contentBytes in a $batch; larger ones stream from $value. Capped by the batch budget."""
+    return min(_MAIL_ATT_BATCH_BYTES, mailbox_batch_concurrency(
+        os.getenv("MAIL_ATT_BATCH_MAX_BYTES"), default=3 * 1024 * 1024))
+
+
+def small_attachment_reader(graph_client, user_id: str, per_batch: int, sem: asyncio.Semaphore):
+    """``read(msg_id, att_id, size) -> bytes | None`` for a file attachment of listed ``size`` <=
+    mail_attachment_batch_max_bytes(). Concurrent callers share one $batch (<= ``per_batch``
+    subrequests, the mailbox cap, and <= _MAIL_ATT_BATCH_BYTES); one batch is in flight per mailbox
+    and it holds one ``sem`` slot, as one $value did. Never call it while holding ``sem``.
+    None means not read: the caller fetches that file's $value as before. 3bf8d70 made listings
+    metadata-only, so every file had cost its own $value round trip."""
+    import base64
+    from shared.graph_batch import BatchReadError, BatchRequest
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferred
+    queue: List[Tuple[str, str, int, asyncio.Future]] = []
+    lock = asyncio.Lock()
+
+    async def send(take) -> None:
+        try:
+            async with sem:
+                res = await graph_client.batch([
+                    BatchRequest(id=str(i), method="GET", url=f"/users/{user_id}/messages/{m}/attachments/{a}")
+                    for i, (m, a, _, _) in enumerate(take)])
+        except BatchReadError as be:
+            res = be.responses
+        except (ProviderDeferred, ProviderBudgetExhausted):
+            raise
+        except Exception as exc:
+            print(f"  [ATT-BATCH] content batch failed ({type(exc).__name__}: {exc}); reading each $value")
+            res = {}
+        for i, (_, _, _, fut) in enumerate(take):
+            resp = res.get(str(i))
+            body = getattr(resp, "body", None) if getattr(resp, "status", 0) == 200 else None
+            b64 = body.get("contentBytes") if isinstance(body, dict) else None
+            try:
+                content = base64.b64decode(b64, validate=True) if b64 else None
+            except (ValueError, TypeError):
+                content = None
+            if not fut.done():
+                fut.set_result(content)
+
+    async def read(msg_id: str, att_id: str, size: int) -> Optional[bytes]:
+        fut = asyncio.get_running_loop().create_future()
+        queue.append((msg_id, att_id, size, fut))
+        await asyncio.sleep(0)   # let this wave's callers queue, so the first batch is full too
+        async with lock:
+            if not fut.done():
+                take, total = [], 0
+                while queue and len(take) < per_batch and (not take or total + queue[0][2] <= _MAIL_ATT_BATCH_BYTES):
+                    take.append(queue.pop(0))
+                    total += take[-1][2]
+                try:
+                    await send(take)
+                except (Exception, ProviderTurnDeferred) as exc:
+                    for *_, f in take:
+                        if not f.done():
+                            f.set_exception(exc)
+                except BaseException:
+                    for *_, f in take:
+                        if not f.done():
+                            f.set_result(None)
+                    raise
+        return await fut
+    return read
+
+
+def mailbox_attachment_streams(env=None) -> int:
+    """``MAILBOX_ATTACHMENT_STREAMS`` (default 2, 1..4): independently paced Graph clients a shared /
+    room mailbox's attachment step uses. 4 is Exchange's concurrent-request limit per mailbox."""
+    try:
+        return max(1, min(4, int((os.environ if env is None else env).get("MAILBOX_ATTACHMENT_STREAMS") or 2)))
+    except ValueError:
+        return 2
+
+
+def _fresh_graph_stream(client):
+    """Same app and credentials as ``client``, with its own request pacing (built lazily per instance)."""
+    import copy
+    clone = copy.copy(client)
+    clone.__dict__.pop("_policy_cached", None)
+    return clone
+
+
 async def gather_bounded(factories: Iterable[Any], limit: int) -> List[Any]:
     """``asyncio.gather(return_exceptions=True)`` with a concurrency ceiling.
 
@@ -3747,7 +3884,7 @@ def sp_list_changed_since(signature, prior, now, max_age_hours=None):
     date is not missed. Same kill switch and full-read age as sp_list_reusable. Else None."""
     old = (prior or {}).get("rest_signature") or {}
     if (not signature or not old.get("modified") or signature == old
-            or any(signature.get(k) != old.get(k) for k in ("deleted", "count", "title"))):
+            or any(signature.get(k) != old.get(k) for k in ("deleted", "count", "title", "row_format"))):
         return None
     walked = sp_list_reusable(signature, {**prior, "rest_signature": signature}, now, max_age_hours)
     try:
@@ -3931,10 +4068,15 @@ async def _calendar_series_and_single_rows(graph_client, user_id, cal_id, cal_na
 
 async def _stored_calendar_change_keys(resource_id, current_snapshot_id, ids) -> Dict[str, str]:
     """{event id: changeKey} of the newest stored copy of each of `ids` for this calendar resource,
-    over the snapshots Recovery and restore read (FAILED / PENDING_DELETION excluded)."""
+    over the snapshots Recovery and restore read (FAILED / PENDING_DELETION excluded). A series master
+    stored without cancelledOccurrences (older builds, or a failed lookup) gets no key, so it is kept
+    and looked up once more; after that it is dropped as unchanged like any other event."""
     async with async_session_factory() as session:
         rows = await session.execute(text("""
-            SELECT DISTINCT ON (si.external_id) si.external_id, si.metadata->'raw'->>'changeKey'
+            SELECT DISTINCT ON (si.external_id) si.external_id,
+                   CASE WHEN si.metadata->'raw'->>'type' = 'seriesMaster'
+                             AND si.metadata->'raw'->'cancelledOccurrences' IS NULL THEN NULL
+                        ELSE si.metadata->'raw'->>'changeKey' END
             FROM snapshot_items si JOIN snapshots s ON s.id = si.snapshot_id
             WHERE s.resource_id = :r AND s.id IS DISTINCT FROM :cur
               AND si.item_type::text = 'CALENDAR_EVENT' AND si.external_id = ANY(:ids)
@@ -3955,6 +4097,48 @@ def _drop_unchanged_calendar_rows(rows, stored):
     return [row for row in rows if not unchanged(row)]
 
 
+async def _capture_calendar_cancellations(graph_client, user_id, rows):
+    """Attach cancellation IDs to series masters this backup is already writing."""
+    from urllib.parse import quote
+    from shared.graph_batch import BatchReadError, BatchRequest
+
+    requests, masters = [], {}
+    for item_type, _, event_id, metadata, *_ in rows:
+        raw = metadata.get("raw") or {}
+        if (item_type != "CALENDAR_EVENT" or not event_id or raw.get("type") != "seriesMaster"
+                or "@removed" in raw or isinstance(raw.get("cancelledOccurrences"), list)):
+            continue
+        calendar_id = metadata.get("calendarId")
+        calendar_path = f"/calendars/{quote(calendar_id, safe='')}" if calendar_id not in (None, "default") else ""
+        url = (f"/users/{quote(user_id, safe='')}{calendar_path}/events/{quote(event_id, safe='')}"
+               "?$select=changeKey,cancelledOccurrences")
+        request_id = str(len(requests))
+        requests.append(BatchRequest(id=request_id, method="GET", url=url))
+        masters[request_id] = raw
+    # Every lookup hits this one mailbox: Exchange runs at most 4 per (app, mailbox) and 429s the rest.
+    per_batch = min(20, mailbox_batch_concurrency(os.getenv("MAIL_BATCH_PER_MAILBOX"), default=4))
+    responses = {}
+    for start in range(0, len(requests), per_batch):
+        try:
+            responses.update(await graph_client.batch(requests[start:start + per_batch]))
+        except BatchReadError as exc:
+            responses.update(exc.responses)
+        except Exception as exc:
+            # Masters left without cancelledOccurrences are looked up again next sweep.
+            logger.warning("Calendar master cancellation lookup unavailable: %s", type(exc).__name__)
+            break
+    for request_id, raw in masters.items():
+        response = responses.get(request_id)
+        if not response or response.status != 200 or not isinstance(response.body, dict):
+            continue
+        change_key = raw.get("changeKey")
+        if change_key and change_key != response.body.get("changeKey"):
+            continue
+        cancellations = response.body.get("cancelledOccurrences")
+        if isinstance(cancellations, list) and all(isinstance(value, str) for value in cancellations):
+            raw["cancelledOccurrences"] = cancellations
+
+
 _RECORD_DELETIONS_FLAG = {"CALENDAR_EVENT": "CALENDAR_RECORD_DELETIONS", "USER_CONTACT": "CONTACTS_RECORD_DELETIONS"}
 
 
@@ -3967,6 +4151,28 @@ def _records_deletion(item_type, extra) -> bool:
         return False
     flag = _RECORD_DELETIONS_FLAG.get(item_type)
     return bool(flag) and os.getenv(flag, "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def _unseen_contact_tombstones(snapshot, seen_ids) -> List[tuple]:
+    """Deletion rows for a complete full Contacts walk, which restarts delta and so reports no @removed:
+    a contact the newest earlier restore point shows live that the walk did not return was deleted
+    (cf. _tombstone_unseen_onedrive_files). Deleted / Recoverable Items rows come from a plain listing
+    that fails silently, so they are left alone. None with CONTACTS_RECORD_DELETIONS off."""
+    removed = {"raw": {"@removed": True}}
+    if not _records_deletion("USER_CONTACT", removed):
+        return []
+    async with async_session_factory() as session:
+        # Explicit full runs only. Probes idx_snapshot_items_snap_type_ext per restore point of this resource.
+        prior = (await session.execute(text("""
+            SELECT DISTINCT ON (si.external_id) si.external_id, si.name, si.folder_path, si.is_deleted
+            FROM snapshots s JOIN snapshot_items si ON si.snapshot_id = s.id
+            WHERE s.resource_id = :rid AND s.id <> :sid AND s.created_at <= :at
+              AND s.status IN ('COMPLETED', 'PARTIAL') AND si.item_type = 'USER_CONTACT'
+            ORDER BY si.external_id, s.created_at DESC, si.id DESC"""),
+            {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at})).all()
+    return [("USER_CONTACT", name or "(deleted)", ext, {"raw": {"id": ext, "@removed": True}}, folder or "Contacts")
+            for ext, name, folder, deleted in prior
+            if not deleted and ext not in seen_ids and folder not in ("Deleted Items", "Recoverable Items")]
 
 
 async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapshot_id, rows, win_start, win_end):
@@ -4287,10 +4493,82 @@ def contacts_enumeration_degraded_reason(
     )[:300]
 
 
+# PidLidHasPicture: Outlook sets it on a contact that carries a photo.
+CONTACT_HAS_PICTURE_EP = "Boolean {00062004-0000-0000-C000-000000000046} Id 0x8015"
+
+
+async def _capture_contact_photos(
+    graph_client, user_id: str, changed: Dict[str, Dict[str, Any]],
+    folder_ids, photo_store, errors: Optional[List[str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Photo metadata ``{cid -> {blob_path, container, sha256, size,
+    contentType}}`` for the CHANGED contacts that have a photo.
+
+    The delta call itself cannot $expand the HasPicture property (Graph 400s
+    unknown query options there), so one paged ``$select=id`` listing per
+    folder holding a changed contact finds the flagged ids; only those get a
+    ``/photo/$value`` GET. ``photo_store(sha256, bytes)`` uploads and returns
+    ``(container, blob_path)``. A failure leaves the contact row intact
+    and is reported to the optional full-backup error sink."""
+    base = f"{graph_client.GRAPH_URL}/users/{user_id}"
+    parents = {c.get("parentFolderId") for c in changed.values()}
+    lists = sorted(
+        f"{base}/contactFolders/{fid}/contacts" if fid in folder_ids else f"{base}/contacts"
+        for fid in parents
+    )
+    flagged: Set[str] = set()
+    for url in dict.fromkeys(lists):
+        params: Optional[Dict[str, str]] = {
+            "$select": "id", "$top": "999",
+            "$expand": f"singleValueExtendedProperties($filter=id eq '{CONTACT_HAS_PICTURE_EP}')",
+        }
+        pages = 0
+        try:
+            while url and pages < CONTACTS_DELTA_MAX_PAGES:
+                page = await graph_client._get(url, params=params)
+                for c in (page or {}).get("value") or []:
+                    if any(str((ep or {}).get("value")).lower() == "true"
+                           for ep in c.get("singleValueExtendedProperties") or []):
+                        flagged.add(c.get("id"))
+                url, params = (page or {}).get("@odata.nextLink"), None
+                pages += 1
+        except Exception as exc:
+            logger.warning("Contact HasPicture listing failed for %s on %s: %s: %s",
+                           user_id, url[:120], type(exc).__name__, exc)
+        if url and errors is not None:
+            errors.append("contact photo listing did not complete")
+
+    sem = asyncio.Semaphore(4)  # Exchange runs 4 requests per (app, mailbox)
+    out: Dict[str, Dict[str, Any]] = {}
+
+    async def _one(cid: str) -> None:
+        try:
+            async with sem:
+                data, ctype = await graph_client.get_contact_photo(user_id, cid)
+            if not data:
+                if errors is not None:
+                    errors.append("flagged contact photo returned no data")
+                return
+            sha = hashlib.sha256(data).hexdigest()
+            container, blob_path = await photo_store(sha, data)
+            out[cid] = {"blob_path": blob_path, "container": container, "sha256": sha,
+                        "size": len(data), "contentType": ctype or "image/jpeg"}
+        except Exception as exc:
+            logger.warning("Contact photo capture failed for %s/%s: %s: %s",
+                           user_id, cid, type(exc).__name__, exc)
+            if errors is not None:
+                errors.append(f"contact photo capture failed ({type(exc).__name__})")
+
+    await asyncio.gather(*(_one(cid) for cid in sorted(flagged & changed.keys())))
+    return out
+
+
 async def _backup_contacts_for_user(
     graph_client, user_id: str, item_limit: int = 999,
     prior_deltas: Optional[Dict[str, str]] = None,
     enumeration_errors: Optional[List[str]] = None,
+    photo_store=None,
+    require_complete: bool = False,
 ):
     """Aggregate a user's contacts from /contactFolders + (optionally)
     Deleted Items + Recoverable Items folders.
@@ -4320,6 +4598,8 @@ async def _backup_contacts_for_user(
     ``/contactFolders`` listing appends its error there instead of
     vanishing: the custom-folder walks are skipped, so their contacts are
     absent from the run and the caller must settle it PARTIAL.
+    With ``require_complete``, report incomplete contact walks and photo
+    reads to the same sink so an operator's full backup can be retried.
     """
     from shared.config import settings
 
@@ -4337,31 +4617,40 @@ async def _backup_contacts_for_user(
     # a dead cursor on every future run.
     expired_delta_keys: Set[str] = set()
 
+    # fid -> full "/"-joined path ("TMV-Vendors/TMV-Key-Accounts"). /contactFolders lists only the
+    # top level, so walk childFolders breadth-first: one paged listing per folder per run.
     folder_map: dict = {}
     folder_ids: list = []
-    try:
-        f_page = await graph_client._get(
-            f"{graph_client.GRAPH_URL}/users/{user_id}/contactFolders",
-            params={"$top": "100", "$select": "id,displayName"},
-        )
-        for f in (f_page or {}).get("value", []) or []:
+    folders_url = f"{graph_client.GRAPH_URL}/users/{user_id}/contactFolders"
+    pending = [(folders_url, "")]
+    while pending:
+        list_url, parent = pending.pop(0)
+        try:
+            children = []
+            f_page = await graph_client._get(list_url, params={"$top": "100", "$select": "id,displayName"})
+            while True:
+                children += (f_page or {}).get("value", []) or []
+                # Over 100 folders page on; a full walk tombstones what it does not see.
+                if not (f_page or {}).get("@odata.nextLink"):
+                    break
+                f_page = await graph_client._get(f_page["@odata.nextLink"])
+        except Exception as exc:
+            # Not harmless: the per-folder delta walks below never run for
+            # this subtree, so its contacts are absent from this run. Say so,
+            # hand it to the caller's honesty gate (PARTIAL, no unseen-contact
+            # tombstones), and keep walking everything else.
+            where = f"/contactFolders/{parent}/childFolders" if parent else "/contactFolders"
+            print(f"[CONTACTS] folder enumeration failed for {user_id}: {type(exc).__name__}: {exc} ({where})")
+            if enumeration_errors is not None:
+                enumeration_errors.append(f"{where}: {type(exc).__name__}: {exc}")
+            continue
+        for f in children:
             fid = f.get("id")
-            if fid:
-                folder_map[fid] = f.get("displayName") or ""
+            if fid and fid not in folder_map:
+                name = f.get("displayName") or ""
+                folder_map[fid] = f"{parent}/{name}" if parent else name
                 folder_ids.append(fid)
-    except Exception as exc:
-        # Not harmless: with no folder list the per-folder delta walks
-        # below never run, so every contact filed under a custom folder is
-        # absent from this run. Say so, hand it to the caller's honesty
-        # gate, and keep the default-folder (/contacts/delta) walk going.
-        print(
-            f"[CONTACTS] folder enumeration failed for {user_id}: "
-            f"{type(exc).__name__}: {exc}"
-        )
-        if enumeration_errors is not None:
-            enumeration_errors.append(
-                f"/contactFolders: {type(exc).__name__}: {exc}"
-            )
+                pending.append((f"{folders_url}/{fid}/childFolders", folder_map[fid]))
 
     async def _fetch_contacts(url):
         """Plain (non-delta) page walk — preserved for the Deleted-
@@ -4433,6 +4722,8 @@ async def _backup_contacts_for_user(
                         "Contact deltaLink expired (410) for %s — evicting token, "
                         "next run does a full fetch", source_key,
                     )
+                if require_complete and enumeration_errors is not None:
+                    enumeration_errors.append(f"contact delta walk failed ({type(exc).__name__})")
                 return all_rows
             all_rows.extend(page_data.get("value", []) or [])
             params = None
@@ -4457,6 +4748,8 @@ async def _backup_contacts_for_user(
                 "run re-walks in full",
                 CONTACTS_DELTA_MAX_PAGES, source_key, len(all_rows),
             )
+        if require_complete and enumeration_errors is not None and source_key not in new_deltas:
+            enumeration_errors.append("contact delta walk returned no final cursor")
         return all_rows
 
     async def _fetch_messages(url):
@@ -4511,6 +4804,15 @@ async def _backup_contacts_for_user(
         )
         for c in await _fetch_contacts_delta(fid, f_url):
             _ingest_delta_row(c)
+    # Only this run's delta rows changed: photos are fetched for those alone.
+    # An unchanged contact keeps its older row (newest-wins reads) and so its
+    # earlier "photo" metadata, with no refetch.
+    photos: Dict[str, Dict[str, Any]] = {}
+    if photo_store is not None and aggregated:
+        photos = await _capture_contact_photos(
+            graph_client, user_id, dict(aggregated), set(folder_map), photo_store,
+            errors=enumeration_errors if require_complete else None,
+        )
 
     # itemClass isn't a native property of microsoft.graph.message, so
     # filtering by it returns 400. Contact items live in mail folders with
@@ -4571,7 +4873,10 @@ async def _backup_contacts_for_user(
             or (c.get("emailAddresses") or [{}])[0].get("address")
             or "(unnamed)"
         )
-        out_rows.append(("USER_CONTACT", name, cid, {"raw": c}, folder_name))
+        payload = {"raw": c}
+        if cid in photos:
+            payload["photo"] = photos[cid]
+        out_rows.append(("USER_CONTACT", name, cid, payload, folder_name))
     # Tombstones — surface as DELETED rows so the snapshot_items diff
     # layer can mark them removed. payload carries the bare id so the
     # downstream upsert path can locate the existing row.
@@ -4717,6 +5022,318 @@ def partition_loss_degraded_reason(
     if shards_failed > 0 and first_error:
         bits.append(f"first: {first_error[:300]}")
     return "; ".join(bits)
+
+
+async def fetch_channel_replies(graph_client, team_id, channel_id, roots,
+                                errors: Optional[Dict[str, Tuple[bool, str]]] = None) -> Dict[str, List[Dict[str, Any]]]:
+    """Every reply of every root, all pages. Graph's chatMessage has no replyCount, so each root
+    is asked (20 per /$batch); a refused sub-response is re-read alone. A root whose replies
+    stay unreadable is left out, with its permanent-failure flag (403/404/410) and reason in ``errors``."""
+    from shared.graph_batch import BatchRequest
+    from shared.provider_read import ProviderReadError
+    from shared.provider_runtime import ProviderBudgetExhausted
+    ids = [m["id"] for m in roots if m.get("id")]
+    if not ids:
+        return {}
+    try:
+        batch = await graph_client.batch([
+            BatchRequest(id=mid, method="GET", url=f"/teams/{team_id}/channels/{channel_id}/messages/{mid}/replies")
+            for mid in ids])
+    except ProviderBudgetExhausted:
+        raise
+    except Exception as exc:
+        print(f"  [CHANNEL_REPLY] $batch failed ({type(exc).__name__}: {exc}); reading roots one by one")
+        batch = {}
+    replies: Dict[str, List[Dict[str, Any]]] = {}
+    for mid in ids:
+        try:
+            resp = batch.get(mid)
+            page = (resp.body or {}) if resp is not None and 200 <= resp.status < 300 else \
+                await graph_client.get_channel_messages_replies(team_id, channel_id, mid)
+            found = list(page.get("value") or [])
+            while page.get("@odata.nextLink"):
+                page = await graph_client._get(page["@odata.nextLink"])
+                found += page.get("value") or []
+            replies[mid] = found
+        except ProviderBudgetExhausted:
+            raise
+        except Exception as exc:
+            print(f"  [CHANNEL_REPLY] replies of {mid} unreadable: {type(exc).__name__}: {exc}")
+            if errors is not None:
+                status = (exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
+                          else exc.status_code if isinstance(exc, ProviderReadError) else None)
+                errors[mid] = (status in (403, 404, 410), f"{type(exc).__name__}: {exc}"[:200])
+    return replies
+
+
+# A channel's next incremental asks for reply chains changed since its last read began, less
+# this slack for clock skew between us and Graph (duplicates are harmless; gaps are not).
+_CHANNEL_SINCE_SLACK = timedelta(minutes=10)
+# A channel saved before watermarks existed resumes this long before the resource's last backup.
+_CHANNEL_UPGRADE_LOOKBACK = timedelta(days=1)
+# Consecutive permission/not-found (403/404/410) failures before a reply chain is recorded as inaccessible.
+_CHANNEL_REPLY_RETRY_RUNS = 3
+
+
+_HOSTED_CONTENT_ID_RE = re.compile(r"/hostedContents/([^/\"'<>\s]+)/\$value")
+
+
+def _channel_since(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_client, team_id,
+                              ch_list, *, force_full: bool = False) -> Tuple[int, int, List[str]]:
+    """Back up every channel in ``ch_list`` (messages, replies) for the TEAMS_CHANNEL and M365_GROUP
+    handlers; return (items, bytes, names of channels that failed). Incrementals read the reply chains
+    changed since the channel's last read (get_channel_messages ``modified_since``) and re-read only
+    those roots' replies, so the cost follows activity, not history. A failed channel keeps its old
+    cursor, so the next run reads it again. A root whose replies stay unreadable is kept in
+    channel_reply_retry and re-read next run (the channel is reported, so the run settles PARTIAL)
+    until _CHANNEL_REPLY_RETRY_RUNS consecutive permission/not-found failures record it as inaccessible."""
+    from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferred
+
+    shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
+    container = azure_storage_manager.get_container_name(str(tenant.id), "teams")
+    extra = resource.extra_data or {}
+    saved_tokens = {} if force_full else (extra.get("channel_delta_tokens") or {})
+    saved_since = {} if force_full else (extra.get("channel_modified_since") or {})
+    saved_retry = extra.get("channel_reply_retry", {}) or {}
+    listed = extra.get("channel_history_listed") or {}
+    last_backup = getattr(resource, "last_backup_at", None)
+    new_tokens: Dict[str, str] = {}
+    new_since: Dict[str, str] = {}
+    new_listed: Dict[str, bool] = {}
+    new_retry: Dict[str, Dict[str, int]] = {}
+    gave_up: Dict[str, Dict[str, str]] = {}
+
+    hosted_sem = asyncio.Semaphore(settings.chat_hosted_content_concurrency)
+    graph_url = getattr(graph_client, "GRAPH_URL", GraphClient.GRAPH_URL)
+
+    async def capture_hosted(ch_id, ch_name, msg_list, replies_by_msg) -> List[SnapshotItem]:
+        """Inline images (hostedContents) of every root and reply, as CHAT_HOSTED_CONTENT rows like
+        chats keep: one per (message, hosted id), bytes stored once per content (tenant dedup).
+        The Graph URL is built from ids, never taken from the message HTML."""
+        from shared.azure_storage import upload_blob_with_dedup
+        base = f"{graph_url}/teams/{team_id}/channels/{ch_id}/messages"
+        wanted: Dict[Tuple[str, str], str] = {}
+        for root in msg_list:
+            rid = root.get("id")
+            for data, url in [(root, f"{base}/{rid}")] + [
+                    (r, f"{base}/{rid}/replies/{r.get('id')}") for r in replies_by_msg.get(rid) or []]:
+                for hc_id in _HOSTED_CONTENT_ID_RE.findall((data.get("body") or {}).get("content") or ""):
+                    wanted.setdefault((data.get("id"), hc_id), f"{url}/hostedContents/{hc_id}/$value")
+
+        async def one(mid, hc_id, url) -> Optional[SnapshotItem]:
+            async with hosted_sem:
+                try:
+                    stream, ctype, size = await graph_client.get_hosted_content(ch_id, mid, hc_id, url=url)
+                except httpx.HTTPStatusError as e:
+                    if e.response is not None and e.response.status_code in (404, 410):
+                        print(f"[{worker_id}]   [CHANNEL_HC] {ch_name}/{mid}: inline image gone ({e.response.status_code})")
+                        return None
+                    raise
+                buf = bytearray()
+                try:
+                    if not (size and size > settings.chat_hosted_content_max_bytes):
+                        async for chunk in stream:
+                            buf.extend(chunk or b"")
+                finally:
+                    aclose = getattr(stream, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
+            data = bytes(buf)
+            if not data and size:
+                print(f"[{worker_id}]   [CHANNEL_HC] {ch_name}/{mid}: inline image over size cap ({size} B)")
+                return None
+            digest = hashlib.sha256(data).hexdigest()
+            # Graph IDs can make the leaf exceed SeaweedFS's 255-byte filename limit.
+            hosted_key = hashlib.sha256(json.dumps((ch_id, mid, hc_id)).encode()).hexdigest()
+            bp = azure_storage_manager.build_blob_path(
+                str(tenant.id), str(resource.id), str(snapshot.id), f"hosted_{hosted_key}")
+            res = await upload_blob_with_dedup(tenant.id, digest, container, bp, data, shard)
+            if not (isinstance(res, dict) and res.get("success")):
+                raise RuntimeError(f"inline image {hc_id} of {mid} not stored")
+            return SnapshotItem(
+                snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=getattr(snapshot, "backend_id", None),
+                external_id=f"{mid}:{hc_id}", parent_external_id=mid, item_type="CHAT_HOSTED_CONTENT",
+                name=f"inline-{hc_id}"[:255], folder_path=f"channels/{ch_name}",
+                blob_path=res.get("blob_path") or bp, content_size=len(data),
+                content_hash=digest, content_checksum=digest,
+                extra_data={"content_type": ctype, "source_message_id": mid, "chat_id": ch_id,
+                            "container": container, "sha256": digest,
+                            "source_resource_id": str(resource.id)},
+            )
+
+        found = await asyncio.gather(*[one(m, h, u) for (m, h), u in wanted.items()], return_exceptions=True)
+        for r in found:
+            if isinstance(r, BaseException):
+                raise r
+        return [r for r in found if r is not None]
+
+    async def drain_one(ch: Dict[str, Any]) -> Tuple[int, int, Optional[str]]:
+        ch_id = ch.get("id")
+        ch_name = ch.get("displayName", ch_id)
+        since = saved_since.get(ch_id)
+        if not since and saved_tokens.get(ch_id) and last_backup:
+            since = _channel_since((last_backup if last_backup.tzinfo else last_backup.replace(tzinfo=timezone.utc))
+                                   - _CHANNEL_UPGRADE_LOOKBACK)
+        read_from = _channel_since(datetime.now(timezone.utc) - _CHANNEL_SINCE_SLACK)
+        print(f"[{worker_id}]   [CHANNEL_MSG] {ch_name} — fetching messages"
+              f"{f' changed since {since}' if since else ''}...")
+        # Channel delta only reaches back ~8 months, so every channel lists all its history once:
+        # first or forced-full backups, and channels baselined by delta on older builds (no marker).
+        list_history = not listed.get(ch_id) or (not since and not saved_tokens.get(ch_id))
+        if list_history:
+            msgs = await graph_client.list_channel_messages(team_id, ch_id)
+        else:
+            msgs = await graph_client.get_channel_messages(
+                team_id, ch_id, delta_token=saved_tokens.get(ch_id), modified_since=since)
+        msg_list = msgs.get("value", [])
+        # Roots whose replies were unreadable on an earlier run are re-read even when this delta
+        # does not return them (the watermark moved on; they must not be lost).
+        retry = saved_retry.get(ch_id) or {}
+        root_ids = {m.get("id") for m in msg_list}
+        reply_roots = msg_list + [{"id": rid, "_retry_only": True} for rid in retry if rid not in root_ids]
+        reply_errors: Dict[str, Tuple[bool, str]] = {}
+        _rt0 = time.monotonic()
+        replies_by_msg = await fetch_channel_replies(graph_client, team_id, ch_id, reply_roots, reply_errors)
+        print(f"[{worker_id}] [PERF] channel {ch_name}: {len(msg_list)} root(s), "
+              f"{sum(len(v) for v in replies_by_msg.values())} replies in {time.monotonic() - _rt0:.2f}s")
+        upload_tasks, item_metas = [], []
+        for msg in reply_roots:
+            msg_id = msg.get("id", str(uuid.uuid4()))
+            for data, ext, is_reply in [(msg, f"ch_{ch_id}_msg_{msg_id}", False)] * (not msg.get("_retry_only")) + [
+                    (r, f"ch_{ch_id}_msg_{msg_id}_reply_{r.get('id')}", True)
+                    for r in replies_by_msg.get(msg_id) or []]:
+                body = json.dumps(data).encode()
+                bp = azure_storage_manager.build_blob_path(str(tenant.id), str(resource.id), str(snapshot.id), ext)
+                upload_tasks.append(upload_blob_with_retry(container, bp, body, shard))
+                item_metas.append((data.get("id") or str(uuid.uuid4()), data, body, bp, is_reply))
+        upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
+        db_items: List[SnapshotItem] = await capture_hosted(ch_id, ch_name, reply_roots, replies_by_msg)
+        n_hosted = len(db_items)
+        for (mid, mdata, mbytes, mbp, is_reply), res in zip(item_metas, upload_results):
+            if isinstance(res, dict) and res.get("success"):
+                mhash = hashlib.sha256(mbytes).hexdigest()
+                db_items.append(SnapshotItem(
+                    snapshot_id=snapshot.id,
+                    tenant_id=tenant.id,
+                    external_id=mid,
+                    item_type="TEAMS_MESSAGE_REPLY" if is_reply else "TEAMS_MESSAGE",
+                    name=mdata.get("subject") or (mdata.get("body", {}).get("content", "")[:100]) or mid,
+                    folder_path=f"channels/{ch_name}",
+                    content_hash=mhash,
+                    content_size=len(mbytes),
+                    blob_path=mbp,
+                    extra_data={"raw": mdata, "channelId": ch_id, "channelName": ch_name, "isReply": is_reply},
+                    content_checksum=mhash,
+                ))
+        if db_items:
+            async with async_session_factory() as sess:
+                sess.add_all(db_items)
+                await sess.commit()
+        if len(db_items) - n_hosted < len(item_metas):
+            raise RuntimeError(f"{len(item_metas) + n_hosted - len(db_items)} of {len(item_metas)} message(s) not stored")
+        # A forced baseline replaces its old cursors only after all reply chains are read.
+        if not force_full or not reply_errors:
+            if msgs.get("@odata.deltaLink"):
+                new_tokens[ch_id] = msgs["@odata.deltaLink"]
+            new_since[ch_id] = read_from
+        new_retry[ch_id] = {}
+        for rid, (permanent, why) in reply_errors.items():
+            runs = retry.get(rid, 0) + 1 if permanent else 0
+            if runs < _CHANNEL_REPLY_RETRY_RUNS:
+                new_retry[ch_id][rid] = runs
+            else:
+                gave_up.setdefault(ch_id, {})[rid] = (
+                    f"replies unreadable {runs} runs in a row, last {_channel_since(datetime.now(timezone.utc))}: {why}")
+                print(f"[{worker_id}]   [CHANNEL_REPLY] {ch_name}/{rid}: recorded inaccessible — {why}")
+        pending = len(new_retry[ch_id])
+        # Listed for good once no reply chain is left pending (a permanently unreadable one is
+        # recorded inaccessible after _CHANNEL_REPLY_RETRY_RUNS, so re-listing is bounded).
+        if list_history and not pending:
+            new_listed[ch_id] = True
+        note = f"{ch_name} (replies of {pending} thread(s) unreadable)" if pending else None
+        return len(db_items), sum(i.content_size for i in db_items), note
+
+    results = await asyncio.gather(*[drain_one(ch) for ch in ch_list], return_exceptions=True)
+    for result in results:
+        if isinstance(result, (ProviderBudgetExhausted, asyncio.CancelledError)):
+            # A later snapshot must re-read any sibling rows written by this abandoned run.
+            raise result
+    items = sum(r[0] for r in results if isinstance(r, tuple))
+    size = sum(r[1] for r in results if isinstance(r, tuple))
+    failed = [ch.get("displayName") or ch.get("id") if not isinstance(r, tuple) else r[2]
+              for ch, r in zip(ch_list, results) if not isinstance(r, tuple) or r[2]]
+    for ch, r in zip(ch_list, results):
+        if not isinstance(r, tuple):
+            print(f"[{worker_id}]   [CHANNEL FAIL] {resource.display_name}/{ch.get('displayName')}: "
+                  f"{type(r).__name__}: {r}")
+    if new_since or new_retry:
+        async with async_session_factory() as sess:
+            # Sibling group shards update different channels on the same resource row.
+            r = await sess.get(Resource, resource.id, with_for_update=True, populate_existing=True)
+            if r:
+                channel_extra = dict(r.extra_data or {})
+                tokens = dict(channel_extra.get("channel_delta_tokens") or {})
+                if force_full:
+                    for channel_id in new_since:
+                        tokens.pop(channel_id, None)
+                channel_extra["channel_delta_tokens"] = {**tokens, **new_tokens}
+                channel_extra["channel_modified_since"] = {
+                    **(channel_extra.get("channel_modified_since") or {}), **new_since,
+                }
+                if new_listed:
+                    channel_extra["channel_history_listed"] = {
+                        **(channel_extra.get("channel_history_listed") or {}), **new_listed}
+                retry_map = {**(channel_extra.get("channel_reply_retry") or {}), **new_retry}
+                channel_extra["channel_reply_retry"] = {k: v for k, v in retry_map.items() if v}
+                if gave_up:
+                    lost = dict(channel_extra.get("channel_reply_inaccessible") or {})
+                    for ch_id, roots in gave_up.items():
+                        lost[ch_id] = {**(lost.get(ch_id) or {}), **roots}
+                    channel_extra["channel_reply_inaccessible"] = lost
+                r.extra_data = channel_extra
+                await sess.commit()
+    for result in results:
+        if isinstance(result, ProviderTurnDeferred):
+            raise result
+    return items, size, failed
+
+
+async def drain_sp_pipeline(producers, queues):
+    """Run ``producers`` against ``queues`` ([(queue, handle, consumers)]) until every queued item
+    is handled; return the producers' results (exceptions included). A provider turn pause
+    (ProviderTurnDeferred, a BaseException) from a producer or a handler is re-raised only once
+    the queues are drained: a consumer it killed never marked its queue's later items done, so
+    join() hung and the turn renewed its lease forever (first real tenant, 2026-12-06)."""
+    from shared.provider_runtime import ProviderTurnDeferred
+    paused = []
+
+    async def consume(queue, handle):
+        while True:
+            item = await queue.get()
+            try:
+                await handle(item)
+            except ProviderTurnDeferred as exc:
+                paused.append(exc)
+            finally:
+                queue.task_done()
+
+    consumers = [asyncio.create_task(consume(q, h)) for q, h, n in queues for _ in range(n)]
+    try:
+        results = await asyncio.gather(*producers, return_exceptions=True)
+        for queue, _, _ in queues:
+            await queue.join()
+    finally:
+        for task in consumers:
+            task.cancel()
+        await asyncio.gather(*consumers, return_exceptions=True)
+    paused += [r for r in results if isinstance(r, ProviderTurnDeferred)]
+    if paused:
+        raise paused[0]
+    return results
 
 
 def sharepoint_total_failures(stats: Dict[str, Any]) -> int:
@@ -4945,6 +5562,33 @@ def _sp_row_version(row: Dict[str, Any]) -> Optional[str]:
         return None
     return "|".join(str(x) for x in (guid, hidden, row.get("Modified") or fvat.get("Modified") or "",
                                      row.get("OData__UIVersionString") or fvat.get("OData__x005f_UIVersionString") or ""))
+
+
+def _sp_fields_raw(row: Dict[str, Any], skip=frozenset((
+    # Stored elsewhere in the row's metadata, or never restorable: not repeated here.
+    "FieldValuesAsText", "File", "__metadata", "Id", "ID", "GUID", "FileRef", "FileLeafRef", "FileSystemObjectType",
+    "ContentTypeId", "ServerRedirectedEmbedUri", "ServerRedirectedEmbedUrl", "ComplianceAssetId", "Modified",
+    "Created", "AuthorId", "EditorId", "owshiddenversion", "OData__UIVersionString", "Attachments",
+    "_person_logins_unavailable",
+))) -> Optional[Dict[str, Any]]:
+    """A list row's typed column values, from the same REST page (no $select returns every column; no extra
+    request): person/lookup as '<Name>Id' (int or list), expanded person columns as '<Name>': {EMail, Name,
+    Title} (or a list), hyperlink/taxonomy objects, numbers, ISO UTC dates.
+    Restore needs them: FieldValuesAsText is locale-formatted display text (a person is a display name).
+    Bounded: a value over 4 KB (long rich text) stays text-only; at most 32 KB per row."""
+    out: Dict[str, Any] = {}
+    size = 0
+    for key, value in row.items():
+        if (value is None or key in skip or "@" in key or "." in key or key.endswith("StringId")):
+            continue
+        if isinstance(value, dict) and isinstance(value.get("results"), list):
+            value = value["results"]                     # odata=verbose collections
+        n = len(str(value))
+        if n > 4096 or size + n > 32768 or (isinstance(value, dict) and "__deferred" in value):
+            continue
+        out[key] = value
+        size += n
+    return out or None
 
 
 def _sp_content_key(file_info: Any) -> Optional[tuple]:
@@ -7005,6 +7649,7 @@ class BackupWorker:
                       f"falling back to metadata-only for resource {resource.id}")
             handler_name = "_backup_metadata_only"
         handler = getattr(self, handler_name)
+        from shared.provider_runtime import ProviderBudgetExhausted
 
         try:
             print(f"[{self.worker_id}] Calling handler for {resource_type}: {resource.display_name}")
@@ -7025,6 +7670,8 @@ class BackupWorker:
                         result = waiting
             # Handler finished — finalize phase ahead (DB writes + audit).
             await _update_job_pct(job_id, 95)
+        except ProviderBudgetExhausted:
+            raise
         except ChatCatalogueWorkLeaseMoved:
             # A replacement owner (or an active same-snapshot peer) owns
             # settlement. ACK this delivery without failing its live work.
@@ -8357,6 +9004,17 @@ class BackupWorker:
                         when the folder_tree fetch returned empty — keeps
                         us functional even if folder enumeration 403s."""
                         _tok_key = fid or "__all__"
+                        _earlier = _mail_drained_earlier.get(fid) if fid else None
+                        if _earlier:
+                            # An earlier turn of THIS snapshot drained and stored the
+                            # whole folder: report it as that turn did, read nothing.
+                            mail_new_tokens[_tok_key] = _earlier["token"]
+                            if _earlier.get("fresh"):
+                                mail_existing_tokens.pop(_tok_key, None)
+                            _mail_folders_drained_ok.add(fid)
+                            _mail_resumed_paths.append(folder_tree.get(fid) or "")
+                            mail_progress["folders_done"] += 1
+                            return []
                         # Bare bootstrap (no-cursor) target for this folder,
                         # derived up front so the 410/resyncRequired arm below
                         # can fall back to it without re-deriving anything.
@@ -8844,6 +9502,21 @@ class BackupWorker:
                             _folder_persisted_ok or not _mail_streaming_enabled
                         ):
                             _mail_folders_drained_ok.add(fid)
+                        # Not a folder whose read saw deletions: the carry-forward must
+                        # get those tombstones again, so a resumed turn re-reads it.
+                        if (fid and delta_out and _folder_walk_ok and _folder_persisted_ok
+                                and not _folder_tombstoned_ids
+                                and _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None):
+                            try:
+                                async with async_session_factory() as _rf:
+                                    await record_folder_drained(
+                                        _rf, snapshot.id, fid, token=delta_out, rows=len(local_out),
+                                        fresh=(not mail_existing_tokens.get(_tok_key)
+                                               or _tok_key in _mail_folders_token_evicted))
+                                    await _rf.commit()
+                            except Exception as _rf_err:
+                                print(f"[{self.worker_id}] [USER_MAIL] folder {fid[:8]} resume "
+                                      f"record failed (a resumed turn reads it again): {_rf_err}")
 
                         mail_progress["folders_done"] += 1
                         mail_progress["msgs"] += len(local_out)
@@ -8871,6 +9544,22 @@ class BackupWorker:
                             if isinstance(r, list):
                                 out.extend(r)
 
+                    from shared.mail_turn_resume import (
+                        folders_drained_earlier, messages_awaiting_attachments, record_folder_drained,
+                    )
+                    _mail_drained_earlier: Dict[str, Dict[str, Any]] = {}
+                    _mail_resumed_paths: List[str] = []
+                    if _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None:
+                        try:
+                            async with async_session_factory() as _rs:
+                                _mail_drained_earlier = await folders_drained_earlier(
+                                    _rs, snapshot.id, {f: folder_tree.get(f) or "" for f in mail_folder_ids if f})
+                        except Exception as _rs_err:
+                            print(f"[{self.worker_id}] [USER_MAIL] resume state unreadable "
+                                  f"(reading every folder): {_rs_err}")
+                        if _mail_drained_earlier:
+                            print(f"[{self.worker_id}] [USER_MAIL] {user_label_mail}: resuming — "
+                                  f"{len(_mail_drained_earlier)} folder(s) already stored by an earlier turn")
                     try:
                         await asyncio.wait_for(
                             _drain_mail_parallel(), timeout=mail_timeout_s,
@@ -9245,7 +9934,22 @@ class BackupWorker:
                             f"persist: {_mail_persisted_total} msgs, "
                             f"{_mail_persisted_bytes} bytes committed"
                         )
-                        return _mail_attachment_candidates(out)
+                        _cands = _mail_attachment_candidates(out)
+                        if _mail_resumed_paths:
+                            try:
+                                async with async_session_factory() as _ps:
+                                    _waiting = await messages_awaiting_attachments(
+                                        _ps, snapshot.id, _mail_resumed_paths)
+                            except Exception as _ps_err:
+                                _waiting = []
+                                await self._stamp_snapshot_degraded(
+                                    snapshot.id, f"attachments of resumed folders not re-queued: "
+                                                 f"{type(_ps_err).__name__}")
+                            _have = {t[2] for t in _cands}
+                            _cands += [("EMAIL", m.get("subject") or "(no subject)", m.get("id"), {"raw": m},
+                                        folder_tree.get(m.get("parentFolderId")) or "")
+                                       for m in _waiting if m.get("id") not in _have]
+                        return _cands
 
                     return out
 
@@ -9444,22 +10148,40 @@ class BackupWorker:
                     # runs fetch ONLY changes since the last successful
                     # drain (cuts per-user contact Graph traffic from
                     # O(total_contacts) to O(changes_since_last)).
-                    _prior_ed = dict(resource.extra_data or {})
-                    _prior_contact_deltas = (
-                        _prior_ed.get("contacts_deltas") or {}
-                    )
+                    _full_contacts = is_force_full_backup_message(message)
+                    _prior_contact_deltas = {} if _full_contacts else meta.get(CONTACTS_DELTAS_KEY) or {}
                     # Sink for a failed /contactFolders listing. The helper
                     # keeps walking the default folder, so the run is not
                     # empty — but custom-folder contacts are missing from
                     # it and the snapshot must settle PARTIAL (below).
                     _contact_enum_errors: List[str] = []
+
+                    async def _store_contact_photo(sha: str, data: bytes):
+                        # Same shard + "mailbox" container the restore resolver
+                        # reads USER_CONTACTS blobs from (RESOURCE_TYPE_TO_WORKLOADS).
+                        _container = azure_storage_manager.get_container_name(str(tenant.id), "mailbox")
+                        _path = azure_storage_manager.build_blob_path(
+                            str(tenant.id), str(resource.id), str(snapshot.id), f"contact_photo_{sha[:40]}")
+                        _res = await upload_blob_with_retry(
+                            _container, _path, data,
+                            azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id)),
+                            max_retries=3)
+                        if not (isinstance(_res, dict) and _res.get("success")):
+                            raise RuntimeError(f"photo upload failed: {(_res or {}).get('error')}")
+                        return _container, _path
+
                     out_rows, _new_contact_deltas, _expired_contact_deltas = await _backup_contacts_for_user(
                         graph_client, user_id, item_limit=ITEM_LIMIT,
                         prior_deltas=_prior_contact_deltas,
                         enumeration_errors=_contact_enum_errors,
+                        photo_store=_store_contact_photo if snapshot is not None else None,
+                        require_complete=_full_contacts,
                     )
                     if _contact_enum_errors and not out_rows and await self._note_no_mailbox(graph_client, user_id, snapshot, "USER_CONTACTS"):
                         return []
+                    # A fresh full walk reports no deletions: tombstone what it no longer sees.
+                    if _full_contacts and not _contact_enum_errors and snapshot is not None:
+                        out_rows += await _unseen_contact_tombstones(snapshot, {r[2] for r in out_rows})
                     folder_names = sorted({r[4] for r in out_rows})
                     # STASH the new delta links as PENDING — only the ones
                     # the helper successfully captured a deltaLink for.
@@ -9483,7 +10205,8 @@ class BackupWorker:
                     # (worst case the next run re-walks in full); only
                     # ADVANCING one can lose data, so only eviction is
                     # allowed to bypass the gate.
-                    if _new_contact_deltas or _expired_contact_deltas:
+                    _contacts_incomplete = _full_contacts and bool(_contact_enum_errors)
+                    if (_new_contact_deltas or _expired_contact_deltas) and not _contacts_incomplete:
                         try:
                             async with async_session_factory() as _cs:
                                 _res = await _cs.get(Resource, resource.id)
@@ -9517,8 +10240,9 @@ class BackupWorker:
                                 f"stash deltas failed: "
                                 f"{type(_ed_err).__name__}: {_ed_err}"
                             )
-                    _contacts_reason = contacts_enumeration_degraded_reason(
-                        _contact_enum_errors,
+                    _contacts_reason = (
+                        f"Incomplete Contacts full backup: {_contact_enum_errors[0]}"[:300]
+                        if _contacts_incomplete else contacts_enumeration_degraded_reason(_contact_enum_errors)
                     )
                     if _contacts_reason and snapshot is not None:
                         print(
@@ -9536,7 +10260,7 @@ class BackupWorker:
                         if not (r[3] or {}).get("raw", {}).get("@removed")
                     )
                     _del_count = len(out_rows) - _new_count
-                    _mode = "incremental" if _prior_contact_deltas else "full-first"
+                    _mode = "force-full" if _full_contacts else ("incremental" if _prior_contact_deltas else "full-first")
                     print(
                         f"[{self.worker_id}]   [USER_CONTACTS] {user_id}: "
                         f"{_new_count} contacts ({_del_count} deletion(s)), "
@@ -9887,6 +10611,8 @@ class BackupWorker:
                         except Exception as _ue:
                             print(f"[{self.worker_id}]   [USER_CALENDAR] unchanged-event check failed: "
                                   f"{type(_ue).__name__}: {_ue}")
+
+                    await _capture_calendar_cancellations(graph_client, user_id, out_rows)
 
                     # ── Inherit subjects for recurring-event occurrences ──
                     # calendarView/delta returns occurrences as bare stubs with
@@ -13770,6 +14496,17 @@ class BackupWorker:
                         # icons in recovery. Detect `cid:` in the body and
                         # force-include those messages too.
                         emails_with_att = [t[3]["raw"] for t in _mail_attachment_candidates(items_data)]
+                        from shared.mail_snapshot_reuse import mail_attachment_heal_max
+                        _heal_max = mail_attachment_heal_max()
+                        _heal = await _mail_attachments_to_heal(snapshot, resource.id, message, _heal_max)
+                        if len(_heal) >= _heal_max:
+                            await self._stamp_snapshot_degraded(
+                                snapshot.id, f"attachments of {_heal_max}+ earlier messages still being recaptured")
+                        _have = {m.get("id") for m in emails_with_att}
+                        emails_with_att += [m for m in _heal if m.get("id") not in _have]
+                        if _heal:
+                            print(f"[{self.worker_id}] [USER_MAIL] {resource.display_name or resource.id}: "
+                                  f"recapturing attachments of {len(_heal)} message(s) an earlier PARTIAL backup missed")
                         if emails_with_att:
                             try:
                                 att_items, att_bytes = await self._usermail_backup_attachments(
@@ -14511,6 +15248,11 @@ class BackupWorker:
         # per-msg path in _one_message (graph_client.list_message_
         # attachments follows nextLink); those are rare. Attachments
         # without `id` are dropped same as before.
+        # A paused turn (pace wait, 429, mailbox limit) stored the messages it finished:
+        # resume after them instead of downloading the whole mailbox again.
+        _done = await _mail_attachment_parents_done(snapshot.id)
+        if _done:
+            messages_with_attachments = [m for m in messages_with_attachments if m.get("id") not in _done]
         from shared.graph_batch import BatchReadError, BatchRequest
         msg_ids = [m.get("id") for m in messages_with_attachments if m.get("id")]
         att_lists_cache: Dict[str, List[Dict[str, Any]]] = {}
@@ -14519,6 +15261,9 @@ class BackupWorker:
         # and 429s the rest (fresh-1 final: 20-sub batches, ~16 429s each).
         batch_limit = min(batch_limit, mailbox_batch_concurrency(
             os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4))
+
+        read_small = small_attachment_reader(graph_client, user_id, batch_limit, sem)
+        small_max = mail_attachment_batch_max_bytes()
 
         # Cross-mailbox reuse: a copy of a message whose attachments this tenant already
         # stored lists metadata only (no contentBytes) and points its rows at the stored
@@ -14586,10 +15331,11 @@ class BackupWorker:
                       f"{len(reuse_map)} attachment(s) reused from other mailbox copies")
             msg_ids = [mid for mid in msg_ids if mid not in att_lists_cache]
         for start in range(0, len(msg_ids), batch_limit):
+            from shared.graph_client import ATTACHMENT_METADATA_SELECT
             batch_reqs = [
                 BatchRequest(
                     id=mid, method="GET",
-                    url=f"/users/{user_id}/messages/{mid}/attachments",
+                    url=f"/users/{user_id}/messages/{mid}/attachments?$select={ATTACHMENT_METADATA_SELECT}",
                 )
                 for mid in msg_ids[start:start + batch_limit]
             ]
@@ -14767,6 +15513,8 @@ class BackupWorker:
                             content_bytes = _b64.b64decode(raw_b64)
                         except Exception:
                             content_bytes = None
+                    if content_bytes is None and declared_size <= small_max:
+                        content_bytes = await read_small(msg_id, att_id, declared_size)
                     if content_bytes is None:
                         try:
                             async with sem:
@@ -15098,6 +15846,15 @@ class BackupWorker:
             *[_one_message(m) for m in messages_with_attachments],
             return_exceptions=True,
         )
+        _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
+        _errors = [r for r in results if isinstance(r, BaseException)]
+        if _errors and all(isinstance(r, _pauses) for r in _errors):
+            # Keep every message this turn captured in full; only those are skipped on resume.
+            finished = [it for r in results if isinstance(r, tuple) and r[0]
+                        and all((x.extra_data or {}).get("resolved") for x in r[0]) for it in r[0]]
+            if finished:
+                await _save_mail_attachment_items(finished)
+            raise _errors[0]
         all_items: List[SnapshotItem] = []
         total_bytes = 0
         for r in results:
@@ -16850,6 +17607,7 @@ class BackupWorker:
         tenant: Tenant,
         drives: List[Dict[str, Any]],
         job_id: uuid.UUID,
+        force_full: bool = False,
     ) -> None:
         """Bin-pack drives into N shards by quota.used (LPT), insert
         one snapshot_partitions row per shard, mark
@@ -16934,6 +17692,7 @@ class BackupWorker:
                         "drive_ids": shard_dids,
                         "site_id": resource.external_id,
                         "owns_site_inventory": idx == 0,
+                        "force_full": force_full,
                     },
                     shard_unit_count=len(shard_dids),  # unit: SharePoint drives
                     total_bytes_est=shard_bytes,
@@ -17026,6 +17785,7 @@ class BackupWorker:
         channels: List[Dict[str, Any]],
         team_id: str,
         job_id: uuid.UUID,
+        force_full: bool = False,
     ) -> None:
         """Pack channels into N shards, insert one snapshot_partitions
         row per shard, mark snapshot.extra_data partitioned=True,
@@ -17076,6 +17836,7 @@ class BackupWorker:
                     payload={
                         "channel_ids": shard_cids,
                         "team_id": team_id,
+                        "force_full": force_full,
                     },
                     shard_unit_count=len(shard_cids),  # unit: channels
                     total_bytes_est=0,
@@ -17572,6 +18333,23 @@ class BackupWorker:
                         session, partition_id, _lease_record["lease"],
                     )
                 )
+                entra_gaps = (failure_state or {}).get("entra_coverage_gaps")
+                if entra_gaps and _res.rowcount:
+                    # Store coverage with the fenced terminal shard write so
+                    # sibling finalizers and the reconciler see it atomically.
+                    await session.execute(text("""
+                        UPDATE snapshots s SET extra_data = (
+                            COALESCE(s.extra_data::jsonb, '{}'::jsonb)
+                            || jsonb_build_object('entra_coverage_gaps',
+                                COALESCE(s.extra_data::jsonb->'entra_coverage_gaps', '{}'::jsonb)
+                                || CAST(:gaps AS jsonb))
+                            || CAST(:degradation AS jsonb)
+                        )::json
+                        FROM snapshot_partitions p
+                        WHERE p.id = :pid AND p.snapshot_id = s.id
+                    """), {"pid": str(partition_id), "gaps": json.dumps(entra_gaps),
+                            "degradation": json.dumps({SNAPSHOT_DEGRADED_REASON_KEY: ENTRA_COVERAGE_DEGRADED_REASON}
+                                                       if failure_state.get("entra_capture_incomplete") else {})})
                 await session.commit()
 
         try:
@@ -19324,7 +20102,8 @@ class BackupWorker:
                             WHEN c.completed = 0 THEN 'FAILED'::snapshotstatus
                             WHEN c.failed > 0 OR c.lossy > 0
                               OR s.extra_data->>'copy_required_failed' = 'true'
-                              OR (s.extra_data->>'chat_inventory_format' = '1'
+                              OR ((s.extra_data->>'chat_inventory_format' = '1'
+                                   OR s.extra_data->'entra_coverage_gaps' IS NOT NULL)
                                   AND NULLIF(s.extra_data->>'degraded_reason', '') IS NOT NULL)
                               THEN CASE WHEN s.extra_data->>'copy_required_failed' = 'true'
                                   AND NOT EXISTS (SELECT 1 FROM snapshot_items_effective(s.id) si)
@@ -21178,7 +21957,7 @@ class BackupWorker:
             "jobId": str(job_id),
             "resourceId": str(resource_id),
             "tenantId": str(tenant_id),
-            "type": "INCREMENTAL",
+            "type": "FULL" if payload.get("force_full") else "INCREMENTAL",
             "priority": 3,
             "partitionFilter": {"driveIds": shard_drive_ids,
                 "ownsSiteInventory": payload.get("owns_site_inventory", partition_index == 0)},
@@ -21463,7 +22242,7 @@ class BackupWorker:
             "jobId": str(job_id),
             "resourceId": str(resource_id),
             "tenantId": str(tenant_id),
-            "type": "INCREMENTAL",
+            "type": "FULL" if payload.get("force_full") else "INCREMENTAL",
             "priority": 3,
             "partitionFilter": {"channelIds": shard_channel_ids},
             "partitionId": str(partition_id),
@@ -21471,6 +22250,7 @@ class BackupWorker:
         }
 
         tenant_sem = await self._acquire_tenant_slot(str(tenant_id))
+        from shared.provider_runtime import ProviderBudgetExhausted
 
         try:
             async with tenant_sem:
@@ -21499,6 +22279,8 @@ class BackupWorker:
                     "duration_secs": round(time.monotonic() - started_at, 2),
                 },
             )
+        except ProviderBudgetExhausted:
+            raise
         except Exception as e:
             print(
                 f"[{self.worker_id}] [PARTITION] {partition_id} "
@@ -21705,6 +22487,8 @@ class BackupWorker:
 
         tenant_sem = await self._acquire_tenant_slot(str(tenant_id))
 
+        from shared.provider_runtime import ProviderBudgetExhausted
+
         try:
             async with tenant_sem:
                 entra_result = await self.backup_entra_directory(
@@ -21716,10 +22500,13 @@ class BackupWorker:
             shard_bytes = int(
                 (entra_result or {}).get("bytes_added") or 0
             )
+            coverage = {key: entra_result[key] for key in ("entra_coverage_gaps", "entra_capture_incomplete")
+                        if key in entra_result}
             await self._mark_partition_terminal(
                 partition_id, status="COMPLETED",
                 files_uploaded=shard_items,
                 bytes_uploaded=shard_bytes,
+                failure_state=coverage,
             )
             await self._emit_partition_audit(
                 "PARTITION_COMPLETED", "SUCCESS",
@@ -21732,6 +22519,8 @@ class BackupWorker:
                     "duration_secs": round(time.monotonic() - started_at, 2),
                 },
             )
+        except ProviderBudgetExhausted:
+            raise
         except Exception as e:
             print(
                 f"[{self.worker_id}] [PARTITION] {partition_id} "
@@ -22480,6 +23269,15 @@ class BackupWorker:
                         # The listed version moved before download: re-read this file's metadata like a
                         # mid-download change, instead of failing every file of the drive or shard.
                         return _REFETCH
+                if (refetch and descriptor.get("id") == file_id
+                        and (descriptor.get("parentReference") or {}).get("driveId") in (None, drive_id)
+                        and file_source_conflicts(f, descriptor, drive_id=drive_id)):
+                    # Fresh metadata shows a user edit mid-run. The listed version is gone from the
+                    # source (the rescue queue could never fetch it), so back up the current one, as
+                    # the next incremental would. f is current_files' entry: the flush verifies it.
+                    f.update({key: descriptor[key] for key in ("size", "eTag", "cTag", "file") if key in descriptor})
+                    print(f"[{self.worker_id}] [USER_ONEDRIVE] {file_name} edited during backup; capturing its current version")
+                if file_source_conflicts(f, descriptor, drive_id=drive_id):
                     # Fresh metadata shows the file really changed mid-run: this file
                     # fails (queued for rescue), the drive settles PARTIAL.
                     state["failed_count"] += 1
@@ -22686,6 +23484,7 @@ class BackupWorker:
                         refetch += 1
                         print(f"[{self.worker_id}] [USER_ONEDRIVE] {item.get('name')}: source moved "
                               f"mid-download; re-fetching metadata ({refetch}/{_ONEDRIVE_SOURCE_REFETCHES})")
+                        await asyncio.sleep(_ONEDRIVE_REFETCH_DELAY_S * refetch)
 
             download_tasks = [asyncio.create_task(_download_worker())
                               for _ in range(min(file_concurrency, len(ordered)))]
@@ -23632,10 +24431,23 @@ class BackupWorker:
         tmp_path = None
         try:
             async with self.backup_semaphore:
-                tmp_path, sha256 = await self._download_to_temp_resumable(
-                    download_url=download_url, expected_size=size, file_name=file_name,
-                    graph_client=graph_client,
-                )
+                for refetch in range(_ONEDRIVE_SOURCE_REFETCHES + 1):
+                    try:
+                        tmp_path, sha256 = await self._download_to_temp_resumable(
+                            download_url=download_url, expected_size=size, file_name=file_name,
+                            graph_client=graph_client,
+                        )
+                        break
+                    except Exception as e:
+                        # SharePoint demotes library properties into Office files on read: the
+                        # bytes served can outgrow the listed size until it persists the new
+                        # stream (first real tenant, 2026-12-06). Fresh metadata then agrees.
+                        if refetch == _ONEDRIVE_SOURCE_REFETCHES or not _onedrive_source_moved(str(e)):
+                            raise
+                    print(f"[{self.worker_id}] {file_name}: source length/version moved; "
+                          f"re-fetching metadata ({refetch + 1}/{_ONEDRIVE_SOURCE_REFETCHES})")
+                    await asyncio.sleep(_ONEDRIVE_REFETCH_DELAY_S * (refetch + 1))
+                    download_url, size, qxh = await graph_client.get_download_url(drive_id, file_id)
                 upload_result = await upload_blob_with_retry_from_file(
                     container_name=container, blob_path=blob_path,
                     file_path=tmp_path, shard=shard, file_size=size,
@@ -25500,7 +26312,10 @@ class BackupWorker:
                     if resource_type.startswith("ENTRA"):
                         result = await self._backup_entra_resource(resource, tenant, snapshot, graph_client, job_id, message)
                     elif resource_type.startswith("TEAMS"):
-                        result = await self._backup_teams_resource(resource, tenant, snapshot, graph_client, job_id)
+                        result = await self._backup_teams_resource(
+                            resource, tenant, snapshot, graph_client, job_id,
+                            message={"forceFullBackup": True} if is_force_full_backup_message(message) else None,
+                        )
                     elif resource_type == "USER_ARCHIVE":
                         result = await self.backup_archive(graph_client, resource, snapshot, tenant, message)
                     elif resource_type == "POWER_BI":
@@ -25751,14 +26566,19 @@ class BackupWorker:
             # TEAMS_CHANNEL resource backup.
             if is_unified and has_team and not await self._owned_elsewhere(
                     tenant, "TEAMS_CHANNEL", obj_id, snapshot, "team_channels"):
+                from shared.provider_runtime import ProviderBudgetExhausted
+
                 try:
                     channel_items, channel_bytes = await self._backup_team_channels(
                         resource, tenant, snapshot, graph_client, obj_id,
+                        force_full=is_force_full_backup_message(message),
                     )
                     # _backup_team_channels returns (count, bytes) — already
                     # an integer count, NOT a list, so use it directly.
                     bytes_added += channel_bytes
                     item_count += channel_items
+                except ProviderBudgetExhausted:
+                    raise
                 except Exception as ch_exc:
                     logger.warning(
                         "[%s] Team channels backup skipped for %s: %s",
@@ -26089,19 +26909,8 @@ class BackupWorker:
         print(f"[{self.worker_id}] [TEAMS_CHANNEL START] {resource.display_name} ({resource.external_id})")
         item_count = 0
         bytes_added = 0
-        shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
-        container = azure_storage_manager.get_container_name(str(tenant.id), "teams")
-
         team_id = resource.external_id
-
-        # Per-channel delta tokens from the prior run. The handler already
-        # PERSISTS these (channel_delta_tokens, below) but never RESUMED from
-        # them — so every incremental re-pulled the full channel history. Load
-        # + pass them so incrementals fetch only NEW messages. A stale token
-        # (410/400) self-heals to a full resync inside get_channel_messages.
-        _saved_channel_tokens = (
-            (resource.extra_data or {}).get("channel_delta_tokens", {}) or {}
-        )
+        force_full = is_force_full_backup_message(message)
 
         # Partition filter — set when this call is a partition consumer.
         _gp_filter = (message or {}).get("partitionFilter") or {}
@@ -26151,6 +26960,7 @@ class BackupWorker:
                 await self._fanout_groups_partitions(
                     snapshot=snapshot, resource=resource, tenant=tenant,
                     channels=ch_list, team_id=team_id, job_id=job_id,
+                    force_full=force_full,
                 )
                 print(
                     f"[{self.worker_id}]   [GROUPS_PARTITION] coordinator "
@@ -26162,153 +26972,14 @@ class BackupWorker:
             else:
                 print(f"[{self.worker_id}]   [CHANNELS] Found {len(ch_list)} channels — backing up ALL in parallel")
 
-            async def backup_one_channel(ch: Dict) -> tuple:
-                ch_id = ch.get("id")
-                ch_name = ch.get("displayName", ch_id)
-                print(f"[{self.worker_id}]   [CHANNEL_MSG] {ch_name} — fetching messages...")
-                msgs = await graph_client.get_channel_messages(
-                    team_id, ch_id,
-                    delta_token=_saved_channel_tokens.get(ch_id),
-                )
-                msg_list = msgs.get("value", [])
-                print(f"[{self.worker_id}]   [CHANNEL_MSG] {ch_name} — {len(msg_list)} messages")
-
-                ch_items = []
-                ch_bytes = 0
-                upload_tasks = []
-                item_metas = []
-                reply_msg_ids = set()  # Track which message IDs are replies
-
-                # Bulk-resolve replies via /v1.0/$batch (perf #2 2026-05-17):
-                # Was a serial `for msg in msg_list: await get_channel_
-                # messages_replies(team, ch, msg_id)` — N msgs with
-                # replies = N serial Graph calls. /$batch bundles up to
-                # 20 per call (graph_client.batch handles chunking).
-                from shared.graph_batch import BatchRequest as _BReq
-                _reply_targets = [
-                    m for m in msg_list
-                    if (m.get("replyCount") or 0) > 0 and m.get("id")
-                ]
-                _replies_by_msg: Dict[str, List[Dict[str, Any]]] = {}
-                if _reply_targets:
-                    _rt0 = time.monotonic()
-                    _reply_reqs = [
-                        _BReq(
-                            id=m["id"], method="GET",
-                            url=(
-                                f"/teams/{team_id}/channels/{ch_id}/"
-                                f"messages/{m['id']}/replies"
-                            ),
-                        )
-                        for m in _reply_targets
-                    ]
-                    try:
-                        _reply_batch = await graph_client.batch(_reply_reqs)
-                        for _mid, _resp in _reply_batch.items():
-                            if 200 <= _resp.status < 300:
-                                _replies_by_msg[_mid] = (
-                                    (_resp.body or {}).get("value") or []
-                                )
-                            else:
-                                print(
-                                    f"[{self.worker_id}]   [CHANNEL_REPLY] "
-                                    f"batch sub-response {_mid[:24]} "
-                                    f"status={_resp.status}"
-                                )
-                    except Exception as e:
-                        print(
-                            f"[{self.worker_id}]   [CHANNEL_REPLY] $batch "
-                            f"failed ({type(e).__name__}: {e}); falling "
-                            f"back to per-msg serial"
-                        )
-                        for _m in _reply_targets:
-                            try:
-                                _rs = await graph_client.get_channel_messages_replies(
-                                    team_id, ch_id, _m["id"],
-                                )
-                                _replies_by_msg[_m["id"]] = _rs.get("value", []) or []
-                            except Exception as _ex:
-                                print(
-                                    f"[{self.worker_id}]   [CHANNEL_REPLY] "
-                                    f"per-msg fallback failed for "
-                                    f"{_m['id']}: {_ex}"
-                                )
-                    print(
-                        f"[{self.worker_id}] [PERF] channel {ch_name} "
-                        f"replies: {len(_reply_targets)} msg(s) batched "
-                        f"in {time.monotonic() - _rt0:.2f}s "
-                        f"({sum(len(v) for v in _replies_by_msg.values())} replies)"
-                    )
-
-                for msg in msg_list:
-                    msg_id = msg.get("id", str(uuid.uuid4()))
-                    content_bytes = json.dumps(msg).encode()
-                    content_hash = hashlib.sha256(content_bytes).hexdigest()
-                    bp = azure_storage_manager.build_blob_path(
-                        str(tenant.id), str(resource.id), str(snapshot.id), f"ch_{ch_id}_msg_{msg_id}"
-                    )
-                    upload_tasks.append(upload_blob_with_retry(container, bp, content_bytes, shard))
-                    item_metas.append((msg_id, msg, content_bytes, content_hash, bp, ch_id, ch_name))
-
-                    # Replies were pre-batched above; this loop now only
-                    # builds the upload + meta records from the result.
-                    reply_list = _replies_by_msg.get(msg_id) or []
-                    for reply in reply_list:
-                        reply_id = reply.get("id", str(uuid.uuid4()))
-                        reply_content_bytes = json.dumps(reply).encode()
-                        reply_content_hash = hashlib.sha256(reply_content_bytes).hexdigest()
-                        reply_bp = azure_storage_manager.build_blob_path(
-                            str(tenant.id), str(resource.id), str(snapshot.id),
-                            f"ch_{ch_id}_msg_{msg_id}_reply_{reply_id}"
-                        )
-                        upload_tasks.append(upload_blob_with_retry(container, reply_bp, reply_content_bytes, shard))
-                        item_metas.append((reply_id, reply, reply_content_bytes, reply_content_hash, reply_bp, ch_id, ch_name))
-                        reply_msg_ids.add(reply_id)
-
-                upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
-
-                db_items = []
-                for (mid, mdata, mbytes, mhash, mbp, cid, cname), res in zip(item_metas, upload_results):
-                    if isinstance(res, dict) and res.get("success"):
-                        # Determine if this is a reply or a top-level message
-                        is_reply = mid in reply_msg_ids
-                        db_items.append(SnapshotItem(
-                            snapshot_id=snapshot.id,
-                            tenant_id=tenant.id,
-                            external_id=mid,
-                            item_type="TEAMS_MESSAGE_REPLY" if is_reply else "TEAMS_MESSAGE",
-                            name=mdata.get("subject") or mdata.get("body", {}).get("content", "")[:100] or mid,
-                            folder_path=f"channels/{cname}",
-                            content_hash=mhash,
-                            content_size=len(mbytes),
-                            blob_path=mbp,
-                            extra_data={"raw": mdata, "channelId": cid, "channelName": cname, "isReply": is_reply},
-                            content_checksum=mhash,
-                        ))
-                        ch_bytes += len(mbytes)
-
-                if db_items:
-                    async with async_session_factory() as sess:
-                        sess.add_all(db_items)
-                        await sess.commit()
-
-                # Save channel delta token for incremental backup
-                channel_delta = msgs.get("@odata.deltaLink")
-                if channel_delta:
-                    async with async_session_factory() as sess:
-                        r = await sess.get(Resource, resource.id)
-                        if r:
-                            r.extra_data = r.extra_data or {}
-                            r.extra_data.setdefault("channel_delta_tokens", {})[ch_id] = channel_delta
-                            await sess.commit()
-
-                return len(db_items), ch_bytes
-
-            ch_results = await asyncio.gather(*[backup_one_channel(ch) for ch in ch_list], return_exceptions=True)
-            for r in ch_results:
-                if isinstance(r, tuple):
-                    item_count += r[0]
-                    bytes_added += r[1]
+            ch_items, ch_bytes, ch_failed = await drain_team_channels(
+                self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
+                force_full=force_full,
+            )
+            item_count += ch_items
+            bytes_added += ch_bytes
+            if ch_failed:
+                await self._stamp_channels_failed(snapshot, ch_failed)
 
             # Partition consumer mode: channels-only. The coordinator
             # already kicked off the mailbox + SP sub-backups (mailbox
@@ -26400,15 +27071,21 @@ class BackupWorker:
             result["partitioned"] = True
         return result
 
+    async def _stamp_channels_failed(self, snapshot, failed: List[str]) -> None:
+        """A channel that raised (or whose reply chains stayed unreadable) settles the snapshot
+        PARTIAL naming it; what it missed is read again next run."""
+        reason = f"{len(failed)} Teams channel(s) not fully backed up, retried next run: {', '.join(failed)}"[:300]
+        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), SNAPSHOT_DEGRADED_REASON_KEY: reason}
+        await self._stamp_snapshot_degraded(snapshot.id, reason)
+
     async def _backup_team_channels(self, resource: Resource, tenant: Tenant, snapshot: Snapshot,
-                                    graph_client: GraphClient, team_id: str) -> tuple[int, int]:
+                                    graph_client: GraphClient, team_id: str, *,
+                                    force_full: bool = False) -> tuple[int, int]:
         """Capture every channel's messages + replies for a team-backed
         M365 group. Mirrors the TEAMS_CHANNEL branch in _backup_teams_resource
         but is callable from any handler given a team_id. Returns
         (item_count, bytes_added).
         """
-        shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
-        container = azure_storage_manager.get_container_name(str(tenant.id), "teams")
         total_items = 0
         total_bytes = 0
 
@@ -26448,163 +27125,14 @@ class BackupWorker:
                 await sess.commit()
             total_items += len(channel_info_rows)
 
-        _saved_channel_tokens = (resource.extra_data or {}).get("channel_delta_tokens", {}) or {}
-        _new_channel_tokens: Dict[str, str] = {}  # saved once after the gather (parallel saves race)
-
-        # Parallelize channel drain across one worker. Mirrors the
-        # TEAMS_CHANNEL handler's asyncio.gather pattern in
-        # _backup_teams_resource — channels are independent so there's
-        # no reason to walk them serially. Cross-worker partitioning is
-        # a separate concern (see _fanout_groups_partitions); this
-        # change unconditionally helps the M365_GROUP path which always
-        # runs as a single coordinator.
-        async def _drain_one_channel(ch: Dict[str, Any]) -> Tuple[int, int]:
-            ch_id = ch.get("id")
-            ch_name = ch.get("displayName", ch_id)
-            try:
-                # Resume from the saved per-channel token (same key as the TEAMS_CHANNEL
-                # handler); a stale token falls back to a full read in get_channel_messages.
-                msgs = await graph_client.get_channel_messages(
-                    team_id, ch_id, delta_token=_saved_channel_tokens.get(ch_id),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[%s] Channel messages fetch failed for %s/%s: %s",
-                    self.worker_id, resource.display_name, ch_name, exc,
-                )
-                return 0, 0
-            msg_list = msgs.get("value", [])
-
-            upload_tasks = []
-            item_metas = []
-            reply_ids: set = set()
-
-            # Bulk-resolve replies via /v1.0/$batch (perf #2 2026-05-17,
-            # second occurrence — mirrors the channel-MSG path above).
-            from shared.graph_batch import BatchRequest as _BReq
-            _reply_targets2 = [
-                m for m in msg_list
-                if (m.get("replyCount") or 0) > 0 and m.get("id")
-            ]
-            _replies_by_msg2: Dict[str, List[Dict[str, Any]]] = {}
-            if _reply_targets2:
-                _rt0 = time.monotonic()
-                _reply_reqs2 = [
-                    _BReq(
-                        id=m["id"], method="GET",
-                        url=(
-                            f"/teams/{team_id}/channels/{ch_id}/"
-                            f"messages/{m['id']}/replies"
-                        ),
-                    )
-                    for m in _reply_targets2
-                ]
-                try:
-                    _reply_batch2 = await graph_client.batch(_reply_reqs2)
-                    for _mid, _resp in _reply_batch2.items():
-                        if 200 <= _resp.status < 300:
-                            _replies_by_msg2[_mid] = (
-                                (_resp.body or {}).get("value") or []
-                            )
-                        else:
-                            print(
-                                f"[{self.worker_id}]   [CHANNEL_REPLY] "
-                                f"batch sub-response {_mid[:24]} "
-                                f"status={_resp.status}"
-                            )
-                except Exception as exc:
-                    print(
-                        f"[{self.worker_id}]   [CHANNEL_REPLY] $batch "
-                        f"failed ({type(exc).__name__}: {exc}); falling "
-                        f"back to per-msg serial"
-                    )
-                    for _m in _reply_targets2:
-                        try:
-                            _rs = await graph_client.get_channel_messages_replies(
-                                team_id, ch_id, _m["id"],
-                            )
-                            _replies_by_msg2[_m["id"]] = _rs.get("value", []) or []
-                        except Exception as _ex:
-                            print(
-                                f"[{self.worker_id}]   [CHANNEL_REPLY FAIL] "
-                                f"{ch_name}/{_m['id']}: {_ex}"
-                            )
-                print(
-                    f"[{self.worker_id}] [PERF] channel {ch_name} "
-                    f"replies: {len(_reply_targets2)} msg(s) batched "
-                    f"in {time.monotonic() - _rt0:.2f}s "
-                    f"({sum(len(v) for v in _replies_by_msg2.values())} replies)"
-                )
-
-            for msg in msg_list:
-                msg_id = msg.get("id", str(uuid.uuid4()))
-                cb = json.dumps(msg).encode()
-                ch_content_hash = hashlib.sha256(cb).hexdigest()
-                bp = azure_storage_manager.build_blob_path(
-                    str(tenant.id), str(resource.id), str(snapshot.id), f"ch_{ch_id}_msg_{msg_id}"
-                )
-                upload_tasks.append(upload_blob_with_retry(container, bp, cb, shard))
-                item_metas.append((msg_id, msg, cb, ch_content_hash, bp, ch_id, ch_name))
-
-                # Replies were pre-batched above (or single-fetched in
-                # the fallback path).
-                for r in _replies_by_msg2.get(msg_id) or []:
-                    rid = r.get("id", str(uuid.uuid4()))
-                    rb = json.dumps(r).encode()
-                    rh = hashlib.sha256(rb).hexdigest()
-                    rbp = azure_storage_manager.build_blob_path(
-                        str(tenant.id), str(resource.id), str(snapshot.id),
-                        f"ch_{ch_id}_msg_{msg_id}_reply_{rid}"
-                    )
-                    upload_tasks.append(upload_blob_with_retry(container, rbp, rb, shard))
-                    item_metas.append((rid, r, rb, rh, rbp, ch_id, ch_name))
-                    reply_ids.add(rid)
-
-            upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
-            local_items = 0
-            local_bytes = 0
-            db_items: List[SnapshotItem] = []
-            for (mid, mdata, mbytes, mhash, mbp, cid, cname), res in zip(item_metas, upload_results):
-                if isinstance(res, dict) and res.get("success"):
-                    is_reply = mid in reply_ids
-                    db_items.append(SnapshotItem(
-                        snapshot_id=snapshot.id,
-                        tenant_id=tenant.id,
-                        external_id=mid,
-                        item_type="TEAMS_MESSAGE_REPLY" if is_reply else "TEAMS_MESSAGE",
-                        name=mdata.get("subject") or (mdata.get("body", {}).get("content", "")[:100]) or mid,
-                        folder_path=f"channels/{cname}",
-                        content_hash=mhash,
-                        content_size=len(mbytes),
-                        blob_path=mbp,
-                        extra_data={"raw": mdata, "channelId": cid, "channelName": cname, "isReply": is_reply},
-                        content_checksum=mhash,
-                    ))
-                    local_bytes += len(mbytes)
-            if db_items:
-                async with async_session_factory() as sess:
-                    sess.add_all(db_items)
-                    await sess.commit()
-                local_items = len(db_items)
-            if msgs.get("@odata.deltaLink"):
-                _new_channel_tokens[ch_id] = msgs["@odata.deltaLink"]
-            return local_items, local_bytes
-
-        ch_results = await asyncio.gather(
-            *[_drain_one_channel(ch) for ch in ch_list],
-            return_exceptions=True,
+        ch_items, ch_bytes, ch_failed = await drain_team_channels(
+            self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
+            force_full=force_full,
         )
-        for r in ch_results:
-            if isinstance(r, tuple):
-                total_items += r[0]
-                total_bytes += r[1]
-        if _new_channel_tokens:
-            async with async_session_factory() as sess:
-                r = await sess.get(Resource, resource.id)
-                if r:
-                    r.extra_data = r.extra_data or {}
-                    r.extra_data.setdefault("channel_delta_tokens", {}).update(_new_channel_tokens)
-                    await sess.commit()
+        total_items += ch_items
+        total_bytes += ch_bytes
+        if ch_failed:
+            await self._stamp_channels_failed(snapshot, ch_failed)
 
         print(f"[{self.worker_id}]   [CHANNELS] {resource.display_name}: persisted {total_items} messages, {total_bytes} bytes")
         return total_items, total_bytes
@@ -28677,10 +29205,8 @@ class BackupWorker:
         render tabs: Users / Groups / Roles / Security / Audit /
         Applications / Intune / Administrative Units.
 
-        Each category is best-effort: a 403 on one endpoint (e.g. Intune
-        requires DeviceManagementManagedDevices.Read.All, audit logs
-        require AuditLog.Read.All) is swallowed so a single missing
-        permission doesn't fail the whole snapshot.
+        Keep successfully captured categories usable when other endpoints
+        reject access, and record which collections were unavailable.
         """
         # Partition filter (consumer mode) — when present, scopes the
         # 8-category drain to a single shard's allowlist. When absent,
@@ -28730,9 +29256,11 @@ class BackupWorker:
 
         total_items = 0
         total_bytes = 0
+        coverage_gaps: Dict[str, Dict[str, Any]] = {}
 
         # One-off helper: persist a batch of items keyed by item_type.
-        async def _persist_batch(item_type: str, category_label: str, items: List[Dict[str, Any]]) -> int:
+        async def _persist_batch(item_type: str, category_label: str, items: List[Dict[str, Any]], *,
+                                 export_only: bool = False) -> int:
             nonlocal total_items, total_bytes
             if not items:
                 return 0
@@ -28758,7 +29286,8 @@ class BackupWorker:
                     content_size=len(raw_bytes),
                     content_hash=hashlib.sha256(raw_bytes).hexdigest(),
                     content_checksum=None,
-                    extra_data={"raw": obj, "category": category_label, "fingerprint": _entra_fp(item_type, obj)},
+                    extra_data={"raw": obj, "category": category_label, "fingerprint": _entra_fp(item_type, obj),
+                                **({"entra_export_only": True} if export_only else {})},
                 ))
                 total_bytes += len(raw_bytes)
             async with async_session_factory() as sess:
@@ -28768,15 +29297,70 @@ class BackupWorker:
             print(f"[{self.worker_id}]   [ENTRA_DIR] {category_label}: captured {len(rows)} row(s)")
             return len(rows)
 
-        async def _safe_fetch(url: str, params: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
-            try:
-                data = await graph_client._get(url, params=params)
-                return data.get("value") or []
-            except Exception as exc:
-                logger.warning("[%s] [ENTRA_DIR] %s → %s", self.worker_id, url, exc)
-                return []
+        from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferred
 
         base = graph_client.GRAPH_URL
+
+        def _record_coverage_gap(path: str, category: str, exc: Exception, *,
+                                 optional: bool, relation: bool = False,
+                                 optional_statuses: frozenset = frozenset({403})) -> None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            expected_gap = optional and status in optional_statuses
+            previous = coverage_gaps.get(path)
+            gap = {"category": category, "httpStatus": status, "optional": expected_gap}
+            if previous and expected_gap and not previous["optional"]:
+                gap = dict(previous)
+            if relation:
+                gap["affectedObjects"] = (previous or {}).get("affectedObjects", 0) + 1
+            coverage_gaps[path] = gap
+
+        async def _safe_fetch(url: str, params: Optional[Dict[str, str]] = None, *,
+                              category: Optional[str] = None, optional: bool = False,
+                              optional_statuses: frozenset = frozenset({403}),
+                              singleton: bool = False) -> List[Dict[str, Any]]:
+            try:
+                data = await graph_client._get(url, params=params)
+                if singleton:
+                    if data.get("id"):
+                        return [data]
+                    raise ValueError("Graph singleton response is missing its id")
+                rows = data.get("value")
+                if not isinstance(rows, list):
+                    raise ValueError("Graph collection response is missing its value array")
+                return rows
+            except (ProviderBudgetExhausted, ProviderTurnDeferred):
+                raise
+            except Exception as exc:
+                logger.warning("[%s] [ENTRA_DIR] %s → %s", self.worker_id, url, exc)
+                if category:
+                    _record_coverage_gap(url.removeprefix(base), category, exc, optional=optional,
+                                         optional_statuses=optional_statuses)
+                return []
+
+        async def _group_relation(group_id: str, collection: str) -> Optional[List[Dict[str, Any]]]:
+            rows: List[Dict[str, Any]] = []
+            reached_last_page = False
+
+            async def collect(page, _url):
+                nonlocal reached_last_page
+                values = page.get("value")
+                if not isinstance(values, list) or any(not isinstance(row, dict) or not row.get("id") for row in values):
+                    raise ValueError("Group relation page must contain a value array of identified objects")
+                rows.extend(values)
+                reached_last_page = not page.get("@odata.nextLink")
+
+            try:
+                await graph_client._get(f"{base}/groups/{group_id}/{collection}",
+                    params={"$top": "999", "$select": "id,displayName,userPrincipalName,mail"}, on_page=collect)
+                if not reached_last_page:
+                    raise ValueError("Graph group relation walk did not reach its last page")
+                return rows
+            except (ProviderBudgetExhausted, ProviderTurnDeferred):
+                raise
+            except Exception as exc:
+                logger.warning("[%s] [ENTRA_DIR] group %s %s → %s", self.worker_id, group_id, collection, exc)
+                _record_coverage_gap(f"/groups/{{id}}/{collection}", "GROUPS", exc, optional=True, relation=True)
+                return None
 
         # 1) Users — pull the field set the Recovery "Users" view needs
         #    (UPN, mail, proxyAddresses for "Other emails", userType +
@@ -28785,58 +29369,45 @@ class BackupWorker:
             users = await _safe_fetch(f"{base}/users", {
                 "$top": "999",
                 "$select": "id,displayName,userPrincipalName,mail,proxyAddresses,otherMails,userType,externalUserState,accountEnabled,jobTitle,department,createdDateTime,givenName,surname,mobilePhone,businessPhones",
-            })
+            }, category="USERS")
             await _persist_batch("ENTRA_DIR_USER", "Users", users)
 
         # 2) Groups — with ownership + membership for the detail panel.
-        #    Also fetch per-group owners + first-page members so the
+        #    Also fetch per-group owners and members so the
         #    Recovery right-pane can render them without N×M refetches.
         if "GROUPS" in _ep_categories:
-            groups = await _safe_fetch(f"{base}/groups", {"$top": "999", "$select": "id,displayName,mail,description,groupTypes,securityEnabled,mailEnabled,visibility,membershipRule,createdDateTime"})
+            groups = await _safe_fetch(f"{base}/groups", {"$top": "999", "$select": "id,displayName,mail,description,groupTypes,securityEnabled,mailEnabled,visibility,membershipRule,createdDateTime"}, category="GROUPS")
             # Owners + members are paged reads (_get follows @odata.nextLink), 8 groups at a
             # time. A $batch cannot follow nextLink inside a sub-response, so graph_batch
             # rejects these $top URLs — the old $batch attempt always raised and fell back here.
-            _gids = [g.get("id") for g in groups if g.get("id")]
-            _gowners_by_gid: Dict[str, List[Dict[str, Any]]] = {}
-            _gmembers_by_gid: Dict[str, List[Dict[str, Any]]] = {}
             _gsem = asyncio.Semaphore(8)
 
-            async def _one_gid(_gid: str):
+            async def _capture_group_relations(group: Dict[str, Any]) -> None:
                 async with _gsem:
-                    _o = await _safe_fetch(
-                        f"{base}/groups/{_gid}/owners",
-                        {"$top": "999", "$select": "id,displayName,userPrincipalName,mail"},
-                    )
-                    _m = await _safe_fetch(
-                        f"{base}/groups/{_gid}/members",
-                        {"$top": "999", "$select": "id,displayName,userPrincipalName,mail"},
-                    )
-                    return _gid, _o, _m
+                    owners = await _group_relation(group["id"], "owners")
+                    members = await _group_relation(group["id"], "members")
+                if owners is not None:
+                    group["_owners"] = owners
+                if members is not None:
+                    # Completion refers to this Graph collection. The v1.0
+                    # members API can omit service principals.
+                    group.update(_members=members, _members_complete=True, _memberCount=len(members))
 
-            for _r in await asyncio.gather(*(_one_gid(_g) for _g in _gids), return_exceptions=True):
-                if isinstance(_r, tuple):
-                    _gid, _o, _m = _r
-                    _gowners_by_gid[_gid] = _o
-                    _gmembers_by_gid[_gid] = _m
-
-            for g in groups:
-                gid = g.get("id")
-                if not gid:
-                    continue
-                owners = _gowners_by_gid.get(gid, [])
-                members = _gmembers_by_gid.get(gid, [])
-                g["_owners"] = owners
-                g["_members"] = members
-                g["_memberCount"] = len(members)
+            drained = await asyncio.gather(*(_capture_group_relations(group) for group in groups if group.get("id")),
+                                           return_exceptions=True)
+            for result in drained:
+                if isinstance(result, BaseException):
+                    raise result
             await _persist_batch("ENTRA_DIR_GROUP", "Groups", groups)
 
-        # 3) Roles — $expand=rolePermissions so the right pane's
-        #    Privileges list is captured. directoryRoles (activated) is
-        #    kept in addition to roleDefinitions for parity with AFI.
+        # 3) Role definitions include rolePermissions in the plain response.
         if "ROLES" in _ep_categories:
-            roles_active = await _safe_fetch(f"{base}/directoryRoles")
-            roles_catalog = await _safe_fetch(f"{base}/roleManagement/directory/roleDefinitions", {"$top": "999", "$expand": "rolePermissions"})
-            await _persist_batch("ENTRA_DIR_ROLE", "Roles", roles_active + roles_catalog)
+            roles_active = await _safe_fetch(f"{base}/directoryRoles", category="ROLES")
+            roles_catalog = await _safe_fetch(f"{base}/roleManagement/directory/roleDefinitions", category="ROLES")
+            custom_roles = [role for role in roles_catalog if role.get("isBuiltIn") is False and not role.get("roleTemplateId")]
+            download_roles = [role for role in roles_catalog if role.get("isBuiltIn") is not False or role.get("roleTemplateId")]
+            await _persist_batch("ENTRA_DIR_ROLE", "Roles", roles_active + download_roles, export_only=True)
+            await _persist_batch("ENTRA_DIR_ROLE", "Roles", custom_roles)
 
         # 4) Security — AFI shows 5 buckets: Conditional Access,
         #    Authentication Contexts, Authentication Strengths, Named
@@ -28844,31 +29415,28 @@ class BackupWorker:
         #    field so the frontend can split them in the left rail.
         if "SECURITY" in _ep_categories:
             sec_items: List[Dict[str, Any]] = []
-            for bucket, url in [
-                ("Conditional Access", f"{base}/identity/conditionalAccess/policies"),
-                ("Authentication Contexts", f"{base}/identity/conditionalAccess/authenticationContextClassReferences"),
-                ("Authentication Strengths", f"{base}/identity/conditionalAccess/authenticationStrength/policies"),
-                ("Named Locations", f"{base}/identity/conditionalAccess/namedLocations"),
-                ("Policies", f"{base}/policies/identitySecurityDefaultsEnforcementPolicy"),
+            for bucket, path in [
+                ("Conditional Access", "/identity/conditionalAccess/policies"),
+                ("Authentication Contexts", "/identity/conditionalAccess/authenticationContextClassReferences"),
+                ("Authentication Strengths", "/policies/authenticationStrengthPolicies"),
+                ("Named Locations", "/identity/conditionalAccess/namedLocations"),
+                ("Policies", "/policies/identitySecurityDefaultsEnforcementPolicy"),
             ]:
-                data = await _safe_fetch(url, {"$top": "500"})
-                # identitySecurityDefaultsEnforcementPolicy returns a single
-                # object, not a list — wrap it so _persist_batch sees a row.
-                if not data and bucket == "Policies":
-                    try:
-                        single = await graph_client._get(url)
-                        if single and isinstance(single, dict) and single.get("id"):
-                            data = [single]
-                    except Exception:
-                        data = []
+                # CA policies + security defaults need Policy.Read.All, which TM's
+                # app may lack: a 403 is an optional gap; a 400/5xx stays required.
+                data = await _safe_fetch(f"{base}{path}", category="SECURITY", optional=True,
+                                         singleton=bucket == "Policies")
                 for d in data:
                     d["_sec_bucket"] = bucket
-                sec_items.extend(data)
+                if bucket in {"Authentication Contexts", "Authentication Strengths"}:
+                    await _persist_batch("ENTRA_DIR_SECURITY", "Security", data, export_only=True)
+                else:
+                    sec_items.extend(data)
             # Risky users + security alerts complement the above.
-            risky_users = await _safe_fetch(f"{base}/identityProtection/riskyUsers", {"$top": "500"})
+            risky_users = await _safe_fetch(f"{base}/identityProtection/riskyUsers", category="SECURITY", optional=True)
             for r in risky_users:
                 r["_sec_bucket"] = "Risky Users"
-            alerts = await _safe_fetch(f"{base}/security/alerts_v2", {"$top": "500"})
+            alerts = await _safe_fetch(f"{base}/security/alerts_v2", category="SECURITY", optional=True)
             for a in alerts:
                 a["_sec_bucket"] = "Alerts"
             sec_items.extend(risky_users + alerts)
@@ -28877,10 +29445,10 @@ class BackupWorker:
         # 5) Audit — directory audit + sign-in logs. Tag each row so
         #    the frontend can split into Audit Logs vs Sign-In Logs.
         if "AUDIT" in _ep_categories:
-            dir_audits = await _safe_fetch(f"{base}/auditLogs/directoryAudits", {"$top": "500"})
+            dir_audits = await _safe_fetch(f"{base}/auditLogs/directoryAudits", {"$top": "500"}, category="AUDIT", optional=True)
             for a in dir_audits:
                 a["_audit_bucket"] = "Audit Logs"
-            signins = await _safe_fetch(f"{base}/auditLogs/signIns", {"$top": "500"})
+            signins = await _safe_fetch(f"{base}/auditLogs/signIns", {"$top": "500"}, category="AUDIT", optional=True)
             for s in signins:
                 s["_audit_bucket"] = "Sign-In Logs"
             await _persist_batch("ENTRA_DIR_AUDIT", "Audit", dir_audits + signins)
@@ -28889,20 +29457,21 @@ class BackupWorker:
         #    Applications via `_app_bucket`. Capture requiredResourceAccess
         #    on /applications so the Permissions block renders.
         if "APPLICATIONS" in _ep_categories:
-            apps = await _safe_fetch(f"{base}/applications", {"$top": "999", "$select": "id,appId,displayName,createdDateTime,requiredResourceAccess,signInAudience,identifierUris,publisherDomain"})
+            apps = await _safe_fetch(f"{base}/applications", {"$top": "999", "$select": "id,appId,displayName,createdDateTime,requiredResourceAccess,signInAudience,identifierUris,publisherDomain"}, category="APPLICATIONS")
             for a in apps:
                 a["_app_bucket"] = "App Registrations"
-            sps = await _safe_fetch(f"{base}/servicePrincipals", {"$top": "999", "$select": "id,appId,displayName,servicePrincipalType,appRoles,oauth2PermissionScopes,createdDateTime"})
+            sps = await _safe_fetch(f"{base}/servicePrincipals", {"$top": "999", "$select": "id,appId,displayName,servicePrincipalType,appRoles,oauth2PermissionScopes,createdDateTime"}, category="APPLICATIONS")
             for s in sps:
                 s["_app_bucket"] = "Enterprise Applications"
-            await _persist_batch("ENTRA_DIR_APPLICATION", "Applications", apps + sps)
+            await _persist_batch("ENTRA_DIR_APPLICATION", "Applications", apps)
+            await _persist_batch("ENTRA_DIR_APPLICATION", "Applications", sps, export_only=True)
 
         # 7) Intune — AFI's "Devices" bucket matches /devices (Entra AD
         #    devices) rather than Intune /managedDevices (which needs a
         #    separate license). Compliance + Configuration policies
         #    still come from Intune and may 400 without the license.
         if "INTUNE" in _ep_categories:
-            entra_devices = await _safe_fetch(f"{base}/devices", {"$top": "500", "$select": "id,displayName,accountEnabled,operatingSystem,operatingSystemVersion,trustType,registrationDateTime,isCompliant,isManaged"})
+            entra_devices = await _safe_fetch(f"{base}/devices", {"$top": "500", "$select": "id,displayName,accountEnabled,operatingSystem,operatingSystemVersion,trustType,registrationDateTime,isCompliant,isManaged"}, category="INTUNE")
             for d in entra_devices:
                 d["_intune_bucket"] = "Devices"
 
@@ -28970,21 +29539,33 @@ class BackupWorker:
                 if owners:
                     d["_owner_display"] = owners[0].get("displayName")
                     d["_owner_upn"] = owners[0].get("userPrincipalName")
-            comp_policies = await _safe_fetch(f"{base}/deviceManagement/deviceCompliancePolicies", {"$top": "500"})
+            # Without an Intune license these answer 400 "not applicable to target tenant".
+            _intune_unlicensed = frozenset({400, 403})
+            comp_policies = await _safe_fetch(f"{base}/deviceManagement/deviceCompliancePolicies", category="INTUNE",
+                                              optional=True, optional_statuses=_intune_unlicensed)
             for c in comp_policies:
                 c["_intune_bucket"] = "Compliance Policies"
-            conf_policies = await _safe_fetch(f"{base}/deviceManagement/deviceConfigurations", {"$top": "500"})
+            conf_policies = await _safe_fetch(f"{base}/deviceManagement/deviceConfigurations", category="INTUNE",
+                                              optional=True, optional_statuses=_intune_unlicensed)
             for c in conf_policies:
                 c["_intune_bucket"] = "Configuration Profiles"
             await _persist_batch("ENTRA_DIR_INTUNE", "Intune", entra_devices + comp_policies + conf_policies)
 
         # 8) Administrative Units.
         if "ADMIN_UNITS" in _ep_categories:
-            admin_units = await _safe_fetch(f"{base}/directory/administrativeUnits", {"$top": "500"})
+            admin_units = await _safe_fetch(f"{base}/directory/administrativeUnits", {"$top": "500"}, category="ADMIN_UNITS", optional=True)
             await _persist_batch("ENTRA_DIR_ADMIN_UNIT", "Administrative Units", admin_units)
 
         print(f"[{self.worker_id}] [ENTRA_DIR COMPLETE] {resource.display_name} — {total_items} items, {total_bytes} bytes")
-        return {"item_count": total_items, "bytes_added": total_bytes}
+        result = {"item_count": total_items, "bytes_added": total_bytes}
+        if coverage_gaps:
+            incomplete = any(not gap["optional"] for gap in coverage_gaps.values())
+            result.update(entra_coverage_gaps=coverage_gaps, entra_capture_incomplete=incomplete)
+            if not _ep_is_consumer:
+                snapshot.extra_data = {**(snapshot.extra_data or {}), "entra_coverage_gaps": coverage_gaps}
+                if incomplete:
+                    snapshot.extra_data[SNAPSHOT_DEGRADED_REASON_KEY] = ENTRA_COVERAGE_DEGRADED_REASON
+        return result
 
     async def backup_conditional_access(
         self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
@@ -29147,6 +29728,7 @@ class BackupWorker:
         user_id: str,
         fid: str,
         saved_token: Optional[str],
+        on_page=None,
     ) -> Dict[str, Any]:
         """Drain ONE primary-mailbox folder's message delta.
 
@@ -29179,16 +29761,25 @@ class BackupWorker:
             msgs: List[Dict[str, Any]] = []
             tomb: Set[str] = set()
             token: Optional[str] = None
+            count = 0
             try:
                 async for page in graph_client._iter_pages(
                     url, params=params,
                     headers=mail_delta_request_headers(),
                 ):
+                    page_msgs: List[Dict[str, Any]] = []
                     for m in page.get("value", []) or []:
                         if is_delta_tombstone(m):
                             tomb.add(str(m.get("id") or ""))
                             continue
-                        msgs.append(m)
+                        page_msgs.append(m)
+                    count += len(page_msgs)
+                    if on_page is not None:
+                        # Stored now, not held: a shared mailbox's first backup no longer keeps
+                        # every message in memory, and a pause loses at most this page.
+                        await on_page(page_msgs)
+                    else:
+                        msgs.extend(page_msgs)
                     if "@odata.deltaLink" in page:
                         token = page["@odata.deltaLink"]
             except Exception as exc:
@@ -29206,7 +29797,7 @@ class BackupWorker:
                     f"failed: {type(exc).__name__}: {exc}"
                 )
                 return result
-            result.update(messages=msgs, tombstoned=tomb, delta_token=token, ok=True)
+            result.update(messages=msgs, tombstoned=tomb, delta_token=token, ok=True, count=count)
             return result
 
     async def _backup_mailbox_delta(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
@@ -29248,13 +29839,83 @@ class BackupWorker:
         saved: Dict[str, str] = {} if force_full else saved_before
         fids = list(primary_tree.keys())
         limit = mailbox_parallel_folders(os.getenv("MAILBOX_PARALLEL_FOLDERS"))
-        drains = await gather_bounded(
-            [
-                (lambda f=f: self._drain_tier1_folder_delta(graph_client, user_id, f, saved.get(f)))
-                for f in fids
-            ],
-            limit,
+        # Folders an earlier, paused turn of THIS snapshot drained and stored in full: reported as
+        # that turn did (its cursor), not read again (shared/mail_turn_resume.py).
+        from shared.mail_turn_resume import (
+            folders_drained_earlier, messages_awaiting_attachments, record_folder_drained,
         )
+        earlier: Dict[str, Dict[str, Any]] = {}
+        try:
+            async with async_session_factory() as _rs:
+                earlier = await folders_drained_earlier(_rs, snapshot.id, primary_tree)
+        except Exception as _rs_err:
+            print(f"[{self.worker_id}]   [TIER1-MAIL] resume state unreadable (reading every folder): {_rs_err}")
+        if earlier:
+            print(f"[{self.worker_id}]   [TIER1-MAIL] resuming — {len(earlier)} folder(s) already stored by an earlier turn")
+        to_drain = [f for f in fids if f not in earlier]
+        # Pages are stored while the folders are read: a cancelled job must stop before any write.
+        await _raise_if_job_cancelled(getattr(snapshot, "job_id", None))
+        held_fids: Set[str] = set()
+        stream_failed: Set[str] = set()
+        stored_per_folder: Dict[str, int] = {}
+        fresh_stats = {"msgs": 0, "count": 0, "bytes": 0}
+        att_candidates: List[Dict[str, Any]] = []
+        compiled_excl = self._compile_exclusions(exclusions) if exclusions else None
+
+        async def _store_page(fid: str, msgs: List[Dict[str, Any]]) -> None:
+            for m in msgs:
+                m["_source_mailbox"] = "primary"
+                m["_source_folder_id"] = fid
+                m["_full_folder_path"] = primary_tree.get(m.get("parentFolderId", "")) or primary_tree.get(fid) or ""
+            if compiled_excl:
+                msgs = [m for m in msgs if not self._item_is_excluded_compiled("EMAIL", m, compiled_excl)]
+            fresh_stats["msgs"] += len(msgs)
+            stored_per_folder[fid] = stored_per_folder.get(fid, 0) + len(msgs)
+            # Attachment work runs after every folder is stored; keep only what it reads. The
+            # cid: test needs the body, so it is decided here (inline images, as USER_MAIL does).
+            att_candidates.extend(
+                {k: m.get(k) for k in ("id", "parentFolderName", "_source_mailbox", "_source_folder_id",
+                                       "_full_folder_path")}
+                for m in msgs if _mail_needs_attachments(m))
+            n, b, failed_fids = await self._persist_tier1_mail_items(
+                graph_client, resource, snapshot, tenant, msgs, held_out=held_fids, store_attachments=False)
+            fresh_stats["count"] += n
+            fresh_stats["bytes"] += b
+            stream_failed.update(failed_fids)
+
+        async def _drain_store_record(f: str) -> Dict[str, Any]:
+            res = await self._drain_tier1_folder_delta(
+                graph_client, user_id, f, saved.get(f), on_page=lambda msgs, f=f: _store_page(f, msgs))
+            # Recorded the moment this folder is stored, so a turn killed while other folders are
+            # still being read resumes past it (not after the whole mailbox was read).
+            if (isinstance(res, dict) and res.get("ok") and res.get("delta_token") and not res.get("tombstoned")
+                    and f not in stream_failed):
+                try:
+                    async with async_session_factory() as _rf:
+                        await record_folder_drained(
+                            _rf, snapshot.id, f, token=res["delta_token"], rows=stored_per_folder.get(f, 0),
+                            fresh=not saved.get(f) or bool(res.get("evicted")))
+                        await _rf.commit()
+                except Exception as _rf_err:
+                    print(f"[{self.worker_id}]   [TIER1-MAIL] folder {f[:8]} resume record failed: {_rf_err}")
+            return res
+
+        _drained = dict(zip(to_drain, await gather_bounded(
+            [(lambda f=f: _drain_store_record(f)) for f in to_drain],
+            limit,
+        )))
+        # A folder cut short by this turn's pause is not a failed folder: end the turn here (as the
+        # USER_MAIL drain does) so it can never be counted, stamped or carried as one.
+        from shared.provider_runtime import check_provider_turn
+        check_provider_turn()
+        for _r in _drained.values():
+            if isinstance(_r, BaseException) and not isinstance(_r, Exception):
+                raise _r
+        drains = [_drained[f] if f not in earlier else {
+            "ok": True, "delta_token": earlier[f]["token"], "messages": [], "tombstoned": set(),
+            # A folder read from scratch earlier stays a fresh read even if a saved cursor exists.
+            "evicted": bool(earlier[f].get("fresh") and saved.get(f)),
+        } for f in fids]
 
         items: List[Dict[str, Any]] = []
         tombstoned: Set[str] = set()
@@ -29292,7 +29953,7 @@ class BackupWorker:
             f"[{self.worker_id}]   [TIER1-MAIL] {len(fids)} folder(s): "
             f"{len(ok_keys)} drained ok, {len(bootstrapped)} bootstrapped, "
             f"{len(evicted)} evicted, {len(failed)} failed; "
-            f"{len(items)} fresh message(s), {len(tombstoned)} tombstone(s)"
+            f"{fresh_stats['msgs'] + len(items)} fresh message(s), {len(tombstoned)} tombstone(s)"
         )
 
         # Secondary tiers: same full per-folder listings as the legacy walk.
@@ -29342,10 +30003,40 @@ class BackupWorker:
         # strand messages the cursors would otherwise skip next run.
         await _raise_if_job_cancelled(getattr(snapshot, "job_id", None))
 
-        held_fids: Set[str] = set()
+        # Attachment work an earlier turn left for the folders skipped above, and attachments a
+        # PARTIAL backup in this mailbox's history never captured.
+        attachment_only: List[Dict[str, Any]] = []
+        if earlier:
+            try:
+                async with async_session_factory() as _ps:
+                    attachment_only += await messages_awaiting_attachments(
+                        _ps, snapshot.id, [primary_tree.get(f) or "" for f in earlier])
+            except Exception as _ps_err:
+                await self._stamp_snapshot_degraded(
+                    snapshot.id, f"attachments of resumed folders not re-queued: {type(_ps_err).__name__}")
+        from shared.mail_snapshot_reuse import mail_attachment_heal_max
+        _heal_max = mail_attachment_heal_max()
+        _heal = await _mail_attachments_to_heal(snapshot, resource.id, None, _heal_max)
+        if len(_heal) >= _heal_max:
+            await self._stamp_snapshot_degraded(
+                snapshot.id, f"attachments of {_heal_max}+ earlier messages still being recaptured")
+        if _heal:
+            print(f"[{self.worker_id}]   [TIER1-MAIL] recapturing attachments of {len(_heal)} message(s) "
+                  f"an earlier PARTIAL backup missed")
+        attachment_only += _heal
+        for m in attachment_only:
+            _fid = m.get("_source_folder_id") or m.get("parentFolderId")
+            m.setdefault("_source_mailbox", "primary")
+            m.setdefault("_source_folder_id", _fid)
+            m.setdefault("_full_folder_path", primary_tree.get(_fid) or "")
+
         fresh_count, fresh_bytes, persist_failed_fids = await self._persist_tier1_mail_items(
             graph_client, resource, snapshot, tenant, items, held_out=held_fids,
+            attachment_only=att_candidates + attachment_only,
         )
+        fresh_count += fresh_stats["count"]
+        fresh_bytes += fresh_stats["bytes"]
+        persist_failed_fids |= stream_failed
         if held_fids:
             ok_keys -= held_fids
             print(f"[{self.worker_id}]   [TIER1-MAIL] {len(held_fids)} folder(s) keep their cursor: an "
@@ -29387,7 +30078,7 @@ class BackupWorker:
                 # Nothing changed (no message, delete, failed/evicted/bootstrapped
                 # or vanished folder, no row): point at the prior, don't copy.
                 _tier1_unchanged = (
-                    not items and not tombstoned and not failed and not evicted
+                    not items and not fresh_stats["msgs"] and not tombstoned and not failed and not evicted
                     and not fresh_complete and not persist_failed_fids and not gone_fids
                     and not fresh_count
                 )
@@ -29690,6 +30381,8 @@ class BackupWorker:
         tenant: Tenant,
         items: List[Dict[str, Any]],
         held_out: Optional[Set[str]] = None,
+        attachment_only: Sequence[Dict[str, Any]] = (),
+        store_attachments: bool = True,
     ) -> Tuple[int, int, Set[str]]:
         """Persist Tier-1 mailbox messages (blob + inline raw + source_mailbox
         rows) and the attachments of those flagged hasAttachments. Extracted
@@ -29718,9 +30411,15 @@ class BackupWorker:
         container = azure_storage_manager.get_container_name(str(tenant.id), "email")
         _body_keep = _mail_raw.inline_max_bytes()
 
+        # A turn resumed after a pause re-reads what an earlier turn of THIS snapshot stored: keep
+        # those rows (same content) and their attachments instead of uploading/fetching them again.
+        _stored = await _mail_rows_stored(snapshot.id, [m.get("id") for m in items])
+        to_store = [m for m in items if _stored.get(str(m.get("id")))
+                    != hashlib.sha256(json.dumps(m).encode()).hexdigest()]
+
         # Upload ALL messages in parallel, batch DB insert per 50-msg chunk
         batch_size = 50
-        batches = [items[i:i+batch_size] for i in range(0, len(items), batch_size)]
+        batches = [to_store[i:i+batch_size] for i in range(0, len(to_store), batch_size)]
 
         async def backup_batch(batch):
             upload_tasks = []
@@ -29798,7 +30497,12 @@ class BackupWorker:
         # Phase: capture attachments for messages that have them. afi.ai stores
         # each fileAttachment as a separate restorable item linked to the parent
         # message — without this, restored emails have empty attachment stubs.
-        att_msgs = [m for m in items if m.get("hasAttachments")]
+        # Inline (cid:) images count too: hasAttachments ignores them (as in USER_MAIL).
+        att_msgs = [m for m in items if _mail_needs_attachments(m)] if store_attachments else []
+        _seen = {m.get("id") for m in att_msgs}
+        att_msgs += [m for m in attachment_only if m.get("id") not in _seen]
+        _done = await _mail_attachment_parents_done(snapshot.id) if att_msgs else set()
+        att_msgs = [m for m in att_msgs if m.get("id") not in _done]
         if att_msgs:
             att_failed: Set[str] = set()
             att_held: Set[str] = set()
@@ -29814,7 +30518,7 @@ class BackupWorker:
             bytes_added += att_bytes
             print(f"[{self.worker_id}]   [ATTACHMENTS] Captured {att_count} email attachment(s), {att_bytes} bytes")
 
-        fid_by_msg = {str(m.get("id")): m.get("_source_folder_id") for m in items if m.get("id")}
+        fid_by_msg = {str(m.get("id")): m.get("_source_folder_id") for m in (*items, *attachment_only) if m.get("id")}
         failed_folder_ids: Set[str] = {
             str(fid_by_msg[mid]) for mid in failed_msg_ids_all if fid_by_msg.get(mid)
         }
@@ -29839,10 +30543,21 @@ class BackupWorker:
 
         Bounded concurrency keeps us under Graph throttling — each message
         round-trip + N attachment downloads can add up fast on big inboxes."""
-        sem = asyncio.Semaphore(8)
+        # Every request here hits this one mailbox: Exchange runs at most 4 per (app, mailbox).
+        sem = asyncio.Semaphore(mailbox_batch_concurrency(
+            os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4))
         total_bytes = 0
+        # GraphClient paces requests per instance, so one mailbox on one client is one stream
+        # (test VM 2026-12-05: 0.35 requests in flight against Exchange's 4). Spread the messages
+        # over a few clients on the same app, each with its own pacing: the per-mailbox cap above
+        # and the fleet-wide admission still bound the total.
+        streams = [graph_client] + [_fresh_graph_stream(graph_client)
+                                    for _ in range(mailbox_attachment_streams() - 1)]
+        read_small = small_attachment_reader(graph_client, resource.external_id, mailbox_batch_concurrency(
+            os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4), sem)
+        small_max = mail_attachment_batch_max_bytes()
 
-        async def process_one_message(msg: Dict[str, Any]) -> Tuple[List[dict], int]:
+        async def process_one_message(msg: Dict[str, Any], graph_client=graph_client) -> Tuple[List[dict], int]:
             msg_id = msg.get("id")
             if not msg_id:
                 return [], 0
@@ -29896,6 +30611,8 @@ class BackupWorker:
                             content_bytes = _b64.b64decode(raw_b64)
                         except Exception:
                             content_bytes = None
+                    if content_bytes is None and att_size <= small_max:
+                        content_bytes = await read_small(msg_id, att_id, att_size)
                     if content_bytes is None:
                         try:
                             async with sem:
@@ -29967,10 +30684,26 @@ class BackupWorker:
                 })
             return local_items, local_bytes
 
+        async def process_and_save(msg: Dict[str, Any], stream) -> Tuple[List[dict], int]:
+            # Each message's rows land as soon as it finishes: a turn paused or killed mid-phase
+            # keeps them, and its resumed turn skips those messages (_persist_tier1_mail_items).
+            # Before, one upsert at the end lost every attachment of the phase on any pause.
+            # ponytail: one small transaction per message; buffer into chunks if that ever shows up.
+            rows, nbytes = await process_one_message(msg, stream)
+            if rows:
+                async with async_session_factory() as session:
+                    await _bulk_upsert_snapshot_items(session, rows)
+            return rows, nbytes
+
         results = await asyncio.gather(
-            *[process_one_message(m) for m in messages_with_attachments],
+            *[process_and_save(m, streams[i % len(streams)]) for i, m in enumerate(messages_with_attachments)],
             return_exceptions=True,
         )
+        # A turn pause is not a failed message: end the turn here (rows already saved stay; the
+        # resumed turn skips them) so it is never counted, held back or stamped as a failure.
+        for r in results:
+            if isinstance(r, BaseException) and not isinstance(r, Exception):
+                raise r
         all_rows: List[dict] = []
         for _m, r in zip(messages_with_attachments, results):
             if isinstance(r, tuple):
@@ -29980,26 +30713,6 @@ class BackupWorker:
             elif failed_out is not None and _m.get("id"):
                 failed_out.add(str(_m.get("id")))
 
-        if all_rows:
-            # UPSERT-or-skip semantics: incremental backups re-encounter the
-            # same (snapshot, external_id, item_type) tuples on flagged
-            # messages whose attachments were already captured in this
-            # snapshot. session.add_all() raises UniqueViolation on
-            # uq_snapshot_items_snap_ext_type and rolls back the whole
-            # commit — losing every attachment from every other message in
-            # the batch (observed Railway 2026-05-13 on Vinay Chauhan).
-            # on_conflict_do_nothing keeps already-persisted rows intact
-            # and silently skips the duplicate insert.
-            #
-            # Chunked via _bulk_upsert_snapshot_items for the same reason
-            # as _backup_event_attachments: `all_rows` is the union of
-            # every attachment across every flagged message in the batch,
-            # with no page cap, so one statement crosses the 32,767
-            # bind-parameter ceiling at ~2.1k attachment rows and fails
-            # the handler outright. Identical ON CONFLICT target, so the
-            # duplicate-skip behaviour above is unchanged.
-            async with async_session_factory() as session:
-                await _bulk_upsert_snapshot_items(session, all_rows)
         return len(all_rows), total_bytes
 
     async def backup_onedrive(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
@@ -30205,8 +30918,11 @@ class BackupWorker:
         """
         print(f"[{self.worker_id}] [SHAREPOINT START] {resource.display_name} (site: {resource.external_id})")
 
-        delta_token = (resource.extra_data or {}).get("delta_token")
-        subsite_delta_tokens = ((resource.extra_data or {}).get("subsite_delta_tokens") or {}).copy()
+        force_full = is_force_full_backup_message(message)
+        # Leave persisted cursors in place until the normal advance gate runs.
+        delta_state = {} if force_full else (resource.extra_data or {})
+        delta_token = delta_state.get("delta_token")
+        subsite_delta_tokens = (delta_state.get("subsite_delta_tokens") or {}).copy()
         # Per-drive resume tokens. Needed because a single SharePoint
         # site routinely has several document libraries; using the
         # singleton `/drive` endpoint (the legacy path) only captures
@@ -30218,12 +30934,10 @@ class BackupWorker:
         # ignore the legacy {site_id: {drive_id: tok}} nesting and
         # pass a flat {drive_id: tok} into the producer; iter_
         # sharepoint_site_all_drive_items only looks up by drive_id.
-        _new_table_drive_tokens = await self._load_sharepoint_drive_deltas(
+        _new_table_drive_tokens = {} if force_full else await self._load_sharepoint_drive_deltas(
             resource.id,
         )
-        _legacy_nested = (
-            (resource.extra_data or {}).get("drive_delta_tokens_by_site") or {}
-        )
+        _legacy_nested = delta_state.get("drive_delta_tokens_by_site") or {}
         # Flatten the legacy nested map so call sites that lookup by
         # drive_id alone (the new path) get a uniform shape.
         _legacy_flat: Dict[str, str] = {}
@@ -30309,6 +31023,7 @@ class BackupWorker:
                     # requeue → new snapshot row, ~100/min across the
                     # heavy pool until the queue was purged.
                     job_id=uuid.UUID(message["jobId"]),
+                    force_full=force_full,
                 )
                 # Partition shards own the snapshot's terminal flip
                 # via _finalize_partitioned_snapshot. Coordinator
@@ -30511,11 +31226,12 @@ class BackupWorker:
             except Exception as exc:
                 previous_rows = {}
                 logger.warning("SharePoint previous list rows for %s unavailable: %s", site_label, exc)
-            try:
-                prior_lists_id, prior_lists = await self._previous_sp_lists(snapshot, site_id)
-            except Exception as exc:
-                prior_lists_id, prior_lists = None, {}
-                logger.warning("SharePoint previous lists for %s unavailable: %s", site_label, exc)
+            prior_lists_id, prior_lists = None, {}
+            if not force_full:
+                try:
+                    prior_lists_id, prior_lists = await self._previous_sp_lists(snapshot, site_id)
+                except Exception as exc:
+                    logger.warning("SharePoint previous lists for %s unavailable: %s", site_label, exc)
             try:
                 drive_urls: Optional[Set[str]] = _drive_web_urls(
                     await graph_client.list_sharepoint_site_drives(site_id))
@@ -30577,6 +31293,13 @@ class BackupWorker:
                 }
                 is_catalog = template in catalog_templates
                 is_library = template == "documentlibrary" or is_catalog
+                # Generic lists expose FileRef for internal item stubs too. BaseType
+                # identifies libraries independently of their template or file names.
+                base_type = str(lst.get("_rest_base_type"))
+                file_rows = base_type == "1" if base_type in {"0", "1", "3", "4", "5"} else template not in {
+                    "genericlist", "survey", "links", "announcements", "contacts", "events",
+                    "tasks", "discussion", "maintenancelog",
+                }
 
                 # Persist the list folder row immediately (small, bounded by
                 # list count — not file count).
@@ -30637,6 +31360,9 @@ class BackupWorker:
                 # raises CompileError "Unconsumed column names").
                 # Unchanged list (same item signature, full read within a week): carry its rows.
                 _sig = lst.get("_rest_signature")
+                if _sig and not file_rows:
+                    # Re-read lists captured before the typed-row format.
+                    _sig = {**_sig, "row_format": "typed_list_item"}
                 _walked_now = datetime.now(timezone.utc).isoformat()
                 _reuse_walked = (sp_list_reusable(_sig, prior_lists.get(lst_id), datetime.now(timezone.utc))
                                  if prior_lists_id else None)
@@ -30719,6 +31445,15 @@ class BackupWorker:
                         logger.warning("SharePoint list carry-forward failed for %s/%s, reading it: %s",
                                        site_label, display, exc)
 
+                # Person columns' logins (a separate Id-only page per list read, merged into the rows) let
+                # restore to another site resolve people: their '<Name>Id' is site-local. One fields request
+                # per list read; a failure only loses the logins.
+                try:
+                    _people = await graph_client.get_sharepoint_person_fields(sp_hostname, sp_site_web_url, lst_id)
+                except Exception as exc:
+                    _people = []
+                    logger.info("SharePoint person columns unread for %s/%s: %s", site_label, display, exc)
+
                 def _rest_work(row):
                     return {
                         "row": row,
@@ -30731,6 +31466,7 @@ class BackupWorker:
                         "sp_site_web_url": sp_site_web_url,
                         "is_catalog": is_catalog,
                         "template": template,
+                        "file_rows": file_rows,
                     }
 
                 if _delta:
@@ -30740,7 +31476,7 @@ class BackupWorker:
                     _since, _changed_ids = _delta[1], []
                     try:
                         async for row in graph_client.iter_sharepoint_list_items_via_rest(
-                            sp_hostname, sp_site_web_url, lst_id, modified_since=_since,
+                            sp_hostname, sp_site_web_url, lst_id, modified_since=_since, person_fields=_people,
                         ):
                             _changed_ids.append(f"{lst_id}:{row.get('Id') or row.get('ID')}")
                             await rest_queue.put(_rest_work(row))
@@ -30761,7 +31497,7 @@ class BackupWorker:
                     # native column set (Tasks → AssignedTo/Due Date/Status,
                     # Events → Start/End, Composed Looks → MasterPageUrl…).
                     async for row in graph_client.iter_sharepoint_list_items_via_rest(
-                        sp_hostname, sp_site_web_url, lst_id,
+                        sp_hostname, sp_site_web_url, lst_id, person_fields=_people,
                     ):
                         await rest_queue.put(_rest_work(row))
                 except Exception as exc:
@@ -30775,87 +31511,73 @@ class BackupWorker:
         # consumers are starved (producer-bound; see [SP_DRIVE_RATE]).
         _consume_stats = {"n": 0, "secs": 0.0, "max": 0.0, "last_log": time.monotonic()}
 
-        async def drive_consumer():
-            while True:
-                item = await drive_queue.get()
+        async def drive_item(item):
+            _t0 = time.monotonic()
+            try:
+                r = await self.backup_single_file(
+                    resource, tenant, snapshot, item, graph_client, None,
+                )
+            except Exception as exc:
+                stats["drive_fail"] += 1
+                stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
+                print(f"[{self.worker_id}]   [SP_FILE FAIL] {item.get('name','?')}: "
+                      f"{type(exc).__name__}: {exc}")
+                return
+            finally:
+                _dt = time.monotonic() - _t0
+                _consume_stats["n"] += 1
+                _consume_stats["secs"] += _dt
+                _consume_stats["max"] = max(_consume_stats["max"], _dt)
+                if _dt > 30:
+                    print(f"[{self.worker_id}]   [SP_SLOW_FILE] "
+                          f"{item.get('name','?')} ({item.get('size', '?')}B): {_dt:.1f}s")
+                _now = time.monotonic()
+                if _now - _consume_stats["last_log"] >= 60 and _consume_stats["n"]:
+                    print(
+                        f"[{self.worker_id}]   [SP_CONSUME_RATE] "
+                        f"files={_consume_stats['n']} "
+                        f"avg={_consume_stats['secs'] / _consume_stats['n']:.2f}s "
+                        f"max={_consume_stats['max']:.1f}s "
+                        f"queue_depth={drive_queue.qsize()}/{drive_queue.maxsize}"
+                    )
+                    _consume_stats["last_log"] = _now
+            if isinstance(r, dict) and r.get("method") == "skipped_deleted" and item.get("_site_label"):
                 try:
-                    if item is None:
-                        return
-                    _t0 = time.monotonic()
-                    try:
-                        r = await self.backup_single_file(
-                            resource, tenant, snapshot, item, graph_client, None,
-                        )
-                    except Exception as exc:
-                        stats["drive_fail"] += 1
-                        stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
-                        print(f"[{self.worker_id}]   [SP_FILE FAIL] {item.get('name','?')}: "
-                              f"{type(exc).__name__}: {exc}")
-                        continue
-                    finally:
-                        _dt = time.monotonic() - _t0
-                        _consume_stats["n"] += 1
-                        _consume_stats["secs"] += _dt
-                        _consume_stats["max"] = max(_consume_stats["max"], _dt)
-                        if _dt > 30:
-                            print(f"[{self.worker_id}]   [SP_SLOW_FILE] "
-                                  f"{item.get('name','?')} ({item.get('size', '?')}B): {_dt:.1f}s")
-                        _now = time.monotonic()
-                        if _now - _consume_stats["last_log"] >= 60 and _consume_stats["n"]:
-                            print(
-                                f"[{self.worker_id}]   [SP_CONSUME_RATE] "
-                                f"files={_consume_stats['n']} "
-                                f"avg={_consume_stats['secs'] / _consume_stats['n']:.2f}s "
-                                f"max={_consume_stats['max']:.1f}s "
-                                f"queue_depth={drive_queue.qsize()}/{drive_queue.maxsize}"
-                            )
-                            _consume_stats["last_log"] = _now
-                    if isinstance(r, dict) and r.get("method") == "skipped_deleted" and item.get("_site_label"):
-                        try:
-                            await self._insert_snapshot_item_rows([_library_tombstone_row(snapshot, tenant.id, item)])
-                            stats["drive_tombstones"] = stats.get("drive_tombstones", 0) + 1
-                        except Exception as exc:
-                            logger.warning("SharePoint deletion record for %s failed: %s", item.get("id"), exc)
-                    if isinstance(r, dict):
-                        if r.get("success"):
-                            stats["drive_ok"] += 1
-                            stats["drive_bytes"] += r.get("size", 0)
-                        else:
-                            stats["drive_fail"] += 1
-                            stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
-                            print(f"[{self.worker_id}]   [SP_FILE FAIL] "
-                                  f"{r.get('file_name','?')}: method={r.get('method','?')} "
-                                  f"reason={r.get('reason','no reason')}")
-                finally:
-                    drive_queue.task_done()
+                    await self._insert_snapshot_item_rows([_library_tombstone_row(snapshot, tenant.id, item)])
+                    stats["drive_tombstones"] = stats.get("drive_tombstones", 0) + 1
+                except Exception as exc:
+                    logger.warning("SharePoint deletion record for %s failed: %s", item.get("id"), exc)
+            if isinstance(r, dict):
+                if r.get("success"):
+                    stats["drive_ok"] += 1
+                    stats["drive_bytes"] += r.get("size", 0)
+                else:
+                    stats["drive_fail"] += 1
+                    stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
+                    print(f"[{self.worker_id}]   [SP_FILE FAIL] "
+                          f"{r.get('file_name','?')}: method={r.get('method','?')} "
+                          f"reason={r.get('reason','no reason')}")
 
-        async def rest_consumer():
-            while True:
-                work = await rest_queue.get()
-                try:
-                    if work is None:
-                        return
-                    try:
-                        await self._backup_sp_rest_row(
-                            resource=resource,
-                            tenant=tenant,
-                            snapshot=snapshot,
-                            graph_client=graph_client,
-                            shard=shard,
-                            container=sp_container,
-                            work=work,
-                            stats=stats,
-                        )
-                    except Exception as exc:
-                        stats["rest_fail"] += 1
-                        work["failed"] = True
-                        print(f"[{self.worker_id}]   [SP_LIST_ITEM FAIL] "
-                              f"{work.get('site_label','?')}/{work.get('list_display','?')}: "
-                              f"{type(exc).__name__}: {exc}")
-                finally:
-                    if work is not None and work.get("failed"):
-                        sp_lists_incomplete.add((work["site_id"], work["lst_id"]))
-                    rest_queue.task_done()
+        async def rest_item(work):
+            try:
+                await self._backup_sp_rest_row(
+                    resource=resource,
+                    tenant=tenant,
+                    snapshot=snapshot,
+                    graph_client=graph_client,
+                    shard=shard,
+                    container=sp_container,
+                    work=work,
+                    stats=stats,
+                )
+            except Exception as exc:
+                stats["rest_fail"] += 1
+                work["failed"] = True
+                print(f"[{self.worker_id}]   [SP_LIST_ITEM FAIL] "
+                      f"{work.get('site_label','?')}/{work.get('list_display','?')}: "
+                      f"{type(exc).__name__}: {exc}")
+            if work.get("failed"):
+                sp_lists_incomplete.add((work["site_id"], work["lst_id"]))
 
         # --- Orchestrate --------------------------------------------------
         # Drive consumers: big pool — each one blocks on self.backup_semaphore
@@ -30866,39 +31588,24 @@ class BackupWorker:
         # safe upper bound observed across large tenants.
         num_rest_consumers = 8
 
-        drive_consumer_tasks = [
-            asyncio.create_task(drive_consumer()) for _ in range(num_drive_consumers)
-        ]
-        rest_consumer_tasks = [
-            asyncio.create_task(rest_consumer()) for _ in range(num_rest_consumers)
-        ]
-
-        producer_tasks = []
+        producers = []
         for sid, slabel, stok in site_targets:
-            producer_tasks.append(asyncio.create_task(drive_producer(sid, slabel, stok)))
+            producers.append(drive_producer(sid, slabel, stok))
             if _sp_owns_inventory:
-                producer_tasks.append(asyncio.create_task(list_producer(sid, slabel)))
+                producers.append(list_producer(sid, slabel))
 
-        print(f"[{self.worker_id}]   [SP_PIPELINE] producers={len(producer_tasks)} "
+        print(f"[{self.worker_id}]   [SP_PIPELINE] producers={len(producers)} "
               f"drive_consumers={num_drive_consumers} rest_consumers={num_rest_consumers}")
 
-        # Wait for all producers to finish pushing.
-        producer_results = await asyncio.gather(*producer_tasks, return_exceptions=True)
+        # A provider pause raises here, after the queues drained: the runner suspends the turn.
+        producer_results = await drain_sp_pipeline(producers, [
+            (drive_queue, drive_item, num_drive_consumers),
+            (rest_queue, rest_item, num_rest_consumers),
+        ])
         for result in producer_results:
             if isinstance(result, BaseException):
                 stats["enum_fail"] += 1
                 logger.warning("SharePoint producer failed: %s", type(result).__name__)
-
-        # Drain queues (consumers still running).
-        await drive_queue.join()
-        await rest_queue.join()
-
-        # Poison pills — one per consumer.
-        for _ in range(num_drive_consumers):
-            await drive_queue.put(None)
-        for _ in range(num_rest_consumers):
-            await rest_queue.put(None)
-        await asyncio.gather(*drive_consumer_tasks, *rest_consumer_tasks, return_exceptions=True)
         if _sp_owns_inventory:
             try:
                 await self._mark_sp_lists_complete(snapshot.id, sp_lists_incomplete)
@@ -30995,16 +31702,13 @@ class BackupWorker:
         # are disjoint object spaces fed by different enumerations:
         #   * new_drive_tokens is populated only by the drive walk (~:23988);
         #     its cursor covers document-library drive items.
-        #   * rest_fail increments only in the list/REST walk (SP_LIST_ITEM
-        #     FAIL ~:24288 and the _backup_sp_rest_row download ~:24617/:24619),
-        #     which carries NO token and re-enumerates every list in full on
-        #     every run.
+        #   * rest_fail increments only in the list/REST walk, whose
+        #     signatures and completeness marks are independent of drive cursors.
         # So a failed REST download has no entry in the drive delta stream to
         # be skipped past; withholding the drive cursor does nothing to
         # recover it and never could. drive_fail and enum_fail still gate —
         # those are the paths where advancing past an undownloaded item makes
-        # it permanently absent, and SharePoint has no retry ledger and does
-        # not honour forceFullBackup, so such a hole would be unrecoverable.
+        # it absent until another full enumeration.
         # Deliberately NOT doing what the first attempt at this fix did:
         # classifying 404/410/423 as "gone" and releasing the cursor on the
         # DRIVE side too. 423 Locked means the file EXISTS (checked out), and
@@ -31021,7 +31725,7 @@ class BackupWorker:
                   f"permanent); next run re-enumerates them")
         elif _sp_rest_fail:
             print(f"[{self.worker_id}] [SHAREPOINT] {_sp_rest_fail} list/REST file(s) failed "
-                  f"but the drive delta is unaffected (REST re-walks in full every run) — "
+                  f"but the drive delta is unaffected — "
                   f"advancing drive delta cursors")
         for _site_id_key, _per_drive in _sp_advance_tokens.items():
             for _drive_id, _tok in _per_drive.items():
@@ -31102,6 +31806,7 @@ class BackupWorker:
         sp_site_web_url = work["sp_site_web_url"]
         is_catalog = bool(work.get("is_catalog"))
         template = work.get("template") or ""
+        file_rows = work.get("file_rows", True)
 
         it_id = str(row.get("Id") or row.get("ID") or "")
         if not it_id:
@@ -31129,7 +31834,10 @@ class BackupWorker:
             obj_type = 0
         is_folder = (obj_type == 1)
         row_title = fvat.get("Title") or row.get("Title")
-        name = leaf or row_title or (srv_rel.rsplit("/", 1)[-1] if srv_rel else f"Item-{it_id}")
+        if file_rows or is_folder:
+            name = leaf or row_title or (srv_rel.rsplit("/", 1)[-1] if srv_rel else f"Item-{it_id}")
+        else:
+            name = row_title or f"Item-{it_id}"
 
         # Nest folder_path by server-relative path so Recovery mirrors real layout.
         # For catalog lists we flatten to `{site_label}/lists/{display}` — the
@@ -31172,7 +31880,8 @@ class BackupWorker:
         ghosted = False
         previous = work.get("previous")
         listed = row.get("File") if isinstance(row.get("File"), dict) else None
-        reused = bool(srv_rel and not is_folder and _reusable_sp_copy(previous, row_version, listed))
+        should_read_file = file_rows and srv_rel and not is_folder
+        reused = bool(should_read_file and _reusable_sp_copy(previous, row_version, listed))
         if reused:
             # Same item version (or same content) as the previous restore point: point at its copy, no
             # SharePoint request. A re-stamped file records its new version.
@@ -31181,7 +31890,7 @@ class BackupWorker:
             downloaded_bytes = size = int(previous.get("content_size") or 0)
             file_info = previous.get("file") if previous.get("row_version") == row_version else listed
             ghosted = bool(previous.get("ghosted"))
-        elif srv_rel and not is_folder:
+        elif should_read_file:
             try:
                 try:
                     # The list page's $expand=File carries the identity: no metadata request.
@@ -31214,18 +31923,36 @@ class BackupWorker:
                     async with self.backup_semaphore:
                         fd, tmp_path = tempfile.mkstemp(prefix="sp_rest_", suffix=".bin")
                         os.close(fd)
-                        sha = hashlib.sha256()
-                        with open(tmp_path, "wb") as fp:
-                            async for chunk in graph_client.stream_sharepoint_file_via_rest(
-                                sp_hostname, sp_site_web_url, srv_rel,
-                                expected_size=size, expected_etag=file_identity[1],
-                            ):
-                                fp.write(chunk)
-                                sha.update(chunk)
+                        for refetch in range(_ONEDRIVE_SOURCE_REFETCHES + 1):
+                            try:
+                                sha = hashlib.sha256()
+                                with open(tmp_path, "wb") as fp:
+                                    async for chunk in graph_client.stream_sharepoint_file_via_rest(
+                                        sp_hostname, sp_site_web_url, srv_rel,
+                                        expected_size=size, expected_etag=file_identity[1],
+                                    ):
+                                        fp.write(chunk)
+                                        sha.update(chunk)
+                                downloaded_bytes = os.path.getsize(tmp_path)
+                                if downloaded_bytes != size:
+                                    raise ProviderReadError("download_length_mismatch")
+                                break
+                            except ProviderReadError as e:
+                                # SharePoint demotes properties into Office files on read: served
+                                # length outgrows the listed one until fresh metadata agrees (same
+                                # re-fetch as the library path, first real tenant 2026-12-06).
+                                if refetch == _ONEDRIVE_SOURCE_REFETCHES or e.stage not in (
+                                        "download_length_mismatch", "content_length_mismatch",
+                                        "content_length_exceeded"):
+                                    raise
+                            print(f"[{self.worker_id}]   [SP_LIST_REFETCH] {name}: served length moved; "
+                                  f"re-reading metadata ({refetch + 1}/{_ONEDRIVE_SOURCE_REFETCHES})")
+                            await asyncio.sleep(_ONEDRIVE_REFETCH_DELAY_S * (refetch + 1))
+                            file_identity = sharepoint_file_identity(
+                                await graph_client.get_sharepoint_file_metadata_via_rest(
+                                    sp_hostname, sp_site_web_url, srv_rel))
+                            size = file_identity[0]
                         content_hash = sha.hexdigest()
-                        downloaded_bytes = os.path.getsize(tmp_path)
-                        if downloaded_bytes != size:
-                            raise ProviderReadError("download_length_mismatch")
                         # Keep this second read: SharePoint's $value download sends no ETag and ignores
                         # If-Match (probed 2026-11-05), so it is the only guard against a mid-backup edit.
                         current_info = await graph_client.get_sharepoint_file_metadata_via_rest(
@@ -31326,6 +32053,11 @@ class BackupWorker:
                         "is_catalog": is_catalog,
                         "template": template,
                         "columns": fvat if fvat else None,
+                        # Typed values for restore (person/lookup ids, ISO dates, numbers).
+                        "fields_raw": _sp_fields_raw(row),
+                        **({"typed_list_item": True} if not file_rows and not is_folder else {}),
+                        # The list's person page failed: no logins, so restore to another site skips people.
+                        **({"person_logins": "unavailable"} if row.get("_person_logins_unavailable") else {}),
                     },
                 ).on_conflict_do_nothing(
                     index_elements=["snapshot_id", "external_id", "item_type"],
@@ -33060,10 +33792,9 @@ class BackupWorker:
 
         Snapshot type: INCREMENTAL unless the caller says otherwise, and
         deliberately NOT derived from the message here. Six call sites share
-        this constructor and only the USER_ONEDRIVE walk (plus Power BI,
-        which passes its own type) reacts to a force-full request at all —
-        USER_MAIL skips unchanged folders by fingerprint, SHAREPOINT_SITE
-        and USER_CHATS ignore the flag, and the `skipped_concurrent`
+        this constructor. A full request controls the handler's input;
+        the handler decides whether its snapshot is a standalone baseline.
+        The `skipped_concurrent`
         placeholder is created here then immediately flipped COMPLETED with
         zero items without ever running a handler. Handlers that really do
         walk everything promote their own row via `_mark_snapshot_full`;
@@ -33267,10 +33998,9 @@ class BackupWorker:
             POWER_BI resource a FULL row *is* the chain base in
             `assemble_power_bi_items`, so an empty FULL placeholder makes
             the newest restore point assemble ZERO artifacts;
-          * USER_MAIL skips unchanged folders by per-folder fingerprint
-            (USER_MAIL_FULL_RESCAN_DAYS), and SHAREPOINT_SITE / USER_CHATS
-            never read the force-full flag — a "full" snapshot covering
-            only changed folders is not a baseline.
+          * USER_MAIL and USER_CHATS may reuse earlier coverage on a full
+            request. SharePoint restore inventory uses sparse history
+            independently of the snapshot type.
         Mistyping a genuine full walk INCREMENTAL is the safe direction
         (the Power BI chain then keeps MORE history and the age policy
         forces another full sooner); the reverse hides data.

@@ -60,3 +60,31 @@ def test_task_dump_lists_every_task_with_its_await_point():
 
     text = asyncio.run(main())
     assert "archive-turn" in text and "parked_on_pacing_bucket" in text
+
+
+async def test_cancelled_and_timed_out_waiters_never_wedge_the_bucket():
+    # tmv-fresh-1 2026-12-05: a mail attachment turn on backup-worker-4 hung for 2 h, its lease renewed, with
+    # 132 orphaned Condition.wait tasks (from asyncio.wait_for) stuck re-acquiring the bucket's lock while
+    # the turn's attachment tasks were being cancelled. Every waiter must end, and leave the bucket usable.
+    import random
+    from shared.graph_ratelimit import AsyncTokenBucket
+    bucket = AsyncTokenBucket(200.0, 1)
+    rng = random.Random(7)
+    async def waiter(i):
+        for _ in range(30):
+            try:
+                async with asyncio.timeout(rng.uniform(0.001, 0.02)):
+                    await bucket._acquire(1.0, i % 8)
+            except TimeoutError:
+                pass
+    tasks = [asyncio.create_task(waiter(i)) for i in range(150)]
+    for _ in range(40):
+        await asyncio.sleep(rng.uniform(0, 0.01))
+        rng.choice(tasks).cancel()
+    done, pending = await asyncio.wait(tasks, timeout=20)
+    for task in pending:
+        task.cancel()
+    assert not pending, f"{len(pending)} waiters wedged"
+    assert not bucket._cond.locked() and not bucket._waiting
+    async with asyncio.timeout(1):
+        await bucket._acquire(1.0, 0)

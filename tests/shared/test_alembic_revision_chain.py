@@ -88,6 +88,8 @@ EXPECTED_CHAIN = [
     ('0041', '0040'),            # chat blob external path index (OneDrive-linked attachments)
     ('0042', '0041'),            # chat blob source resource (OneDrive-linked attachment shard)
     ('0043', '0042'),            # chat catalogue server defaults (greenfield-at-5b00dad drift)
+    ('0044', '0043'),            # chat rows orphaned in running backups (5b00dad collector)
+    ('0045', '0044'),            # discovery staging unique key (fresh-install gap)
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -128,6 +130,8 @@ PENDING_SUBJECTS = {
     "0041": "Chat blob external path index",
     "0042": "Chat blob source resource",
     "0043": "Chat catalogue server defaults",
+    "0044": "Chat rows orphaned in running backups",
+    "0045": "Discovery staging unique key",
 }
 
 
