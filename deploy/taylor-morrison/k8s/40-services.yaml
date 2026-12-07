@@ -11,10 +11,11 @@
 # either side of the auth-service rollout.
 #
 # INTERNAL_API_KEY — APPLY THE SECRET FIRST, BEFORE ANY OF THE THREE.
-# Services enumerate individual secretKeyRef entries (workers use
-# envFrom/secretRef and inherit the whole Secret automatically), so a key that
-# is not enumerated here can never reach a service pod no matter what is in
-# Secret tmvault-secrets. audit-service VALIDATES this key on
+# Every pod inherits the whole Secret (envFrom/secretRef, like the workers), so a
+# new key (APP_2_*, SHAREPOINT_CERT_PEM_B64, BACKUP_ENCRYPTION_*) reaches services
+# without an edit here. The enumerated secretKeyRef entries below are kept on
+# purpose: they are not optional, so a key missing from the Secret stops the pod
+# (CreateContainerConfigError) instead of starting it without. audit-service VALIDATES this key on
 # POST /api/v1/audit/log; job-service, snapshot-service and backup-scheduler
 # EMIT with it. Half-configuring it silently 401s the emitters (httpx does not
 # raise on 4xx and those call sites swallow), so it is plumbed uniformly to
@@ -53,6 +54,7 @@ spec:
           ports: [ { containerPort: 8001 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8001" }
             - name: DB_PASSWORD
@@ -64,10 +66,7 @@ spec:
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
             - name: REDIS_PASSWORD
-              # optional: the code passes password=REDIS_PASSWORD or None, so a
-              # missing key means no-auth mode — only the redis container itself
-              # hard-requires the secret (fail-loud there is deliberate).
-              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD, optional: true } }
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -131,6 +130,7 @@ spec:
           ports: [ { containerPort: 8002 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8002" }
             - name: DB_PASSWORD
@@ -141,6 +141,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -204,6 +206,7 @@ spec:
           ports: [ { containerPort: 8003 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8003" }
             - name: DB_PASSWORD
@@ -214,6 +217,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -277,6 +282,7 @@ spec:
           ports: [ { containerPort: 8004 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8004" }
             - name: DB_PASSWORD
@@ -288,10 +294,7 @@ spec:
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
             - name: REDIS_PASSWORD
-              # optional: the code passes password=REDIS_PASSWORD or None, so a
-              # missing key means no-auth mode — only the redis container itself
-              # hard-requires the secret (fail-loud there is deliberate).
-              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD, optional: true } }
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -355,6 +358,7 @@ spec:
           ports: [ { containerPort: 8005 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8005" }
             - name: DB_PASSWORD
@@ -365,6 +369,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -444,6 +450,7 @@ spec:
           ports: [ { containerPort: 8006 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8006" }
             - { name: DB_RO_HOST, value: "postgres-ha-ro.databases.svc.cluster.local" }  # 2026-10-15: protected-bytes rollups read on the replica
@@ -457,6 +464,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -520,6 +529,7 @@ spec:
           ports: [ { containerPort: 8007 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8007" }
             - name: DB_PASSWORD
@@ -530,6 +540,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -596,6 +608,7 @@ spec:
           ports: [ { containerPort: 8008 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8008" }
             - name: DB_PASSWORD
@@ -606,6 +619,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -669,6 +684,7 @@ spec:
           ports: [ { containerPort: 8009 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8009" }
             - name: DB_PASSWORD
@@ -680,10 +696,7 @@ spec:
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
             - name: REDIS_PASSWORD
-              # optional: the code passes password=REDIS_PASSWORD or None, so a
-              # missing key means no-auth mode — only the redis container itself
-              # hard-requires the secret (fail-loud there is deliberate).
-              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD, optional: true } }
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -747,6 +760,7 @@ spec:
           ports: [ { containerPort: 8010 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8010" }
             - name: DB_PASSWORD
@@ -758,10 +772,7 @@ spec:
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
             - name: REDIS_PASSWORD
-              # optional: the code passes password=REDIS_PASSWORD or None, so a
-              # missing key means no-auth mode — only the redis container itself
-              # hard-requires the secret (fail-loud there is deliberate).
-              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD, optional: true } }
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -825,6 +836,7 @@ spec:
           ports: [ { containerPort: 8011 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8011" }
             - name: DB_PASSWORD
@@ -835,6 +847,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -898,6 +912,7 @@ spec:
           ports: [ { containerPort: 8012 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8012" }
             - name: DB_PASSWORD
@@ -908,6 +923,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -971,6 +988,7 @@ spec:
           ports: [ { containerPort: 8013 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8013" }
             - name: DB_PASSWORD
@@ -981,6 +999,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -1044,6 +1064,7 @@ spec:
           ports: [ { containerPort: 8014 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8014" }
             - name: DB_PASSWORD
@@ -1054,6 +1075,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY
@@ -1117,6 +1140,7 @@ spec:
           ports: [ { containerPort: 8000 } ]
           envFrom:
             - configMapRef: { name: tmvault-config }
+            - secretRef: { name: tmvault-secrets }
           env:
             - { name: PORT, value: "8000" }
             - name: DB_PASSWORD
@@ -1127,6 +1151,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } }
             - name: INTERNAL_API_KEY
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY } }
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: REDIS_PASSWORD } }
             - name: RABBITMQ_PASSWORD
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } }
             - name: ONPREM_S3_ACCESS_KEY

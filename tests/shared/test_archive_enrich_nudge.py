@@ -180,3 +180,29 @@ async def test_export_ignores_selections_with_no_archive():
 
     assert nudged == []
     assert pub.calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_nudge_where_no_enrichment_worker_runs(monkeypatch):
+    """TM runs no enrichment-worker: every nudge sat in enrich.priority forever and the
+    queue grew without bound. ARCHIVE_ENRICH_NUDGE_ENABLED=false publishes nothing."""
+    monkeypatch.setenv("ARCHIVE_ENRICH_NUDGE_ENABLED", "false")
+    pub = _RecordingPublish()
+    nudged = await eng.nudge_enrichment(_FakeSession({"s1": "rA"}), [_Item("ARCHIVE_ITEM", "s1", {})], pub)
+    assert nudged == [] and pub.calls == []
+
+
+def test_tm_ships_the_enrichment_worker_on_demand_only():
+    """TM runs the enrichment-worker so browse/export nudges are consumed (the queue grew without
+    one). Bulk sweep stays off: items are staged only when someone opens a user's archive."""
+    import yaml
+    k8s = _ROOT / "deploy/taylor-morrison/k8s"
+    cm = yaml.safe_load((k8s / "10-configmap.yaml").read_text())["data"]
+    workers = {d["metadata"]["name"]: d for d in yaml.safe_load_all((k8s / "50-workers.yaml").read_text())
+               if d and d.get("kind") == "Deployment"}
+    w = workers["enrichment-worker"]["spec"]["template"]["spec"]["containers"][0]
+    assert {"secretRef": {"name": "tmvault-secrets"}} in w["envFrom"]
+    assert "tmvault-enrichment-worker" in w["image"]
+    assert "enrichment-worker\tworkers/enrichment-worker/Dockerfile" in (k8s / "build-images.sh").read_text()
+    assert cm["ARCHIVE_ENRICH_NUDGE_ENABLED"] == "true"
+    assert cm["ENRICH_BULK_ENABLED"] == "false"

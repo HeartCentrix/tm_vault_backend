@@ -26,6 +26,7 @@ restore-worker	workers/restore-worker/Dockerfile
 discovery-worker	workers/discovery-worker/Dockerfile
 chat-export-worker	workers/chat-export-worker/Dockerfile
 azure-workload-worker	workers/azure-workload-worker/Dockerfile
+enrichment-worker	workers/enrichment-worker/Dockerfile
 "
 echo "$SERVICES" | while IFS=$'\t' read -r name df; do
   [ -z "$name" ] && continue

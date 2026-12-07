@@ -784,7 +784,10 @@ async def _archived_purge_loop():
 async def startup():
     """Initialize message bus and start consumer on startup"""
     from shared import core_metrics
+    from shared.graph_rate_limiter import graph_rate_limiter
     core_metrics.init()
+    # Audit-log pulls call Graph: a refused Redis must stop the pod here, like the workers.
+    await graph_rate_limiter.maybe_init_redis()
     await initialize_copy_guards(async_session_factory)
     await message_bus.connect()
     asyncio.create_task(consume_audit_events())

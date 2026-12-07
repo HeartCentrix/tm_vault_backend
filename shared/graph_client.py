@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import httpx
 from contextlib import contextmanager, asynccontextmanager
 from contextvars import ContextVar
@@ -2788,18 +2789,25 @@ class GraphClient:
         _PERMANENT_STATUSES = ("401", "403", "404", "410", "423")
         _TRANSIENT_STATUSES = ("500", "502", "503", "504")
 
-        def _classify(err_msg: str) -> str:
-            """Return 'permanent', 'transient', or 'unknown' based on
-            the error text. We grep for the status code rather than
-            isinstance-check because Graph wraps responses at multiple
-            layers — the string remains the most reliable signal."""
-            for s in _PERMANENT_STATUSES:
-                if s in err_msg:
-                    return "permanent"
-            for s in _TRANSIENT_STATUSES:
-                if s in err_msg:
-                    return "transient"
-            low = err_msg.lower()
+        def _status(e) -> Optional[str]:
+            """The HTTP status: from the response when there is one; else a status-like
+            number in the text with URLs removed (they carry the user's GUID, whose hex
+            often holds "404"/"403" and turned a 503 into license_missing)."""
+            code = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status", None)
+            if code:
+                return str(code)
+            text = re.sub(r"\S+://\S+", "", str(e))
+            m = re.search(r"(?<![\w-])(" + "|".join(_PERMANENT_STATUSES + _TRANSIENT_STATUSES) + r")(?![\w-])", text)
+            return m.group(1) if m else None
+
+        def _classify(e) -> str:
+            """Return 'permanent', 'transient', or 'unknown'."""
+            code = _status(e)
+            if code in _PERMANENT_STATUSES:
+                return "permanent"
+            if code in _TRANSIENT_STATUSES:
+                return "transient"
+            low = str(e).lower()
             if "timeout" in low or "timed out" in low or "connecterror" in low \
                or "remoteprotocolerror" in low or "connection" in low:
                 return "transient"
@@ -2851,8 +2859,16 @@ class GraphClient:
                 try:
                     return await coro_factory()
                 except Exception as e:
+                    from shared.graph_rate_limiter import _COORDINATOR_DOWN
+                    if isinstance(e, ProviderReadError) and e.stage in _COORDINATOR_DOWN:
+                        # Our Redis/admission is down: no request reached Microsoft, so this says
+                        # nothing about the mailbox. A marker here becomes INACCESSIBLE and the
+                        # backup skips the workload (TM 2026-12-08: no REDIS_PASSWORD). Fail the run.
+                        logger.error("discover_user_content %s for %s: Graph admission coordinator "
+                                     "unavailable (%s); failing discovery", name, display, e.stage)
+                        raise
                     last_err = e
-                    cls = _classify(str(e))
+                    cls = _classify(e)
                     if cls == "permanent":
                         return {
                             "external_id": f"{user_external_id}:{name}",
@@ -2864,10 +2880,7 @@ class GraphClient:
                                 "user_id": user_external_id,
                                 "license_missing": True,
                                 "license_hint": _LICENSE_HINT.get(name),
-                                "probe_status": next(
-                                    (s for s in _PERMANENT_STATUSES if s in str(e)),
-                                    "4xx",
-                                ),
+                                "probe_status": _status(e),
                             },
                         }
                     if attempt < len(backoffs):

@@ -91,3 +91,25 @@ async def test_coordinator_uses_enabled_individual_redis_settings(monkeypatch, e
     await limiter.maybe_init_redis()
     assert seen == ([url] if enabled else [])
     assert isinstance(limiter._bucket, _RedisTokenBucket) is enabled
+
+
+async def test_refused_ping_keeps_no_coordinator_and_every_call_fails_loudly(monkeypatch):
+    """NOAUTH on ping (no REDIS_PASSWORD) must not leave a half-built Redis bucket behind:
+    each later call re-tries the connection and raises, it never quietly runs on it."""
+    from unittest.mock import AsyncMock
+    from shared.config import settings
+    from shared.graph_rate_limiter import GraphRateLimiter
+    from shared.provider_read import ProviderReadError
+    monkeypatch.setenv('REDIS_URL', 'redis://coordinator:6379/0')
+    clients = []
+    def connect(_url, **kwargs):
+        clients.append(SimpleNamespace(ping=AsyncMock(side_effect=OSError('NOAUTH')), aclose=AsyncMock()))
+        return clients[-1]
+    monkeypatch.setattr('redis.asyncio.Redis.from_url', connect)
+    limiter = GraphRateLimiter()
+    for _ in range(2):
+        with pytest.raises(ProviderReadError, match='coordinator_unavailable'):
+            await limiter.acquire()
+        assert not isinstance(limiter._bucket, _RedisTokenBucket)
+    assert len(clients) == 2
+    assert all(c.aclose.await_count == 1 for c in clients)

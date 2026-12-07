@@ -20,6 +20,7 @@ helpers are DB-bound and proven by the live round-trip.
 from __future__ import annotations
 
 import base64 as _b64
+import os
 import hashlib as _hashlib
 import uuid as _uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -155,7 +156,12 @@ async def nudge_enrichment(session, items, publish) -> List[str]:
     publish`` in prod; a fake in tests). Read-only over the DB + idempotent (the
     worker's in-flight guard + ``needs_enrichment`` absorb duplicate nudges), and
     it MUST never raise — a nudge failure must not break a browse or an export.
-    Returns the sorted resource ids actually nudged (for logging/tests)."""
+    Returns the sorted resource ids actually nudged (for logging/tests).
+
+    ARCHIVE_ENRICH_NUDGE_ENABLED=false (a deployment with no enrichment-worker, e.g. TM)
+    publishes nothing: an unconsumed enrich.priority queue only grows."""
+    if os.getenv("ARCHIVE_ENRICH_NUDGE_ENABLED", "true").lower() not in ("true", "1", "yes"):
+        return []
     snap_to_rid: Dict[Any, Any] = {}
     want: List[Any] = []  # distinct resource ids to nudge, first-seen order
     for it in items or []:

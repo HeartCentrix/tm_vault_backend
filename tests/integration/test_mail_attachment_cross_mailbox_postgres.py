@@ -20,7 +20,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from types import MethodType, SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from uuid import uuid4
 import uuid
 
@@ -146,13 +146,15 @@ async def env(monkeypatch):
     path = Path(__file__).resolve().parents[2] / "workers/backup-worker/main.py"
     tree = ast.parse(path.read_text())
     names = {"_usermail_backup_attachments", "EnumerationFailed", "mailbox_batch_concurrency",
-             "_mail_attachment_parents_done", "small_attachment_reader", "mail_attachment_batch_max_bytes"}
+             "_mail_attachment_parents_done", "small_attachment_reader", "mail_attachment_batch_max_bytes",
+             "gather_bounded"}
     nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
              and n.name in names]
     nodes.insert(0, next(n for n in tree.body if isinstance(n, ast.Assign)
                         and any(isinstance(t, ast.Name) and t.id == "_MAIL_ATT_BATCH_BYTES" for t in n.targets)))
     ns = dict(asyncio=asyncio, os=os, hashlib=hashlib, time=time, json=json, uuid=uuid, datetime=datetime,
-              Dict=Dict, List=List, Optional=Optional, Tuple=Tuple, Any=Any, GraphClient=object, Resource=object,
+              Dict=Dict, List=List, Optional=Optional, Tuple=Tuple, Any=Any, Iterable=Iterable,
+              GraphClient=object, Resource=object,
               Snapshot=object, Tenant=object, SnapshotItem=models.SnapshotItem,
               azure_storage_manager=SimpleNamespace(get_shard_for_resource=lambda *a: store,
                                                    get_container_name=lambda tenant, kind: f"backup-{kind}-{str(tenant)[:8]}",

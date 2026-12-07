@@ -133,3 +133,13 @@ def test_existing_path_clears_stale_app_backends_before_upgrading():
     assert "cancel_stale_app_backends" in arm
     assert arm.index("cancel_stale_app_backends") < arm.index("alembic upgrade")
     assert "MIGRATE_SKIP_ORPHAN_CANCEL" in arm
+
+
+def test_fresh_install_bootstrap_gets_the_storage_keys():
+    """init_db's storage bootstrap creates ONPREM_S3_BUCKETS only with the S3 keys; without
+    them it logs "creds not set; skipping bucket create" and the first backup finds no bucket."""
+    c = _job()["spec"]["template"]["spec"]["containers"][0]
+    refs = {e["name"]: e["valueFrom"]["secretKeyRef"] for e in c.get("env") or []
+            if "secretKeyRef" in (e.get("valueFrom") or {})}
+    for key in ("ONPREM_S3_ACCESS_KEY", "ONPREM_S3_SECRET_KEY"):
+        assert refs.get(key) == {"name": "tmvault-secrets", "key": key}, refs

@@ -3511,8 +3511,12 @@ def small_attachment_reader(graph_client, user_id: str, per_batch: int, sem: asy
         fut = asyncio.get_running_loop().create_future()
         queue.append((msg_id, att_id, size, fut))
         await asyncio.sleep(0)   # let this wave's callers queue, so the first batch is full too
-        async with lock:
-            if not fut.done():
+        # Until this caller's own file is served: a cancelled caller leaves its file at the head, and the
+        # holder that sent it instead would otherwise wait for a batch nobody sends.
+        while not fut.done():
+            async with lock:
+                if fut.done():
+                    break
                 take, total = [], 0
                 while queue and len(take) < per_batch and (not take or total + queue[0][2] <= _MAIL_ATT_BATCH_BYTES):
                     take.append(queue.pop(0))
@@ -15156,6 +15160,27 @@ class BackupWorker:
         """
         from shared.provider_admission import ProviderDeferred
         from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferred
+        # A chunk at a time: list, download and save it before the next. One turn listed a whole
+        # 2.5k-message backlog first (minutes), so a 429 then ended it with nothing saved and the next
+        # turn listed it all again (fresh-1 2026-12-07). A pause now loses at most one chunk.
+        chunk = mailbox_batch_concurrency(os.getenv("USER_MAIL_ATT_CHUNK"), default=100)
+        if len(messages_with_attachments) > chunk:
+            kept: List[SnapshotItem] = []
+            total = 0
+            for start in range(0, len(messages_with_attachments), chunk):
+                part, nbytes = await self._usermail_backup_attachments(
+                    graph_client, resource, snapshot, tenant, user_id,
+                    messages_with_attachments[start:start + chunk])
+                total += nbytes
+                # Same rule as a paused turn: a message is done once all its files are; the rest
+                # stay with the caller (gap accounting) and the next turn retries them.
+                open_ids = {(i.extra_data or {}).get("parent_item_id") for i in part
+                            if not (i.extra_data or {}).get("resolved")}
+                done = [i for i in part if (i.extra_data or {}).get("parent_item_id") not in open_ids]
+                if done:
+                    await _save_mail_attachment_items(done)
+                kept += [i for i in part if (i.extra_data or {}).get("parent_item_id") in open_ids]
+            return kept, total
         sem_concurrency = int(
             os.getenv("USER_MAIL_ATT_CONCURRENCY", "8"),
         )
@@ -15191,6 +15216,12 @@ class BackupWorker:
             Sub-threshold bytes skip the dedup map and upload directly.
             """
             from shared.azure_storage import upload_blob_with_dedup
+
+            def _refused(result) -> None:
+                # Storage said no without raising (fresh-1 2026-12-07: "no free volumes left"): say so,
+                # or the row settles unresolved with no reason anywhere.
+                print(f"[{self.worker_id}] [ATT-UPLOAD] {content_hash[:12]}: storage refused: "
+                      f"{(result or {}).get('error') if isinstance(result, dict) else result}")
             size = len(content_bytes)
             blob_path = azure_storage_manager.build_blob_path(
                 str(tenant.id), str(resource.id), str(snapshot.id),
@@ -15204,6 +15235,7 @@ class BackupWorker:
                     )
                 if isinstance(result, dict) and result.get("success"):
                     return blob_path
+                _refused(result)
                 return None
             async with hash_upload_lock:
                 fut = hash_upload_tasks.get(content_hash)
@@ -15235,11 +15267,13 @@ class BackupWorker:
                         hash_stats["uploads"] += 1
                     fut.set_result(final_path)
                     return final_path
+                _refused(result)
                 fut.set_result(None)
                 return None
-            except Exception as e:
+            except BaseException as e:
+                # A cancelled upload must still settle the copies waiting on it, or they wait forever.
                 if not fut.done():
-                    fut.set_exception(e)
+                    fut.set_exception(e if isinstance(e, Exception) else RuntimeError("upload cut short"))
                 raise
 
         # Batch-fetch attachment lists for all messages in ≤20-msg
@@ -15842,9 +15876,11 @@ class BackupWorker:
 
             return local_items, local_bytes
 
-        results = await asyncio.gather(
-            *[_one_message(m) for m in messages_with_attachments],
-            return_exceptions=True,
+        # A bounded number of messages at once, as `sem` bounds requests: all of a 2,552-message backlog at
+        # once queued hundreds of downloads on the mailbox pace, the turn deferred at PROVIDER_PACE_WAIT_S
+        # before any message had all its files, and every resumed turn began again (fresh-1 2026-12-07).
+        results = await gather_bounded(
+            [(lambda m=m: _one_message(m)) for m in messages_with_attachments], max(1, sem_concurrency),
         )
         _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
         _errors = [r for r in results if isinstance(r, BaseException)]
@@ -16081,6 +16117,11 @@ class BackupWorker:
                 str(tenant.id), str(resource.id), str(snapshot.id),
                 f"catt_{content_hash[:40]}",
             )
+
+            def _refused(result) -> None:
+                # Storage said no without raising (fresh-1 2026-12-07: "no free volumes left"): say so.
+                print(f"[{self.worker_id}] [CHAT-ATT-UPLOAD] {content_hash[:12]}: storage refused: "
+                      f"{(result or {}).get('error') if isinstance(result, dict) else result}")
             # Sub-threshold content skips the dedup map entirely —
             # the round-trip costs more than the saved bytes. Tiny
             # blobs go through a plain upload.
@@ -16092,6 +16133,7 @@ class BackupWorker:
                     )
                 if isinstance(result, dict) and result.get("success"):
                     return blob_path
+                _refused(result)
                 return None
 
             # Per-hash future: claim or join.
@@ -16130,13 +16172,14 @@ class BackupWorker:
                         hash_stats["uploads"] += 1
                     fut.set_result(final_path)
                     return final_path
+                _refused(result)
                 fut.set_result(None)
                 return None
-            except Exception as e:
+            except BaseException as e:
                 # Propagate to joiners so they don't hang waiting on
-                # a future that will never resolve.
+                # a future that will never resolve (a cancelled upload too).
                 if not fut.done():
-                    fut.set_exception(e)
+                    fut.set_exception(e if isinstance(e, Exception) else RuntimeError("upload cut short"))
                 raise
 
         tenant_id_str = str(tenant.id)

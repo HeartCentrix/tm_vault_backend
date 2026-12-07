@@ -115,7 +115,11 @@ async def run_tenant_discovery(db: AsyncSession, tenant: Tenant) -> int:
 async def lifespan(app: FastAPI):
     # Keep startup lightweight so worker boot does not block tenant reads.
     from shared import core_metrics
+    from shared.graph_rate_limiter import graph_rate_limiter
     core_metrics.init()
+    # Backup-now and discover-content call Graph from here: a refused Redis (no
+    # REDIS_PASSWORD) must stop the pod now, not fail every Graph call later.
+    await graph_rate_limiter.maybe_init_redis()
     async with engine.connect() as conn:
         await conn.execute(text("SELECT 1"))
     yield
@@ -584,8 +588,16 @@ async def backup_user_with_discovery(
             try:
                 children = await ensure_tier2_children(bg_db, user, graph)
             except Exception as e:
-                print(f"[BACKUP-ORCHESTRATOR] discovery failed for user {user_id}: {e}")
-                children = []
+                # Fail the batch; never queue the user record alone. It finished COMPLETE with
+                # mail/OneDrive/calendar silently missing (TM 2026-12-08: Redis auth refused).
+                print(f"[BACKUP-ORCHESTRATOR] ERROR discovery failed for user {user_id}: {e} "
+                      f"— batch {batch_id} FAILED, nothing queued")
+                await bg_db.rollback()
+                await bg_db.execute(text(
+                    "UPDATE backup_batches SET status = 'FAILED', completed_at = NOW() "
+                    "WHERE id = cast(:bid AS uuid) AND status = 'IN_PROGRESS'"), {"bid": batch_id})
+                await bg_db.commit()
+                return
             # Don't fan out backup to INACCESSIBLE children (license-missing
             # workloads). They stay visible in the UI with a "No license"
             # badge but the bulk trigger excludes them.

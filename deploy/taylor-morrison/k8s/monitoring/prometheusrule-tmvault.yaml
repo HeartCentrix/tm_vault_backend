@@ -182,11 +182,11 @@ spec:
         - alert: TMVaultWorkerMemoryHigh
           expr: |
             max by (namespace, pod, container) (
-              container_memory_working_set_bytes{namespace="itops", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
+              container_memory_working_set_bytes{namespace="itops", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|enrichment-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
             )
               /
             max by (namespace, pod, container) (
-              kube_pod_container_resource_limits{namespace="itops", resource="memory", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
+              kube_pod_container_resource_limits{namespace="itops", resource="memory", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|enrichment-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
             )
               > 0.85
           for: 15m
@@ -202,11 +202,11 @@ spec:
         - alert: TMVaultWorkerMemoryCritical
           expr: |
             max by (namespace, pod, container) (
-              container_memory_working_set_bytes{namespace="itops", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
+              container_memory_working_set_bytes{namespace="itops", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|enrichment-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
             )
               /
             max by (namespace, pod, container) (
-              kube_pod_container_resource_limits{namespace="itops", resource="memory", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
+              kube_pod_container_resource_limits{namespace="itops", resource="memory", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|enrichment-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}
             )
               > 0.95
           for: 5m
@@ -221,7 +221,7 @@ spec:
         - alert: TMVaultContainerOOMKilled
           expr: |
             max by (namespace, pod, container) (
-              increase(kube_pod_container_status_restarts_total{namespace="itops", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}[1h])
+              increase(kube_pod_container_status_restarts_total{namespace="itops", container=~"backup-worker|restore-worker|discovery-worker|chat-export-worker|azure-workload-worker|enrichment-worker|backup-scheduler|job-service|snapshot-service|dashboard-service|alert-service|auth-service|tenant-service|resource-service|delta-token|progress-tracker|audit-service|report-service|search-service|graph-proxy|api-gateway"}[1h])
             ) > 0
               and on (namespace, pod, container)
             max by (namespace, pod, container) (

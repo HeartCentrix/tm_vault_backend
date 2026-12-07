@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 import time
 from types import MethodType, SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 import uuid
 
 import httpx
@@ -32,7 +32,7 @@ def capture(monkeypatch):
              "EnumerationFailed", "enumeration_failure_extra_data", "reconcile_enumeration_failure_status",
              "mailbox_batch_concurrency", "_mail_needs_attachments", "_mail_attachment_candidates",
              "_mail_attachment_gap", "_degrade_for_attachment_gap", "_maybe_inline_attachment",
-             "small_attachment_reader", "mail_attachment_batch_max_bytes"}
+             "small_attachment_reader", "mail_attachment_batch_max_bytes", "gather_bounded"}
     nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
              and n.name in names]
     snapshot = SimpleNamespace(id=uuid.uuid4(), status=SnapshotStatus.IN_PROGRESS,
@@ -48,7 +48,7 @@ def capture(monkeypatch):
         async def commit(self): pass
 
     namespace = dict(asyncio=asyncio, os=os, hashlib=hashlib, time=time, json=json, uuid=uuid,
-        datetime=datetime, Dict=Dict, List=List, Optional=Optional, Tuple=Tuple, Any=Any,
+        datetime=datetime, Dict=Dict, List=List, Optional=Optional, Tuple=Tuple, Any=Any, Iterable=Iterable,
         GraphClient=object, Resource=object, Snapshot=object, Tenant=object,
         SnapshotItem=SnapshotItem, SnapshotStatus=SnapshotStatus,
         SNAPSHOT_DEGRADED_REASON_KEY="degraded_reason",
@@ -547,3 +547,123 @@ async def test_batch_turn_pause_does_not_fetch_peers_individually(capture):
     with pytest.raises(ProviderTurnDeferred):
         await run_capture(capture, graph, ["m"])
     assert graph.values == []
+
+
+async def test_attachment_downloads_start_a_bounded_number_of_messages_at_once(capture, monkeypatch):
+    """fresh-1 2026-12-07 (41f5c0c): a 2,552-message attachment backlog started every message at once.
+    Hundreds of downloads queued on the 2/s mailbox pace; past PROVIDER_PACE_WAIT_S (60 s) the turn
+    deferred before any message had all its files, so nothing was saved and every resumed turn
+    started the same backlog again (4 mailboxes, 0 attachments saved in 90 min)."""
+    monkeypatch.setenv("MAIL_ATTACHMENT_CROSS_MAILBOX_REUSE", "false")
+    monkeypatch.setenv("USER_MAIL_ATT_CONCURRENCY", "8")
+    ids = [f"m{i}" for i in range(40)]
+    ref = lambda i: {"id": f"r{i}", "@odata.type": "#microsoft.graph.referenceAttachment", "name": "link",
+                     "size": 0, "sourceUrl": f"https://x/{i}"}
+    graph = Graph([{m: response(m, [ref(m)]) for m in ids[i:i + 4]} for i in range(0, 40, 4)])
+    live = {"now": 0, "peak": 0}
+
+    async def fetch(url):
+        live["now"] += 1
+        live["peak"] = max(live["peak"], live["now"])
+        await asyncio.sleep(0.001)
+        live["now"] -= 1
+        return b"doc"
+
+    graph.fetch_shared_url_content = fetch
+    items, _ = await run_capture(capture, graph, ids)
+    assert len(items) == 40
+    assert live["peak"] <= 8
+
+
+async def test_backlog_is_listed_and_saved_a_chunk_at_a_time(capture, monkeypatch):
+    """fresh-1 2026-12-07: each turn listed the whole 2.5k-message backlog (minutes) before downloading
+    anything, so a 429 during the listing ended the turn with nothing saved, and the next turn listed
+    it all again. Each chunk is now listed, downloaded and saved before the next one starts."""
+    monkeypatch.setenv("MAIL_ATTACHMENT_CROSS_MAILBOX_REUSE", "false")
+    monkeypatch.setenv("USER_MAIL_ATT_CHUNK", "2")
+    worker, resource, snapshot, tenant, ns = capture
+    saved = []
+
+    async def save(items): saved.extend(items)
+    async def parents_done(snapshot_id): return {i.extra_data["parent_item_id"] for i in saved}
+    ns["_save_mail_attachment_items"], ns["_mail_attachment_parents_done"] = save, parents_done
+    ids = ["m1", "m2", "m3", "m4", "m5"]
+
+    class Throttled(Graph):
+        async def batch(self, requests):
+            self.batch_calls.append([r.id for r in requests])
+            if any(r.id == "m5" for r in requests):
+                raise ProviderDeferred(None, 2)   # 429 while listing the backlog's tail
+            return {r.id: response(r.id, [attachment(f"{r.id}a")]) for r in requests}
+
+    first = Throttled([])
+    with pytest.raises(ProviderDeferred):
+        await run_capture(capture, first, ids)
+    assert sorted(i.external_id for i in saved) == ["m1::m1a", "m2::m2a", "m3::m3a", "m4::m4a"]
+
+    second = Graph([{"m5": response("m5", [attachment("m5a")])}])
+    items, _ = await run_capture(capture, second, ids)
+    assert second.batch_calls == [["m5"]]
+    assert sorted(i.external_id for i in saved) == ["m1::m1a", "m2::m2a", "m3::m3a", "m4::m4a", "m5::m5a"]
+
+
+async def test_duplicate_attachment_does_not_wait_forever_on_a_cancelled_upload(capture, monkeypatch):
+    """Copies of one file share one upload (in-phase hash dedup). A cancelled first upload never
+    settled the shared future, so every copy waited on it forever and the turn never ended."""
+    monkeypatch.setenv("MAIL_ATTACHMENT_CROSS_MAILBOX_REUSE", "false")
+    worker, resource, snapshot, tenant, ns = capture
+    big = base64.b64encode(b"q" * (300 * 1024)).decode()   # above the inline threshold: goes to blob
+    same = lambda id_: {**attachment(id_), "contentBytes": big, "size": 300 * 1024}
+
+    async def upload(*args, **kwargs):
+        await asyncio.sleep(0.01)          # the copy joins while the first upload is in flight
+        raise asyncio.CancelledError()     # first upload cut short (task cancelled)
+
+    import shared.azure_storage as storage
+    monkeypatch.setattr(storage, "upload_blob_with_dedup", upload)
+    graph = Graph([{"m1": response("m1", [same("a")]), "m2": response("m2", [same("b")])}])
+    # The cut-short upload's cancellation ends the call; before, the copy hung it (TimeoutError here).
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_capture(capture, graph, ["m1", "m2"]), 5)
+
+
+async def test_small_reader_serves_its_own_file_after_an_abandoned_caller(capture):
+    """A caller cancelled while queued left its file at the head of the queue; the next lock holder
+    sent that one instead of its own and then waited for a batch nobody would send."""
+    ns = capture[-1]
+    release, calls = asyncio.Event(), []
+
+    class G:
+        async def batch(self, requests):
+            calls.append([r.url.rsplit("/", 1)[1] for r in requests])
+            if len(calls) == 1:
+                await release.wait()
+            return {r.id: BatchResponse(r.id, 200, {}, {"contentBytes": "YWJj"}) for r in requests}
+
+    read = ns["small_attachment_reader"](G(), "user", 1, asyncio.Semaphore(8))
+    first = asyncio.ensure_future(read("m", "z", 3))
+    await asyncio.sleep(0.01)
+    abandoned = asyncio.ensure_future(read("m", "a", 3))
+    mine = asyncio.ensure_future(read("m", "b", 3))
+    await asyncio.sleep(0.01)
+    abandoned.cancel()
+    release.set()
+    assert await asyncio.wait_for(mine, 2) == b"abc"
+    assert await first == b"abc"
+
+
+async def test_refused_attachment_upload_is_logged(capture, monkeypatch, capsys):
+    """fresh-1 2026-12-07 19:51+: storage full ("no free volumes left"); every upload came back
+    unsuccessful, 623 attachments settled unresolved and not one line said why."""
+    monkeypatch.setenv("MAIL_ATTACHMENT_CROSS_MAILBOX_REUSE", "false")
+    big = base64.b64encode(b"q" * (300 * 1024)).decode()
+
+    async def refused(*args, **kwargs):
+        return {"success": False, "error": "no free volumes left"}
+
+    import shared.azure_storage as storage
+    monkeypatch.setattr(storage, "upload_blob_with_dedup", refused)
+    graph = Graph([{"m1": response("m1", [{**attachment("a"), "contentBytes": big, "size": 300 * 1024}])}])
+    items, _ = await run_capture(capture, graph, ["m1"])
+    assert items[0].extra_data["resolved"] is False
+    assert "no free volumes left" in capsys.readouterr().out

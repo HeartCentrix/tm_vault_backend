@@ -92,7 +92,7 @@ spec:
             - { name: APP_1_TENANT_ID,     valueFrom: { secretKeyRef: { name: tmvault-secrets, key: APP_1_TENANT_ID } } }
           resources:
             requests: { cpu: "100m", memory: "256Mi" }
-            limits: { cpu: "1", memory: "1Gi" }
+            limits: { cpu: "2", memory: "8Gi" }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -134,7 +134,7 @@ spec:
             - { name: SHAREPOINT_CERT_PEM_B64, valueFrom: { secretKeyRef: { name: tmvault-secrets, key: SHAREPOINT_CERT_PEM_B64 } } }
           resources:
             requests: { cpu: "100m", memory: "256Mi" }
-            limits: { cpu: "1", memory: "2Gi" }
+            limits: { cpu: "2", memory: "8Gi" }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -172,7 +172,7 @@ spec:
             - { name: APP_1_TENANT_ID,     valueFrom: { secretKeyRef: { name: tmvault-secrets, key: APP_1_TENANT_ID } } }
           resources:
             requests: { cpu: "100m", memory: "256Mi" }
-            limits: { cpu: "1", memory: "1Gi" }
+            limits: { cpu: "2", memory: "8Gi" }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -210,7 +210,7 @@ spec:
             - { name: APP_1_TENANT_ID,     valueFrom: { secretKeyRef: { name: tmvault-secrets, key: APP_1_TENANT_ID } } }
           resources:
             requests: { cpu: "100m", memory: "256Mi" }
-            limits: { cpu: "1", memory: "1Gi" }
+            limits: { cpu: "2", memory: "8Gi" }
 ---
 # Heavy backup pool — dedicated consumer of backup.heavy (oversized
 # OneDrive / SharePoint / chat drives). Same image as backup-worker;
@@ -263,3 +263,42 @@ spec:
           resources:
             requests: { cpu: "500m", memory: "2Gi" }
             limits: { cpu: "4", memory: "16Gi" }
+---
+# New in this release: set this digest from your build (A3); all zeros will not pull.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: enrichment-worker, namespace: itops, labels: { app: enrichment-worker, stack: tmvault } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: enrichment-worker } }
+  template:
+    metadata: { labels: { app: enrichment-worker, stack: tmvault } }
+    spec:
+      imagePullSecrets: [ { name: harbor-creds } ]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: enrichment-worker
+          image: harbor.taylormorrison.com/library/tmvault-enrichment-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            runAsNonRoot: true
+          envFrom: [ { configMapRef: { name: tmvault-config } }, { secretRef: { name: tmvault-secrets } } ]
+          env:
+            - { name: DB_PASSWORD,         valueFrom: { secretKeyRef: { name: tmvault-secrets, key: DB_PASSWORD } } }
+            - { name: JWT_SECRET,          valueFrom: { secretKeyRef: { name: tmvault-secrets, key: JWT_SECRET } } }
+            - { name: ENCRYPTION_KEY,      valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ENCRYPTION_KEY } } }
+            - { name: RABBITMQ_PASSWORD,   valueFrom: { secretKeyRef: { name: tmvault-secrets, key: RABBITMQ_PASSWORD } } }
+            - { name: ONPREM_S3_ACCESS_KEY,valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ONPREM_S3_ACCESS_KEY } } }
+            - { name: ONPREM_S3_SECRET_KEY,valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ONPREM_S3_SECRET_KEY } } }
+            - { name: APP_1_CLIENT_ID,     valueFrom: { secretKeyRef: { name: tmvault-secrets, key: APP_1_CLIENT_ID } } }
+            - { name: APP_1_CLIENT_SECRET, valueFrom: { secretKeyRef: { name: tmvault-secrets, key: APP_1_CLIENT_SECRET } } }
+            - { name: APP_1_TENANT_ID,     valueFrom: { secretKeyRef: { name: tmvault-secrets, key: APP_1_TENANT_ID } } }
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "8Gi" }

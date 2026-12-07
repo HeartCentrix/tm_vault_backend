@@ -12,7 +12,7 @@ import math
 import os
 import time
 import weakref
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import Optional
 
 from shared.provider_read import ProviderReadError
@@ -260,17 +260,23 @@ class GraphRateLimiter:
             if not settings.REDIS_ENABLED:
                 return
             url = settings.REDIS_URL_FULL
+        client = None
         try:
             from redis.asyncio import Redis
             client = Redis.from_url(url, decode_responses=True,
                                     socket_connect_timeout=2, socket_timeout=2)
-            self._bucket = _RedisTokenBucket(
-                client, "graph:bucket:global", self._rate, self._burst, fallback=self._local,
-            )
             await client.ping()
         except Exception as exc:
-            logger.warning("Graph admission coordinator unavailable: %s", type(exc).__name__)
+            # Keep no half-built bucket: a refused ping (NOAUTH: no REDIS_PASSWORD) then
+            # fails every call here, loudly, instead of a coordinator that never worked.
+            logger.error("Graph admission coordinator unavailable: %s", type(exc).__name__)
+            if client is not None:
+                with suppress(Exception):
+                    await client.aclose()
             raise ProviderReadError("coordinator_unavailable", retry_after=5) from None
+        self._bucket = _RedisTokenBucket(
+            client, "graph:bucket:global", self._rate, self._burst, fallback=self._local,
+        )
         # Log host:port only — REDIS_URL can carry the auth password in URL
         # form, and worker pods now route shared.* INFO to stdout.
         from urllib.parse import urlparse

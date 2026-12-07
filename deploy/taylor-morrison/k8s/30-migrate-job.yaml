@@ -159,3 +159,8 @@ spec:
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: DB_PASSWORD } }
             - name: JWT_SECRET
               valueFrom: { secretKeyRef: { name: tmvault-secrets, key: JWT_SECRET } }
+            # Fresh install: init_db's storage bootstrap creates ONPREM_S3_BUCKETS with these.
+            - name: ONPREM_S3_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ONPREM_S3_ACCESS_KEY } }
+            - name: ONPREM_S3_SECRET_KEY
+              valueFrom: { secretKeyRef: { name: tmvault-secrets, key: ONPREM_S3_SECRET_KEY } }

@@ -92,6 +92,11 @@ data:
   # timeout for the 22.3GB pilot archive. Code defaults are 8/120.
   ARCHIVE_EXPORT_CONCURRENCY: "4"  # 2→4 2026-07-30: observed items avg 20-200KB (not GB-scale); 4 = Graph per-mailbox concurrency cap; 2 gave ~163 items/min export
   ARCHIVE_IMPORT_TIMEOUT_S: "600"
+  # Archive preview: opening a user's archive asks enrichment-worker to make previews.
+  # "false" here and enrichment-worker at 0 replicas turns previews off (guide, Part C).
+  ARCHIVE_ENRICH_NUDGE_ENABLED: "true"
+  # Background sweep of every user's archive: off, so items are staged only when someone opens one.
+  ENRICH_BULK_ENABLED: "false"
   # 90→75 2026-08-18 (Jason): the MS autoexpanded-archive listing regression
   # caps reachable coverage at ~76.8% (856k/1.11M); 75 accepts honest
   # PARTIALs holding everything reachable + new mail while the MS case

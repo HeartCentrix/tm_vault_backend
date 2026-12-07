@@ -68,7 +68,7 @@ Every command assumes the `itops` namespace and the Harbor registry in the manif
 On a machine with Docker and push access to Harbor:
 
 ```sh
-# Backend: 20 images, tagged with the commit
+# Backend: 21 images, tagged with the commit
 git clone https://github.com/HeartCentrix/tm_vault_backend.git && cd tm_vault_backend
 git checkout master
 REF=$(git rev-parse --short HEAD)    # use this tag everywhere below
@@ -100,8 +100,7 @@ docker inspect --format '{{index .RepoDigests 0}}' harbor.taylormorrison.com/lib
 | `50-workers.yaml` | all workers (`backup-worker` and `backup-worker-heavy` use the same image) |
 | `60-frontend.yaml` | `tmvault-frontend` |
 
-Do not regenerate `40-services.yaml` with `gen-services.sh`. It writes floating tags and drops the
-header notes.
+The YAML files are the source of truth: edit them directly (there is no generator).
 
 ### A4. Settings: go back to the defaults
 
@@ -260,6 +259,7 @@ Create `harbor-creds` (image pull) and `tmvault-secrets` with these keys:
 `REDIS_PASSWORD`, `ONPREM_S3_ACCESS_KEY`, `ONPREM_S3_SECRET_KEY`, `SPA_CLIENT_ID`,
 `SPA_CLIENT_SECRET`, `SPA_TENANT_ID`, `APP_1_CLIENT_ID`, `APP_1_CLIENT_SECRET`, `APP_1_TENANT_ID`
 (plus `APP_2_*` … for each extra backup app), and `SHAREPOINT_CERT_PEM_B64`.
+Optional, only if at-rest backup encryption is enabled with the `env` key provider: `BACKUP_ENCRYPTION_MASTER_KEY_HEX` (64 hex characters).
 
 Generate new values for this install. Do not copy them from the old one.
 `SHAREPOINT_CERT_PEM_B64` is the base64 of one PEM file holding the private key and the certificate
@@ -502,5 +502,14 @@ finds nothing, and SharePoint list restore notes every link, tag and people colu
   Microsoft refused or SharePoint columns that could not be written. Items it could not restore make
   the job PARTIAL; run the restore again for them.
 - Run large restores into Microsoft 365 outside the backup window (C5).
-- Archive export stages the items it needs. For on-demand preview of items that have not yet
-  been enriched, run the enrichment worker that consumes the `enrich.priority` queue.
+- **Archive preview (`enrichment-worker`, new in this release).** Archive items are backed up as exact
+  copies that the browser cannot show. When someone opens a user's archive in TM Vault, this worker
+  makes previews: it imports each item into a temporary folder in that user's primary mailbox, reads
+  it back, saves the preview and deletes the temporary copy. It does this only when an archive is
+  opened (`ENRICH_BULK_ENABLED: "false"`); set `"true"` to also prepare every user's archive in the
+  background (more Exchange load). Backup, restore and export never wait on it.
+  - **Upgrade:** earlier builds queued preview requests that nothing consumed. Before applying
+    `50-workers.yaml`, clear them so the new worker does not work through that backlog:
+    `kubectl -n itops exec deploy/tmvault-rabbitmq -- rabbitmqctl purge_queue enrich.priority`.
+  - **Turn previews off:** `ARCHIVE_ENRICH_NUDGE_ENABLED: "false"` in the ConfigMap and scale
+    `enrichment-worker` to 0. Backup, restore and export are unaffected.

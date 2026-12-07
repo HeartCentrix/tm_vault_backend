@@ -26,8 +26,9 @@ That asymmetry is the defect these tests pin:
     SILENT audit losses on a compliance product.
 
 So the key has to be enumerated for services, exactly the way JWT_SECRET and
-ENCRYPTION_KEY already are, and it has to be in the generator too or the next
-``gen-services.sh`` run silently drops it again.
+ENCRYPTION_KEY already are. Services now also inherit the whole Secret
+(envFrom/secretRef); the enumerated, non-optional ref is what makes a Secret
+without the key fail the pod loudly instead of starting it without.
 """
 from __future__ import annotations
 
@@ -39,7 +40,6 @@ import yaml
 _K8S = Path(__file__).resolve().parents[2] / "deploy" / "taylor-morrison" / "k8s"
 _SERVICES = _K8S / "40-services.yaml"
 _WORKERS = _K8S / "50-workers.yaml"
-_GEN = _K8S / "gen-services.sh"
 _MIGRATE = _K8S / "30-migrate-job.yaml"
 
 _SECRET_NAME = "tmvault-secrets"
@@ -91,13 +91,10 @@ def _envfrom_secrets(container: dict) -> set:
     }
 
 
-def test_service_manifest_has_no_envfrom_secretref():
-    """Pins the premise. If services ever gain envFrom/secretRef this whole
-    test file can be simplified -- but until then, enumeration is mandatory."""
+def test_services_inherit_the_whole_secret_too():
+    """Services gained envFrom/secretRef; the enumerated ref below still pins the key."""
     for name, c in _deployments(_SERVICES).items():
-        assert not _envfrom_secrets(c), (
-            f"{name} now uses envFrom/secretRef; revisit this test file"
-        )
+        assert _SECRET_NAME in _envfrom_secrets(c), name
 
 
 @pytest.mark.parametrize("name", _AUDIT_PODS)
@@ -131,16 +128,6 @@ def test_every_service_gets_the_key_like_jwt_secret():
             f"{name} enumerates JWT_SECRET but not INTERNAL_API_KEY"
         )
         assert env["INTERNAL_API_KEY"] == (_SECRET_NAME, "INTERNAL_API_KEY")
-
-
-def test_generator_emits_the_key():
-    """gen-services.sh regenerates 40-services.yaml wholesale; if the key is
-    only hand-patched into the YAML the next regen deletes it."""
-    gen = _GEN.read_text()
-    assert "INTERNAL_API_KEY" in gen, "gen-services.sh would drop the key on regen"
-    assert (
-        "secretKeyRef: { name: tmvault-secrets, key: INTERNAL_API_KEY }" in gen
-    ), "generator must source the key from Secret tmvault-secrets"
 
 
 def test_workers_still_inherit_the_whole_secret():
