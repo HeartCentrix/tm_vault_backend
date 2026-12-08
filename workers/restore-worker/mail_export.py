@@ -376,27 +376,18 @@ async def stream_zip_to_block_blob(
     manifest_bytes: bytes,
     block_size: int,
 ) -> None:
-    """Build a ZIP64 archive chunk-by-chunk and push it to object storage.
+    """Build a ZIP64 archive chunk-by-chunk and stream it to object storage.
 
-    Two sinks, auto-selected by destination-shard capability:
+    Memory stays at a few chunks whatever the archive size (a 4.34 GB PST
+    download-all buffered whole on SeaweedFS peaked at 13.5 GiB, sim 2026-12-08):
 
-    * **Azure Blob (native stage_block path)** — memory stays at ~block_size
-      regardless of archive size. Each `block_size`-aligned slice of the ZIP
-      stream is staged as a block via ``dest_shard.stage_block`` and
-      committed in one go at the end via ``commit_block_list_manual``.
-      The original mail-v2 behaviour; unchanged on Azure deployments.
-
-    * **SeaweedFS / S3-compat fallback** — Seaweed deliberately refuses
-      the Azure stage_block shape (``NotImplementedError``) and steers
-      callers to S3 multipart. Rather than drag a second streaming
-      assembler in, we buffer the ZIP to a bounded-size ``bytearray``
-      and single-PUT via ``upload_blob`` at the end. Memory ceiling =
-      archive size (SharePoint list / small-file exports are usually
-      MB-scale, not GB). For very large on-prem exports a future
-      upgrade swaps this branch for ``upload_stream`` with a live
-      byte-iterator so the ceiling drops back to block_size; keeping
-      it simple for now unblocks the file-family + metadata-mix
-      SharePoint/Teams/Group download paths on Seaweed.
+    * Members are read lazily: zipstream-ng pulls sync iterators, so the ZIP is
+      generated in a thread and each member chunk is fetched from the async
+      ``download_blob_stream`` on the event loop as zipstream asks for it.
+    * **Azure Blob** — each ``block_size`` slice is staged via ``stage_block`` and
+      committed at the end via ``commit_block_list_manual``.
+    * **SeaweedFS / S3** — the ZIP stream feeds ``upload_blob_stream`` (S3
+      multipart, bounded parts); a failed upload raises.
 
     `members` is a list of tuples in one of three shapes:
       (arcname, container, blob_path)  — pull bytes from member_source_shard
@@ -405,98 +396,75 @@ async def stream_zip_to_block_blob(
     """
     import zipstream  # package: zipstream-ng
 
-    # Probe: pick the sink by destination-shard "kind". Only azure_blob
-    # supports the stage_block + commit_block_list_manual flow. Every
-    # non-Azure backend (SeaweedFS, any future S3-compat) has a
-    # stage_block method on the wrapped store but raises
-    # NotImplementedError from it, so we must NOT call it and instead
-    # take the buffered-single-PUT branch.
     kind = (getattr(dest_shard, "kind", None)
             or getattr(getattr(dest_shard, "_store", None), "kind", None)
             or "unknown")
     azure_mode = kind == "azure_blob"
-
     print(
         f"[stream_zip] START dest={dest_blob_path} members={len(members)} "
-        f"block_size={block_size} mode={'azure-stage_block' if azure_mode else 'buffered-single-put'}",
+        f"block_size={block_size} mode={'azure-stage_block' if azure_mode else 'stream-multipart'}",
         flush=True,
     )
+    loop = asyncio.get_running_loop()
+
+    def _lazy(container, path):
+        # Runs in the zip thread; each chunk is fetched on the loop on demand.
+        agen = member_source_shard.download_blob_stream(container, path, chunk_size=block_size)
+        while True:
+            try:
+                yield asyncio.run_coroutine_threadsafe(agen.__anext__(), loop).result()
+            except StopAsyncIteration:
+                return
+
     zs = zipstream.ZipStream(compress_type=zipstream.ZIP_STORED)
-
-    block_ids: list = []
-    staged = bytearray()
-    block_index = 0
-
-    async def _flush_azure(final: bool = False):
-        nonlocal block_index
-        while len(staged) >= block_size or (final and staged):
-            take = min(block_size, len(staged))
-            chunk = bytes(staged[:take])
-            del staged[:take]
-            bid = f"blk-{block_index:05d}"
-            await dest_shard.stage_block(dest_container, dest_blob_path, bid, chunk)
-            block_ids.append(bid)
-            block_index += 1
-
-    # For the buffered sink we just append to `staged` and flush once at end.
-    async def _flush_buffered(final: bool = False):
-        # no-op during the member loop; content accumulates in `staged`.
-        return None
-
-    _flush_to_block = _flush_azure if azure_mode else _flush_buffered
-
-    print(f"[stream_zip] adding {len(members)} members to zipstream", flush=True)
     for m in members:
         if len(m) == 2:
-            arcname, content = m
-            chunks = [bytes(content)]
+            arcname, data = m[0], [bytes(m[1])]
         elif len(m) == 3 and m[1] == "inline":
-            arcname, _tag, content = m
-            chunks = [bytes(content)]
+            arcname, data = m[0], [bytes(m[2])]
         else:
-            arcname, container, path = m
-            chunks = []
-            async for chunk in member_source_shard.download_blob_stream(
-                container, path, chunk_size=block_size
-            ):
-                chunks.append(chunk)
+            arcname, data = m[0], _lazy(m[1], m[2])
         arcname = _confine_arcname(arcname)
         assert arcname and ".." not in arcname.split("/") and not arcname.startswith("/"), (
             f"unsafe arcname: {arcname!r}"
         )
-        zs.add(iter(chunks), arcname=arcname)
-        del chunks
+        zs.add(data, arcname=arcname)
+    zs.add([manifest_bytes], arcname="_MANIFEST.json")
 
-        for zchunk in zs.file():
-            staged.extend(zchunk)
-            await _flush_to_block()
-
-    zs.add(iter([manifest_bytes]), arcname="_MANIFEST.json")
-
-    # Finalize: emits remaining member(s) + central directory + EOCD.
-    for final_chunk in zs.finalize():
-        staged.extend(final_chunk)
-        await _flush_to_block()
+    async def _zip_bytes():
+        it = iter(zs)
+        while (chunk := await asyncio.to_thread(next, it, None)) is not None:
+            if chunk:
+                yield chunk
 
     if azure_mode:
-        await _flush_azure(final=True)
+        block_ids: list = []
+        staged = bytearray()
+
+        async def _stage(n: int):
+            bid = f"blk-{len(block_ids):05d}"
+            await dest_shard.stage_block(dest_container, dest_blob_path, bid, bytes(staged[:n]))
+            del staged[:n]
+            block_ids.append(bid)
+
+        async for chunk in _zip_bytes():
+            staged.extend(chunk)
+            while len(staged) >= block_size:
+                await _stage(block_size)
+        if staged:
+            await _stage(len(staged))
         print(f"[stream_zip] committing {len(block_ids)} blocks to {dest_blob_path}", flush=True)
         await dest_shard.commit_block_list_manual(
             dest_container, dest_blob_path, block_ids,
             metadata={"streamed": "true"},
         )
     else:
-        # Single-PUT the whole ZIP buffer. For large archives this will
-        # delegate to S3 multipart on the Seaweed side automatically.
-        print(
-            f"[stream_zip] buffered single-PUT to {dest_blob_path} "
-            f"bytes={len(staged)}",
-            flush=True,
-        )
-        await dest_shard.upload_blob(
-            dest_container, dest_blob_path, bytes(staged),
+        res = await dest_shard.upload_blob_stream(
+            dest_container, dest_blob_path, _zip_bytes(), 0,
             metadata={"streamed": "true"},
         )
+        if not res.get("success"):
+            raise RuntimeError(f"zip upload failed for {dest_blob_path}: {res.get('error')}")
     print(f"[stream_zip] DONE dest={dest_blob_path}", flush=True)
 
 

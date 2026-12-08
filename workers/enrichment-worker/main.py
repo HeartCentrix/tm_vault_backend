@@ -34,6 +34,8 @@ from shared.azure_storage import azure_storage_manager
 from shared import archive_enrichment as eng
 
 logging.basicConfig(level=logging.INFO)
+# httpx logs each request URL at INFO; Exchange importItem URLs carry authtoken=.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("enrichment-worker")
 
 WORKER_ID = os.environ.get("HOSTNAME") or os.environ.get("RAILWAY_REPLICA_ID") or "enrich"

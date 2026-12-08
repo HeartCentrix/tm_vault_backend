@@ -429,7 +429,11 @@ async def ensure_tier2_children(
         # Re-inherit parent SLA so a parent re-policy reaches children
         # on next discovery sweep without manual fan-out.
         existing.sla_policy_id = user_resource.sla_policy_id
-        existing.status = child_status
+        # A probe that could not run (pending) says nothing about the workload: keep the row's
+        # status. Backup-now on a busy mailbox (Exchange admission full) otherwise skipped mail
+        # and calendar as INACCESSIBLE (real tenant 2026-12-08). New rows still land INACCESSIBLE.
+        if not (is_discovery_pending and not is_license_missing):
+            existing.status = child_status
         out.append(existing)
 
     if workloads is None or "archive" in workloads:

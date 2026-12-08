@@ -22,6 +22,9 @@ from shared.provider_read import ProviderReadError
 
 _active = ContextVar('provider_admitted_request', default=None)
 _response_limit = ContextVar('provider_response_byte_limit', default=None)
+# A $batch sub throttled for at most this long is retried in-turn by the caller (graph_batch, after
+# the cooldown) instead of deferring the whole turn.
+_BATCH_SUB_RETRY_IN_TURN_S = 5.0
 
 
 @contextmanager
@@ -325,9 +328,13 @@ class AdmittedHttpClient:
                         raise ValueError
                 except (ValueError, TypeError, AttributeError):
                     raise ProviderReadError('invalid_batch_response') from None
-                if deferred:
+                # Keep served reads when only some subs got a short throttle (MailboxConcurrency, ~2 s):
+                # the caller retries those after the cooldown. Deferring the turn dropped the served subs
+                # and the next turn resent the same batch (fresh-1 sim 2026-12-07: 53 deferrals, 0 saved).
+                worst = max(deferred, key=lambda error: error.retry_after) if deferred else None
+                if worst and (len(deferred) == len(requests) or worst.retry_after > _BATCH_SUB_RETRY_IN_TURN_S):
                     await response.aclose()
-                    raise max(deferred, key=lambda error: error.retry_after)
+                    raise worst
                 return response
 
     @staticmethod

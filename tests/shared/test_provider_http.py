@@ -400,3 +400,48 @@ async def test_a_route_failing_past_the_give_up_time_fails_for_good_across_turns
         status["code"] = 503
         with pytest.raises(ProviderDeferred):
             await turn2.get(url)
+
+
+async def test_batch_keeps_served_reads_when_some_subrequests_get_a_short_throttle():
+    """fresh-1 2026-12-07 (sim, User 00006): every 4-sub attachment $batch on one mailbox had 1-2 subs
+    refused for MailboxConcurrency (429, Retry-After 2). One short sub throttle deferred the whole
+    turn and dropped the served subs, so each new turn sent the same batch: 53 deferrals in 10 min,
+    nothing saved. Served subs now come back; the throttled ones keep their 429 for the caller's
+    in-turn retry after the cooldown."""
+    from shared.provider_http import AdmittedHttpClient
+    class BatchLimiter(Limiter):
+        @asynccontextmanager
+        async def admit_many(self, requirements, **kwargs):
+            yield
+    limiter = BatchLimiter()
+    async def handler(request):
+        return httpx.Response(200, json={'responses': [
+            {'id': '1', 'status': 200, 'body': {'value': []}},
+            {'id': '2', 'status': 200, 'body': {'value': []}},
+            {'id': '3', 'status': 429, 'headers': {'Retry-After': '2'}, 'body': {}},
+            {'id': '4', 'status': 429, 'headers': {'Retry-After': '2'}, 'body': {}},
+        ]})
+    payload = {'requests': [{'id': str(i), 'method': 'GET', 'url': f'/users/a/messages/m{i}/attachments'}
+                            for i in range(1, 5)]}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+        client = AdmittedHttpClient(raw, Owner(), limiter=limiter)
+        response = await client.post('https://graph.microsoft.com/v1.0/$batch', json=payload)
+    assert [r['status'] for r in response.json()['responses']] == [200, 200, 429, 429]
+    assert [e[2] for e in limiter.events if e[0] == 'cooldown'] == [2.0, 2.0]
+
+
+async def test_batch_with_every_subrequest_throttled_still_defers():
+    from shared.provider_http import AdmittedHttpClient
+    from shared.provider_admission import ProviderDeferred
+    class BatchLimiter(Limiter):
+        @asynccontextmanager
+        async def admit_many(self, requirements, **kwargs):
+            yield
+    async def handler(request):
+        return httpx.Response(200, json={'responses': [
+            {'id': str(i), 'status': 429, 'headers': {'Retry-After': '2'}, 'body': {}} for i in (1, 2)]})
+    payload = {'requests': [{'id': str(i), 'method': 'GET', 'url': f'/users/a/messages/m{i}'} for i in (1, 2)]}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+        client = AdmittedHttpClient(raw, Owner(), limiter=BatchLimiter())
+        with pytest.raises(ProviderDeferred):
+            await client.post('https://graph.microsoft.com/v1.0/$batch', json=payload)
