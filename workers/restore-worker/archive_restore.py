@@ -19,6 +19,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from sqlalchemy import text
+
 from shared import archive_graph
 # Canonical home for the unauth import POST is shared/archive_export.py (both the
 # restore + enrichment paths stage through it). Re-exported here so restore-path
@@ -52,6 +54,32 @@ def _parse_expiry(iso: Optional[str]) -> Optional[datetime]:
         return None
 
 
+class ImportReceipts:
+    """One job's rows in restore_item_receipts: which archive items it already imported. Each write
+    is its own committed transaction, so it outlives a worker crash right after it. Rows go with the
+    job (ON DELETE CASCADE)."""
+
+    def __init__(self, session_factory, job_id):
+        self.session_factory, self.job_id = session_factory, job_id
+
+    async def load(self) -> Dict[str, tuple]:
+        """{snapshot_item_id: (state, target_item_id, created_at)}"""
+        async with self.session_factory() as s:
+            rows = await s.execute(text(
+                "SELECT snapshot_item_id, state, target_item_id, created_at FROM restore_item_receipts "
+                "WHERE job_id = :job"), {"job": str(self.job_id)})
+            return {str(r[0]): (r[1], r[2], r[3]) for r in rows}
+
+    async def mark(self, item_id, state: str, target: Optional[str] = None) -> None:
+        async with self.session_factory() as s:
+            await s.execute(text(
+                "INSERT INTO restore_item_receipts (job_id, snapshot_item_id, state, target_item_id) "
+                "VALUES (:job, :item, :state, :target) ON CONFLICT (job_id, snapshot_item_id) DO UPDATE "
+                "SET state = EXCLUDED.state, target_item_id = EXCLUDED.target_item_id, created_at = now()"),
+                {"job": str(self.job_id), "item": str(item_id), "state": state, "target": target})
+            await s.commit()
+
+
 class ArchiveRestoreEngine:
     """Batched in-place restore: open ONE import session per mailbox, replay
     each opaque blob into its origin folder, refresh the session before it
@@ -65,6 +93,7 @@ class ArchiveRestoreEngine:
         post_json=post_json_no_auth,
         worker_id: str = "restore",
         refresh_margin_s: int = 120,
+        receipts: Optional[ImportReceipts] = None,
     ):
         self.gc = graph_client
         self.download_blob = download_blob
@@ -74,6 +103,7 @@ class ArchiveRestoreEngine:
         self.post_json = post_json
         self.worker_id = worker_id
         self.refresh_margin_s = refresh_margin_s
+        self.receipts = receipts
 
     def _near_expiry(self, exp_dt: Optional[datetime]) -> bool:
         if exp_dt is None:
@@ -115,11 +145,11 @@ class ArchiveRestoreEngine:
         return None
 
     async def _import(self, import_url: str, mailbox_id: str, folder_id: str, blob: bytes, mode: str,
-                      ours: set) -> None:
+                      ours: set) -> Optional[str]:
         """Import one blob. A 5xx, timeout or dropped connection may still have created the item, and
         a repeat import makes a 2nd copy (live 2026-12-09). So after such an error look for an item
         created in the folder since just before the send that this job did not make: found → it
-        landed, done; none → resend (bounded). A 429 is re-raised for ThrottlePasses."""
+        landed, done; none → resend (bounded). A 429 is re-raised for ThrottlePasses. Returns the new item's id."""
         resends = int(os.getenv("ARCHIVE_IMPORT_UNCONFIRMED_RESENDS", "2"))
         backoff = float(os.getenv("ARCHIVE_IMPORT_UNCONFIRMED_BACKOFF_S", "5"))
         for attempt in range(resends + 1):
@@ -128,26 +158,61 @@ class ArchiveRestoreEngine:
             try:
                 r = await archive_graph.import_item(self.post_json, import_url, folder_id, blob, mode=mode)
                 ours.add((r or {}).get("itemId"))
-                return
+                return (r or {}).get("itemId")
             except Exception as e:
                 if not write_may_have_run(e):
                     raise
-                # ponytail: lists the whole folder per unconfirmed import (rare); another writer into the
-                # same folder in the same minute would read as "landed". Filter server-side if it matters.
-                landed = [i["id"] for i in await archive_graph.list_archive_items(
-                              self.gc, mailbox_id, folder_id, select="id,createdDateTime")
-                          if i.get("id") not in ours
-                          and (_parse_expiry(i.get("createdDateTime")) or since) > since]
+                landed = await self._landed_since(mailbox_id, folder_id, since, ours)
                 if landed:
-                    ours.add(landed[0])
                     print(f"[{self.worker_id}] [ARCHIVE_RESTORE] import {type(e).__name__} but the item "
                           f"landed — not resent")
-                    return
+                    return landed
                 if attempt == resends:
                     raise
                 print(f"[{self.worker_id}] [ARCHIVE_RESTORE] import {type(e).__name__}, item not in the "
                       f"folder — resending ({attempt + 1}/{resends})")
                 await asyncio.sleep(backoff * (attempt + 1))
+
+    async def _landed_since(self, mailbox_id: str, folder_id: str, since: datetime, ours: set) -> Optional[str]:
+        """An item created in the folder after ``since`` that this job does not own yet (added to ``ours``)."""
+        # ponytail: lists the whole folder per unconfirmed import (rare); another writer into the
+        # same folder in the same minute would read as "landed". Filter server-side if it matters.
+        for i in await archive_graph.list_archive_items(self.gc, mailbox_id, folder_id, select="id,createdDateTime"):
+            if i.get("id") not in ours and (_parse_expiry(i.get("createdDateTime")) or since) > since:
+                ours.add(i["id"])
+                return i["id"]
+        return None
+
+    async def _receipt(self, it, state: str, target: Optional[str] = None) -> None:
+        if self.receipts is None or getattr(it, "id", None) is None:
+            return
+        try:
+            await self.receipts.mark(str(it.id), state, target)
+        except Exception as e:   # bookkeeping only: never fail an import over it
+            print(f"[{self.worker_id}] [ARCHIVE_RESTORE] receipt {state} for item {it.id} not written: "
+                  f"{type(e).__name__}: {e}")
+
+    async def _imported_before(self, items: List[Any], mailbox_id: str, folder_override: Optional[str],
+                               ours: set) -> set:
+        """A resumed job: ids of the items its first run imported, their new item ids added to ``ours``.
+        The loop imports one item at a time, so only the newest 'pending' receipt can be an import that
+        was in flight at the crash: it counts as imported when an item this job does not own was created
+        in its folder since it was sent (older pending ones failed or were throttled: resent)."""
+        rows = await self.receipts.load()
+        done = {k for k, (state, _, _) in rows.items() if state == "done"}
+        ours.update(t for state, t, _ in rows.values() if state == "done" and t)
+        pending = max(((at, k) for k, (state, _, at) in rows.items() if state == "pending"), default=None)
+        it = next((i for i in items if pending and str(getattr(i, "id", None)) == pending[1]), None)
+        folder_id = it is not None and (folder_override or getattr(it, "parent_external_id", None))
+        if folder_id:
+            # createdDateTime is Microsoft's whole-second clock: allow for that and clock skew.
+            landed = await self._landed_since(mailbox_id, folder_id, pending[0] - timedelta(seconds=60), ours)
+            if landed:
+                done.add(pending[1])
+                await self._receipt(it, "done", landed)
+        print(f"[{self.worker_id}] [ARCHIVE_RESTORE] resumed job: {len(done)} item(s) imported by the "
+              f"first run are skipped", flush=True)
+        return done
 
     async def run(
         self, items: List[Any], *, mailbox_id: Optional[str] = None, mode: str = "create",
@@ -175,23 +240,22 @@ class ArchiveRestoreEngine:
                     _failed(it, "no_mailbox_id")
                 return {"created": 0, "failed": len(items), "reason": "no_mailbox_id"}
 
-        if job_resumed():
-            # Known limit: a re-run after a worker restart imports again what the first run imported
-            # (a 2nd copy each). An item is an opaque blob (no marker can ride on it), its imported size
-            # differs from the source's, and the import order is not stable (throttled items go in a
-            # later pass, failed ones not at all), so "N created since the job began" does not say
-            # which N. Fix: persist each imported item id per job as it lands.
-            print(f"[{self.worker_id}] [ARCHIVE_RESTORE] resumed job: items the first run imported "
-                  f"are imported again (archive items carry no restore marker)", flush=True)
-        import_url, expiry = await archive_graph.create_import_session(self.gc, mailbox_id)
-        exp_dt = _parse_expiry(expiry)
         created = failed = 0
         ours: set = set()   # item ids this job imported: never mistaken for an unconfirmed one
+        # An item is an opaque blob (no marker can ride on it), so a re-run after a worker restart
+        # knows what its first run imported only from the job's receipts.
+        done = (await self._imported_before(items, mailbox_id, folder_override, ours)
+                if self.receipts is not None and job_resumed() else set())
+        import_url, expiry = await archive_graph.create_import_session(self.gc, mailbox_id)
+        exp_dt = _parse_expiry(expiry)
 
         # One import POST per item: a throttled one (429) imported nothing, so a later pass
         # re-runs it without a duplicate.
         passes = ThrottlePasses(items)
         async for it in passes:
+            if str(getattr(it, "id", None)) in done:
+                created += 1
+                continue
             # Refresh the preauth session before it lapses mid-restore.
             if self._near_expiry(exp_dt):
                 import_url, expiry = await archive_graph.create_import_session(self.gc, mailbox_id)
@@ -211,7 +275,8 @@ class ArchiveRestoreEngine:
                     _failed(it, "empty blob")
                     failed += 1
                     continue
-                await self._import(import_url, mailbox_id, folder_id, blob, mode, ours)
+                await self._receipt(it, "pending")
+                await self._receipt(it, "done", await self._import(import_url, mailbox_id, folder_id, blob, mode, ours))
                 created += 1
             except Exception as e:
                 if passes.retry_later(it, e):

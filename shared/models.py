@@ -516,6 +516,18 @@ class Job(Base):
     requeue_count = Column(Integer, nullable=False, default=0)
 
 
+class RestoreItemReceipt(Base):
+    """An archive item a restore job imported (workers/restore-worker/archive_restore.ImportReceipts):
+    'pending' before the import POST, 'done' with the new item id after. A run resumed after a worker
+    restart skips them instead of importing a 2nd copy."""
+    __tablename__ = "restore_item_receipts"
+    job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    snapshot_item_id = Column(UUID(as_uuid=True), primary_key=True)
+    state = Column(String, nullable=False)
+    target_item_id = Column(String)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class BackupBatch(Base):
     """Operator-intent row for one 'Backup all' / 'Backup user' click.
 

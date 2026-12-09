@@ -2469,11 +2469,13 @@ class RestoreWorker:
             archive_items = [it for it in resource_items if it.item_type == "ARCHIVE_ITEM"]
             if archive_items:
                 resource_items = [it for it in resource_items if it.item_type != "ARCHIVE_ITEM"]
-                from archive_restore import ArchiveRestoreEngine
+                from archive_restore import ArchiveRestoreEngine, ImportReceipts
                 a_engine = ArchiveRestoreEngine(
                     graph_client,
                     download_blob=self._download_archive_blob,
                     worker_id=self.worker_id,
+                    # A run resumed after a worker restart skips what its first run imported.
+                    receipts=ImportReceipts(async_session_factory, current_job_id()) if current_job_id() else None,
                 )
                 # "Recover to a separate folder" (spec.targetFolder) lands the
                 # archived items in that named folder in the user's ACTIVE

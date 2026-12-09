@@ -264,7 +264,8 @@ async def test_post_json_no_auth_gives_up_after_bounded_429s(monkeypatch):
 #    make: found → counted created, not resent; none → resent (bounded). ──
 
 import httpx  # noqa: E402
-from datetime import datetime, timezone  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from shared import restore_passes  # noqa: E402
 
 
 def _http(status):
@@ -391,3 +392,86 @@ async def test_archive_run_with_no_target_mailbox_names_every_item(monkeypatch):
                          "external_id": "e9", "name": "S9"})()
     await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run([bad])
     assert [(f["item_id"], f["reason"]) for f in restore_passes.failed_items()] == [("i9", "no_mailbox_id")]
+
+
+# ── A worker restart re-delivers the job (restore_passes.job_resumed). An archive item is an opaque
+#    blob with no marker, so the engine keeps a receipt per imported item (restore_item_receipts):
+#    'pending' before the import POST, 'done' with the new item id after. A resumed run skips done
+#    items; the newest pending one (the import in flight at the crash) counts as imported when an item
+#    this job does not own was created in its folder since then, else it is resent. ──
+
+class _Receipts:
+    """ImportReceipts in memory: {item_id: (state, target_item_id, created_at)}."""
+    def __init__(self, rows=None):
+        self.rows, self.log = dict(rows or {}), []
+
+    async def load(self):
+        return dict(self.rows)
+
+    async def mark(self, item_id, state, target=None):
+        self.log.append((item_id, state))
+        self.rows[item_id] = (state, target, datetime.now(timezone.utc))
+
+
+def _ided(*names):
+    items = [_Item(n, "F") for n in names]
+    for it in items:
+        it.id = f"i{it.external_id}"
+    return items
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.asyncio
+async def test_first_run_records_a_receipt_around_each_import(monkeypatch):
+    restore_passes.bind_job("job-1", None)
+    _fakes(monkeypatch, [None, None, None], [])
+    rec = _Receipts()
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), receipts=rec).run(_ided("a", "b", "c"))
+    assert out == {"created": 3, "failed": 0}
+    assert rec.log == [("ia", "pending"), ("ia", "done"), ("ib", "pending"), ("ib", "done"),
+                       ("ic", "pending"), ("ic", "done")]
+    assert {k: v[:2] for k, v in rec.rows.items()} == {
+        "ia": ("done", "NEW0"), "ib": ("done", "NEW1"), "ic": ("done", "NEW2")}
+
+
+@pytest.mark.asyncio
+async def test_resumed_run_skips_items_its_first_run_imported(monkeypatch):
+    restore_passes.bind_job("job-1", None, resumed=True)
+    folder = [{"id": "OLD_A", "createdDateTime": _now()}, {"id": "OLD_B", "createdDateTime": _now()}]
+    calls = _fakes(monkeypatch, [None], folder)
+    t0 = datetime.now(timezone.utc)
+    rec = _Receipts({"ia": ("done", "OLD_A", t0), "ib": ("done", "OLD_B", t0)})
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), receipts=rec).run(_ided("a", "b", "c"))
+    assert out == {"created": 3, "failed": 0}
+    assert len(calls) == 1 and len(folder) == 3      # only c imported: no duplicate of a or b
+    assert rec.rows["ic"][:2] == ("done", "NEW0")
+
+
+@pytest.mark.asyncio
+async def test_resumed_run_does_not_resend_a_pending_item_that_landed(monkeypatch):
+    # The worker died after b's import POST, before its 'done' receipt: b is in the folder.
+    restore_passes.bind_job("job-1", None, resumed=True)
+    folder = [{"id": "OLD_A", "createdDateTime": _now()}, {"id": "OLD_B", "createdDateTime": _now()}]
+    calls = _fakes(monkeypatch, [None], folder)
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=5)
+    rec = _Receipts({"ia": ("done", "OLD_A", t0), "ib": ("pending", None, t0)})
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), receipts=rec).run(_ided("a", "b", "c"))
+    assert out == {"created": 3, "failed": 0}
+    assert len(calls) == 1 and len(folder) == 3      # only c imported
+    assert rec.rows["ib"][:2] == ("done", "OLD_B")
+
+
+@pytest.mark.asyncio
+async def test_resumed_run_resends_a_pending_item_that_did_not_land(monkeypatch):
+    # The worker died during b's import POST and Microsoft never created it.
+    restore_passes.bind_job("job-1", None, resumed=True)
+    folder = [{"id": "OLD_A", "createdDateTime": _now()}]
+    calls = _fakes(monkeypatch, [None, None], folder)
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=5)
+    rec = _Receipts({"ia": ("done", "OLD_A", t0), "ib": ("pending", None, t0)})
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), receipts=rec).run(_ided("a", "b", "c"))
+    assert out == {"created": 3, "failed": 0}
+    assert len(calls) == 2 and len(folder) == 3      # b resent, c imported, one copy each
