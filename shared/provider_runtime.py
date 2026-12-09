@@ -89,7 +89,7 @@ def execution_budget():
     if _budget is None:
         _budget = ExecutionBudget(content=int(os.getenv('PROVIDER_EXECUTION_CAPACITY', '8')),
             control=int(os.getenv('PROVIDER_CONTROL_RESERVE', '2')),
-            resident_bytes=int(os.getenv('PROVIDER_RESIDENT_BYTES', str(128 * 1024 * 1024))))
+            resident_bytes=int(os.getenv('PROVIDER_RESIDENT_BYTES', str(512 * 1024 * 1024))))
     return _budget
 
 
