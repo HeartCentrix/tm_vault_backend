@@ -44,7 +44,7 @@ import httpx
 
 from shared.graph_batch import BatchClient, BatchRequest
 from shared.provider_read import ProviderReadError
-from shared.restore_passes import ThrottlePasses, item_done
+from shared.restore_passes import ThrottlePasses, item_done, job_resumed, restore_key, with_restore_key
 
 MODE_SEPARATE = "SEPARATE_FOLDER"
 MODE_OVERWRITE = "OVERWRITE"
@@ -347,7 +347,7 @@ class ContactRestoreEngine:
                 method="POST",
                 url=self._build_sub_url(t),
                 headers={"Content-Type": "application/json"},
-                body=self.graph.clean_contact_payload(t.payload),
+                body=self.graph.clean_contact_payload(with_restore_key(t.payload, t.item_id)),
             )
             for i, t in enumerate(tasks)
         ]
@@ -428,6 +428,26 @@ class ContactRestoreEngine:
         if throttled:
             await asyncio.sleep(min(wait_s, 120.0))
             await self._send_batch(throttled)
+
+    async def _skip_already_restored(self, tasks: List[_ContactTask]) -> List[_ContactTask]:
+        """Re-run of the job after a worker restart: the contacts its first run created are in their
+        folder, carrying their restore key. Count those created and return the rest to post."""
+        done: set = set()
+        for url in {self._build_sub_url(t) for t in tasks}:
+            try:
+                done |= await self.graph.list_restore_keys(url)
+            except Exception as e:
+                print(f"[{self.worker_id}] [CONTACT-RESTORE] resumed job: listing {url} failed "
+                      f"({type(e).__name__}: {e}); its contacts are posted again")
+        left = []
+        for t in tasks:
+            if restore_key(t.item_id) in done:
+                self._record_created(t)
+            else:
+                left.append(t)
+        print(f"[{self.worker_id}] [CONTACT-RESTORE] resumed job: {len(tasks) - len(left)} contacts "
+              f"already restored, {len(left)} to post", flush=True)
+        return left
 
     def _record_created(self, t: _ContactTask) -> None:
         item_done()
@@ -513,6 +533,9 @@ class ContactRestoreEngine:
         self._stats.folders_ensured = sum(
             1 for v in self._folder_cache.values() if v is not None
         )
+
+        if job_resumed():
+            tasks = await self._skip_already_restored(tasks)
 
         # Fire all batches in parallel; global + per-user semaphores
         # gate real concurrency. A create still throttled (429: Graph did not

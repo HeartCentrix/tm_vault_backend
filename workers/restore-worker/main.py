@@ -43,7 +43,8 @@ from shared.mail_raw import email_blob_reader, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
-from shared.restore_passes import ThrottlePasses, bind_job, current_job_id, item_done, report_progress
+from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, item_done, job_resumed,
+                                   report_progress, restore_key, with_restore_key)
 from shared.power_bi_client import PowerBIClient
 from shared.power_platform_client import PowerPlatformClient
 from shared.azure_storage import azure_storage_manager
@@ -1352,6 +1353,7 @@ class RestoreWorker:
                     # cancel_job doesn't purge RMQ, so a message enqueued
                     # before the cancel still lands here.
                     _existing = await session.get(Job, job_id)
+                    resumed = False
                     if _existing is not None:
                         _status_name = (
                             _existing.status.name
@@ -1364,6 +1366,12 @@ class RestoreWorker:
                                 flush=True,
                             )
                             return
+                        # Already RUNNING: a previous worker started this job and died before the ack
+                        # (restart), so RabbitMQ redelivered it. Engines skip what it already created.
+                        resumed = _status_name in {"RUNNING", "RETRYING"}
+                        if resumed:
+                            print(f"[{self.worker_id}] job={job_id} was already {_status_name}: "
+                                  f"resuming, items already restored are skipped", flush=True)
                     # Update job status — flip to RUNNING and seed
                     # progress=5 so the Activity bar moves the moment
                     # the worker accepts the message.
@@ -1461,7 +1469,7 @@ class RestoreWorker:
                     }
 
                     handler = handlers.get(restore_type, self.export_download)
-                    bind_job(job_id, lambda: _job_cancelled(job_id))
+                    bind_job(job_id, lambda: _job_cancelled(job_id), resumed)
                     print(f"[{self.worker_id}] invoking handler={handler.__name__} job={job_id}", flush=True)
                     # Items finished -> bar 5..95% + a log line, instead of a flat 5% until the end.
                     # (PST streams: no item list, it reports its own progress.)
@@ -2404,6 +2412,9 @@ class RestoreWorker:
 
             series_children = _series_children_restored_by_master(
                 resource_items, lambda it: self._get_item_metadata(it).get("raw"))
+            # Re-run after a worker restart: events its first run created carry their restore key.
+            events_done = await self._restored_event_keys(graph_client, resource) if job_resumed() and any(
+                it.item_type == "CALENDAR_EVENT" for it in resource_items) else set()
             passes = ThrottlePasses(resource_items)
             async for item in passes:
                 try:
@@ -2436,12 +2447,13 @@ class RestoreWorker:
                     elif item.item_type == "CALENDAR_EVENT":
                         if item.id in series_children:
                             continue  # its series master recreates this occurrence
-                        cancellation_failed = await self._restore_event_to_calendar(
-                            session, graph_client, resource, item,
-                        )
-                        if cancellation_failed:
-                            failed_count += 1  # The series exists, with incomplete exclusions.
-                            incomplete_calendar_series += 1
+                        if restore_key(item.id) not in events_done:   # else: in the calendar already
+                            cancellation_failed = await self._restore_event_to_calendar(
+                                session, graph_client, resource, item,
+                            )
+                            if cancellation_failed:
+                                failed_count += 1  # The series exists, with incomplete exclusions.
+                                incomplete_calendar_series += 1
                     elif item.item_type == "USER_CONTACT":
                         await self._restore_contact_to_mailbox(graph_client, resource, item)
                     elif item.item_type == "FILE_VERSION":
@@ -5067,6 +5079,17 @@ class RestoreWorker:
             flush=True,
         )
 
+    async def _restored_event_keys(self, graph_client, resource) -> set:
+        """Restore keys of the events in the target calendar (a resumed job only; empty if unlisted)."""
+        try:
+            done = await graph_client.list_restore_keys(f"/users/{_calendar_graph_user_id(resource)}/events")
+        except Exception as e:
+            print(f"[{self.worker_id}] resumed job: listing the calendar failed ({type(e).__name__}: {e}); "
+                  f"its events are created again", flush=True)
+            return set()
+        print(f"[{self.worker_id}] resumed job: {len(done)} events in the calendar carry a restore key", flush=True)
+        return done
+
     async def _restore_event_to_calendar(
         self,
         session: AsyncSession,
@@ -5094,7 +5117,7 @@ class RestoreWorker:
         # fields so Graph accepts the POST, and prevent an invitation
         # storm to every original attendee. See
         # _afi_transform_event_for_restore for the full rationale.
-        restore_payload = _afi_transform_event_for_restore(raw_event)
+        restore_payload = with_restore_key(_afi_transform_event_for_restore(raw_event), event_item.id)
         # One transactionId per (job, item, target): Graph dedupes a resent create carrying it, so a
         # 5xx / lost answer can be resent without a duplicate event (also on a re-run of this job).
         tx_id = str(uuid.uuid5(uuid.NAMESPACE_URL,

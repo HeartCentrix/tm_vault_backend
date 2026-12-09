@@ -6189,6 +6189,17 @@ class GraphClient:
         )
         return (resp or {}).get("value", []) or []
 
+    async def list_restore_keys(self, path: str) -> set:
+        """Restore keys (shared.restore_passes.RESTORE_KEY_PROP) on every item of a contacts / events
+        collection, e.g. ``/users/{id}/contactFolders/{fid}/contacts``. All pages: a resumed restore
+        only. ponytail: one full listing of the target; a $filter on the job's key if it gets big."""
+        from shared.restore_passes import RESTORE_KEY_PROP
+        resp = await self._get(f"{self.GRAPH_URL}{path}", params={
+            "$select": "id", "$top": "1000",
+            "$expand": f"singleValueExtendedProperties($filter=id eq '{RESTORE_KEY_PROP}')"})
+        return {p.get("value") for row in (resp or {}).get("value") or []
+                for p in row.get("singleValueExtendedProperties") or [] if p.get("value")}
+
     async def create_contact_folder(
         self, user_id: str, name: str, parent_folder_id: Optional[str] = None,
     ) -> Dict[str, Any]:

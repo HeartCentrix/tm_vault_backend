@@ -543,7 +543,7 @@ def test_worker_reports_item_progress_while_the_handler_runs():
     """process_restore_message runs report_progress (same job context, so the engines' counts reach it)
     for the whole handler call and stops it after; progress writes go through a forward-only writer."""
     src = (_DIR / "main.py").read_text()
-    bind, call = src.index("bind_job(job_id, lambda: _job_cancelled(job_id))"), src.index("result = await handler(")
+    bind, call = src.index("bind_job(job_id, lambda: _job_cancelled(job_id)"), src.index("result = await handler(")
     block = src[bind:call + 200]
     assert "report_progress(" in block and "len(items_to_restore)" in block
     assert "_job_progress_writer(job_id)" in block and ".cancel()" in src[call:call + 400]

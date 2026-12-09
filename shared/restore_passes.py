@@ -41,9 +41,34 @@ _JOB: contextvars.ContextVar = contextvars.ContextVar("restore_job", default=(No
 _DONE: contextvars.ContextVar = contextvars.ContextVar("restore_done", default=None)
 
 
-def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]]) -> None:
+# True when the bound job was already RUNNING at intake: a worker restart made RabbitMQ redeliver
+# it, so items the first run created are already in Microsoft.
+_RESUMED: contextvars.ContextVar = contextvars.ContextVar("restore_resumed", default=False)
+
+# Extended property stamped on every contact / event a restore creates (value restore_key(item)).
+# A resumed run lists the target with it expanded and skips items already there. Never change it.
+RESTORE_KEY_PROP = "String {796ecb0b-6b0f-4ab1-aba8-5cef673b224e} Name TMVaultRestoreKey"
+
+
+def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]], resumed: bool = False) -> None:
     _JOB.set((job_id, cancelled))
     _DONE.set([0])
+    _RESUMED.set(resumed)
+
+
+def job_resumed() -> bool:
+    return _RESUMED.get()
+
+
+def restore_key(item_id) -> str:
+    return f"{_JOB.get()[0]}:{item_id}"
+
+
+def with_restore_key(payload: dict, item_id) -> dict:
+    """``payload`` plus the restore-key extended property for ``item_id``: rides on the create."""
+    return {**payload, "singleValueExtendedProperties": [
+        *(payload.get("singleValueExtendedProperties") or []),
+        {"id": RESTORE_KEY_PROP, "value": restore_key(item_id)}]}
 
 
 def item_done(n: int = 1) -> None:

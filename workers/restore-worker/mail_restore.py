@@ -32,7 +32,7 @@ from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
 from shared._graph_retry import _is_retryable, _retry_after_seconds  # noqa: F401  (re-exported so mail tests work unchanged)
 from shared.provider_read import ProviderReadBudget, ProviderReadError
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, write_may_have_run
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, job_resumed, write_may_have_run
 
 
 def _utc(iso: Optional[str]) -> datetime:
@@ -196,12 +196,12 @@ class MailRestoreEngine:
         self,
         folder_map: Dict[BucketKey, Optional[str]],
     ) -> Dict[str, Dict[str, str]]:
-        """Overwrite mode only. For each target folder that actually
-        resolved, pull its current internetMessageId → graphMessageId map.
+        """Overwrite mode, or a resumed job (worker restart) in separate mode. For each target folder
+        that actually resolved, pull its current internetMessageId → graphMessageId map.
 
-        Returns `{folder_id: {imid: msg_id}}`. Separate mode returns an
+        Returns `{folder_id: {imid: msg_id}}`. A normal separate-mode run returns an
         empty dict (no dedup needed)."""
-        if self.mode != MODE_OVERWRITE:
+        if self.mode != MODE_OVERWRITE and not job_resumed():
             return {}
         out: Dict[str, Dict[str, str]] = {}
         seen: Set[str] = set()
@@ -324,6 +324,11 @@ class MailRestoreEngine:
                 outcome="failed",
                 reason="target_archive_not_provisioned",
             )
+
+        if self.mode == MODE_SEPARATE and imid and imid in sieve.get(folder_id, {}):
+            # Resumed job: this job's first run already created it in the folder.
+            return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
+                               outcome="created", graph_message_id=sieve[folder_id][imid])
 
         if self.mode == MODE_OVERWRITE and imid:
             existing_id = sieve.get(folder_id, {}).get(imid)
