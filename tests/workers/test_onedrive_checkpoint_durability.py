@@ -32,6 +32,7 @@ SNAPSHOT_ID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 OTHER_SNAPSHOT_ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
 TENANT_ID = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
 JOB_ID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+PRIOR_SNAPSHOT_ID = "99999999-9999-9999-9999-999999999999"
 DRIVE_ID = "drive-A"
 OTHER_DRIVE_ID = "drive-B"
 
@@ -51,8 +52,10 @@ class FakeDB:
     this snapshot — the bulk UPDATE only matches those. None = all of them.
     """
 
-    def __init__(self, job_result, rows=None, receipts=()):
+    def __init__(self, job_result, rows=None, receipts=(), reused=()):
         self.persisted = set(receipts)
+        # Blobs an earlier run (PRIOR_SNAPSHOT_ID) stored for the same file version.
+        self.prior = {item["id"]: item for item in FILES if item["id"] in reused}
         self.rows = None if rows is None else set(rows)
         self.receipts = {item["id"]: (item["id"], "saved/blob", item["size"],
                                      {"raw": item, "onedrive_download_source": item})
@@ -60,7 +63,7 @@ class FakeDB:
         self.job = types.SimpleNamespace(id=JOB_ID, result=job_result, tenant_id=TENANT_ID,
                                          status=_bw.JobStatus.RUNNING, lease_token=1)
         self.snapshot = types.SimpleNamespace(id=SNAPSHOT_ID, job_id=JOB_ID, resource_id=RESOURCE_ID,
-            status=_bw.SnapshotStatus.IN_PROGRESS, extra_data={}, lease_token=1,
+            status=_bw.SnapshotStatus.IN_PROGRESS, extra_data={}, lease_token=1, backend_id=None,
             item_count=len(receipts), new_item_count=0, bytes_total=1024 * len(receipts), bytes_added=0)
 
     def row_exists(self, ext_id) -> bool:
@@ -106,9 +109,13 @@ class FakeSession:
     async def execute(self, stmt, params=None):
         # The blob_path bulk UPDATE binds one :eN param per external_id.
         if getattr(stmt, "is_select", False):
-            if "FROM snapshots" in str(stmt):  # prior-run blob reuse: no earlier runs here
-                return FakeResult(rows=[])
+            if "FROM snapshots" in str(stmt):  # prior-run blob reuse
+                return FakeResult(rows=[(i, "prior/blob", item["size"], "sha-prior",
+                                         {"onedrive_download_source": item}, PRIOR_SNAPSHOT_ID, f"item-{i}", "sha-prior")
+                                        for i, item in self.db.prior.items()])
             return FakeResult(rows=self.db.receipts.values())
+        if "sid" in (params or {}):  # reuse pins blob links before any Graph I/O
+            return FakeResult([v for k, v in params.items() if k[:1] == "e" and k[1:].isdigit()])
         matched = []
         for key, val in (params or {}).items():
             if key.startswith("e") and key[1:].isdigit():
@@ -118,6 +125,13 @@ class FakeSession:
                                         json.loads(params[f"ex{index}"])))
                     matched.append(val)
         return FakeResult(matched)
+
+    async def scalars(self, stmt):  # reuse SHARE-locks the donor snapshot and rows
+        if "snapshot_items" not in str(stmt):
+            return FakeScalars([_bw.uuid.UUID(PRIOR_SNAPSHOT_ID)])
+        return FakeScalars(types.SimpleNamespace(id=f"item-{i}", blob_path="prior/blob", content_size=item["size"],
+            content_checksum="sha-prior", content_hash="sha-prior", extra_data={"onedrive_download_source": item})
+            for i, item in self.db.prior.items())
 
     async def get(self, model, pk, **kwargs):
         name = getattr(model, "__name__", "")
@@ -169,8 +183,8 @@ def _run(coro):
 
 
 def _make_worker(monkeypatch, *, job_result, checkpoint_every_files=500,
-                 rows=None, receipts=()):
-    db = FakeDB(job_result, rows=rows, receipts=receipts)
+                 rows=None, receipts=(), reused=()):
+    db = FakeDB(job_result, rows=rows, receipts=receipts, reused=reused)
     graph = FakeGraph()
 
     monkeypatch.setattr(_bw, "azure_storage_manager", _storage())
@@ -414,10 +428,11 @@ def test_backlog_cap_still_makes_downloads_wait_for_the_flush(monkeypatch):
 
 # ─── a file whose CONTENT changed during the run fails alone; the drive settles PARTIAL ───
 
-def _changes_on_reverify(monkeypatch, changed, *, receipts=()):
-    """Files listed with cTag c1; the flush re-verify (each id's 2nd read) reports cTag c2 for `changed`."""
+def _changes_on_reverify(monkeypatch, changed, *, receipts=(), reused=()):
+    """Files listed with cTag c1; the flush re-verify (each id's 2nd read) reports cTag c2 for `changed`.
+    A reused file never resolves a URL, so any read of it reports c2."""
     files = [{**f, "cTag": "c1"} for f in FILES]
-    w, graph, db = _make_worker(monkeypatch, job_result={}, receipts=set(receipts))
+    w, graph, db = _make_worker(monkeypatch, job_result={}, receipts=set(receipts), reused=set(reused))
     seen, retried = {}, []
 
     async def batch(drive_id, ids, *, include_source_metadata=False):
@@ -425,7 +440,7 @@ def _changes_on_reverify(monkeypatch, changed, *, receipts=()):
         for i in ids:
             seen[i] = seen.get(i, 0) + 1
             meta = next(f for f in files if f["id"] == i)
-            if seen[i] > 1 and i in changed:
+            if i in changed and (seen[i] > 1 or i in reused):
                 meta = {**meta, "cTag": "c2"}
             out[i] = (f"https://dl/{i}", 1024, "", meta) if include_source_metadata else (f"https://dl/{i}", 1024, "")
         return out
@@ -434,6 +449,7 @@ def _changes_on_reverify(monkeypatch, changed, *, receipts=()):
     async def _retry(**kw):
         retried.append((kw["file_payload"]["id"], kw["err_text"]))
     w._enqueue_onedrive_retry = _retry
+    w.graph_reads = seen
     return w, graph, db, files, retried
 
 
@@ -452,3 +468,15 @@ def test_every_downloaded_file_failing_is_partial_when_others_were_reused(monkey
     with pytest.raises(_bw.OneDriveFilesPartlyFailed):
         _run(_run_backup(w, graph, files=files))
     assert sorted(r[0] for r in retried) == ["f2", "f3"]
+
+
+def test_a_reused_file_is_committed_without_a_graph_reread(monkeypatch):
+    """Real tenant 2026-12-10: a FULL run re-read all 3,261 reused files from Graph (563 s, 0 downloaded).
+    Reused bytes are the listed version already; only downloaded files are re-verified."""
+    w, graph, db, files, retried = _changes_on_reverify(monkeypatch, {"f1", "f2"}, reused={"f1"})
+    with pytest.raises(_bw.OneDriveFilesPartlyFailed):
+        _run(_run_backup(w, graph, files=files))
+    assert "f1" not in w.graph_reads and retried == [("f2", "source_version_changed")]
+    _id, blob, _size, extra = db.receipts["f1"]
+    assert blob == "prior/blob" and extra["onedrive_download_source"] == FILES[0]
+    assert db.persisted == {"f1", "f3"}

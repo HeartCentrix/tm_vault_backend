@@ -21,34 +21,37 @@ async def prior_and_target(store, bw, monkeypatch):
     return prior, target
 
 
+# The reused file is not re-read from Graph any more; the window left is pin commit -> link flush.
 @pytest.mark.parametrize('hash_missing', [False, True])
-async def test_cleanup_cannot_delete_reused_bytes_during_graph_verification(store, bw, monkeypatch, hash_missing):
+async def test_cleanup_cannot_delete_reused_bytes_before_the_link_flush(store, bw, monkeypatch, hash_missing):
     prior, target = await prior_and_target(store, bw, monkeypatch)
     if hash_missing:
         async with store.factory.begin() as session:
             item = await session.scalar(select(models.SnapshotItem).where(
                 models.SnapshotItem.snapshot_id == prior.scope.snapshot_id))
             item.content_hash = None  # The cleanup join uses content_checksum.
-    original = target.graph.get_download_urls_batch
+    original = AsyncSession.execute
     checked = []
 
-    async def urls(*args, **kwargs):
-        async with store.factory.begin() as session:
-            (await session.get(models.Snapshot, prior.scope.snapshot_id)).status = models.SnapshotStatus.PENDING_DELETION
-        async with store.factory() as session:
-            item = await session.scalar(select(models.SnapshotItem).where(
-                models.SnapshotItem.snapshot_id == prior.scope.snapshot_id))
-            plan = await select_deletable_blob_paths(session,
-                doomed_snapshot_ids=[prior.scope.snapshot_id], candidates=[BlobCandidate(
-                    blob_path=item.blob_path, snapshot_id=prior.scope.snapshot_id,
-                    tenant_id=store.tenant, content_checksum=item.content_checksum, backend_id=store.backend)])
-            checked.append(plan)
-            assert item.blob_path not in plan.deletable
-        return await original(*args, **kwargs)
+    async def execute(session, statement, *args, **kwargs):
+        if not checked and 'metadata = v.ex' in str(statement):
+            checked.append(None)
+            async with store.factory.begin() as other:
+                (await other.get(models.Snapshot, prior.scope.snapshot_id)).status = models.SnapshotStatus.PENDING_DELETION
+            async with store.factory() as other:
+                item = await other.scalar(select(models.SnapshotItem).where(
+                    models.SnapshotItem.snapshot_id == prior.scope.snapshot_id))
+                plan = await select_deletable_blob_paths(other,
+                    doomed_snapshot_ids=[prior.scope.snapshot_id], candidates=[BlobCandidate(
+                        blob_path=item.blob_path, snapshot_id=prior.scope.snapshot_id,
+                        tenant_id=store.tenant, content_checksum=item.content_checksum, backend_id=store.backend)])
+                checked[0] = plan
+                assert item.blob_path not in plan.deletable
+        return await original(session, statement, *args, **kwargs)
 
-    target.graph.get_download_urls_batch = urls
+    monkeypatch.setattr(AsyncSession, 'execute', execute)
     assert await target.run() == (0, 0)
-    assert checked
+    assert checked and checked[0] is not None
 
 
 async def test_cleanup_claim_before_reuse_pin_falls_back_to_download(store, bw, monkeypatch):

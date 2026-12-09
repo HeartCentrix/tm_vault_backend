@@ -270,27 +270,30 @@ async def retry_after(store, bw, monkeypatch, first_items, retry_items, prior_st
     async with store.factory() as session:
         row = await session.scalar(select(models.SnapshotItem).where(
             models.SnapshotItem.snapshot_id == retry.scope.snapshot_id))
-    return first, result, streamed, row
+    return first, result, streamed, row, retry.calls
 
 
 @pytest.mark.parametrize("prior_status", [models.SnapshotStatus.FAILED, models.SnapshotStatus.PARTIAL,
                                           models.SnapshotStatus.COMPLETED])
 async def test_later_run_reuses_bytes_an_earlier_run_already_stored(store, bw, monkeypatch, prior_status):
-    first, result, streamed, row = await retry_after(store, bw, monkeypatch, [file_item()], [file_item()], prior_status)
-    assert streamed == [] and result == (0, 0)
+    first, result, streamed, row, graph_reads = await retry_after(store, bw, monkeypatch, [file_item()], [file_item()],
+                                                                  prior_status)
+    # Reused bytes are fixed to the listed version: no pre-commit Graph re-read (real tenant 2026-12-10:
+    # a FULL run of a 3,261-file drive spent 563 s re-reading reused files, 0 downloaded).
+    assert streamed == [] and result == (0, 0) and graph_reads == []
     assert row.blob_path == f"{first.scope.snapshot_id}/file-1"
     assert row.extra_data["onedrive_download_source"]["eTag"] == "version-1"
 
 
 async def test_changed_file_version_is_downloaded_again(store, bw, monkeypatch):
-    _first, result, streamed, row = await retry_after(store, bw, monkeypatch, [file_item()],
+    _first, result, streamed, row, _reads = await retry_after(store, bw, monkeypatch, [file_item()],
         [file_item(eTag="version-2")], models.SnapshotStatus.FAILED)
     assert result == (1, 1024) and len(streamed) == 1
     assert row.blob_path == streamed[0]
 
 
 async def test_snapshot_being_deleted_is_never_a_reuse_source(store, bw, monkeypatch):
-    _first, result, streamed, _row = await retry_after(store, bw, monkeypatch, [file_item()], [file_item()],
+    _first, result, streamed, _row, _reads = await retry_after(store, bw, monkeypatch, [file_item()], [file_item()],
         models.SnapshotStatus.PENDING_DELETION)
     assert result == (1, 1024) and len(streamed) == 1
 

@@ -22911,8 +22911,9 @@ class BackupWorker:
         # file version are pointed at, not downloaded and stored again. A run
         # without a delta cursor (the AUTO_RETRY of a FAILED run) re-copied
         # all 127 GiB of Amit's OneDrive on 2026-11-06 although the failed run
-        # held 788/788 blobs. The flush re-verifies each reused receipt against
-        # Graph exactly like a fresh download, and retention keeps a blob while
+        # held 788/788 blobs. A reused blob is fixed to the listed version, so
+        # the flush does not re-read it from Graph (a FULL run of a 3,261-file
+        # drive spent 563 s doing that, 2026-12-10); retention keeps a blob while
         # any item still references it (select_deletable_blob_paths).
         reused: set = set()
         reuse_source_items = {}
@@ -23206,8 +23207,18 @@ class BackupWorker:
                 # fenced write transaction. A missing version permits capture,
                 # but cannot create a trusted resume receipt.
                 changed: set = set()
-                for start in range(0, len(pending), 20):
-                    chunk = pending[start:start + 20]
+                # Reused bytes are the version the listing shows (proven twice at reuse
+                # time); a Graph re-read cannot make them newer.
+                for ext_id, bp, size, _sha, extra in pending:
+                    if ext_id in reused:
+                        descriptor = download_sources.get(ext_id) or {}
+                        extra.pop("onedrive_download_source", None)
+                        if file_receipt_matches(source=descriptor, current=current_files[ext_id],
+                                drive_id=drive_id, blob_path=bp, content_size=size):
+                            extra["onedrive_download_source"] = descriptor
+                downloaded = [row for row in pending if row[0] not in reused]
+                for start in range(0, len(downloaded), 20):
+                    chunk = downloaded[start:start + 20]
                     try:
                         verified = await graph_client.get_download_urls_batch(
                             drive_id, [row[0] for row in chunk], include_source_metadata=True)
