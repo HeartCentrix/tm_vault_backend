@@ -139,3 +139,55 @@ async def test_stale_metadata_or_bad_response_cannot_publish_a_truncated_file(wo
     with pytest.raises(ProviderReadError):
         await obj._stream_graph_to_backend('https://tenant.sharepoint.com/file', 3,
             'container', 'path', Storage(), 'name', {}, chunk_size=1)
+
+
+MIB = 1024 * 1024
+
+
+@pytest.mark.parametrize('size, reserved, chunk, parts', [
+    (20_000, (20_000 + 65536) * 7, 20_000 + 65536, 1),   # small file: sized by the file
+    (10_000_000, 8 * MIB * 10, 8 * MIB, 4),               # larger than one chunk: unchanged
+    (0, 8 * MIB * 10, 8 * MIB, 4),                        # unknown size: unchanged
+])
+async def test_stream_reservation_is_sized_by_the_file(worker, monkeypatch, size, reserved, chunk, parts):
+    from shared import provider_runtime
+    budget = provider_runtime.ExecutionBudget(resident_bytes=128 * MIB)
+    monkeypatch.setattr(provider_runtime, '_budget', budget)
+    obj, _transport = worker
+    seen = {}
+    class Storage:
+        async def upload_blob_stream(self, container, path, stream, total, **kwargs):
+            seen.update(kwargs, used=budget.used_bytes)
+            return {'success': True}
+    await obj._stream_graph_to_backend('https://tenant.sharepoint.com/f', size, 'c', 'p', Storage(), 'n', {})
+    assert seen['used'] == reserved
+    assert (seen['chunk_size'], seen['max_parallel_parts']) == (chunk, parts)
+    assert budget.used_bytes == 0
+
+
+async def test_small_files_stream_together_under_the_default_budget(worker, monkeypatch):
+    from shared import provider_runtime
+    monkeypatch.setattr(provider_runtime, '_budget', provider_runtime.ExecutionBudget(resident_bytes=128 * MIB))
+    obj, transport = worker
+    body = b'x' * 20_000
+    transport(lambda request: httpx.Response(200, content=body))
+    active = peak = 0
+    all_in = asyncio.Event()
+    class Storage:
+        async def upload_blob_stream(self, container, path, stream, total, **kwargs):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            if active == 8:
+                all_in.set()
+            try:
+                await asyncio.wait_for(all_in.wait(), 0.2)
+            except asyncio.TimeoutError:
+                pass
+            got = b''.join([block async for block in stream])
+            active -= 1
+            return {'success': got == body}
+    results = await asyncio.gather(*(obj._stream_graph_to_backend('https://tenant.sharepoint.com/f',
+        len(body), 'c', f'p{i}', Storage(), 'n', {}) for i in range(8)))
+    assert all(r['success'] for r in results)
+    assert peak == 8

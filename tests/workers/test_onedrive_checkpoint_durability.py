@@ -328,3 +328,85 @@ def test_failed_flush_cannot_return_success(monkeypatch):
     with pytest.raises(RuntimeError, match="simulated PG failure"):
         _run(_run_backup(w, graph))
     assert db.persisted == set()
+
+
+# ─── flushes run beside downloads; every row is still re-verified first ───
+
+MANY = [{"id": f"m{i:02}", "name": f"{i}.txt", "size": 1024, "eTag": "v1"} for i in range(45)]
+
+
+def _flush_probe(monkeypatch, *, backlog_cap):
+    """A worker whose flush re-verify (a Graph read of already-streamed ids)
+    blocks until `release` is set."""
+    w, _graph, db = _make_worker(monkeypatch, job_result={})
+    monkeypatch.setattr(_bw.settings, "ONEDRIVE_BACKUP_FILE_CONCURRENCY", 1)
+    monkeypatch.setenv("ONEDRIVE_FLUSH_BACKLOG_CAP", str(backlog_cap))
+    items = {item["id"]: item for item in MANY}
+    probe = types.SimpleNamespace(streamed=[], reverified=set(), unverified_commits=[],
+                                  release=asyncio.Event(), verifying=asyncio.Event())
+
+    class Graph(FakeGraph):
+        async def get_download_urls_batch(self, drive_id, ids, *, include_source_metadata=False):
+            if set(ids) <= set(probe.streamed):
+                probe.verifying.set()
+                await probe.release.wait()
+                probe.reverified.update(ids)
+            return {i: (f"https://dl/{i}", 1024, "", items[i]) for i in ids}
+
+    async def stream(**kwargs):
+        await asyncio.sleep(0.005)  # a real transfer yields, letting the flusher run
+        probe.streamed.append(kwargs["metadata"]["source_item_id"])
+        return {"success": True, "content_sha256": "sha"}
+
+    class CheckedSession(FakeSession):
+        async def commit(self):
+            probe.unverified_commits += [r[0] for r in self.staged if r[0] not in probe.reverified]
+            await super().commit()
+
+    monkeypatch.setattr(_bw, "async_session_factory", lambda: CheckedSession(db))
+    w._stream_graph_to_backend = stream
+    return w, Graph(), db, probe
+
+
+def test_download_worker_does_not_wait_for_flush_before_next_url_batch(monkeypatch):
+    w, graph, db, probe = _flush_probe(monkeypatch, backlog_cap=1000)
+    wakes = []
+
+    def counting_wait_for(aw, timeout=None):
+        if getattr(aw, "__qualname__", "") == "Event.wait":
+            wakes.append(1)
+        return asyncio.wait_for(aw, timeout)
+
+    monkeypatch.setattr(_bw, "asyncio", types.SimpleNamespace(**{**vars(asyncio), "wait_for": counting_wait_for}))
+
+    async def scenario():
+        task = asyncio.create_task(_run_backup(w, graph, files=MANY))
+        # Every file downloads while the first flush's re-verify is still blocked.
+        for _ in range(500):
+            if len(probe.streamed) == len(MANY):
+                break
+            await asyncio.sleep(0.01)
+        assert len(probe.streamed) == len(MANY)
+        probe.release.set()
+        return await asyncio.wait_for(task, 5)
+
+    assert _run(scenario()) == (45, 45 * 1024)
+    assert db.persisted == {item["id"] for item in MANY}  # final flush committed the tail
+    assert probe.unverified_commits == []
+    assert len(wakes) < 10  # an empty wake must not leave the flusher spinning
+
+
+def test_backlog_cap_still_makes_downloads_wait_for_the_flush(monkeypatch):
+    w, graph, db, probe = _flush_probe(monkeypatch, backlog_cap=20)
+
+    async def scenario():
+        task = asyncio.create_task(_run_backup(w, graph, files=MANY))
+        await asyncio.wait_for(probe.verifying.wait(), 5)
+        await asyncio.sleep(0.5)  # 25 more files would take ~0.13 s if nothing waited
+        assert len(probe.streamed) == 20  # a full backlog stops the next URL batch
+        probe.release.set()
+        return await asyncio.wait_for(task, 5)
+
+    assert _run(scenario()) == (45, 45 * 1024)
+    assert db.persisted == {item["id"] for item in MANY}
+    assert probe.unverified_commits == []

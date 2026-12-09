@@ -23286,18 +23286,14 @@ class BackupWorker:
             retry; source conflicts and provider control flow propagate."""
             while not flush_done_evt.is_set():
                 try:
-                    await asyncio.wait_for(
-                        asyncio.wait(
-                            [
-                                asyncio.create_task(flush_done_evt.wait()),
-                                asyncio.create_task(backlog_high_evt.wait()),
-                            ],
-                            return_when=asyncio.FIRST_COMPLETED,
-                        ),
-                        timeout=flush_interval_s,
-                    )
+                    # Shutdown sets backlog_high_evt after flush_done_evt, so one
+                    # waiter covers both. Downloads now wake it every URL batch;
+                    # wait_for cancels the waiter, so no task leaks per wake.
+                    await asyncio.wait_for(backlog_high_evt.wait(), timeout=flush_interval_s)
                 except asyncio.TimeoutError:
                     pass
+                # An empty flush returns before clearing it; never spin on it.
+                backlog_high_evt.clear()
                 try:
                     await _flush_updates()
                 except (EnumerationFailed, ChatCatalogueWorkLeaseMoved,
@@ -23618,8 +23614,15 @@ class BackupWorker:
                     batch_index = batch_positions.get(item["id"])
                     if batch_index is not None and batch_index not in url_batches:
                         # Commit ready bytes before another metadata request can
-                        # put this turn into a real provider cooldown.
-                        await _flush_updates()
+                        # put this turn into a cooldown: wake the flusher, do not
+                        # wait on its serial re-verify. Rows it misses are simply
+                        # re-downloaded on resume. Wait only past the backlog cap.
+                        if flusher_task.done():
+                            await flusher_task  # surface its failure now
+                        if len(updates) >= flush_backlog_cap:
+                            await _flush_updates()
+                        else:
+                            backlog_high_evt.set()
                     refetch = 0
                     while await _process_one(item, refetch) is _REFETCH:
                         refetch += 1
@@ -25482,6 +25485,12 @@ class BackupWorker:
 
         budget = execution_budget()
         chunk_size = min(chunk_size, max(65536, budget.resident_bytes // (max_parallel_parts + 8)))
+        if 0 < (expected_size or 0) < chunk_size - 65536:
+            # The whole file is one part; the extra 64 KiB covers TMVE framing so
+            # it never splits into an undersized non-final S3 part. Reserve by
+            # its size, not 8 MiB buffers, so small files are not admitted one
+            # at a time. Unknown sizes and larger files keep the full reservation.
+            chunk_size, max_parallel_parts = expected_size + 65536, 1
         async with budget.bytes(chunk_size * (max_parallel_parts + 6), includes_storage=True):
             source = _byte_iter()
             try:
