@@ -354,3 +354,40 @@ async def test_import_400_is_failed_without_a_folder_check(monkeypatch):
     monkeypatch.setattr(archive_graph, "list_archive_items", _no_list)
     out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run([_Item("a", "F")])
     assert out == {"created": 0, "failed": 1} and len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_archive_items_are_named_for_the_job_result(monkeypatch):
+    from shared import restore_passes
+    restore_passes.bind_job("job-1", None)
+
+    async def _fake_session(gc, mailbox_id, **kw):
+        return ("https://o/import", "2999-01-01T00:00:00Z")
+
+    async def _fake_import(post_json, url, folder_id, blob, **kw):
+        if folder_id == "BOOM":
+            raise RuntimeError("import 400")
+        return {"itemId": "x"}
+
+    monkeypatch.setattr(archive_graph, "create_import_session", _fake_session)
+    monkeypatch.setattr(archive_graph, "import_item", _fake_import)
+
+    items = [_Item("ok", "F1"), _Item("nofolder", None), _Item("boom", "BOOM"), _Item("empty", "F2", blob=b"")]
+    for n, it in enumerate(items):
+        it.id, it.name = f"i{n}", f"Subject {n}"
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run(items)
+    assert out["failed"] == 3
+    assert [(f["item_id"], f["external_id"], f["name"]) for f in restore_passes.failed_items()] == [
+        ("i1", "nofolder", "Subject 1"), ("i2", "boom", "Subject 2"), ("i3", "empty", "Subject 3")]
+    reasons = [f["reason"] for f in restore_passes.failed_items()]
+    assert reasons[0] == "no folder" and "import 400" in reasons[1] and reasons[2] == "empty blob"
+
+
+@pytest.mark.asyncio
+async def test_archive_run_with_no_target_mailbox_names_every_item(monkeypatch):
+    from shared import restore_passes
+    restore_passes.bind_job("job-1", None)
+    bad = type("X", (), {"extra_data": {}, "parent_external_id": "F", "id": "i9",
+                         "external_id": "e9", "name": "S9"})()
+    await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run([bad])
+    assert [(f["item_id"], f["reason"]) for f in restore_passes.failed_items()] == [("i9", "no_mailbox_id")]

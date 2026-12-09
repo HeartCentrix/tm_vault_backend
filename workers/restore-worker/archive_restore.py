@@ -24,7 +24,7 @@ from shared import archive_graph
 # restore + enrichment paths stage through it). Re-exported here so restore-path
 # callers and test_archive_restore's `ar.post_json_no_auth` keep resolving.
 from shared.archive_export import post_json_no_auth  # noqa: F401
-from shared.restore_passes import ThrottlePasses, job_resumed, write_may_have_run
+from shared.restore_passes import ThrottlePasses, item_failed, job_resumed, write_may_have_run
 
 
 def resolve_target_mailbox_id(items: List[Any]) -> Optional[str]:
@@ -36,6 +36,11 @@ def resolve_target_mailbox_id(items: List[Any]) -> Optional[str]:
         if mid:
             return mid
     return None
+
+
+def _failed(it, reason) -> None:
+    """Name a failed item in jobs.result.failed_items (name = the subject when the row has one)."""
+    item_failed(getattr(it, "id", None), getattr(it, "external_id", None), getattr(it, "name", None), reason)
 
 
 def _parse_expiry(iso: Optional[str]) -> Optional[datetime]:
@@ -158,12 +163,16 @@ class ArchiveRestoreEngine:
             if not prep:
                 print(f"[{self.worker_id}] [ARCHIVE_RESTORE] target folder {name!r} could not "
                       f"be prepared in the primary mailbox — {len(items)} item(s) NOT restored")
+                for it in items:
+                    _failed(it, "target_folder_unavailable")
                 return {"created": 0, "failed": len(items), "reason": "target_folder_unavailable"}
             mailbox_id, folder_override = prep
         else:
             mailbox_id = mailbox_id or resolve_target_mailbox_id(items)
             if not mailbox_id:
                 print(f"[{self.worker_id}] [ARCHIVE_RESTORE] no target mailbox id — cannot restore {len(items)} item(s)")
+                for it in items:
+                    _failed(it, "no_mailbox_id")
                 return {"created": 0, "failed": len(items), "reason": "no_mailbox_id"}
 
         if job_resumed():
@@ -193,11 +202,13 @@ class ArchiveRestoreEngine:
             folder_id = folder_override or getattr(it, "parent_external_id", None)
             if not folder_id:
                 print(f"[{self.worker_id}] [ARCHIVE_RESTORE] item {getattr(it,'external_id',None)} has no folder — skipped")
+                _failed(it, "no folder")
                 failed += 1
                 continue
             try:
                 blob = await self.download_blob(it)
                 if not blob:
+                    _failed(it, "empty blob")
                     failed += 1
                     continue
                 await self._import(import_url, mailbox_id, folder_id, blob, mode, ours)
@@ -209,7 +220,10 @@ class ArchiveRestoreEngine:
                     f"[{self.worker_id}] [ARCHIVE_RESTORE] import failed "
                     f"item={getattr(it, 'external_id', None)}: {type(e).__name__}: {e}"
                 )
+                _failed(it, f"{type(e).__name__}: {e}")
                 failed += 1
+        for it in passes.left:
+            _failed(it, "job cancelled before its retry")
         failed += len(passes.left)
 
         dest = f"folder={name!r} (primary mbx {mailbox_id})" if folder_override else f"mailbox={mailbox_id}"
