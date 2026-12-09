@@ -410,3 +410,45 @@ def test_backlog_cap_still_makes_downloads_wait_for_the_flush(monkeypatch):
     assert _run(scenario()) == (45, 45 * 1024)
     assert db.persisted == {item["id"] for item in MANY}
     assert probe.unverified_commits == []
+
+
+# ─── a file whose CONTENT changed during the run fails alone; the drive settles PARTIAL ───
+
+def _changes_on_reverify(monkeypatch, changed, *, receipts=()):
+    """Files listed with cTag c1; the flush re-verify (each id's 2nd read) reports cTag c2 for `changed`."""
+    files = [{**f, "cTag": "c1"} for f in FILES]
+    w, graph, db = _make_worker(monkeypatch, job_result={}, receipts=set(receipts))
+    seen, retried = {}, []
+
+    async def batch(drive_id, ids, *, include_source_metadata=False):
+        out = {}
+        for i in ids:
+            seen[i] = seen.get(i, 0) + 1
+            meta = next(f for f in files if f["id"] == i)
+            if seen[i] > 1 and i in changed:
+                meta = {**meta, "cTag": "c2"}
+            out[i] = (f"https://dl/{i}", 1024, "", meta) if include_source_metadata else (f"https://dl/{i}", 1024, "")
+        return out
+    graph.get_download_urls_batch = batch
+
+    async def _retry(**kw):
+        retried.append((kw["file_payload"]["id"], kw["err_text"]))
+    w._enqueue_onedrive_retry = _retry
+    return w, graph, db, files, retried
+
+
+def test_a_content_change_during_download_fails_that_file_not_the_drive(monkeypatch):
+    w, graph, db, files, retried = _changes_on_reverify(monkeypatch, {"f2"})
+    with pytest.raises(_bw.OneDriveFilesPartlyFailed) as e:
+        _run(_run_backup(w, graph, files=files))
+    assert (e.value.failed, e.value.total) == (1, 3)
+    assert db.persisted == {"f1", "f3"} and retried == [("f2", "source_version_changed")]
+
+
+def test_every_downloaded_file_failing_is_partial_when_others_were_reused(monkeypatch):
+    """Megan: 3,195 files reused from an earlier run, the few re-downloaded ones failed -> was FAILED (no
+    restore point); the reused files are a restore point, so the drive is PARTIAL."""
+    w, graph, db, files, retried = _changes_on_reverify(monkeypatch, {"f2", "f3"}, receipts={"f1"})
+    with pytest.raises(_bw.OneDriveFilesPartlyFailed):
+        _run(_run_backup(w, graph, files=files))
+    assert sorted(r[0] for r in retried) == ["f2", "f3"]

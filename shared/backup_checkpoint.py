@@ -24,10 +24,15 @@ from typing import Any, Dict, Optional
 
 
 def file_source_conflicts(source: dict, current: dict, *, drive_id: str) -> bool:
-    """Known disagreements abort capture; missing evidence only prevents resume."""
+    """Known CONTENT disagreements abort capture; missing evidence only prevents resume.
+
+    The eTag also changes when Microsoft touches only metadata (real tenant 2026-12-09: ,2 -> ,3 with the
+    same cTag, size and quickXorHash failed a whole FULL OneDrive backup), so content identity is the cTag
+    when both sides carry one; the eTag decides only when a cTag is missing."""
     if not isinstance(source, dict) or not isinstance(current, dict):
         return False
-    for key in ("id", "eTag", "cTag"):
+    both_ctag = bool(source.get("cTag") and current.get("cTag"))
+    for key in ("id", "cTag") if both_ctag else ("id", "eTag", "cTag"):
         if source.get(key) and current.get(key) and source[key] != current[key]:
             return True
     if source.get("size") is not None and current.get("size") is not None and source["size"] != current["size"]:

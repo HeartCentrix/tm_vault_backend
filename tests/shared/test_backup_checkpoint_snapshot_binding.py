@@ -89,3 +89,18 @@ def test_unknown_versions_never_skip_and_hash_fallback_is_content_bound():
     assert file_receipt_matches(**{**values, "source": source, "current": source})
     assert not file_receipt_matches(**{**values, "source": source,
         "current": {**source, "file": {"hashes": {"sha256Hash": "b"}}}})
+
+
+def test_a_metadata_only_etag_bump_is_not_a_content_change():
+    """Real tenant 2026-12-09: Megan's FULL OneDrive backup FAILED ("source version changed during download")
+    on files nobody edited: Microsoft bumped the eTag (,2 -> ,3; background metadata) while the cTag (content
+    tag), size and quickXorHash stayed the same. Content identity is cTag + size + hashes."""
+    from shared.backup_checkpoint import file_source_conflicts
+    base = {"id": "f", "eTag": '"{A},2"', "cTag": '"c:{A},1"', "size": 347,
+            "parentReference": {"driveId": "d"}, "file": {"hashes": {"quickXorHash": "vJp9"}}}
+    assert not file_source_conflicts(base, {**base, "eTag": '"{A},3"'}, drive_id="d")
+    assert file_source_conflicts(base, {**base, "cTag": '"c:{A},2"'}, drive_id="d")            # content changed
+    assert file_source_conflicts(base, {**base, "size": 348}, drive_id="d")
+    assert file_source_conflicts(base, {**base, "file": {"hashes": {"quickXorHash": "zzz"}}}, drive_id="d")
+    no_ctag = {k: v for k, v in base.items() if k != "cTag"}
+    assert file_source_conflicts(no_ctag, {**no_ctag, "eTag": '"{A},3"'}, drive_id="d")        # no cTag: eTag decides

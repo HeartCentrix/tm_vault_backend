@@ -23163,6 +23163,7 @@ class BackupWorker:
                 # and transfer. Re-read in bounded batches before opening the
                 # fenced write transaction. A missing version permits capture,
                 # but cannot create a trusted resume receipt.
+                changed: set = set()
                 for start in range(0, len(pending), 20):
                     chunk = pending[start:start + 20]
                     try:
@@ -23177,13 +23178,34 @@ class BackupWorker:
                         observed = current_files[ext_id]
                         if (file_source_conflicts(descriptor, after, drive_id=drive_id)
                             or file_source_conflicts(observed, after, drive_id=drive_id)):
-                            raise EnumerationFailed("OneDrive source version changed during download")
+                            # Its content changed while we streamed it: this file fails (queued for
+                            # rescue, the drive settles PARTIAL), its stored bytes are not certified.
+                            changed.add(ext_id)
+                            continue
                         extra.pop("onedrive_download_source", None)
                         if (file_receipt_matches(source=descriptor, current=observed,
                                 drive_id=drive_id, blob_path=bp, content_size=size)
                             and file_receipt_matches(source=descriptor, current=after,
                                 drive_id=drive_id, blob_path=bp, content_size=size)):
                             extra["onedrive_download_source"] = descriptor
+
+                if changed:
+                    for ext_id in changed:
+                        state["failed_count"] += 1
+                        print(f"[{self.worker_id}] [USER_ONEDRIVE] {current_files[ext_id].get('name')} content "
+                              f"changed during backup; enqueueing retry", flush=True)
+                        await self._enqueue_onedrive_retry(
+                            tenant=tenant, resource=resource, snapshot=snapshot,
+                            file_payload=current_files[ext_id], drive_id=drive_id,
+                            err_text="source_version_changed")
+                    async with state_lock:
+                        head = len(pending)
+                        updates[:head] = [row for row in updates[:head] if row[0] not in changed]
+                    pending = [row for row in pending if row[0] not in changed]
+                    committed_count = checkpoint.files_done_count + len(pending)
+                    committed_bytes = checkpoint.bytes_done + sum(row[2] for row in pending)
+                    if not pending:
+                        return 0
 
                 import json as _json
                 from sqlalchemy import text as _sqltext
@@ -23652,9 +23674,11 @@ class BackupWorker:
                 await _flush_updates()
 
         if state["failed_count"]:
-            if state["failed_count"] < len(ordered):
+            # Files reused from an earlier run are a restore point too: only a drive with nothing
+            # durable at all fails outright.
+            if state["failed_count"] < len(ordered) or reused:
                 raise OneDriveFilesPartlyFailed(
-                    failed=state["failed_count"], total=len(ordered),
+                    failed=state["failed_count"], total=len(ordered) + len(reused),
                     uploaded=state["uploaded_count"], bytes_uploaded=state["bytes_uploaded"])
             raise EnumerationFailed(
                 f"OneDrive required file content failed for {state['failed_count']} file(s)")
