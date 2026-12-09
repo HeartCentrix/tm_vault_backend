@@ -479,3 +479,47 @@ def test_failed_mail_is_named_for_the_job_result(monkeypatch):
     assert summary["failed"] == 2
     assert [(f["external_id"], f["reason"]) for f in restore_passes.failed_items()] == [
         ("m0", "create_returned_no_id"), ("m1", "create_returned_no_id")]
+
+
+def test_resumed_list_run_matches_multi_person_rows_and_logs_the_split(capsys):
+    """Real tenant 2026-12-09 (job 66053674): a multi-person column is POSTed as <Name>LookupId: [ids]
+    but Graph lists it as <Name>: [{LookupId, LookupValue, Email}], so no row matched and every one
+    was created again (70 rows for 42)."""
+    from datetime import datetime
+    main = _worker_module()
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id = "test"
+    restore_passes.bind_job(JOB, None, resumed=datetime(2026, 12, 9, 10, 0, 0))
+    base = "https://graph.microsoft.com/v1.0/sites/s1/lists/l1"
+    posts = []
+    made = [{"id": "x", "createdDateTime": "2026-12-09T10:00:05Z",
+             "fields": {"Title": "A", "Reviewers": [
+                 {"LookupId": 4, "LookupValue": "Lee", "Email": "l@x"},
+                 {"LookupId": 3, "LookupValue": "Adele", "Email": "a@x"}]}}]
+
+    class Graph:
+        GRAPH_URL = "https://graph.microsoft.com/v1.0"
+
+        async def _get(self, url, params=None):
+            if url.endswith("/columns"):
+                return {"value": [{"name": "Title", "text": {}},
+                                  {"name": "Reviewers", "personOrGroup": {"allowMultipleSelection": True}}]}
+            assert url == f"{base}/items"
+            return {"value": made}
+
+        async def _post(self, url, payload, headers=None):
+            posts.append(payload["fields"])
+            return {"id": "new"}
+    rows = [SimpleNamespace(id=uuid.uuid4(), item_type="SHAREPOINT_LIST_ITEM", external_id=f"l1:{n}",
+                            extra_data={"list_id": "l1", "site_id": "s1", "columns": {"Title": t},
+                                        "fields_raw": {"Title": t, "ReviewersId": [3, 4]}})
+            for n, t in enumerate(["A", "B"])]
+    graph, resource = Graph(), SimpleNamespace(external_id="s1")
+
+    async def go():
+        for r in rows:
+            await worker._restore_sharepoint_list_item(graph, resource, r)
+        worker._log_sp_list_resume()
+    asyncio.run(go())
+    assert [p["Title"] for p in posts] == ["B"]
+    assert "resumed job: 1 list rows already restored, 1 to create" in capsys.readouterr().out

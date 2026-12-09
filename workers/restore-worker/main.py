@@ -1060,7 +1060,15 @@ def _sp_field_value(facet: str, text: str) -> Any:
 
 def _sp_row_sig(fields: Dict[str, Any], keys) -> frozenset:
     """A list row's written values (column keys only, empty ones dropped), equal for what we POSTed and
-    what Graph returns for it (numbers come back as float)."""
+    what Graph returns for it (numbers come back as float; a multi person / lookup POSTed as
+    <Name>LookupId: [ids] comes back as <Name>: [{LookupId, LookupValue, ...}])."""
+    def value(k):
+        v = fields.get(k)
+        many = fields.get(k[:-len("LookupId")]) if k.endswith("LookupId") else None
+        if v is None and isinstance(many, list):
+            v = [d.get("LookupId") for d in many if isinstance(d, dict)]
+        return v
+
     def norm(v):
         if isinstance(v, list):
             return tuple(sorted(map(norm, v)))
@@ -1070,7 +1078,7 @@ def _sp_row_sig(fields: Dict[str, Any], keys) -> frozenset:
             return repr(float(v))
         except ValueError:
             return v
-    return frozenset((k, norm(v)) for k, v in fields.items() if k in keys and v not in (None, "", []))
+    return frozenset((k, norm(v)) for k in keys for v in [value(k)] if v not in (None, "", []))
 
 
 def _utc_iso(iso: Optional[str]) -> datetime:
@@ -2567,6 +2575,7 @@ class RestoreWorker:
                 "to post messages as another user. Export to ZIP and replay manually if needed."
             )
 
+        self._log_sp_list_resume()
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
@@ -2787,6 +2796,7 @@ class RestoreWorker:
                 item_failed(item.id, item.external_id, item.name, f"{type(e).__name__}: {e}")
                 failed_count += 1
         failed_count += len(passes.left)
+        self._log_sp_list_resume()
 
         return {
             "restored_count": restored_count,
@@ -2858,6 +2868,7 @@ class RestoreWorker:
                 item_failed(item.id, item.external_id, item.name, f"{type(e).__name__}: {e}")
                 failed_count += 1
         failed_count += len(passes.left)
+        self._log_sp_list_resume()
 
         return {
             "restored_count": restored_count,
@@ -4812,15 +4823,23 @@ class RestoreWorker:
                 print(f"[{self.worker_id}] resumed job: listing {base} failed ({type(exc).__name__}); "
                       f"its rows are posted again", flush=True)
                 rows = []
-            cache[(current_job_id(), base)] = Counter(
+            cache[(current_job_id(), base)] = [Counter(
                 _sp_row_sig(r.get("fields") or {}, keys) for r in rows
-                if _utc_iso(r.get("createdDateTime")) >= since - timedelta(seconds=60))   # whole-second clock
-        made = cache[(current_job_id(), base)]
+                if _utc_iso(r.get("createdDateTime")) >= since - timedelta(seconds=60)), 0, 0]   # whole-second clock
+        entry = cache[(current_job_id(), base)]
         sig = _sp_row_sig(fields, keys)
-        if made[sig] <= 0:
-            return False
-        made[sig] -= 1
-        return True
+        restored = entry[0][sig] > 0
+        if restored:
+            entry[0][sig] -= 1
+        entry[1 if restored else 2] += 1
+        return restored
+
+    def _log_sp_list_resume(self) -> None:
+        """Resumed job: per list, the rows found already restored and the rows created."""
+        for (job, base), (_, done, left) in self.__dict__.get("_sp_resumed_rows", {}).items():
+            if job == current_job_id():
+                print(f"[{self.worker_id}] resumed job: {done} list rows already restored, {left} to create "
+                      f"({base.rsplit('/lists/', 1)[-1]})", flush=True)
 
     async def _sp_validate_update(self, graph_client, site_id: str, list_id: str, item_id,
                                   form_values: List[Dict[str, str]]) -> List[str]:
