@@ -1081,6 +1081,19 @@ def _sp_row_sig(fields: Dict[str, Any], keys) -> frozenset:
     return frozenset((k, norm(v)) for k in keys for v in [value(k)] if v not in (None, "", []))
 
 
+def _sp_rest_norm(v):
+    """A hyperlink / managed-metadata value (SharePoint REST and Graph list both as {Url, Description} /
+    {Label, TermGuid, WssId} or a list of those) as it compares; None for any other value. Without a
+    description the restore sends the url (commas doubled) and SharePoint lists that: no description."""
+    if isinstance(v, dict) and v.get("Url"):
+        url, desc = str(v["Url"]), str(v.get("Description") or "")
+        return ("url", url, "" if desc in (url, url.replace(",", ",,")) else desc)
+    terms = v if isinstance(v, list) else [v]
+    if terms and all(isinstance(t, dict) and t.get("TermGuid") for t in terms):
+        return ("term",) + tuple(sorted(str(t["TermGuid"]).lower() for t in terms))
+    return None
+
+
 _SP_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -4801,7 +4814,11 @@ class RestoreWorker:
             fields = self._sp_list_item_fields(md.get("columns"), cols[base])
         if not fields:
             raise RuntimeError(f"no writable captured fields for list item {item.external_id}")
-        if job_resumed() and await self._sp_list_row_restored(graph_client, base, cols[base], fields, same_site):
+        raw = md.get("fields_raw") or {}
+        rest_sig = frozenset((v["FieldName"], n) for v in rest   # hyperlink / taxonomy (not people) set via REST
+                             for n in [_sp_rest_norm(raw.get(v["FieldName"], raw.get("OData_" + v["FieldName"])))] if n)
+        if job_resumed() and await self._sp_list_row_restored(graph_client, base, cols[base], fields, same_site,
+                                                              rest_sig):
             return skipped   # this job's first run created it (worker restart)
         created = await graph_client._post(f"{base}/items", {"fields": fields})
         if rest:
@@ -4811,22 +4828,28 @@ class RestoreWorker:
                   f"{len(skipped)} column(s) not restored: {', '.join(skipped)}")
         return skipped
 
-    async def _sp_list_row_restored(self, graph_client, base: str, column_defs, fields, same_site: bool) -> bool:
+    async def _sp_list_row_restored(self, graph_client, base: str, column_defs, fields, same_site: bool,
+                                    rest_sig: frozenset = frozenset()) -> bool:
         """Resumed job: the list holds an item created since the job was queued with exactly the values
-        this row POSTs (each such item answers for one row). A list item has no marker we may add without a
-        column, so the match is on the plain columns Graph writes (and person / lookup ids on the same
-        site); a date-only value is matched on its day (Graph lists it as local midnight in UTC).
-        ponytail: lists the whole list once per job; two rows equal in those columns but differing in a
-        REST-set one (link, taxonomy, people on another site) can stand in for each other."""
+        this row writes (each such item answers for one row). A list item has no marker we may add without a
+        column, so the match is on the plain columns Graph writes, person / lookup ids on the same site, and
+        the hyperlink / managed-metadata values set via SharePoint REST (``rest_sig``); a date-only value is
+        matched on its day (Graph lists it as local midnight in UTC). A REST-set value only one side has (the
+        worker stopped between POST and REST update, SharePoint rejected it, a column default) is not
+        compared, after any exact match: such an item is left as is, never duplicated.
+        ponytail: lists the whole list once per job. People set on another site are not compared: Graph lists
+        a single person as a target-site LookupId only (no login / email, live 2026-12-10) and many by mail,
+        not the login the restore writes; two rows differing only there can stand in for each other."""
         since = resumed_since()
         if since is None:
             return False
-        keys, date_keys = set(), set()
+        keys, date_keys, writable = set(), set(), set()
         for c in column_defs:   # the columns _sp_list_item_(typed_)fields write
             n = c.get("name") or ""
             if (not n or c.get("readOnly") or c.get("hidden") or n.startswith(("_", "ContentType")) or "@" in n
                     or "." in n or n.lower() in _SP_LIST_SYSTEM_FIELDS):
                 continue
+            writable.add(n)
             if any(f in c for f in ("text", "choice", "number", "currency", "boolean", "dateTime")):
                 keys.add(n)
                 if "dateTime" in c:
@@ -4842,15 +4865,25 @@ class RestoreWorker:
                 print(f"[{self.worker_id}] resumed job: listing {base} failed ({type(exc).__name__}); "
                       f"its rows are posted again", flush=True)
                 rows = []
-            items = [_sp_row_sig(r.get("fields") or {}, keys) for r in rows
+            items = [_sp_row_sig(f, keys) | {(k, n) for k, v in f.items() if k in writable
+                                              for n in [_sp_rest_norm(v)] if n}
+                     for r in rows for f in [r.get("fields") or {}]
                      if _utc_iso(r.get("createdDateTime")) >= since - timedelta(seconds=60)]   # whole-second clock
             cache[(current_job_id(), base)] = [items, 0, 0]
         entry = cache[(current_job_id(), base)]
-        sig = _sp_row_sig(fields, keys)
-        hit = next((i for i, s in enumerate(entry[0]) if s == sig), None)
+        sig = _sp_row_sig(fields, keys) | rest_sig
+
+        def same(s, want):   # a REST-set column only one side has (update not landed, a default) is not compared
+            one_side = ({k for k, _ in s} ^ {k for k, _ in want}) - keys
+            return {e for e in s if e[0] not in one_side} == {e for e in want if e[0] not in one_side}
+
+        def find(norm):
+            want = norm(sig)
+            hit = next((i for i, s in enumerate(entry[0]) if norm(s) == want), None)
+            return hit if hit is not None else next((i for i, s in enumerate(entry[0]) if same(norm(s), want)), None)
+        hit = find(lambda s: s)
         if hit is None and any(k in date_keys and isinstance(v, str) and _SP_DATE_ONLY.match(v) for k, v in sig):
-            day = _sp_day_sig(sig, date_keys)   # a date-only value: Graph lists it as local midnight in UTC
-            hit = next((i for i, s in enumerate(entry[0]) if _sp_day_sig(s, date_keys) == day), None)
+            hit = find(lambda s: _sp_day_sig(s, date_keys))   # a date-only value: Graph lists local midnight in UTC
         restored = hit is not None
         if restored:
             entry[0].pop(hit)   # each list item answers for one row

@@ -571,3 +571,89 @@ def test_resumed_list_run_never_swaps_rows_that_differ_only_in_time_of_day():
     the order (a swap would skip the missing row and post the present one twice)."""
     for order in (["2026-12-06T09:00:00Z", "2026-12-06T15:00:00Z"], ["2026-12-06T15:00:00Z", "2026-12-06T09:00:00Z"]):
         assert _sp_due_run(order, ["2026-12-06T15:00:00Z"]) == ["2026-12-06T09:00:00Z"]
+
+
+def _sp_rest_run(rows_raw, made_fields):
+    """Resumed list restore with a hyperlink (Link) and a managed-metadata (Region) column, both set through
+    SharePoint REST after the POST: rows carry rows_raw (fields_raw), the list already holds items created
+    since the job with made_fields as Graph lists them (live 2026-12-10: Link {Description, Url}, Region
+    {Label, TermGuid, WssId}). Every row's Title is T. -> the REST values of each row created again."""
+    from datetime import datetime
+    main = _worker_module()
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id = "test"
+    restore_passes.bind_job(JOB, None, resumed=datetime(2026, 12, 9, 10, 0, 0))
+    posts = []
+    made = [{"id": f"x{i}", "createdDateTime": "2026-12-09T10:00:05Z", "fields": {"Title": "T", **f}}
+            for i, f in enumerate(made_fields)]
+
+    class Graph:
+        GRAPH_URL = "https://graph.microsoft.com/v1.0"
+
+        async def _get(self, url, params=None):
+            if url.endswith("/columns"):
+                return {"value": [{"name": "Title", "text": {}}, {"name": "Link", "hyperlinkOrPicture": {}},
+                                  {"name": "Region", "term": {}}]}
+            if url.endswith("/sites/s1"):
+                return {"webUrl": "https://t.sharepoint.com/sites/s1"}
+            return {"value": made}
+
+        async def _post(self, url, payload, headers=None):
+            return {"id": "new"}
+
+        async def validate_update_sharepoint_list_item(self, url, list_id, item_id, form_values):
+            posts.append(";".join(v["FieldValue"] for v in form_values))
+            return []
+    rows = [SimpleNamespace(id=uuid.uuid4(), item_type="SHAREPOINT_LIST_ITEM", external_id=f"l1:{n}",
+                            extra_data={"list_id": "l1", "site_id": "s1", "columns": {"Title": "T"},
+                                        "fields_raw": {"Title": "T", **raw}})
+            for n, raw in enumerate(rows_raw)]
+
+    async def go():
+        for r in rows:
+            await worker._restore_sharepoint_list_item(Graph(), SimpleNamespace(external_id="s1"), r)
+    asyncio.run(go())
+    return posts
+
+
+def _link(url, desc):
+    return {"Link": {"Description": desc, "Url": url}}
+
+
+def _region(guid, label="Ops"):
+    return {"Region": {"Label": label, "TermGuid": guid, "WssId": 7}}
+
+
+def test_resumed_list_run_tells_rows_apart_by_their_hyperlink():
+    rows = [_link("https://a.example", "A"), _link("https://b.example", "B")]
+    for order in (rows, rows[::-1]):
+        assert _sp_rest_run(order, [_link("https://b.example", "B")]) == ["https://a.example, A"]
+
+
+def test_resumed_list_run_matches_a_hyperlink_without_description_as_graph_lists_it():
+    """No description: the restore sends the url as one, SharePoint lists it as the description."""
+    assert _sp_rest_run([_link("https://x.example/a,b", "")],
+                        [_link("https://x.example/a,b", "https://x.example/a,,b")]) == []
+
+
+def test_resumed_list_run_tells_rows_apart_by_their_managed_metadata_term():
+    for order in (["g-1", "G-2"], ["G-2", "g-1"]):
+        assert _sp_rest_run([_region(g) for g in order], [_region("g-2", "Dev")]) == ["Ops|g-1;"]
+
+
+def test_resumed_list_run_matches_multi_term_values_in_any_order():
+    raw = {"Region": [{"Label": "Ops", "TermGuid": "g-1"}, {"Label": "Dev", "TermGuid": "g-2"}]}
+    made = {"Region": [{"Label": "Dev", "TermGuid": "G-2", "WssId": 2}, {"Label": "Ops", "TermGuid": "g-1", "WssId": 1}]}
+    assert _sp_rest_run([raw], [made]) == []
+
+
+def test_resumed_list_run_counts_an_item_whose_rest_update_did_not_land_as_the_row():
+    """Worker died between the POST and the SharePoint REST update (or SharePoint rejected the value): the
+    item lacks the link. It is still that row (as before); posting again would duplicate it."""
+    assert _sp_rest_run([_link("https://a.example", "A")], [{}]) == []
+
+
+def test_resumed_list_run_prefers_the_exact_item_over_one_missing_its_link():
+    rows = [_link("https://a.example", "A"), _link("https://b.example", "B")]
+    made = [{}, _link("https://a.example", "A")]      # B's REST update never landed
+    assert _sp_rest_run(rows, made) == []
