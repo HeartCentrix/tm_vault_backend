@@ -22951,7 +22951,11 @@ class BackupWorker:
                             continue
                         reused.add(external_id)
                         reuse_source_items[external_id] = source_item
-                        download_sources[external_id] = source
+                        # Same content, possibly renamed/moved: the receipt describes the current
+                        # listing (name, path, eTag), never the donor's. The flush re-verifies it.
+                        download_sources[external_id] = {key: current_files[external_id][key] for key in (
+                            "id", "name", "size", "eTag", "cTag", "parentReference", "file")
+                            if key in current_files[external_id]}
                         updates.append((external_id, blob_path, size, checksum or sha or "", {
                             "raw": current_files[external_id],
                             "sha256": (metadata or {}).get("sha256"),

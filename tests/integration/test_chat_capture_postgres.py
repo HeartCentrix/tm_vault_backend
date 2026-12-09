@@ -2255,12 +2255,27 @@ async def test_backed_up_onedrive_version_is_linked_without_downloading(store, a
     assert await _chat_read(backed_up, restored) == b"PDF"
 
 
-@pytest.mark.parametrize("case", ["etag", "size", "no_quickxor", "other_quickxor", "no_download_source"])
+async def test_metadata_only_etag_bump_still_links_the_backed_up_version(store, adapters, backed_up):
+    """A rename or Microsoft's background eTag bump keeps the cTag, size and quickXorHash: same bytes."""
+    source = {"id": "file", "name": "old-name.pdf", "size": 3, "eTag": "etag-v0", "cTag": "ctag-v1",
+              "parentReference": {"driveId": "drive"}, "file": {"hashes": {"quickXorHash": _qxh(b"PDF")}}}
+    od = await _onedrive_file(store, backed_up, download_source=source)
+    chat, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and adapters.source.downloads == 0
+    [restored] = await _attachment_links(store, chat)
+    assert restored.blob_path == od.path and await _chat_read(backed_up, restored) == b"PDF"
+
+
+@pytest.mark.parametrize("case", ["ctag", "etag_without_ctag", "size", "no_quickxor", "other_quickxor",
+                                  "no_download_source"])
 async def test_any_version_doubt_downloads_as_before(store, adapters, backed_up, case):
     source = {"id": "file", "name": "a.pdf", "size": 3, "eTag": "etag-v1", "cTag": "ctag-v1",
               "parentReference": {"driveId": "drive"}, "file": {"hashes": {"quickXorHash": _qxh(b"PDF")}}}
-    if case == "etag":
+    if case == "ctag":
+        source["cTag"] = "ctag-v0"
+    if case == "etag_without_ctag":
         source["eTag"] = "etag-v0"
+        source.pop("cTag")
     if case == "size":
         source["size"] = 4
     if case == "no_quickxor":

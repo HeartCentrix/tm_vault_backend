@@ -66,15 +66,21 @@ def file_receipt_matches(*, source: dict, current: dict, drive_id: str,
         parent_drive = (item.get("parentReference") or {}).get("driveId")
         if parent_drive and parent_drive != drive_id:
             return False
-    # eTag includes metadata changes; cTag/hashes require matching metadata too.
+    saved_hashes = (source.get("file") or {}).get("hashes") or {}
+    current_hashes = (current.get("file") or {}).get("hashes") or {}
+    # The cTag is the content version: a rename, move or Microsoft's own eTag bump keeps it, an
+    # edit changes it (live probe 2026-12-10). Callers take name/path/raw from the current listing.
+    if source.get("cTag") and current.get("cTag"):
+        return source["cTag"] == current["cTag"] and not any(
+            saved_hashes.get(key) and current_hashes.get(key) and saved_hashes[key] != current_hashes[key]
+            for key in ("sha256Hash", "sha1Hash", "quickXorHash"))
+    # Without both cTags the eTag decides; it also moves on metadata changes.
     if source.get("eTag") or current.get("eTag"):
         return bool(source.get("eTag") and source.get("eTag") == current.get("eTag"))
     if source.get("name") != current.get("name") or source.get("parentReference") != current.get("parentReference"):
         return False
     if source.get("cTag") or current.get("cTag"):
         return bool(source.get("cTag") and source.get("cTag") == current.get("cTag"))
-    saved_hashes = (source.get("file") or {}).get("hashes") or {}
-    current_hashes = (current.get("file") or {}).get("hashes") or {}
     for key in ("sha256Hash", "sha1Hash", "quickXorHash"):
         if saved_hashes.get(key) or current_hashes.get(key):
             return bool(saved_hashes.get(key) and saved_hashes.get(key) == current_hashes.get(key))

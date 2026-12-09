@@ -95,6 +95,57 @@ async def test_full_backup_does_not_download_an_unchanged_file_again(store, bw, 
     assert streamed == ["file-1"]
 
 
+async def _full_after_prior_backup(store, bw, monkeypatch, **current_changes):
+    """A prior backup stored file-1 as old.txt in /Old; a FULL backup now lists it with `current_changes`."""
+    from sqlalchemy import select
+    donor = {**file_item(), "name": "old.txt", "eTag": '"{A},2"', "cTag": '"c:{A},1"',
+             "parentReference": {"driveId": "drive-A", "path": "/drives/drive-A/root:/Old"},
+             "file": {"hashes": {"quickXorHash": "QX1="}}}
+    previous = await store.new_scope()
+    async with store.factory.begin() as session:
+        session.add(models.SnapshotItem(snapshot_id=previous.snapshot_id, tenant_id=store.tenant,
+            backend_id=store.backend, external_id="file-1", item_type="ONEDRIVE_FILE", name="old.txt",
+            content_size=1024, content_checksum="sha-previous", blob_path="previous/file-1",
+            extra_data={"raw": donor, "onedrive_download_source": donor}))
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == previous.snapshot_id)
+                              .values(status=models.SnapshotStatus.COMPLETED))
+    env = await setup_worker(store, bw, monkeypatch, [{**donor, **current_changes}])
+    streamed = []
+
+    async def stream(**kwargs):
+        streamed.append(kwargs.get("file_name"))
+        return {"success": True, "content_sha256": "sha-new"}
+    env.worker._stream_graph_to_backend = stream
+    await env.run()      # returns (downloaded, bytes): a reused file counts in neither
+    async with store.factory() as session:
+        row = await session.scalar(select(models.SnapshotItem).where(
+            models.SnapshotItem.snapshot_id == env.scope.snapshot_id))
+    return streamed, row
+
+
+async def test_metadata_only_etag_bump_reuses_the_stored_copy(store, bw, monkeypatch):
+    """Real tenant 2026-12-10: Microsoft bumped eTags ,2 -> ,3 on unedited files (same cTag, size, hash)."""
+    streamed, row = await _full_after_prior_backup(store, bw, monkeypatch, eTag='"{A},3"')
+    assert streamed == [] and (row.blob_path, row.content_checksum) == ("previous/file-1", "sha-previous")
+    assert row.extra_data["onedrive_download_source"]["eTag"] == '"{A},3"'     # resume receipt: current version
+    assert row.extra_data["raw"]["eTag"] == '"{A},3"'
+
+
+async def test_renamed_and_moved_file_reuses_bytes_under_its_new_name_and_path(store, bw, monkeypatch):
+    new_parent = {"driveId": "drive-A", "path": "/drives/drive-A/root:/New"}
+    streamed, row = await _full_after_prior_backup(store, bw, monkeypatch, eTag='"{A},4"', name="new.txt",
+                                                   parentReference=new_parent)
+    assert streamed == [] and row.blob_path == "previous/file-1"
+    assert row.name == "new.txt"
+    for meta in (row.extra_data["raw"], row.extra_data["onedrive_download_source"]):
+        assert (meta["name"], meta["parentReference"], meta["eTag"]) == ("new.txt", new_parent, '"{A},4"')
+
+
+async def test_content_change_downloads_again(store, bw, monkeypatch):
+    streamed, row = await _full_after_prior_backup(store, bw, monkeypatch, eTag='"{A},3"', cTag='"c:{A},2"')
+    assert streamed == ["old.txt"] and row.blob_path != "previous/file-1"
+
+
 async def test_sharepoint_library_row_is_matched_by_its_recorded_graph_hash(store):
     """SharePoint FILE rows keep Graph's hashes under structured.file_hash, not a top-level quickxor."""
     from shared.blob_dedup import find_unchanged_file_blob

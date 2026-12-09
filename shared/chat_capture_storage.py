@@ -120,7 +120,7 @@ async def backed_up_onedrive_version(*, scope, drive_item, session_factory):
     """(sha256, size) of this attachment's driveItem version as the OneDrive backup stored it,
     or None (then download as before). The version must be the one the backup worker proved
     before and after streaming (onedrive_download_source, file_receipt_matches: same id,
-    drive, size, eTag, else cTag) and the quickXorHash must be present and equal on both.
+    drive, size, cTag, else eTag) and the quickXorHash must be present and equal on both.
     Only the drive's newest row-owning restore points are checked; any error is a miss."""
     from shared.backup_checkpoint import file_receipt_matches
     drive_id = (drive_item.get("parentReference") or {}).get("driveId")

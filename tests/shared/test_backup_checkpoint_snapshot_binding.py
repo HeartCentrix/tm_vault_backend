@@ -71,13 +71,24 @@ def test_version_matching_requires_a_durable_blob_and_current_source():
     assert not file_receipt_matches(**{**values, "source": {"id": "f", "size": 10}})
 
 
-def test_content_only_version_needs_matching_metadata_too():
+def test_stored_bytes_are_reused_when_only_metadata_changed():
+    """Real tenant 2026-12-10: Microsoft bumped eTags (,2 -> ,3) on unedited files; a rename or move does
+    too (live probe). The cTag, size and hashes prove the same content, so the stored bytes still serve;
+    the new row's name/path/raw come from the current listing, never from this receipt."""
     from shared.backup_checkpoint import file_receipt_matches
-    source = {"id": "f", "name": "original", "size": 10, "cTag": "content-v1"}
-    values = dict(source=source, current=source, drive_id="d", blob_path="saved/blob", content_size=10)
-    assert file_receipt_matches(**values)
-    assert not file_receipt_matches(**{**values, "current": {**source, "name": "renamed"}})
-    assert not file_receipt_matches(**{**values, "current": {**source, "cTag": "content-v2"}})
+    source = {"id": "f", "name": "original", "size": 10, "eTag": '"{A},2"', "cTag": '"c:{A},1"',
+              "parentReference": {"driveId": "d", "path": "/drive/root:/Old"},
+              "file": {"hashes": {"quickXorHash": "qx1"}}}
+    values = dict(source=source, drive_id="d", blob_path="saved/blob", content_size=10)
+    assert file_receipt_matches(**values, current={**source, "eTag": '"{A},3"'})
+    assert file_receipt_matches(**values, current={**source, "eTag": '"{A},4"', "name": "renamed",
+        "parentReference": {"driveId": "d", "path": "/drive/root:/New"}})
+    assert not file_receipt_matches(**values, current={**source, "cTag": '"c:{A},2"'})
+    assert not file_receipt_matches(**values, current={**source, "file": {"hashes": {"quickXorHash": "qx2"}}})
+    assert not file_receipt_matches(**values, current={**source, "size": 11})
+    assert not file_receipt_matches(**values, current={**source, "parentReference": {"driveId": "other"}})
+    no_ctag = {k: v for k, v in source.items() if k != "cTag"}
+    assert not file_receipt_matches(**{**values, "source": no_ctag}, current={**source, "eTag": '"{A},3"'})
 
 
 def test_unknown_versions_never_skip_and_hash_fallback_is_content_bound():
