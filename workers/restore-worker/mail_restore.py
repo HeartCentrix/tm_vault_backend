@@ -33,7 +33,7 @@ from shared.models import Resource, SnapshotItem
 from shared._graph_retry import _is_retryable, _retry_after_seconds  # noqa: F401  (re-exported so mail tests work unchanged)
 from shared.provider_read import ProviderReadBudget, ProviderReadError
 from shared.restore_passes import (ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed,
-                                   write_may_have_run)
+                                   retry_throttled, write_may_have_run)
 
 
 def _utc(iso: Optional[str]) -> datetime:
@@ -97,7 +97,8 @@ class MailRestoreEngine:
     ):
         self.graph = graph_client
         self.target = target_resource
-        self._ours: Set[str] = set()   # message ids this job created: never taken for an unconfirmed create
+        self._ours: Set[str] = set()
+        self._folder_error: Dict[str, str] = {}   # message external_id -> why its folder could not be resolved   # message ids this job created: never taken for an unconfirmed create
         # Real Graph user id for Microsoft Graph URL construction. Tier 1
         # mailbox rows (MAILBOX/SHARED_MAILBOX/ROOM_MAILBOX) store the
         # Graph user id directly in `external_id`. Tier 2 USER_MAIL rows
@@ -184,9 +185,15 @@ class MailRestoreEngine:
             if (tier, target_path) in resolved:
                 out[(tier, source_path)] = resolved[(tier, target_path)]
                 continue
-            fid = await self.graph.ensure_mail_folder_path(
-                self.graph_user_id, tier, target_path,
-            )
+            try:   # every message of this folder needs it: wait out throttling instead of failing them all
+                fid = await retry_throttled(lambda: self.graph.ensure_mail_folder_path(
+                    self.graph_user_id, tier, target_path))
+            except Exception as e:
+                fid = None
+                for m in plan.messages.get((tier, source_path), []):
+                    self._folder_error[m.external_id] = f"folder_unavailable: {type(e).__name__}: {e}"[:300]
+                print(f"[{self.worker_id}] [MAIL-RESTORE] target folder {target_path!r} unavailable: "
+                      f"{type(e).__name__}: {e}", flush=True)
             resolved[(tier, target_path)] = fid
             out[(tier, source_path)] = fid
         return out
@@ -323,7 +330,7 @@ class MailRestoreEngine:
                 item_id=str(msg_item.id),
                 external_id=msg_item.external_id,
                 outcome="failed",
-                reason="target_archive_not_provisioned",
+                reason=self._folder_error.get(msg_item.external_id, "target_archive_not_provisioned"),
             )
 
         if self.mode == MODE_SEPARATE and imid and imid in sieve.get(folder_id, {}):

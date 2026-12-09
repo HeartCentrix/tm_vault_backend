@@ -549,3 +549,59 @@ def test_worker_reports_item_progress_while_the_handler_runs():
     assert "_job_progress_writer(job_id)" in block and ".cancel()" in src[call:call + 400]
     w = src[src.index("def _job_progress_writer"):][:900]
     assert "progress_pct or 0) < pct" in w and "items_processed" in w
+
+
+# ── Real tenant 2026-12-09 (2,560-message shared restore under sustained throttling): the target folder
+#    lookup got a 429, ensure_mail_folder_path swallowed it as "no folder", and 2,240 messages failed as
+#    target_archive_not_provisioned. A throttled folder step must wait and retry like any write. ──
+
+def test_mail_folder_step_waits_out_throttling_and_restores_every_message(monkeypatch, no_waits):
+    items = _mail_items(monkeypatch, n=3)
+    calls = []
+
+    async def ensure(user, tier, path):
+        calls.append(path)
+        if len(calls) <= 2:
+            raise _http(429, retry_after="7")
+        return "folder-1"
+    create = _Fails([], "new-id")
+    graph = _mail_graph(create)
+    graph.ensure_mail_folder_path = ensure
+    engine = mail_restore.MailRestoreEngine(graph, SimpleNamespace(external_id="u", tenant_id="t"),
+                                            mail_restore.MODE_SEPARATE)
+    summary = asyncio.run(engine.run(items))
+    assert (summary["created"], summary["failed"]) == (3, 0), summary["items"]
+    assert len(calls) == 3 and 7.0 in no_waits          # waited Microsoft's Retry-After, then retried
+
+
+def test_mail_folder_step_gives_up_with_an_honest_reason(monkeypatch, no_waits):
+    monkeypatch.setenv("RESTORE_THROTTLE_PASSES", "2")
+    items = _mail_items(monkeypatch, n=2)
+
+    async def ensure(user, tier, path):
+        raise _http(429)
+    graph = _mail_graph(_Fails([], "new-id"))
+    graph.ensure_mail_folder_path = ensure
+    engine = mail_restore.MailRestoreEngine(graph, SimpleNamespace(external_id="u", tenant_id="t"),
+                                            mail_restore.MODE_SEPARATE)
+    summary = asyncio.run(engine.run(items))
+    assert (summary["created"], summary["failed"]) == (0, 2)
+    assert all(i["reason"].startswith("folder_unavailable") for i in summary["items"]), summary["items"]
+
+
+def test_ensure_mail_folder_path_raises_a_throttle_instead_of_returning_none():
+    """Only a 404 on the tier root means "not provisioned"; a 429 / 5xx must reach the caller."""
+    from shared.graph_client import GraphClient
+    gc = GraphClient.__new__(GraphClient)
+    gc._mail_folder_path_cache = {}
+
+    async def _get(url, *a, **k):
+        raise _http(429)
+    gc._get = _get
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(gc.ensure_mail_folder_path("u", "primary", "/A/B"))
+
+    async def _get404(url, *a, **k):
+        raise _http(404)
+    gc._get = _get404
+    assert asyncio.run(gc.ensure_mail_folder_path("u", "archive", "")) is None

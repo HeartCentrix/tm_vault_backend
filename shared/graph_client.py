@@ -265,6 +265,14 @@ _MIME_BULK_ATTEMPTS = 2
 ATTACHMENT_METADATA_SELECT = "id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId"
 
 
+
+def _http_status(exc: BaseException):
+    """HTTP status carried by a Graph error (httpx.HTTPStatusError or ProviderReadError), else None."""
+    code = getattr(exc, "status_code", None)
+    if code is None:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+    return code if isinstance(code, int) else None
+
 class GraphClient:
     """Client for Microsoft Graph API calls with multi-app support"""
 
@@ -6721,8 +6729,10 @@ class GraphClient:
             try:
                 resp = await self._get(f"{self.GRAPH_URL}/users/{user_id}/{root_segment}")
                 root_id = resp.get("id") if isinstance(resp, dict) else None
-            except Exception:
-                return None
+            except Exception as e:
+                if _http_status(e) == 404:   # the tier is not provisioned; a throttle / 5xx reaches the caller
+                    return None
+                raise
             self._mail_folder_path_cache[cache_key] = root_id
             return root_id
 
@@ -6759,8 +6769,10 @@ class GraphClient:
             list_url = f"{lookup_url}?$filter=displayName eq '{safe_name}'&$top=1"
             try:
                 resp = await self._get(list_url)
-            except Exception:
-                return None
+            except Exception as e:
+                if _http_status(e) == 404:   # parent / tier gone; a throttle / 5xx reaches the caller
+                    return None
+                raise
             values = resp.get("value", []) if isinstance(resp, dict) else []
             if values:
                 parent_id = values[0].get("id")

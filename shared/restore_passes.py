@@ -235,6 +235,27 @@ class ThrottlePasses:
                     item_done()
 
 
+async def retry_throttled(call: Callable[[], Awaitable[Any]]):
+    """Await ``call()``; while Microsoft throttles it (429 / limiter hold) or answers 5xx / drops it, wait its
+    Retry-After (RESTORE_THROTTLE_WAIT_S if none, at most RESTORE_THROTTLE_MAX_WAIT_S) and call again, up to
+    RESTORE_THROTTLE_PASSES calls; then raise the last error. For steps that are safe to repeat (look up
+    before create), e.g. resolving a restore's target folder — the step every item of that folder needs."""
+    passes = max(1, int(os.getenv("RESTORE_THROTTLE_PASSES", "5")))
+    for attempt in range(passes):
+        try:
+            return await call()
+        except Exception as exc:
+            if attempt == passes - 1 or not (is_throttle_failure(exc) or write_may_have_run(exc)
+                                             or is_retryable_read_failure(exc)):
+                raise
+            wait = min(_retry_after(exc) or float(os.getenv("RESTORE_THROTTLE_WAIT_S", "60")),
+                       float(os.getenv("RESTORE_THROTTLE_MAX_WAIT_S", "900")))
+            print(f"[restore] job={current_job_id()} throttled ({type(exc).__name__}); retrying in {wait:.0f}s "
+                  f"({attempt + 1}/{passes - 1})", flush=True)
+            if await _cancelled_while_waiting(wait, _JOB.get()[1]):
+                raise
+
+
 async def _cancelled_while_waiting(seconds: float, cancelled) -> bool:
     while True:
         if cancelled is not None and await cancelled():
