@@ -68,6 +68,20 @@ def test_a_refused_filter_falls_back_to_the_saved_token():
     assert calls[1] == ("old-dl", None)
 
 
+def _key(row):
+    return row.snapshot_id, row.external_id, row.item_type
+
+
+def _fake_insert(rows):
+    """_insert_snapshot_items without Postgres: ON CONFLICT DO NOTHING on the unique key."""
+    async def insert(session, new):
+        for row in map(lambda r: SimpleNamespace(**r), new):
+            if _key(row) not in {_key(r) for r in rows}:
+                rows.append(row)
+        return len(new)
+    return insert
+
+
 class _Sess:
     def __init__(self, stored, rows):
         self.stored, self.rows = stored, rows
@@ -79,6 +93,10 @@ class _Sess:
         return False
 
     def add_all(self, rows):
+        # Models uq_snapshot_items_snap_ext_type: a plain INSERT of a stored row fails.
+        if {_key(r) for r in rows} & {_key(r) for r in self.rows}:
+            from sqlalchemy.exc import IntegrityError
+            raise IntegrityError("INSERT", None, Exception("uq_snapshot_items_snap_ext_type"))
         self.rows.extend(rows)
 
     async def commit(self):
@@ -110,6 +128,7 @@ def test_drain_rereads_replies_of_changed_chains_only_and_advances_the_watermark
         return {"success": True}
 
     monkeypatch.setattr(_bw, "async_session_factory", lambda: _Sess(stored, rows))
+    monkeypatch.setattr(_bw, "_insert_snapshot_items", _fake_insert(rows))
     monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
     monkeypatch.setattr(_bw.azure_storage_manager, "get_shard_for_resource", lambda *a: None)
     monkeypatch.setattr(_bw.azure_storage_manager, "get_container_name", lambda *a: "c")
@@ -141,6 +160,7 @@ def _env(monkeypatch, stored, rows, fail_upload=lambda path: False):
     async def upload(container, path, body, shard, *a, **k):
         return {"success": not fail_upload(path)}
     monkeypatch.setattr(_bw, "async_session_factory", lambda: _Sess(stored, rows))
+    monkeypatch.setattr(_bw, "_insert_snapshot_items", _fake_insert(rows))
     monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
     monkeypatch.setattr(_bw.azure_storage_manager, "get_shard_for_resource", lambda *a: None)
     monkeypatch.setattr(_bw.azure_storage_manager, "get_container_name", lambda *a: "c")
@@ -220,6 +240,79 @@ def test_requested_full_lists_old_roots_and_keeps_the_previous_cursor_for_an_inc
     assert stored.extra_data["channel_modified_since"]["a"] != old_since
     assert all(stored.extra_data["channel_modified_since"][ch] == old_since for ch in ("b", "other"))
     assert stored.extra_data["channel_reply_retry"] == {"b": {"b-old-root": 1}}
+
+
+def test_a_resumed_full_turn_skips_channels_it_stored_and_settles_complete(monkeypatch):
+    """Real tenant (snapshot 4069bf13): a FULL run stored General, then TMV Big Thread hit provider_throttle.
+    Every resumed turn of the same snapshot re-listed General and re-inserted its rows (UniqueViolation
+    uq_snapshot_items_snap_ext_type), so General was named failed and the snapshot settled PARTIAL though
+    its data was complete. A resumed turn now reads a stored channel from its new watermark only, and a
+    row it already stored is skipped, not a failure."""
+    from shared.provider_runtime import ProviderTurnDeferred
+
+    stored, rows, calls, stamped = SimpleNamespace(extra_data={}), [], [], []
+    _env(monkeypatch, stored, rows)
+    throttled = [True]
+
+    class Graph:
+        async def get_teams_channels(self, team_id):
+            return {"value": [{"id": "a", "displayName": "General"}, {"id": "b", "displayName": "Big Thread"}]}
+
+        async def list_channel_messages(self, team_id, ch_id):
+            calls.append(("full", ch_id))
+            if ch_id == "b" and throttled[0]:
+                raise ProviderTurnDeferred(SimpleNamespace(next_eligible_at=None))
+            return {"value": [{"id": f"{ch_id}-root"}]}
+
+        async def get_channel_messages(self, team_id, ch_id, delta_token=None, modified_since=None):
+            calls.append(("since", ch_id))
+            return {"value": [{"id": f"{ch_id}-root"}]}  # still inside the watermark slack
+
+        async def batch(self, requests):
+            return {r.id: SimpleNamespace(status=200, body={"value": []}) for r in requests}
+
+    async def stamp(snapshot, channels):
+        stamped.extend(channels)
+
+    worker = SimpleNamespace(worker_id="w", _stamp_channels_failed=stamp)
+    resource = SimpleNamespace(id=uuid.uuid4(), display_name="Team", external_id="team",
+                               type=SimpleNamespace(value="TEAMS_CHANNEL"), extra_data={})
+    snapshot = SimpleNamespace(id=uuid.uuid4(), backend_id=None,
+                               started_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1))
+
+    def turn():
+        asyncio.run(_bw.BackupWorker._backup_teams_resource(
+            worker, resource, SimpleNamespace(id=uuid.uuid4()), snapshot, Graph(), uuid.uuid4(),
+            message={"type": "FULL", "partitionFilter": {"channelIds": ["a", "b"]}}))
+
+    with pytest.raises(ProviderTurnDeferred):
+        turn()
+    resource.extra_data, throttled[0] = stored.extra_data, False
+    calls.clear()
+    turn()
+    assert sorted(calls) == [("full", "b"), ("since", "a")]
+    assert stamped == []
+    assert sorted(r.external_id for r in rows) == ["a-root", "b-root"]
+
+
+def test_a_resumed_group_turn_keeps_its_channel_rows(monkeypatch):
+    """The M365_GROUP path writes a TEAMS_CHANNEL_INFO row per channel up front; a resumed turn of the
+    same snapshot wrote them again and the UniqueViolation dropped the group's whole channel backup."""
+    stored, rows = SimpleNamespace(extra_data={}), []
+    _env(monkeypatch, stored, rows)
+
+    class Graph(_FailingGraph):
+        async def get_teams_channels(self, team_id):
+            return {"value": [{"id": "c", "displayName": "General"}]}
+
+    worker = SimpleNamespace(worker_id="w", _stamp_channels_failed=None)
+    snapshot = SimpleNamespace(id=uuid.uuid4(), backend_id=None, extra_data={})
+    for _ in range(2):
+        asyncio.run(_bw.BackupWorker._backup_team_channels(
+            worker, SimpleNamespace(id=uuid.uuid4(), display_name="G", extra_data=dict(stored.extra_data)),
+            SimpleNamespace(id=uuid.uuid4()), snapshot, Graph(), "team"))
+    assert sorted((r.external_id, r.item_type) for r in rows) == [
+        ("c", "TEAMS_CHANNEL_INFO"), ("c-1", "TEAMS_MESSAGE"), ("c-2", "TEAMS_MESSAGE")]
 
 
 async def test_full_channel_partition_keeps_the_requested_mode_after_claim(monkeypatch):

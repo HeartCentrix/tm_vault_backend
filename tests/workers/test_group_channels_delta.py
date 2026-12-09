@@ -56,6 +56,9 @@ def test_group_channels_resume_and_save_per_channel_delta_tokens(monkeypatch, fo
         def add_all(self, rows):
             pass
 
+        async def execute(self, stmt):
+            pass
+
         async def commit(self):
             pass
 

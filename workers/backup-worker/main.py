@@ -5165,6 +5165,13 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
     extra = resource.extra_data or {}
     saved_tokens = {} if force_full else (extra.get("channel_delta_tokens") or {})
     saved_since = {} if force_full else (extra.get("channel_modified_since") or {})
+    started = getattr(snapshot, "started_at", None)
+    if force_full and started:
+        # A resumed turn of this snapshot (provider throttle) keeps the watermarks its earlier
+        # turns wrote: those channels are already stored, so they are read from there, not re-listed.
+        floor = _channel_since((started if started.tzinfo else started.replace(tzinfo=timezone.utc))
+                               - _CHANNEL_SINCE_SLACK)
+        saved_since = {k: v for k, v in (extra.get("channel_modified_since") or {}).items() if v >= floor}
     saved_retry = extra.get("channel_reply_retry", {}) or {}
     listed = extra.get("channel_history_listed") or {}
     last_backup = getattr(resource, "last_backup_at", None)
@@ -5297,9 +5304,10 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
                     content_checksum=mhash,
                 ))
         if db_items:
+            from shared.snapshot_item_writes import snapshot_item_rows
             async with async_session_factory() as sess:
-                sess.add_all(db_items)
-                await sess.commit()
+                # A resumed turn re-reads rows inside the watermark slack: already stored, not a failure.
+                await _bulk_upsert_snapshot_items(sess, snapshot_item_rows(db_items))
         if len(db_items) - n_hosted < len(item_metas):
             raise RuntimeError(f"{len(item_metas) + n_hosted - len(db_items)} of {len(item_metas)} message(s) not stored")
         # A forced baseline replaces its old cursors only after all reply chains are read.
@@ -27305,9 +27313,9 @@ class BackupWorker:
                 extra_data={"raw": ch, "channelId": ch_id, "channelName": ch_name},
             ))
         if channel_info_rows:
+            from shared.snapshot_item_writes import snapshot_item_rows
             async with async_session_factory() as sess:
-                sess.add_all(channel_info_rows)
-                await sess.commit()
+                await _bulk_upsert_snapshot_items(sess, snapshot_item_rows(channel_info_rows))
             total_items += len(channel_info_rows)
 
         ch_items, ch_bytes, ch_failed = await drain_team_channels(
