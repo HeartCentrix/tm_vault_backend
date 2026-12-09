@@ -7,6 +7,7 @@ Handles different restore types:
 """
 import asyncio
 import json
+import os
 import re
 import uuid
 import zipfile
@@ -289,17 +290,20 @@ def restore_queue_plan(settings) -> list:
     restore-worker-heavy — with no consumer those jobs hang silently. The
     regular worker therefore consumes the heavy queue too, unless
     RESTORE_HEAVY_CONSUME_ENABLED is off (the switch for a future dedicated
-    heavy pool). NOTE: the prefetch values are historical decoration —
-    channel QoS is set globally in MessageBus.connect; the real bound on
-    concurrent heavy work is the export semaphore.
+    heavy pool). The prefetch is each queue's concurrent-job cap:
+    consume_queue sets it as the per-queue channel QoS and runs up to that
+    many jobs at once (RESTORE_{URGENT,NORMAL,LOW,HEAVY}_PREFETCH).
     """
+    def _n(name, default):
+        return max(1, int(os.getenv(name, default)))
+
     queues = [
-        ("restore.urgent", 10),
-        (settings.RESTORE_WORKER_QUEUE, 30),
-        ("restore.low", 50),
+        ("restore.urgent", _n("RESTORE_URGENT_PREFETCH", "4")),
+        (settings.RESTORE_WORKER_QUEUE, _n("RESTORE_NORMAL_PREFETCH", "4")),
+        ("restore.low", _n("RESTORE_LOW_PREFETCH", "2")),
     ]
     if getattr(settings, "RESTORE_HEAVY_CONSUME_ENABLED", True):
-        queues.append((settings.HEAVY_EXPORT_QUEUE, 1))
+        queues.append((settings.HEAVY_EXPORT_QUEUE, _n("RESTORE_HEAVY_PREFETCH", "1")))
     # Order-preserving dedup: RESTORE_WORKER_QUEUE may name any of the
     # fixed queues (a dedicated heavy worker sets it to the heavy queue) —
     # two iterators on one queue just split messages confusingly.
@@ -1271,10 +1275,14 @@ class RestoreWorker:
         can silently fail to register a consumer under aio-pika's RobustQueue,
         leaving messages stuck in the `unacknowledged` state indefinitely.
         """
-        if not message_bus.channel:
+        if not message_bus.connection or message_bus.connection.is_closed:
             return
 
-        queue = await message_bus.channel.get_queue(queue_name)
+        # Own channel per queue so set_qos scopes to this consumer (the shared
+        # publish channel is prefetch 50, which let one worker hoard jobs).
+        channel = await message_bus.connection.channel()
+        await channel.set_qos(prefetch_count=prefetch_count)
+        queue = await channel.get_queue(queue_name)
         print(f"[{self.worker_id}] Subscribed to queue '{queue_name}' (prefetch={prefetch_count})", flush=True)
 
         # Graph-rate-limit priority: restore.urgent → URGENT (2), which
@@ -1286,9 +1294,15 @@ class RestoreWorker:
         from shared.graph_priority import priority_for_queue
         queue_priority = priority_for_queue(queue_name)
 
-        async with queue.iterator() as queue_iter:
-            async for message in queue_iter:
-                print(f"[{self.worker_id}] Received message on '{queue_name}' (delivery_tag={message.delivery_tag})", flush=True)
+        # Each delivery runs in its own task so a small restore/download is
+        # not stuck behind a long one; the semaphore (== prefetch) means we
+        # only take a message we can start. Errors are logged and the message
+        # is still acked, as before.
+        handler_sem = asyncio.Semaphore(max(1, prefetch_count))
+        in_flight: "set[asyncio.Task]" = set()
+
+        async def _handle_one(message) -> None:
+            try:
                 async with message.process():
                     try:
                         body = json.loads(message.body.decode())
@@ -1298,6 +1312,26 @@ class RestoreWorker:
                         print(f"[{self.worker_id}] Error processing restore message: {e}", flush=True)
                         import traceback
                         traceback.print_exc()
+            finally:
+                handler_sem.release()
+
+        try:
+            async with queue.iterator() as queue_iter:
+                async for message in queue_iter:
+                    print(f"[{self.worker_id}] Received message on '{queue_name}' (delivery_tag={message.delivery_tag})", flush=True)
+                    await handler_sem.acquire()
+                    task = asyncio.create_task(_handle_one(message))
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
+        finally:
+            # Let in-flight jobs ack before the channel closes.
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+            try:
+                if not channel.is_closed:
+                    await channel.close()
+            except Exception:
+                pass
 
     async def process_restore_message(self, message: Dict[str, Any]):
         """Process a single restore job message"""
@@ -3622,6 +3656,9 @@ class RestoreWorker:
         else:
             covered_occurrences, ics_exclusions = set(), {}
 
+        # Per-job CSV accumulators (not on self: exports run concurrently).
+        calendar_csv_rows: list = []
+        contacts_csv_rows: list = []
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             for item in items:
                 item_done()   # job progress
@@ -3688,9 +3725,7 @@ class RestoreWorker:
                                 _event_to_ics(raw_data, excluded_starts=ics_exclusions.get(item.id, ())),
                             )
                         elif fmt == "CSV":
-                            if not hasattr(self, "_calendar_csv_rows"):
-                                self._calendar_csv_rows = []
-                            self._calendar_csv_rows.append(_event_to_csv_row(raw_data))
+                            calendar_csv_rows.append(_event_to_csv_row(raw_data))
                         else:
                             zip_file.writestr(
                                 f"calendar/{_safe_name(item.external_id)}.json",
@@ -3705,9 +3740,7 @@ class RestoreWorker:
                         if contact_folder_filter and folder not in contact_folder_filter:
                             continue
                         if fmt == "CSV":
-                            if not hasattr(self, "_contacts_csv_rows"):
-                                self._contacts_csv_rows = []
-                            self._contacts_csv_rows.append(
+                            contacts_csv_rows.append(
                                 _contact_to_csv_row(raw_data, folder)
                             )
                         else:
@@ -3759,8 +3792,7 @@ class RestoreWorker:
                     failed_count += 1
 
             # Flush the accumulated CSV rows as a single calendar.csv.
-            csv_rows = getattr(self, "_calendar_csv_rows", None)
-            if csv_rows:
+            if calendar_csv_rows:
                 import io as _io
                 import csv as _csv
                 buf = _io.StringIO()
@@ -3774,13 +3806,11 @@ class RestoreWorker:
                     extrasaction="ignore",
                 ))
                 writer.writeheader()
-                for row in csv_rows:
+                for row in calendar_csv_rows:
                     writer.writerow(row)
                 zip_file.writestr("calendar/calendar.csv", buf.getvalue())
-                self._calendar_csv_rows = []
 
             # Flush accumulated contact rows as a single contacts.csv.
-            contacts_csv_rows = getattr(self, "_contacts_csv_rows", None)
             if contacts_csv_rows:
                 import io as _io2
                 import csv as _csv2
@@ -3798,7 +3828,6 @@ class RestoreWorker:
                 for row in contacts_csv_rows:
                     writer2.writerow(row)
                 zip_file.writestr("contacts/contacts.csv", buf2.getvalue())
-                self._contacts_csv_rows = []
 
         zip_buffer.seek(0)
         if _catalogue_read_lease is not None:

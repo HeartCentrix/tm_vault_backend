@@ -343,6 +343,7 @@ this release". You need to set only `PROVIDER_SCOPED_ADMISSION_ENABLED`. Watch t
 | `RESTORE_THROTTLE_WAIT_S` / `RESTORE_THROTTLE_MAX_WAIT_S` | `60` / `900` | Wait before the next restore pass, when Microsoft does not say how long; and the longest wait between passes. A cancelled job stops waiting within 15 seconds. |
 | `ARCHIVE_ENRICH_COOLDOWN_RESUMES` / `ARCHIVE_ENRICH_MAX_WAIT_S` | `20` / `900` | Archive preview and archive export conversion: when Microsoft asks to slow down, the work pauses and resumes where it stopped (never from the start), up to this many times, each wait at most 15 minutes. |
 | `MAIL_CREATE_UNCONFIRMED_RESENDS` / `ARCHIVE_IMPORT_UNCONFIRMED_RESENDS` | `2` / `2` | A mail or archive restore item whose create got a server error or timeout is looked up in the target folder first; only if it is not there is it sent again, up to this many times. Leave as is. |
+| `RESTORE_URGENT_PREFETCH` / `RESTORE_NORMAL_PREFETCH` / `RESTORE_LOW_PREFETCH` / `RESTORE_HEAVY_PREFETCH` | `4` / `4` / `2` / `1` | How many restores and downloads each restore-worker pod runs at once per queue (up to 11 in all), so a small job no longer waits behind a long one. Downloads are still limited by `MAX_CONCURRENT_EXPORTS_PER_WORKER`. Lower these if the restore-worker pod nears its memory limit. |
 
 **Do not** add an expiry (lifecycle) rule to a bucket that holds OneDrive backups: chat attachments
 now link to those files.
