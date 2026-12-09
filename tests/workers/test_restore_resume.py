@@ -657,3 +657,100 @@ def test_resumed_list_run_prefers_the_exact_item_over_one_missing_its_link():
     rows = [_link("https://a.example", "A"), _link("https://b.example", "B")]
     made = [{}, _link("https://a.example", "A")]      # B's REST update never landed
     assert _sp_rest_run(rows, made) == []
+
+
+# ── Planner / To Do (created again on a re-run: new plan / list, every task again) ──
+
+class _TaskGraph:
+    """GETs answered from ``reads`` (url suffix -> value list, '?' params ignored); POSTs recorded."""
+    GRAPH_URL = "https://graph.microsoft.com/v1.0"
+
+    def __init__(self, reads):
+        self.reads, self.gets, self.posts = reads, [], []
+
+    async def _get(self, url, params=None):
+        self.gets.append(url)
+        path = url[len(self.GRAPH_URL):]
+        return {"@odata.etag": "e", "value": self.reads[path]} if path in self.reads else {"@odata.etag": "e"}
+
+    async def _post(self, url, payload, headers=None):
+        self.posts.append((url[len(self.GRAPH_URL):], payload))
+        return {"id": f"new{len(self.posts)}"}
+
+    async def _patch(self, url, payload, headers=None):
+        return {}
+
+
+def _task_run(method, graph, items, since):
+    from datetime import datetime  # noqa: F401
+    main = _worker_module()
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id = "test"
+    restore_passes.bind_job(JOB, None, resumed=since)
+
+    async def client(tenant):
+        return graph
+    worker.get_graph_client = client
+    return asyncio.run(getattr(worker, method)(None, SimpleNamespace(external_id="g1"), items, None))
+
+
+def _row(item_type, ext, **md):
+    return SimpleNamespace(id=uuid.uuid4(), item_type=item_type, external_id=ext, name=None, blob_path=None,
+                           extra_data=md)
+
+
+def _planner_items():
+    return [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+            _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a"}),
+            _row("PLANNER_TASK", "t2", planId="p1", raw={"title": "a"}),
+            _row("PLANNER_TASK", "t3", planId="p1", raw={"title": "b"})]
+
+
+def test_resumed_planner_run_reuses_the_plan_it_made_and_creates_only_missing_tasks():
+    from datetime import datetime
+    graph = _TaskGraph({
+        "/groups/g1/planner/plans": [{"id": "P-old", "title": "Plan", "createdDateTime": "2026-12-09T09:00:00Z"},
+                                     {"id": "P-new", "title": "Plan", "createdDateTime": "2026-12-09T10:00:05Z"}],
+        "/planner/plans/P-new/tasks": [{"id": "T1", "title": "a", "createdDateTime": "2026-12-09T10:00:06Z"}]})
+    out = _task_run("_restore_planner_items", graph, _planner_items(), datetime(2026, 12, 9, 10, 0, 0))
+    assert graph.posts == [("/planner/tasks", {"planId": "P-new", "title": "a"}),
+                           ("/planner/tasks", {"planId": "P-new", "title": "b"})]
+    assert out["restored_count"] == 4 and out["failed_count"] == 0
+
+
+def test_normal_planner_run_never_lists_plans_or_tasks():
+    graph = _TaskGraph({})
+    _task_run("_restore_planner_items", graph, _planner_items(), False)
+    assert graph.gets == [] and [p for p, _ in graph.posts] == ["/planner/plans"] + ["/planner/tasks"] * 3
+
+
+def _todo_items():
+    return [_row("TODO_LIST", "l1", raw={"displayName": "Groceries"}),
+            _row("TODO_TASK", "t1", listId="l1", raw={"title": "milk"}),
+            _row("TODO_TASK", "t2", listId="l1", raw={"title": "eggs"}),
+            _row("TODO_TASK_CHECKLIST", "t1:c", listId="l1", taskId="t1",
+                 raw={"value": [{"id": "c1", "displayName": "2 litres"}, {"id": "c2", "displayName": "organic"}]})]
+
+
+def test_resumed_todo_run_reuses_the_list_it_made_and_creates_only_missing_tasks_and_checklist_items():
+    """The user still has the original "Groceries" (tasks older than the job): not ours. Ours holds only
+    tasks created since the job was queued. A To Do list has no createdDateTime, hence the tasks."""
+    from datetime import datetime
+    U = "/users/g1/todo/lists"
+    graph = _TaskGraph({
+        U: [{"id": "L-orig", "displayName": "Groceries", "wellknownListName": "none"},
+            {"id": "L-new", "displayName": "Groceries", "wellknownListName": "none"},
+            {"id": "L-def", "displayName": "Tasks", "wellknownListName": "defaultList"}],
+        f"{U}/L-orig/tasks": [{"id": "O1", "title": "milk", "createdDateTime": "2026-01-01T00:00:00Z"}],
+        f"{U}/L-new/tasks": [{"id": "T1", "title": "milk", "createdDateTime": "2026-12-09T10:00:05Z"}],
+        f"{U}/L-new/tasks/T1/checklistItems": [{"id": "x", "displayName": "2 litres"}]})
+    out = _task_run("_restore_todo_items", graph, _todo_items(), datetime(2026, 12, 9, 10, 0, 0))
+    assert graph.posts == [(f"{U}/L-new/tasks", {"title": "eggs"}),
+                           (f"{U}/L-new/tasks/T1/checklistItems", {"displayName": "organic"})]
+    assert out["failed_count"] == 0
+
+
+def test_normal_todo_run_never_lists_lists_or_tasks():
+    graph = _TaskGraph({})
+    _task_run("_restore_todo_items", graph, _todo_items(), False)
+    assert graph.gets == [] and len(graph.posts) == 1 + 2 + 2

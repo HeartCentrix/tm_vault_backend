@@ -1119,6 +1119,19 @@ def _utc_iso(iso: Optional[str]) -> datetime:
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
+def _made_since(rows, since) -> bool:
+    """Every row was created since the resumed job was queued (whole-second clock: 60 s slack)."""
+    return all(_utc_iso(r.get("createdDateTime")) >= since - timedelta(seconds=60) for r in rows)
+
+
+def _ids_by(rows, key) -> Dict[Any, List[str]]:
+    """key(row) -> ids of the rows: each id answers for one restored item (pop it)."""
+    out: Dict[Any, List[str]] = {}
+    for row in rows:
+        out.setdefault(key(row), []).append(row.get("id"))
+    return out
+
+
 async def _job_cancelled(job_id) -> bool:
     """Throttle passes stop once the user cancels the job (restore_passes.bind_job)."""
     try:
@@ -5123,6 +5136,10 @@ class RestoreWorker:
         returns 403 ErrorAccessDenied and this raises so the outer
         restore_in_place loop counts it as failed (correct accounting —
         contrast with the silent-skip bug we hit on calendar earlier).
+
+        Live 2026-12-10: Graph refuses app-only tokens here (403 "does not support the OAuth2 profile"),
+        so this creates nothing and a re-run after a worker restart duplicates nothing. If it ever runs
+        delegated, a re-run makes every thread again: match topic + lastDeliveredDateTime since the job.
         """
         meta = self._get_item_metadata(thread_item)
         raw = meta.get("raw") or {}
@@ -6104,7 +6121,11 @@ class RestoreWorker:
 
         ONENOTE_RESOURCE items (inline images/attachments) are not auto-restored because
         Graph returns new resource URLs that don't match the old src attributes in the
-        HTML — a proper fix requires upload-then-rewrite-src which we flag as manual."""
+        HTML — a proper fix requires upload-then-rewrite-src which we flag as manual.
+
+        Re-run after a worker restart: nothing to skip. The OneNote API refuses app-only tokens (401 since
+        2025-03-31, live 2026-12-10), so this restore creates nothing. If it ever runs delegated, a re-run
+        makes every page again: match pages by title + createdDateTime since the job then."""
         graph_client = await self.get_graph_client(tenant)
         user_id = target_resource.external_id
         restored, failed = 0, 0
@@ -6175,6 +6196,20 @@ class RestoreWorker:
             "restore_type": "ONENOTE",
         }
 
+    async def _resumed_listing(self, graph_client, path: str) -> List[Dict[str, Any]]:
+        """A resumed job's listing (all pages) of what its first run may have made; [] if Graph fails."""
+        rows, url = [], f"{graph_client.GRAPH_URL}{path}"
+        try:
+            while url:
+                page = await graph_client._get(url)
+                rows += page.get("value") or []
+                url = page.get("@odata.nextLink")
+            return rows
+        except Exception as exc:
+            print(f"[{self.worker_id}] resumed job: listing {path} failed ({type(exc).__name__}); "
+                  f"its items are created again", flush=True)
+            return []
+
     # ==================== Planner Restore ====================
 
     async def _restore_planner_items(
@@ -6196,6 +6231,15 @@ class RestoreWorker:
         manual_actions: List[str] = []
         plan_id_map: Dict[str, str] = {}   # old plan_id → new
         task_id_map: Dict[str, str] = {}   # old task_id → new
+        # Re-run after a worker restart: the first run's plans are the group's plans created since the job
+        # was queued, with the backed-up title; every task in them is the first run's (matched by title).
+        # Planner items take no marker.
+        since = resumed_since()
+        made_plans: Dict[Any, List[str]] = {}
+        made_tasks: Dict[str, Dict[Any, List[str]]] = {}
+        if since is not None:
+            plans = await self._resumed_listing(graph_client, f"/groups/{group_id}/planner/plans")
+            made_plans = _ids_by([p for p in plans if _made_since([p], since)], lambda p: p.get("title"))
 
         # Pass 1: plans
         for item in [i for i in items if i.item_type == "PLANNER_PLAN"]:
@@ -6204,6 +6248,12 @@ class RestoreWorker:
             title = raw.get("title") or item.name
             if not title:
                 failed += 1
+                continue
+            if made_plans.get(title):   # the first run's plan
+                plan_id_map[item.external_id] = pid = made_plans[title].pop(0)
+                made_tasks[pid] = _ids_by(await self._resumed_listing(graph_client, f"/planner/plans/{pid}/tasks"),
+                                          lambda t: t.get("title"))
+                restored += 1
                 continue
             try:
                 created = await graph_client._post(
@@ -6235,6 +6285,10 @@ class RestoreWorker:
             for key in ("bucketId", "dueDateTime", "priority", "percentComplete", "startDateTime"):
                 if raw.get(key) is not None:
                     payload[key] = raw[key]
+            if made_tasks.get(new_plan_id, {}).get(title):   # the first run made it; its details are set again
+                task_id_map[item.external_id] = made_tasks[new_plan_id][title].pop(0)
+                restored += 1
+                continue
             try:
                 created = await graph_client._post(
                     f"{graph_client.GRAPH_URL}/planner/tasks", payload,
@@ -6309,6 +6363,23 @@ class RestoreWorker:
         manual_actions: List[str] = []
         list_id_map: Dict[str, str] = {}
         task_id_map: Dict[str, str] = {}
+        # Re-run after a worker restart: a list the first run made has the backed-up name and only tasks
+        # created since the job was queued (a list has no createdDateTime; the user's own list of that name
+        # holds older tasks). Its tasks are matched by title, their checklist / links by name.
+        # ponytail: a list the first run left empty is made again (an empty duplicate), never a user's.
+        since = resumed_since()
+        made_lists: Dict[Any, List[str]] = {}
+        made_tasks: Dict[str, Dict[Any, List[str]]] = {}
+        made_task_ids: set = set()
+        if since is not None:
+            names = {(self._get_item_metadata(i).get("raw") or {}).get("displayName") or i.name
+                     for i in items if i.item_type == "TODO_LIST"}
+            for lst in await self._resumed_listing(graph_client, f"/users/{user_id}/todo/lists"):
+                if lst.get("displayName") in names and lst.get("wellknownListName") in (None, "none"):
+                    tasks = await self._resumed_listing(graph_client, f"/users/{user_id}/todo/lists/{lst['id']}/tasks")
+                    if tasks and _made_since(tasks, since):
+                        made_lists.setdefault(lst["displayName"], []).append(lst["id"])
+                        made_tasks[lst["id"]] = _ids_by(tasks, lambda t: t.get("title"))
 
         # Pass 1: lists
         for item in [i for i in items if i.item_type == "TODO_LIST"]:
@@ -6317,6 +6388,10 @@ class RestoreWorker:
             display_name = raw.get("displayName") or item.name
             if not display_name:
                 failed += 1
+                continue
+            if made_lists.get(display_name):   # the first run's list
+                list_id_map[item.external_id] = made_lists[display_name].pop(0)
+                restored += 1
                 continue
             try:
                 created = await graph_client._post(
@@ -6344,6 +6419,11 @@ class RestoreWorker:
             for key in ("body", "dueDateTime", "importance", "status", "categories", "reminderDateTime", "startDateTime"):
                 if raw.get(key) is not None:
                     payload[key] = raw[key]
+            if made_tasks.get(new_list_id, {}).get(title):   # the first run made it
+                task_id_map[item.external_id] = new_id = made_tasks[new_list_id][title].pop(0)
+                made_task_ids.add(new_id)
+                restored += 1
+                continue
             try:
                 created = await graph_client._post(
                     f"{graph_client.GRAPH_URL}/users/{user_id}/todo/lists/{new_list_id}/tasks",
@@ -6375,7 +6455,15 @@ class RestoreWorker:
                 failed += 1
                 continue
             values = (blob.get("value") if isinstance(blob, dict) else None) or []
+            entry_key = lambda e: (e.get("displayName"), e.get("webUrl"))   # noqa: E731
+            made = _ids_by(await self._resumed_listing(
+                graph_client, f"/users/{user_id}/todo/lists/{new_list_id}/tasks/{new_task_id}/{sub_path}"),
+                entry_key) if new_task_id in made_task_ids else {}
             for entry in values:
+                if made.get(entry_key(entry)):   # the first run made it
+                    made[entry_key(entry)].pop()
+                    restored += 1
+                    continue
                 # Strip fields Graph assigns (id, etag, timestamps) so POST accepts the body
                 clean = {k: v for k, v in entry.items() if not k.startswith(("@odata", "createdDateTime", "lastModifiedDateTime")) and k != "id"}
                 try:
