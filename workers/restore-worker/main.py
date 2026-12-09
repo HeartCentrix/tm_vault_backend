@@ -1081,6 +1081,23 @@ def _sp_row_sig(fields: Dict[str, Any], keys) -> frozenset:
     return frozenset((k, norm(v)) for k in keys for v in [value(k)] if v not in (None, "", []))
 
 
+_SP_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _sp_day_sig(sig: frozenset, date_keys) -> frozenset:
+    """``sig`` with each dateTime column reduced to its day: a date-only value as is, a full one rounded to
+    the nearest UTC midnight (a site's local midnight is within 12 h of it). Used only for a row that holds
+    a date-only value, which Graph hands back as local midnight in UTC."""
+    def day(v):
+        if isinstance(v, str) and _SP_DATE_ONLY.match(v):
+            return ("day", v)
+        try:
+            return ("day", (_utc_iso(v) + timedelta(hours=12)).date().isoformat())
+        except Exception:
+            return v
+    return frozenset((k, day(v) if k in date_keys else v) for k, v in sig)
+
+
 def _utc_iso(iso: Optional[str]) -> datetime:
     try:
         at = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
@@ -4798,13 +4815,13 @@ class RestoreWorker:
         """Resumed job: the list holds an item created since the job was queued with exactly the values
         this row POSTs (each such item answers for one row). A list item has no marker we may add without a
         column, so the match is on the plain columns Graph writes (and person / lookup ids on the same
-        site); a value that comes back different (e.g. a date-only text row) is posted again.
+        site); a date-only value is matched on its day (Graph lists it as local midnight in UTC).
         ponytail: lists the whole list once per job; two rows equal in those columns but differing in a
         REST-set one (link, taxonomy, people on another site) can stand in for each other."""
         since = resumed_since()
         if since is None:
             return False
-        keys = set()
+        keys, date_keys = set(), set()
         for c in column_defs:   # the columns _sp_list_item_(typed_)fields write
             n = c.get("name") or ""
             if (not n or c.get("readOnly") or c.get("hidden") or n.startswith(("_", "ContentType")) or "@" in n
@@ -4812,6 +4829,8 @@ class RestoreWorker:
                 continue
             if any(f in c for f in ("text", "choice", "number", "currency", "boolean", "dateTime")):
                 keys.add(n)
+                if "dateTime" in c:
+                    date_keys.add(n)
             elif same_site and ("personOrGroup" in c or "lookup" in c):
                 keys.add(n + "LookupId")
         cache = self.__dict__.setdefault("_sp_resumed_rows", {})
@@ -4823,14 +4842,18 @@ class RestoreWorker:
                 print(f"[{self.worker_id}] resumed job: listing {base} failed ({type(exc).__name__}); "
                       f"its rows are posted again", flush=True)
                 rows = []
-            cache[(current_job_id(), base)] = [Counter(
-                _sp_row_sig(r.get("fields") or {}, keys) for r in rows
-                if _utc_iso(r.get("createdDateTime")) >= since - timedelta(seconds=60)), 0, 0]   # whole-second clock
+            items = [_sp_row_sig(r.get("fields") or {}, keys) for r in rows
+                     if _utc_iso(r.get("createdDateTime")) >= since - timedelta(seconds=60)]   # whole-second clock
+            cache[(current_job_id(), base)] = [items, 0, 0]
         entry = cache[(current_job_id(), base)]
         sig = _sp_row_sig(fields, keys)
-        restored = entry[0][sig] > 0
+        hit = next((i for i, s in enumerate(entry[0]) if s == sig), None)
+        if hit is None and any(k in date_keys and isinstance(v, str) and _SP_DATE_ONLY.match(v) for k, v in sig):
+            day = _sp_day_sig(sig, date_keys)   # a date-only value: Graph lists it as local midnight in UTC
+            hit = next((i for i, s in enumerate(entry[0]) if _sp_day_sig(s, date_keys) == day), None)
+        restored = hit is not None
         if restored:
-            entry[0][sig] -= 1
+            entry[0].pop(hit)   # each list item answers for one row
         entry[1 if restored else 2] += 1
         return restored
 

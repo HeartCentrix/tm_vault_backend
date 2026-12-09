@@ -523,3 +523,51 @@ def test_resumed_list_run_matches_multi_person_rows_and_logs_the_split(capsys):
     asyncio.run(go())
     assert [p["Title"] for p in posts] == ["B"]
     assert "resumed job: 1 list rows already restored, 1 to create" in capsys.readouterr().out
+
+
+def _sp_due_run(rows_due, made_due):
+    """Resumed list restore with a dateTime column Due: rows carry rows_due, the list already holds items
+    (created since the job) with made_due as Graph returns them. -> titles POSTed."""
+    from datetime import datetime
+    main = _worker_module()
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id = "test"
+    restore_passes.bind_job(JOB, None, resumed=datetime(2026, 12, 9, 10, 0, 0))
+    posts = []
+    made = [{"id": f"x{i}", "createdDateTime": "2026-12-09T10:00:05Z", "fields": {"Title": "T", "Due": d}}
+            for i, d in enumerate(made_due)]
+
+    class Graph:
+        GRAPH_URL = "https://graph.microsoft.com/v1.0"
+
+        async def _get(self, url, params=None):
+            if url.endswith("/columns"):
+                return {"value": [{"name": "Title", "text": {}}, {"name": "Due", "dateTime": {}}]}
+            return {"value": made}
+
+        async def _post(self, url, payload, headers=None):
+            posts.append(payload["fields"].get("Due"))
+            return {"id": "new"}
+    rows = [SimpleNamespace(id=uuid.uuid4(), item_type="SHAREPOINT_LIST_ITEM", external_id=f"l1:{n}",
+                            extra_data={"list_id": "l1", "site_id": "s1", "columns": {"Title": "T", "Due": d},
+                                        "fields_raw": {"Title": "T", "Due": d}})
+            for n, d in enumerate(rows_due)]
+
+    async def go():
+        for r in rows:
+            await worker._restore_sharepoint_list_item(Graph(), SimpleNamespace(external_id="s1"), r)
+    asyncio.run(go())
+    return posts
+
+
+def test_resumed_list_run_matches_a_date_only_value_graph_returns_as_local_midnight():
+    """A date-only value ("2026-12-06", older text-only backups) comes back from Graph as the site's local
+    midnight in UTC ("2026-12-06T08:00:00Z" for a UTC-8 site): it is the same row, not posted again."""
+    assert _sp_due_run(["2026-12-06", "2026-12-07"], ["2026-12-06T08:00:00Z"]) == ["2026-12-07"]
+
+
+def test_resumed_list_run_never_swaps_rows_that_differ_only_in_time_of_day():
+    """Two rows equal except the time of a full dateTime: only the exact one counts as restored, whatever
+    the order (a swap would skip the missing row and post the present one twice)."""
+    for order in (["2026-12-06T09:00:00Z", "2026-12-06T15:00:00Z"], ["2026-12-06T15:00:00Z", "2026-12-06T09:00:00Z"]):
+        assert _sp_due_run(order, ["2026-12-06T15:00:00Z"]) == ["2026-12-06T09:00:00Z"]
