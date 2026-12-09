@@ -44,7 +44,7 @@ import httpx
 
 from shared.graph_batch import BatchClient, BatchRequest
 from shared.provider_read import ProviderReadError
-from shared.restore_passes import ThrottlePasses, item_done, item_failed, job_resumed, restore_key, with_restore_key
+from shared.restore_passes import ThrottlePasses, item_done, item_failed, job_resumed, restore_key, with_restore_key, retry_throttled
 
 MODE_SEPARATE = "SEPARATE_FOLDER"
 MODE_OVERWRITE = "OVERWRITE"
@@ -209,7 +209,7 @@ class ContactRestoreEngine:
             if self._folder_cache_loaded:
                 return
             try:
-                existing = await self.graph.list_contact_folders(self.user_id)
+                existing = await retry_throttled(lambda: self.graph.list_contact_folders(self.user_id))
             except Exception as e:
                 # Non-fatal: restore still works for the default folder.
                 print(
@@ -252,7 +252,8 @@ class ContactRestoreEngine:
             if parent_id and parent_id not in self._children_loaded:
                 self._children_loaded.add(parent_id)
                 try:
-                    for f in await self.graph.list_contact_folders(self.user_id, parent_folder_id=parent_id):
+                    for f in await retry_throttled(lambda: self.graph.list_contact_folders(
+                            self.user_id, parent_folder_id=parent_id)):
                         n = (f.get("displayName") or "").strip()
                         if n:
                             self._folder_cache.setdefault(f"{parent_path}/{n}", f.get("id"))
@@ -264,9 +265,9 @@ class ContactRestoreEngine:
             if fid is not None:
                 return fid
             try:
-                created = await (
+                created = await retry_throttled(lambda: (
                     self.graph.create_contact_folder(self.user_id, name, parent_folder_id=parent_id)
-                    if parent_id else self.graph.create_contact_folder(self.user_id, name))
+                    if parent_id else self.graph.create_contact_folder(self.user_id, name)))
                 fid = created.get("id")
                 self._folder_cache[path] = fid
                 return fid

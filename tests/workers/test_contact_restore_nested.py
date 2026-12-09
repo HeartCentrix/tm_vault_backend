@@ -82,3 +82,31 @@ def test_separate_folder_nests_sources_under_the_target(monkeypatch):
     assert g.path_of(dest["Bea"]) == "TMV-RC-Contacts-1/TMV-Vendors"
     assert g.path_of(dest["Cal"]) == "TMV-RC-Contacts-1/TMV-Vendors/TMV-Key-Accounts"
     assert len(g.creates) == 3
+
+
+def test_a_throttled_folder_listing_is_retried_not_taken_as_empty(monkeypatch):
+    """Real tenant 2026-12-09: list_contact_folders got a 429 and the engine assumed no folders, so it tried to
+    create one that existed (409) and the contacts fell back to the default Contacts folder. A throttled
+    listing must be waited out and retried: the existing folder is found, nothing is created."""
+    import httpx
+    from shared import restore_passes
+    waits = []
+
+    async def no_sleep(s):
+        waits.append(s)
+    monkeypatch.setattr(restore_passes.asyncio, "sleep", no_sleep)
+    graph = _Graph()
+    graph.folders["v"] = (None, "TMV-Vendors")
+    graph.folders["k"] = ("v", "TMV-Key-Accounts")
+    real, calls = graph.list_contact_folders, []
+
+    async def throttled_once(user_id, parent_folder_id=None):
+        calls.append(parent_folder_id)
+        if len(calls) == 1:
+            req = httpx.Request("GET", "https://graph.microsoft.com/v1.0/x")
+            raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(
+                429, headers={"Retry-After": "3"}, request=req))
+        return await real(user_id, parent_folder_id)
+    graph.list_contact_folders = throttled_once
+    _run(monkeypatch, graph, contact_restore.MODE_OVERWRITE)
+    assert graph.creates == [] and 3.0 in waits
