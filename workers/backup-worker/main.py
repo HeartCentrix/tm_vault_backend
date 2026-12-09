@@ -364,17 +364,28 @@ async def _mail_attachment_parents_done(snapshot_id) -> set:
         return {r for r in rows if r}
 
 
-async def _mail_attachments_to_heal(snapshot, resource_id, message, limit) -> list:
-    """Messages whose attachments a PARTIAL backup in this mailbox's history never captured."""
+async def _mail_attachments_to_heal(snapshot, resource_id, message, limit) -> Optional[list]:
+    """Messages whose attachments an earlier backup in this mailbox's history missed or failed to download.
+    None when the check itself failed: the caller settles PARTIAL (this run is not marked as checked)."""
     from shared.mail_snapshot_reuse import mail_attachments_to_heal
     try:
         async with async_session_factory() as session:
-            return await mail_attachments_to_heal(
+            rows = await mail_attachments_to_heal(
                 session, resource_id=resource_id, target_snapshot_id=snapshot.id, current_job_id=snapshot.job_id,
                 folder_ids=((message or {}).get("partitionFilter") or {}).get("folderIds"), limit=limit)
+            await session.commit()
+            return rows
     except Exception as exc:
         print(f"[USER_MAIL] attachment heal skipped for {resource_id}: {type(exc).__name__}: {exc}")
-        return []
+        return None
+
+
+async def _drop_unresolved_mail_attachments(snapshot_id, message_ids) -> int:
+    from shared.mail_snapshot_reuse import drop_unresolved_mail_attachments
+    async with async_session_factory() as session:
+        dropped = await drop_unresolved_mail_attachments(session, snapshot_id, message_ids)
+        await session.commit()
+        return dropped
 
 
 async def _mail_rows_stored(snapshot_id, ids) -> dict:
@@ -2066,7 +2077,8 @@ async def _fetch_prior_file_etag_map(
                 "         metadata->'structured'->>'source_etag', "
                 "         metadata->>'source_etag'"
                 "       ) AS file_etag, "
-                "       metadata->>'version_id' AS version_id "
+                "       metadata->>'version_id' AS version_id, "
+                "       metadata->>'versions_incomplete' AS versions_incomplete "
                 "  FROM snapshot_items "
                 " WHERE snapshot_id = :sid "
                 "   AND ( "
@@ -2078,14 +2090,28 @@ async def _fetch_prior_file_etag_map(
         )).all()
     prior_etag_by_file: Dict[str, str] = {}
     captured_versions_by_file: Dict[str, set] = {}
-    for ext_id, item_type, parent_ext, file_etag, version_id in rows:
+    # A file whose version capture Microsoft throttled in that run: neither its eTag shortcut nor its
+    # skip-set may stand, or the versions it missed stay missing. It is captured again in full.
+    incomplete = {r[0] for r in rows if r[1] == "FILE" and r[5] == "true"}
+    for ext_id, item_type, parent_ext, file_etag, version_id, _ in rows:
         if item_type == "FILE":
-            if file_etag:
+            if file_etag and ext_id not in incomplete:
                 prior_etag_by_file[ext_id] = file_etag
         elif item_type == "FILE_VERSION":
-            if parent_ext and version_id:
+            if parent_ext and version_id and parent_ext not in incomplete:
                 captured_versions_by_file.setdefault(parent_ext, set()).add(version_id)
     return prior_snap_id, prior_etag_by_file, captured_versions_by_file
+
+
+async def _mark_file_versions_incomplete(snapshot_id, file_id) -> None:
+    """The FILE row of ``file_id`` in ``snapshot_id``: its version history is incomplete (see above)."""
+    async with async_session_factory() as session:
+        await session.execute(text(
+            "UPDATE snapshot_items SET metadata = (COALESCE(metadata::jsonb, '{}'::jsonb) "
+            "|| '{\"versions_incomplete\": true}'::jsonb)::json "
+            "WHERE snapshot_id = :sid AND external_id = :fid AND item_type = 'FILE'"),
+            {"sid": str(snapshot_id), "fid": str(file_id)})
+        await session.commit()
 
 
 async def _carry_forward_prior_file_versions(
@@ -4102,9 +4128,13 @@ def _drop_unchanged_calendar_rows(rows, stored):
 
 
 async def _capture_calendar_cancellations(graph_client, user_id, rows):
-    """Attach cancellation IDs to series masters this backup is already writing."""
+    """Attach cancellation IDs to series masters this backup is already writing. Returns the calendar ids
+    of masters whose lookup Microsoft throttled (or answered 502-504): stored without cancellations, they
+    must be listed again next run (_forget_calendar_refresh), not at the next weekly sweep."""
     from urllib.parse import quote
     from shared.graph_batch import BatchReadError, BatchRequest
+    from shared.restore_passes import is_retryable_read_failure
+    retry: Set[str] = set()
 
     requests, masters = [], {}
     for item_type, _, event_id, metadata, *_ in rows:
@@ -4118,7 +4148,7 @@ async def _capture_calendar_cancellations(graph_client, user_id, rows):
                "?$select=changeKey,cancelledOccurrences")
         request_id = str(len(requests))
         requests.append(BatchRequest(id=request_id, method="GET", url=url))
-        masters[request_id] = raw
+        masters[request_id] = (raw, calendar_id)
     # Every lookup hits this one mailbox: Exchange runs at most 4 per (app, mailbox) and 429s the rest.
     per_batch = min(20, mailbox_batch_concurrency(os.getenv("MAIL_BATCH_PER_MAILBOX"), default=4))
     responses = {}
@@ -4130,9 +4160,13 @@ async def _capture_calendar_cancellations(graph_client, user_id, rows):
         except Exception as exc:
             # Masters left without cancelledOccurrences are looked up again next sweep.
             logger.warning("Calendar master cancellation lookup unavailable: %s", type(exc).__name__)
+            if is_retryable_read_failure(exc):
+                retry |= {masters[r.id][1] for r in requests[start:]}
             break
-    for request_id, raw in masters.items():
+    for request_id, (raw, calendar_id) in masters.items():
         response = responses.get(request_id)
+        if response is not None and response.status in (429, 502, 503, 504):
+            retry.add(calendar_id)
         if not response or response.status != 200 or not isinstance(response.body, dict):
             continue
         change_key = raw.get("changeKey")
@@ -4141,6 +4175,17 @@ async def _capture_calendar_cancellations(graph_client, user_id, rows):
         cancellations = response.body.get("cancelledOccurrences")
         if isinstance(cancellations, list) and all(isinstance(value, str) for value in cancellations):
             raw["cancelledOccurrences"] = cancellations
+    return retry
+
+
+def _forget_calendar_refresh(extra_data, calendar_ids) -> dict:
+    """resources.extra_data without the sweep / sub-calendar refresh stamps of ``calendar_ids``: the
+    next run lists their series masters again (and looks their cancellations up again)."""
+    ed = dict(extra_data or {})
+    for key in ("calendar_events_swept_at", "calendar_subcalendar_fetched_at"):
+        if key in ed:
+            ed[key] = {k: v for k, v in (ed[key] or {}).items() if k not in calendar_ids}
+    return ed
 
 
 _RECORD_DELETIONS_FLAG = {"CALENDAR_EVENT": "CALENDAR_RECORD_DELETIONS", "USER_CONTACT": "CONTACTS_RECORD_DELETIONS"}
@@ -4503,30 +4548,37 @@ CONTACT_HAS_PICTURE_EP = "Boolean {00062004-0000-0000-C000-000000000046} Id 0x80
 
 async def _capture_contact_photos(
     graph_client, user_id: str, changed: Dict[str, Dict[str, Any]],
-    folder_ids, photo_store, errors: Optional[List[str]] = None,
-) -> Dict[str, Dict[str, Any]]:
-    """Photo metadata ``{cid -> {blob_path, container, sha256, size,
-    contentType}}`` for the CHANGED contacts that have a photo.
+    folder_ids, photo_store, errors: Optional[List[str]] = None, strict: bool = True,
+) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+    """``(photos, unresolved)``: photo metadata ``{cid -> {blob_path, container,
+    sha256, size, contentType}}`` for the CHANGED contacts that have a photo,
+    and the changed contacts whose photo read Microsoft throttled or failed
+    transiently (the caller leaves those out of this run).
 
     The delta call itself cannot $expand the HasPicture property (Graph 400s
     unknown query options there), so one paged ``$select=id`` listing per
     folder holding a changed contact finds the flagged ids; only those get a
     ``/photo/$value`` GET. ``photo_store(sha256, bytes)`` uploads and returns
     ``(container, blob_path)``. A failure leaves the contact row intact
-    and is reported to the optional full-backup error sink."""
+    and is reported to the optional error sink: every failure when ``strict``
+    (a full backup), else only reads Microsoft throttled (the run settles
+    PARTIAL, its delta cursor holds and the next run reads the contact again)."""
+    from shared.restore_passes import is_retryable_read_failure
     base = f"{graph_client.GRAPH_URL}/users/{user_id}"
-    parents = {c.get("parentFolderId") for c in changed.values()}
-    lists = sorted(
-        f"{base}/contactFolders/{fid}/contacts" if fid in folder_ids else f"{base}/contacts"
-        for fid in parents
-    )
+    lists: Dict[str, Set[str]] = {}  # folder listing url -> changed contact ids in it
+    for cid, c in changed.items():
+        fid = c.get("parentFolderId")
+        lists.setdefault(f"{base}/contactFolders/{fid}/contacts" if fid in folder_ids else f"{base}/contacts",
+                         set()).add(cid)
     flagged: Set[str] = set()
-    for url in dict.fromkeys(lists):
+    unresolved: Set[str] = set()
+    for list_url in sorted(lists):
+        url = list_url
         params: Optional[Dict[str, str]] = {
             "$select": "id", "$top": "999",
             "$expand": f"singleValueExtendedProperties($filter=id eq '{CONTACT_HAS_PICTURE_EP}')",
         }
-        pages = 0
+        pages, listing_exc = 0, None
         try:
             while url and pages < CONTACTS_DELTA_MAX_PAGES:
                 page = await graph_client._get(url, params=params)
@@ -4537,9 +4589,12 @@ async def _capture_contact_photos(
                 url, params = (page or {}).get("@odata.nextLink"), None
                 pages += 1
         except Exception as exc:
+            listing_exc = exc
             logger.warning("Contact HasPicture listing failed for %s on %s: %s: %s",
                            user_id, url[:120], type(exc).__name__, exc)
-        if url and errors is not None:
+        if url and is_retryable_read_failure(listing_exc):
+            unresolved |= lists[list_url]
+        if url and errors is not None and (strict or is_retryable_read_failure(listing_exc)):
             errors.append("contact photo listing did not complete")
 
     sem = asyncio.Semaphore(4)  # Exchange runs 4 requests per (app, mailbox)
@@ -4550,7 +4605,7 @@ async def _capture_contact_photos(
             async with sem:
                 data, ctype = await graph_client.get_contact_photo(user_id, cid)
             if not data:
-                if errors is not None:
+                if errors is not None and strict:
                     errors.append("flagged contact photo returned no data")
                 return
             sha = hashlib.sha256(data).hexdigest()
@@ -4560,11 +4615,13 @@ async def _capture_contact_photos(
         except Exception as exc:
             logger.warning("Contact photo capture failed for %s/%s: %s: %s",
                            user_id, cid, type(exc).__name__, exc)
-            if errors is not None:
+            if is_retryable_read_failure(exc):
+                unresolved.add(cid)
+            if errors is not None and (strict or is_retryable_read_failure(exc)):
                 errors.append(f"contact photo capture failed ({type(exc).__name__})")
 
     await asyncio.gather(*(_one(cid) for cid in sorted(flagged & changed.keys())))
-    return out
+    return out, unresolved
 
 
 async def _backup_contacts_for_user(
@@ -4811,12 +4868,18 @@ async def _backup_contacts_for_user(
     # Only this run's delta rows changed: photos are fetched for those alone.
     # An unchanged contact keeps its older row (newest-wins reads) and so its
     # earlier "photo" metadata, with no refetch.
+    # A contact whose photo read failed transiently is left out of this run:
+    # written photo-less it would shadow the older row holding the photo, and a
+    # full run's errors keep the old cursor, so no later run would re-read an
+    # unchanged contact. Left out, the older row stays; the run is PARTIAL.
     photos: Dict[str, Dict[str, Any]] = {}
     if photo_store is not None and aggregated:
-        photos = await _capture_contact_photos(
+        photos, _photo_unresolved = await _capture_contact_photos(
             graph_client, user_id, dict(aggregated), set(folder_map), photo_store,
-            errors=enumeration_errors if require_complete else None,
+            errors=enumeration_errors, strict=require_complete,
         )
+        for cid in _photo_unresolved:
+            aggregated.pop(cid, None)
 
     # itemClass isn't a native property of microsoft.graph.message, so
     # filtering by it returns 400. Contact items live in mail folders with
@@ -10616,7 +10679,21 @@ class BackupWorker:
                             print(f"[{self.worker_id}]   [USER_CALENDAR] unchanged-event check failed: "
                                   f"{type(_ue).__name__}: {_ue}")
 
-                    await _capture_calendar_cancellations(graph_client, user_id, out_rows)
+                    _cal_retry = await _capture_calendar_cancellations(graph_client, user_id, out_rows)
+                    if _cal_retry and snapshot is not None:
+                        # Masters stored without their cancellations: PARTIAL (cursors hold) and the
+                        # next run lists those calendars' masters again instead of next week's sweep.
+                        await self._stamp_snapshot_degraded(
+                            snapshot.id, f"series cancellations of {len(_cal_retry)} calendar(s) throttled; "
+                                         "re-read next run")
+                        try:
+                            async with async_session_factory() as _s:
+                                r = await _s.get(Resource, resource.id)
+                                if r is not None:
+                                    r.extra_data = _forget_calendar_refresh(r.extra_data, _cal_retry)
+                                    await _s.commit()
+                        except Exception as _fe:
+                            print(f"[{self.worker_id}]   [USER_CALENDAR] refresh stamps not cleared: {_fe}")
 
                     # ── Inherit subjects for recurring-event occurrences ──
                     # calendarView/delta returns occurrences as bare stubs with
@@ -10783,6 +10860,12 @@ class BackupWorker:
                                 f"would 403 with Tenant Id mismatch."
                             )
                         chats_raw = _kept
+
+                    # Activity status only: the full list is in hand. Before the
+                    # coordinator fan-out below, so shards (same snapshot) are covered.
+                    if snapshot is not None:
+                        from shared.chat_catalogue_entry import stamp_chat_list_done
+                        await stamp_chat_list_done(async_session_factory, snapshot.id)
 
                     # ─── Incremental skip-by-activity (Layer A) ────────────
                     # Skip member-batch + display-name rebuild for chats
@@ -14503,6 +14586,10 @@ class BackupWorker:
                         from shared.mail_snapshot_reuse import mail_attachment_heal_max
                         _heal_max = mail_attachment_heal_max()
                         _heal = await _mail_attachments_to_heal(snapshot, resource.id, message, _heal_max)
+                        if _heal is None:
+                            await self._stamp_snapshot_degraded(
+                                snapshot.id, "earlier attachment gaps not checked this run")
+                            _heal = []
                         if len(_heal) >= _heal_max:
                             await self._stamp_snapshot_degraded(
                                 snapshot.id, f"attachments of {_heal_max}+ earlier messages still being recaptured")
@@ -15282,6 +15369,13 @@ class BackupWorker:
         # per-msg path in _one_message (graph_client.list_message_
         # attachments follows nextLink); those are rare. Attachments
         # without `id` are dropped same as before.
+        # The carry/overlay already copied the prior's rows in: a message holding a failed (resolved=false)
+        # one is fetched again whole, so its carried rows go first or the refetch loses every conflict.
+        try:
+            await _drop_unresolved_mail_attachments(snapshot.id, [m.get("id") for m in messages_with_attachments])
+        except Exception as exc:
+            await self._stamp_snapshot_degraded(
+                snapshot.id, f"failed attachments not cleared for refetch: {type(exc).__name__}")
         # A paused turn (pace wait, 429, mailbox limit) stored the messages it finished:
         # resume after them instead of downloading the whole mailbox again.
         _done = await _mail_attachment_parents_done(snapshot.id)
@@ -15535,6 +15629,7 @@ class BackupWorker:
                 declared_size = att.get("size") or 0
 
                 content_bytes: Optional[bytes] = None
+                permanent = False   # Microsoft refused the bytes for good: later runs do not ask again
                 hit = reuse_map.get((msg_id, att_id))
 
                 if hit is not None:
@@ -15560,6 +15655,8 @@ class BackupWorker:
                             # instead of settling COMPLETED without the attachment.
                             print(f"[{self.worker_id}] [ATT-FAIL] {att_name} (file) on {msg_id}: {type(e).__name__}: {e}")
                             content_bytes = None
+                            permanent = (isinstance(e, httpx.HTTPStatusError) and e.response is not None
+                                         and e.response.status_code in (400, 404, 410))
                 elif att_kind.endswith("itemAttachment"):
                     # Nested Outlook item — serialize to JSON so it's
                     # downloadable as a .json file and restorable later.
@@ -15657,6 +15754,7 @@ class BackupWorker:
                             # decode this instead of fetching from blob_path.
                             # blob_path stays None for inline rows.
                             "inline_b64": inline_b64,
+                            **({"permanent": True} if permanent and not resolved else {}),
                         },
                     ),
                     bytes_added,
@@ -15900,9 +15998,9 @@ class BackupWorker:
                 items, b = r
                 all_items.extend(items)
                 total_bytes += b
-        # Repair pass: one more try for file attachments whose download failed. The next
-        # incremental only carries resolved=false rows forward (mail carry-forward), it never
-        # refetches them (Azure 32-user rehearsal: 39k unresolved rows, 13 PARTIAL mailboxes).
+        # Repair pass: one more try for file attachments whose download failed (Azure 32-user rehearsal:
+        # 39k unresolved rows, 13 PARTIAL mailboxes). What still fails keeps the run PARTIAL and the next
+        # run fetches it again (mail_attachments_to_heal reads resolved=false rows).
         failed: Dict[str, set] = {}
         for it in all_items:
             ex = it.extra_data or {}
@@ -24616,8 +24714,13 @@ class BackupWorker:
             if ver_count:
                 print(f"[{self.worker_id}]   [VERSIONS] {file_name}: {ver_count} prior version(s), {ver_bytes} bytes")
         except Exception as ve:
-            # Version capture is best-effort — don't fail the file backup.
+            from shared.restore_passes import is_retryable_read_failure
             print(f"[{self.worker_id}]   [VERSIONS WARN] {file_name}: {type(ve).__name__}: {ve}")
+            if is_retryable_read_failure(ve):
+                # Throttled: the file fails (its drive's cursor holds, the run settles PARTIAL) and the
+                # next run, which lists it again, captures its versions in full.
+                await _mark_file_versions_incomplete(snapshot.id, file_id)
+                raise
 
 
     async def _create_file_snapshot_item(self, snapshot, tenant, file_id, file_name,
@@ -24915,6 +25018,8 @@ class BackupWorker:
         version_sem = self._version_sem
 
         from shared.azure_storage import upload_blob_with_dedup
+        from shared.restore_passes import is_retryable_read_failure
+        throttled: List[BaseException] = []
 
         async def _capture_one(v) -> Optional[dict]:
             """Download + upload a single prior version. Returns the row dict
@@ -24938,6 +25043,8 @@ class BackupWorker:
                     )
             except Exception as e:
                 print(f"[{self.worker_id}]     [VERSION FAIL] {file_name} v={version_id}: {type(e).__name__}: {e}")
+                if is_retryable_read_failure(e):
+                    throttled.append(e)
                 return None
             try:
                 # Compute hash from whichever tier returned content.
@@ -25069,6 +25176,8 @@ class BackupWorker:
             # backups. Buffer is drained on snapshot completion (see
             # flush_version_rows below).
             await self._enqueue_version_rows(rows_to_insert)
+        if throttled:
+            raise throttled[0]   # the captured ones are kept; _capture_file_version_history retries the file
         return len(rows_to_insert), total_bytes
 
     async def _enqueue_version_rows(self, rows: List[dict]) -> None:
@@ -30060,6 +30169,9 @@ class BackupWorker:
         from shared.mail_snapshot_reuse import mail_attachment_heal_max
         _heal_max = mail_attachment_heal_max()
         _heal = await _mail_attachments_to_heal(snapshot, resource.id, None, _heal_max)
+        if _heal is None:
+            await self._stamp_snapshot_degraded(snapshot.id, "earlier attachment gaps not checked this run")
+            _heal = []
         if len(_heal) >= _heal_max:
             await self._stamp_snapshot_degraded(
                 snapshot.id, f"attachments of {_heal_max}+ earlier messages still being recaptured")

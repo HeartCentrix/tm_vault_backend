@@ -274,3 +274,75 @@ def test_graph_client_contact_photo_urls(monkeypatch):
     asyncio.run(g.put_contact_photo("u", "n", b"img", "image/png"))
     assert seen["put"] == (f"{GraphClient.GRAPH_URL}/users/u/contacts/n/photo/$value",
                            b"img", {"Content-Type": "image/png"})
+
+
+def _http_error(status):
+    import httpx
+    req = httpx.Request("GET", "https://graph.test/v1.0/users/u1/contacts/c2/photo/$value")
+    return httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status, request=req))
+
+
+@pytest.mark.parametrize("exc, reported", [(_http_error(429), True), (_http_error(503), True),
+                                            (_http_error(404), False), (RuntimeError("404 Not Found"), False)])
+def test_incremental_reports_a_photo_microsoft_throttled(exc, reported):
+    """An incremental reads each changed contact once (delta): a throttled photo dropped silently was
+    gone for good. Reported, the run settles PARTIAL, its contacts cursor is not promoted and the next
+    run reads the contact and its photo again. A photo Microsoft has not got (404) is not a gap."""
+    class Throttled(_FakeGraph):
+        async def get_contact_photo(self, user_id, contact_id):
+            raise exc
+    errors = []
+    prior = {"__root__": "https://graph.test/v1.0/users/u1/contacts/delta?$deltatoken=old",
+             "f1": "https://graph.test/v1.0/users/u1/contactFolders/f1/contacts/delta?$deltatoken=old"}
+    rows, _d, _e = asyncio.run(_bw._backup_contacts_for_user(
+        Throttled(), "u1", prior_deltas=prior, photo_store=_Store(), enumeration_errors=errors))
+    # A throttled photo keeps the contact out of this run: a photo-less row would shadow the
+    # older row that holds the photo. A photo Microsoft has not got is written without one.
+    assert ("c2" in {r[2] for r in rows}) is not reported
+    assert bool(errors) is reported
+
+
+def test_full_run_keeps_a_contact_whose_photo_was_throttled_out_of_the_snapshot():
+    """Real tenant: a full run hit 429 on one photo GET and wrote the contact without it. The full
+    run's errors keep the old cursor, so the next incremental never re-read the unchanged contact
+    and the photo-less row (newest wins) hid the earlier row that had the photo."""
+    class Throttled(_FakeGraph):
+        async def get_contact_photo(self, user_id, contact_id):
+            if contact_id == "c1":
+                raise _http_error(429)
+            return await super().get_contact_photo(user_id, contact_id)
+    errors = []
+    rows, _d, _e = asyncio.run(_bw._backup_contacts_for_user(
+        Throttled(), "u1", photo_store=_Store(), enumeration_errors=errors, require_complete=True))
+    by_id = {r[2]: r[3] for r in rows}
+    assert "c1" not in by_id
+    assert "photo" in by_id["c2"] and "photo" in by_id["c4"] and "c3" in by_id
+    assert errors
+
+
+def test_throttled_photo_listing_keeps_that_folders_changed_contacts_out():
+    class Throttled(_FakeGraph):
+        async def _get(self, url, params=None):
+            if url.endswith("/users/u1/contacts"):
+                raise _http_error(429)
+            return await super()._get(url, params)
+    errors = []
+    rows, _d, _e = asyncio.run(_bw._backup_contacts_for_user(
+        Throttled(), "u1", photo_store=_Store(), enumeration_errors=errors, require_complete=True))
+    by_id = {r[2]: r[3] for r in rows}
+    assert not {"c1", "c2", "c3"} & set(by_id)
+    assert "photo" in by_id["c4"]
+    assert errors
+
+
+def test_incremental_reports_a_throttled_photo_listing():
+    class Throttled(_FakeGraph):
+        async def _get(self, url, params=None):
+            if url.endswith("/users/u1/contacts"):
+                raise _http_error(429)
+            return await super()._get(url, params)
+    errors = []
+    prior = {"__root__": "https://graph.test/v1.0/users/u1/contacts/delta?$deltatoken=old"}
+    asyncio.run(_bw._backup_contacts_for_user(Throttled(), "u1", prior_deltas=prior, photo_store=_Store(),
+                                              enumeration_errors=errors))
+    assert errors

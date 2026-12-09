@@ -161,6 +161,7 @@ NOT_EMAIL_BODY = {
     "_restore_user_group_membership": "Entra rows",
     "upload_one": "OneDrive rows",
     "_archive_pst_exportable": "ARCHIVE_ITEM enrichment check",
+    "_archive_unconverted": "ARCHIVE_ITEM enrichment check (export progress count)",
     "_collect_graph_item": "calendar/contact PST writers (mail's goes through fetch_message)",
     "_index_series_children": "CALENDAR_EVENT rows (calendar PST writer)",
 }

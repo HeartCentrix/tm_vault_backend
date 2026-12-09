@@ -188,3 +188,141 @@ async def test_batch_activity_lists_restore_and_export_jobs(store, monkeypatch):
     assert set(await rows("restore", "Done")) == {str(restore_id)}
     assert set(await rows("EXPORT")) == {str(export_id)}
     assert not {str(restore_id), str(export_id)} & set(await rows("BACKUP"))
+
+
+async def test_children_say_first_backup_and_chat_list_done(store, monkeypatch):
+    # Full/Incremental truth = history: a resource with no earlier COMPLETED/PARTIAL snapshot is a first backup.
+    # snapshots.type and spec.fullBackup lie (a first mail backup is typed INCREMENTAL), so neither is used.
+    from datetime import datetime, timedelta
+    scope = await store.new_scope()
+    user_id, mail_id, chats_id = uuid4(), uuid4(), uuid4()
+    old_job, failed_job, new_job = uuid4(), uuid4(), uuid4()
+    t0 = datetime(2026, 12, 1)
+    async with store.factory.begin() as session:
+        tenant_id = await session.scalar(text("SELECT tenant_id FROM resources WHERE id=:id"), {"id": scope.resource_id})
+        session.add(models.Resource(id=user_id, tenant_id=tenant_id, type=models.ResourceType.ENTRA_USER,
+                                    external_id="aad-f", display_name="Adele"))
+        await session.flush()
+        for rid, rtype in ((mail_id, models.ResourceType.USER_MAIL), (chats_id, models.ResourceType.USER_CHATS)):
+            session.add(models.Resource(id=rid, tenant_id=tenant_id, type=rtype, external_id="aad-f",
+                                        display_name=rtype.value, parent_resource_id=user_id))
+        await session.flush()
+        for jid in (old_job, failed_job, new_job):
+            session.add(models.Job(id=jid, type=models.JobType.BACKUP, tenant_id=tenant_id, resource_id=mail_id,
+                                   status=models.JobStatus.COMPLETED, spec={"batch_id": str(jid)},
+                                   batch_resource_ids=[user_id, mail_id, chats_id]))
+        await session.flush()
+        # Mail: settled backup at t0 -> the later one is incremental. Chats: only a FAILED earlier attempt.
+        session.add(models.Snapshot(resource_id=mail_id, job_id=old_job, backend_id=scope.backend_id, created_at=t0,
+                                    status=models.SnapshotStatus.COMPLETED, type=models.SnapshotType.INCREMENTAL))
+        session.add(models.Snapshot(resource_id=chats_id, job_id=failed_job, backend_id=scope.backend_id, created_at=t0,
+                                    status=models.SnapshotStatus.FAILED, type=models.SnapshotType.INCREMENTAL))
+        t1 = t0 + timedelta(days=1)
+        session.add(models.Snapshot(resource_id=mail_id, job_id=new_job, backend_id=scope.backend_id, created_at=t1,
+                                    status=models.SnapshotStatus.COMPLETED, type=models.SnapshotType.INCREMENTAL))
+        session.add(models.Snapshot(resource_id=chats_id, job_id=new_job, backend_id=scope.backend_id, created_at=t1,
+                                    status=models.SnapshotStatus.IN_PROGRESS, type=models.SnapshotType.INCREMENTAL,
+                                    extra_data={"chat_list_done_at": "2026-12-02T00:00:00"}))
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+
+    async def kids(job):
+        body = await _as.get_batch_children(str(job))
+        return {c["type"]: c for r in body["resources"] for c in (r.get("children") or [])}
+    first, later = await kids(old_job), await kids(new_job)
+    assert first["USER_MAIL"]["firstBackup"] is True      # typed INCREMENTAL, still the first backup
+    assert later["USER_MAIL"]["firstBackup"] is False
+    assert later["USER_CHATS"]["firstBackup"] is True     # a FAILED attempt is not a backup
+    assert later["USER_CHATS"]["chatListDone"] is True
+    assert later["USER_MAIL"]["chatListDone"] is False
+
+
+async def test_chat_list_stamp_merges_once_and_only_while_running(store, monkeypatch):
+    from shared.chat_catalogue_entry import stamp_chat_list_done
+    scope = await store.new_scope()
+    batch_id = str(uuid4())
+    chats_id, job_id, snap_id, done_id = uuid4(), uuid4(), uuid4(), uuid4()
+    async with store.factory.begin() as session:
+        tenant_id = await session.scalar(text("SELECT tenant_id FROM resources WHERE id=:id"), {"id": scope.resource_id})
+        session.add(models.Resource(id=chats_id, tenant_id=tenant_id, type=models.ResourceType.USER_CHATS,
+                                    external_id="aad-c", display_name="Chats"))
+        await session.flush()
+        session.add(models.Job(id=job_id, type=models.JobType.BACKUP, tenant_id=tenant_id, resource_id=chats_id,
+                               status=models.JobStatus.RUNNING, spec={"batch_id": batch_id}, batch_resource_ids=[chats_id]))
+        await session.flush()
+        session.add(models.Snapshot(id=snap_id, resource_id=chats_id, job_id=job_id, backend_id=scope.backend_id,
+                                    status=models.SnapshotStatus.IN_PROGRESS, type=models.SnapshotType.INCREMENTAL,
+                                    extra_data={"chat_live_new_items": 7}))
+        session.add(models.Snapshot(id=done_id, resource_id=chats_id, job_id=job_id,
+                                    backend_id=scope.backend_id, status=models.SnapshotStatus.COMPLETED,
+                                    type=models.SnapshotType.INCREMENTAL, extra_data={}))
+    async def extra(sid):
+        async with store.factory() as session:
+            return (await session.get(models.Snapshot, sid)).extra_data
+
+    await stamp_chat_list_done(store.factory, snap_id)
+    first = await extra(snap_id)
+    assert first["chat_live_new_items"] == 7 and first["chat_list_done_at"]   # merged, other writers' keys kept
+    await stamp_chat_list_done(store.factory, snap_id)                       # every resumed turn re-lists
+    assert (await extra(snap_id))["chat_list_done_at"] == first["chat_list_done_at"]
+    await stamp_chat_list_done(store.factory, done_id)                       # settled backups are left alone
+    assert "chat_list_done_at" not in (await extra(done_id) or {})
+
+
+async def test_running_chat_backup_with_nothing_new_shows_0_not_the_inherited_total(store, monkeypatch):
+    # Real tenant 2026-12-09 (Pradeep): a no-change incremental chat run read "1 backed up so far" (the total
+    # inherited from the prior backup), then settled at 0. Once listing is done, no live counter means 0 new.
+    from datetime import datetime, timedelta
+    scope = await store.new_scope()
+    user_id, chats_id, old_job, new_job = uuid4(), uuid4(), uuid4(), uuid4()
+    t0 = datetime(2026, 12, 1)
+    async with store.factory.begin() as session:
+        tenant_id = await session.scalar(text("SELECT tenant_id FROM resources WHERE id=:id"), {"id": scope.resource_id})
+        session.add(models.Resource(id=user_id, tenant_id=tenant_id, type=models.ResourceType.ENTRA_USER,
+                                    external_id="aad-p", display_name="Pradeep"))
+        await session.flush()
+        session.add(models.Resource(id=chats_id, tenant_id=tenant_id, type=models.ResourceType.USER_CHATS,
+                                    external_id="aad-p", display_name="chats", parent_resource_id=user_id))
+        await session.flush()
+        for jid in (old_job, new_job):
+            session.add(models.Job(id=jid, type=models.JobType.BACKUP, tenant_id=tenant_id, resource_id=chats_id,
+                                   status=models.JobStatus.COMPLETED, spec={"batch_id": str(jid)},
+                                   batch_resource_ids=[user_id, chats_id]))
+        await session.flush()
+        session.add(models.Snapshot(resource_id=chats_id, job_id=old_job, backend_id=scope.backend_id, created_at=t0,
+                                    status=models.SnapshotStatus.COMPLETED, type=models.SnapshotType.INCREMENTAL,
+                                    item_count=1, new_item_count=1))
+        session.add(models.Snapshot(resource_id=chats_id, job_id=new_job, backend_id=scope.backend_id,
+                                    created_at=t0 + timedelta(days=1), status=models.SnapshotStatus.IN_PROGRESS,
+                                    type=models.SnapshotType.INCREMENTAL, item_count=1,
+                                    extra_data={"chat_list_done_at": "2026-12-02T00:00:00"}))
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+    body = await _as.get_batch_children(str(new_job))
+    chats = next(c for r in body["resources"] for c in (r.get("children") or []) if c["type"] == "USER_CHATS")
+    assert chats["chatListDone"] is True
+    assert chats["itemCount"] == 0
+
+
+async def test_single_resource_backup_row_expands_to_that_resource(store, monkeypatch):
+    # Real tenant 2026-12-09: "Backup now" on one resource (POST /backups/trigger) makes a job with no
+    # batch_id and empty batch_resource_ids. Its Activity row (id = job id) opened an empty drilldown,
+    # hiding the Full/Incremental tag, "No changes" and the chat states for every per-resource run.
+    scope = await store.new_scope()
+    user_id, chats_id, job_id = uuid4(), uuid4(), uuid4()
+    async with store.factory.begin() as session:
+        tenant_id = await session.scalar(text("SELECT tenant_id FROM resources WHERE id=:id"), {"id": scope.resource_id})
+        session.add(models.Resource(id=user_id, tenant_id=tenant_id, type=models.ResourceType.ENTRA_USER,
+                                    external_id="aad-a", display_name="Alex"))
+        await session.flush()
+        session.add(models.Resource(id=chats_id, tenant_id=tenant_id, type=models.ResourceType.USER_CHATS,
+                                    external_id="aad-a", display_name="Chats — Alex", parent_resource_id=user_id))
+        await session.flush()
+        session.add(models.Job(id=job_id, type=models.JobType.BACKUP, tenant_id=tenant_id, resource_id=chats_id,
+                               status=models.JobStatus.COMPLETED, spec={"triggered_by": "MANUAL"},
+                               batch_resource_ids=[]))
+        await session.flush()
+        session.add(models.Snapshot(resource_id=chats_id, job_id=job_id, backend_id=scope.backend_id,
+                                    status=models.SnapshotStatus.COMPLETED, type=models.SnapshotType.INCREMENTAL,
+                                    item_count=120, new_item_count=0))
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+    body = await _as.get_batch_children(str(job_id))
+    assert [(r["type"], r["status"], r["itemCount"]) for r in body["resources"]] == [("USER_CHATS", "COMPLETED", 0)]

@@ -11,7 +11,7 @@ import hashlib
 import json
 import logging
 import time
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text, update
@@ -78,11 +78,27 @@ def folder_base(folder, fallback):
     return canonical_base(explicit.rstrip('/') + '/folders', expected=fallback)
 
 
+_ROUTE_WORDS = {'admin', 'exchange', 'mailboxes', 'folders', 'items', 'childfolders'}
+
+
+def _route_key(path):
+    """Path with Graph's fixed route words lower-cased; mailbox and folder ids keep their case."""
+    out = []
+    for part in unquote(path).split('/'):
+        if part.lower().startswith('folders('):
+            part = 'folders' + part[len('folders'):]
+        out.append(part.lower() if part.lower() in _ROUTE_WORDS else part)
+    return '/'.join(out)
+
+
 def validate_cursor(url, base, phase, folder_id):
     p = urlsplit(url)
     b = urlsplit(base)
-    expected_path = b.path if phase == 'root' else f'{b.path}/{folder_id}/{"items" if phase == "items" else "childFolders"}'
-    if (p.scheme != 'https' or p.netloc != b.netloc or p.path != expected_path
+    tail = 'items' if phase == 'items' else 'childFolders'
+    # Requests address folders/<id>; Microsoft's nextLink keys it as folders('<id>') and
+    # capitalises admin/Exchange/Mailboxes (live 2026-12-09; the docs show lower case).
+    allowed = {b.path} if phase == 'root' else {f'{b.path}/{folder_id}/{tail}', f"{b.path}('{folder_id}')/{tail}"}
+    if (p.scheme != 'https' or p.netloc != b.netloc or _route_key(p.path) not in {_route_key(a) for a in allowed}
             or p.fragment or p.username or p.password):
         raise ArchivePageError('archive continuation changed scope')
     return url
@@ -340,7 +356,10 @@ class ArchiveCapture:
             row.error_count += 1
             row.evidence = {**(row.evidence or {}), 'error': {
                 'type': type(error).__name__, 'status': getattr(error, 'status_code', getattr(getattr(error, 'response', None), 'status_code', None)),
-                'code': getattr(error, 'code', None), 'request_id': getattr(error, 'request_id', None)}}
+                'code': getattr(error, 'code', None), 'request_id': getattr(error, 'request_id', None),
+                'message': str(error)[:500]}}
+            logger.warning('archive folder %s (%s, %s) unresolved: %s: %s', row.display_path, row.phase,
+                           row.folder_id, type(error).__name__, str(error)[:500])
             delay = getattr(error, 'retry_after', None)
             if delay is not None:
                 row.not_before = datetime.now(timezone.utc) + timedelta(seconds=max(0, delay))

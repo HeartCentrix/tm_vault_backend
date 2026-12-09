@@ -13,7 +13,7 @@ preview + fast export. State lives on the row's ``extra_data.enrich_status``.
 """
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable, Dict, List
+from typing import Optional, Any, Awaitable, Callable, Dict, List
 
 # enrich_status lifecycle on ARCHIVE_ITEM.extra_data
 PENDING = "pending"
@@ -59,10 +59,30 @@ def enrichment_from_message(graph_json: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def conversion_progress(total, write_pct, log, *, every=50, lo=5, hi=40):
+    """Callback for each converted archive email: logs every ``every`` and at the end, and moves the
+    job from ``lo``% toward ``hi``% (forward only) so a long, throttled conversion visibly moves."""
+    import time
+    state = {"done": 0, "pct": lo, "t0": time.monotonic()}
+
+    async def tick():
+        state["done"] += 1
+        done = state["done"]
+        if done % every and done != total:
+            return
+        log(f"converted {done}/{total} archive emails ({time.monotonic() - state['t0']:.0f}s)")
+        pct = lo + int((hi - lo) * min(done, total) / max(total, 1))
+        if pct > state["pct"]:
+            state["pct"] = pct
+            await write_pct(pct)
+    return tick
+
+
 async def enrich_items(
     stager: Any,
     items: List[Any],
     apply_update: Callable[[Any, str, Dict[str, Any]], Awaitable[None]],
+    on_converted: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> int:
     """Stage ``items`` (ARCHIVE_ITEM rows), map each staged Graph message back to
     its source row, and persist the enrichment. ``apply_update(row, name, patch)``
@@ -79,6 +99,8 @@ async def enrich_items(
             e = enrichment_from_message(msg)
             await apply_update(src, e["name"], e["extra_data_patch"])
             enriched += 1
+            if on_converted is not None:
+                await on_converted()
         except Exception as ex:  # noqa: BLE001 - isolate per-row failures
             print(f"[archive_enrich] enrich failed for "
                   f"{getattr(src, 'external_id', None)}: {type(ex).__name__}: {ex}")

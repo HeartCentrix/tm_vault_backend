@@ -92,3 +92,15 @@ def test_activity_details_of_a_partial_restore_say_why():
     backup.id = "00000000-0000-0000-0000-000000000002"
     out = asyncio.run(texts(_NoSnapshotIssues(), [restore, backup]))
     assert out == {restore.id: job_outcome(restore)["summary"]}   # backup issue text unchanged (snapshots only)
+
+
+def test_job_response_says_a_download_is_waiting_for_a_slot():
+    """Real tenant 2026-12-09: a 3rd download waits for one of the worker's 2 export slots at a flat 5%.
+    The job carries retry_reason='waiting_export_slot' while it waits; the UI reads waiting='download_slot'."""
+    build = _helper("services/job-service/main.py", "_build_job_response", JobResponse=JobResponse,
+                    Optional=Optional, Dict=Dict, _project_job_progress=lambda job, roll: 5,
+                    job_outcome=job_outcome)
+    job = _job("EXPORT", None, JobStatus.RUNNING)
+    for reason, expect in (("waiting_export_slot", "download_slot"), (None, None), ("storage_toggle", None)):
+        job.retry_reason = reason
+        assert build(job, None).waiting == expect

@@ -823,11 +823,16 @@ async def test_overlay_new_item_count_reads_only_the_overlays_own_rows(twin):
 
 # ── Attachments a PARTIAL backup never captured ─────────────────────────────────────────────────
 
-async def _gap_history(db, base_status, *, overlay=False):
+async def _gap_history(db, base_status, *, overlay=False, tracked=False):
     """b and d declare attachments; only a (resolved) and d (unresolved) have rows. b's attachment
-    phase died with its run, the gap the next incremental must retry."""
+    phase died with its run, d's download was throttled: both gaps the next incremental must retry.
+    ``tracked``: written by a build that settles any unresolved row PARTIAL (no legacy scan needed)."""
     rid = await db.resource()
     base, _ = await db.snapshot(rid, base_status)
+    if tracked:
+        async with db.factory.begin() as session:
+            await session.execute(text("UPDATE snapshots SET extra_data = CAST(:x AS json) WHERE id = :s"),
+                                  {"x": '{"mail_attachment_gaps_tracked": true}', "s": base})
     raw = lambda m, att, fid="F1": {"raw": {"id": m, "hasAttachments": att, "parentFolderId": fid}}
     await db.item(base, "a", metadata=raw("a", True))
     await db.item(base, "b", metadata=raw("b", True))
@@ -836,6 +841,12 @@ async def _gap_history(db, base_status, *, overlay=False):
     await db.item(base, "e", metadata=raw("e", True, "F2"))
     await db.item(base, "a::1", "EMAIL_ATTACHMENT", parent="a", metadata={"resolved": True})
     await db.item(base, "d::1", "EMAIL_ATTACHMENT", parent="d", metadata={"resolved": False})
+    # g's unresolved row is a link (nothing to fetch); h's download failed for good (404): neither is retried.
+    await db.item(base, "g", metadata=raw("g", True))
+    await db.item(base, "g::1", "EMAIL_ATTACHMENT", parent="g",
+                  metadata={"resolved": False, "attachment_kind": "#microsoft.graph.referenceAttachment"})
+    await db.item(base, "h", metadata=raw("h", True))
+    await db.item(base, "h::1", "EMAIL_ATTACHMENT", parent="h", metadata={"resolved": False, "permanent": True})
     prior = base
     if overlay:
         prior, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, overlay_base_id=base)
@@ -846,7 +857,7 @@ async def _gap_history(db, base_status, *, overlay=False):
 
 async def _heal(db, rid, target, job, **kw):
     from shared.mail_snapshot_reuse import mail_attachments_to_heal
-    async with db.factory() as session:
+    async with db.factory.begin() as session:
         rows = await mail_attachments_to_heal(session, resource_id=rid, target_snapshot_id=target,
                                               current_job_id=job, **kw)
     return sorted(r["id"] for r in rows)
@@ -855,14 +866,45 @@ async def _heal(db, rid, target, job, **kw):
 @pytest.mark.parametrize("overlay", [False, True])
 async def test_incremental_retries_attachments_its_partial_history_never_captured(db, overlay):
     rid, target, job = await _gap_history(db, models.SnapshotStatus.PARTIAL, overlay=overlay)
-    assert await _heal(db, rid, target, job) == ["b", "e"]
-    assert await _heal(db, rid, target, job, folder_ids=["F1"]) == ["b"]   # a shard heals its own folders
-    assert await _heal(db, rid, target, job, limit=1) in (["b"], ["e"])
+    assert await _heal(db, rid, target, job) == ["b", "d", "e"]   # d: its throttled download is fetched again
+    assert await _heal(db, rid, target, job, folder_ids=["F1"]) == ["b", "d"]   # a shard heals its own folders
+    assert len(await _heal(db, rid, target, job, limit=1)) == 1
 
 
-async def test_complete_history_costs_no_attachment_scan(db):
-    rid, target, job = await _gap_history(db, models.SnapshotStatus.COMPLETED)
+async def _extra(db, sid):
+    async with db.factory() as session:
+        return await session.scalar(text("SELECT extra_data FROM snapshots WHERE id = :s"), {"s": sid})
+
+
+async def test_complete_tracked_history_costs_no_attachment_scan(db):
+    rid, target, job = await _gap_history(db, models.SnapshotStatus.COMPLETED, tracked=True)
     assert await _heal(db, rid, target, job) == []
+    assert (await _extra(db, target)).get("mail_attachment_gaps_tracked") is True
+
+
+async def test_legacy_complete_history_is_scanned_once(db):
+    """Older builds settled COMPLETED over carried resolved=false rows: such a prior is scanned once, and the
+    run that scanned it is tracked, so the next run costs no scan."""
+    rid, target, job = await _gap_history(db, models.SnapshotStatus.COMPLETED)
+    assert await _heal(db, rid, target, job) == ["b", "d", "e"]
+    assert (await _extra(db, target)).get("mail_attachment_gaps_tracked") is True
+
+
+async def test_a_refetch_replaces_the_carried_unresolved_rows_of_its_message(db):
+    """The carry copied d's failed row (and its resolved sibling) into the target before the attachment
+    phase: both go, so the message is fetched whole and its fresh rows are not dropped as conflicts."""
+    from shared.mail_snapshot_reuse import drop_unresolved_mail_attachments
+    rid = await db.resource()
+    target, _ = await db.snapshot(rid)
+    await db.item(target, "a::1", "EMAIL_ATTACHMENT", parent="a", metadata={"resolved": True})
+    await db.item(target, "d::1", "EMAIL_ATTACHMENT", parent="d", metadata={"resolved": True})
+    await db.item(target, "d::2", "EMAIL_ATTACHMENT", parent="d", metadata={"resolved": False})
+    await db.item(target, "g::1", "EMAIL_ATTACHMENT", parent="g", metadata={"resolved": False, "permanent": True})
+    await db.item(target, "x::1", "EMAIL_ATTACHMENT", parent="x", metadata={"resolved": False})
+    async with db.factory.begin() as session:
+        dropped = await drop_unresolved_mail_attachments(session, target, ["a", "d", "g"])
+    assert dropped == 2
+    assert [r[1] for r in await db.effective(target)] == ["a::1", "g::1", "x::1"]   # x: not in this batch
 
 
 def test_attachment_heal_cap_is_a_setting(monkeypatch):

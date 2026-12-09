@@ -658,6 +658,24 @@ async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id
     return changed, since_snapshot
 
 
+async def stamp_chat_list_done(session_factory, snapshot_id):
+    """Status only (Activity shows "Finding chats…" until it lands): the user's chat list is enumerated.
+    One atomic jsonb merge (refresh_catalogue_progress and other writers keep their keys); first stamp wins, so a
+    resumed turn's re-list writes nothing; settled backups are never touched. Never fails the backup."""
+    try:
+        async with session_factory() as session:
+            await session.execute(text("""
+                UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb)
+                    || jsonb_build_object('chat_list_done_at', CAST(:at AS text)))::json
+                 WHERE id = CAST(:sid AS uuid) AND status = 'IN_PROGRESS'
+                   AND NOT (COALESCE(extra_data::jsonb, '{}'::jsonb) ? 'chat_list_done_at')"""),
+                {"sid": str(snapshot_id), "at": datetime.now(timezone.utc).isoformat()})
+            await session.commit()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("chat_list_done_stamp_failed snapshot=%s error=%s",
+                                            snapshot_id, type(exc).__name__)
+
+
 async def _chat_list(source):
     chats = {}
     async for chat in source.iter_chats():
@@ -759,6 +777,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         async with pinned_chat_source(graph_client, principal_id=principal) as source:
             chats = await _chat_list(source)
             lap("list")
+            await stamp_chat_list_done(session_factory, snapshot_id)
             # The next turn lists every chat again (1 request/s per user), so a turn works for at
             # least 4x its own listing time: listing stays under 1/5 of the run instead of growing
             # with chats x turns. ponytail: a stored per-run chat list would drop re-lists entirely.

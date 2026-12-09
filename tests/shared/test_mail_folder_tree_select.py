@@ -40,6 +40,15 @@ import pytest
 from shared.graph_client import GraphClient
 
 
+@pytest.fixture(autouse=True)
+def _walk_only(monkeypatch):
+    """These pin the level-by-level walk (still the archive/recoverable path and the fallback);
+    the primary-mailbox flat listing is covered in test_mail_folder_tree_delta.py."""
+    async def no_listing(self, user_id, with_stats):
+        return None
+    monkeypatch.setattr(GraphClient, "_mail_folder_tree_delta", no_listing)
+
+
 def _mk_client() -> GraphClient:
     return GraphClient(client_id="x", client_secret="y", tenant_id="z")
 

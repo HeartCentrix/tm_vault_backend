@@ -48,8 +48,11 @@ async def post_json_no_auth(
         kwargs["transport"] = _client_transport
     async with httpx.AsyncClient(**kwargs) as raw:
         from shared.provider_http import download_client
+        from shared.graph_ratelimit import resend_on_429
         client = download_client(raw, graph_client)
-        resp = await client.post(url, json=body)
+        # A 429 (Exchange IncomingBytes throttle) means the item was not imported: wait Microsoft's
+        # Retry-After and resend, bounded (shared rule for every write to Microsoft).
+        resp = await resend_on_429(lambda: client.post(url, json=body))
         resp.raise_for_status()
         return resp.json() if resp.content else {}
 

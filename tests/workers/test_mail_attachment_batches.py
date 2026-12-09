@@ -68,8 +68,10 @@ def capture(monkeypatch):
     async def no_parents_done(snapshot_id): return set()
     async def save_nothing(items): pass
     async def heal_nothing(*args): return []
+    async def drop_nothing(snapshot_id, message_ids): return 0
     namespace.update(_mail_attachment_parents_done=no_parents_done, _save_mail_attachment_items=save_nothing,
-                     _mail_attachments_to_heal=heal_nothing)
+                     _mail_attachments_to_heal=heal_nothing, _drop_unresolved_mail_attachments=drop_nothing,
+                     httpx=httpx)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     worker = SimpleNamespace(worker_id="test-mail", ledger={})
     worker._shard_failure_ledger = lambda: worker.ledger
@@ -389,6 +391,48 @@ async def test_failed_content_download_is_repaired_before_the_mailbox_settles(ca
     assert all(item.extra_data["resolved"] for item in items)
     assert capture[-1]["_mail_attachment_gap"](items) == 0
     assert calls == ["binary", "binary"]
+
+
+def _http_error(status):
+    request = httpx.Request("GET", "https://graph.microsoft.com/v1.0/x/$value")
+    return httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(status, request=request))
+
+
+@pytest.mark.parametrize("status, permanent", [(429, False), (503, False), (404, True), (410, True)])
+async def test_a_failed_download_is_retryable_unless_microsoft_refused_it_for_good(capture, status, permanent):
+    """A 429 that outlasted the retries is fetched again by the next run (the heal reads resolved=false
+    rows); a 404/410 is not asked for again every run."""
+    att = attachment("binary")
+    del att["contentBytes"]
+    graph = Graph([{"m": response("m", [att])}, {"m": response("m", [att])}])
+
+    async def fail(*args, **kwargs):
+        raise _http_error(status)
+
+    graph.get_message_attachment_content = fail
+    items, _ = await run_capture(capture, graph, ["m"])
+    assert items[0].extra_data["resolved"] is False
+    assert bool(items[0].extra_data.get("permanent")) is permanent
+
+
+async def test_carried_failed_rows_are_dropped_before_their_messages_are_fetched(capture):
+    """The carry copied the prior's resolved=false row into this snapshot before the attachment phase;
+    it must go first, or the refetched row is skipped as a conflict and the message stays 'done'."""
+    worker, resource, snapshot, tenant, ns = capture
+    calls = []
+
+    async def drop(snapshot_id, message_ids):
+        calls.append((snapshot_id, sorted(message_ids)))
+        return 1
+
+    async def parents_done(snapshot_id):
+        assert calls, "carried rows must be dropped before the done-set is read"
+        return set()
+    ns["_drop_unresolved_mail_attachments"], ns["_mail_attachment_parents_done"] = drop, parents_done
+    graph = Graph([{"m1": response("m1", [attachment("a")]), "m2": response("m2", [attachment("b")])}])
+    items, _ = await run_capture(capture, graph, ["m1", "m2"])
+    assert calls == [(snapshot.id, ["m1", "m2"])]
+    assert sorted(i.external_id for i in items) == ["m1::a", "m2::b"]
 
 
 async def test_paused_turn_keeps_finished_messages_and_resume_skips_them(capture):

@@ -112,7 +112,8 @@ async def test_endless_throttle_is_still_bounded(sleeps):
     summary = await _run(_Graph(always_429=True))
     assert summary["failed"] == 1
     assert summary["items"][0]["reason"].startswith("exhausted: HTTPStatusError")
-    assert sum(sleeps) <= 900.0
+    # Each pass is bounded (900 s of waits); restore_passes adds at most 4 more passes, <=900 s apart.
+    assert sum(sleeps) <= 5 * 900.0 + 4 * 900.0
 
 
 async def test_throttled_attachment_post_is_retried(sleeps):

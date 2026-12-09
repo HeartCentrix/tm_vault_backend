@@ -674,3 +674,49 @@ async def test_reuse_marks_items_with_a_hash_join_whatever_the_statistics(store)
     finally:
         event.remove(engine, 'before_cursor_execute', record)
     assert seen == ['SET off', 'UPDATE', 'SET on']
+
+
+async def test_microsoft_folder_key_next_link_pages_a_large_folder(store):
+    # TM 2026-12-09: every archive folder over one 1,000-item page failed enumeration_failed with
+    # observed_count 0. Microsoft's items nextLink keys the folder as folders('<id>'), per
+    # learn.microsoft.com mailboxfolder-list-items; the cursor check only accepted folders/<id>.
+    from shared.archive_capture import ArchivePageError
+    fid = 'NJWt2LeVEAAAIBDAAAAA=='
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': [{'id': fid, 'displayName': 'Big', 'childFolderCount': 0,
+                                        'totalItemCount': 2}]}, BASE)
+    items = await ledger.claim_scope()
+    # Live shape (dev tenant, 2026-12-09): Microsoft capitalises Exchange/Mailboxes in the nextLink.
+    nxt = (BASE.replace('admin/exchange/mailboxes', 'admin/Exchange/Mailboxes')
+           + f"('{fid}')/items?%24select=id%2cchangeKey%2csize%2ctype&%24top=1000&%24skip=1000")
+    await ledger.page(items, {'value': [{'id': 'EDSVrdi3lRAAE9J-20AAA=', 'changeKey': 'a'}],
+                              '@odata.nextLink': nxt}, items['next_url'])
+    await ledger.page(items, {'value': [{'id': 'EDSVrdi3lRAAE9J-2zAAA=', 'changeKey': 'b'}]}, nxt)
+    state = await ledger.summary()
+    assert state['items_enumerated'] == 2
+    assert state['folders_failed'] == 0
+    for other in (BASE + "('other')/items?%24skip=1000", BASE + f"('{fid}')/childFolders?%24skip=1000",
+                  BASE.replace('MBX:Primary', 'MBX:Elsewhere') + f"('{fid}')/items?%24skip=1000"):
+        with pytest.raises(ArchivePageError, match='changed scope'):
+            from shared.archive_capture import validate_cursor
+            validate_cursor(other, BASE, 'items', fid)
+    validate_cursor(BASE + f"(%27{fid}%27)/items?%24skip=1000", BASE, 'items', fid)
+    validate_cursor(BASE.replace('admin/exchange/mailboxes', 'admin/Exchange/Mailboxes') + '?%24skip=200', BASE, 'root', None)
+    with pytest.raises(ArchivePageError, match='changed scope'):  # ids keep their case
+        validate_cursor(BASE + f"('{fid.lower()}')/items?%24skip=1000", BASE, 'items', fid)
+
+
+async def test_failed_folder_keeps_the_error_message_and_logs_it(store, caplog):
+    from shared.archive_capture import ArchivePageError
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': [{'id': 'f', 'displayName': 'Inbox', 'childFolderCount': 0}]}, BASE)
+    items = await ledger.claim_scope()
+    with caplog.at_level('WARNING'):
+        await ledger.fail_scope(items, ArchivePageError('archive continuation changed scope'))
+    async with store.factory() as db:
+        row = await db.get(models.ArchiveFolderWork, (ledger.fence.snapshot_id, ledger.generation, items['scope_key']))
+    assert row.gap_kind == 'enumeration_failed'
+    assert row.evidence['error']['message'] == 'archive continuation changed scope'
+    assert 'archive continuation changed scope' in caplog.text

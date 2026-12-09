@@ -49,3 +49,57 @@ def test_a_failed_lookup_leaves_the_master_without_cancellations():
     rows = _masters(3)
     asyncio.run(_bw._capture_calendar_cancellations(_Graph(status=429), "user", rows))
     assert not any("cancelledOccurrences" in r[3]["raw"] for r in rows)
+
+
+def _cal_masters(spec):
+    return [("CALENDAR_EVENT", mid, mid, {"raw": {"type": "seriesMaster", "id": mid, "changeKey": "v1"},
+                                          "calendarId": cal}) for mid, cal in spec]
+
+
+class _MixedGraph:
+    """m-404's master is gone (not a gap); every other lookup answers its calendar's status."""
+    def __init__(self, status_of):
+        self.status_of = status_of
+
+    async def batch(self, requests):
+        out = {}
+        for r in requests:
+            status = 404 if "m-404" in r.url else self.status_of
+            out[r.id] = SimpleNamespace(status=status, body={"changeKey": "v1", "cancelledOccurrences": ["x"]})
+        return out
+
+
+def test_throttled_lookups_name_their_calendars_for_a_re_read():
+    """The run that stored a master without its cancellations must re-list that calendar next run
+    (its sweep/refresh stamp is dropped), not a week later at the next sweep."""
+    rows = _cal_masters([("m1", "cal-a"), ("m2", "cal-b"), ("m-404", "cal-c")])
+    assert asyncio.run(_bw._capture_calendar_cancellations(_MixedGraph(429), "user", rows)) == {"cal-a", "cal-b"}
+    rows = _cal_masters([("m1", "cal-a"), ("m-404", "cal-c")])
+    assert asyncio.run(_bw._capture_calendar_cancellations(_MixedGraph(200), "user", rows)) == set()
+    assert rows[0][3]["raw"]["cancelledOccurrences"] == ["x"]
+
+
+def test_a_batch_that_raised_a_throttle_names_every_calendar_left():
+    import httpx
+
+    class Raising:
+        async def batch(self, requests):
+            req = httpx.Request("POST", "https://graph.microsoft.com/v1.0/$batch")
+            raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+    rows = _cal_masters([("m1", "cal-a"), ("m2", "cal-b")])
+    assert asyncio.run(_bw._capture_calendar_cancellations(Raising(), "user", rows)) == {"cal-a", "cal-b"}
+
+
+def test_forgetting_a_calendar_refresh_drops_only_its_stamps():
+    extra = {"calendar_events_swept_at": {"cal-a": "t1", "cal-b": "t2"},
+             "calendar_subcalendar_fetched_at": {"cal-a": "t3"}, "other": 1}
+    assert _bw._forget_calendar_refresh(extra, {"cal-a"}) == {
+        "calendar_events_swept_at": {"cal-b": "t2"}, "calendar_subcalendar_fetched_at": {}, "other": 1}
+    assert extra["calendar_events_swept_at"] == {"cal-a": "t1", "cal-b": "t2"}   # not mutated
+
+
+def test_calendar_handler_settles_partial_and_forgets_the_refresh_of_throttled_calendars():
+    src = (_REPO / "workers" / "backup-worker" / "main.py").read_text()
+    call = src.index("= await _capture_calendar_cancellations(graph_client, user_id, out_rows)")
+    after = src[call:call + 1500]
+    assert "_stamp_snapshot_degraded(" in after and "_forget_calendar_refresh(r.extra_data" in after

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from shared import archive_graph
@@ -24,6 +24,7 @@ from shared import archive_graph
 # restore + enrichment paths stage through it). Re-exported here so restore-path
 # callers and test_archive_restore's `ar.post_json_no_auth` keep resolving.
 from shared.archive_export import post_json_no_auth  # noqa: F401
+from shared.restore_passes import ThrottlePasses, write_may_have_run
 
 
 def resolve_target_mailbox_id(items: List[Any]) -> Optional[str]:
@@ -108,6 +109,41 @@ class ArchiveRestoreEngine:
                 await asyncio.sleep(delay)
         return None
 
+    async def _import(self, import_url: str, mailbox_id: str, folder_id: str, blob: bytes, mode: str,
+                      ours: set) -> None:
+        """Import one blob. A 5xx, timeout or dropped connection may still have created the item, and
+        a repeat import makes a 2nd copy (live 2026-12-09). So after such an error look for an item
+        created in the folder since just before the send that this job did not make: found → it
+        landed, done; none → resend (bounded). A 429 is re-raised for ThrottlePasses."""
+        resends = int(os.getenv("ARCHIVE_IMPORT_UNCONFIRMED_RESENDS", "2"))
+        backoff = float(os.getenv("ARCHIVE_IMPORT_UNCONFIRMED_BACKOFF_S", "5"))
+        for attempt in range(resends + 1):
+            # createdDateTime is Microsoft's whole-second clock: allow for that and clock skew.
+            since = datetime.now(timezone.utc) - timedelta(seconds=60)
+            try:
+                r = await archive_graph.import_item(self.post_json, import_url, folder_id, blob, mode=mode)
+                ours.add((r or {}).get("itemId"))
+                return
+            except Exception as e:
+                if not write_may_have_run(e):
+                    raise
+                # ponytail: lists the whole folder per unconfirmed import (rare); another writer into the
+                # same folder in the same minute would read as "landed". Filter server-side if it matters.
+                landed = [i["id"] for i in await archive_graph.list_archive_items(
+                              self.gc, mailbox_id, folder_id, select="id,createdDateTime")
+                          if i.get("id") not in ours
+                          and (_parse_expiry(i.get("createdDateTime")) or since) > since]
+                if landed:
+                    ours.add(landed[0])
+                    print(f"[{self.worker_id}] [ARCHIVE_RESTORE] import {type(e).__name__} but the item "
+                          f"landed — not resent")
+                    return
+                if attempt == resends:
+                    raise
+                print(f"[{self.worker_id}] [ARCHIVE_RESTORE] import {type(e).__name__}, item not in the "
+                      f"folder — resending ({attempt + 1}/{resends})")
+                await asyncio.sleep(backoff * (attempt + 1))
+
     async def run(
         self, items: List[Any], *, mailbox_id: Optional[str] = None, mode: str = "create",
         target_folder: Optional[str] = None, user_id: Optional[str] = None,
@@ -133,8 +169,12 @@ class ArchiveRestoreEngine:
         import_url, expiry = await archive_graph.create_import_session(self.gc, mailbox_id)
         exp_dt = _parse_expiry(expiry)
         created = failed = 0
+        ours: set = set()   # item ids this job imported: never mistaken for an unconfirmed one
 
-        for it in items:
+        # One import POST per item: a throttled one (429) imported nothing, so a later pass
+        # re-runs it without a duplicate.
+        passes = ThrottlePasses(items)
+        async for it in passes:
             # Refresh the preauth session before it lapses mid-restore.
             if self._near_expiry(exp_dt):
                 import_url, expiry = await archive_graph.create_import_session(self.gc, mailbox_id)
@@ -152,14 +192,17 @@ class ArchiveRestoreEngine:
                 if not blob:
                     failed += 1
                     continue
-                await archive_graph.import_item(self.post_json, import_url, folder_id, blob, mode=mode)
+                await self._import(import_url, mailbox_id, folder_id, blob, mode, ours)
                 created += 1
             except Exception as e:
+                if passes.retry_later(it, e):
+                    continue
                 print(
                     f"[{self.worker_id}] [ARCHIVE_RESTORE] import failed "
                     f"item={getattr(it, 'external_id', None)}: {type(e).__name__}: {e}"
                 )
                 failed += 1
+        failed += len(passes.left)
 
         dest = f"folder={name!r} (primary mbx {mailbox_id})" if folder_override else f"mailbox={mailbox_id}"
         print(f"[{self.worker_id}] [ARCHIVE_RESTORE] {dest} created={created} failed={failed}")

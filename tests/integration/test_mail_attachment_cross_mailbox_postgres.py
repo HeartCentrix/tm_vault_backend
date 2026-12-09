@@ -146,7 +146,7 @@ async def env(monkeypatch):
     path = Path(__file__).resolve().parents[2] / "workers/backup-worker/main.py"
     tree = ast.parse(path.read_text())
     names = {"_usermail_backup_attachments", "EnumerationFailed", "mailbox_batch_concurrency",
-             "_mail_attachment_parents_done", "small_attachment_reader", "mail_attachment_batch_max_bytes",
+             "_mail_attachment_parents_done", "_drop_unresolved_mail_attachments", "small_attachment_reader", "mail_attachment_batch_max_bytes",
              "gather_bounded"}
     nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
              and n.name in names]

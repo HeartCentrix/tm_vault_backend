@@ -217,3 +217,140 @@ async def test_run_target_folder_unavailable_fails_cleanly(monkeypatch):
     eng = ar.ArchiveRestoreEngine(_GC(), download_blob=_dl(None))
     out = await eng.run([_Item("a", "F1")], target_folder="dddd", user_id="u1")
     assert out["created"] == 0 and out["failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_post_json_no_auth_waits_out_a_429_and_resends(monkeypatch):
+    # Real tenant 2026-12-09: archive export staging got 429 (IncomingBytes) mid-run and
+    # failed 905 of 1,355 items; a 429 means the import was not taken, so it is resent.
+    import httpx
+    import shared.archive_export as ae
+    calls, slept = [], []
+
+    async def _sleep(s):
+        slept.append(s)
+    monkeypatch.setattr(ae.asyncio, "sleep", _sleep)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) < 3:
+            return httpx.Response(429, headers={"Retry-After": "7"}, json={"error": {"code": "ApplicationThrottled"}})
+        return httpx.Response(200, json={"itemId": "OK"})
+
+    res = await ar.post_json_no_auth("https://outlook.office365.com/import?t=1", {"Data": "x"},
+                                     _client_transport=httpx.MockTransport(_handler))
+    assert res == {"itemId": "OK"}
+    assert len(calls) == 3 and slept == [7.0, 7.0]
+
+
+@pytest.mark.asyncio
+async def test_post_json_no_auth_gives_up_after_bounded_429s(monkeypatch):
+    import httpx
+    import shared.archive_export as ae
+
+    async def _sleep(s):
+        pass
+    monkeypatch.setattr(ae.asyncio, "sleep", _sleep)
+    monkeypatch.setenv("GRAPH_WRITE_429_RETRIES", "2")
+    transport = httpx.MockTransport(lambda r: httpx.Response(429, headers={"Retry-After": "1"}))
+    with pytest.raises(httpx.HTTPStatusError):
+        await ar.post_json_no_auth("https://outlook.office365.com/import?t=1", {"Data": "x"},
+                                   _client_transport=transport)
+
+
+# ── A 5xx / timeout on an import may still have created the item (live 2026-12-09: Microsoft 503'd
+#    1 of 1,355 imports; a repeat import of the same blob makes a 2nd copy). After such an error the
+#    engine looks for an item created in the folder since just before the send that this job did not
+#    make: found → counted created, not resent; none → resent (bounded). ──
+
+import httpx  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+
+def _http(status):
+    req = httpx.Request("POST", "https://o/import")
+    return httpx.HTTPStatusError(f"{status}", request=req, response=httpx.Response(status, request=req))
+
+
+def _fakes(monkeypatch, outcomes, folder_items):
+    """outcomes: per import call, an exception to raise, or None = success. A failed import whose
+    outcome is the string 'landed' raises a 503 but the item exists in the folder."""
+    calls = []
+
+    async def _session(gc, mailbox_id, **kw):
+        return ("https://o/import", "2999-01-01T00:00:00Z")
+
+    async def _import(post_json, url, folder_id, blob, **kw):
+        n = len(calls)
+        calls.append(folder_id)
+        out = outcomes[n] if n < len(outcomes) else None
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if out == "landed":
+            folder_items.append({"id": f"NEW{n}", "createdDateTime": now})
+            raise _http(503)
+        if out is not None:
+            raise out
+        folder_items.append({"id": f"NEW{n}", "createdDateTime": now})
+        return {"itemId": f"NEW{n}", "changeKey": "CK"}
+
+    async def _list(gc, mailbox_id, folder_id, **kw):
+        return list(folder_items)
+
+    monkeypatch.setattr(archive_graph, "create_import_session", _session)
+    monkeypatch.setattr(archive_graph, "import_item", _import)
+    monkeypatch.setattr(archive_graph, "list_archive_items", _list)
+    monkeypatch.setenv("ARCHIVE_IMPORT_UNCONFIRMED_BACKOFF_S", "0")
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_import_503_that_landed_is_counted_created_not_resent(monkeypatch):
+    folder = [{"id": "OLD", "createdDateTime": "2020-01-01T00:00:00Z"}]
+    calls = _fakes(monkeypatch, [None, "landed", None], folder)
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run(
+        [_Item("a", "F"), _Item("b", "F"), _Item("c", "F")])
+    assert out == {"created": 3, "failed": 0}
+    assert len(calls) == 3                       # b was not resent
+    assert len(folder) == 4                      # OLD + a, b, c: no duplicate
+
+
+@pytest.mark.asyncio
+async def test_import_503_that_did_not_land_is_resent_once(monkeypatch):
+    folder = []
+    calls = _fakes(monkeypatch, [None, _http(503), None], folder)
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run(
+        [_Item("a", "F"), _Item("b", "F")])
+    assert out == {"created": 2, "failed": 0}
+    assert len(calls) == 3 and len(folder) == 2  # b resent once, one copy each
+
+
+@pytest.mark.asyncio
+async def test_import_timeout_that_did_not_land_is_resent(monkeypatch):
+    folder = []
+    calls = _fakes(monkeypatch, [httpx.ReadTimeout("t"), None], folder)
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run([_Item("a", "F")])
+    assert out == {"created": 1, "failed": 0} and len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_import_503_every_time_fails_after_bounded_resends(monkeypatch):
+    monkeypatch.setenv("ARCHIVE_IMPORT_UNCONFIRMED_RESENDS", "2")
+    folder = []
+    calls = _fakes(monkeypatch, [_http(503)] * 10, folder)
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run([_Item("a", "F")])
+    assert out == {"created": 0, "failed": 1}
+    assert len(calls) == 3                       # first send + 2 resends
+    assert folder == []
+
+
+@pytest.mark.asyncio
+async def test_import_400_is_failed_without_a_folder_check(monkeypatch):
+    folder = []
+    calls = _fakes(monkeypatch, [_http(400)], folder)
+
+    async def _no_list(*a, **k):
+        raise AssertionError("a 400 must not trigger the folder check")
+
+    monkeypatch.setattr(archive_graph, "list_archive_items", _no_list)
+    out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None)).run([_Item("a", "F")])
+    assert out == {"created": 0, "failed": 1} and len(calls) == 1

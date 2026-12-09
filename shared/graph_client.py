@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import httpx
+from shared.graph_ratelimit import parse_retry_after, resend_on_429, retry_wait
 from contextlib import contextmanager, asynccontextmanager
 from contextvars import ContextVar
 from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, List, Optional, Dict, Any, Set, Tuple, Union
@@ -130,6 +131,12 @@ def _auth_retry_budget(resp: httpx.Response) -> int:
 # Between expired-token re-mints. Graph keeps rejecting for a few seconds (rehearsal sim:
 # a 5 s window); back-to-back retries all landed in it. 2 retries span > 5 s.
 EXPIRED_TOKEN_RETRY_WAIT_S = 3.0
+
+
+def _still_throttled(resp: httpx.Response, stage: str) -> ProviderReadError:
+    """A write still answered 429 after resend_on_429: Microsoft did not run it. Raised as a
+    throttle (restore_passes.is_throttle_failure) so a restore's later pass may run it again."""
+    return ProviderReadError(stage, status=429, retry_after=parse_retry_after(resp.headers.get("Retry-After")))
 
 
 def _parse_retry_after(resp: httpx.Response, default: float = 30.0, cap: float = 120.0) -> float:
@@ -1543,7 +1550,7 @@ class GraphClient:
             req_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
             if headers:
                 req_headers.update(headers)
-            resp = await client.post(url, headers=req_headers, json=payload)
+            resp = await resend_on_429(lambda: client.post(url, headers=req_headers, json=payload))
             resp.raise_for_status()
             return resp.json() if resp.content else {}  # $ref writes answer 204 with no body
 
@@ -1565,7 +1572,7 @@ class GraphClient:
             elif isinstance(content, str):
                 content = content.encode('utf-8')
 
-            resp = await client.put(url, headers=req_headers, content=content)
+            resp = await resend_on_429(lambda: client.put(url, headers=req_headers, content=content))
             resp.raise_for_status()
             return resp.json() if resp.content else {}
 
@@ -1575,7 +1582,7 @@ class GraphClient:
         token = await self._get_token()
         async with self._http_session() as client:
             req_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-            resp = await client.patch(url, headers=req_headers, json=payload)
+            resp = await resend_on_429(lambda: client.patch(url, headers=req_headers, json=payload))
             resp.raise_for_status()
             return resp.json() if resp.content else {}  # PATCH /users answers 204 with no body
 
@@ -1585,7 +1592,7 @@ class GraphClient:
         token = await self._get_token()
         async with self._http_session() as client:
             headers = {"Authorization": f"Bearer {token}"}
-            resp = await client.delete(url, headers=headers)
+            resp = await resend_on_429(lambda: client.delete(url, headers=headers))
             resp.raise_for_status()
     
     # System mailbox display-name prefixes Microsoft creates and never wants backed up.
@@ -6048,9 +6055,14 @@ class GraphClient:
     # for restore — the event is freshly created so size limits aren't an issue
     # in practice for typical attachments under 3MB).
 
-    async def create_calendar_event(self, user_id: str, event_payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def create_calendar_event(self, user_id: str, event_payload: Dict[str, Any],
+                                    transaction_id: Optional[str] = None) -> Dict[str, Any]:
         """POST /users/{id}/events. Strips server-set read-only fields
         so Graph re-mints them on create.
+
+        With ``transaction_id`` the create is idempotent (Graph's event ``transactionId`` exists so
+        a client can resend a create whose answer it lost), so a 5xx / dropped connection is resent
+        with the same id. Without one it is never resent: Microsoft may already have created it.
 
         The restore-worker's ``_afi_transform_event_for_restore`` is the
         layer that handles identity-bound stripping (organizer /
@@ -6068,7 +6080,18 @@ class GraphClient:
             "@odata.etag", "@odata.context",
         }
         clean = {k: v for k, v in event_payload.items() if k not in readonly}
-        return await self._post(url, clean)
+        if not transaction_id:
+            return await self._post(url, clean)
+        clean["transactionId"] = transaction_id
+        attempts = 3
+        for attempt in range(attempts):
+            try:
+                return await self._post(url, clean)
+            except (httpx.HTTPStatusError, httpx.TransportError) as e:
+                status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+                if attempt == attempts - 1 or (status is not None and status < 500):
+                    raise
+                await asyncio.sleep(retry_wait(status, None, attempt))
 
     async def cancel_restored_calendar_occurrence(
         self, user_id: str, master_id: str, day: date, series_zone: Optional[str],
@@ -6300,6 +6323,13 @@ class GraphClient:
             if with_stats else sel_base
         )
         stats_degraded = False
+        # Primary mailbox: one paged mailFolders/delta listing instead of the level-by-level walk
+        # (1,542 folders: 4 pages / 2.3 s vs 385.7 s, same ids and paths). The walk stays for
+        # archive / recoverable roots and whenever the listing cannot be trusted.
+        if not well_known_root:
+            fast = await self._mail_folder_tree_delta(user_id, with_stats)
+            if fast is not None:
+                return await self._enrich_toplevel_sizes(user_id, fast) if with_stats and fast else fast
 
         async def _fetch_roots(url: str, params: Dict[str, str]):
             nonlocal sel_stats, stats_degraded
@@ -6487,19 +6517,77 @@ class GraphClient:
         # net. Strictly advisory: any failure (beta drift, throttling)
         # leaves the tree exactly as the v1.0 walk built it.
         if with_stats and not stats_degraded and not well_known_root and tree:
-            try:
-                beta = await self._get(
-                    f"{self.GRAPH_URL.replace('/v1.0', '/beta')}/users/{user_id}/mailFolders",
-                    params={"$top": "200", "$select": "id,sizeInBytes"},
-                )
-                for f in beta.get("value", []) or []:
-                    fid = f.get("id")
-                    entry = tree.get(fid)
-                    if fid and isinstance(entry, dict):
-                        entry["sizeInBytes"] = int(f.get("sizeInBytes") or 0)
-            except Exception:
-                pass
+            tree = await self._enrich_toplevel_sizes(user_id, tree)
 
+        return tree
+
+    async def _enrich_toplevel_sizes(self, user_id: str, tree: Dict[str, Any]) -> Dict[str, Any]:
+        """Best-effort beta sizeInBytes for top-level folders (see get_mail_folder_tree)."""
+        try:
+            beta = await self._get(
+                f"{self.GRAPH_URL.replace('/v1.0', '/beta')}/users/{user_id}/mailFolders",
+                params={"$top": "200", "$select": "id,sizeInBytes"},
+            )
+            for f in beta.get("value", []) or []:
+                fid = f.get("id")
+                entry = tree.get(fid)
+                if fid and isinstance(entry, dict):
+                    entry["sizeInBytes"] = int(f.get("sizeInBytes") or 0)
+        except Exception:
+            pass
+        return tree
+
+    async def _mail_folder_tree_delta(self, user_id: str, with_stats: bool) -> Optional[Dict[str, Any]]:
+        """The primary mailbox tree (same shape as the walk) from one paged mailFolders/delta
+        listing, or None when it cannot be trusted (request failed, or a folder's parent chain does
+        not reach the one root): the caller then walks. Hidden folders and their subtrees are left
+        out, as the walk's /mailFolders and /childFolders listings leave them out."""
+        select = "id,displayName,parentFolderId,isHidden" + (",totalItemCount,unreadItemCount" if with_stats else "")
+        rows: Dict[str, Dict[str, Any]] = {}
+        try:
+            async for page in self._iter_pages(
+                    f"{self.GRAPH_URL}/users/{user_id}/mailFolders/delta",
+                    params={"$select": select}, headers={"Prefer": "odata.maxpagesize=999"}):
+                for f in page.get("value", []) or []:
+                    if f.get("id") and not f.get("@removed"):
+                        rows[f["id"]] = f
+        except Exception as exc:
+            print(f"[GraphClient] folder listing for {user_id} failed ({type(exc).__name__}); walking the tree")
+            return None
+        roots = {f.get("parentFolderId") for f in rows.values()} - set(rows)
+        if len(roots) != 1:
+            if rows:
+                print(f"[GraphClient] folder listing for {user_id} has {len(roots)} roots; walking the tree")
+            return None
+        root = roots.pop()
+        paths: Dict[str, Optional[str]] = {}   # fid -> path; None = hidden (itself or an ancestor)
+
+        def resolve(fid: str) -> Optional[str]:
+            chain = []
+            while fid not in paths and fid != root:
+                if fid in chain or fid not in rows:
+                    raise LookupError(fid)
+                chain.append(fid)
+                fid = rows[fid].get("parentFolderId")
+            base = paths[fid] if fid != root else ""
+            for cid in reversed(chain):
+                f = rows[cid]
+                base = None if base is None or f.get("isHidden") else f"{base}/{f.get('displayName') or '(unnamed)'}"
+                paths[cid] = base
+            return base
+
+        tree: Dict[str, Any] = {}
+        try:
+            for fid, f in rows.items():
+                path = paths[fid] if fid in paths else resolve(fid)
+                if path is None:
+                    continue
+                tree[fid] = path if not with_stats else {
+                    "path": path, "totalItemCount": int(f.get("totalItemCount") or 0),
+                    "unreadItemCount": int(f.get("unreadItemCount") or 0), "sizeInBytes": 0}
+        except LookupError:
+            print(f"[GraphClient] folder listing for {user_id} has a broken parent chain; walking the tree")
+            return None
         return tree
 
     async def resolve_mail_folder_path(
@@ -6696,6 +6784,18 @@ class GraphClient:
             url = resp.get("@odata.nextLink")
         return out
 
+    async def find_messages_by_internet_message_id(
+        self, user_id: str, folder_id: str, internet_message_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Messages in the folder with this internetMessageId → ``[{id, createdDateTime}]``. A restore
+        uses it after an unconfirmed create (5xx / timeout) to tell "Microsoft made it" from "resend"."""
+        imid = internet_message_id.replace("'", "''")
+        resp = await self._get(
+            f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{folder_id}/messages",
+            {"$filter": f"internetMessageId eq '{imid}'", "$select": "id,createdDateTime"},
+        )
+        return list((resp or {}).get("value") or []) if isinstance(resp, dict) else []
+
     async def create_message_in_folder(
         self,
         user_id: str,
@@ -6751,10 +6851,8 @@ class GraphClient:
         }
         body = _b64.b64encode(mime_bytes)
         async with self._http_session() as client:
-            resp = await client.post(url, headers=headers, content=body)
-            if resp.status_code == 429 or resp.status_code == 503:
-                await asyncio.sleep(_parse_retry_after(resp))
-                resp = await client.post(url, headers=headers, content=body)
+            # Never resent on 5xx: Microsoft may already have created the message.
+            resp = await resend_on_429(lambda: client.post(url, headers=headers, content=body))
             if resp.status_code >= 400:
                 raise RuntimeError(
                     f"create_mime_message {resp.status_code}: {resp.text[:300]}"
@@ -6810,10 +6908,14 @@ class GraphClient:
             "Content-Type": "application/octet-stream",
         }
         async with self._http_session() as c:
-            resp = await c.put(url, headers=headers, content=body)
-            if resp.status_code in (429, 503):
+            resp = await resend_on_429(lambda: c.put(url, headers=headers, content=body))
+            if resp.status_code == 503 and conflict_behavior == "replace":
+                # Only an overwrite is safe to resend: with "rename" a write that landed before
+                # the 503 comes back as a second file ("name 1.ext").
                 await asyncio.sleep(_parse_retry_after(resp))
                 resp = await c.put(url, headers=headers, content=body)
+            if resp.status_code == 429:
+                raise _still_throttled(resp, "upload_small_file_to_drive")
             if resp.status_code >= 400:
                 raise RuntimeError(
                     f"upload_small_file_to_drive {resp.status_code}: "
@@ -6880,7 +6982,9 @@ class GraphClient:
             }
         }
         async with self._http_session() as c:
-            session_resp = await c.post(create_url, headers=create_headers, json=create_payload)
+            session_resp = await resend_on_429(lambda: c.post(create_url, headers=create_headers, json=create_payload))
+            if session_resp.status_code == 429:
+                raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:
                 raise RuntimeError(
                     f"createUploadSession {session_resp.status_code}: {session_resp.text[:300]}"
@@ -6993,9 +7097,11 @@ class GraphClient:
         aligned = max(CHUNK_ALIGN, (chunk_size // CHUNK_ALIGN) * CHUNK_ALIGN)
 
         async with self._http_session() as c:
-            session_resp = await c.post(
+            session_resp = await resend_on_429(lambda: c.post(
                 create_url, headers=create_headers, json=create_payload,
-            )
+            ))
+            if session_resp.status_code == 429:
+                raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:
                 raise RuntimeError(
                     f"createUploadSession {session_resp.status_code}: "

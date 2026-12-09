@@ -270,6 +270,7 @@ class JobResponse(BaseModel):
     updatedAt: str
     completedAt: Optional[str] = None
     errorMessage: Optional[str] = None
+    waiting: Optional[str] = None   # "download_slot": an export queued for a free worker slot
     # Derived live rollup from the snapshots table. The Job row's own
     # progress_pct / items_processed columns are write-once at terminal
     # state and not authoritative — these fields are computed on read so

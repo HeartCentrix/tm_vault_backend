@@ -194,7 +194,7 @@ async def consume_enrich_priority():
                         logger.warning("[%s] enrich message with no resourceId — skip", WORKER_ID)
                         continue
                     logger.info("[%s] on-demand enrich for resource %s", WORKER_ID, resource_id)
-                    result = await enrich_one_resource(resource_id)
+                    result = await eng.resume_after_cooldown(lambda: enrich_one_resource(resource_id))
                     logger.info("[%s] on-demand enrich %s: %s", WORKER_ID, resource_id, result)
                 except Exception as e:  # noqa: BLE001
                     logger.exception("[%s] error processing enrich message: %s", WORKER_ID, e)

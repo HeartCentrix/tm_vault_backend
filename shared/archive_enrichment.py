@@ -20,6 +20,7 @@ helpers are DB-bound and proven by the live round-trip.
 from __future__ import annotations
 
 import base64 as _b64
+import asyncio
 import os
 import hashlib as _hashlib
 import uuid as _uuid
@@ -245,6 +246,7 @@ async def enrich_resource(
     post_json=None,
     _load_pending: Optional[Callable[..., Awaitable[List[Any]]]] = None,
     _stager_factory: Optional[Callable[..., Any]] = None,
+    on_converted: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> Dict[str, Any]:
     """Enrich ONE USER_ARCHIVE resource. Returns ``{"enriched": n, "pending": m}``
     (plus ``"skipped"`` when the mailbox can't be resolved). Never raises for the
@@ -359,8 +361,26 @@ async def enrich_resource(
             db_row.name = name
             await s.commit()
 
-    n = await ae.enrich_items(stager, pending, _apply)
+    n = await ae.enrich_items(stager, pending, _apply, on_converted=on_converted)
     return {"enriched": n, "pending": len(pending)}
+
+
+async def resume_after_cooldown(run):
+    """Run ``run()`` (one resource's conversion); when Microsoft's cooldown holds a request
+    (ProviderDeferred, nothing sent), wait the asked time and run again. Converted emails are
+    saved, so each run resumes with what is left. Bounded: ARCHIVE_ENRICH_COOLDOWN_RESUMES runs
+    more (default 20), each wait capped at ARCHIVE_ENRICH_MAX_WAIT_S (900 s); past that the hold is raised."""
+    from shared.provider_admission import ProviderDeferred
+    resumes = int(os.getenv("ARCHIVE_ENRICH_COOLDOWN_RESUMES", "20"))
+    for attempt in range(resumes + 1):
+        try:
+            return await run()
+        except ProviderDeferred as held:
+            if attempt == resumes:
+                raise
+            wait = min(float(os.getenv("ARCHIVE_ENRICH_MAX_WAIT_S", "900")), max(1.0, held.retry_after or 5.0))
+            print(f"[archive_enrich] Microsoft cooldown: resuming in {wait:.0f}s ({attempt + 1}/{resumes})")
+            await asyncio.sleep(wait)
 
 
 async def enrich_selected(items, *, session_factory, graph_client_for, download_blob,
@@ -402,12 +422,25 @@ async def enrich_selected(items, *, session_factory, graph_client_for, download_
             resource = resources.get(rid)
             if resource is None:
                 continue
-            try:
-                res = await enrich_resource(
+            async def _still_pending(_s, _rid, rows=rows):
+                # Each pass converts only what is still unconverted (converted rows are saved).
+                left = []
+                for r in rows:
+                    row = await _s.get(SnapshotItem, r.id)
+                    if row is None or not (row.extra_data or {}).get("raw"):
+                        left.append(r)
+                return left
+
+            async def _one_pass(resource=resource, _still_pending=_still_pending):
+                return await enrich_resource(
                     session_factory=session_factory, resource=resource,
                     gc=await graph_client_for(resource), download_blob=download_blob,
                     upload_attachment=upload_attachment_for(resource) if upload_attachment_for else None,
-                    _load_pending=lambda _s, _rid, rows=rows: _rows_coro(rows), **engine_kw)
+                    _load_pending=_still_pending, **engine_kw)
+            try:
+                # A Microsoft cooldown pauses the conversion and resumes it (bounded passes)
+                # instead of ending a large archive export PARTIAL.
+                res = await resume_after_cooldown(_one_pass)
                 enriched += res.get("enriched", 0)
             except Exception as e:  # noqa: BLE001 - the export goes on without these rows
                 print(f"[archive_enrich] export staging failed for resource {rid}: {type(e).__name__}: {e}")
@@ -421,6 +454,3 @@ async def enrich_selected(items, *, session_factory, graph_client_for, download_
         print(f"[archive_enrich] export enrichment skipped: {type(e).__name__}: {e}")
     return enriched
 
-
-async def _rows_coro(rows):
-    return rows

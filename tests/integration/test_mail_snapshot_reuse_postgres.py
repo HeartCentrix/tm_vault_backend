@@ -326,3 +326,26 @@ async def test_pointer_to_an_overlay_has_the_overlays_totals_without_counting(ma
     finally:
         event.remove(engine, "before_cursor_execute", record)
     assert not [sql for sql in seen if "snapshot_items" in sql]
+
+
+async def test_a_legacy_prior_holding_a_failed_attachment_is_not_reused(mail):
+    """Older builds settled COMPLETED over carried resolved=false attachment rows. Pointing at such a
+    prior would keep the gap forever (the attachment heal cannot write into a pointer): copy forward so
+    the run refetches it. A clean legacy prior is reused, and marked so it is never scanned again."""
+    prior, _ = await mail.snapshot(models.SnapshotStatus.COMPLETED, rows=2, item_count=2)
+    backend = (await mail.row(prior)).backend_id
+    async with mail.factory.begin() as session:
+        tenant = await session.scalar(select(models.Resource.tenant_id))
+        session.add(models.SnapshotItem(snapshot_id=prior, tenant_id=tenant, backend_id=backend, item_type="EMAIL",
+                                        external_id="message-9", name="m9", content_size=10,
+                                        extra_data={"raw": {"id": "message-9", "hasAttachments": True}}))
+        session.add(models.SnapshotItem(snapshot_id=prior, tenant_id=tenant, backend_id=backend, item_type="EMAIL_ATTACHMENT",
+                                        external_id="message-9::1", parent_external_id="message-9",
+                                        name="a.pdf", content_size=0, extra_data={"resolved": False}))
+    target, job = await mail.snapshot()
+    assert await mail.reuse(target, job) is None
+    async with mail.factory.begin() as session:
+        await session.execute(text("UPDATE snapshot_items SET metadata = CAST(:m AS json) "
+                                   "WHERE item_type = 'EMAIL_ATTACHMENT'"), {"m": '{"resolved": true}'})
+    assert await mail.reuse(target, job) == prior
+    assert (await mail.row(prior)).extra_data.get("mail_attachment_gaps_tracked") is True

@@ -337,6 +337,12 @@ this release". You need to set only `PROVIDER_SCOPED_ADMISSION_ENABLED`. Watch t
 | `PROVIDER_5XX_DEFERRALS` | `5` | With `PROVIDER_SCOPED_ADMISSION_ENABLED` on, a request that keeps failing with a server error pauses the backup at most this many times in a row on one worker, then goes through the normal retries. Leave as is. |
 | `PROVIDER_5XX_GIVE_UP_S` | `900` | A request that has kept failing with a server error for this many seconds (counted across all workers) is recorded as failed, so that folder is marked failed and the backup ends PARTIAL instead of retrying forever. The next scheduled run tries it again. Leave as is. |
 | `CHAT_ATTACHMENT_SKIP_DOWNLOAD_ENABLED` | `true` | A chat attachment that is an unchanged, already-backed-up OneDrive file is linked, not downloaded again. |
+| `GRAPH_WRITE_429_RETRIES` | `8` | A write to Microsoft 365 (restore, export staging, archive preview) that is throttled (429) waits the time Microsoft asks for and is sent again, up to this many times. Leave as is. |
+| `GRAPH_WRITE_MAX_WAIT_S` | `900` | Longest single throttle wait a write accepts (15 minutes). A longer wait fails that item instead of holding the job. Leave as is. |
+| `RESTORE_THROTTLE_PASSES` | `5` | A restore makes up to this many passes over the items that stayed throttled, each pass only over what is still missing. Items still throttled after the last pass are listed and the job ends PARTIAL. |
+| `RESTORE_THROTTLE_WAIT_S` / `RESTORE_THROTTLE_MAX_WAIT_S` | `60` / `900` | Wait before the next restore pass, when Microsoft does not say how long; and the longest wait between passes. A cancelled job stops waiting within 15 seconds. |
+| `ARCHIVE_ENRICH_COOLDOWN_RESUMES` / `ARCHIVE_ENRICH_MAX_WAIT_S` | `20` / `900` | Archive preview and archive export conversion: when Microsoft asks to slow down, the work pauses and resumes where it stopped (never from the start), up to this many times, each wait at most 15 minutes. |
+| `MAIL_CREATE_UNCONFIRMED_RESENDS` / `ARCHIVE_IMPORT_UNCONFIRMED_RESENDS` | `2` / `2` | A mail or archive restore item whose create got a server error or timeout is looked up in the target folder first; only if it is not there is it sent again, up to this many times. Leave as is. |
 
 **Do not** add an expiry (lifecycle) rule to a bucket that holds OneDrive backups: chat attachments
 now link to those files.

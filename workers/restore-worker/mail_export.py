@@ -24,6 +24,7 @@ if os.path.isdir(_SHARED) and _SHARED not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))  # parent so `import shared.X` works
 
 from shared.mime_builder import AttachmentRef, build_eml, build_eml_streaming  # noqa: E402
+from shared.restore_passes import item_done  # noqa: E402
 from shared.mbox_writer import MboxWriter  # noqa: E402
 from shared.file_path_sanitize import sanitize_arcname  # noqa: E402
 
@@ -256,6 +257,7 @@ class FolderExportTask:
             prepared = await asyncio.gather(*(_prep(i) for i in batch))
 
             for it, data, err in prepared:
+                item_done()   # job progress: this message is finished (exported or failed)
                 if err:
                     print(f"[FolderExportTask/{self.folder_name}] ITEM FAILED ext_id={it.external_id} error={err}", flush=True)
                     result.failed_items.append({"id": it.external_id, "name": getattr(it, "name", ""), "error": err})
@@ -327,6 +329,7 @@ class FolderExportTask:
             prepared = await asyncio.gather(*(_prep(i) for i in batch))
 
             for it, eml_bytes, err in prepared:
+                item_done()   # job progress: this message is finished (exported or failed)
                 if err:
                     print(f"[FolderExportTask/{self.folder_name}] ITEM FAILED (EML path) ext_id={it.external_id} error={err}", flush=True)
                     result.failed_items.append({

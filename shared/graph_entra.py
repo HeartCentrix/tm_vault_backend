@@ -105,8 +105,9 @@ async def sieve_existence(
     graph_client: Any, spec: SectionSpec, ids: List[str],
 ) -> Dict[str, bool]:
     """Return `{id: exists}` by issuing a chunked /$batch of GETs.
-    404 → absent; 2xx → present; anything else → treated as absent
-    (caller will retry on real failures via the outer loop)."""
+    Only 404 → absent. Anything else (2xx, 429, 5xx, no answer) → present: an unanswered lookup
+    treated as absent re-created (duplicated) a live object; as present, a missing one fails its
+    PATCH with 404 instead."""
     requests = [
         BatchRequest(
             id=f"exist-{i}",
@@ -120,7 +121,7 @@ async def sieve_existence(
     for (req, resp) in zip(requests, responses):
         oid = req.url.split("?")[0].rsplit("/", 1)[-1]
         status = (resp or {}).get("status")
-        out[oid] = status is not None and 200 <= status < 300
+        out[oid] = status != 404
     return out
 
 

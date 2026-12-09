@@ -93,6 +93,7 @@ _ITEM_SELECT = "id,changeKey,lastModifiedDateTime,size,type"
 
 async def list_archive_items(
     gc, mailbox_id: str, folder_id: str, *, version: Optional[str] = None,
+    select: str = _ITEM_SELECT,
 ) -> List[Dict[str, Any]]:
     """All items in a folder (paged via @odata.nextLink), lightweight fields only.
 
@@ -105,7 +106,7 @@ async def list_archive_items(
     """
     url = (
         f"{_base(version)}/admin/exchange/mailboxes/{mailbox_id}"
-        f"/folders/{folder_id}/items?$top=200&$select={_ITEM_SELECT}"
+        f"/folders/{folder_id}/items?$top=200&$select={select}"
     )
     out: List[Dict[str, Any]] = []
     while url:

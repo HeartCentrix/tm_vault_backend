@@ -278,7 +278,7 @@ async def test_preauthenticated_archive_import_is_metered_without_auth_or_replay
     async def handler(request):
         sent.append(request)
         assert 'authorization' not in request.headers
-        return httpx.Response(429, headers={'Retry-After': '600'})
+        return httpx.Response(429, headers={'Retry-After': '3600'})  # beyond any write wait cap
     with pytest.raises(httpx.HTTPStatusError):
         await post_json_no_auth('https://outlook.office365.com/synthetic/import', {},
             graph_client=Owner(), _client_transport=httpx.MockTransport(handler))

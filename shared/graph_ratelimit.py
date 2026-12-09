@@ -35,6 +35,36 @@ def retry_wait(status: Optional[int], retry_after: Optional[float], attempt: int
     return min(float(retry_after if retry_after is not None else 2), 10.0)
 
 
+async def resend_on_429(send):
+    """Send a write to Microsoft; on 429 (Microsoft did not run it), or when the shared limiter holds
+    it unsent in a cooldown (ProviderDeferred), wait the asked time and send again.
+
+    Bounded so a throttle can never become a loop: at most GRAPH_WRITE_429_RETRIES resends, and
+    only while the wait asked for is <= GRAPH_WRITE_MAX_WAIT_S; past either, the 429 response is
+    returned for the caller to fail on. Any other status is returned at once (never resent).
+    ``send`` is a zero-arg coroutine factory returning an httpx-style response."""
+    from shared.provider_admission import ProviderDeferred
+    retries = int(os.getenv("GRAPH_WRITE_429_RETRIES", "8"))
+    max_wait = float(os.getenv("GRAPH_WRITE_MAX_WAIT_S", "900"))  # TM scale: sit out cooldowns up to 15 min
+    for attempt in range(retries + 1):
+        try:
+            resp = await send()
+        except ProviderDeferred as held:
+            # The shared limiter held the write in a Microsoft cooldown: it was never sent.
+            if attempt == retries or (held.retry_after or 0.0) > max_wait:
+                raise
+            await asyncio.sleep(held.retry_after or 5.0)
+            continue
+        if resp.status_code != 429 or attempt == retries:
+            return resp
+        delay = parse_retry_after(resp.headers.get("Retry-After"))
+        delay = 5.0 if delay is None else delay
+        if delay > max_wait:
+            return resp
+        await asyncio.sleep(delay)
+    return resp
+
+
 def parse_retry_after(header_value: Optional[str]) -> Optional[float]:
     """Parse a Retry-After header value (seconds-int OR HTTP-date).
 

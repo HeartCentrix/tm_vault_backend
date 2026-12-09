@@ -151,3 +151,21 @@ def test_the_honesty_gate_still_cannot_see_a_zero_planned_run():
         planned=0, drained_ok=0, failed=0, items_persisted=0,
     )
     assert status is None and reason is None
+
+
+# ─── 3. "listing done" status stamp for Activity ("Finding chats…") ────
+
+def test_legacy_path_stamps_list_done_after_full_list_before_fanout():
+    """Stamp once the whole list (all pages, cross-tenant filter applied) is in
+    hand, and before the coordinator fans out shards — shards share the
+    coordinator's snapshot, so the coordinator's stamp covers them."""
+    stamp = SRC.index("await stamp_chat_list_done(async_session_factory, snapshot.id)")
+    assert SRC.index("[USER_CHATS] chats list failed for") < stamp
+    assert SRC.rindex("chats_raw = _kept", 0, stamp) < stamp
+    assert stamp < SRC.index("elif self._should_partition_chats(chat_ids_to_drain):")
+
+
+def test_catalogue_path_stamps_list_done_right_after_listing():
+    cat = (_REPO_ROOT / "shared" / "chat_catalogue_entry.py").read_text()
+    listed = cat.index("chats = await _chat_list(source)")
+    assert cat.index("await stamp_chat_list_done(session_factory, snapshot_id)", listed) - listed < 120

@@ -57,10 +57,16 @@ async def reuse_unchanged_mail_snapshot(session, *, resource_id, target_snapshot
     params = {"rid": str(resource_id), "tsid": str(target_snapshot_id),
               "jid": str(current_job_id) if current_job_id else None}
     prior = (await session.execute(text(
-        "SELECT p.id, p.status::text AS status, p.item_count, p.bytes_total FROM snapshots p "
+        "SELECT p.id, p.status::text AS status, p.item_count, p.bytes_total, "
+        f"p.extra_data->>'{GAPS_TRACKED_KEY}' AS tracked FROM snapshots p "
         f"WHERE p.id = {MAIL_PRIOR_SNAPSHOT_SQL}"), params)).first()
     if prior is None or prior.status != "COMPLETED":
         return None
+    if prior.tracked != "true":
+        # An older build's COMPLETED may hold attachment gaps; the heal cannot write into a pointer.
+        if await _gap_messages(session, prior.id, limit=1):
+            return None
+        await _mark_tracked(session, prior.id)
     if keep_folder_ids is not None and await session.scalar(text(
             "SELECT EXISTS (SELECT 1 FROM snapshot_items_effective(CAST(:prior AS UUID)) x "
             "WHERE x.item_type = 'EMAIL' AND COALESCE(" + nul_safe_metadata("x") + "->'raw'->>'parentFolderId', '') "
@@ -81,32 +87,81 @@ def mail_attachment_heal_max(env=None) -> int:
         return 1000
 
 
+# Set on a snapshot written by a build that settles PARTIAL whenever its inventory holds an unresolved
+# attachment row (the heal below ran for it): a COMPLETED one so marked needs no gap scan.
+GAPS_TRACKED_KEY = "mail_attachment_gaps_tracked"
+
+
+def _parent(a):
+    return f"COALESCE({a}.parent_external_id, split_part({a}.external_id, '::', 1))"
+
+
+def _retryable_gap(a):
+    """A file/item attachment row whose bytes a download or upload failed to capture: a link has no bytes,
+    and a download Microsoft refused for good (``permanent``) is not asked for again."""
+    m = nul_safe_metadata(a)
+    return (f"({m}->>'resolved') = 'false' AND COALESCE({m}->>'permanent', '') <> 'true' "
+            f"AND COALESCE({m}->>'attachment_kind', '') NOT LIKE '%referenceAttachment'")
+
+
+async def _gap_messages(session, prior_id, *, folder_ids=None, limit=1000):
+    p = {"prior": str(prior_id), "lim": int(limit), "whitelist": folder_ids is not None,
+         "fids": [str(f) for f in (folder_ids or []) if f]}
+    m = nul_safe_metadata("e")
+    rows = await session.scalars(text(
+        f"SELECT {m}->'raw' FROM snapshot_items_effective(CAST(:prior AS uuid)) e "
+        "WHERE e.item_type = 'EMAIL' "
+        f"AND (NOT :whitelist OR ({m}->'raw'->>'parentFolderId') = ANY(CAST(:fids AS TEXT[]))) "
+        f"AND ((({m}->'raw'->>'hasAttachments') = 'true' AND e.external_id NOT IN (SELECT {_parent('a')} "
+        "    FROM snapshot_items_effective(CAST(:prior AS uuid)) a WHERE a.item_type = 'EMAIL_ATTACHMENT' "
+        f"    AND {_parent('a')} IS NOT NULL)) "
+        f"  OR e.external_id IN (SELECT {_parent('u')} FROM snapshot_items_effective(CAST(:prior AS uuid)) u "
+        f"    WHERE u.item_type = 'EMAIL_ATTACHMENT' AND {_retryable_gap('u')})) "
+        "LIMIT :lim"), p)
+    return [r for r in rows if isinstance(r, dict)]
+
+
+async def _mark_tracked(session, snapshot_id):
+    await session.execute(text(
+        "UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+        f"|| jsonb_build_object('{GAPS_TRACKED_KEY}', true))::json WHERE id = CAST(:s AS uuid)"),
+        {"s": str(snapshot_id)})
+
+
 async def mail_attachments_to_heal(session, *, resource_id, target_snapshot_id, current_job_id,
                                    folder_ids=None, limit=1000):
-    """Raw messages of the prior inventory that declare attachments but own no attachment row at all,
-    when that inventory rests on a PARTIAL snapshot: its attachment phase can die part-way, and later
-    incrementals fetch only changed mail, so those attachments were never retried while every newer
-    backup said COMPLETED. A row with resolved=false is a recorded failure, not a gap. ``folder_ids``
-    keeps a mail shard to its own folders. A history with no PARTIAL snapshot costs no scan."""
+    """Raw messages of the prior inventory whose attachments are missing: declared but owning no
+    attachment row (an attachment phase that died part-way), or owning a row whose download failed
+    (resolved=false: a Microsoft 429 that outlasted the retries). Later incrementals fetch only changed
+    mail, so without this those attachments were never retried while every newer backup said COMPLETED.
+    Scanned only when that inventory rests on a PARTIAL snapshot or on one an older build settled
+    (unmarked); the target is marked, so a COMPLETED history costs no scan. ``folder_ids`` keeps a mail
+    shard to its own folders. The caller commits."""
     p = {"rid": str(resource_id), "tsid": str(target_snapshot_id),
          "jid": str(current_job_id) if current_job_id else None}
     prior = (await session.execute(text(
         "SELECT p.id FROM snapshots p LEFT JOIN snapshots b ON b.id = p.overlay_base_id "
-        f"WHERE p.id = {MAIL_PRIOR_SNAPSHOT_SQL} AND 'PARTIAL' IN (p.status::text, b.status::text)"), p)).first()
-    if prior is None:
-        return []
-    p.update(prior=str(prior.id), lim=int(limit), whitelist=folder_ids is not None,
-             fids=[str(f) for f in (folder_ids or []) if f])
-    m = nul_safe_metadata("e")
-    rows = await session.scalars(text(
-        f"SELECT {m}->'raw' FROM snapshot_items_effective(CAST(:prior AS uuid)) e "
-        f"WHERE e.item_type = 'EMAIL' AND ({m}->'raw'->>'hasAttachments') = 'true' "
-        f"AND (NOT :whitelist OR ({m}->'raw'->>'parentFolderId') = ANY(CAST(:fids AS TEXT[]))) "
-        "AND e.external_id NOT IN (SELECT COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1)) "
-        "    FROM snapshot_items_effective(CAST(:prior AS uuid)) a WHERE a.item_type = 'EMAIL_ATTACHMENT' "
-        "    AND COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1)) IS NOT NULL) "
-        "LIMIT :lim"), p)
-    return [r for r in rows if isinstance(r, dict)]
+        f"WHERE p.id = {MAIL_PRIOR_SNAPSHOT_SQL} AND ('PARTIAL' IN (p.status::text, b.status::text) "
+        f"     OR COALESCE(p.extra_data->>'{GAPS_TRACKED_KEY}', '') <> 'true')"), p)).first()
+    rows = [] if prior is None else await _gap_messages(session, prior.id, folder_ids=folder_ids, limit=limit)
+    await _mark_tracked(session, target_snapshot_id)
+    return rows
+
+
+async def drop_unresolved_mail_attachments(session, snapshot_id, message_ids) -> int:
+    """Before these messages' attachments are fetched: the carry (or an overlay) already copied the prior's
+    rows into ``snapshot_id``, and a carried failed row would win over the refetched one (inserts skip
+    conflicts). A message holding one loses all its own attachment rows, so it is fetched whole."""
+    ids = sorted({str(i) for i in message_ids or () if i})
+    if not ids:
+        return 0
+    result = await session.execute(text(
+        "DELETE FROM snapshot_items a WHERE a.snapshot_id = CAST(:sid AS uuid) AND a.item_type = 'EMAIL_ATTACHMENT' "
+        f"AND {_parent('a')} IN (SELECT {_parent('u')} FROM snapshot_items u "
+        "    WHERE u.snapshot_id = CAST(:sid AS uuid) AND u.item_type = 'EMAIL_ATTACHMENT' "
+        f"    AND {_retryable_gap('u')} AND {_parent('u')} = ANY(CAST(:ids AS TEXT[])))"),
+        {"sid": str(snapshot_id), "ids": ids})
+    return result.rowcount or 0
 
 
 def mail_unchanged_reuse_enabled(env=None) -> bool:

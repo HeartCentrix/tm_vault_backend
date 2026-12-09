@@ -19,6 +19,7 @@ from collections import Counter
 from typing import Dict, List, Any, Optional, Tuple, NamedTuple
 from pathlib import Path
 from time import monotonic
+from contextlib import asynccontextmanager
 import aio_pika
 from aio_pika import Message, IncomingMessage
 import httpx
@@ -41,6 +42,7 @@ from shared.mail_raw import email_blob_reader, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
+from shared.restore_passes import ThrottlePasses, bind_job, current_job_id, item_done, report_progress
 from shared.power_bi_client import PowerBIClient
 from shared.power_platform_client import PowerPlatformClient
 from shared.azure_storage import azure_storage_manager
@@ -235,6 +237,11 @@ def _selection_clause(entity, item_ids, folder_paths):
     return or_(*clauses) if clauses else None
 
 
+def _archive_unconverted(it) -> bool:
+    """ARCHIVE_ITEM not yet converted to MIME (no stored raw): counts toward export progress."""
+    return not (getattr(it, "extra_data", None) or {}).get("raw")
+
+
 class CatalogueExportCancelled(RuntimeError):
     """The operator or another owner already terminalized this export."""
 
@@ -249,6 +256,28 @@ _CONTACT_GLOBAL_SEM: Optional[asyncio.Semaphore] = None
 # user_id -> Semaphore. Lazily seeded so a cold worker doesn't allocate
 # 5k semaphores up front; evicted with the module lifetime.
 _CONTACT_PER_USER_SEMS: Dict[str, asyncio.Semaphore] = {}
+
+
+@asynccontextmanager
+async def export_slot(sem, job_id, mark, slots):
+    """Run an export in one of the worker's ``slots`` export slots. When all are in use the job is
+    marked waiting (the UI says so) and logged, instead of sitting at a silent 5% until a slot frees."""
+    if not sem.locked():
+        async with sem:
+            yield
+        return
+    print(f"[export] job={job_id} waiting for a free download slot ({slots} in use)", flush=True)
+    started = monotonic()
+    await mark(True)
+    try:
+        await sem.acquire()
+    finally:
+        await mark(False)
+    try:
+        print(f"[export] job={job_id} got a download slot after {monotonic() - started:.0f}s", flush=True)
+        yield
+    finally:
+        sem.release()
 
 
 def restore_queue_plan(settings) -> list:
@@ -1024,6 +1053,16 @@ def _sp_field_value(facet: str, text: str) -> Any:
     return text
 
 
+async def _job_cancelled(job_id) -> bool:
+    """Throttle passes stop once the user cancels the job (restore_passes.bind_job)."""
+    try:
+        async with async_session_factory() as s:
+            job = await s.get(Job, job_id)
+            return bool(job and getattr(job.status, "name", str(job.status)) in {"CANCELLED", "CANCELLING"})
+    except Exception:
+        return False
+
+
 class RestoreOutcome(NamedTuple):
     """Terminal decision for one restore/export job — see
     decide_restore_terminal_status."""
@@ -1388,8 +1427,18 @@ class RestoreWorker:
                     }
 
                     handler = handlers.get(restore_type, self.export_download)
+                    bind_job(job_id, lambda: _job_cancelled(job_id))
                     print(f"[{self.worker_id}] invoking handler={handler.__name__} job={job_id}", flush=True)
-                    result = await handler(session, items_to_restore, message, spec)
+                    # Items finished -> bar 5..95% + a log line, instead of a flat 5% until the end.
+                    # (PST streams: no item list, it reports its own progress.)
+                    reporter = asyncio.create_task(report_progress(
+                        job_id, len(items_to_restore), self._job_progress_writer(job_id))) if items_to_restore else None
+                    try:
+                        result = await handler(session, items_to_restore, message, spec)
+                    finally:
+                        if reporter is not None:
+                            reporter.cancel()   # it saves the final count: wait for that before settling
+                            await asyncio.gather(reporter, return_exceptions=True)
                     print(f"[{self.worker_id}] handler returned job={job_id}", flush=True)
 
                     # Decide terminal status from the handler's actual outcome
@@ -2321,7 +2370,8 @@ class RestoreWorker:
 
             series_children = _series_children_restored_by_master(
                 resource_items, lambda it: self._get_item_metadata(it).get("raw"))
-            for item in resource_items:
+            passes = ThrottlePasses(resource_items)
+            async for item in passes:
                 try:
                     if item.item_type in ("EMAIL",):
                         att_failed = await self._restore_email_to_mailbox(graph_client, resource, item, session=session)
@@ -2406,8 +2456,11 @@ class RestoreWorker:
 
                     restored_count += 1
                 except Exception as e:
+                    if passes.retry_later(item, e):
+                        continue
                     print(f"[{self.worker_id}] Failed to restore item {item.id}: {e}")
                     failed_count += 1
+            failed_count += len(passes.left)
 
             total_teams_skipped += teams_skipped
 
@@ -2626,7 +2679,8 @@ class RestoreWorker:
                         flush=True,
                     )
 
-        for item in items:
+        passes = ThrottlePasses(items)
+        async for item in passes:
             try:
                 if item.item_type in ("EMAIL",):
                     att_failed = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
@@ -2654,8 +2708,11 @@ class RestoreWorker:
 
                 restored_count += 1
             except Exception as e:
+                if passes.retry_later(item, e):
+                    continue
                 print(f"[{self.worker_id}] Failed to cross-restore item {item.id}: {e}")
                 failed_count += 1
+        failed_count += len(passes.left)
 
         return {
             "restored_count": restored_count,
@@ -2693,7 +2750,8 @@ class RestoreWorker:
 
         graph_client = await self.get_graph_client(tenant)
 
-        for item in items:
+        passes = ThrottlePasses(items)
+        async for item in passes:
             try:
                 # Restore based on target resource type
                 if target_resource.type.value in ("MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"):
@@ -2720,8 +2778,11 @@ class RestoreWorker:
 
                 restored_count += 1
             except Exception as e:
+                if passes.retry_later(item, e):
+                    continue
                 print(f"[{self.worker_id}] Failed to cross-restore item {item.id}: {e}")
                 failed_count += 1
+        failed_count += len(passes.left)
 
         return {
             "restored_count": restored_count,
@@ -2831,7 +2892,7 @@ class RestoreWorker:
                 try:
                     async with async_session_factory() as s:
                         j = await s.get(_Job, _uuid.UUID(job_id))
-                        if j:
+                        if j and (j.progress_pct or 0) < pct:  # never backwards (archive conversion ran ahead)
                             j.progress_pct = pct
                             await s.commit()
                 except Exception as exc:
@@ -2951,16 +3012,22 @@ class RestoreWorker:
         # before the attachment index (enrichment adds ARCHIVE_ATTACHMENT rows) and the stream.
         if snapshot_ids_stream and ("ARCHIVE_ITEM" in pst_include_types or "Archive" in (wl or [])):
             try:
-                async for _batch in self.stream_snapshot_items_by_group(
-                    async_session_factory,
-                    snapshot_ids=[str(s) for s in snapshot_ids_stream],
-                    item_ids=[str(i) for i in item_ids_stream],
-                    folder_paths=folder_paths_stream,
-                    excluded_item_ids=excluded_stream,
-                    item_types={"ARCHIVE_ITEM"},
-                    batch_size=_batch_size,
-                ):
-                    await self._enrich_archive_for_export(_batch)
+                def _archive_batches():
+                    return self.stream_snapshot_items_by_group(
+                        async_session_factory,
+                        snapshot_ids=[str(s) for s in snapshot_ids_stream],
+                        item_ids=[str(i) for i in item_ids_stream],
+                        folder_paths=folder_paths_stream,
+                        excluded_item_ids=excluded_stream,
+                        item_types={"ARCHIVE_ITEM"},
+                        batch_size=_batch_size,
+                    )
+                _to_convert = 0
+                async for _batch in _archive_batches():
+                    _to_convert += sum(1 for it in _batch if _archive_unconverted(it))
+                _tick = self._archive_conversion_progress(job_id, _to_convert) if _to_convert else None
+                async for _batch in _archive_batches():
+                    await self._enrich_archive_for_export(_batch, on_converted=_tick)
             except Exception as _arc_exc:
                 print(f"[{self.worker_id}] [ARCHIVE_EXPORT] staging pass failed (non-fatal): "
                       f"{type(_arc_exc).__name__}: {_arc_exc}", flush=True)
@@ -3172,7 +3239,10 @@ class RestoreWorker:
             if t == "ARCHIVE_ITEM":
                 return bool((getattr(it, "extra_data", None) or {}).get("raw"))
             return False
-        await self._enrich_archive_for_export(items)
+        _to_convert = sum(1 for it in items if getattr(it, "item_type", None) == "ARCHIVE_ITEM"
+                          and _archive_unconverted(it))
+        await self._enrich_archive_for_export(items, on_converted=self._archive_conversion_progress(
+            message.get("jobId"), _to_convert) if _to_convert else None)
         _email_items = [it for it in items if _is_exportable_mail(it)]
         # Un-enriched archive rows can't be exported (opaque blob only) → they get
         # skipped above (not in _email_items). Nudge preview-enrichment for them so
@@ -3342,7 +3412,8 @@ class RestoreWorker:
             import time as _time
             _started = _time.monotonic()
             print(f"[{self.worker_id}] v2 path: acquiring export semaphore", flush=True)
-            async with self._export_semaphore:
+            async with export_slot(self._export_semaphore, job_id, self._export_wait_marker(job_id),
+                                   settings.MAX_CONCURRENT_EXPORTS_PER_WORKER):
                 print(f"[{self.worker_id}] v2 path: starting orch.run()", flush=True)
                 result = await orch.run()
                 print(f"[{self.worker_id}] v2 path: orch.run() finished exported={result.get('exported_count')}", flush=True)
@@ -3496,7 +3567,8 @@ class RestoreWorker:
                 sanitize_chars=_mail_export_settings.EXPORT_ONEDRIVE_SANITIZE_CHARS,
                 preserve_tree=preserve_tree,
             )
-            async with self._export_semaphore:
+            async with export_slot(self._export_semaphore, job_id, self._export_wait_marker(job_id),
+                                   settings.MAX_CONCURRENT_EXPORTS_PER_WORKER):
                 result = await orch.run()
             return {
                 "output_mode": result.get("output_mode"),
@@ -3552,6 +3624,7 @@ class RestoreWorker:
 
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             for item in items:
+                item_done()   # job progress
                 if item.id in covered_occurrences:
                     continue
                 try:
@@ -4993,8 +5066,12 @@ class RestoreWorker:
         # storm to every original attendee. See
         # _afi_transform_event_for_restore for the full rationale.
         restore_payload = _afi_transform_event_for_restore(raw_event)
+        # One transactionId per (job, item, target): Graph dedupes a resent create carrying it, so a
+        # 5xx / lost answer can be resent without a duplicate event (also on a re-run of this job).
+        tx_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                               f"tmvault-restore/{current_job_id() or uuid.uuid4()}/{event_item.id}/{graph_user_id}"))
         try:
-            created = await graph_client.create_calendar_event(graph_user_id, restore_payload)
+            created = await graph_client.create_calendar_event(graph_user_id, restore_payload, transaction_id=tx_id)
         except Exception as e:
             # Capture Graph's response body so the operator can see which
             # specific check failed (InsufficientPermissions vs
@@ -5214,7 +5291,51 @@ class RestoreWorker:
             print(f"[{self.worker_id}] [DOWNLOAD] failed for {item.blob_path}: {type(e).__name__}: {e}")
             return None
 
-    async def _enrich_archive_for_export(self, items) -> int:
+    def _export_wait_marker(self, job_id):
+        """waiting -> jobs.retry_reason='waiting_export_slot' (read by the job API as waiting='download_slot')."""
+        async def _mark(waiting):
+            try:
+                async with async_session_factory() as s:
+                    j = await s.get(Job, uuid.UUID(str(job_id)))
+                    if j is not None and (waiting or j.retry_reason == "waiting_export_slot"):
+                        j.retry_reason = "waiting_export_slot" if waiting else None
+                        await s.commit()
+            except Exception as exc:
+                print(f"[{self.worker_id}] export wait mark not saved: {type(exc).__name__}", flush=True)
+        return _mark
+
+    def _job_progress_writer(self, job_id):
+        """(pct, done) -> jobs.progress_pct (forward only) and items_processed, in its own session."""
+        async def _write(pct, done):
+            try:
+                async with async_session_factory() as s:
+                    j = await s.get(Job, uuid.UUID(str(job_id)))
+                    if j is not None and (j.progress_pct or 0) < pct:
+                        j.progress_pct = pct
+                        j.items_processed = done
+                        await s.commit()
+            except Exception as exc:
+                print(f"[{self.worker_id}] progress {pct}% not saved: {type(exc).__name__}", flush=True)
+        return _write
+
+    def _archive_conversion_progress(self, job_id, total):
+        """Per converted archive email: log every 50 and move the job 5%->40% (forward only), so a
+        long throttled conversion is visibly moving instead of sitting at 5%."""
+        from shared.archive_enrich import conversion_progress
+
+        async def _write(pct):
+            try:
+                async with async_session_factory() as s:
+                    j = await s.get(Job, uuid.UUID(str(job_id)))
+                    if j is not None and (j.progress_pct or 0) < pct:
+                        j.progress_pct = pct
+                        await s.commit()
+            except Exception as exc:
+                print(f"[{self.worker_id}] [ARCHIVE_EXPORT] progress {pct}% not saved: {type(exc).__name__}", flush=True)
+        return conversion_progress(
+            total, _write, lambda m: print(f"[{self.worker_id}] [ARCHIVE_EXPORT] job={job_id} {m}", flush=True))
+
+    async def _enrich_archive_for_export(self, items, on_converted=None) -> int:
         """Stage the selection's un-enriched ARCHIVE_ITEM rows now so EML/MBOX/PST can convert them
         (shared.archive_enrichment.enrich_selected). TM runs no enrichment-worker: an export that
         waited on one skipped every archive item. Never raises."""
@@ -5237,7 +5358,7 @@ class RestoreWorker:
         return await archive_enrichment.enrich_selected(
             items, session_factory=async_session_factory, graph_client_for=_graph_client,
             download_blob=self._download_archive_blob, upload_attachment_for=_upload_for,
-            worker_id=self.worker_id)
+            worker_id=self.worker_id, on_converted=on_converted)
 
     async def _download_archive_blob(self, item: SnapshotItem) -> Optional[bytes]:
         """Fetch an ARCHIVE_ITEM's OPAQUE MAPI blob from the dedicated ``archive``

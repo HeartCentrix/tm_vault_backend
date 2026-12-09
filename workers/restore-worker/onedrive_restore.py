@@ -20,6 +20,7 @@ from shared.azure_storage import azure_storage_manager
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done
 
 
 SMALL_FILE_MAX_BYTES = 4 * 1024 * 1024  # Graph simple-upload cap
@@ -252,6 +253,8 @@ class OneDriveRestoreEngine:
                     conflict_behavior=conflict,
                 )
         except Exception as exc:
+            if is_throttle_failure(exc):
+                raise   # Graph did not write the file: the caller runs it again later
             return ItemOutcome(
                 item_id=str(getattr(item, "id", "")),
                 external_id=getattr(item, "external_id", ""),
@@ -298,9 +301,24 @@ class OneDriveRestoreEngine:
         single drive so 5k simultaneous restores don't 429 one user's
         drive with hundreds of concurrent writes.
         """
-        queue: asyncio.Queue = asyncio.Queue(maxsize=2048)
         per_user_sem = asyncio.Semaphore(settings.ONEDRIVE_RESTORE_PER_TARGET_USER_CAP)
         outcomes: List[ItemOutcome] = []
+        passes = ThrottlePasses(items)
+        async for batch in passes.each_pass():
+            await self._run_pass(batch, per_user_sem, outcomes, passes)
+        outcomes += [self._failed_outcome(it, "job cancelled before its retry") for it in passes.left]
+        return self._summarise(outcomes)
+
+    @staticmethod
+    def _failed_outcome(it, reason) -> ItemOutcome:
+        return ItemOutcome(item_id=str(getattr(it, "id", "")), external_id=getattr(it, "external_id", ""),
+                           name=getattr(it, "name", None) or getattr(it, "external_id", "item"),
+                           outcome="failed", reason=reason)
+
+    async def _run_pass(self, items, per_user_sem, outcomes, passes) -> None:
+        """One pass over ``items``. A throttled upload (429 / limiter hold: Graph wrote nothing)
+        is parked for the next pass; on the last pass it is recorded failed."""
+        queue: asyncio.Queue = asyncio.Queue(maxsize=2048)
 
         async def producer():
             for it in items:
@@ -315,9 +333,15 @@ class OneDriveRestoreEngine:
                 try:
                     if it is None:
                         return
-                    async with per_user_sem:
-                        outcome = await self.upload_one(it)
+                    try:
+                        async with per_user_sem:
+                            outcome = await self.upload_one(it)
+                    except Exception as exc:
+                        if passes.retry_later(it, exc):
+                            continue
+                        outcome = self._failed_outcome(it, f"{type(exc).__name__}: {exc}")
                     outcomes.append(outcome)
+                    item_done()
                 finally:
                     queue.task_done()
 
@@ -331,6 +355,7 @@ class OneDriveRestoreEngine:
             await queue.put(None)
         await asyncio.gather(*cons, return_exceptions=True)
 
+    def _summarise(self, outcomes: List[ItemOutcome]) -> Dict[str, Any]:
         summary: Dict[str, Any] = {
             "created": 0, "overwritten": 0, "renamed": 0,
             "skipped": 0, "failed": 0, "bytes": 0,

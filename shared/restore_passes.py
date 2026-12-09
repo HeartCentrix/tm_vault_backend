@@ -1,0 +1,194 @@
+"""Whole-job extra passes for restore items Microsoft throttled.
+
+resend_on_429 (graph_ratelimit) already resends one write a bounded number of times. Past that
+the item fails; at TM scale (huge mailboxes, calendars, SharePoint) a long throttle window would
+leave the job PARTIAL. Here a restore loop parks such items and runs them again after the
+throttle window, up to RESTORE_THROTTLE_PASSES passes in all.
+
+Only throttle failures are re-run: Microsoft provably did not perform the write (HTTP 429, or our
+limiter held it unsent). A 5xx, timeout or dropped connection may have executed the write, so a
+re-run could duplicate the item: those stay failed.
+
+    passes = ThrottlePasses(items)
+    async for item in passes:              # or: async for batch in passes.each_pass()
+        try:
+            ...restore item...
+        except Exception as e:
+            if passes.retry_later(item, e):
+                continue
+            failed += 1
+    failed += len(passes.left)             # parked, then the job was cancelled
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import os
+from typing import Any, Awaitable, Callable, List, Optional
+
+import httpx
+
+from shared.graph_ratelimit import parse_retry_after
+from shared.provider_admission import ProviderDeferred
+from shared.provider_read import ProviderReadError
+
+# (job_id, async () -> bool cancelled), bound once per restore job by the worker.
+_JOB: contextvars.ContextVar = contextvars.ContextVar("restore_job", default=(None, None))
+
+
+# Items of the bound job that reached their outcome (restored, failed or skipped). A list, so the
+# engines' child tasks (which copy the context) all add to the one counter.
+_DONE: contextvars.ContextVar = contextvars.ContextVar("restore_done", default=None)
+
+
+def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]]) -> None:
+    _JOB.set((job_id, cancelled))
+    _DONE.set([0])
+
+
+def item_done(n: int = 1) -> None:
+    """An item of the running restore/export job reached its outcome: drives the job's progress."""
+    done = _DONE.get()
+    if done is not None:
+        done[0] += n
+
+
+def items_done() -> int:
+    done = _DONE.get()
+    return done[0] if done is not None else 0
+
+
+def progress_pct(done: int, total: int) -> int:
+    """Job bar between the worker's 5% start and 100% at settle: 5..95 by items finished."""
+    if total <= 0:
+        return 5
+    return 5 + int(90 * min(done, total) / total)
+
+
+async def report_progress(job_id, total: int, write: Callable[[int, int], Awaitable[None]],
+                          every: float = 15.0, heartbeat: float = 60.0) -> None:
+    """Until cancelled: every ``every`` s write (pct, done) when more items finished, and log it;
+    with nothing new for ``heartbeat`` s, still log that the job is working. On cancel, write the
+    items finished since the last tick (else the job's count stops short, e.g. 1031 of 1050)."""
+    last, quiet = 0, 0.0
+    while True:
+        try:
+            await asyncio.sleep(every)
+        except asyncio.CancelledError:
+            if items_done() > last:
+                await write(progress_pct(items_done(), total), items_done())
+            raise
+        done = items_done()
+        if done > last:
+            last, quiet = done, 0.0
+            pct = progress_pct(done, total)
+            print(f"[restore] job={job_id} progress {done}/{total} items ({pct}%)", flush=True)
+            await write(pct, done)
+        else:
+            quiet += every
+            if quiet >= heartbeat:
+                quiet = 0.0
+                print(f"[restore] job={job_id} working: {done}/{total} items done", flush=True)
+
+
+def current_job_id():
+    return _JOB.get()[0]
+
+
+def is_throttle_failure(exc: BaseException) -> bool:
+    """Microsoft did NOT perform the write. GraphRetryExhaustedError mixes 429 with 5xx and
+    transport errors, so it is not one."""
+    if isinstance(exc, ProviderDeferred):
+        return True   # held unsent by the limiter
+    if isinstance(exc, ProviderReadError):
+        return exc.status_code == 429
+    return (isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+            and exc.response.status_code == 429)
+
+
+def is_retryable_read_failure(exc: BaseException) -> bool:
+    """A backup READ Microsoft did not serve for now: a throttle, or a 502-504 / transport give-up after the
+    client's own retries (GraphRetryExhaustedError mixes them). Unlike a write, a read is safe to repeat, so
+    a backup keeps the item pending and reads it again in a later pass or the next run."""
+    from shared.graph_ratelimit import GraphRetryExhaustedError
+    if is_throttle_failure(exc) or isinstance(exc, (GraphRetryExhaustedError, httpx.TransportError)):
+        return True
+    if isinstance(exc, ProviderReadError):
+        return exc.status_code in (502, 503, 504)
+    return (isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+            and exc.response.status_code in (502, 503, 504))
+
+
+def write_may_have_run(exc: BaseException) -> bool:
+    """A write that failed in a way Microsoft may still have performed it: a 5xx, a timeout or a
+    dropped connection (not a 429: that one provably did nothing). Resend only after checking."""
+    from shared.graph_ratelimit import GraphRetryExhaustedError
+    if is_throttle_failure(exc):
+        return False
+    if isinstance(exc, (GraphRetryExhaustedError, httpx.TransportError)):
+        return True
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(exc, ProviderReadError):
+        code = exc.status_code
+    return isinstance(code, int) and 500 <= code < 600
+
+
+def _retry_after(exc: BaseException) -> Optional[float]:
+    if isinstance(exc, ProviderReadError):
+        return exc.retry_after
+    return parse_retry_after(exc.response.headers.get("Retry-After"))
+
+
+class ThrottlePasses:
+    def __init__(self, items):
+        self._items = list(items)
+        self._parked: List[tuple] = []
+        self._final = True   # outside a pass nothing is parked: it would never run again
+        self.left: List[Any] = []
+
+    def retry_later(self, item, exc: BaseException) -> bool:
+        """True: a throttle failure, parked to run again in the next pass. False: count it failed."""
+        if self._final or not is_throttle_failure(exc):
+            return False
+        self._parked.append((item, exc))
+        return True
+
+    async def each_pass(self):
+        passes = max(1, int(os.getenv("RESTORE_THROTTLE_PASSES", "5")))
+        job_id, cancelled = _JOB.get()
+        batch = self._items
+        for n in range(1, passes + 1):
+            self._final, self._parked = n == passes, []
+            yield batch
+            self._final = True
+            if not self._parked:
+                return
+            asked = [w for w in (_retry_after(e) for _, e in self._parked) if w]
+            wait = min(max(asked or [float(os.getenv("RESTORE_THROTTLE_WAIT_S", "60"))]),
+                       float(os.getenv("RESTORE_THROTTLE_MAX_WAIT_S", "900")))
+            batch = [item for item, _ in self._parked]
+            print(f"[restore] job={job_id} pass {n + 1}/{passes}: retrying {len(batch)} "
+                  f"throttled items after {wait:.0f}s", flush=True)
+            if await _cancelled_while_waiting(wait, cancelled):
+                print(f"[restore] job={job_id} cancelled: {len(batch)} throttled items not retried", flush=True)
+                self.left = batch
+                return
+
+    async def __aiter__(self):
+        async for batch in self.each_pass():
+            for item in batch:
+                parked = len(self._parked)
+                yield item
+                if len(self._parked) == parked:   # the loop finished it (not parked for a later pass)
+                    item_done()
+
+
+async def _cancelled_while_waiting(seconds: float, cancelled) -> bool:
+    while True:
+        if cancelled is not None and await cancelled():
+            return True
+        if seconds <= 0:
+            return False
+        step = min(seconds, 15.0)
+        await asyncio.sleep(step)
+        seconds -= step

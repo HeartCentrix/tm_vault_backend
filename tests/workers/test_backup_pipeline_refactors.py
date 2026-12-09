@@ -56,6 +56,68 @@ async def test_file_versions_keep_carry_forward_and_fallback(backup_module, back
         assert backup._backup_file_versions.await_args.kwargs["skip_version_ids"] == {"v1"}
 
 
+def _http_error(status):
+    import httpx
+    req = httpx.Request("GET", "https://graph.microsoft.com/v1.0/drives/d/items/f/versions")
+    return httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status, request=req))
+
+
+@pytest.mark.parametrize("error, retried", [(_http_error(429), True), (_http_error(404), False),
+                                            (RuntimeError("boom"), False)])
+async def test_throttled_version_history_fails_the_file_so_the_next_run_reads_it_again(
+        backup_module, backup, monkeypatch, error, retried):
+    """Version capture swallowed every error, the file counted as backed up and its drive cursor moved on:
+    an unchanged file never re-entered a delta, so the missed versions were gone for good. A throttle now
+    marks the file's row and fails the file (its drive's cursor holds, the run settles PARTIAL)."""
+    snapshot = SimpleNamespace(id=uuid4(), resource_id=uuid4())
+    monkeypatch.setattr(backup_module, "_fetch_prior_file_etag_map", AsyncMock(return_value=(None, {}, {})))
+    backup._backup_file_versions = AsyncMock(side_effect=error)
+    marked = []
+
+    async def mark(snapshot_id, file_id):
+        marked.append((snapshot_id, file_id))
+    monkeypatch.setattr(backup_module, "_mark_file_versions_incomplete", mark)
+    call = backup._capture_file_version_history(
+        object(), object(), snapshot, "drive", "file", "report.docx",
+        {"createdDateTime": "before", "lastModifiedDateTime": "after"}, "container", object(), "etag")
+    if retried:
+        with pytest.raises(type(error)):
+            await call
+        assert marked == [(snapshot.id, "file")]
+    else:
+        await call
+        assert marked == []
+
+
+async def test_one_throttled_version_fails_the_capture_after_keeping_the_others(backup, monkeypatch):
+    monkeypatch.setattr(backup, "MAX_FILE_VERSIONS", 3)
+    monkeypatch.setattr(backup, "VERSION_GLOBAL_PARALLEL", 2, raising=False)
+    enqueued = []
+
+    async def enqueue(rows):
+        enqueued.extend(rows)
+    backup._enqueue_version_rows = enqueue
+
+    class Graph:
+        async def stream_file_version_3tier(self, drive_id, file_id, version_id, **kw):
+            if version_id == "v2":
+                raise _http_error(429)
+            return b"bytes-" + version_id.encode(), None, None
+
+    import shared.azure_storage as storage
+
+    async def put(tenant_id, content_hash, container, blob_path, payload, shard, **kw):
+        return {"success": True, "blob_path": blob_path}
+    monkeypatch.setattr(storage, "upload_blob_with_dedup", put)
+    versions = [{"id": "cur"}, {"id": "v1", "size": 7}, {"id": "v2", "size": 7}, {"id": "v3", "size": 7}]
+    with pytest.raises(Exception) as raised:
+        await backup._backup_file_versions(
+            Graph(), SimpleNamespace(id=uuid4()), SimpleNamespace(id=uuid4(), resource_id=uuid4()),
+            "drive", "file", "report.docx", "container", object(), "etag", pre_listed_versions=versions)
+    assert getattr(raised.value.response, "status_code", None) == 429
+    assert sorted(r["metadata"]["version_id"] for r in enqueued) == ["v1", "v3"]
+
+
 @pytest.mark.parametrize("name,created,modified", [
     ("report.pdf", "before", "after"), ("report.docx", "same", "same"),
 ])

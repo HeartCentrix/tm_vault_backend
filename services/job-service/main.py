@@ -909,6 +909,7 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
         updatedAt=job.updated_at.isoformat() if job.updated_at else "",
         completedAt=job.completed_at.isoformat() if job.completed_at else None,
         errorMessage=job.error_message,
+        waiting="download_slot" if getattr(job, "retry_reason", None) == "waiting_export_slot" else None,
         itemsProcessed=(roll or {}).get("items"),
         bytesProcessed=(roll or {}).get("bytes"),
         snapshotsTotal=(roll or {}).get("snapshots_total"),

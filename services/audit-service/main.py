@@ -2317,7 +2317,7 @@ async def get_batch_children(batch_id: str):
                      WHERE COALESCE(spec->>'batch_id', id::text) = :bid
                      LIMIT 1
                 )
-                SELECT j.id, j.batch_resource_ids, j.status::text AS status
+                SELECT j.id, j.batch_resource_ids, j.status::text AS status, j.resource_id
                   FROM jobs j, seed
                  WHERE (seed.bid <> '' AND COALESCE(j.spec->>'batch_id', '') = seed.bid)
                     OR (seed.bid = ''  AND j.tenant_id = seed.tenant_id
@@ -2328,9 +2328,10 @@ async def get_batch_children(batch_id: str):
             if not jrows:
                 raise HTTPException(status_code=404, detail="batch not found")
             job_statuses = []
-            for _, rids, status in jrows:
+            for _, rids, status, own_rid in jrows:
                 job_statuses.append(str(status or "").upper())
-                for rid in (rids or []):
+                # A single-resource "Backup now" job has no batch_resource_ids: it is its own scope.
+                for rid in (rids or ([own_rid] if own_rid else [])):
                     res_ids.add(rid)
             if job_statuses and all(s in {"COMPLETED", "PARTIAL", "FAILED", "CANCELLED"} for s in job_statuses):
                 batch_status = "COMPLETED"
@@ -2397,8 +2398,12 @@ async def get_batch_children(batch_id: str):
                    -- publishes its running new/changed count, so a chat row
                    -- grows toward the final delta instead of showing the total
                    -- it inherits and then dropping to the delta (2026-11-06).
+                   -- Chats: once listing is done, no live counter = nothing new yet (0), never the
+                   -- total inherited from the prior backup (a no-change run read "1 backed up so far").
                    CASE WHEN s.status::text = 'IN_PROGRESS'
-                        THEN COALESCE((s.extra_data::jsonb->>'chat_live_new_items')::bigint, s.item_count, 0)
+                        THEN COALESCE((s.extra_data::jsonb->>'chat_live_new_items')::bigint,
+                                      CASE WHEN s.extra_data::jsonb ? 'chat_list_done_at' THEN 0 END,
+                                      s.item_count, 0)
                         ELSE COALESCE(s.new_item_count, s.item_count) END AS item_count,
                    COALESCE(s.item_count, 0)                     AS item_count_total,
                    -- bytesAdded must reconcile with the Activity row total,
@@ -2414,6 +2419,15 @@ async def get_batch_children(batch_id: str):
                         ELSE SUM(s.bytes_added) OVER (PARTITION BY s.resource_id) END
                                                                  AS bytes_added,
                    s.bytes_total                                 AS bytes_total,
+                   -- Full vs Incremental for the UI. snapshots.type and spec.fullBackup
+                   -- don't say it (a first mail backup is typed INCREMENTAL); history does:
+                   -- no earlier settled backup of this resource = everything was read.
+                   -- Literal status list so ix_snapshots_restore_points / _resource_created apply.
+                   NOT EXISTS (SELECT 1 FROM snapshots p
+                                WHERE p.resource_id = s.resource_id
+                                  AND p.created_at < s.created_at
+                                  AND p.status IN ('COMPLETED', 'PARTIAL')) AS first_backup,
+                   COALESCE(s.extra_data::jsonb ? 'chat_list_done_at', false) AS chat_list_done,
                    """ + SNAPSHOT_REASON_SQL.replace("ps.", "s.") + """ AS reason
               FROM snapshots s
               JOIN jobs j ON j.id = s.job_id
@@ -2433,6 +2447,9 @@ async def get_batch_children(batch_id: str):
                 "itemCountTotal": int(getattr(sr, "item_count_total", 0) or 0),
                 "bytesAdded":     int(sr.bytes_added or 0),
                 "bytesTotal":     int(sr.bytes_total or 0),
+                "firstBackup":    bool(sr.first_backup),
+                # USER_CHATS: the worker finished listing the user's chats.
+                "chatListDone":   bool(sr.chat_list_done),
             }
             if sr.status in ("PARTIAL", "FAILED"):
                 snap_by_rid[sr.resource_id]["reason"] = sr.reason or "no reason recorded"

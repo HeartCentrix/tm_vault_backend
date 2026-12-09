@@ -1400,3 +1400,14 @@ async def test_held_capture_waits_out_microsoft_throttle_and_continues(source_fa
         monkeypatch.setattr(asyncio, "sleep", real_sleep)
     assert [round(seconds) for seconds in sleeps if seconds > 1] == [900, 900]
     assert sum(request.url.host == "graph.microsoft.com" for request in requests) == 3
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_a_throttled_chat_binary_stays_unresolved_so_the_chat_is_read_again(status):
+    """Throttled hosted content / files are never recorded unavailable (that is final: _known_unavailable
+    skips them on every later read). They stay unresolved: the chat publishes PARTIAL, is never reused
+    (reuse/link need a COMPLETE capture) and the next backup reads it in full."""
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    assert not _source_unavailable(ChatGraphError("Graph capture hosted failed with HTTP %d" % status,
+                                                  status_code=status))

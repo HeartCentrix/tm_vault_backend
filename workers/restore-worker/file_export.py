@@ -23,6 +23,7 @@ if os.path.isdir(_SHARED) and _SHARED not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))
 
 from shared.file_path_sanitize import sanitize_arcname, resolve_arcname_collision  # noqa: E402
+from shared.restore_passes import item_done  # noqa: E402
 
 
 @dataclass
@@ -89,6 +90,7 @@ class FileFolderExportTask:
         used_arcnames: set = set()
 
         for item in self.items:
+            item_done()   # job progress: this file is finished (written, skipped or failed)
             ext_id = getattr(item, "external_id", "")
             name = getattr(item, "name", "") or ext_id
             content_size = int(getattr(item, "content_size", 0) or 0)

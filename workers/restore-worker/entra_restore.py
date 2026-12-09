@@ -22,6 +22,7 @@ from uuid import UUID
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared._graph_retry import _is_retryable, _retry_after_seconds
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done
 from shared.graph_entra import SECTION_SPECS, SectionSpec
 
 
@@ -234,7 +235,7 @@ class EntraRestoreEngine:
         exists_map: Dict[str, bool] = {}
         for it, resp in zip(items, exist_resps):
             status = (resp or {}).get("status")
-            exists_map[it.external_id] = status is not None and 200 <= status < 300
+            exists_map[it.external_id] = status != 404   # only a 404 proves absence (see sieve_existence)
 
         # Second round: fetch raw for drift on existing objects.
         fp_ids: List[Tuple[Any, str]] = [(it, bucket_url.get((it.extra_data or {}).get("_sec_bucket"), default_url))
@@ -292,7 +293,7 @@ class EntraRestoreEngine:
                 reason=None if new_id else "create_returned_no_id",
             )
         except Exception as e:
-            if _is_retryable(e):
+            if _is_retryable(e) or is_throttle_failure(e):
                 raise
             return EntraOutcome(
                 item_id=str(snap_item.id),
@@ -360,9 +361,13 @@ class EntraRestoreEngine:
                 attempt = 0
                 while True:
                     try:
-                        return await self._dispatch_one(item_type, snap_item, outcome)
+                        result = await self._dispatch_one(item_type, snap_item, outcome)
+                        item_done()
+                        return result, None
                     except Exception as e:
-                        if _is_retryable(e) and attempt < settings.ENTRA_RESTORE_MAX_RETRIES:
+                        # A create that got a 5xx may have run: resending it duplicates the object.
+                        resend = _is_retryable(e) and (outcome != "created" or e.response.status_code == 429)
+                        if resend and attempt < settings.ENTRA_RESTORE_MAX_RETRIES:
                             delay = _retry_after_seconds(e)
                             if delay is None:
                                 delay = min(1.0 * (2 ** attempt), 16.0)
@@ -375,7 +380,7 @@ class EntraRestoreEngine:
                             section=item_type,
                             outcome="failed",
                             reason=f"exhausted: {type(e).__name__}: {e}",
-                        )
+                        ), e
 
         # Drive sections in dependency order.
         for item_type in SECTION_ORDER:
@@ -383,13 +388,17 @@ class EntraRestoreEngine:
             if not section_items:
                 continue
             sieve = await self._sieve_section(item_type, section_items)
-            tasks = [
-                asyncio.create_task(
-                    one(item_type, it, sieve[it.external_id][0], sieve[it.external_id][1])
-                )
-                for it in section_items
-            ]
-            outcomes = await asyncio.gather(*tasks)
+            # Every dispatch is one PATCH or one POST: a throttled one never ran, so a later pass
+            # (before this section's memberships) re-runs it without a duplicate.
+            outcomes = [None] * len(section_items)
+            passes = ThrottlePasses(list(enumerate(section_items)))
+            async for batch in passes.each_pass():
+                results = await asyncio.gather(*(asyncio.create_task(
+                    one(item_type, it, sieve[it.external_id][0], sieve[it.external_id][1])) for _, it in batch))
+                for job, (o, exc) in zip(batch, results):
+                    outcomes[job[0]] = o
+                    if exc is not None and not passes.retry_later(job, exc):
+                        item_done()
             for o in outcomes:
                 summary[o.outcome] = summary.get(o.outcome, 0) + 1
                 all_outcomes.append(o)

@@ -43,6 +43,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from shared.graph_batch import BatchClient, BatchRequest
+from shared.provider_read import ProviderReadError
+from shared.restore_passes import ThrottlePasses, item_done
 
 MODE_SEPARATE = "SEPARATE_FOLDER"
 MODE_OVERWRITE = "OVERWRITE"
@@ -196,6 +198,7 @@ class ContactRestoreEngine:
         self._children_loaded: set = set()
         self._folder_cache_loaded = False
         self._folder_lock = asyncio.Lock()
+        self._passes = ThrottlePasses([])
 
     # ─── folder resolution ───────────────────────────────────────
 
@@ -358,10 +361,11 @@ class ContactRestoreEngine:
                     responses = await client.batch(reqs)
                 except Exception as e:
                     # Whole-batch failure (network, auth, token refresh) —
-                    # fail each task once, let the caller decide to retry
-                    # the logical items via RabbitMQ redelivery.
+                    # fail each task once. A throttled $batch ran none of its
+                    # creates: those go again in the next pass.
                     for t in tasks:
-                        self._record_failure(t, f"batch submit: {e}")
+                        if not self._passes.retry_later(t, e):
+                            self._record_failure(t, f"batch submit: {e}")
                     return
 
         # Per-subrequest bookkeeping. BatchClient never replays a non-GET
@@ -380,14 +384,19 @@ class ContactRestoreEngine:
                 if isinstance((getattr(t.item, "extra_data", None) or {}).get("photo"), dict):
                     photo_puts.append((t, resp.body.get("id") if isinstance(resp.body, dict) else None))
                 continue
-            if resp.status == 429 and t.attempts < self._max_retries:
-                t.attempts += 1
-                throttled.append(t)
+            if resp.status == 429:
                 try:
-                    wait_s = max(wait_s, float((resp.headers or {}).get("Retry-After") or 0))
+                    retry_after = float((resp.headers or {}).get("Retry-After") or 0)
                 except ValueError:
-                    pass
-                continue
+                    retry_after = 0.0
+                if t.attempts < self._max_retries:
+                    t.attempts += 1
+                    throttled.append(t)
+                    wait_s = max(wait_s, retry_after)
+                    continue
+                if self._passes.retry_later(t, ProviderReadError(
+                        "contact_create", status=429, retry_after=retry_after or None)):
+                    continue
             if resp.status == 404 and t.dest_folder_id is not None:
                 # Folder id may be stale (deleted by the user between
                 # list and POST). Force a refresh + one more try at the
@@ -421,6 +430,7 @@ class ContactRestoreEngine:
             await self._send_batch(throttled)
 
     def _record_created(self, t: _ContactTask) -> None:
+        item_done()
         self._stats.created += 1
         self._stats.items.append(
             _Outcome(
@@ -430,6 +440,7 @@ class ContactRestoreEngine:
         )
 
     def _record_failure(self, t: _ContactTask, reason: str) -> None:
+        item_done()
         self._stats.failed += 1
         self._stats.items.append(
             _Outcome(
@@ -503,21 +514,25 @@ class ContactRestoreEngine:
             1 for v in self._folder_cache.values() if v is not None
         )
 
-        # Partition by dest_folder_id so every batch hits a single
-        # URL. Outlook's 4-at-a-time serialization is per mailbox, not
-        # per folder, so mixing folders across batches is fine; we only
-        # group for URL-uniformity inside BatchRequest.
-        by_dest: Dict[Optional[str], List[_ContactTask]] = {}
-        for t in tasks:
-            by_dest.setdefault(t.dest_folder_id, []).append(t)
-
         # Fire all batches in parallel; global + per-user semaphores
-        # gate real concurrency.
-        batch_coros = []
-        for _, bucket in by_dest.items():
-            for i in range(0, len(bucket), _BATCH_SIZE):
-                batch_coros.append(self._send_batch(bucket[i:i + _BATCH_SIZE]))
-        await asyncio.gather(*batch_coros, return_exceptions=False)
+        # gate real concurrency. A create still throttled (429: Graph did not
+        # run it) goes again in a later pass, after the throttle window.
+        self._passes = ThrottlePasses(tasks)
+        async for pass_tasks in self._passes.each_pass():
+            # Partition by dest_folder_id so every batch hits a single
+            # URL. Outlook's 4-at-a-time serialization is per mailbox, not
+            # per folder, so mixing folders across batches is fine; we only
+            # group for URL-uniformity inside BatchRequest.
+            by_dest: Dict[Optional[str], List[_ContactTask]] = {}
+            for t in pass_tasks:
+                by_dest.setdefault(t.dest_folder_id, []).append(t)
+            batch_coros = []
+            for _, bucket in by_dest.items():
+                for i in range(0, len(bucket), _BATCH_SIZE):
+                    batch_coros.append(self._send_batch(bucket[i:i + _BATCH_SIZE]))
+            await asyncio.gather(*batch_coros, return_exceptions=False)
+        for t in self._passes.left:
+            self._record_failure(t, "throttled; job cancelled before its retry")
 
         print(
             f"[{self.worker_id}] [CONTACT-RESTORE] summary user={self.user_id} "

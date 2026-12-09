@@ -20,8 +20,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from shared.azure_storage import azure_storage_manager
@@ -31,6 +32,16 @@ from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
 from shared._graph_retry import _is_retryable, _retry_after_seconds  # noqa: F401  (re-exported so mail tests work unchanged)
 from shared.provider_read import ProviderReadBudget, ProviderReadError
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, write_may_have_run
+
+
+def _utc(iso: Optional[str]) -> datetime:
+    """Graph ISO time → aware datetime; unparseable → the epoch (never "just created")."""
+    try:
+        dt = datetime.fromisoformat((iso or "").replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 # ----- Mode enum-ish ---------------------------------------------------
@@ -85,6 +96,7 @@ class MailRestoreEngine:
     ):
         self.graph = graph_client
         self.target = target_resource
+        self._ours: Set[str] = set()   # message ids this job created: never taken for an unconfirmed create
         # Real Graph user id for Microsoft Graph URL construction. Tier 1
         # mailbox rows (MAILBOX/SHARED_MAILBOX/ROOM_MAILBOX) store the
         # Graph user id directly in `external_id`. Tier 2 USER_MAIL rows
@@ -229,6 +241,44 @@ class MailRestoreEngine:
 
     # ---- phase 4 (per-item) ----
 
+    async def _create(self, folder_id: str, payload: Dict[str, Any], imid: Optional[str]) -> Optional[str]:
+        """JSON-create the message. A 5xx / timeout / dropped connection may still have created it,
+        and a resend would make a 2nd copy: look for it in the folder by internetMessageId (created
+        since just before the send, not by this job). Found → use it; none → resend (bounded)."""
+        resends = int(os.getenv("MAIL_CREATE_UNCONFIRMED_RESENDS", "2"))
+        for attempt in range(resends + 1):
+            # createdDateTime is Microsoft's whole-second clock: allow for that and clock skew.
+            since = datetime.now(timezone.utc) - timedelta(seconds=60)
+            try:
+                new_id = await self.graph.json_create_non_draft_message(self.graph_user_id, folder_id, payload)
+                if new_id:
+                    self._ours.add(new_id)
+                return new_id
+            except Exception as e:
+                if not imid or not write_may_have_run(e):
+                    raise
+                try:
+                    found = await self.graph.find_messages_by_internet_message_id(
+                        self.graph_user_id, folder_id, imid)
+                except Exception as fe:
+                    print(f"[{self.worker_id}] [MAIL-RESTORE] create unconfirmed and the folder check "
+                          f"failed ({type(fe).__name__}) — not resent")
+                    raise e
+                landed = [m["id"] for m in found or []
+                          if m.get("id") and m["id"] not in self._ours
+                          and _utc(m.get("createdDateTime")) > since]
+                if landed:
+                    self._ours.add(landed[0])
+                    print(f"[{self.worker_id}] [MAIL-RESTORE] create {type(e).__name__} but the message "
+                          f"landed — not resent")
+                    return landed[0]
+                if attempt == resends:
+                    raise
+                print(f"[{self.worker_id}] [MAIL-RESTORE] create {type(e).__name__}, message not in the "
+                      f"folder — resending ({attempt + 1}/{resends})")
+                await asyncio.sleep(5 * (attempt + 1))
+        return None
+
     async def restore_one_message(
         self,
         msg_item: SnapshotItem,
@@ -251,8 +301,9 @@ class MailRestoreEngine:
             message lands in Inbox by default; we then ``move`` it into
             the target folder to preserve the original organisation.
 
-        Raises retryable HTTP errors (429 / 5xx) so the outer ``run()``
-        loop can apply Retry-After / exponential backoff. Terminal errors
+        Raises throttles (429 / limiter hold) and the overwrite PATCH's 5xx so the outer ``run()``
+        loop can apply Retry-After / backoff; a create's 5xx is failed here, never resent
+        (Microsoft may have created the message). Terminal errors
         (400, 404, non-HTTP exceptions) are captured in the returned
         ItemOutcome and never propagate.
         """
@@ -288,7 +339,7 @@ class MailRestoreEngine:
                         graph_message_id=existing_id,
                     )
                 except Exception as e:
-                    if _is_retryable(e):
+                    if _is_retryable(e) or is_throttle_failure(e):
                         raise
                     return ItemOutcome(
                         item_id=str(msg_item.id),
@@ -307,17 +358,17 @@ class MailRestoreEngine:
         #   3. POST attachments (inline + regular) against the message.
         payload = self.shape_message_payload(raw)
         try:
-            new_id = await self.graph.json_create_non_draft_message(
-                self.graph_user_id, folder_id, payload,
-            )
+            new_id = await self._create(folder_id, payload, imid)
         except Exception as e:
-            if _is_retryable(e):
+            if is_throttle_failure(e):   # 429 / limiter hold: Graph did not create it, run() resends
                 raise
+            # Still unconfirmed after the folder checks + bounded resends: fail it honestly.
+            unconfirmed = write_may_have_run(e)
             return ItemOutcome(
                 item_id=str(msg_item.id),
                 external_id=msg_item.external_id,
                 outcome="failed",
-                reason=f"create_error: {type(e).__name__}: {e}",
+                reason=f"{'create_unconfirmed' if unconfirmed else 'create_error'}: {type(e).__name__}: {e}",
             )
         if not new_id:
             return ItemOutcome(
@@ -337,7 +388,7 @@ class MailRestoreEngine:
                 new_id,
                 sender_name=ea.get("name"),
                 sender_address=ea.get("address"),
-            ))
+            ), resend_5xx=True)
         except Exception as e:
             print(f"[{self.worker_id}] [MAIL-RESTORE] sender patch failed: {type(e).__name__}: {e}")
 
@@ -351,7 +402,7 @@ class MailRestoreEngine:
                 new_id,
                 sent_iso=raw.get("sentDateTime"),
                 received_iso=raw.get("receivedDateTime"),
-            ))
+            ), resend_5xx=True)
         except Exception as e:
             print(f"[{self.worker_id}] [MAIL-RESTORE] timestamp patch failed: {type(e).__name__}: {e}")
 
@@ -602,7 +653,7 @@ class MailRestoreEngine:
                             content_bytes=content_bytes,
                             content_type=ed.get("content_type"),
                             is_inline=bool(ed.get("is_inline")),
-                        ))
+                        ), resend_5xx=True)   # a 5xx can only come from creating the upload session: no attachment yet
                     else:
                         att_payload = {
                             "@odata.type": "#microsoft.graph.fileAttachment",
@@ -689,9 +740,10 @@ class MailRestoreEngine:
         return None
 
     @staticmethod
-    async def _throttled(call):
-        """Await ``call()``, retrying 429 / 5xx. Exchange throttling
-        (4 concurrent requests per app per mailbox) is load, not failure:
+    async def _throttled(call, resend_5xx: bool = False):
+        """Await ``call()``, retrying 429 (and 5xx only when ``resend_5xx``: the call is idempotent,
+        e.g. a PATCH — a 5xx'd create may have run, so resending it duplicates the item). Exchange
+        throttling (4 concurrent requests per app per mailbox) is load, not failure:
         Retry-After is honoured and the budget is time waited, not tries —
         5 tries with 1-16 s backoff gave up after ~40 s and dropped mail
         (rehearsal 2026-12). Re-raises the last HTTP error when spent."""
@@ -701,7 +753,7 @@ class MailRestoreEngine:
             try:
                 return await call()
             except Exception as e:
-                if not _is_retryable(e):
+                if not _is_retryable(e) or (not resend_5xx and e.response.status_code != 429):
                     raise
                 try:
                     delay = budget.retry_delay(ProviderReadError(
@@ -729,26 +781,35 @@ class MailRestoreEngine:
         async def one(msg, folder_id):
             async with global_sem, per_mailbox_sem:
                 try:
-                    return await self._throttled(lambda: self.restore_one_message(
+                    outcome = await self._throttled(lambda: self.restore_one_message(
                         msg,
                         folder_id=folder_id,
                         sieve=sieve,
                         attachments=plan.attachments.get(msg.external_id, []),
-                    ))
+                    ), resend_5xx=True)   # its create never raises a 5xx: only a PATCH can
+                    item_done()
+                    return outcome, None
                 except Exception as e:
                     return ItemOutcome(
                         item_id=str(msg.id),
                         external_id=msg.external_id,
                         outcome="failed",
                         reason=f"exhausted: {type(e).__name__}: {e}",
-                    )
+                    ), e
 
-        tasks: List[asyncio.Task] = []
-        for bucket_key, msgs in plan.messages.items():
-            folder_id = folder_map.get(bucket_key)
-            for msg in msgs:
-                tasks.append(asyncio.create_task(one(msg, folder_id)))
-        outcomes: List[ItemOutcome] = await asyncio.gather(*tasks)
+        # A throttled message raised before its create ran (restore_one_message catches every
+        # failure after the create), so a later pass re-runs it without a duplicate.
+        jobs = [(i, msg, folder_map.get(bucket_key))
+                for i, (bucket_key, msg) in enumerate(
+                    (k, m) for k, msgs in plan.messages.items() for m in msgs)]
+        outcomes: List[Optional[ItemOutcome]] = [None] * len(jobs)
+        passes = ThrottlePasses(jobs)
+        async for batch in passes.each_pass():
+            results = await asyncio.gather(*(asyncio.create_task(one(msg, fid)) for _, msg, fid in batch))
+            for job, (outcome, exc) in zip(batch, results):
+                outcomes[job[0]] = outcome
+                if exc is not None and not passes.retry_later(job, exc):
+                    item_done()
 
         summary = {"created": 0, "updated": 0, "skipped": 0, "failed": 0,
                    "partial": 0, "attachments_failed": 0}
