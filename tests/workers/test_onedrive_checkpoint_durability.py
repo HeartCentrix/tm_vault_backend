@@ -478,5 +478,5 @@ def test_a_reused_file_is_committed_without_a_graph_reread(monkeypatch):
         _run(_run_backup(w, graph, files=files))
     assert "f1" not in w.graph_reads and retried == [("f2", "source_version_changed")]
     _id, blob, _size, extra = db.receipts["f1"]
-    assert blob == "prior/blob" and extra["onedrive_download_source"] == FILES[0]
+    assert blob == "prior/blob" and extra["onedrive_download_source"] == files[0]
     assert db.persisted == {"f1", "f3"}

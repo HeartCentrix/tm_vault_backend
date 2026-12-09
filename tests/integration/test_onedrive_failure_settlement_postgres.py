@@ -66,8 +66,9 @@ async def test_nonpartition_required_content_failure_survives_aggregation_and_si
 
     # One file failing while the rest are durable is a PARTIAL restore point, not a failed
     # drive (Azure 32-user rehearsal: 799/800 files stored, snapshot FAILED).
-    # The failed file is never stored and the delta link never advances.
-    partial = landed and failure == "stream_failure"
+    # The failed file is never stored and the delta link never advances. A file whose content
+    # changes mid-stream fails alone while the other file is stored, so that drive is PARTIAL too.
+    partial = failure == "during_stream" or (landed and failure == "stream_failure")
     event.listen(store.engine.sync_engine, "before_cursor_execute", reject_link)
     try:
         if partial:
