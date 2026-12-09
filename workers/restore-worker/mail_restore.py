@@ -32,7 +32,8 @@ from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
 from shared._graph_retry import _is_retryable, _retry_after_seconds  # noqa: F401  (re-exported so mail tests work unchanged)
 from shared.provider_read import ProviderReadBudget, ProviderReadError
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, job_resumed, write_may_have_run
+from shared.restore_passes import (ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed,
+                                   write_may_have_run)
 
 
 def _utc(iso: Optional[str]) -> datetime:
@@ -821,6 +822,8 @@ class MailRestoreEngine:
         for o in outcomes:
             summary[o.outcome] = summary.get(o.outcome, 0) + 1
             summary["attachments_failed"] += o.attachments_failed
+            if o.outcome in ("failed", "partial"):
+                item_failed(o.item_id, o.external_id, None, o.reason)
         # A partial message was created (kept) but lost attachments: it is in
         # both counts, so callers' created+updated / failed yield PARTIAL.
         summary["created"] += summary["partial"]

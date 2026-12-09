@@ -15,7 +15,7 @@ import io
 import base64
 import hashlib
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from collections import Counter
 from typing import Dict, List, Any, Optional, Tuple, NamedTuple
 from pathlib import Path
@@ -43,8 +43,8 @@ from shared.mail_raw import email_blob_reader, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
-from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, item_done, job_resumed,
-                                   report_progress, restore_key, with_restore_key)
+from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, failed_items, item_done, item_failed,
+                                   job_resumed, report_progress, restore_key, resumed_since, with_restore_key)
 from shared.power_bi_client import PowerBIClient
 from shared.power_platform_client import PowerPlatformClient
 from shared.azure_storage import azure_storage_manager
@@ -1058,6 +1058,29 @@ def _sp_field_value(facet: str, text: str) -> Any:
     return text
 
 
+def _sp_row_sig(fields: Dict[str, Any], keys) -> frozenset:
+    """A list row's written values (column keys only, empty ones dropped), equal for what we POSTed and
+    what Graph returns for it (numbers come back as float)."""
+    def norm(v):
+        if isinstance(v, list):
+            return tuple(sorted(map(norm, v)))
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            return repr(v)
+        try:
+            return repr(float(v))
+        except ValueError:
+            return v
+    return frozenset((k, norm(v)) for k, v in fields.items() if k in keys and v not in (None, "", []))
+
+
+def _utc_iso(iso: Optional[str]) -> datetime:
+    try:
+        at = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
 async def _job_cancelled(job_id) -> bool:
     """Throttle passes stop once the user cancels the job (restore_passes.bind_job)."""
     try:
@@ -1368,7 +1391,8 @@ class RestoreWorker:
                             return
                         # Already RUNNING: a previous worker started this job and died before the ack
                         # (restart), so RabbitMQ redelivered it. Engines skip what it already created.
-                        resumed = _status_name in {"RUNNING", "RETRYING"}
+                        # The job's created_at: nothing its first run made in Microsoft is older.
+                        resumed = (_existing.created_at or True) if _status_name in {"RUNNING", "RETRYING"} else False
                         if resumed:
                             print(f"[{self.worker_id}] job={job_id} was already {_status_name}: "
                                   f"resuming, items already restored are skipped", flush=True)
@@ -1491,6 +1515,8 @@ class RestoreWorker:
                     # computed `failed` was never read. Partial runs now carry
                     # done_with_errors on job.result; the download endpoint
                     # serves a partial export file as before.
+                    if failed_items() and isinstance(result, dict):
+                        result["failed_items"] = failed_items()   # the first FAILED_ITEMS_CAP, named
                     decision = decide_restore_terminal_status(restore_type, result)
                     # Surface the counts + partial flag on the persisted
                     # result (job.result) so the UI / audit row can tell a
@@ -2505,6 +2531,7 @@ class RestoreWorker:
                     if passes.retry_later(item, e):
                         continue
                     print(f"[{self.worker_id}] Failed to restore item {item.id}: {e}")
+                    item_failed(item.id, item.external_id, item.name, f"{type(e).__name__}: {e}")
                     failed_count += 1
             failed_count += len(passes.left)
 
@@ -2757,6 +2784,7 @@ class RestoreWorker:
                 if passes.retry_later(item, e):
                     continue
                 print(f"[{self.worker_id}] Failed to cross-restore item {item.id}: {e}")
+                item_failed(item.id, item.external_id, item.name, f"{type(e).__name__}: {e}")
                 failed_count += 1
         failed_count += len(passes.left)
 
@@ -2827,6 +2855,7 @@ class RestoreWorker:
                 if passes.retry_later(item, e):
                     continue
                 print(f"[{self.worker_id}] Failed to cross-restore item {item.id}: {e}")
+                item_failed(item.id, item.external_id, item.name, f"{type(e).__name__}: {e}")
                 failed_count += 1
         failed_count += len(passes.left)
 
@@ -4744,6 +4773,8 @@ class RestoreWorker:
             fields = self._sp_list_item_fields(md.get("columns"), cols[base])
         if not fields:
             raise RuntimeError(f"no writable captured fields for list item {item.external_id}")
+        if job_resumed() and await self._sp_list_row_restored(graph_client, base, cols[base], fields, same_site):
+            return skipped   # this job's first run created it (worker restart)
         created = await graph_client._post(f"{base}/items", {"fields": fields})
         if rest:
             skipped += await self._sp_validate_update(graph_client, site_id, list_id, (created or {}).get("id"), rest)
@@ -4751,6 +4782,45 @@ class RestoreWorker:
             print(f"[{getattr(self, 'worker_id', '?')}] list item {item.external_id}: "
                   f"{len(skipped)} column(s) not restored: {', '.join(skipped)}")
         return skipped
+
+    async def _sp_list_row_restored(self, graph_client, base: str, column_defs, fields, same_site: bool) -> bool:
+        """Resumed job: the list holds an item created since the job was queued with exactly the values
+        this row POSTs (each such item answers for one row). A list item has no marker we may add without a
+        column, so the match is on the plain columns Graph writes (and person / lookup ids on the same
+        site); a value that comes back different (e.g. a date-only text row) is posted again.
+        ponytail: lists the whole list once per job; two rows equal in those columns but differing in a
+        REST-set one (link, taxonomy, people on another site) can stand in for each other."""
+        since = resumed_since()
+        if since is None:
+            return False
+        keys = set()
+        for c in column_defs:   # the columns _sp_list_item_(typed_)fields write
+            n = c.get("name") or ""
+            if (not n or c.get("readOnly") or c.get("hidden") or n.startswith(("_", "ContentType")) or "@" in n
+                    or "." in n or n.lower() in _SP_LIST_SYSTEM_FIELDS):
+                continue
+            if any(f in c for f in ("text", "choice", "number", "currency", "boolean", "dateTime")):
+                keys.add(n)
+            elif same_site and ("personOrGroup" in c or "lookup" in c):
+                keys.add(n + "LookupId")
+        cache = self.__dict__.setdefault("_sp_resumed_rows", {})
+        if (current_job_id(), base) not in cache:
+            try:
+                rows = (await graph_client._get(f"{base}/items", params={
+                    "$select": "id,createdDateTime", "$expand": "fields", "$top": "999"})).get("value") or []
+            except Exception as exc:
+                print(f"[{self.worker_id}] resumed job: listing {base} failed ({type(exc).__name__}); "
+                      f"its rows are posted again", flush=True)
+                rows = []
+            cache[(current_job_id(), base)] = Counter(
+                _sp_row_sig(r.get("fields") or {}, keys) for r in rows
+                if _utc_iso(r.get("createdDateTime")) >= since - timedelta(seconds=60))   # whole-second clock
+        made = cache[(current_job_id(), base)]
+        sig = _sp_row_sig(fields, keys)
+        if made[sig] <= 0:
+            return False
+        made[sig] -= 1
+        return True
 
     async def _sp_validate_update(self, graph_client, site_id: str, list_id: str, item_id,
                                   form_values: List[Dict[str, str]]) -> List[str]:

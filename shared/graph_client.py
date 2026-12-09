@@ -3400,6 +3400,20 @@ class GraphClient:
                 return None
             raise
 
+    async def list_drive_folder_files(self, drive_id: str, folder_path: str) -> Dict[str, Dict[str, Any]]:
+        """Files directly in a drive folder ('' = root): lower-cased name -> driveItem (name, size,
+        file.hashes). A missing folder is empty. All pages."""
+        from urllib.parse import quote as _qseg
+        quoted = "/".join(_qseg(seg, safe="") for seg in folder_path.split("/") if seg)
+        url = f"{self.GRAPH_URL}/drives/{drive_id}/root" + (f":/{quoted}:" if quoted else "") + "/children"
+        try:
+            resp = await self._get(url, params={"$select": "name,size,file", "$top": "1000"})
+        except Exception as exc:
+            if getattr(getattr(exc, "response", None), "status_code", 0) == 404 or "itemnotfound" in str(exc).lower():
+                return {}
+            raise
+        return {c["name"].lower(): c for c in (resp or {}).get("value") or [] if c.get("file") is not None}
+
     async def get_sharepoint_site_default_drive_id(self, site_id: str) -> str:
         """Resolve a site's default document library to its Graph drive id.
 

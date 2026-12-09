@@ -44,7 +44,7 @@ import httpx
 
 from shared.graph_batch import BatchClient, BatchRequest
 from shared.provider_read import ProviderReadError
-from shared.restore_passes import ThrottlePasses, item_done, job_resumed, restore_key, with_restore_key
+from shared.restore_passes import ThrottlePasses, item_done, item_failed, job_resumed, restore_key, with_restore_key
 
 MODE_SEPARATE = "SEPARATE_FOLDER"
 MODE_OVERWRITE = "OVERWRITE"
@@ -461,6 +461,7 @@ class ContactRestoreEngine:
 
     def _record_failure(self, t: _ContactTask, reason: str) -> None:
         item_done()
+        item_failed(t.item_id, t.external_id, t.display_name, reason)
         self._stats.failed += 1
         self._stats.items.append(
             _Outcome(
@@ -512,6 +513,11 @@ class ContactRestoreEngine:
         for it in items:
             meta = getattr(it, "extra_data", None) or getattr(it, "metadata", None) or {}
             raw = meta.get("raw") or {}
+            if getattr(it, "is_deleted", False) and raw.get("@removed"):
+                # A deletion tombstone: no contact to restore (Graph 400s the bare id).
+                item_done()
+                self._stats.skipped += 1
+                continue
             if not raw:
                 raw = {"displayName": getattr(it, "name", None) or "Restored contact"}
             tasks.append(_ContactTask(
@@ -534,6 +540,8 @@ class ContactRestoreEngine:
             1 for v in self._folder_cache.values() if v is not None
         )
 
+        if self._stats.skipped:
+            print(f"[{self.worker_id}] [CONTACT-RESTORE] {self._stats.skipped} deletion tombstone(s) skipped", flush=True)
         if job_resumed():
             tasks = await self._skip_already_restored(tasks)
 

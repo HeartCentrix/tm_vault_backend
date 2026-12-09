@@ -145,7 +145,7 @@ def test_normal_calendar_run_never_lists_the_calendar_but_marks_each_create():
 
 # ── mail (SEPARATE) ──
 
-def _mail(monkeypatch):
+def _mail(monkeypatch, new_id="new-id"):
     async def raw(item, reader):
         return {"internetMessageId": f"<{item.external_id}@x>", "subject": item.external_id}
     monkeypatch.setattr(mail_restore, "load_mail_raw", raw)
@@ -154,7 +154,7 @@ def _mail(monkeypatch):
 
     async def create(user, folder, payload):
         created.append(payload["subject"])
-        return "new-id"
+        return new_id
 
     async def ok(*a, **k):
         return None
@@ -193,7 +193,7 @@ def test_normal_separate_mail_run_never_lists_the_folder(monkeypatch):
 @pytest.mark.parametrize("status,resumed", [("RUNNING", True), ("QUEUED", False)])
 def test_a_job_already_running_at_intake_is_a_resumed_run(monkeypatch, status, resumed):
     main = _worker_module()
-    job = SimpleNamespace(status=main.JobStatus[status], progress_pct=0)
+    job = SimpleNamespace(status=main.JobStatus[status], progress_pct=0, created_at=None)
 
     class Session:
         async def get(self, model, key):
@@ -247,3 +247,235 @@ def test_list_restore_keys_reads_the_marker_from_every_item():
     assert params["$expand"] == (
         f"singleValueExtendedProperties($filter=id eq '{restore_passes.RESTORE_KEY_PROP}')")
     assert params["$select"] == "id"
+
+
+# ── OneDrive (SEPARATE: conflictBehavior=rename made "name 1.ext" copies on a re-run) ──
+
+def _onedrive(monkeypatch, at_target):
+    import onedrive_restore
+    uploads, listed = [], []
+
+    class Graph:
+        async def list_drive_folder_files(self, drive_id, folder):
+            listed.append((drive_id, folder))
+            return dict(at_target)
+
+        async def upload_small_file_to_drive(self, drive_id, drive_path, body, conflict_behavior):
+            uploads.append(drive_path)
+            return {"id": "new", "name": drive_path.rsplit("/", 1)[-1]}
+    engine = onedrive_restore.OneDriveRestoreEngine(
+        Graph(), SimpleNamespace(id="r"), "drive-1", "t", onedrive_restore.Mode.SEPARATE_FOLDER,
+        separate_folder_root="Restored")
+
+    async def blob(item):
+        return b"x" * item.content_size
+    monkeypatch.setattr(engine, "_read_blob_bytes", blob)
+    items = [SimpleNamespace(id=f"i{n}", external_id=f"f{n}", name=f"{n}.txt", folder_path="/drive/root:/Docs",
+                             content_size=5, extra_data={"quickxor": "Q"}) for n in "abcd"]
+    return asyncio.run(engine.run(items)), uploads, listed
+
+
+def _at(size, qxh="Q", name="a.txt"):
+    return {name.lower(): {"name": name, "size": size, "file": {"hashes": {"quickXorHash": qxh}}}}
+
+
+def test_resumed_separate_onedrive_run_uploads_only_files_not_yet_at_their_path(monkeypatch):
+    restore_passes.bind_job(JOB, None, resumed=True)
+    at = {**_at(5, name="A.TXT"), **_at(4, name="b.txt"), **_at(5, qxh="other", name="c.txt")}
+    summary, uploads, listed = _onedrive(monkeypatch, at)
+    assert uploads == ["Restored/Docs/b.txt", "Restored/Docs/c.txt", "Restored/Docs/d.txt"]  # size / hash differ
+    assert listed == [("drive-1", "Restored/Docs")]                       # one listing per folder
+    assert (summary["created"], summary["failed"], summary["renamed"]) == (4, 0, 0)
+
+
+def test_normal_onedrive_run_never_lists_the_target_folder(monkeypatch):
+    restore_passes.bind_job(JOB, None)
+    summary, uploads, listed = _onedrive(monkeypatch, _at(5))
+    assert listed == [] and len(uploads) == 4
+
+
+def test_list_drive_folder_files_maps_file_names_and_reads_a_missing_folder_as_empty():
+    graph = GraphClient.__new__(GraphClient)
+    calls = []
+
+    async def get(url, params=None):
+        calls.append(url)
+        if "Gone" in url:
+            raise RuntimeError("404 itemNotFound")
+        return {"value": [{"name": "A b.txt", "size": 3, "file": {}}, {"name": "Sub", "folder": {}}]}
+    graph._get = get
+    assert asyncio.run(graph.list_drive_folder_files("d", "R/x y")) == {"a b.txt": {"name": "A b.txt", "size": 3, "file": {}}}
+    assert asyncio.run(graph.list_drive_folder_files("d", "")) .keys() == {"a b.txt"}
+    assert asyncio.run(graph.list_drive_folder_files("d", "Gone")) == {}
+    assert calls[:2] == [f"{GraphClient.GRAPH_URL}/drives/d/root:/R/x%20y:/children",
+                         f"{GraphClient.GRAPH_URL}/drives/d/root/children"]
+
+
+# ── SharePoint list items (POSTed again on a re-run) ──
+
+def _sp_list(since, created):
+    from datetime import datetime  # noqa: F401
+    main = _worker_module()
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id = "test"
+    restore_passes.bind_job(JOB, None, resumed=since)
+    base = "https://graph.microsoft.com/v1.0/sites/s1/lists/l1"
+    posts, item_lists = [], []
+
+    class Graph:
+        GRAPH_URL = "https://graph.microsoft.com/v1.0"
+
+        async def _get(self, url, params=None):
+            if url.endswith("/columns"):
+                return {"value": [{"name": "Title", "text": {}}, {"name": "Score", "number": {}},
+                                  {"name": "Created", "readOnly": True, "dateTime": {}},
+                                  {"name": "Attachments", "boolean": {}}, {"name": "ContentType", "text": {}},
+                                  {"name": "Link", "hyperlinkOrPicture": {}}, {"name": "Total", "calculated": {}}]}
+            assert url == f"{base}/items"
+            item_lists.append(params)
+            return {"value": created}
+
+        async def _post(self, url, payload, headers=None):
+            posts.append(payload["fields"])
+            return {"id": "new"}
+    rows = [SimpleNamespace(id=uuid.uuid4(), item_type="SHAREPOINT_LIST_ITEM", external_id=f"l1:{n}",
+                            extra_data={"list_id": "l1", "site_id": "s1", "columns": {"Title": t, "Score": s}})
+            for n, (t, s) in enumerate([("A", "1"), ("A", "1"), ("B", "2")])]
+    resource = SimpleNamespace(external_id="s1")
+    for r in rows:
+        asyncio.run(worker._restore_sharepoint_list_item(Graph(), resource, r))
+    return posts, item_lists
+
+
+def _sp_item(when, title, score):
+    return {"id": "x", "createdDateTime": when,
+            "fields": {"Title": title, "Score": score, "Created": when, "Modified": when, "AuthorLookupId": "9",
+                       "Attachments": False, "ContentType": "Item",      # Graph's, never written by a restore
+                       "Total": 3.0, "Link": {"Url": "https://x"}}}       # computed / set by SharePoint REST
+
+
+def test_resumed_sharepoint_list_run_posts_only_rows_not_created_since_the_job_was_queued():
+    from datetime import datetime
+    since = datetime(2026, 12, 9, 10, 0, 0)                  # jobs.created_at: naive UTC
+    created = [_sp_item("2026-12-09T09:00:00Z", "B", 2.0),     # older than the job: not ours
+               _sp_item("2026-12-09T10:00:05Z", "A", 1.0)]     # the first run's: one of the two A rows
+    posts, item_lists = _sp_list(since, created)
+    assert [p["Title"] for p in posts] == ["A", "B"]
+    assert len(item_lists) == 1                                  # one listing per list per job
+
+
+def test_normal_sharepoint_list_run_never_lists_the_list():
+    posts, item_lists = _sp_list(False, [])
+    assert [p["Title"] for p in posts] == ["A", "A", "B"] and item_lists == []
+
+
+# ── deletion tombstones (contacts) ──
+
+def test_contact_deletion_tombstones_are_skipped_not_failed(monkeypatch):
+    restore_passes.bind_job(JOB, None)
+    posted = []
+
+    class Batch:
+        def __init__(self, g):
+            pass
+
+        async def batch(self, reqs):
+            posted.extend(r.body for r in reqs)
+            return {r.id: BatchResponse(r.id, 201, {}, {"id": "new"}) for r in reqs}
+    monkeypatch.setattr(contact_restore, "BatchClient", Batch)
+
+    class Graph:
+        async def list_contact_folders(self, user_id, **k):
+            return [{"id": "folder-1", "displayName": "Restored"}]
+        clean_contact_payload = staticmethod(GraphClient.clean_contact_payload)
+    engine = contact_restore.ContactRestoreEngine(
+        Graph(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE, graph_user_id="u",
+        worker_id="t", separate_folder_root="Restored")
+    items = [SimpleNamespace(id="1", external_id="c1", name="C1", folder_path="", is_deleted=False,
+                             extra_data={"raw": {"displayName": "C1"}}),
+             SimpleNamespace(id="2", external_id="c2", name="(deleted)", folder_path="", is_deleted=True,
+                             extra_data={"raw": {"id": "c2", "@removed": True}})]
+    result = asyncio.run(engine.run(items))
+    assert [p["displayName"] for p in posted] == ["C1"]
+    assert (result["created"], result["failed"], result["skipped"]) == (1, 0, 1)
+
+
+# ── failed items named in jobs.result ──
+
+def test_failed_contacts_and_files_are_named_for_the_job_result(monkeypatch):
+    restore_passes.bind_job(JOB, None)
+
+    class Batch:
+        def __init__(self, g):
+            pass
+
+        async def batch(self, reqs):
+            return {r.id: BatchResponse(r.id, 400, {}, {"error": {"code": "Bad", "message": "nope"}}) for r in reqs}
+    monkeypatch.setattr(contact_restore, "BatchClient", Batch)
+
+    class Graph:
+        async def list_contact_folders(self, user_id, **k):
+            return [{"id": "folder-1", "displayName": "Restored"}]
+        clean_contact_payload = staticmethod(GraphClient.clean_contact_payload)
+    engine = contact_restore.ContactRestoreEngine(
+        Graph(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE, graph_user_id="u",
+        worker_id="t", separate_folder_root="Restored")
+    asyncio.run(engine.run([SimpleNamespace(id="1", external_id="c1", name="C1", folder_path="",
+                                            extra_data={"raw": {"displayName": "C1"}})]))
+    failed = restore_passes.failed_items()
+    assert [(f["item_id"], f["external_id"], f["name"]) for f in failed] == [("1", "c1", "C1")]
+    assert "nope" in failed[0]["reason"]
+    for n in range(60):
+        restore_passes.item_failed(n, "x", "y", "z")
+    assert len(restore_passes.failed_items()) == restore_passes.FAILED_ITEMS_CAP
+
+
+def test_the_job_result_carries_the_failed_items(monkeypatch):
+    main = _worker_module()
+    job = SimpleNamespace(status=main.JobStatus["QUEUED"], progress_pct=0, created_at=None)
+
+    class Session:
+        async def get(self, model, key):
+            return job
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    class Factory:
+        async def __aenter__(self):
+            return Session()
+
+        async def __aexit__(self, *a):
+            return False
+    monkeypatch.setattr(main, "async_session_factory", Factory)
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id, worker.semaphore = "test", asyncio.Semaphore(1)
+    saved = []
+
+    async def status(session, job_id, st, result=None, **k):
+        saved.append(result)
+
+    async def noop(*a, **k):
+        return None
+
+    async def items(*a, **k):
+        return [SimpleNamespace(item_type="USER_CONTACT")] * 2
+
+    async def handler(session, its, message, spec):
+        restore_passes.item_failed("i2", "c2", "C2", "400 Bad")
+        return {"restored_count": 1, "failed_count": 1}
+    worker.update_job_status, worker.log_audit_event = status, noop
+    worker.fetch_snapshot_items, worker.restore_in_place = items, handler
+    asyncio.run(worker.process_restore_message({"jobId": str(uuid.uuid4()), "restoreType": "IN_PLACE"}))
+    assert saved[-1]["failed_items"] == [{"item_id": "i2", "external_id": "c2", "name": "C2", "reason": "400 Bad"}]
+
+
+def test_failed_mail_is_named_for_the_job_result(monkeypatch):
+    restore_passes.bind_job(JOB, None)
+    summary, created, listed = _mail(monkeypatch, new_id=None)
+    assert summary["failed"] == 2
+    assert [(f["external_id"], f["reason"]) for f in restore_passes.failed_items()] == [
+        ("m0", "create_returned_no_id"), ("m1", "create_returned_no_id")]

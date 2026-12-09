@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import os
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, List, Optional
 
 import httpx
@@ -41,23 +42,49 @@ _JOB: contextvars.ContextVar = contextvars.ContextVar("restore_job", default=(No
 _DONE: contextvars.ContextVar = contextvars.ContextVar("restore_done", default=None)
 
 
-# True when the bound job was already RUNNING at intake: a worker restart made RabbitMQ redeliver
-# it, so items the first run created are already in Microsoft.
+# Truthy when the bound job was already RUNNING at intake: a worker restart made RabbitMQ redeliver
+# it, so items the first run created are already in Microsoft. The worker binds the job's
+# created_at (naive UTC): nothing the first run made is older.
 _RESUMED: contextvars.ContextVar = contextvars.ContextVar("restore_resumed", default=False)
+
+# The bound job's failed items, named in jobs.result (the first FAILED_ITEMS_CAP).
+_FAILED: contextvars.ContextVar = contextvars.ContextVar("restore_failed", default=None)
+FAILED_ITEMS_CAP = 50
 
 # Extended property stamped on every contact / event a restore creates (value restore_key(item)).
 # A resumed run lists the target with it expanded and skips items already there. Never change it.
 RESTORE_KEY_PROP = "String {796ecb0b-6b0f-4ab1-aba8-5cef673b224e} Name TMVaultRestoreKey"
 
 
-def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]], resumed: bool = False) -> None:
+def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]], resumed=False) -> None:
+    """``resumed``: False, or True / the job's created_at (datetime) for a re-run."""
     _JOB.set((job_id, cancelled))
     _DONE.set([0])
     _RESUMED.set(resumed)
+    _FAILED.set([])
 
 
 def job_resumed() -> bool:
-    return _RESUMED.get()
+    return bool(_RESUMED.get())
+
+
+def resumed_since() -> Optional[datetime]:
+    """A resumed job's created_at (UTC); None when not resumed or unknown."""
+    since = _RESUMED.get()
+    if not isinstance(since, datetime):
+        return None
+    return since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+
+
+def item_failed(item_id, external_id, name, reason) -> None:
+    failed = _FAILED.get()
+    if failed is not None and len(failed) < FAILED_ITEMS_CAP:
+        failed.append({"item_id": str(item_id), "external_id": external_id, "name": name,
+                       "reason": str(reason or "")[:300]})
+
+
+def failed_items() -> list:
+    return list(_FAILED.get() or [])
 
 
 def restore_key(item_id) -> str:

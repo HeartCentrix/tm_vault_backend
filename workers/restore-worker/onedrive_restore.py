@@ -20,7 +20,7 @@ from shared.azure_storage import azure_storage_manager
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed
 
 
 SMALL_FILE_MAX_BYTES = 4 * 1024 * 1024  # Graph simple-upload cap
@@ -64,6 +64,7 @@ class OneDriveRestoreEngine:
         self.separate_folder_root = (separate_folder_root or "").strip("/") or None
         self.worker_id = worker_id
         self.is_cross_user = is_cross_user
+        self._target_files: Dict[str, Any] = {}   # resumed job: folder path -> listing task
 
     # ---------- path derivation ----------
 
@@ -207,6 +208,11 @@ class OneDriveRestoreEngine:
             item, self.mode, self.separate_folder_root,
         )
 
+        if self.mode == Mode.SEPARATE_FOLDER and job_resumed() and await self._already_at(drive_path, item, size):
+            # Re-run after a worker restart: the first run put this file there ("rename" would add "name 1").
+            return ItemOutcome(item_id=str(getattr(item, "id", "")), external_id=getattr(item, "external_id", ""),
+                               name=name, outcome="created")
+
         streaming_threshold = getattr(
             settings, "ONEDRIVE_RESTORE_STREAMING_THRESHOLD_BYTES",
             64 * 1024 * 1024,
@@ -290,6 +296,25 @@ class OneDriveRestoreEngine:
             name=name, outcome=outcome_label, size_bytes=bytes_moved,
         )
 
+    async def _already_at(self, drive_path: str, item: Any, size: int) -> bool:
+        """A file of this size (and quickXorHash, when both sides have one) is at ``drive_path``.
+        One listing per target folder, shared by the concurrent uploads into it."""
+        folder, _, leaf = drive_path.rpartition("/")
+        if folder not in self._target_files:
+            self._target_files[folder] = asyncio.ensure_future(
+                self.graph.list_drive_folder_files(self.target_user_id, folder))
+        try:
+            at = (await self._target_files[folder]).get(leaf.lower())
+        except Exception as exc:
+            print(f"[{self.worker_id}] [ONEDRIVE-RESTORE] resumed job: listing {folder!r} failed "
+                  f"({type(exc).__name__}: {exc}); its files are uploaded again", flush=True)
+            return False
+        if not at or int(at.get("size") or 0) != size:
+            return False
+        want = (getattr(item, "extra_data", None) or {}).get("quickxor")
+        got = ((at.get("file") or {}).get("hashes") or {}).get("quickXorHash")
+        return not (want and got and want != got)
+
     # ---------- orchestrator ----------
 
     async def run(self, items: List[SnapshotItem]) -> Dict[str, Any]:
@@ -363,6 +388,8 @@ class OneDriveRestoreEngine:
         for o in outcomes:
             summary[o.outcome] = summary.get(o.outcome, 0) + 1
             summary["bytes"] += int(o.size_bytes or 0)
+            if o.outcome in ("failed", "skipped"):
+                item_failed(o.item_id, o.external_id, o.name, o.reason)
         summary["items"] = [o.__dict__ for o in outcomes]
         print(
             f"[{self.worker_id}] [ONEDRIVE-RESTORE] summary: "

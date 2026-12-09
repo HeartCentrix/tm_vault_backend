@@ -24,7 +24,7 @@ from shared import archive_graph
 # restore + enrichment paths stage through it). Re-exported here so restore-path
 # callers and test_archive_restore's `ar.post_json_no_auth` keep resolving.
 from shared.archive_export import post_json_no_auth  # noqa: F401
-from shared.restore_passes import ThrottlePasses, write_may_have_run
+from shared.restore_passes import ThrottlePasses, job_resumed, write_may_have_run
 
 
 def resolve_target_mailbox_id(items: List[Any]) -> Optional[str]:
@@ -166,6 +166,14 @@ class ArchiveRestoreEngine:
                 print(f"[{self.worker_id}] [ARCHIVE_RESTORE] no target mailbox id — cannot restore {len(items)} item(s)")
                 return {"created": 0, "failed": len(items), "reason": "no_mailbox_id"}
 
+        if job_resumed():
+            # Known limit: a re-run after a worker restart imports again what the first run imported
+            # (a 2nd copy each). An item is an opaque blob (no marker can ride on it), its imported size
+            # differs from the source's, and the import order is not stable (throttled items go in a
+            # later pass, failed ones not at all), so "N created since the job began" does not say
+            # which N. Fix: persist each imported item id per job as it lands.
+            print(f"[{self.worker_id}] [ARCHIVE_RESTORE] resumed job: items the first run imported "
+                  f"are imported again (archive items carry no restore marker)", flush=True)
         import_url, expiry = await archive_graph.create_import_session(self.gc, mailbox_id)
         exp_dt = _parse_expiry(expiry)
         created = failed = 0
