@@ -166,7 +166,7 @@ def _mail_engine(graph):
     engine = mail_restore.MailRestoreEngine(graph, SimpleNamespace(external_id="u", tenant_id="t"),
                                             mail_restore.MODE_SEPARATE)
 
-    async def folders(plan):
+    async def folders(plan, buckets=None):
         return {k: "folder-1" for k in plan.messages}
 
     async def sieve(folder_map):
@@ -605,3 +605,43 @@ def test_ensure_mail_folder_path_raises_a_throttle_instead_of_returning_none():
         raise _http(404)
     gc._get = _get404
     assert asyncio.run(gc.ensure_mail_folder_path("u", "archive", "")) is None
+
+
+# ── Real tenant 2026-12-10 (job 3cc75783, 2,560-message shared restore under a 90-min throttle): the
+#    folder lookup was throttled past retry_throttled's ~30 s and 800 messages failed folder_unavailable
+#    at once. A throttled folder lookup parks its messages for a later pass, which looks it up again. ──
+
+def test_mail_folder_throttled_past_the_lookup_budget_defers_its_messages_to_a_later_pass(monkeypatch, no_waits):
+    items = _mail_items(monkeypatch, n=3)
+    calls = []
+
+    async def ensure(user, tier, path):
+        calls.append(path)
+        if len(calls) <= 6:   # > RESTORE_THROTTLE_PASSES (5): retry_throttled gives up in pass 1
+            raise ProviderDeferred(None, 3, status=429)
+        return "folder-1"
+    create = _Fails([], "new-id")
+    graph = _mail_graph(create)
+    graph.ensure_mail_folder_path = ensure
+    engine = mail_restore.MailRestoreEngine(graph, SimpleNamespace(external_id="u", tenant_id="t"),
+                                            mail_restore.MODE_SEPARATE)
+    summary = asyncio.run(engine.run(items))
+    assert (summary["created"], summary["failed"]) == (3, 0), summary["items"]
+    assert create.calls == 3 and len(calls) == 7     # one create per message, no duplicates
+
+
+def test_mail_folder_real_error_still_fails_its_messages_once(monkeypatch, no_waits):
+    items = _mail_items(monkeypatch, n=2)
+    calls = []
+
+    async def ensure(user, tier, path):
+        calls.append(path)
+        raise _http(404)
+    graph = _mail_graph(_Fails([], "new-id"))
+    graph.ensure_mail_folder_path = ensure
+    engine = mail_restore.MailRestoreEngine(graph, SimpleNamespace(external_id="u", tenant_id="t"),
+                                            mail_restore.MODE_SEPARATE)
+    summary = asyncio.run(engine.run(items))
+    assert (summary["created"], summary["failed"]) == (0, 2)
+    assert all(i["reason"].startswith("folder_unavailable") for i in summary["items"]), summary["items"]
+    assert len(calls) == 1 and no_waits == []          # not retried, not deferred

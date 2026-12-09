@@ -97,8 +97,9 @@ class MailRestoreEngine:
     ):
         self.graph = graph_client
         self.target = target_resource
-        self._ours: Set[str] = set()
-        self._folder_error: Dict[str, str] = {}   # message external_id -> why its folder could not be resolved   # message ids this job created: never taken for an unconfirmed create
+        self._ours: Set[str] = set()   # message ids this job created: never taken for an unconfirmed create
+        self._folder_error: Dict[str, str] = {}   # message external_id -> why its folder could not be resolved
+        self._folder_throttle: Dict[BucketKey, Exception] = {}   # bucket whose lookup Microsoft throttled: retry in a later pass
         # Real Graph user id for Microsoft Graph URL construction. Tier 1
         # mailbox rows (MAILBOX/SHARED_MAILBOX/ROOM_MAILBOX) store the
         # Graph user id directly in `external_id`. Tier 2 USER_MAIL rows
@@ -165,6 +166,7 @@ class MailRestoreEngine:
     async def ensure_folders(
         self,
         plan: MailRestorePlan,
+        buckets: Optional[List[BucketKey]] = None,
     ) -> Dict[BucketKey, Optional[str]]:
         """Resolve each unique (tier, target_path) bucket to a folder id
         on the target mailbox. Creates missing folders as needed.
@@ -174,28 +176,31 @@ class MailRestoreEngine:
         tier root not provisioned; caller surfaces those items as
         failed:`target_archive_not_provisioned`.
         """
-        unique_buckets = list(plan.messages.keys())
+        unique_buckets = list(plan.messages.keys()) if buckets is None else buckets
         out: Dict[BucketKey, Optional[str]] = {}
         # Deduplicate concurrent requests to the same (tier, target_path)
         # so two different source paths mapping to the same target path
         # in SEPARATE mode don't double-look-up.
         resolved: Dict[Tuple[str, str], Optional[str]] = {}
+        failed: Dict[Tuple[str, str], Exception] = {}
         for tier, source_path in unique_buckets:
-            target_path = self.resolve_target_path(source_path)
-            if (tier, target_path) in resolved:
-                out[(tier, source_path)] = resolved[(tier, target_path)]
-                continue
-            try:   # every message of this folder needs it: wait out throttling instead of failing them all
-                fid = await retry_throttled(lambda: self.graph.ensure_mail_folder_path(
-                    self.graph_user_id, tier, target_path))
-            except Exception as e:
-                fid = None
-                for m in plan.messages.get((tier, source_path), []):
+            key, target = (tier, source_path), (tier, self.resolve_target_path(source_path))
+            if target not in resolved:
+                try:   # every message of this folder needs it: wait out throttling instead of failing them all
+                    resolved[target] = await retry_throttled(lambda: self.graph.ensure_mail_folder_path(
+                        self.graph_user_id, tier, target[1]))
+                except Exception as e:
+                    resolved[target], failed[target] = None, e
+                    print(f"[{self.worker_id}] [MAIL-RESTORE] target folder {target[1]!r} unavailable: "
+                          f"{type(e).__name__}: {e}", flush=True)
+            out[key] = resolved[target]
+            self._folder_throttle.pop(key, None)
+            e = failed.get(target)
+            if e is not None and is_throttle_failure(e):
+                self._folder_throttle[key] = e   # its messages wait for a later pass, which looks it up again
+            elif e is not None:
+                for m in plan.messages.get(key, []):
                     self._folder_error[m.external_id] = f"folder_unavailable: {type(e).__name__}: {e}"[:300]
-                print(f"[{self.worker_id}] [MAIL-RESTORE] target folder {target_path!r} unavailable: "
-                      f"{type(e).__name__}: {e}", flush=True)
-            resolved[(tier, target_path)] = fid
-            out[(tier, source_path)] = fid
         return out
 
     # ---- phase 3 ----
@@ -785,13 +790,18 @@ class MailRestoreEngine:
             return {"created": 0, "updated": 0, "skipped": 0, "failed": 0,
                     "partial": 0, "attachments_failed": 0, "items": []}
 
-        folder_map = await self.ensure_folders(plan)
-        sieve = await self.build_sieve(folder_map)
+        folder_map: Dict[BucketKey, Optional[str]] = {}
+        sieve: Dict[str, Dict[str, str]] = {}
 
         global_sem = asyncio.Semaphore(settings.MAIL_RESTORE_GLOBAL_POOL)
         per_mailbox_sem = asyncio.Semaphore(settings.MAIL_RESTORE_PER_MAILBOX)
 
-        async def one(msg, folder_id):
+        async def one(msg, bucket):
+            held = self._folder_throttle.get(bucket)
+            if held is not None:   # folder lookup throttled: park the message, not fail it
+                return ItemOutcome(item_id=str(msg.id), external_id=msg.external_id, outcome="failed",
+                                   reason=f"folder_unavailable: {type(held).__name__}: {held}"[:300]), held
+            folder_id = folder_map.get(bucket)
             async with global_sem, per_mailbox_sem:
                 try:
                     outcome = await self._throttled(lambda: self.restore_one_message(
@@ -812,13 +822,18 @@ class MailRestoreEngine:
 
         # A throttled message raised before its create ran (restore_one_message catches every
         # failure after the create), so a later pass re-runs it without a duplicate.
-        jobs = [(i, msg, folder_map.get(bucket_key))
+        jobs = [(i, msg, bucket_key)
                 for i, (bucket_key, msg) in enumerate(
                     (k, m) for k, msgs in plan.messages.items() for m in msgs)]
         outcomes: List[Optional[ItemOutcome]] = [None] * len(jobs)
         passes = ThrottlePasses(jobs)
         async for batch in passes.each_pass():
-            results = await asyncio.gather(*(asyncio.create_task(one(msg, fid)) for _, msg, fid in batch))
+            todo = [b for b in plan.messages if b not in folder_map or b in self._folder_throttle]
+            if todo:   # pass 1: every folder; later passes: those a throttle held back
+                found = await self.ensure_folders(plan, todo)
+                folder_map.update(found)
+                sieve.update(await self.build_sieve(found))
+            results = await asyncio.gather(*(asyncio.create_task(one(msg, b)) for _, msg, b in batch))
             for job, (outcome, exc) in zip(batch, results):
                 outcomes[job[0]] = outcome
                 if exc is not None and not passes.retry_later(job, exc):

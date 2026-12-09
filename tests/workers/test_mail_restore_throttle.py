@@ -81,7 +81,7 @@ async def _run(graph):
     target = SimpleNamespace(external_id="user-1", tenant_id="t-1")
     engine = mail_restore.MailRestoreEngine(graph, target, mail_restore.MODE_SEPARATE)
 
-    async def _folders(plan):
+    async def _folders(plan, buckets=None):
         return {k: "folder-1" for k in plan.messages}
 
     async def _sieve(folder_map):
@@ -153,7 +153,7 @@ async def test_message_with_failed_attachments_is_kept_but_counts_as_failed(slee
     target = SimpleNamespace(external_id="user-1", tenant_id="t-1")
     engine = mail_restore.MailRestoreEngine(graph, target, mail_restore.MODE_SEPARATE)
 
-    async def _folders(plan):
+    async def _folders(plan, buckets=None):
         return {k: "folder-1" for k in plan.messages}
 
     async def _sieve(folder_map):
