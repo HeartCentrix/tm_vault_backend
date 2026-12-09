@@ -27,3 +27,23 @@ async def test_ref_writes_send_json_and_accept_an_empty_204(monkeypatch):
     assert seen == [("PUT", "application/json", body), ("POST", "application/json", body),
                     ("PATCH", "application/json", {"displayName": "U"})]
     await gc.aclose()
+
+
+async def test_patch_sends_extra_headers(monkeypatch):
+    """Planner details PATCH answers 412 without If-Match."""
+    from shared.graph_client import GraphClient
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("if-match"))
+        return httpx.Response(204)
+    gc = GraphClient("app", "secret", "tenant")
+
+    async def token():
+        return "t"
+    monkeypatch.setattr(gc, "_get_token", token)
+    gc._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    url = "https://graph.microsoft.com/v1.0/planner/tasks/t/details"
+    assert await gc._patch(url, {"description": "d"}, headers={"If-Match": 'W/"e"'}) == {}
+    assert seen == ['W/"e"']
+    await gc.aclose()

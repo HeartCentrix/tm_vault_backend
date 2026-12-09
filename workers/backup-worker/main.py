@@ -28644,6 +28644,7 @@ class BackupWorker:
 
         Item types emitted:
           PLANNER_PLAN         - plan metadata
+          PLANNER_BUCKET       - bucket (name, orderHint): restore recreates it and maps task bucketIds
           PLANNER_TASK         - task summary
           PLANNER_TASK_DETAILS - description / checklist / references (may 404 on stale tasks)
         Per-task failures are counted and stored in snapshot.delta_tokens_json['files_failed'];
@@ -28745,6 +28746,30 @@ class BackupWorker:
                         blob_path=blob_path, extra_data={"raw": plan}, content_checksum=content_hash,
                     ))
                     _bytes += len(content_bytes)
+
+                try:
+                    buckets = (await graph_client.get_planner_buckets(plan_id)).get("value") or []
+                except Exception as e:
+                    buckets = []
+                    _failed += 1
+                    print(f"[{self.worker_id}]   [PLANNER] Buckets list failed for plan {plan_id}: {e}")
+                for bucket in buckets:
+                    bucket_id = bucket.get("id")
+                    bb = json.dumps(bucket).encode()
+                    bh = hashlib.sha256(bb).hexdigest()
+                    bp = azure_storage_manager.build_blob_path(
+                        str(tenant.id), str(resource.id), str(snapshot.id), f"bucket_{bucket_id}"
+                    )
+                    bp = await _put("PLANNER_BUCKET", bucket_id, bp, bb, bh)
+                    if bp:
+                        _items.append(SnapshotItem(
+                            snapshot_id=snapshot.id, tenant_id=tenant.id,
+                            external_id=bucket_id, item_type="PLANNER_BUCKET",
+                            name=bucket.get("name") or bucket_id,
+                            content_hash=bh, content_size=len(bb),
+                            blob_path=bp, extra_data={"raw": bucket, "planId": plan_id}, content_checksum=bh,
+                        ))
+                        _bytes += len(bb)
 
                 try:
                     tasks = await graph_client.get_planner_tasks(plan_id=plan_id)

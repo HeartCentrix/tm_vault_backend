@@ -1132,6 +1132,39 @@ def _ids_by(rows, key) -> Dict[Any, List[str]]:
     return out
 
 
+def _graph_reason(exc) -> str:
+    """Why a Graph call failed: the status and Microsoft's error body (str(HTTPStatusError) has no body)."""
+    resp = getattr(exc, "response", None)
+    try:
+        if resp is not None:
+            return f"HTTP {resp.status_code}: {resp.text[:250]}"
+    except Exception:
+        pass
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def _receipted(receipts, live_ids) -> Dict[str, str]:
+    """{snapshot item id: Planner plan / To Do list id} this job already created and still in ``live_ids``."""
+    if receipts is None:
+        return {}
+    try:
+        rows = await receipts.load()
+    except Exception as exc:   # bookkeeping only: fall back to matching by name
+        print(f"resumed job: restore receipts unreadable ({type(exc).__name__}: {exc})", flush=True)
+        return {}
+    return {k: v[1] for k, v in rows.items() if v[0] == "done" and v[1] in live_ids}
+
+
+async def _receipt(receipts, item, target_id) -> None:
+    """Receipt a Planner plan / To Do list this job created (never fails the restore)."""
+    if receipts is None or getattr(item, "id", None) is None or not target_id:
+        return
+    try:
+        await receipts.mark(str(item.id), "done", target_id)
+    except Exception as exc:
+        print(f"restore receipt for item {item.id} not written ({type(exc).__name__}: {exc})", flush=True)
+
+
 async def _job_cancelled(job_id) -> bool:
     """Throttle passes stop once the user cancels the job (restore_passes.bind_job)."""
     try:
@@ -6221,27 +6254,42 @@ class RestoreWorker:
         items: List[SnapshotItem],
         tenant: Tenant,
     ) -> Dict[str, Any]:
-        """Restore Planner plans + tasks + task details for a group.
+        """Restore Planner plans + buckets + tasks + task details for a group.
 
         Plans in Graph are owned by M365 Groups — we use the target resource's
-        external_id (group id) as the owner. Plans are created first, then tasks,
-        then details. Details require If-Match with the fresh eTag from a task
-        read, so we GET the new task after creation to pick up its eTag."""
+        external_id (group id) as the owner. Plans are created first, then buckets
+        (a task's backed-up bucketId is the OLD plan's bucket: Graph answers 404, so it
+        maps to the new bucket, or is left out for snapshots without buckets), then
+        tasks, then details (PATCH needs If-Match with the details' fresh eTag)."""
         graph_client = await self.get_graph_client(tenant)
         group_id = target_resource.external_id
         restored, failed = 0, 0
         manual_actions: List[str] = []
         plan_id_map: Dict[str, str] = {}   # old plan_id → new
+        bucket_id_map: Dict[str, str] = {}   # old bucket_id → new
         task_id_map: Dict[str, str] = {}   # old task_id → new
-        # Re-run after a worker restart: the first run's plans are the group's plans created since the job
-        # was queued, with the backed-up title; every task in them is the first run's (matched by title).
-        # Planner items take no marker.
+
+        def fail(item, what: str, reason: str) -> None:
+            nonlocal failed
+            failed += 1
+            manual_actions.append(f"{what}: {reason[:200]}")
+            item_failed(item.id, item.external_id, item.name or what, reason)
+            print(f"[{self.worker_id}] [PLANNER] {what}: {reason}", flush=True)
+
+        # Re-run after a worker restart: the first run's plans are the ones this job receipted, else the
+        # group's plans created since the job was queued, with the backed-up title; every bucket and task in
+        # them is the first run's (matched by name / title). Planner items take no marker.
+        receipts = self._job_receipts()
         since = resumed_since()
+        receipted: Dict[str, str] = {}
         made_plans: Dict[Any, List[str]] = {}
+        made_buckets: Dict[str, Dict[Any, List[str]]] = {}
         made_tasks: Dict[str, Dict[Any, List[str]]] = {}
         if since is not None:
             plans = await self._resumed_listing(graph_client, f"/groups/{group_id}/planner/plans")
-            made_plans = _ids_by([p for p in plans if _made_since([p], since)], lambda p: p.get("title"))
+            receipted = await _receipted(receipts, {p.get("id") for p in plans})
+            made_plans = _ids_by([p for p in plans if p.get("id") not in receipted.values() and _made_since([p], since)],
+                                 lambda p: p.get("title"))
 
         # Pass 1: plans
         for item in [i for i in items if i.item_type == "PLANNER_PLAN"]:
@@ -6249,10 +6297,15 @@ class RestoreWorker:
             raw = meta.get("raw", {})
             title = raw.get("title") or item.name
             if not title:
-                failed += 1
+                fail(item, "plan", "backed-up plan has no title")
                 continue
-            if made_plans.get(title):   # the first run's plan
-                plan_id_map[item.external_id] = pid = made_plans[title].pop(0)
+            pid = receipted.get(str(item.id))
+            if not pid and made_plans.get(title):
+                pid = made_plans[title].pop(0)
+            if pid:   # the first run's plan
+                plan_id_map[item.external_id] = pid
+                made_buckets[pid] = _ids_by(await self._resumed_listing(graph_client, f"/planner/plans/{pid}/buckets"),
+                                            lambda b: b.get("name"))
                 made_tasks[pid] = _ids_by(await self._resumed_listing(graph_client, f"/planner/plans/{pid}/tasks"),
                                           lambda t: t.get("title"))
                 restored += 1
@@ -6263,12 +6316,35 @@ class RestoreWorker:
                     {"owner": group_id, "title": title},
                 )
                 plan_id_map[item.external_id] = created.get("id")
+                await _receipt(receipts, item, created.get("id"))
                 restored += 1
             except Exception as exc:
-                manual_actions.append(f"{title} (plan): create failed — {str(exc)[:200]}")
-                failed += 1
+                fail(item, f"{title} (plan)", f"create failed — {_graph_reason(exc)}")
 
-        # Pass 2: tasks
+        # Pass 2: buckets
+        for item in [i for i in items if i.item_type == "PLANNER_BUCKET"]:
+            meta = self._get_item_metadata(item)
+            raw = meta.get("raw", {})
+            name = raw.get("name") or item.name
+            new_plan_id = plan_id_map.get(meta.get("planId"))
+            if not new_plan_id:
+                fail(item, f"{name} (bucket)", "parent plan not restored")
+                continue
+            if made_buckets.get(new_plan_id, {}).get(name):   # the first run made it
+                bucket_id_map[item.external_id] = made_buckets[new_plan_id][name].pop(0)
+                restored += 1
+                continue
+            payload = {"name": name, "planId": new_plan_id}
+            if raw.get("orderHint"):
+                payload["orderHint"] = raw["orderHint"]
+            try:
+                created = await graph_client._post(f"{graph_client.GRAPH_URL}/planner/buckets", payload)
+                bucket_id_map[item.external_id] = created.get("id")
+                restored += 1
+            except Exception as exc:
+                fail(item, f"{name} (bucket)", f"create failed — {_graph_reason(exc)}")
+
+        # Pass 3: tasks
         for item in [i for i in items if i.item_type == "PLANNER_TASK"]:
             meta = self._get_item_metadata(item)
             raw = meta.get("raw", {})
@@ -6276,17 +6352,18 @@ class RestoreWorker:
             old_plan_id = meta.get("planId")
             new_plan_id = plan_id_map.get(old_plan_id)
             if not new_plan_id:
-                manual_actions.append(f"{title}: parent plan not restored, skipping task.")
-                failed += 1
+                fail(item, f"{title} (task)", "parent plan not restored")
                 continue
             payload = {
                 "planId": new_plan_id,
                 "title": title,
             }
             # Preserve selected fields — avoid copying IDs or audit fields
-            for key in ("bucketId", "dueDateTime", "priority", "percentComplete", "startDateTime"):
+            for key in ("dueDateTime", "priority", "percentComplete", "startDateTime"):
                 if raw.get(key) is not None:
                     payload[key] = raw[key]
+            if raw.get("bucketId") in bucket_id_map:   # else the plan's default (no bucket backed up)
+                payload["bucketId"] = bucket_id_map[raw["bucketId"]]
             if made_tasks.get(new_plan_id, {}).get(title):   # the first run made it; its details are set again
                 task_id_map[item.external_id] = made_tasks[new_plan_id][title].pop(0)
                 restored += 1
@@ -6298,46 +6375,40 @@ class RestoreWorker:
                 task_id_map[item.external_id] = created.get("id")
                 restored += 1
             except Exception as exc:
-                manual_actions.append(f"{title} (task): create failed — {str(exc)[:200]}")
-                failed += 1
+                fail(item, f"{title} (task)", f"create failed — {_graph_reason(exc)}")
 
-        # Pass 3: task details — requires eTag in If-Match, so GET first
+        # Pass 4: task details (the backup keeps them in the blob) — PATCH needs If-Match, so GET the eTag first
         for item in [i for i in items if i.item_type == "PLANNER_TASK_DETAILS"]:
             meta = self._get_item_metadata(item)
             old_task_id = meta.get("taskId")
             new_task_id = task_id_map.get(old_task_id)
             if not new_task_id:
                 continue  # task wasn't restored, nothing to attach details to
-
-            raw = meta.get("raw", {})
-            # Fetch current details to get the eTag
+            what = f"details for task {new_task_id}"
             try:
-                current = await graph_client._get(
-                    f"{graph_client.GRAPH_URL}/planner/tasks/{new_task_id}/details",
-                )
-                etag = current.get("@odata.etag")
+                raw = await self._load_snapshot_item_payload(item, "planner")
             except Exception as exc:
-                manual_actions.append(f"details for task {new_task_id}: eTag fetch failed — {str(exc)[:200]}")
-                failed += 1
+                fail(item, what, f"payload unreadable — {type(exc).__name__}: {exc}")
                 continue
             patch_payload: Dict[str, Any] = {}
-            for key in ("description", "checklist", "references", "previewType"):
+            for key in ("description", "previewType"):
                 if raw.get(key) is not None:
                     patch_payload[key] = raw[key]
+            # Checklist / references are maps keyed by id / encoded url; drop read-only fields per entry.
+            for key, keep in (("checklist", ("@odata.type", "title", "isChecked", "orderHint")),
+                              ("references", ("@odata.type", "alias", "type", "previewPriority"))):
+                if raw.get(key):
+                    patch_payload[key] = {k: {f: v[f] for f in keep if f in v} for k, v in raw[key].items()
+                                          if isinstance(v, dict)}
             if not patch_payload:
                 continue
+            url = f"{graph_client.GRAPH_URL}/planner/tasks/{new_task_id}/details"
             try:
-                await graph_client._patch(
-                    f"{graph_client.GRAPH_URL}/planner/tasks/{new_task_id}/details",
-                    patch_payload,
-                    # _patch signature may not accept headers in the existing wrapper —
-                    # the underlying httpx call still needs If-Match for Planner.
-                )
+                etag = (await graph_client._get(url)).get("@odata.etag")
+                await graph_client._patch(url, patch_payload, headers={"If-Match": etag})
                 restored += 1
             except Exception as exc:
-                manual_actions.append(f"details for task {new_task_id}: patch failed — {str(exc)[:200]} "
-                                      f"(If-Match eTag flow may need adjustment)")
-                failed += 1
+                fail(item, what, f"patch failed — {_graph_reason(exc)}")
 
         if not plan_id_map and items:
             manual_actions.append("No plans restored; verify target group id and Tasks.ReadWrite.All permission.")
@@ -6348,6 +6419,12 @@ class RestoreWorker:
             "manual_actions": sorted(set(manual_actions)),
             "restore_type": "PLANNER",
         }
+
+    def _job_receipts(self):
+        """The bound job's restore_item_receipts (None outside a job): the Planner plans / To Do lists
+        it created, so a resumed run reuses them even when Microsoft renamed them."""
+        from archive_restore import ImportReceipts
+        return ImportReceipts(async_session_factory, current_job_id()) if current_job_id() else None
 
     # ==================== To Do Restore ====================
 
@@ -6365,22 +6442,38 @@ class RestoreWorker:
         manual_actions: List[str] = []
         list_id_map: Dict[str, str] = {}
         task_id_map: Dict[str, str] = {}
-        # Re-run after a worker restart: a list the first run made has the backed-up name and only tasks
-        # created since the job was queued (a list has no createdDateTime; the user's own list of that name
-        # holds older tasks). Its tasks are matched by title, their checklist / links by name.
-        # ponytail: a list the first run left empty is made again (an empty duplicate), never a user's.
+
+        def fail(item, what: str, reason: str) -> None:
+            nonlocal failed
+            failed += 1
+            manual_actions.append(f"{what}: {reason[:200]}")
+            item_failed(item.id, item.external_id, item.name or what, reason)
+            print(f"[{self.worker_id}] [TODO] {what}: {reason}", flush=True)
+
+        # Re-run after a worker restart: the lists the first run made are the ones this job receipted
+        # (Microsoft renames a 2nd list of the same name: "X" → "X (1)"), else a list with the backed-up
+        # name holding only tasks created since the job was queued (a list has no createdDateTime; the
+        # user's own list of that name holds older tasks). Its tasks are matched by title, their
+        # checklist / links by name.
+        # ponytail: an unreceipted list the first run left empty is made again (an empty duplicate), never a user's.
+        receipts = self._job_receipts()
         since = resumed_since()
+        receipted: Dict[str, str] = {}
         made_lists: Dict[Any, List[str]] = {}
         made_tasks: Dict[str, Dict[Any, List[str]]] = {}
         made_task_ids: set = set()
         if since is not None:
             names = {(self._get_item_metadata(i).get("raw") or {}).get("displayName") or i.name
                      for i in items if i.item_type == "TODO_LIST"}
-            for lst in await self._resumed_listing(graph_client, f"/users/{user_id}/todo/lists"):
-                if lst.get("displayName") in names and lst.get("wellknownListName") in (None, "none"):
+            lists = await self._resumed_listing(graph_client, f"/users/{user_id}/todo/lists")
+            receipted = await _receipted(receipts, {lst.get("id") for lst in lists})
+            for lst in lists:
+                ours = lst.get("id") in receipted.values()
+                if ours or (lst.get("displayName") in names and lst.get("wellknownListName") in (None, "none")):
                     tasks = await self._resumed_listing(graph_client, f"/users/{user_id}/todo/lists/{lst['id']}/tasks")
-                    if tasks and _made_since(tasks, since):
-                        made_lists.setdefault(lst["displayName"], []).append(lst["id"])
+                    if ours or (tasks and _made_since(tasks, since)):
+                        if not ours:
+                            made_lists.setdefault(lst["displayName"], []).append(lst["id"])
                         made_tasks[lst["id"]] = _ids_by(tasks, lambda t: t.get("title"))
 
         # Pass 1: lists
@@ -6389,10 +6482,13 @@ class RestoreWorker:
             raw = meta.get("raw", {})
             display_name = raw.get("displayName") or item.name
             if not display_name:
-                failed += 1
+                fail(item, "list", "backed-up list has no name")
                 continue
-            if made_lists.get(display_name):   # the first run's list
-                list_id_map[item.external_id] = made_lists[display_name].pop(0)
+            lid = receipted.get(str(item.id))
+            if not lid and made_lists.get(display_name):
+                lid = made_lists[display_name].pop(0)
+            if lid:   # the first run's list
+                list_id_map[item.external_id] = lid
                 restored += 1
                 continue
             try:
@@ -6401,10 +6497,10 @@ class RestoreWorker:
                     {"displayName": display_name},
                 )
                 list_id_map[item.external_id] = created.get("id")
+                await _receipt(receipts, item, created.get("id"))
                 restored += 1
             except Exception as exc:
-                manual_actions.append(f"{display_name} (list): create failed — {str(exc)[:200]}")
-                failed += 1
+                fail(item, f"{display_name} (list)", f"create failed — {_graph_reason(exc)}")
 
         # Pass 2: tasks
         for item in [i for i in items if i.item_type == "TODO_TASK"]:
@@ -6414,8 +6510,7 @@ class RestoreWorker:
             old_list_id = meta.get("listId")
             new_list_id = list_id_map.get(old_list_id)
             if not new_list_id:
-                manual_actions.append(f"{title}: parent list not restored, skipping task.")
-                failed += 1
+                fail(item, f"{title} (task)", "parent list not restored")
                 continue
             payload: Dict[str, Any] = {"title": title}
             for key in ("body", "dueDateTime", "importance", "status", "categories", "reminderDateTime", "startDateTime"):
@@ -6434,8 +6529,7 @@ class RestoreWorker:
                 task_id_map[item.external_id] = created.get("id")
                 restored += 1
             except Exception as exc:
-                manual_actions.append(f"{title} (task): create failed — {str(exc)[:200]}")
-                failed += 1
+                fail(item, f"{title} (task)", f"create failed — {_graph_reason(exc)}")
 
         # Pass 3: checklist items + linked resources
         for item in items:
@@ -6453,8 +6547,7 @@ class RestoreWorker:
             try:
                 blob = await self._load_snapshot_item_payload(item, "todo")
             except Exception as exc:
-                manual_actions.append(f"{sub_path} for task {new_task_id}: payload unreadable — {str(exc)[:200]}")
-                failed += 1
+                fail(item, f"{sub_path} for task {new_task_id}", f"payload unreadable — {type(exc).__name__}: {exc}")
                 continue
             values = (blob.get("value") if isinstance(blob, dict) else None) or []
             entry_key = lambda e: (e.get("displayName"), e.get("webUrl"))   # noqa: E731
@@ -6475,8 +6568,7 @@ class RestoreWorker:
                     )
                     restored += 1
                 except Exception as exc:
-                    manual_actions.append(f"{sub_path} for task {new_task_id}: create failed — {str(exc)[:200]}")
-                    failed += 1
+                    fail(item, f"{sub_path} for task {new_task_id}", f"create failed — {_graph_reason(exc)}")
 
         return {
             "restored_count": restored,

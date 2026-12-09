@@ -62,6 +62,9 @@ class Graph:
     async def get_planner_plans_for_group(self, group):
         return {"value": self.plans}
 
+    async def get_planner_buckets(self, plan_id):
+        return {"value": []}
+
     async def get_planner_tasks(self, plan_id=None):
         return {"value": self.plan_tasks[plan_id]}
 

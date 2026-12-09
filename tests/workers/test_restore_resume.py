@@ -665,8 +665,9 @@ class _TaskGraph:
     """GETs answered from ``reads`` (url suffix -> value list, '?' params ignored); POSTs recorded."""
     GRAPH_URL = "https://graph.microsoft.com/v1.0"
 
-    def __init__(self, reads):
-        self.reads, self.gets, self.posts = reads, [], []
+    def __init__(self, reads, fail=None):
+        self.reads, self.gets, self.posts, self.patches = reads, [], [], []
+        self.fail = fail or {}   # POST path -> response text of a Graph 404
 
     async def _get(self, url, params=None):
         self.gets.append(url)
@@ -674,14 +675,33 @@ class _TaskGraph:
         return {"@odata.etag": "e", "value": self.reads[path]} if path in self.reads else {"@odata.etag": "e"}
 
     async def _post(self, url, payload, headers=None):
-        self.posts.append((url[len(self.GRAPH_URL):], payload))
+        path = url[len(self.GRAPH_URL):]
+        self.posts.append((path, payload))
+        if path in self.fail:
+            import httpx
+            req = httpx.Request("POST", url)
+            raise httpx.HTTPStatusError("404", request=req, response=httpx.Response(404, text=self.fail[path], request=req))
         return {"id": f"new{len(self.posts)}"}
 
     async def _patch(self, url, payload, headers=None):
+        self.patches.append((url[len(self.GRAPH_URL):], payload, headers))
         return {}
 
 
-def _task_run(method, graph, items, since):
+class _TaskReceipts:
+    """archive_restore.ImportReceipts in memory: {item_id: (state, target_item_id, created_at)}."""
+    def __init__(self, rows=None):
+        self.rows, self.log = dict(rows or {}), []
+
+    async def load(self):
+        return dict(self.rows)
+
+    async def mark(self, item_id, state, target=None):
+        self.log.append((item_id, state, target))
+        self.rows[item_id] = (state, target, None)
+
+
+def _task_run(method, graph, items, since, receipts=None, payloads=None):
     from datetime import datetime  # noqa: F401
     main = _worker_module()
     worker = main.RestoreWorker.__new__(main.RestoreWorker)
@@ -691,6 +711,11 @@ def _task_run(method, graph, items, since):
     async def client(tenant):
         return graph
     worker.get_graph_client = client
+    worker._job_receipts = lambda: receipts if receipts is not None else _TaskReceipts()
+    if payloads is not None:   # blob payloads by item external_id
+        async def load(item, resource_type):
+            return payloads[item.external_id]
+        worker._load_snapshot_item_payload = load
     return asyncio.run(getattr(worker, method)(None, SimpleNamespace(external_id="g1"), items, None))
 
 
@@ -754,3 +779,108 @@ def test_normal_todo_run_never_lists_lists_or_tasks():
     graph = _TaskGraph({})
     _task_run("_restore_todo_items", graph, _todo_items(), False)
     assert graph.gets == [] and len(graph.posts) == 1 + 2 + 2
+
+
+# ── Planner / To Do restore on the real tenant (2026-12-10): a task POST with the backed-up bucketId
+#    answers 404 (that bucket is in the old plan), a details PATCH without If-Match answers 412, and the
+#    failures never reached jobs.result.failed_items. ──
+
+def test_planner_restore_recreates_buckets_and_maps_task_bucket_ids():
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_BUCKET", "b1", planId="p1", raw={"id": "b1", "name": "Doing", "orderHint": "8585 !"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a", "bucketId": "b1"})]
+    graph = _TaskGraph({})
+    out = _task_run("_restore_planner_items", graph, items, False)
+    assert graph.posts == [("/planner/plans", {"owner": "g1", "title": "Plan"}),
+                           ("/planner/buckets", {"name": "Doing", "planId": "new1", "orderHint": "8585 !"}),
+                           ("/planner/tasks", {"planId": "new1", "title": "a", "bucketId": "new2"})]
+    assert out["restored_count"] == 3 and out["failed_count"] == 0
+
+
+def test_planner_restore_of_a_snapshot_without_buckets_omits_the_task_bucket_id():
+    graph = _TaskGraph({})
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a", "bucketId": "old-bucket"})]
+    out = _task_run("_restore_planner_items", graph, items, False)
+    assert graph.posts[1] == ("/planner/tasks", {"planId": "new1", "title": "a"})
+    assert out["failed_count"] == 0
+
+
+def test_planner_details_patch_sends_if_match_with_the_details_etag():
+    """The backup keeps the details only in the blob (no inline raw); read-only fields are dropped."""
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a"}),
+             _row("PLANNER_TASK_DETAILS", "t1:details", taskId="t1", planId="p1")]
+    blob = {"id": "t1", "@odata.etag": 'W/"old"', "description": "notes", "previewType": "automatic",
+            "checklist": {"c1": {"@odata.type": "#microsoft.graph.plannerChecklistItem", "title": "x",
+                                 "isChecked": True, "orderHint": "85 !", "lastModifiedDateTime": "2026-01-01T00:00:00Z",
+                                 "lastModifiedBy": {"user": {"id": "u"}}}}}
+    graph = _TaskGraph({})
+    out = _task_run("_restore_planner_items", graph, items, False, payloads={"t1:details": blob})
+    assert graph.patches == [("/planner/tasks/new2/details",
+                              {"description": "notes", "previewType": "automatic",
+                               "checklist": {"c1": {"@odata.type": "#microsoft.graph.plannerChecklistItem",
+                                                    "title": "x", "isChecked": True, "orderHint": "85 !"}}},
+                              {"If-Match": "e"})]
+    assert out["restored_count"] == 3 and out["failed_count"] == 0
+
+
+def test_planner_failures_land_in_failed_items_with_the_graph_reason():
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a"})]
+    graph = _TaskGraph({}, fail={"/planner/tasks": "Supplied bucket ID is invalid or does not exists."})
+    out = _task_run("_restore_planner_items", graph, items, False)
+    failed = restore_passes.failed_items()
+    assert out["failed_count"] == 1 and len(failed) == 1
+    assert failed[0]["external_id"] == "t1" and "Supplied bucket ID is invalid" in failed[0]["reason"]
+
+
+def test_todo_failures_land_in_failed_items_with_the_graph_reason():
+    graph = _TaskGraph({}, fail={"/users/g1/todo/lists": "quota exceeded"})
+    out = _task_run("_restore_todo_items", graph, _todo_items()[:3], False)
+    failed = restore_passes.failed_items()
+    assert out["failed_count"] == 3
+    assert [f["external_id"] for f in failed] == ["l1", "t1", "t2"]
+    assert "quota exceeded" in failed[0]["reason"] and all(f["reason"] for f in failed)
+
+
+def test_todo_restore_receipts_the_list_it_creates():
+    rec = _TaskReceipts()
+    items = _todo_items()
+    _task_run("_restore_todo_items", _TaskGraph({}), items, False, receipts=rec)
+    assert rec.log == [(str(items[0].id), "done", "new1")]
+
+
+def test_resumed_todo_run_reuses_the_receipted_list_even_when_microsoft_renamed_it():
+    """The user already had "Groceries", so Microsoft named the first run's list "Groceries (1)"."""
+    from datetime import datetime
+    U = "/users/g1/todo/lists"
+    items = _todo_items()
+    rec = _TaskReceipts({str(items[0].id): ("done", "L-ren", None)})
+    graph = _TaskGraph({
+        U: [{"id": "L-orig", "displayName": "Groceries", "wellknownListName": "none"},
+            {"id": "L-ren", "displayName": "Groceries (1)", "wellknownListName": "none"}],
+        f"{U}/L-orig/tasks": [{"id": "O1", "title": "milk", "createdDateTime": "2026-01-01T00:00:00Z"}],
+        f"{U}/L-ren/tasks": [{"id": "T1", "title": "milk", "createdDateTime": "2026-12-09T10:00:05Z"}],
+        f"{U}/L-ren/tasks/T1/checklistItems": [{"id": "x", "displayName": "2 litres"}]})
+    out = _task_run("_restore_todo_items", graph, items, datetime(2026, 12, 9, 10, 0, 0), receipts=rec)
+    assert graph.posts == [(f"{U}/L-ren/tasks", {"title": "eggs"}),
+                           (f"{U}/L-ren/tasks/T1/checklistItems", {"displayName": "organic"})]
+    assert out["failed_count"] == 0
+
+
+def test_resumed_planner_run_reuses_the_receipted_plan():
+    from datetime import datetime
+    items = _planner_items() + [_row("PLANNER_BUCKET", "b1", planId="p1", raw={"id": "b1", "name": "Doing"}),
+                                _row("PLANNER_TASK", "t4", planId="p1", raw={"title": "c", "bucketId": "b1"})]
+    rec = _TaskReceipts({str(items[0].id): ("done", "P-mine", None)})
+    graph = _TaskGraph({
+        "/groups/g1/planner/plans": [{"id": "P-other", "title": "Plan", "createdDateTime": "2026-12-09T10:00:01Z"},
+                                     {"id": "P-mine", "title": "Plan", "createdDateTime": "2026-12-09T10:00:05Z"}],
+        "/planner/plans/P-mine/buckets": [{"id": "B1", "name": "Doing"}],
+        "/planner/plans/P-mine/tasks": [{"id": "T1", "title": "a", "createdDateTime": "2026-12-09T10:00:06Z"}]})
+    out = _task_run("_restore_planner_items", graph, items, datetime(2026, 12, 9, 10, 0, 0), receipts=rec)
+    assert graph.posts == [("/planner/tasks", {"planId": "P-mine", "title": "a"}),
+                           ("/planner/tasks", {"planId": "P-mine", "title": "b"}),
+                           ("/planner/tasks", {"planId": "P-mine", "title": "c", "bucketId": "B1"})]
+    assert out["failed_count"] == 0

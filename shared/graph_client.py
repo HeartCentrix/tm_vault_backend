@@ -1584,12 +1584,14 @@ class GraphClient:
             resp.raise_for_status()
             return resp.json() if resp.content else {}
 
-    async def _patch(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Make authenticated PATCH request"""
+    async def _patch(self, url: str, payload: Dict[str, Any], headers: Optional[Dict] = None) -> Dict[str, Any]:
+        """Make authenticated PATCH request (``headers`` e.g. If-Match, which Planner requires)"""
         _assert_graph_target(url)
         token = await self._get_token()
         async with self._http_session() as client:
             req_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            if headers:
+                req_headers.update(headers)
             resp = await resend_on_429(lambda: client.patch(url, headers=req_headers, json=payload))
             resp.raise_for_status()
             return resp.json() if resp.content else {}  # PATCH /users answers 204 with no body
@@ -7950,6 +7952,11 @@ class GraphClient:
         Permission: Tasks.Read.All
         """
         return await self._get(f"{self.GRAPH_URL}/groups/{group_id}/planner/plans", params={"$top": "999"})
+
+    async def get_planner_buckets(self, plan_id: str) -> Dict[str, Any]:
+        """Buckets of a plan (name, orderHint). Graph API: GET /planner/plans/{id}/buckets
+        Permission: Tasks.Read.All"""
+        return await self._get(f"{self.GRAPH_URL}/planner/plans/{plan_id}/buckets")
 
     async def get_planner_task_details(self, task_id: str) -> Dict[str, Any]:
         """Task details: description, checklist, references, previewType.
