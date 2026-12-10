@@ -18,6 +18,13 @@ from test_graph_admission_redis import redis_client
 from test_provider_work_postgres import enqueue, claim
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def _turn_wide_handback(monkeypatch):
+    # These pin the hand-back path (a deferral ends the whole turn and drains siblings): that path still
+    # runs for long waits and with the kill switch; held turns (the default) are pinned in test_provider_hold_turn.
+    monkeypatch.setenv('PROVIDER_HOLD_TURNS', 'false')
 OWNER = SimpleNamespace(tenant_id='synthetic-tenant', client_id='synthetic-app')
 URL = 'https://synthetic.sharepoint.com/file'
 

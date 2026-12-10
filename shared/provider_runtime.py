@@ -634,7 +634,7 @@ class ProviderWorkRunner:
                             result = await self.resume_callback(claim)
                         if execution.unwaited:
                             # A held deferral a collector swallowed: its request never succeeded.
-                            raise execution.defer(min(execution.unwaited.values(),
+                            raise execution.defer(max(execution.unwaited.values(),
                                                       key=lambda e: e.next_eligible_at))
                         check_provider_turn()
                         if execution.drain_task is not None:
@@ -653,6 +653,8 @@ class ProviderWorkRunner:
                 return result
             except (ProviderDeferred, ProviderTurnDeferred) as deferred:
                 error = deferred.error if isinstance(deferred, ProviderTurnDeferred) else deferred
+                for held in execution.unwaited.values():
+                    execution.defer(held)   # siblings' held throttles: the turn waits for the latest of them
                 return await self._commit_deferral(execution, error, renewer)
             except ProviderBudgetExhausted:
                 await _join_provider_tasks(execution)
