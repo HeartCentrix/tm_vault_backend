@@ -3978,6 +3978,12 @@ class GraphClient:
         Gallery, Theme Gallery, …) where the interesting data lives in
         columns like MasterPageUrl / ThemeUrl / ImageUrl / FontSchemeUrl,
         not the underlying file bytes.
+
+        Every row SharePoint serves is returned, hidden and system principals included ('System Account',
+        'SharePoint App', UserInfoHidden groups). A list's REST ItemCount can still be higher than this:
+        on 8wkpkx (2026-12-10) every site's User Information List counted 1-2 rows more than /items
+        listed, and those ids (1, 2, ...) answer 404 "Item does not exist" when read directly, so there
+        is nothing more to back up. Do not treat ItemCount as an exact completeness check for that list.
         """
         url = f"{site_web_url.rstrip('/')}/_api/web/lists(guid'{list_id}')/items"
         # File-reference columns (FileRef / FileLeafRef / FileSystemObjectType)
