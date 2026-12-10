@@ -110,7 +110,7 @@ async def _gap_messages(session, prior_id, *, folder_ids=None, limit=1000):
     m = nul_safe_metadata("e")
     rows = await session.scalars(text(
         f"SELECT {m}->'raw' FROM snapshot_items_effective(CAST(:prior AS uuid)) e "
-        "WHERE e.item_type = 'EMAIL' "
+        f"WHERE e.item_type = 'EMAIL' AND ({m}->>'attachments_skipped') IS NULL "
         f"AND (NOT :whitelist OR ({m}->'raw'->>'parentFolderId') = ANY(CAST(:fids AS TEXT[]))) "
         f"AND ((({m}->'raw'->>'hasAttachments') = 'true' AND e.external_id NOT IN (SELECT {_parent('a')} "
         "    FROM snapshot_items_effective(CAST(:prior AS uuid)) a WHERE a.item_type = 'EMAIL_ATTACHMENT' "

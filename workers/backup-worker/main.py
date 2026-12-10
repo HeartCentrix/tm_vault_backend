@@ -359,12 +359,32 @@ async def _bulk_upsert_snapshot_items(session, rows: List[Dict[str, Any]]) -> in
     return total
 
 
-async def _mail_attachment_parents_done(snapshot_id) -> set:
-    """Messages whose attachments an earlier, paused turn of this snapshot already stored."""
+async def _mail_attachment_parents_done(snapshot_id, ids=()) -> set:
+    """Messages whose attachments an earlier, paused turn of this snapshot already stored, or (of ``ids``)
+    gave up on: the message was gone or its cid: images were in no MIME part (_mark_mail_attachments_skipped)."""
+    from shared.mail_turn_resume import messages_attachments_skipped
     async with async_session_factory() as session:
         rows = await session.scalars(select(SnapshotItem.extra_data["parent_item_id"].as_string()).where(
             SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == "EMAIL_ATTACHMENT").distinct())
-        return {r for r in rows if r}
+        return {r for r in rows if r} | await messages_attachments_skipped(session, snapshot_id, ids)
+
+
+async def _mark_mail_attachments_skipped(snapshot_id, label, skipped) -> None:
+    """``skipped``: {message id: why} for messages that ended with no attachment row for good. Marked so
+    no later turn queues them again (Taylor Morrison 03: 69 deleted messages 404ed on every turn for two
+    days). Their bodies are stored: a warning, not a PARTIAL."""
+    from shared.mail_turn_resume import skip_message_attachments
+    try:
+        async with async_session_factory() as session:
+            counts = await skip_message_attachments(session, snapshot_id, skipped)
+            await session.commit()
+    except Exception as exc:
+        print(f"[MAIL-ATT-SKIP] WARNING {label}: could not mark {len(skipped)} message(s) skipped: "
+              f"{type(exc).__name__}: {exc}")
+        return
+    if counts:
+        print(f"[MAIL-ATT-SKIP] WARNING {label}: {sum(counts.values())} message(s) skipped, their attachments / "
+              f"inline images are not backed up (message bodies are; not retried this snapshot): {counts}")
 
 
 async def _channel_roots_done(snapshot_id, channel_id) -> set:
@@ -15498,9 +15518,13 @@ class BackupWorker:
                 snapshot.id, f"failed attachments not cleared for refetch: {type(exc).__name__}")
         # A paused turn (pace wait, 429, mailbox limit) stored the messages it finished:
         # resume after them instead of downloading the whole mailbox again.
-        _done = await _mail_attachment_parents_done(snapshot.id)
+        _done = await _mail_attachment_parents_done(snapshot.id, [m.get("id") for m in messages_with_attachments])
         if _done:
             messages_with_attachments = [m for m in messages_with_attachments if m.get("id") not in _done]
+        # {message id: why} for messages that end with no attachment row for good (the message was deleted
+        # since it was listed, or its cid: images are in no MIME part): marked so no turn queues them again.
+        skipped: Dict[str, str] = {}
+        list_gone: set = set()
         from shared.graph_batch import BatchReadError, BatchRequest
         msg_ids = [m.get("id") for m in messages_with_attachments if m.get("id")]
         att_lists_cache: Dict[str, List[Dict[str, Any]]] = {}
@@ -15605,6 +15629,8 @@ class BackupWorker:
                         and "@odata.nextLink" not in body and isinstance(body.get("value"), list)
                         and all(isinstance(att, dict) for att in body["value"])):
                     att_lists_cache[mid] = body["value"]
+                elif getattr(resp, "status", 0) in (404, 410):
+                    list_gone.add(mid)   # the paged reader below reads a 404 as no attachments
                 # Incomplete, malformed and failed lists use the full paged reader.
 
         # ── Multi-app concurrent MIME pre-fetch ──────────────────────
@@ -15729,6 +15755,9 @@ class BackupWorker:
             local_items: List[SnapshotItem] = []
             local_bytes = 0
             folder_path = msg.get("_full_folder_path") or msg.get("parentFolderName") or None
+            # Why this message, if it ends with no row, is not asked for again (None: retried next turn).
+            skip_why = None if attachments else ("attachment_list_404" if msg_id in list_gone
+                                                 else "attachment_list_empty")
 
             # Per-attachment processing (perf #1 2026-05-17):
             # Was a serial `for att in attachments` loop — multi-attachment
@@ -15930,6 +15959,7 @@ class BackupWorker:
                 unresolved = body_cids - already_captured - {""}
                 if unresolved:
                     mime_bytes: Optional[bytes] = None
+                    skip_why = None   # the MIME source decides
                     # Fast path: bulk pre-fetch already grabbed this
                     # message's MIME via the 12-app concurrent fetcher.
                     # `mime_pre_map` holds the bytes the bulk pre-fetch got.
@@ -15961,6 +15991,16 @@ class BackupWorker:
                                     f"{type(e).__name__}: {e}"
                                 )
                                 mime_bytes = None
+                                # Mostly the bulk fetch's 404 confirmed (Taylor Morrison 03). A 404/410 for
+                                # a message just listed means it was deleted since; 400/403 will not change.
+                                _code = getattr(getattr(e, "response", None), "status_code", None)
+                                if _code in (404, 410):
+                                    skip_why = "source_gone_404"
+                                elif _code in (400, 403):
+                                    skip_why = f"mime_refused_{_code}"
+
+                    if mime_bytes is not None:
+                        skip_why = "cid_not_in_mime"   # only if no part below matches
 
                     if mime_bytes:
                         try:
@@ -16092,6 +16132,8 @@ class BackupWorker:
                                 f"{recovered}/{len(unresolved)} inline image(s)"
                             )
 
+            if skip_why and not local_items and only_att_ids is None:
+                skipped[msg_id] = skip_why
             return local_items, local_bytes
 
         # A bounded number of messages at once, as `sem` bounds requests: all of a 2,552-message backlog at
@@ -16100,6 +16142,8 @@ class BackupWorker:
         results = await gather_bounded(
             [(lambda m=m: _one_message(m)) for m in messages_with_attachments], max(1, sem_concurrency),
         )
+        if skipped:   # before a pause too: the resumed turn must not fetch them again
+            await _mark_mail_attachments_skipped(snapshot.id, resource.display_name or resource.id, skipped)
         _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
         _errors = [r for r in results if isinstance(r, BaseException)]
         if _errors and all(isinstance(r, _pauses) for r in _errors):
@@ -30931,7 +30975,7 @@ class BackupWorker:
         att_msgs = [m for m in items if _mail_needs_attachments(m)] if store_attachments else []
         _seen = {m.get("id") for m in att_msgs}
         att_msgs += [m for m in attachment_only if m.get("id") not in _seen]
-        _done = await _mail_attachment_parents_done(snapshot.id) if att_msgs else set()
+        _done = await _mail_attachment_parents_done(snapshot.id, [m.get("id") for m in att_msgs]) if att_msgs else set()
         att_msgs = [m for m in att_msgs if m.get("id") not in _done]
         if att_msgs:
             att_failed: Set[str] = set()
@@ -30986,6 +31030,9 @@ class BackupWorker:
         read_small = small_attachment_reader(graph_client, resource.external_id, mailbox_batch_concurrency(
             os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4), sem)
         small_max = mail_attachment_batch_max_bytes()
+        # Messages Graph lists no attachment for (a 404 for one deleted since it was listed reads as an
+        # empty list): no row, so without a mark every resumed turn queued them again.
+        skipped: Dict[str, str] = {}
 
         async def process_one_message(msg: Dict[str, Any], graph_client=graph_client) -> Tuple[List[dict], int]:
             msg_id = msg.get("id")
@@ -31020,6 +31067,8 @@ class BackupWorker:
 
             local_items: List[dict] = []
             local_bytes = 0
+            if not attachments:
+                skipped[str(msg_id)] = "attachment_list_empty"
             for att in attachments:
                 att_id = att.get("id")
                 if not att_id:
@@ -31135,6 +31184,9 @@ class BackupWorker:
              for i, m in enumerate(messages_with_attachments)],
             window,
         )
+        if skipped:   # before a pause too: the resumed turn must not list them again
+            await _mark_mail_attachments_skipped(
+                snapshot.id, getattr(resource, "display_name", None) or resource.external_id, skipped)
         # A turn pause is not a failed message: end the turn here (rows already saved stay; the
         # resumed turn skips them) so it is never counted, held back or stamped as a failure.
         for r in results:

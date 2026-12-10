@@ -78,8 +78,64 @@ async def messages_awaiting_attachments(session, snapshot_id, paths) -> list:
         f"SELECT {m}->'raw' FROM snapshot_items e WHERE e.snapshot_id = CAST(:sid AS uuid) "
         "AND e.item_type = 'EMAIL' AND e.folder_path = ANY(CAST(:paths AS TEXT[])) "
         f"AND (({m}->'raw'->>'hasAttachments') = 'true' OR strpos(lower({m}->'raw'->'body'->>'content'), 'cid:') > 0) "
+        f"AND ({m}->>'attachments_skipped') IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM snapshot_items a WHERE a.snapshot_id = e.snapshot_id "
         "AND a.item_type = 'EMAIL_ATTACHMENT' "
         "AND COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1)) = e.external_id)"),
         {"sid": str(snapshot_id), "paths": sorted({p or "" for p in paths})})
     return [r for r in rows if isinstance(r, dict)]
+
+
+async def skip_message_attachments(session, snapshot_id, reasons) -> dict:
+    """``reasons``: {message id: why} for messages whose attachments cannot be fetched (deleted since
+    they were listed, or their cid: images are in no MIME part). Their EMAIL row in this snapshot gets
+    ``attachments_skipped`` = why, so no later turn or run queues them again (Taylor Morrison 03: 69
+    deleted messages re-fetched every turn for two days), and the snapshot counts them under
+    ``mail_attachments_skipped``. The body is stored, so this is not a gap. Returns {why: newly marked}."""
+    from shared.mail_overlay import _COPY_COLUMNS
+    ids = sorted(str(i) for i in reasons if i)
+    if not ids:
+        return {}
+    p = {"sid": str(snapshot_id), "ids": ids, "why": [reasons[i] for i in ids]}
+    # An overlay inherits the row from its base (the heal path): own a copy so the mark is in its inventory.
+    await session.execute(text(
+        f"INSERT INTO snapshot_items (id, snapshot_id, {_COPY_COLUMNS}, created_at) "
+        f"SELECT gen_random_uuid(), CAST(:sid AS uuid), {', '.join('e.' + c for c in _COPY_COLUMNS.split(', '))}, NOW() "
+        "FROM snapshot_items_effective(CAST(:sid AS uuid)) e WHERE e.item_type = 'EMAIL' "
+        "AND e.external_id = ANY(CAST(:ids AS TEXT[])) AND e.snapshot_id <> CAST(:sid AS uuid) "
+        "ON CONFLICT DO NOTHING"), p)
+    # Text, not jsonb: a body holding a \u0000 escape cannot be cast to jsonb.
+    m = nul_safe_metadata("e")
+    marked = (await session.scalars(text(
+        "UPDATE snapshot_items e SET metadata = CASE "
+        "  WHEN e.metadata IS NULL OR json_typeof(e.metadata) <> 'object' OR e.metadata::text ~ '^\\s*\\{\\s*\\}\\s*$' "
+        "  THEN json_build_object('attachments_skipped', s.why) "
+        "  ELSE (rtrim(json_build_object('attachments_skipped', s.why)::text, '}') || ', ' "
+        "        || substr(ltrim(e.metadata::text), 2))::json END "
+        "FROM unnest(CAST(:ids AS TEXT[]), CAST(:why AS TEXT[])) AS s(id, why) "
+        "WHERE e.snapshot_id = CAST(:sid AS uuid) AND e.item_type = 'EMAIL' AND e.external_id = s.id "
+        f"AND ({m}->>'attachments_skipped') IS NULL RETURNING s.why"), p)).all()
+    counts: dict = {}
+    for why in marked:
+        counts[why] = counts.get(why, 0) + 1
+    for why, n in counts.items():
+        await session.execute(text(
+            "UPDATE snapshots SET extra_data = jsonb_set(COALESCE(extra_data::jsonb, '{}'::jsonb), "
+            "'{mail_attachments_skipped}', COALESCE(extra_data::jsonb->'mail_attachments_skipped', '{}'::jsonb) "
+            "|| jsonb_build_object(CAST(:why AS text), "
+            "   COALESCE((extra_data::jsonb->'mail_attachments_skipped'->>CAST(:why AS text))::int, 0) + :n), true)::json "
+            "WHERE id = CAST(:sid AS uuid)"), {"sid": str(snapshot_id), "why": why, "n": n})
+    return counts
+
+
+async def messages_attachments_skipped(session, snapshot_id, ids) -> set:
+    """Those of ``ids`` whose attachments this snapshot gave up on (skip_message_attachments)."""
+    ids = sorted({str(i) for i in ids or () if i})
+    if not ids:
+        return set()
+    m = nul_safe_metadata("e")
+    rows = await session.scalars(text(
+        "SELECT e.external_id FROM snapshot_items e WHERE e.snapshot_id = CAST(:sid AS uuid) "
+        "AND e.item_type = 'EMAIL' AND e.external_id = ANY(CAST(:ids AS TEXT[])) "
+        f"AND ({m}->>'attachments_skipped') IS NOT NULL"), {"sid": str(snapshot_id), "ids": ids})
+    return set(rows)

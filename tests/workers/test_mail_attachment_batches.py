@@ -65,13 +65,14 @@ def capture(monkeypatch):
         JobCancelledMidFlight=type("JobCancelledMidFlight", (Exception,), {}),
         ChatCatalogueWorkLeaseMoved=type("ChatCatalogueWorkLeaseMoved", (Exception,), {}),
         RunAbandoned=type("RunAbandoned", (Exception,), {}))
-    async def no_parents_done(snapshot_id): return set()
+    async def no_parents_done(snapshot_id, ids=()): return set()
+    async def mark_nothing(snapshot_id, label, skipped): pass
     async def save_nothing(items): pass
     async def heal_nothing(*args): return []
     async def drop_nothing(snapshot_id, message_ids): return 0
     namespace.update(_mail_attachment_parents_done=no_parents_done, _save_mail_attachment_items=save_nothing,
                      _mail_attachments_to_heal=heal_nothing, _drop_unresolved_mail_attachments=drop_nothing,
-                     httpx=httpx)
+                     _mark_mail_attachments_skipped=mark_nothing, httpx=httpx)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     worker = SimpleNamespace(worker_id="test-mail", ledger={})
     worker._shard_failure_ledger = lambda: worker.ledger
@@ -326,6 +327,44 @@ async def test_failed_bulk_mime_fetch_falls_back_to_the_single_message_fetch(cap
     assert single == ["m"]
 
 
+async def test_a_message_gone_since_listed_is_skipped_once_not_fetched_every_turn(capture):
+    """Taylor Morrison 03 (build 0adac3b): 69 messages deleted after they were listed 404ed on the single
+    MIME fetch on every turn for two days (7,934 [MIME-FETCH] 404 lines in 95 min). The bulk 404 and the
+    single 404 are two answers: the message is marked skipped and no later turn fetches it again."""
+    worker, resource, snapshot, tenant, ns = capture
+    marked = {}
+
+    async def mark(snapshot_id, label, skipped):
+        marked.update(skipped)
+
+    async def done(snapshot_id, ids=()):
+        return {i for i in ids if i in marked}
+
+    ns.update(_mark_mail_attachments_skipped=mark, _mail_attachment_parents_done=done,
+              _parse_mime_inline_parts=lambda mime: [])
+    gone = httpx.HTTPStatusError("404 Not Found", request=httpx.Request("GET", "https://graph.invalid"),
+                                 response=httpx.Response(404))
+    single = []
+
+    async def bulk(user_id, ids):
+        return {i: gone if i == "gone" else b"MIME" for i in ids}
+
+    async def one(user_id, message_id):
+        single.append(message_id)
+        raise gone
+
+    cid = {"content": "<img src='cid:inline'>"}
+    msgs = [{"id": "gone", "body": cid}, {"id": "nomatch", "body": cid}, {"id": "deleted", "hasAttachments": True}]
+    graph = Graph([{"gone": response("gone"), "nomatch": response("nomatch"),
+                    "deleted": BatchResponse("deleted", 404, {}, {"error": {"code": "ErrorItemNotFound"}})}])
+    graph.get_messages_mime_concurrent, graph.get_message_mime_source = bulk, one
+    for _turn in range(2):
+        items, _ = await worker._usermail_backup_attachments(graph, resource, snapshot, tenant, "user", msgs)
+    assert marked == {"gone": "source_gone_404", "nomatch": "cid_not_in_mime", "deleted": "attachment_list_404"}
+    assert single == ["gone"] and graph.list_calls == ["deleted"]   # the second turn asked Graph nothing
+    assert snapshot.status == SnapshotStatus.IN_PROGRESS and "degraded_reason" not in snapshot.extra_data
+
+
 async def test_mail_attachment_bytes_go_to_blob_storage_not_the_row(capture, monkeypatch):
     """Railway 2026-11-06 incremental #1: attachments <=256 KB rode in metadata.inline_b64, 95% of
     the bytes every changed mailbox copied forward (Rohit 247 MB of 261 MB, 245 s of copy). New
@@ -425,7 +464,7 @@ async def test_carried_failed_rows_are_dropped_before_their_messages_are_fetched
         calls.append((snapshot_id, sorted(message_ids)))
         return 1
 
-    async def parents_done(snapshot_id):
+    async def parents_done(snapshot_id, ids=()):
         assert calls, "carried rows must be dropped before the done-set is read"
         return set()
     ns["_drop_unresolved_mail_attachments"], ns["_mail_attachment_parents_done"] = drop, parents_done
@@ -443,7 +482,7 @@ async def test_paused_turn_keeps_finished_messages_and_resume_skips_them(capture
     saved = []
 
     async def save(items): saved.extend(items)
-    async def parents_done(snapshot_id): return {i.extra_data["parent_item_id"] for i in saved}
+    async def parents_done(snapshot_id, ids=()): return {i.extra_data["parent_item_id"] for i in saved}
     ns["_save_mail_attachment_items"], ns["_mail_attachment_parents_done"] = save, parents_done
     slow = attachment("b")
     del slow["contentBytes"]
@@ -629,7 +668,7 @@ async def test_backlog_is_listed_and_saved_a_chunk_at_a_time(capture, monkeypatc
     saved = []
 
     async def save(items): saved.extend(items)
-    async def parents_done(snapshot_id): return {i.extra_data["parent_item_id"] for i in saved}
+    async def parents_done(snapshot_id, ids=()): return {i.extra_data["parent_item_id"] for i in saved}
     ns["_save_mail_attachment_items"], ns["_mail_attachment_parents_done"] = save, parents_done
     ids = ["m1", "m2", "m3", "m4", "m5"]
 

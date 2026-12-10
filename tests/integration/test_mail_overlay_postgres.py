@@ -5,6 +5,7 @@ Rohit, 2026-11-05: 7,085 rows copied forward for one new message (245 s of a 464
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import json
 import os
 from pathlib import Path
 import re
@@ -986,6 +987,54 @@ async def test_resumed_folders_requeue_messages_still_waiting_for_attachments(db
     async with db.factory() as session:
         rows = await messages_awaiting_attachments(session, sid, ["Inbox"])
     assert sorted(r["id"] for r in rows) == ["a", "c"]
+
+
+async def test_a_message_whose_attachments_were_skipped_is_not_requeued(db):
+    """Taylor Morrison 03: 69 messages deleted after they were listed 404ed on every turn for two days:
+    each turn re-queued them (no attachment row) and fetched them again. A skipped message is marked
+    on its row, counted on the snapshot, and never queued again; its body (a nul escape) survives."""
+    from shared.mail_turn_resume import (messages_attachments_skipped, messages_awaiting_attachments,
+                                         skip_message_attachments)
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid)
+    raw = lambda m, **k: {"raw": {"id": m, **k}}
+    await db.item(sid, "a", folder="Inbox", metadata=raw("a", hasAttachments=True, body={"content": "x\x00y"}))
+    await db.item(sid, "c", folder="Inbox", metadata=raw("c", body={"content": '<img src="cid:x">'}))
+    await db.item(sid, "k", folder="Inbox", metadata=raw("k", hasAttachments=True))
+    for _ in range(2):   # a later turn marks nothing twice
+        async with db.factory.begin() as session:
+            await skip_message_attachments(session, sid, {"a": "source_gone_404", "c": "cid_not_in_mime"})
+    async with db.factory() as session:
+        rows = await messages_awaiting_attachments(session, sid, ["Inbox"])
+        skipped = await messages_attachments_skipped(session, sid, ["a", "c", "k", "zz"])
+        meta = await session.scalar(text("SELECT metadata::text FROM snapshot_items WHERE external_id = 'a'"))
+    assert [r["id"] for r in rows] == ["k"]
+    assert skipped == {"a", "c"}
+    assert json.loads(meta) == {"attachments_skipped": "source_gone_404",
+                                "raw": {"id": "a", "hasAttachments": True, "body": {"content": "x\x00y"}}}
+    assert (await _extra(db, sid))["mail_attachments_skipped"] == {"source_gone_404": 1, "cid_not_in_mime": 1}
+
+
+async def test_a_skipped_base_message_is_not_healed_again_by_later_overlays(db):
+    """The heal path reads the prior's inventory: an overlay inheriting the gone message from its PARTIAL
+    base owns a marked copy of it, so neither this run's turns nor the next run fetch it again."""
+    from shared.mail_turn_resume import messages_attachments_skipped, skip_message_attachments
+    rid = await db.resource()
+    base, _ = await db.snapshot(rid, models.SnapshotStatus.PARTIAL)
+    raw = lambda m: {"raw": {"id": m, "hasAttachments": True, "parentFolderId": "F1"}}
+    await db.item(base, "b", metadata=raw("b"))
+    await db.item(base, "d", metadata=raw("d"))
+    overlay, job = await db.snapshot(rid, overlay_base_id=base)
+    assert await _heal(db, rid, overlay, job) == ["b", "d"]
+    async with db.factory.begin() as session:
+        await skip_message_attachments(session, overlay, {"b": "source_gone_404"})
+    async with db.factory() as session:
+        assert await messages_attachments_skipped(session, overlay, ["b", "d"]) == {"b"}
+    assert [r[1] for r in await db.effective(overlay)] == ["b", "d"]   # still one row each
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET status = 'COMPLETED' WHERE id = :s"), {"s": overlay})
+    nxt, job = await db.snapshot(rid)
+    assert await _heal(db, rid, nxt, job) == ["d"]
 
 
 async def test_folder_scoped_mail_restore_hands_the_engine_each_messages_attachments(db, monkeypatch):

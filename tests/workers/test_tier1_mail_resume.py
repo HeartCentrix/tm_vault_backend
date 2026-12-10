@@ -50,7 +50,7 @@ def _persist(monkeypatch, items, *, stored, done, attachment_only=(), store_atta
     async def rows_stored(snapshot_id, ids):
         return {i: stored[i] for i in ids if i in stored}
 
-    async def parents_done(snapshot_id):
+    async def parents_done(snapshot_id, ids=()):
         return set(done)
 
     @asynccontextmanager
@@ -414,3 +414,34 @@ def test_attachments_are_saved_while_later_messages_are_still_being_listed(monke
     last_list = events.index(("list", "m199"))
     assert first_save < last_list, "no message was saved before every message had been listed"
     assert sum(1 for e in events if e[0] == "save") == 200
+
+
+def test_a_message_whose_attachment_list_is_empty_is_skipped_not_requeued(monkeypatch):
+    """Taylor Morrison 03, shared / room mailboxes: Graph answers a deleted message's attachment list with
+    a 404 (read as no attachments), so the message got no row and every resumed turn queued it again.
+    It is marked skipped instead; a message with attachments is not."""
+    marked = {}
+
+    async def mark(snapshot_id, label, skipped):
+        marked.update(skipped)
+
+    async def upsert(session, rows):
+        pass
+
+    @asynccontextmanager
+    async def session_factory():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(_bw, "_mark_mail_attachments_skipped", mark)
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+    monkeypatch.setattr(_bw, "async_session_factory", session_factory)
+
+    async def list_message_attachments(mailbox, msg_id):
+        return [] if msg_id == "gone" else [
+            {"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
+
+    graph = SimpleNamespace(list_message_attachments=list_message_attachments)
+    asyncio.run(_bw.BackupWorker._backup_message_attachments(
+        SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
+        SimpleNamespace(id="t"), "container", None, [{"id": "gone", "hasAttachments": True}, {"id": "kept"}]))
+    assert marked == {"gone": "attachment_list_empty"}
