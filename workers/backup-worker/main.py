@@ -27176,10 +27176,24 @@ class BackupWorker:
                     )
             return local_items, local_bytes
 
-        results = await asyncio.gather(
-            *[process_one_event(e) for e in events_with_attachments],
-            return_exceptions=True,
+        async def process_and_save(ev: Dict[str, Any]) -> Tuple[List[dict], int]:
+            # Each event's rows land as it finishes, through a bounded window (as mail attachments,
+            # 10c6b3d): one task per event let content reads queue behind every listing for `sem`, and
+            # one upsert at the end lost the whole step on a pause. _bulk_upsert_snapshot_items chunks
+            # under Postgres' 32,767 bind-parameter cap (the 2026-08-05 ROOM_MAILBOX failure).
+            rows, nbytes = await process_one_event(ev)
+            if rows:
+                async with async_session_factory() as session:
+                    await _bulk_upsert_snapshot_items(session, rows)
+            return rows, nbytes
+
+        results = await gather_bounded(
+            [(lambda e=e: process_and_save(e)) for e in events_with_attachments],
+            mailbox_batch_concurrency(os.getenv("MAIL_ATTACHMENT_WINDOW"), default=32),
         )
+        for r in results:
+            if isinstance(r, BaseException) and not isinstance(r, Exception):
+                raise r   # a turn pause: rows already saved stay
         all_rows: List[dict] = []
         for r in results:
             if isinstance(r, tuple):
@@ -27187,27 +27201,6 @@ class BackupWorker:
                 all_rows.extend(items)
                 total_bytes += b
 
-        if all_rows:
-            # Same UPSERT semantics as _backup_message_attachments: keep
-            # rows from prior successful commits intact, skip duplicate
-            # (snapshot, external_id, item_type) tuples without poisoning
-            # the whole batch.
-            #
-            # MUST go through _bulk_upsert_snapshot_items, not one
-            # unbounded multi-row INSERT. Event attachments are the one
-            # snapshot_items producer with no natural page cap: a single
-            # room/shared mailbox with recurring invites accumulates
-            # thousands of attachment rows in `all_rows`, and at 15 bound
-            # columns per row a single statement crosses Postgres'
-            # 32,767 bind-parameter ceiling at ~2.1k rows. That raised
-            # asyncpg InterfaceError("the number of query arguments
-            # cannot exceed 32767") and failed the whole handler, which
-            # is what broke every ROOM_MAILBOX run from 2026-08-05 on
-            # (Corp_Esplanade — the only ACTIVE room mailbox, so the
-            # entire resource type went unprotected). The helper chunks
-            # and reuses the identical ON CONFLICT target.
-            async with async_session_factory() as session:
-                await _bulk_upsert_snapshot_items(session, all_rows)
         return len(all_rows), total_bytes
 
     async def _backup_teams_resource(self, resource: Resource, tenant: Tenant, snapshot: Snapshot,
