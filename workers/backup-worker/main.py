@@ -26525,8 +26525,10 @@ class BackupWorker:
                     # ever captured). Reuse the USER_CALENDAR delta
                     # fetch; events persist as CALENDAR_EVENT items on
                     # this snapshot so the Recovery calendar tab renders
-                    # them via the direct-mailbox path.
-                    if not _running_as_mail_shard:
+                    # them via the direct-mailbox path. Skipped when the
+                    # mailbox account's protected USER_CALENDAR backs it up.
+                    if not _running_as_mail_shard and not await self._owned_elsewhere(
+                                tenant, "USER_CALENDAR", f"{resource.external_id}:calendar", snapshot, "user_calendar"):
                         try:
                             _cal = await graph_client.get_calendar_events_delta(
                                 resource.external_id,

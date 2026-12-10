@@ -42,11 +42,43 @@ def _statuses(mailbox, user_policy=None):
     return {c.type: (c.status, (c.extra_data or {}).get("covered_by_mailbox")) for c in out}
 
 
-def test_shared_mailbox_account_skips_mail_and_calendar_but_keeps_contacts():
+def test_shared_mailbox_account_skips_mail_but_backs_up_calendar_and_contacts():
+    # The Tier-1 mailbox backup reads mail folders only (real tenant 2026-12-11: TMV Room 1 had 15
+    # Graph events and no calendar in any backup), so the account's calendar is the only cover.
     got = _statuses([("policy-1",)], user_policy="policy-1")
     assert got[ResourceType.USER_MAIL] == (ResourceStatus.INACCESSIBLE, True)
-    assert got[ResourceType.USER_CALENDAR] == (ResourceStatus.INACCESSIBLE, True)
+    assert got[ResourceType.USER_CALENDAR] == (ResourceStatus.DISCOVERED, None)
     assert got[ResourceType.USER_CONTACTS][0] == ResourceStatus.DISCOVERED
+
+
+class _Graph(_FakeGraph):
+    def __init__(self, children):
+        super().__init__(children)
+        self.kwargs = None
+
+    async def discover_user_content(self, **kwargs):
+        self.kwargs = kwargs
+        return self._children
+
+
+def _licensed_services_sent(mailbox):
+    """licensed_services the discovery probe gets for an account Entra reports without Exchange."""
+    user = _user()
+    user.extra_data = {**user.extra_data, "licensed_services": {"exchange": False, "teams": False}}
+    graph = _Graph(_CHILDREN)
+    asyncio.run(ensure_tier2_children(_DB(mailbox), user, graph, commit=False,
+                                      workloads=("mail", "calendar", "contacts")))
+    return graph.kwargs["licensed_services"]
+
+
+def test_unlicensed_room_or_shared_mailbox_account_still_probes_its_mailbox():
+    # Rooms and shared mailboxes carry no license, yet Graph app-only reads their calendar; the
+    # entitlement fast path marked it "no license" and nothing ever backed it up.
+    assert _licensed_services_sent([("policy-1",)]) == {"exchange": True, "teams": False}
+
+
+def test_an_unlicensed_person_keeps_the_entitlement_fast_path():
+    assert _licensed_services_sent([]) == {"exchange": False, "teams": False}
 
 
 def test_a_real_user_keeps_mail_and_calendar():

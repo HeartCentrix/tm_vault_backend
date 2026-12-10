@@ -295,6 +295,13 @@ async def ensure_tier2_children(
     # discover_user_content skip probing workloads the user isn't licensed for
     # and mark them license_missing instantly.
     licensed_services = (user_resource.extra_data or {}).get("licensed_services")
+    mailbox_rows = None
+    if isinstance(licensed_services, dict) and licensed_services.get("exchange") is False:
+        # A shared / room mailbox's account has no license, yet Graph app-only reads its calendar
+        # and contacts: probe them instead of stamping "no license" (real tenant 2026-12-11).
+        mailbox_rows = await _tier1_mailbox_rows(db, user_resource)
+        if mailbox_rows:
+            licensed_services = {**licensed_services, "exchange": True}
     raw_children = await graph_client.discover_user_content(
         user_external_id=user_resource.external_id,
         user_principal_name=upn,
@@ -441,20 +448,18 @@ async def ensure_tier2_children(
         if archive_child is not None:
             out.append(archive_child)
 
-    await _defer_to_tier1_mailbox(db, user_resource, out)
+    await _defer_to_tier1_mailbox(db, user_resource, out, mailbox_rows)
 
     if commit:
         await db.commit()
     return out
 
 
-async def _defer_to_tier1_mailbox(db: AsyncSession, user_resource: Resource, children: List[Resource]) -> None:
-    """A shared / room mailbox's own Entra account: its SHARED_MAILBOX / ROOM_MAILBOX row already backs
-    up the mail and calendar, so keep this account's USER_MAIL / USER_CALENDAR out of every backup
-    fan-out (INACCESSIBLE) instead of copying the mailbox twice. Skipped when the account is
-    protected but its mailbox row is not (the account is then the only cover)."""
+async def _tier1_mailbox_rows(db: AsyncSession, user_resource: Resource):
+    """[(sla_policy_id,)] of the SHARED_MAILBOX / ROOM_MAILBOX row this Entra account owns ([] for a
+    person); None when the lookup failed."""
     try:
-        rows = (await db.execute(
+        return (await db.execute(
             select(Resource.sla_policy_id).where(
                 Resource.tenant_id == user_resource.tenant_id,
                 Resource.external_id == user_resource.external_id,
@@ -462,18 +467,32 @@ async def _defer_to_tier1_mailbox(db: AsyncSession, user_resource: Resource, chi
                 Resource.archived_at.is_(None),
             ).limit(1)
         )).all()
-    except Exception:   # unknown: back up both rather than risk neither
+    except Exception:
+        return None
+
+
+async def _defer_to_tier1_mailbox(db: AsyncSession, user_resource: Resource, children: List[Resource],
+                                  rows=None) -> None:
+    """A shared / room mailbox's own Entra account: its SHARED_MAILBOX / ROOM_MAILBOX row already backs
+    up the mail, so keep this account's USER_MAIL out of every backup fan-out (INACCESSIBLE) instead of
+    copying the mailbox twice. Calendar and contacts stay here: the Tier-1 backup reads mail folders
+    only. Skipped when the account is protected but its mailbox row is not (the account is then the
+    only cover)."""
+    if rows is None:
+        rows = await _tier1_mailbox_rows(db, user_resource)
+    if rows is None:   # unknown: back up both rather than risk neither
         return
     covered = bool(rows) and (rows[0][0] is not None or user_resource.sla_policy_id is None)
     for child in children:
         if child.type not in (ResourceType.USER_MAIL, ResourceType.USER_CALENDAR):
             continue
         extra = dict(child.extra_data or {})
-        if covered:
+        if covered and child.type == ResourceType.USER_MAIL:
             child.status = ResourceStatus.INACCESSIBLE
             extra["covered_by_mailbox"] = True
         elif extra.pop("covered_by_mailbox", None) and not extra.get("license_missing"):
-            child.status = ResourceStatus.DISCOVERED   # the mailbox row went away: back up here again
+            # The mailbox row went away, or a calendar 0047 deferred: back up here again.
+            child.status = ResourceStatus.DISCOVERED
         child.extra_data = extra
 
 

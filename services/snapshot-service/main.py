@@ -1813,10 +1813,19 @@ async def get_content_snapshots(
     if not parent:
         raise HTTPException(status_code=404, detail="Resource not found")
 
-    # Pull every Tier 2 child of this resource in one shot.
-    children = (await db.execute(
-        select(Resource).where(Resource.parent_resource_id == parent.id)
-    )).scalars().all()
+    # Pull every Tier 2 child of this resource in one shot. A shared / room mailbox's calendar and
+    # contacts are backed up by its own Entra account's children (the Tier-1 mailbox backup reads
+    # mail only; shared.tier2_discovery._defer_to_tier1_mailbox); its mail stays on its own snapshots.
+    in_scope = Resource.parent_resource_id == parent.id
+    if parent.type in (ResourceType.SHARED_MAILBOX, ResourceType.ROOM_MAILBOX):
+        acct = aliased(Resource)
+        in_scope = or_(in_scope, and_(
+            Resource.type.in_((ResourceType.USER_CALENDAR, ResourceType.USER_CONTACTS)),
+            Resource.parent_resource_id.in_(select(acct.id).where(
+                acct.tenant_id == parent.tenant_id, acct.external_id == parent.external_id,
+                acct.type == ResourceType.ENTRA_USER)),
+        ))
+    children = (await db.execute(select(Resource).where(in_scope))).scalars().all()
     children_by_type: Dict[str, Resource] = {c.type.value: c for c in children}
 
     # Resource IDs we'll roll into snapshot count (parent + every child).
