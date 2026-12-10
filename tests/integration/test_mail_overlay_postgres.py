@@ -1071,3 +1071,14 @@ async def test_folder_scoped_mail_restore_hands_the_engine_each_messages_attachm
         assert [i.external_id for i in picked] == ["a"]
         await worker.restore_in_place(session, picked, {}, {})
     assert handed == [("EMAIL", "a"), ("EMAIL_ATTACHMENT", "a::1")]
+
+
+async def test_relisted_recoverable_tier_does_not_compact_a_one_message_overlay(twin):
+    """Recoverable Items have no delta: every run owns them again (fresh or copied from the prior). They
+    are rewritten in full either way, so they must not count against the overlay's size threshold, or
+    one new message in a mailbox with a large Recoverable Items tier copies the whole mailbox forward
+    (dev tenant: Adele 1,729 messages, 9,321 recoverable)."""
+    t = await twin()
+    await t.run(add=[(f"rec{n:03d}", "Recoverable Items/Deletions", n % 2, "recoverable") for n in range(120)])
+    await t.run(add=[("one", "Inbox", 1)])
+    assert (await t.overlay.shape())[0] is not None

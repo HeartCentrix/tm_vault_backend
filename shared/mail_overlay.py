@@ -38,6 +38,12 @@ _DROPPED = """(COALESCE({m}->>'source_mailbox', 'primary') <> 'primary'
     OR (:whitelist AND NOT COALESCE(({m}->'raw'->>'parentFolderId') = ANY(CAST(:keep_fids AS TEXT[])), false))
     OR (:exclude_pathless AND COALESCE({a}.folder_path, '') = ''))"""
 
+# Not an archive / recoverable tier message or an attachment of one (alias {a}; parent in the same snapshot).
+_PRIMARY_TIER = ("NOT EXISTS (SELECT 1 FROM snapshot_items sec WHERE sec.snapshot_id = {a}.snapshot_id "
+                 "AND sec.item_type = 'EMAIL' AND sec.external_id = CASE WHEN {a}.item_type = 'EMAIL' THEN {a}.external_id "
+                 "ELSE COALESCE({a}.parent_external_id, split_part({a}.external_id, '::', 1)) END "
+                 "AND COALESCE(" + nul_safe_metadata("sec") + "->>'source_mailbox', 'primary') <> 'primary')")
+
 _OWNED = """EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = :tsid
     AND own.item_type = {a}.item_type AND own.external_id = {a}.external_id)"""
 
@@ -112,12 +118,15 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
             "SELECT e.external_id FROM snapshot_items_effective(CAST(:tsid AS uuid)) e WHERE e.item_type = 'EMAIL')"
             " ON CONFLICT (snapshot_id, external_id, item_type) DO NOTHING"), p)).rowcount or 0
 
+    # Archive / Recoverable Items rows (and their attachments) are re-listed and owned again by every
+    # run, overlay or full copy: they are no overlay growth, so they count on neither side.
     sizes = (await session.execute(text(
-        "SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = CAST(:tsid AS uuid) "
-        "        AND item_type IN ('EMAIL', 'EMAIL_ATTACHMENT')) AS own, "
+        "SELECT (SELECT count(*) FROM snapshot_items i WHERE i.snapshot_id = CAST(:tsid AS uuid) "
+        "        AND i.item_type IN ('EMAIL', 'EMAIL_ATTACHMENT') AND " + _PRIMARY_TIER.format(a="i") + ") AS own, "
         "       (SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id = CAST(:tsid AS uuid)) AS removed, "
-        "       (SELECT count(*) FROM snapshot_items WHERE snapshot_id = CAST(:base AS uuid) "
-        "        AND item_type IN ('EMAIL', 'EMAIL_ATTACHMENT')) AS base_rows"), p)).one()
+        "       (SELECT count(*) FROM snapshot_items i WHERE i.snapshot_id = CAST(:base AS uuid) "
+        "        AND i.item_type IN ('EMAIL', 'EMAIL_ATTACHMENT') AND " + _PRIMARY_TIER.format(a="i") + ") AS base_rows"),
+        p)).one()
     ratio = _env_float("MAIL_OVERLAY_MAX_RATIO", 0.25)
     if sizes.own + sizes.removed > ratio * sizes.base_rows:
         return None, (f"{sizes.own} own + {sizes.removed} removed rows exceed {ratio:g} x "
