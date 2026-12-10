@@ -364,6 +364,15 @@ async def _mail_attachment_parents_done(snapshot_id) -> set:
         return {r for r in rows if r}
 
 
+async def _channel_roots_done(snapshot_id, channel_id) -> set:
+    """Channel roots an earlier, paused turn of this snapshot already stored with their replies."""
+    async with async_session_factory() as session:
+        rows = await session.scalars(select(SnapshotItem.external_id).where(
+            SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == "TEAMS_MESSAGE",
+            SnapshotItem.extra_data["channelId"].as_string() == channel_id))
+        return set(rows)
+
+
 async def _mail_attachments_to_heal(snapshot, resource_id, message, limit) -> Optional[list]:
     """Messages whose attachments an earlier backup in this mailbox's history missed or failed to download.
     None when the check itself failed: the caller settles PARTIAL (this run is not marked as checked)."""
@@ -5136,6 +5145,8 @@ async def fetch_channel_replies(graph_client, team_id, channel_id, roots,
 # A channel's next incremental asks for reply chains changed since its last read began, less
 # this slack for clock skew between us and Graph (duplicates are harmless; gaps are not).
 _CHANNEL_SINCE_SLACK = timedelta(minutes=10)
+# Roots read and stored per write: a paused turn loses at most this many roots' work.
+_CHANNEL_ROOTS_PER_WRITE = 50
 # A channel saved before watermarks existed resumes this long before the resource's last backup.
 _CHANNEL_UPGRADE_LOOKBACK = timedelta(days=1)
 # Consecutive permission/not-found (403/404/410) failures before a reply chain is recorded as inaccessible.
@@ -5252,7 +5263,11 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
         if not since and saved_tokens.get(ch_id) and last_backup:
             since = _channel_since((last_backup if last_backup.tzinfo else last_backup.replace(tzinfo=timezone.utc))
                                    - _CHANNEL_UPGRADE_LOOKBACK)
-        read_from = _channel_since(datetime.now(timezone.utc) - _CHANNEL_SINCE_SLACK)
+        # From the snapshot's first turn: roots an earlier turn stored are not re-read now, so the
+        # next incremental must ask for anything that changed since then.
+        now = datetime.now(timezone.utc)
+        first = (started if started.tzinfo else started.replace(tzinfo=timezone.utc)) if started else now
+        read_from = _channel_since(min(now, first) - _CHANNEL_SINCE_SLACK)
         print(f"[{worker_id}]   [CHANNEL_MSG] {ch_name} — fetching messages"
               f"{f' changed since {since}' if since else ''}...")
         # Channel delta only reaches back ~8 months, so every channel lists all its history once:
@@ -5270,46 +5285,65 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
         root_ids = {m.get("id") for m in msg_list}
         reply_roots = msg_list + [{"id": rid, "_retry_only": True} for rid in retry if rid not in root_ids]
         reply_errors: Dict[str, Tuple[bool, str]] = {}
+        # A big channel takes many minutes to read: roots are stored as they are read, so a turn
+        # paused by the provider keeps its work and the resumed turn reads only the rest.
+        async def store(roots, replies_by_msg) -> Tuple[int, int]:
+            """Store ``roots`` with their replies and inline images in one write; raise if any is missing."""
+            upload_tasks, item_metas = [], []
+            for msg in roots:
+                msg_id = msg.get("id", str(uuid.uuid4()))
+                for data, ext, is_reply in [(msg, f"ch_{ch_id}_msg_{msg_id}", False)] * (not msg.get("_retry_only")) + [
+                        (r, f"ch_{ch_id}_msg_{msg_id}_reply_{r.get('id')}", True)
+                        for r in replies_by_msg.get(msg_id) or []]:
+                    body = json.dumps(data).encode()
+                    bp = azure_storage_manager.build_blob_path(str(tenant.id), str(resource.id), str(snapshot.id), ext)
+                    upload_tasks.append(upload_blob_with_retry(container, bp, body, shard))
+                    item_metas.append((data.get("id") or str(uuid.uuid4()), data, body, bp, is_reply))
+            upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
+            db_items: List[SnapshotItem] = await capture_hosted(ch_id, ch_name, roots, replies_by_msg)
+            n_hosted = len(db_items)
+            for (mid, mdata, mbytes, mbp, is_reply), res in zip(item_metas, upload_results):
+                if isinstance(res, dict) and res.get("success"):
+                    mhash = hashlib.sha256(mbytes).hexdigest()
+                    db_items.append(SnapshotItem(
+                        snapshot_id=snapshot.id,
+                        tenant_id=tenant.id,
+                        external_id=mid,
+                        item_type="TEAMS_MESSAGE_REPLY" if is_reply else "TEAMS_MESSAGE",
+                        name=mdata.get("subject") or (mdata.get("body", {}).get("content", "")[:100]) or mid,
+                        folder_path=f"channels/{ch_name}",
+                        content_hash=mhash,
+                        content_size=len(mbytes),
+                        blob_path=mbp,
+                        extra_data={"raw": mdata, "channelId": ch_id, "channelName": ch_name, "isReply": is_reply},
+                        content_checksum=mhash,
+                    ))
+            if db_items:
+                from shared.snapshot_item_writes import snapshot_item_rows
+                async with async_session_factory() as sess:
+                    # A resumed turn re-reads rows inside the watermark slack: already stored, not a failure.
+                    await _bulk_upsert_snapshot_items(sess, snapshot_item_rows(db_items))
+            if len(db_items) - n_hosted < len(item_metas):
+                raise RuntimeError(f"{len(item_metas) + n_hosted - len(db_items)} of {len(item_metas)} message(s) not stored")
+            return len(db_items), sum(i.content_size for i in db_items)
+
+        done = await _channel_roots_done(snapshot.id, ch_id) if started else set()
+        todo = [m for m in reply_roots if m.get("id") not in done]
+        n_items = n_bytes = n_replies = 0
+        held: List[Dict[str, Any]] = []
         _rt0 = time.monotonic()
-        replies_by_msg = await fetch_channel_replies(graph_client, team_id, ch_id, reply_roots, reply_errors)
-        print(f"[{worker_id}] [PERF] channel {ch_name}: {len(msg_list)} root(s), "
-              f"{sum(len(v) for v in replies_by_msg.values())} replies in {time.monotonic() - _rt0:.2f}s")
-        upload_tasks, item_metas = [], []
-        for msg in reply_roots:
-            msg_id = msg.get("id", str(uuid.uuid4()))
-            for data, ext, is_reply in [(msg, f"ch_{ch_id}_msg_{msg_id}", False)] * (not msg.get("_retry_only")) + [
-                    (r, f"ch_{ch_id}_msg_{msg_id}_reply_{r.get('id')}", True)
-                    for r in replies_by_msg.get(msg_id) or []]:
-                body = json.dumps(data).encode()
-                bp = azure_storage_manager.build_blob_path(str(tenant.id), str(resource.id), str(snapshot.id), ext)
-                upload_tasks.append(upload_blob_with_retry(container, bp, body, shard))
-                item_metas.append((data.get("id") or str(uuid.uuid4()), data, body, bp, is_reply))
-        upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
-        db_items: List[SnapshotItem] = await capture_hosted(ch_id, ch_name, reply_roots, replies_by_msg)
-        n_hosted = len(db_items)
-        for (mid, mdata, mbytes, mbp, is_reply), res in zip(item_metas, upload_results):
-            if isinstance(res, dict) and res.get("success"):
-                mhash = hashlib.sha256(mbytes).hexdigest()
-                db_items.append(SnapshotItem(
-                    snapshot_id=snapshot.id,
-                    tenant_id=tenant.id,
-                    external_id=mid,
-                    item_type="TEAMS_MESSAGE_REPLY" if is_reply else "TEAMS_MESSAGE",
-                    name=mdata.get("subject") or (mdata.get("body", {}).get("content", "")[:100]) or mid,
-                    folder_path=f"channels/{ch_name}",
-                    content_hash=mhash,
-                    content_size=len(mbytes),
-                    blob_path=mbp,
-                    extra_data={"raw": mdata, "channelId": ch_id, "channelName": ch_name, "isReply": is_reply},
-                    content_checksum=mhash,
-                ))
-        if db_items:
-            from shared.snapshot_item_writes import snapshot_item_rows
-            async with async_session_factory() as sess:
-                # A resumed turn re-reads rows inside the watermark slack: already stored, not a failure.
-                await _bulk_upsert_snapshot_items(sess, snapshot_item_rows(db_items))
-        if len(db_items) - n_hosted < len(item_metas):
-            raise RuntimeError(f"{len(item_metas) + n_hosted - len(db_items)} of {len(item_metas)} message(s) not stored")
+        for i in range(0, len(todo), _CHANNEL_ROOTS_PER_WRITE):
+            part = todo[i:i + _CHANNEL_ROOTS_PER_WRITE]
+            replies_by_msg = await fetch_channel_replies(graph_client, team_id, ch_id, part, reply_errors)
+            n_replies += sum(len(v) for v in replies_by_msg.values())
+            # A root whose replies failed is stored last, so a paused turn's retry of it is not lost.
+            held += [m for m in part if m.get("id") in reply_errors and not m.get("_retry_only")]
+            got = await store([m for m in part if m.get("id") not in reply_errors], replies_by_msg)
+            n_items, n_bytes = n_items + got[0], n_bytes + got[1]
+        got = await store(held, {})
+        n_items, n_bytes = n_items + got[0], n_bytes + got[1]
+        print(f"[{worker_id}] [PERF] channel {ch_name}: {len(msg_list)} root(s), {n_replies} replies "
+              f"in {time.monotonic() - _rt0:.2f}s ({len(done)} root(s) stored by an earlier turn)")
         # A forced baseline replaces its old cursors only after all reply chains are read.
         if not force_full or not reply_errors:
             if msgs.get("@odata.deltaLink"):
@@ -5330,7 +5364,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
         if list_history and not pending:
             new_listed[ch_id] = True
         note = f"{ch_name} (replies of {pending} thread(s) unreadable)" if pending else None
-        return len(db_items), sum(i.content_size for i in db_items), note
+        return n_items, n_bytes, note
 
     results = await asyncio.gather(*[drain_one(ch) for ch in ch_list], return_exceptions=True)
     for result in results:

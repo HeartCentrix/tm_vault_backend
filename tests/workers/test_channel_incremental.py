@@ -166,6 +166,11 @@ def _env(monkeypatch, stored, rows, fail_upload=lambda path: False):
     monkeypatch.setattr(_bw.azure_storage_manager, "get_container_name", lambda *a: "c")
     monkeypatch.setattr(_bw.azure_storage_manager, "build_blob_path", lambda *a: "/".join(map(str, a)))
 
+    async def roots_done(snapshot_id, ch_id):
+        return {r.external_id for r in rows if r.snapshot_id == snapshot_id and r.item_type == "TEAMS_MESSAGE"
+                and (r.extra_data or {}).get("channelId") == ch_id}
+    monkeypatch.setattr(_bw, "_channel_roots_done", roots_done, raising=False)
+
 
 class _FailingGraph:
     """Channel A raises on read; channel B reads but one message's upload fails; C is fine."""
@@ -734,3 +739,51 @@ async def test_exhausted_backup_does_not_advance_sibling_channel_cursor(monkeypa
                                       SimpleNamespace(id=uuid.uuid4()), Graph(), "team",
                                       [{"id": "a"}, {"id": "b"}])
     assert stored.extra_data["channel_delta_tokens"] == {"a": "old-a", "b": "old-b"}
+
+
+def test_a_big_channel_keeps_the_roots_a_throttled_turn_stored(monkeypatch):
+    """Real tenant (tmv-a, 2026-12-10): "TMV Big Thread" (917 roots, 3125 replies, ~13 min to read) hit
+    provider_wait every turn before its rows were written, so each resumed turn re-read it from the
+    first root and threw the work away again: the TEAMS_CHANNEL snapshot never settled. Roots are now
+    stored as they are read, and a resumed turn of the same snapshot reads only the roots not yet stored."""
+    from shared.provider_runtime import ProviderTurnDeferred
+
+    stored, rows, asked = SimpleNamespace(extra_data={}), [], []
+    _env(monkeypatch, stored, rows)
+    roots = [{"id": f"r{i:03}"} for i in range(120)]
+    throttled = [True]
+
+    class Graph:
+        async def list_channel_messages(self, team_id, ch_id):
+            return {"value": list(roots)}
+
+        async def batch(self, requests):
+            ids = [r.id for r in requests]
+            if throttled[0] and "r060" in ids:
+                raise ProviderTurnDeferred(SimpleNamespace(next_eligible_at=None))
+            asked.extend(ids)
+            return {i: SimpleNamespace(status=200, body={"value": [{"id": f"{i}-reply"}]}) for i in ids}
+
+    resource = SimpleNamespace(id=uuid.uuid4(), display_name="Team", extra_data={})
+    started = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=20)
+    snapshot = SimpleNamespace(id=uuid.uuid4(), backend_id=None, started_at=started)
+
+    def turn():
+        return asyncio.run(_bw.drain_team_channels(
+            "w", resource, SimpleNamespace(id=uuid.uuid4()), snapshot, Graph(), "team",
+            [{"id": "b", "displayName": "Big Thread"}], force_full=True))
+
+    with pytest.raises(ProviderTurnDeferred):
+        turn()
+    kept = {r.external_id for r in rows if r.item_type == "TEAMS_MESSAGE"}
+    assert kept and "r060" not in kept
+    resource.extra_data, throttled[0] = stored.extra_data, False
+    asked.clear()
+    items, size, failed = turn()
+    assert not failed and not kept & set(asked)
+    assert {r.external_id for r in rows if r.item_type == "TEAMS_MESSAGE"} == {m["id"] for m in roots}
+    assert len([r for r in rows if r.item_type == "TEAMS_MESSAGE_REPLY"]) == 120
+    # Replies added to a kept root between turns are read by the next incremental: the watermark
+    # dates from the snapshot's first turn, not this one.
+    mark = datetime.strptime(stored.extra_data["channel_modified_since"]["b"], "%Y-%m-%dT%H:%M:%SZ")
+    assert mark <= started
