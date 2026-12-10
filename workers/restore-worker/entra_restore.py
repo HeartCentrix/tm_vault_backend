@@ -15,7 +15,9 @@ See docs/superpowers/specs/2026-04-20-entra-download-and-restore-design.md
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
@@ -88,6 +90,35 @@ def classify_outcome(
 
 # ---- Engine ----
 
+# A resumed job waits this long for a create that was in flight at the restart to show in the
+# directory (Entra queries lag creation by seconds), then creates it.
+_INFLIGHT_WAIT_S = 60
+_INFLIGHT_POLL_S = 10
+
+# item_type -> (collection, name field, Graph-side $filter + $select or None to filter locally)
+_LOOKUP = {
+    "ENTRA_DIR_USER": ("/users", "userPrincipalName", "id,userPrincipalName,createdDateTime"),
+    "ENTRA_DIR_GROUP": ("/groups", "displayName", "id,displayName,createdDateTime"),
+    "ENTRA_DIR_APPLICATION": ("/applications", "displayName", "id,displayName,createdDateTime"),
+    # ponytail: no createdDateTime on admin units / role definitions, so a same-named one that
+    # predates the job can be taken (role names are tenant-unique: the create would fail anyway).
+    "ENTRA_DIR_ADMIN_UNIT": ("/directory/administrativeUnits", "displayName", "id,displayName"),
+    "ENTRA_DIR_ROLE": ("/roleManagement/directory/roleDefinitions", "displayName", "id,displayName"),
+    "ENTRA_DIR_SECURITY": ("/identity/conditionalAccess/policies", "displayName", None),
+    "ENTRA_DIR_INTUNE": ("/deviceManagement/deviceCompliancePolicies", "displayName", None),
+}
+
+
+def _created_since(row: Dict[str, Any], floor: datetime) -> bool:
+    at = row.get("createdDateTime")
+    if not at:
+        return "createdDateTime" not in row   # a type without the field: name match only
+    try:
+        return datetime.fromisoformat(str(at).replace("Z", "+00:00")) >= floor
+    except ValueError:
+        return False
+
+
 class EntraRestoreEngine:
     """One instance per restore job + target tenant."""
 
@@ -100,6 +131,8 @@ class EntraRestoreEngine:
         sections: Optional[List[str]] = None,
         include_group_membership: bool = True,
         include_au_membership: bool = True,
+        receipts: Any = None,
+        since: Optional[datetime] = None,
     ):
         self.graph = graph_client
         self.target = target_resource
@@ -107,6 +140,12 @@ class EntraRestoreEngine:
         self.sections = sections
         self.include_group_membership = include_group_membership
         self.include_au_membership = include_au_membership
+        # restore_item_receipts of this job: what a restarted run's first run already created.
+        self.receipts = receipts
+        self.since = since   # a resumed job's created_at; None on a first run
+        self._done: Dict[str, str] = {}
+        self._pending: set = set()
+        self._claimed: set = set()
 
     @staticmethod
     def build_plan(items: List[Any], sections: Optional[List[str]]) -> EntraPlan:
@@ -283,7 +322,7 @@ class EntraRestoreEngine:
                     graph_id=external_id,
                 )
             # created
-            new_id = await self._create_dispatch(item_type, raw)
+            new_id = await self._create_once(item_type, snap_item, raw)
             return EntraOutcome(
                 item_id=str(snap_item.id),
                 external_id=external_id,
@@ -302,6 +341,63 @@ class EntraRestoreEngine:
                 outcome="failed",
                 reason=f"{type(e).__name__}: {e}",
             )
+
+    async def _mark(self, item_id: str, state: str, target: Optional[str] = None) -> None:
+        if self.receipts is None:
+            return
+        try:
+            await self.receipts.mark(item_id, state, target)
+        except Exception as exc:   # bookkeeping only: never fails the restore
+            print(f"[{self.worker_id}] entra restore receipt for {item_id} not written "
+                  f"({type(exc).__name__}: {exc})", flush=True)
+
+    async def _create_once(self, item_type: str, snap_item: Any, raw: Dict[str, Any]) -> Optional[str]:
+        """Create the object unless this job already did: a restarted run reuses its first run's
+        object (done receipt) or the create in flight at the restart (pending receipt)."""
+        key = str(snap_item.id)
+        if key in self._done:
+            return self._done[key]
+        if key in self._pending and self.since is not None:
+            found = await self._landed_late(item_type, raw)
+            if found:
+                await self._mark(key, "done", found)
+                return found
+        await self._mark(key, "pending")
+        try:
+            new_id = await self._create_dispatch(item_type, raw)
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status is not None and status < 500 and status != 429:
+                await self._mark(key, "failed")   # refused: nothing to find on a resume
+            raise
+        await self._mark(key, "done" if new_id else "failed", new_id)
+        return new_id
+
+    async def _landed_late(self, item_type: str, raw: Dict[str, Any]) -> Optional[str]:
+        """The object a killed run's in-flight create made, if it shows up in the directory in time."""
+        path, field, select = _LOOKUP.get(item_type, (None, None, None))
+        value = raw.get(field) if field else None
+        if not path or not value:
+            return None
+        params = None
+        if select:
+            params = {"$filter": f"{field} eq '{value.replace(chr(39), chr(39) * 2)}'", "$select": select}
+        floor = self.since - timedelta(seconds=60)   # whole-second clocks
+        deadline = time.monotonic() + _INFLIGHT_WAIT_S
+        while True:
+            try:
+                rows = (await self.graph._get(f"{self.graph.GRAPH_URL}{path}", params=params)).get("value") or []
+            except Exception:
+                rows = []
+            hit = next((r.get("id") for r in rows if r.get(field) == value and r.get("id")
+                        and r["id"] not in self._claimed and _created_since(r, floor)), None)
+            if hit or time.monotonic() >= deadline:
+                if hit:
+                    self._claimed.add(hit)
+                print(f"[{self.worker_id}] resumed entra restore: in-flight {item_type} "
+                      f"{'found as ' + hit if hit else 'not found, creating it'}", flush=True)
+                return hit
+            await asyncio.sleep(_INFLIGHT_POLL_S)
 
     async def _patch_dispatch(self, item_type: str, object_id: str, raw: Dict[str, Any]) -> None:
         from shared.graph_entra import (
@@ -349,6 +445,16 @@ class EntraRestoreEngine:
         plan = self.build_plan(items, self.sections)
         summary = {"unchanged": 0, "updated": 0, "created": 0, "failed": 0, "skipped": plan.export_only}
         all_outcomes: List[EntraOutcome] = []
+
+        if self.receipts is not None:
+            try:
+                rows = await self.receipts.load()
+            except Exception as exc:
+                print(f"[{self.worker_id}] entra restore receipts unreadable ({type(exc).__name__}: {exc})", flush=True)
+                rows = {}
+            self._done = {k: v[1] for k, v in rows.items() if v[0] == "done" and v[1]}
+            self._pending = {k for k, v in rows.items() if v[0] == "pending"}
+            self._claimed = set(self._done.values())
 
         global_sem = asyncio.Semaphore(settings.ENTRA_RESTORE_GLOBAL_POOL)
         tenant_sem = asyncio.Semaphore(settings.ENTRA_RESTORE_PER_TENANT)

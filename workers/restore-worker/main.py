@@ -2499,6 +2499,8 @@ class RestoreWorker:
                     sections=sections_filter,
                     include_group_membership=include_groups,
                     include_au_membership=include_au,
+                    receipts=self._job_receipts(),
+                    since=resumed_since(),
                 )
                 entra_summary = await engine.run(entra_items)
                 restored_count += (
