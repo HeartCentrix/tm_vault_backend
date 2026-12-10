@@ -248,3 +248,34 @@ async def test_spool_directory_failure_releases_reserved_buffers(monkeypatch):
     with pytest.raises(OSError):
         async with export_items_spooled(Graph(),URL,['one'],timeout=10): pass
     assert budget.used_bytes == 0
+
+
+async def test_truncated_export_body_is_retried_within_the_bounded_budget(monkeypatch):
+    # A 69 MB item whose body ended inside its JSON data string failed on the first read.
+    from shared.archive_provider import export_items_spooled
+    from shared.provider_read import ProviderReadError
+    calls = []
+    def graph(good_after):
+        class Cut(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"value":[{"itemId":"big","changeKey":"v1","data":"QUJD'
+        class Graph:
+            async def _get_token(self): return 'synthetic'
+            @asynccontextmanager
+            async def _admit_data_request(self,*a,**kw): yield
+            @asynccontextmanager
+            async def _http_session(self):
+                def respond(r):
+                    calls.append(r)
+                    return httpx.Response(200,stream=Cut()) if len(calls) <= good_after else httpx.Response(200,json={'value':[]})
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client: yield client
+        return Graph()
+    async def pause(delay): pass
+    monkeypatch.setattr('shared.archive_provider.asyncio.sleep',pause)
+    async with export_items_spooled(graph(1),URL,['big'],timeout=10) as response:
+        assert response == {'value':[]}
+    assert len(calls) == 2
+    calls.clear()
+    with pytest.raises(ProviderReadError) as raised:
+        async with export_items_spooled(graph(99),URL,['big'],timeout=10): pass
+    assert raised.value.stage == 'archive_export_truncated' and len(calls) == 4

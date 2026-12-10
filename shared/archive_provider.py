@@ -63,6 +63,11 @@ async def _request_export(graph, url, ids, *, timeout, read_body):
                     return await read_body(response)
         except httpx.TransportError:
             retry = ProviderReadError('archive_export_transport', attempts=budget.attempts)
+        except ProviderReadError as error:
+            # A body cut off inside a JSON string is a dropped stream, not a bad item (TM: one 69 MB item).
+            if error.stage != 'archive_export_truncated':
+                raise
+            retry = ProviderReadError('archive_export_truncated', attempts=budget.attempts)
         if retry is not None:
             # Close the response, client context and physical admission before delay.
             try:
