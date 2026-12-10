@@ -92,6 +92,7 @@ EXPECTED_CHAIN = [
     ('0045', '0044'),            # discovery staging unique key (fresh-install gap)
     ('0046', '0045'),            # restore item receipts (archive restore resume)
     ('0047', '0046'),            # shared / room mailbox accounts stop backing their mailbox up twice
+    ('0048', '0047'),            # legacy SharePoint library files stored under their display folder
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -136,6 +137,7 @@ PENDING_SUBJECTS = {
     "0045": "Discovery staging unique key",
     "0046": "Restore item receipts",
     "0047": "Shared / room mailbox accounts stop backing their mailbox up twice",
+    "0048": "SharePoint library files stored under their display folder",
 }
 
 

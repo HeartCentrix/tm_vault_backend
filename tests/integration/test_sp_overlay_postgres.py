@@ -270,7 +270,8 @@ async def test_site_view_and_restore_read_inherited_rows(site):
     sid = await run(site, prior=base, **SCENARIOS["list item change"])
     api = _load("sp_overlay_snapshot_api", "services/snapshot-service/main.py")
     async with site.factory() as s:
-        body = await api.list_snapshot_files(snapshot_id=str(sid), page=1, size=500, search=None, db=s)
+        body = await api.list_snapshot_files(snapshot_id=str(sid), page=1, size=500, search=None,
+                                               folder=None, recursive=False, item_type=None, db=s)
     assert sorted(r.name for r in body["content"]) == sorted(
         ["Tasks", "Site Assets", "task 1", "task 2 (done)", "task 3", "Logos", "logo.png", "icon.png"])
     # Restore: a row this overlay owns finds its library's list row, which it inherits from the base.

@@ -1063,6 +1063,10 @@ async def get_snapshot_folders(
         if (catalogue.extra_data or {}).get("chat_inventory_format") == 1:
             return await _catalogue_folders(db, catalogue, page=page, size=size, item_type=item_type)
         snapshot_id = str(catalogue.id)
+    # A SharePoint restore point lists files merged across earlier points (_SP_SITE_ROW_IDS): count those.
+    sp_snapshot = await _sharepoint_site_snapshot(db, snapshot_id)
+    if sp_snapshot is not None:
+        return await _sharepoint_site_folders(db, sp_snapshot, item_type=item_type, page=page, size=size)
 
     # Archive folders are shared across kinds (one physical folder can hold
     # mail + contacts + events), so a kind-agnostic count would show the mail
@@ -4571,15 +4575,60 @@ def _sharepoint_library_folder(item: SnapshotItem, libraries: list) -> Optional[
     return None
 
 
-async def _sharepoint_site_files(db, snapshot: Snapshot, *, page: int, size: int, search: Optional[str]):
-    from urllib.parse import unquote
+def _sharepoint_visible_filter():
     from sqlalchemy import column
     from sqlalchemy.dialects.postgresql import UUID as _PgUUID
     visible = text(_SP_SITE_ROW_IDS).columns(column("id", _PgUUID(as_uuid=True))).subquery("visible")
-    filters = [SnapshotItem.id.in_(select(visible.c.id))]
+    return SnapshotItem.id.in_(select(visible.c.id))
+
+
+def _files_filters(search: Optional[str], folder: Optional[str], recursive: bool, item_type: Optional[str]) -> list:
+    """/files narrowing. A folder matches exactly as a restore/download folder selection does
+    (shared.folder_resolver: LIKE metacharacters in the path are literal)."""
+    from shared.folder_resolver import LIKE_ESCAPE, _prefix_and_exact_for
+    filters = []
     if search:
         filters.append(SnapshotItem.name.ilike(f"%{search}%"))
-    params = {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at}
+    if folder:
+        prefixes, exacts = _prefix_and_exact_for([folder])
+        clause = SnapshotItem.folder_path.in_(exacts)
+        if recursive:
+            clause = or_(clause, SnapshotItem.folder_path.like(prefixes[0], escape=LIKE_ESCAPE))
+        filters.append(clause)
+    if item_type:
+        filters.append(SnapshotItem.item_type == item_type)
+    return filters
+
+
+async def _sharepoint_site_snapshot(db, snapshot_id: str) -> Optional[Snapshot]:
+    snapshot = await db.get(Snapshot, UUID(snapshot_id))
+    if snapshot is not None and await db.scalar(select(Resource.type).where(
+            Resource.id == snapshot.resource_id)) == ResourceType.SHAREPOINT_SITE:
+        return snapshot
+    return None
+
+
+def _sp_site_params(snapshot: Snapshot) -> dict:
+    return {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at}
+
+
+async def _sharepoint_site_folders(db, snapshot: Snapshot, *, item_type: Optional[str], page: int, size: int):
+    """Per-folder counts of exactly the rows /files lists for this restore point (list containers aside)."""
+    path = func.coalesce(SnapshotItem.folder_path, "")
+    filters = [_sharepoint_visible_filter(), SnapshotItem.item_type != "SHAREPOINT_LIST"]
+    if item_type:
+        filters.append(SnapshotItem.item_type == item_type)
+    rows = (await db.execute(select(path, func.count()).where(*filters).group_by(path).order_by(path),
+                             _sp_site_params(snapshot))).all()
+    off = (page - 1) * size
+    return {"content": [{"path": r[0], "count": int(r[1])} for r in rows[off: off + size]], "total": len(rows),
+            "page": page, "size": size, "hasMore": off + size < len(rows)}
+
+
+async def _sharepoint_site_files(db, snapshot: Snapshot, *, page: int, size: int, filters: list):
+    from urllib.parse import unquote
+    filters = [_sharepoint_visible_filter(), *filters]
+    params = _sp_site_params(snapshot)
     total = (await db.execute(select(func.count(SnapshotItem.id)).where(*filters), params)).scalar() or 0
     items = (await db.execute(
         select(SnapshotItem).where(*filters)
@@ -4611,6 +4660,9 @@ async def list_snapshot_files(
     page: int = Query(1, ge=1),
     size: int = Query(200, ge=1),
     search: Optional[str] = Query(None),
+    folder: Optional[str] = Query(None, description="Only rows in this folder_path"),
+    recursive: bool = Query(False, description="With folder: also rows in its sub-folders"),
+    item_type: Optional[str] = Query(None, description="Only rows of this item_type"),
     db: AsyncSession = Depends(get_db),
 ):
     """Return EVERY item in a snapshot as a uniform 'file' row.
@@ -4620,16 +4672,15 @@ async def list_snapshot_files(
     etc.) — one flat list of items with name / size / captured-at /
     blob-path so the frontend can render a simple files table.
 
-    No item_type filter — whatever is in the snapshot shows up. Mail /
+    No item_type filter by default — whatever is in the snapshot shows up. Mail /
     OneDrive / Contacts / Calendar / Chats have their own dedicated
-    endpoints that filter by type; this one is intentionally broad."""
-    snapshot = await db.get(Snapshot, UUID(snapshot_id))
-    if snapshot is not None and await db.scalar(select(Resource.type).where(
-            Resource.id == snapshot.resource_id)) == ResourceType.SHAREPOINT_SITE:
-        return await _sharepoint_site_files(db, snapshot, page=page, size=size, search=search)
-    filters = [SnapshotItem.snapshot_id == UUID(snapshot_id)]
-    if search:
-        filters.append(SnapshotItem.name.ilike(f"%{search}%"))
+    endpoints that filter by type; this one is intentionally broad (folder / item_type narrow it
+    on request: the lazy SharePoint tree pages one folder at a time)."""
+    narrow = _files_filters(search, folder, recursive, item_type)
+    snapshot = await _sharepoint_site_snapshot(db, snapshot_id)
+    if snapshot is not None:
+        return await _sharepoint_site_files(db, snapshot, page=page, size=size, filters=narrow)
+    filters = [SnapshotItem.snapshot_id == UUID(snapshot_id), *narrow]
     total = (await db.execute(select(func.count(SnapshotItem.id)).where(*filters))).scalar() or 0
     items = (await db.execute(
         select(SnapshotItem).where(*filters)

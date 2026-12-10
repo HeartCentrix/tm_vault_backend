@@ -115,7 +115,8 @@ async def test_sharepoint_library_retention_folds_deleted_incrementals(db, monke
 
     async def view(sid):
         async with db.factory() as session:
-            body = await api.list_snapshot_files(snapshot_id=str(sid), page=1, size=500, search=None, db=session)
+            body = await api.list_snapshot_files(snapshot_id=str(sid), page=1, size=500, search=None,
+                                                   folder=None, recursive=False, item_type=None, db=session)
         return sorted(row.name if hasattr(row, "name") else row["name"] for row in body["content"])
     await _assert_folded(db, view, restored, snaps)
     assert await view(snaps[3]) == ["a-v1", "b-v2", "d-v3"]

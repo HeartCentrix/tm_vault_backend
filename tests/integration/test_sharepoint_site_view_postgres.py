@@ -76,7 +76,8 @@ async def site():
 
     async def view(sid):
         async with factory() as s:
-            body = await api_ref["api"].list_snapshot_files(snapshot_id=str(sid), page=1, size=5000, search=None, db=s)
+            body = await api_ref["api"].list_snapshot_files(snapshot_id=str(sid), page=1, size=5000, search=None,
+                                                                folder=None, recursive=False, item_type=None, db=s)
         return {(row.name, row.folderPath) for row in body["content"]}
 
     api_ref = {"factory": factory, "tenant": tenant}
@@ -153,3 +154,65 @@ async def test_a_full_relisting_hides_files_it_no_longer_finds(site, api, monkey
     tenant = type("T", (), {"id": ref["tenant"]})()
     assert await worker._tombstone_unseen_library_files(snap, tenant, ["drive-1"], {"drive-1": {"f1"}}) == 1
     assert await view(latest) == {("Documents", f"{SITE}/lists"), ("plan.docx", f"{SITE}/lists/Documents")}
+
+
+async def _files(ref, sid, *, folder=None, recursive=False, item_type=None, page=1, size=5000):
+    async with ref["factory"]() as s:
+        return await ref["api"].list_snapshot_files(snapshot_id=str(sid), page=page, size=size, search=None,
+                                                    folder=folder, recursive=recursive, item_type=item_type, db=s)
+
+
+async def _folders(ref, sid, *, page=1, size=50):
+    async with ref["factory"]() as s:
+        return await ref["api"].get_snapshot_folders(snapshot_id=str(sid), item_type=None, category=None,
+                                                     page=page, size=size, db=s)
+
+
+async def test_files_filter_by_folder_recursive_and_item_type(site, api):
+    """The lazy Recovery tree pages one folder at a time; '_' and '%' in a folder name are literal."""
+    snapshot, view, ref = site; ref["api"] = api
+    await snapshot([library_list(), doc("f1", "plan.docx"), doc("f2", "notes.txt", sub="/A_B"),
+                    doc("f3", "deep.txt", sub="/A_B/C")])
+    latest = await snapshot([library_list(), site_asset(), doc("f4", "lookalike.txt", sub="/AxB"),
+                             doc("f5", "gone.txt", sub="/A_B", deleted=True)])
+    names = lambda body: sorted(r.name for r in body["content"])
+    body = await _files(ref, latest, folder=f"{SITE}/lists/Documents/A_B")
+    assert names(body) == ["notes.txt"] and body["totalElements"] == 1 and body["totalPages"] == 1
+    body = await _files(ref, latest, folder=f"{SITE}/lists/Documents/A_B", recursive=True)
+    assert names(body) == ["deep.txt", "notes.txt"] and body["totalElements"] == 2
+    body = await _files(ref, latest, folder=f"{SITE}/lists/Documents", recursive=True, size=2, page=2)
+    assert names(body) == ["notes.txt", "plan.docx"] and body["totalElements"] == 4 and body["totalPages"] == 2
+    body = await _files(ref, latest, item_type="SHAREPOINT_LIST")
+    assert [(r.name, r.folderPath) for r in body["content"]] == [("Documents", f"{SITE}/lists")]
+    assert body["totalElements"] == 1
+
+
+async def test_files_filters_apply_to_other_resources_too(site, api):
+    snapshot, view, ref = site; ref["api"] = api
+    sid = await snapshot([("FILE", "g1", "a.txt", "/Docs", {}), ("FILE", "g2", "b.txt", "/Docs/Sub", {}),
+                          ("FILE", "g3", "c.txt", "/Docs%", {}), ("NOTE", "g4", "d.txt", "/Docs", {})])
+    async with ref["factory"].begin() as s:
+        await s.execute(text("UPDATE resources SET type = 'ONEDRIVE'"))
+    names = lambda body: sorted(r.name for r in body["content"])
+    assert names(await _files(ref, sid, folder="/Docs")) == ["a.txt", "d.txt"]
+    body = await _files(ref, sid, folder="/Docs", recursive=True, item_type="FILE")
+    assert names(body) == ["a.txt", "b.txt"] and body["totalElements"] == 2
+
+
+async def test_folder_counts_match_what_each_folder_lists(site, api):
+    snapshot, view, ref = site; ref["api"] = api
+    await snapshot([library_list(), doc("f1", "plan.docx"), doc("f2", "notes.txt", sub="/General"),
+                    doc("f3", "old.txt", sub="/General")])
+    latest = await snapshot([library_list(), site_asset(), doc("f3", "old.txt", sub="/General", deleted=True),
+                             doc("f4", "new.txt", sub="/General")])
+    body = await _folders(ref, latest)
+    assert body["content"] == [{"path": f"{SITE}/lists/Documents", "count": 1},
+                               {"path": f"{SITE}/lists/Documents/General", "count": 2},
+                               {"path": f"{SITE}/lists/Site Assets", "count": 1}]
+    assert (body["total"], body["hasMore"]) == (3, False)
+    for row in body["content"]:
+        assert (await _files(ref, latest, folder=row["path"]))["totalElements"] == row["count"]
+    page2 = await _folders(ref, latest, page=2, size=2)
+    assert page2["content"] == [{"path": f"{SITE}/lists/Site Assets", "count": 1}]
+    assert (page2["total"], page2["page"], page2["size"], page2["hasMore"]) == (3, 2, 2, False)
+    assert (await _folders(ref, latest, page=1, size=2))["hasMore"] is True
