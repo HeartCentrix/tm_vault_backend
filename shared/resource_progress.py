@@ -279,3 +279,23 @@ def done(snapshot, resource=None):
     if len(_REPORTED) > 10000:
         _REPORTED.clear()
     _REPORTED[sid] = None
+
+
+_DONE_ONCE_SQL = {
+    table: ("UPDATE " + table + " SET continuation = (COALESCE(continuation::jsonb, '{}'::jsonb) "
+            "|| '{\"progress_done_logged\": true}'::jsonb)::json WHERE id = CAST(:id AS uuid) "
+            "AND COALESCE(continuation::jsonb ->> 'progress_done_logged', '') <> 'true' RETURNING id")
+    for table in ('provider_work', 'copy_workflows')
+}
+
+
+async def first_done(session_factory, table, row_id):
+    """True for the one caller that claims ``row_id``'s resource_done line: every worker's settlement
+    sweep re-settles a finished resource until its batch job ends (tmv-a 2026-12-10: 6 copies each).
+    A failed claim returns True: a duplicate line beats a missing one."""
+    try:
+        from sqlalchemy import text
+        async with session_factory.begin() as session:
+            return (await session.execute(text(_DONE_ONCE_SQL[table]), {'id': str(row_id)})).first() is not None
+    except Exception:
+        return True

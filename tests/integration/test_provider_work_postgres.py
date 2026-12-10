@@ -1398,3 +1398,15 @@ async def test_completed_unit_without_inventory_takes_a_later_capture_receipt(st
         assert unit.receipt_id == 'inv-1'
         with pytest.raises(work.ProviderWorkConflict):
             await work.record_unit_checkpoint(db, first, unit_key='chat:a', kind='chat', state='COMPLETED', receipt_id='inv-2')
+
+
+async def test_resource_done_is_claimed_once_across_workers(store):
+    """tmv-a 2026-12-10: every worker's settlement sweep re-settled a finished resource until its batch
+    job ended, and each logged resource_done again (6 copies per resource). The line is claimed once
+    on the work row, whichever worker gets there first."""
+    from shared import resource_progress
+    receipt = await enqueue(store)
+    claims = await asyncio.gather(*(resource_progress.first_done(store.factory, 'provider_work', receipt.work_id)
+                                    for _ in range(6)))
+    assert sorted(claims) == [False] * 5 + [True]
+    assert not await resource_progress.first_done(store.factory, 'provider_work', receipt.work_id)

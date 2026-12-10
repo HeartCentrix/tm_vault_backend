@@ -6401,7 +6401,8 @@ class BackupWorker:
                 if current.status not in (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL, SnapshotStatus.FAILED, SnapshotStatus.SKIPPED):
                     return False
                 try:
-                    resource_progress.done(current, await session.get(Resource, current.resource_id))
+                    if await resource_progress.first_done(async_session_factory, 'provider_work', work_id):
+                        resource_progress.done(current, await session.get(Resource, current.resource_id))
                 except Exception:
                     pass   # the summary line is best-effort; settlement goes on
                 if job.batch_resource_ids:
@@ -6572,7 +6573,8 @@ class BackupWorker:
                 current = await session.get(Snapshot, snapshot.id)
                 if current.status not in (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL, SnapshotStatus.FAILED, SnapshotStatus.SKIPPED):
                     return False
-                resource_progress.done(current, resource)
+                if await resource_progress.first_done(async_session_factory, 'copy_workflows', workflow_id):
+                    resource_progress.done(current, resource)
                 if job.batch_resource_ids:
                     await self._finalize_bulk_parent_if_complete(session, job.id)
                 else:
