@@ -211,3 +211,26 @@ async def test_a_connection_that_times_out_is_tried_again(worker, monkeypatch, t
     path, digest = await obj._download_to_temp_resumable('https://tenant.sharepoint.com/file', 3, 'name')
     assert len(calls) == 2 and digest == hashlib.sha256(b'abc').hexdigest()
     os.unlink(path)
+
+
+@pytest.mark.parametrize('error', [httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout])
+async def test_a_streamed_file_whose_connection_fails_is_opened_again(worker, monkeypatch, error):
+    """tmv-a 2026-12-10 full backup: OneDrive doc-0603.txt failed on one ConnectTimeout; the stream
+    resumed reads that dropped but not a connection that never opened."""
+    obj, transport = worker
+    calls, written = [], []
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise error('synthetic', request=request)
+        return httpx.Response(200, content=b'abc')
+    transport(handler)
+    async def no_sleep(*a): pass
+    monkeypatch.setattr(asyncio, 'sleep', no_sleep)
+    class Storage:
+        async def upload_blob_stream(self, container, path, stream, total, **kwargs):
+            async for block in stream:
+                written.append(block)
+            return {'success': True}
+    await obj._stream_graph_to_backend('https://tenant.sharepoint.com/file', 3, 'c', 'p', Storage(), 'n', {})
+    assert len(calls) == 2 and b''.join(written) == b'abc'

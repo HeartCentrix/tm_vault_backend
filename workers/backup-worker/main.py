@@ -25613,6 +25613,10 @@ class BackupWorker:
                         _httpx.RemoteProtocolError,
                         _httpx.ReadError,
                         _httpx.ReadTimeout,
+                        # A connection that never opened (or a briefly full pool) resumes the same way.
+                        _httpx.ConnectError,
+                        _httpx.ConnectTimeout,
+                        _httpx.PoolTimeout,
                     ) as exc:
                         # Source metadata can be stale. A matching byte count
                         # cannot certify an interrupted response without EOF.
