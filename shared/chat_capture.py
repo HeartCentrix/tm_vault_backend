@@ -828,7 +828,8 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
     """``before``: list only messages created before it (newer ones were read in earlier turns).
     ``cutoff``: messages created after it belong to the next backup. ``advance(boundary)``: called
     once every message created at or after ``boundary`` is staged (pass 1) or observed (pass 2) with
-    its children. ``before_children(prepared)``: awaited before a page's children are read."""
+    its children; it returns whether the saved cursor moved. ``before_children(prepared)``: awaited before
+    a page's children are read."""
     gone = None   # read once, at the chat's first hosted content
     frozen, advance_at = False, 0.0
     listing = (source.iter_message_pages(scope.chat_id, before=before) if before is not None
@@ -927,8 +928,9 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                     await pool.drain()
                     await flush()
                     frozen = bool(stats.unresolved)
-                    if not frozen:
-                        await advance(min(created).replace(microsecond=0) + timedelta(seconds=1))
+                    # Only a save that moved the cursor waits out the interval: a resumed listing's first page
+                    # can hold just the message at the cursor, and short turns would then never save again.
+                    if not frozen and await advance(min(created).replace(microsecond=0) + timedelta(seconds=1)):
                         advance_at = time.monotonic() + float(os.getenv("CHAT_RESUME_CHECKPOINT_S", "60"))
             logger.info(
                 "chat_capture_progress attempt_id=%s observation=%s pages=%s messages_observed=%s "
@@ -949,9 +951,10 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
 
 
 def _second_pass_resume_enabled():
-    """CHAT_CAPTURE_RESUME_SECOND_PASS (with CHAT_CAPTURE_RESUME): pass 2 keeps a cursor too. Off by
-    default, with resume, until a tenant probe confirms the `createdDateTime lt` listing."""
-    return os.getenv("CHAT_CAPTURE_RESUME_SECOND_PASS", "false").strip().lower() in ("1", "true", "yes", "on")
+    """CHAT_CAPTURE_RESUME_SECOND_PASS (with CHAT_CAPTURE_RESUME): pass 2 keeps a cursor too. On by default:
+    the 2026-12-04 probe confirmed the `createdDateTime lt` listing, and without it a pass 2 cut short by
+    Teams cooldowns re-lists from the newest message every turn and never finishes. `false` is the kill switch."""
+    return os.getenv("CHAT_CAPTURE_RESUME_SECOND_PASS", "true").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _single_pass_enabled():
@@ -2231,6 +2234,8 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                 if cursor[0] is None or boundary < cursor[0]:
                     cursor[0] = boundary
                     await save({"pass": 0, "before": boundary.isoformat()})
+                    return True
+                return False
 
             async def checked():
                 """Every pass-2 item so far equals its staged row."""
@@ -2250,6 +2255,8 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                     second_cursor["matched"] += ledger.count_from(1, boundary, second_cursor["before"])
                     second_cursor["before"] = boundary
                     await save({"pass": 1, "before": boundary.isoformat(), "matched": second_cursor["matched"]})
+                    return True
+                return False
             try:
                 with ChatObservationLedger(scope, observation_hash_version=lease.observation_hash_version) as ledger:
                     first, second = _Pass(), _Pass()

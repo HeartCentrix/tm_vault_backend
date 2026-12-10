@@ -1051,6 +1051,36 @@ async def _deferred_then_resumed(store, source_adapter, pager, defer_call=0, def
     return scope
 
 
+async def test_short_turns_after_a_one_message_first_page_still_move_the_cursor(store, source_adapter, resume_enabled, monkeypatch):
+    """Adele, tmv-a 2026-12-10: a resumed listing's first page held only the message at the cursor, so the
+    turn's first save moved nothing and armed the 60 s save timer; Teams cooldowns ended every turn ~20 s in,
+    and 3,000 turns re-listed the same pages. A save that moves nothing must not hold back the next one."""
+    from copy import deepcopy
+    monkeypatch.setenv('CHAT_RESUME_CHECKPOINT_S', '60')   # the default: turns end long before it
+    pager, befores = _Pager(source_adapter.source), []
+    async def pages(chat_id, before=None):
+        call = len(befores)
+        befores.append(before)
+        mark = before.strftime('%Y-%m-%dT%H:%M:%S') if before is not None else None
+        rows = [m for m in pager.messages if mark is None or m['createdDateTime'][:19] < mark]
+        chunks = ([rows[:1]] + [rows[i:i + 50] for i in range(1, len(rows), 50)]) if before else \
+            [rows[i:i + 50] for i in range(0, len(rows), 50)]
+        for n, chunk in enumerate(chunks):
+            if call < 2 and n == 2:
+                await _defer()
+            yield deepcopy(chunk)
+    source_adapter.source.iter_message_pages = pages
+    scope, runner = await _chat_runner(store, source_adapter)
+    assert (await runner.run_once())['provider_waiting']
+    await _due(store)
+    assert (await runner.run_once())['provider_waiting']
+    await _due(store)
+    assert (await runner.run_once())['outcome'] == 'complete'
+    assert befores[1] is not None and befores[2] < befores[1]
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert association.coverage_status == 'COMPLETE' and len(keys) == len(set(keys)) == 300
+
+
 @pytest.mark.parametrize('edited', [10, 149], ids=['above_cursor', 'in_overlap'])
 async def test_message_edited_while_suspended_restarts_and_keeps_the_new_version(store, source_adapter, resume_enabled, edited):
     """Above the cursor pass 2 sees the edit; in the re-listed overlap the staged key changes version.
@@ -1163,6 +1193,15 @@ async def test_finished_chat_restarts_the_work_idle_deadline(store, source_adapt
     async with store.factory() as db:
         planning = await db.scalar(select(models.ProviderWorkUnit.deadline_at).where(models.ProviderWorkUnit.unit_key == 'planning'))
     assert planning >= datetime.now(timezone.utc) + timedelta(seconds=604800 - 60)
+
+
+async def test_pass_two_resumes_from_its_cursor_by_default(store, source_adapter, resume_enabled, monkeypatch):
+    """Adele, tmv-a 2026-12-10: Teams cooldowns ended every turn ~4 pages into pass 2, which then re-listed
+    from the newest message each turn and never finished. Pass 2 keeps its cursor unless switched off."""
+    monkeypatch.delenv('CHAT_CAPTURE_RESUME_SECOND_PASS', raising=False)
+    pager = _Pager(source_adapter.source)
+    await _deferred_then_resumed(store, source_adapter, pager, defer_call=1, defer_page=3)
+    assert [before for before, _ in pager.calls[2:]] == [_boundary(149)]
 
 
 @pytest.fixture
