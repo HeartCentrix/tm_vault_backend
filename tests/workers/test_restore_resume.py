@@ -792,7 +792,7 @@ def test_planner_restore_recreates_buckets_and_maps_task_bucket_ids():
     graph = _TaskGraph({})
     out = _task_run("_restore_planner_items", graph, items, False)
     assert graph.posts == [("/planner/plans", {"owner": "g1", "title": "Plan"}),
-                           ("/planner/buckets", {"name": "Doing", "planId": "new1", "orderHint": "8585 !"}),
+                           ("/planner/buckets", {"name": "Doing", "planId": "new1"}),
                            ("/planner/tasks", {"planId": "new1", "title": "a", "bucketId": "new2"})]
     assert out["restored_count"] == 3 and out["failed_count"] == 0
 
@@ -884,3 +884,43 @@ def test_resumed_planner_run_reuses_the_receipted_plan():
                            ("/planner/tasks", {"planId": "P-mine", "title": "b"}),
                            ("/planner/tasks", {"planId": "P-mine", "title": "c", "bucketId": "B1"})]
     assert out["failed_count"] == 0
+
+
+def test_planner_bucket_create_leaves_out_the_backed_up_order_hint():
+    """Real tenant (tmv-b, 2026-12-10): Microsoft answers 400 "Specified order hint is in an invalid
+    format" to the backed-up orderHint (8584047590674572836P0), so every bucket failed."""
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_BUCKET", "b1", planId="p1", raw={"id": "b1", "name": "A", "orderHint": "8584047590674572836P0"})]
+    graph = _TaskGraph({})
+    _task_run("_restore_planner_items", graph, items, False)
+    assert graph.posts[1] == ("/planner/buckets", {"name": "A", "planId": "new1"})
+
+
+def test_resumed_planner_run_skips_receipted_buckets_and_tasks_the_listing_does_not_show_yet():
+    """Real tenant (tmv-b, 2026-12-10): a restart at 102 of 300 tasks re-created 115 of them: the
+    plan's task listing lags task creation by minutes, so matching by title missed them. Each
+    bucket and task now gets a receipt, and a resumed run trusts receipts over the listing."""
+    from datetime import datetime
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_BUCKET", "b1", planId="p1", raw={"id": "b1", "name": "Doing"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a", "bucketId": "b1"}),
+             _row("PLANNER_TASK", "t2", planId="p1", raw={"title": "a", "bucketId": "b1"})]
+    rec = _TaskReceipts({str(items[0].id): ("done", "P-mine", None), str(items[1].id): ("done", "B-mine", None),
+                         str(items[2].id): ("done", "T-mine", None)})
+    graph = _TaskGraph({"/groups/g1/planner/plans": [{"id": "P-mine", "title": "Plan",
+                                                      "createdDateTime": "2026-12-09T10:00:05Z"}],
+                        "/planner/plans/P-mine/buckets": [], "/planner/plans/P-mine/tasks": []})
+    out = _task_run("_restore_planner_items", graph, items, datetime(2026, 12, 9, 10, 0, 0), receipts=rec)
+    assert graph.posts == [("/planner/tasks", {"planId": "P-mine", "title": "a", "bucketId": "B-mine"})]
+    assert rec.log == [(str(items[3].id), "done", "new1")]
+    assert out["restored_count"] == 4 and out["failed_count"] == 0
+
+
+def test_planner_restore_receipts_every_plan_bucket_and_task_it_creates():
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_BUCKET", "b1", planId="p1", raw={"id": "b1", "name": "Doing"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a", "bucketId": "b1"})]
+    rec = _TaskReceipts()
+    _task_run("_restore_planner_items", _TaskGraph({}), items, False, receipts=rec)
+    assert rec.log == [(str(items[0].id), "done", "new1"), (str(items[1].id), "done", "new2"),
+                       (str(items[2].id), "done", "new3")]
