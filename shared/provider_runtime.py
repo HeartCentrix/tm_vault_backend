@@ -335,14 +335,14 @@ def check_provider_turn():
 
 
 @asynccontextmanager
-async def provider_hold_turn_scope(*, live=True):
+async def provider_hold_turn_scope(*, live=True, max_wait=None):
     """Work that starts over when cut short (a refused chat's export capture: its staged rows are dropped and
     the next turn re-reads the whole export; fresh-1 2026-12-05, 26k rows, never finished): a provider deferral
     raised inside is this task's own (defer_provider), slept out by the request that met it
     (wait_held_deferral) and the request sent again, for at most GRAPH_MAX_CUMULATIVE_WAIT_SECONDS in all.
     Past that the turn is handed back as before; cancellation (shutdown, lost work lease) still stops it."""
     execution = current_execution()
-    marker = _HOLD.set((execution, [float(os.getenv('GRAPH_MAX_CUMULATIVE_WAIT_SECONDS', '14400'))]))
+    marker = _HOLD.set((execution, [float(os.getenv('GRAPH_MAX_CUMULATIVE_WAIT_SECONDS', '14400'))], max_wait))
     try:
         if execution is None or not live:
             yield
@@ -362,7 +362,7 @@ def _turn_hold():
     hold must not pin the turn to the planning unit's deadline (a chat's progress moves its own unit's)."""
     if os.getenv('PROVIDER_HOLD_TURNS', 'true').strip().lower() in ('0', 'false', 'no', 'off'):
         return nullcontext()
-    return provider_hold_turn_scope(live=False)
+    return provider_hold_turn_scope(live=False, max_wait=float(os.getenv('PROVIDER_HOLD_MAX_WAIT_S', '120')))
 
 
 def _held(execution):
@@ -379,10 +379,10 @@ async def wait_held_deferral(deferred):
         raise deferred
     if execution is not None:
         execution.unwaited.pop(id(deferred.error), None)   # handled here: waited out, or handed back below
-    left = _HOLD.get()[1]
+    _, left, max_wait = _HOLD.get()
     # Past the turn's wait budget, or a single wait longer than PROVIDER_HOLD_MAX_WAIT_S: hand the turn back
     # (frees the worker slot); shorter throttles are slept out where they happened.
-    if wait > left[0] or wait > float(os.getenv('PROVIDER_HOLD_MAX_WAIT_S', '120')):
+    if wait > left[0] or (max_wait is not None and wait > max_wait):
         if execution is None:
             raise deferred.error
         raise execution.defer(deferred.error) from deferred.error

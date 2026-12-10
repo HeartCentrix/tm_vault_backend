@@ -99,10 +99,15 @@ async def test_a_wait_longer_than_the_single_wait_cap_hands_the_turn_back(turn, 
         except runtime.ProviderTurnDeferred as deferred:
             return deferred
     async with runtime.provider_hold_turn_scope():
-        await runtime.wait_held_deferral(await deferral(50))          # SharePoint's ~50 s: waited out
+        # An explicit hold (chat export capture, SharePoint) keeps the whole wait budget: handing it back
+        # drops what it staged, so a long throttle is still slept out there.
+        await runtime.wait_held_deferral(await deferral(600))
+    assert len(sleeps) == 1 and execution.deferred is None
+    async with runtime._turn_hold():
+        await runtime.wait_held_deferral(await deferral(50))          # short: waited out
         with pytest.raises(runtime.ProviderTurnDeferred):
-            await runtime.wait_held_deferral(await deferral(600))     # handed back
-    assert len(sleeps) == 1 and execution.deferred is not None
+            await runtime.wait_held_deferral(await deferral(600))     # the turn-wide hold hands it back
+    assert len(sleeps) == 2 and execution.deferred is not None
 
 
 async def test_every_turn_runs_its_work_held(monkeypatch):
