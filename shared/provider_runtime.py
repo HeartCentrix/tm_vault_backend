@@ -1,7 +1,7 @@
 """Bounded provider turns, durable recovery and cooperative deferral."""
 from __future__ import annotations
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import nullcontext, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -123,6 +123,9 @@ class ProviderExecution:
     transfers: set = field(default_factory=set)
     transfers_changed: asyncio.Event = field(default_factory=asyncio.Event)
     drain_callbacks: set = field(default_factory=set)
+    # Held deferrals raised to a task and not yet waited out (wait_held_deferral): one still here when the
+    # turn's work returns was swallowed by a collector, so the turn is a deferral, never complete.
+    unwaited: dict = field(default_factory=dict)
 
     def defer(self, error):
         if self.deferred is None or error.next_eligible_at > self.deferred.next_eligible_at:
@@ -329,7 +332,7 @@ def check_provider_turn():
 
 
 @asynccontextmanager
-async def provider_hold_turn_scope():
+async def provider_hold_turn_scope(*, live=True):
     """Work that starts over when cut short (a refused chat's export capture: its staged rows are dropped and
     the next turn re-reads the whole export; fresh-1 2026-12-05, 26k rows, never finished): a provider deferral
     raised inside is this task's own (defer_provider), slept out by the request that met it
@@ -338,7 +341,7 @@ async def provider_hold_turn_scope():
     execution = current_execution()
     marker = _HOLD.set((execution, [float(os.getenv('GRAPH_MAX_CUMULATIVE_WAIT_SECONDS', '14400'))]))
     try:
-        if execution is None:
+        if execution is None or not live:
             yield
         else:
             # Local admission contention waits in place too (no turn-wide congestion drain).
@@ -346,6 +349,17 @@ async def provider_hold_turn_scope():
                 yield
     finally:
         _HOLD.reset(marker)
+
+
+def _turn_hold():
+    """Every turn waits out short provider throttles in place (provider_hold_turn_scope): a turn handed back on
+    each brief 429 re-ran its resource's current step from the start, and under steady throttling never
+    finished it (tmv-a 2026-12-10: SharePoint sites, a user's contacts while her mail ran, chats).
+    PROVIDER_HOLD_TURNS=false restores handing the turn back on every deferral. live=False: the turn-wide
+    hold must not pin the turn to the planning unit's deadline (a chat's progress moves its own unit's)."""
+    if os.getenv('PROVIDER_HOLD_TURNS', 'true').strip().lower() in ('0', 'false', 'no', 'off'):
+        return nullcontext()
+    return provider_hold_turn_scope(live=False)
 
 
 def _held(execution):
@@ -360,8 +374,12 @@ async def wait_held_deferral(deferred):
     wait = max(0.0, (deferred.next_eligible_at - datetime.now(timezone.utc)).total_seconds())
     if not _held(execution):
         raise deferred
+    if execution is not None:
+        execution.unwaited.pop(id(deferred.error), None)   # handled here: waited out, or handed back below
     left = _HOLD.get()[1]
-    if wait > left[0]:
+    # Past the turn's wait budget, or a single wait longer than PROVIDER_HOLD_MAX_WAIT_S: hand the turn back
+    # (frees the worker slot); shorter throttles are slept out where they happened.
+    if wait > left[0] or wait > float(os.getenv('PROVIDER_HOLD_MAX_WAIT_S', '120')):
         if execution is None:
             raise deferred.error
         raise execution.defer(deferred.error) from deferred.error
@@ -377,6 +395,8 @@ def defer_provider(error):
     execution = _EXECUTION.get()
     if _held(execution):
         # This task's own wait (wait_held_deferral), not the turn's: siblings and later requests go on.
+        if execution is not None:
+            execution.unwaited[id(error)] = error
         raise ProviderTurnDeferred(error) from error
     if execution is None:
         raise error
@@ -610,7 +630,12 @@ class ProviderWorkRunner:
             try:
                 with work.work_scope(claim):
                     async with unit_scope('planning', 'planning'):
-                        result = await self.resume_callback(claim)
+                        async with _turn_hold():
+                            result = await self.resume_callback(claim)
+                        if execution.unwaited:
+                            # A held deferral a collector swallowed: its request never succeeded.
+                            raise execution.defer(min(execution.unwaited.values(),
+                                                      key=lambda e: e.next_eligible_at))
                         check_provider_turn()
                         if execution.drain_task is not None:
                             await asyncio.shield(execution.drain_task)

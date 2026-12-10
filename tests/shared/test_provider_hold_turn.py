@@ -75,7 +75,7 @@ async def test_cancellation_during_a_held_wait_stops_it(monkeypatch):
             async with runtime.provider_hold_turn_scope():
                 try:
                     async with runtime.provider_request_scope():
-                        raise throttled(3600)
+                        raise throttled(60)   # under PROVIDER_HOLD_MAX_WAIT_S, so it is held
                 except runtime.ProviderTurnDeferred as deferred:
                     await runtime.wait_held_deferral(deferred)
         task = asyncio.create_task(held())
@@ -85,3 +85,30 @@ async def test_cancellation_during_a_held_wait_stops_it(monkeypatch):
             await task
     finally:
         runtime._EXECUTION.reset(marker)
+
+
+async def test_a_wait_longer_than_the_single_wait_cap_hands_the_turn_back(turn, monkeypatch):
+    """Every backup turn now waits out short throttles in place; a long one (past
+    PROVIDER_HOLD_MAX_WAIT_S) still frees the worker slot for other work."""
+    runtime, execution, sleeps = turn
+    monkeypatch.setenv("PROVIDER_HOLD_MAX_WAIT_S", "120")
+    async def deferral(seconds):
+        try:
+            async with runtime.provider_request_scope():
+                raise throttled(seconds)
+        except runtime.ProviderTurnDeferred as deferred:
+            return deferred
+    async with runtime.provider_hold_turn_scope():
+        await runtime.wait_held_deferral(await deferral(50))          # SharePoint's ~50 s: waited out
+        with pytest.raises(runtime.ProviderTurnDeferred):
+            await runtime.wait_held_deferral(await deferral(600))     # handed back
+    assert len(sleeps) == 1 and execution.deferred is not None
+
+
+async def test_every_turn_runs_its_work_held(monkeypatch):
+    """Contacts — Megan Bowen (tmv-a 2026-12-10): 13 turns of 0.2-10 s each ended by a short Exchange
+    throttle, each re-reading from the start while her mail ran. The runner holds every turn."""
+    import inspect
+    from shared import provider_runtime as runtime
+    src = inspect.getsource(runtime.ProviderWorkRunner.run_once)
+    assert "_turn_hold()" in src and "resume_callback(claim)" in src.split("_turn_hold()", 1)[1].split("\n", 2)[1]
