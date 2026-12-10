@@ -273,3 +273,47 @@ async def test_review_baseline_skips_a_prior_whose_required_copy_failed(store, m
     chosen, _ = await archive._default_load_prev(str(store.resource), str(current.fence.snapshot_id))
     new_id, _ = await current.baseline()
     assert chosen == str(new_id) == str(good.fence.snapshot_id)
+
+
+async def test_partial_archive_names_its_top_gaps_with_counts(store, monkeypatch, worker_module):
+    # TM: every PARTIAL archive said only "archive coverage or content receipts incomplete".
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': [{'id': 'a', 'displayName': 'Inbox', 'childFolderCount': 2},
+        {'id': 'b', 'displayName': 'Junk Email', 'childFolderCount': 0}]}, BASE)
+    while (scope := await ledger.claim_scope()):
+        if scope['phase'] == 'items':
+            more = [{'id': 'solo', 'changeKey': 'k'}] if scope['folder_id'] == 'a' else []
+            await ledger.page(scope, {'value': [{'id': 'c1', 'changeKey': scope['folder_id']},
+                {'id': 'c2', 'changeKey': scope['folder_id']}, *more]}, scope['next_url'])
+        else:
+            await ledger.page(scope, {'value': []}, scope['next_url'])
+    await ledger.classify(None)
+    reason = '2 items identity_conflict (Inbox 2, Junk Email 2); 1 item no_receipt (Inbox 1); 1 folder count_shortfall (Inbox)'
+    async with store.factory.begin() as db:
+        snap = await db.get(models.Snapshot, ledger.fence.snapshot_id)
+        summary = await archive_final_gate(db, snap, generation=ledger.generation)
+    assert summary['failure_reason'] == reason
+    breakdown = summary['failure_breakdown']
+    assert breakdown['items'][0] == {'kind': 'identity_conflict', 'count': 2,
+        'top_paths': [{'path': 'Inbox', 'count': 2}, {'path': 'Junk Email', 'count': 2}]}
+    assert breakdown['folders'] == [{'kind': 'count_shortfall', 'status': None, 'count': 1, 'paths': ['Inbox']}]
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'provider-archive-finalizer'
+    assert await worker._complete_archive_snapshot(snap, {'archive_snapshot_token': 0, 'archive_job_token': 0,
+        'archive_capture_generation': str(ledger.generation)})
+    assert snap.status == models.SnapshotStatus.PARTIAL
+    assert snap.extra_data['failure_reason'] == reason
+    assert snap.extra_data['archive_failure_breakdown'] == breakdown
+
+
+def test_failure_reason_reports_http_status_and_stays_short():
+    from shared.archive_capture import failure_reason
+    long = [{'path': 'Former Employees/' + 'x' * 80, 'count': 52324}]
+    text = failure_reason({'items': [{'kind': 'identity_conflict', 'count': 214880, 'top_paths': long * 3}],
+        'folders': [{'kind': 'count_shortfall', 'status': None, 'count': 18, 'paths': ['A']},
+                    {'kind': 'graph_read', 'status': '404', 'count': 6, 'paths': ['B', 'C']}] * 3})
+    assert text.startswith('214,880 items identity_conflict (Former Employees/')
+    assert '18 folders count_shortfall (A)' in text and '6 folders HTTP 404 (B, C)' in text
+    assert len(text) <= 300

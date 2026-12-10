@@ -920,6 +920,28 @@ class ArchiveCapture:
         result['folder_failures_truncated'] = result['folders_failed'] > 20
         return result
 
+    async def failure_breakdown(self, db, summary):
+        """Top item and folder gaps of a run with failures, with counts, for its reason and the UI."""
+        rows = (await db.execute(text('''SELECT COALESCE(i.gap_kind,'no_receipt') AS kind, i.display_path AS path,
+                GROUPING(i.display_path) AS total, count(DISTINCT i.external_id) AS count
+            FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id
+              AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
+            WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' AND i.state<>'stored'
+            GROUP BY GROUPING SETS ((COALESCE(i.gap_kind,'no_receipt')), (COALESCE(i.gap_kind,'no_receipt'), i.display_path))
+            ORDER BY GROUPING(i.display_path) DESC, count DESC, kind, path LIMIT 60'''), self.params())).mappings().all()
+        kinds = {r['kind']: {'kind': r['kind'], 'count': r['count'], 'top_paths': []} for r in rows if r['total']}
+        for r in [r for r in rows if not r['total']][:20]:
+            kinds[r['kind']]['top_paths'].append({'path': (r['path'] or '').lstrip('/'), 'count': r['count']})
+        folders = [{'kind': r['kind'], 'status': r['status'], 'count': r['count'], 'paths': [p.lstrip('/') for p in r['paths']]}
+            for r in (await db.execute(text('''SELECT COALESCE(gap_kind,'count_reconciliation_pending') AS kind,
+                evidence->'error'->>'status' AS status, count(*) AS count,
+                (array_agg(COALESCE(display_path,'') ORDER BY display_path))[1:3] AS paths
+                FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen AND ''' + _FAILED_SCOPE + '''
+                GROUP BY 1,2 ORDER BY count DESC, kind LIMIT 10'''), self.params())).mappings()]
+        folders += [{'kind': f['kind'], 'status': None, 'count': f['count'], 'paths': []}
+                    for f in summary.get('folder_failures', ()) if f.get('phase') == 'membership']
+        return {'items': list(kinds.values()), 'folders': folders}
+
     async def _carry(self, db, prior_id, ids, collection):
         pending = list((await db.scalars(select(Item).where(Item.snapshot_id == self.fence.snapshot_id,
             Item.capture_generation == self.generation, Item.external_id.in_(ids), Item.state == 'copy_pending',
@@ -1057,12 +1079,30 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     ledger.generation = UUID(context['generation'])
     await ledger.resolve_copies(db)
     summary = await ledger.summary(db)
+    breakdown = await ledger.failure_breakdown(db, summary) if summary['files_failed'] else None
+    summary.update(failure_breakdown=breakdown, failure_reason=failure_reason(breakdown) if breakdown else None)
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), **summary}
     # A complete census (every scope settled, every item stored) is a Recovery anchor; a gap run is not
     # (it drops its failed folders' items), unless it is the archive's first run.
     from shared.snapshot_reuse import stamp_origin
     await stamp_origin(db, snapshot.id, complete=not summary.get('files_failed') and not summary.get('scopes_pending'))
     return summary
+
+
+def failure_reason(breakdown, limit=300):
+    """'214,880 items identity_conflict (Junk Email 52,324, ...); 6 folders HTTP 404 (Inbox, ...)'."""
+    def short(path):
+        return path if len(path) <= 40 else path[:39] + '\u2026'
+    def noun(n, word):
+        return f"{n:,} {word}{'s' if n != 1 else ''}"
+    parts = [noun(g['count'], 'item') + ' ' + g['kind'] + (' (' + ', '.join(
+        f"{short(p['path']) or '(root)'} {p['count']:,}" for p in g['top_paths'][:3]) + ')' if g['top_paths'] else '')
+        for g in breakdown['items']]
+    parts += [noun(g['count'], 'folder') + ' ' + (f"HTTP {g['status']}" if g.get('status') else g['kind'])
+        + (' (' + ', '.join(short(p) or '(root)' for p in g['paths']) + ')' if g['paths'] else '')
+        for g in breakdown['folders']]
+    text = '; '.join(parts)
+    return text if len(text) <= limit else text[:limit - 1] + '\u2026'
 
 
 # A folder scope summary() counts as failed; _point_at_prior compares a PARTIAL prior's by (phase, path, gap).

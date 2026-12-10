@@ -33087,7 +33087,9 @@ class BackupWorker:
                 live.extra_data = {**(live.extra_data or {}),
                     'archive_terminal_receipt': [expected_snapshot, expected_job, generation]}
                 if summary['files_failed']:
-                    live.extra_data = {**live.extra_data, 'failure_reason': 'archive coverage or content receipts incomplete'}
+                    live.extra_data = {**live.extra_data,
+                        'failure_reason': summary.get('failure_reason') or 'archive coverage or content receipts incomplete',
+                        'archive_failure_breakdown': summary.get('failure_breakdown')}
                 await db.commit()
                 db.expunge(live)
                 return live
