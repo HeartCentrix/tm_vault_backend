@@ -41,7 +41,7 @@ def _branch():
     return entry
 
 
-def _run(files):
+def _run(files, queued=1):
     ns = dict(asyncio=asyncio, settings=SimpleNamespace(ONEDRIVE_PARTITION_ENABLED=False),
               JobCancelledMidFlight=type("JobCancelledMidFlight", (Exception,), {}),
               ChatCatalogueWorkLeaseMoved=type("ChatCatalogueWorkLeaseMoved", (Exception,), {}),
@@ -61,7 +61,11 @@ def _run(files):
     async def run_files(*a, **kw):
         return await files(ns)
 
+    async def still_queued(snapshot_id):
+        return queued
+
     worker = SimpleNamespace(_should_partition_onedrive=lambda items: False,
+                             _onedrive_retries_queued=still_queued,
                              _onedrive_backup_semaphore=asyncio.Semaphore(1),
                              _useronedrive_backup_files=run_files,
                              _stamp_snapshot_degraded=stamp, _record_enumeration_failure=enum_failed)
@@ -81,6 +85,16 @@ def test_some_failed_files_settle_partial_with_counts():
     assert result == ("finalize", 4096)
     assert calls["failed"] == []
     assert calls["degraded"] == ["1 of 800 OneDrive file(s) not captured (queued for retry)"]
+
+
+def test_files_no_retry_will_rescue_are_not_called_queued():
+    """tmv-a 2026-12-10: Megan's drive said "2 of 5361 ... (queued for retry)" for two 404s stamped
+    FAILED_PERMANENT, which the retry consumer never picks up."""
+    async def files(ns):
+        raise ns["OneDriveFilesPartlyFailed"](failed=2, total=5361, uploaded=5359, bytes_uploaded=1)
+
+    _, calls = _run(files, queued=0)
+    assert calls["degraded"] == ["2 of 5361 OneDrive file(s) not captured (the next backup reads them again)"]
 
 
 def test_every_file_failed_still_fails_the_drive():

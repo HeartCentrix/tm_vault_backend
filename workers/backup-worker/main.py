@@ -14960,10 +14960,12 @@ class BackupWorker:
                                     RunAbandoned, ProviderDeferred, ProviderBudgetExhausted):
                                 raise
                             except OneDriveFilesPartlyFailed as exc:
-                                # The other files are durable: a restore point, PARTIAL.
+                                # The other files are durable: a restore point, PARTIAL. Files stamped
+                                # FAILED_PERMANENT (404/410/423) are never picked up by the retry consumer.
+                                _queued = await self._onedrive_retries_queued(snapshot.id)
                                 await self._stamp_snapshot_degraded(
-                                    snapshot.id, f"{exc.failed} of {exc.total} OneDrive file(s) not "
-                                    f"captured (queued for retry)")
+                                    snapshot.id, f"{exc.failed} of {exc.total} OneDrive file(s) not captured "
+                                    + ("(queued for retry)" if _queued else "(the next backup reads them again)"))
                                 att_bytes = exc.bytes_uploaded
                             except Exception as exc:
                                 # Required bytes were not durably linked. Preserve
@@ -23816,6 +23818,16 @@ class BackupWorker:
     # Every claim consumes one finite attempt and fences its heartbeat and
     # publication. Proven receipts are reused; repair never promotes snapshot
     # completion or advances its cursor.
+
+    async def _onedrive_retries_queued(self, snapshot_id) -> int:
+        """Retry rows of this snapshot the background consumer will still pick up (1 if unknown)."""
+        try:
+            async with async_session_factory() as session:
+                return int(await session.scalar(text(
+                    "SELECT count(*) FROM onedrive_file_retries WHERE snapshot_id = :s "
+                    "AND status IN ('PENDING', 'IN_PROGRESS')"), {"s": snapshot_id}) or 0)
+        except Exception:
+            return 1
 
     async def _enqueue_onedrive_retry(
         self,
