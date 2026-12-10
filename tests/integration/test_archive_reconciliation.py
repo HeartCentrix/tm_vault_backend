@@ -98,6 +98,31 @@ async def test_count_metadata_context_qualifies_the_actual_auxiliary_relist(stor
         assert proof['stable'] is True
         assert row.state == 'complete'
 
+@pytest.mark.parametrize('final, kind', [(2, 'count_shortfall'), (3, 'count_changed_during_repair')])
+async def test_stable_count_still_short_after_relist_is_a_shortfall_not_a_change(store, final, kind):
+    # TM: folders whose count never moved but whose re-read stayed short were labelled
+    # count_changed_during_repair. Both stay unresolved gaps; only the label differs.
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': [{'id': 'P', 'childFolderCount': 0, 'totalItemCount': 2}]}, BASE)
+    scope = await ledger.claim_scope()
+    await ledger.page(scope, {'value': [{'id': 'i1', 'changeKey': 'a'}]}, scope['next_url'])
+    reads = []
+    async def metadata(url):
+        reads.append(url)
+        return {'id': 'P', 'totalItemCount': 2 if len(reads) == 1 else final}
+    await ledger._refresh_count(scope, metadata)
+    await ledger.restart(scope)
+    relist = await ledger.claim_scope()
+    await ledger.page(relist, {'value': [{'id': 'i1', 'changeKey': 'a'}]}, relist['next_url'])
+    await ledger.verify_repair_counts(metadata)
+    async with store.factory() as db:
+        row = await db.get(models.ArchiveFolderWork, (ledger.fence.snapshot_id, ledger.generation, scope['scope_key']))
+        assert (row.state, row.gap_kind) == ('unresolved', kind)
+        assert row.evidence['count_reconciliation']['stable'] is False
+    assert (await ledger.summary())['folders_failed'] == 1
+
+
 async def test_auxiliary_child_membership_is_distinct_per_received_listing(store):
     ledger = await capture(store)
     aux = BASE.replace('Primary', 'Aux')

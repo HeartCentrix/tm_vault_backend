@@ -443,11 +443,13 @@ class ArchiveCapture:
             proof[done] = True
             if after:
                 proof['final_count'], proof['final_route'] = count, route
-                proof['stable'] = (not proof.get('metadata_unavailable') and count == proof.get('refreshed_count')
-                    and route == proof.get('refreshed_route') == row.evidence.get('response_base')
-                    and row.observed_count == count and row.terminal_page)
+                unchanged = (not proof.get('metadata_unavailable') and count == proof.get('refreshed_count')
+                    and route == proof.get('refreshed_route') == row.evidence.get('response_base'))
+                proof['stable'] = unchanged and row.observed_count == count and row.terminal_page
                 if not proof['stable']:
-                    row.state, row.gap_kind = 'unresolved', 'count_changed_during_repair'
+                    # Same count and route before and after the re-read: the listing, not the folder, is short.
+                    shortfall = unchanged and row.terminal_page and row.observed_count < count
+                    row.state, row.gap_kind = 'unresolved', 'count_shortfall' if shortfall else 'count_changed_during_repair'
             else:
                 proof['refreshed_count'], proof['refreshed_route'] = count, route
                 row.declared_count = count
@@ -493,7 +495,9 @@ class ArchiveCapture:
             rows = list((await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                 Folder.capture_generation == self.generation, Folder.state == 'unresolved',
                 Folder.phase == 'children', Folder.gap_kind == 'count_shortfall').limit(100))).all())
-            scopes = [{c.name: getattr(r, c.key) for c in Folder.__table__.columns} for r in rows]
+            # A shortfall already through count reconciliation stays its gap (its proof is not stable).
+            scopes = [{c.name: getattr(r, c.key) for c in Folder.__table__.columns} for r in rows
+                      if 'count_reconciliation' not in (r.evidence or {})]
         for scope in scopes:
             url, ids = f"{scope['base_url']}/{scope['folder_id']}/childFolders?includeHiddenFolders=true&$top=200", set()
             try:
