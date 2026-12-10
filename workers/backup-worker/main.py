@@ -30448,9 +30448,11 @@ class BackupWorker:
             m.setdefault("_source_folder_id", _fid)
             m.setdefault("_full_folder_path", primary_tree.get(_fid) or "")
 
+        secondary_stats: Dict[str, int] = {}
         fresh_count, fresh_bytes, persist_failed_fids = await self._persist_tier1_mail_items(
             graph_client, resource, snapshot, tenant, items, held_out=held_fids,
             attachment_only=att_candidates + attachment_only,
+            count_carried=False, stats=secondary_stats,
         )
         fresh_count += fresh_stats["count"]
         fresh_bytes += fresh_stats["bytes"]
@@ -30594,7 +30596,7 @@ class BackupWorker:
                 "failure_reason": reason,
                 **({"mail_carry_forward_failed": True} if carry_failed else {}),
             }
-            if not ok_keys and fresh_count == 0 and carried == 0:
+            if not ok_keys and fresh_count == 0 and carried == 0 and not secondary_stats.get("carried_secondary"):
                 raise RuntimeError(
                     f"tier1 mail delta: every folder drain failed and nothing "
                     f"could be carried forward ({resource.display_name})"
@@ -30664,7 +30666,8 @@ class BackupWorker:
 
         print(
             f"[{self.worker_id}] [BACKUP COMPLETE] Mailbox: {resource.display_name} — "
-            f"{total_items} items total ({fresh_count} fresh, {carried} carried), "
+            f"{total_items} items total ({fresh_count} fresh, {carried} carried, "
+            f"{secondary_stats.get('carried_secondary', 0)} unchanged archive/recoverable copied), "
             f"{fresh_bytes} bytes fetched this run"
         )
         return {
@@ -30801,6 +30804,8 @@ class BackupWorker:
         held_out: Optional[Set[str]] = None,
         attachment_only: Sequence[Dict[str, Any]] = (),
         store_attachments: bool = True,
+        count_carried: bool = True,
+        stats: Optional[Dict[str, int]] = None,
     ) -> Tuple[int, int, Set[str]]:
         """Persist Tier-1 mailbox messages (blob + inline raw + source_mailbox
         rows) and the attachments of those flagged hasAttachments. Extracted
@@ -30813,10 +30818,15 @@ class BackupWorker:
         ignore it; a full walk re-fetches everything next run anyway).
         """
         # Unchanged archive / recoverable messages: copy the prior rows, no upload / attachment fetch.
-        items, item_count = await _carry_unchanged_secondary_mail(
+        items, carried_rows = await _carry_unchanged_secondary_mail(
             resource_id=str(resource.id), target_snapshot_id=str(snapshot.id),
             current_job_id=getattr(snapshot, "job_id", None), items=items,
         )
+        if stats is not None:
+            stats["carried_secondary"] = carried_rows
+        # count_carried=False (the delta path): copied rows are not new this run (tmv-a 2026-12-10: a
+        # room mailbox's 40 unchanged Recoverable Items read as 40 new items every incremental).
+        item_count = carried_rows if count_carried else 0
         bytes_added = 0
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         # Write to the "email" workload container so the restore-side PST

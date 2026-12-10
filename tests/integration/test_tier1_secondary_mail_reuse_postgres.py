@@ -85,7 +85,7 @@ async def db(monkeypatch):
 
     clock = [datetime(2026, 11, 5, 10)]
 
-    async def run(messages):
+    async def run(messages, **persist_kwargs):
         clock[0] += timedelta(hours=1)
         sid, job = uuid4(), uuid4()
         async with factory.begin() as session:
@@ -100,7 +100,8 @@ async def db(monkeypatch):
         fake._backup_message_attachments = worker_module.BackupWorker._backup_message_attachments.__get__(fake)
         count, _bytes, failed = await worker_module.BackupWorker._persist_tier1_mail_items(
             fake, Graph(), SimpleNamespace(id=rid, external_id="shared-box"),
-            SimpleNamespace(id=sid, job_id=job), SimpleNamespace(id=tenant), [dict(m) for m in messages])
+            SimpleNamespace(id=sid, job_id=job), SimpleNamespace(id=tenant), [dict(m) for m in messages],
+            **persist_kwargs)
         async with factory.begin() as session:
             await session.execute(text("UPDATE snapshots SET status='COMPLETED' WHERE id=:s"), {"s": sid})
             rows = (await session.execute(text(
@@ -141,3 +142,19 @@ async def test_unchanged_secondary_messages_reuse_prior_rows_and_skip_attachment
     third = await db([msg("A", "1", folder="AF2", path="Archive/Old", att=True)])
     assert set(third.rows) == {("EMAIL", "A")} | set(k for k in first.rows if k[0] == "EMAIL_ATTACHMENT")
     assert third.att_lists == ["A"]
+
+
+async def test_incremental_counts_only_changed_secondary_messages_as_new(db):
+    """tmv-a 2026-12-10: TMV Room 1's incremental showed 40 "new" items although nothing changed:
+    the 40 unchanged Recoverable Items copied forward were counted as fresh. The delta path asks
+    for fresh-only counts; copied rows are reported separately."""
+    base = [msg("A", "1", att=True), msg("R", "1", source="recoverable", folder="RF", path="Calendar Logging")]
+    await db(base)
+    stats = {}
+    unchanged = await db(base, count_carried=False, stats=stats)
+    assert unchanged.count == 0 and unchanged.uploads == []
+    assert stats["carried_secondary"] == len(unchanged.rows) == 3      # A, R and A's attachment
+    stats = {}
+    changed = await db([msg("A", "2", att=True), msg("R", "1", source="recoverable", folder="RF",
+                                                      path="Calendar Logging")], count_carried=False, stats=stats)
+    assert changed.count == 2 and stats["carried_secondary"] == 1     # A + its attachment fresh; R copied
