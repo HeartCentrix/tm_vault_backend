@@ -33,6 +33,20 @@ _RESOURCE_BUCKETS: WeakValueDictionary[tuple[str, str, str], AsyncTokenBucket] =
 from shared.provider_read import ProviderReadError
 
 EXTERNAL_TENANT_FILE = "externalTenantFile"
+UNTRUSTED_TARGET = "untrustedTarget"   # a chat link outside OneDrive/SharePoint: never fetched
+MALWARE_DETECTED = "malwareDetected"   # SharePoint never serves a file it flagged
+
+
+def source_unavailable(status, code) -> bool:
+    """Microsoft named the item but cannot serve its bytes: 404/410 gone, 423 the owning site
+    is locked by a tenant admin ("Access to this site has been blocked"), or a 500 that
+    survived the request retries (Teams /views/video clips answer 500 every time). 401/403
+    (our permissions), 429 and 502-504 (throttling/outage), transport and storage failures
+    stay unresolved, so they keep the chat PARTIAL. A file held by another tenant is that
+    tenant's content (like an external-tenant chat), not a gap in our permissions; a file
+    SharePoint flagged as malware and a link outside Microsoft storage are never served to us."""
+    return status in (404, 410, 423, 500) or code in (EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET) or (
+        status == 403 and code == MALWARE_DETECTED)
 
 
 class ChatGraphError(RuntimeError):
@@ -535,12 +549,17 @@ class StrictChatGraphSource:
         return drive, item_id
 
     async def resolve_file(self, source_url: str) -> dict:
-        _target(source_url, graph=False)
+        try:
+            _target(source_url, graph=False)
+        except ChatGraphError as exc:
+            exc.code = UNTRUSTED_TARGET
+            raise
         share = "u!" + base64.urlsafe_b64encode(source_url.encode()).decode().rstrip("=")
         try:
             item = await self._json(f"{self._client.GRAPH_URL}/shares/{share}/driveItem")
         except ChatGraphError as exc:
-            if exc.status_code != 403:
+            # 400 invalidRequest: Graph could not decode the share (TM 2026-12); the path lookup may still find it.
+            if exc.status_code not in (400, 403):
                 raise
             if await self._foreign_host(urlsplit(source_url).hostname):
                 external = ChatGraphError("Graph file is held by another tenant", status_code=403)

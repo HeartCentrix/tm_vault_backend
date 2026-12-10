@@ -31,7 +31,7 @@ from shared.chat_catalogue_identity import (
     _digest, _payload, authentication_context_fingerprint, canonical_version_fingerprint, metadata_only_attachment,
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
-from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, ChatContentInterrupted, ChatContentLengthChanged, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
+from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
 from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
     same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
@@ -628,14 +628,9 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         return report(item)
 
 def _source_unavailable(exc) -> bool:
-    """Microsoft named the item but cannot serve its bytes: 404/410 gone, 423 the owning site
-    is locked by a tenant admin ("Access to this site has been blocked"), or a 500 that
-    survived the request retries (Teams /views/video clips answer 500 every time). 401/403
-    (our permissions), 429 and 502-504 (throttling/outage), transport and storage failures
-    stay unresolved, so they keep the chat PARTIAL. A file held by another tenant is that
-    tenant's content (like an external-tenant chat), not a gap in our permissions."""
-    return isinstance(exc, ChatGraphError) and (getattr(exc, "status_code", None) in (404, 410, 423, 500)
-                                                or getattr(exc, "code", None) == EXTERNAL_TENANT_FILE)
+    """See ``source_unavailable``: only Graph errors qualify."""
+    return isinstance(exc, ChatGraphError) and source_unavailable(getattr(exc, "status_code", None),
+                                                                  getattr(exc, "code", None))
 
 
 def _without_home_tenant(message: dict, home_tenant) -> dict:

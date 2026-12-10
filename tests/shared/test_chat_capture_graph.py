@@ -1411,3 +1411,59 @@ def test_a_throttled_chat_binary_stays_unresolved_so_the_chat_is_read_again(stat
     from shared.chat_capture_graph import ChatGraphError
     assert not _source_unavailable(ChatGraphError("Graph capture hosted failed with HTTP %d" % status,
                                                   status_code=status))
+
+
+def test_malware_flagged_file_is_unavailable_but_access_denied_stays_unresolved():
+    """TM finding 08: SharePoint never serves a file it flagged (403 malwareDetected): unavailable,
+    not a gap that leaves the chat PARTIAL. A revoked link (403 accessDenied) stays unresolved."""
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    flagged = ChatGraphError("Graph capture content failed with HTTP 403", status_code=403)
+    flagged.code = "malwareDetected"
+    denied = ChatGraphError("Graph capture content failed with HTTP 403", status_code=403)
+    denied.code = "accessDenied"
+    assert _source_unavailable(flagged) and not _source_unavailable(denied)
+
+
+async def test_link_outside_microsoft_storage_is_never_fetched_and_is_unavailable(source_factory):
+    """TM finding 08: a file card pointing outside OneDrive/SharePoint is never requested (allowlist), and is
+    recorded unavailable (its link kept as metadata) instead of leaving the chat PARTIAL."""
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(418)) as source:
+        with pytest.raises(ChatGraphError) as raised:
+            await source.resolve_file("https://files.example.com/report.pdf")
+    assert _source_unavailable(raised.value)
+    assert not any(r.url.host in ("files.example.com", "graph.microsoft.com") for r in requests)
+
+
+async def test_untrusted_download_redirect_stays_unresolved(source_factory):
+    """Only a chat's own link outside Microsoft storage is unavailable; a download redirected off it is not."""
+    from shared.chat_capture import _source_unavailable
+    make, *_ = source_factory
+    async with make(lambda request: httpx.Response(302, headers={"Location": "https://attacker.example/x"})) as source:
+        with pytest.raises(RuntimeError) as error:
+            async with source.open_file({"size": 1, "@microsoft.graph.downloadUrl": "https://tenant.sharepoint.com/start"}):
+                pass
+    assert not _source_unavailable(error.value)
+
+
+async def test_share_lookup_400_falls_back_to_the_file_path(source_factory):
+    """TM finding 08: /shares/u!{url}/driveItem answered 400 invalidRequest for links the path lookup
+    resolves; the 403 fallback is tried before giving up."""
+    make, *_ = source_factory
+    handler, requested = _dead_link_handler(share_status=400)
+    async with make(handler) as source:
+        assert (await source.resolve_file(DEAD_LINK))["id"] == "item"
+
+
+async def test_share_lookup_400_the_path_cannot_settle_stays_400_unresolved(source_factory):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    handler, _ = _dead_link_handler(share_status=400, site_status=403)
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as raised:
+            await source.resolve_file(DEAD_LINK)
+    assert raised.value.status_code == 400 and not _source_unavailable(raised.value)

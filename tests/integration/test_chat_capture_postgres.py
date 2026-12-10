@@ -2367,3 +2367,23 @@ async def test_chat_whose_only_gap_is_a_deleted_file_link_settles_and_is_reused(
     adapters.source.latest_change = datetime(2020, 1, 1, tzinfo=timezone.utc)
     reused = await reuse(adapters, store, replace(await store.new_scope(), chat_id=first_scope.chat_id))
     assert reused is not None and reused.outcome == "complete" and reused.inventory_id == first.inventory_id
+
+
+async def test_link_outside_microsoft_storage_is_kept_as_metadata_not_partial(store, adapters):
+    """TM finding 08: a file card linking outside OneDrive/SharePoint is never fetched (allowlist). It is
+    recorded unavailable with its link kept, and the chat is COMPLETE instead of PARTIAL."""
+    from shared.chat_capture_graph import StrictChatGraphSource
+    link = "https://files.example.com/report.pdf"
+    attached = message(attached=True)
+    attached["attachments"][0]["contentUrl"] = link
+    adapters.source.messages = [attached]
+
+    async def resolve(url):
+        return await StrictChatGraphSource.resolve_file(None, url)   # the allowlist check runs before any request
+    adapters.source.resolve_file = resolve
+    scope, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and adapters.source.downloads == 0
+    async with store.factory() as session:
+        payload = await session.scalar(select(ChatItemVersion.payload).where(
+            ChatItemVersion.item_type == "CHAT_ATTACHMENT", ChatItemVersion.chat_id == scope.chat_id))
+    assert payload["contentUrl"] == link and payload["chat_catalogue_source_unavailable"] is True
