@@ -20,8 +20,7 @@ _spec.loader.exec_module(_bw)
 
 
 def test_every_contact_folder_page_is_walked(monkeypatch):
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_DELETED", False)
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", False)
+    _no_deleted_walks(monkeypatch)
     G = "https://graph.microsoft.com/v1.0"
 
     class Graph:
@@ -74,8 +73,11 @@ class _NestedGraph:
 
 
 def _no_deleted_walks(monkeypatch):
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_DELETED", False)
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", False)
+    # The helper reads shared.config.settings at call time; another test may have reloaded that module.
+    import shared.config
+    for target in {id(_bw.settings): _bw.settings, id(shared.config.settings): shared.config.settings}.values():
+        monkeypatch.setattr(target, "BACKUP_CONTACTS_INCLUDE_DELETED", False)
+        monkeypatch.setattr(target, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", False)
 
 
 def test_nested_contact_folders_are_walked_with_full_paths(monkeypatch):

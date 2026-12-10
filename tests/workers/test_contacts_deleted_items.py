@@ -41,13 +41,20 @@ class _Graph:
         return {"value": [{"id": "c-live", "parentFolderId": "contacts"}], "@odata.deltaLink": "dl-root"}
 
 
+def _switches(monkeypatch, deleted):
+    # The helper reads shared.config.settings at call time; another test may have reloaded that module.
+    import shared.config
+    for target in {id(_bw.settings): _bw.settings, id(shared.config.settings): shared.config.settings}.values():
+        monkeypatch.setattr(target, "BACKUP_CONTACTS_INCLUDE_DELETED", deleted)
+        monkeypatch.setattr(target, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", False)
+
+
 def _run(graph, prior=None):
     return asyncio.run(_bw._backup_contacts_for_user(graph, "u", prior_deltas=prior))
 
 
 def test_deleted_items_contacts_are_backed_up_under_deleted_items(monkeypatch):
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_DELETED", True)
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", False)
+    _switches(monkeypatch, True)
     g = _Graph({"value": [{"id": "c-del", "displayName": "Gone", "parentFolderId": "di"}],
                 "@odata.deltaLink": "dl-del"})
     rows, deltas, _ = _run(g)
@@ -58,8 +65,7 @@ def test_deleted_items_contacts_are_backed_up_under_deleted_items(monkeypatch):
 
 
 def test_deleted_items_contacts_resume_their_cursor_and_report_removals(monkeypatch):
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_DELETED", True)
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", False)
+    _switches(monkeypatch, True)
     g = _Graph({"value": [{"id": "c-purged", "@removed": {"reason": "deleted"}}], "@odata.deltaLink": "dl-del-2"})
     rows, deltas, _ = _run(g, prior={"__deleteditems__": "dl-del-old"})
     assert "dl-del-old" in g.calls and not any(c.endswith(DEL) for c in g.calls)
@@ -68,8 +74,7 @@ def test_deleted_items_contacts_resume_their_cursor_and_report_removals(monkeypa
 
 
 def test_switch_off_reads_no_deleted_items(monkeypatch):
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_DELETED", False)
-    monkeypatch.setattr(_bw.settings, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", False)
+    _switches(monkeypatch, False)
     g = _Graph({"value": [{"id": "c-del"}], "@odata.deltaLink": "dl-del"})
     rows, deltas, _ = _run(g)
     assert "c-del" not in {r[2] for r in rows} and "__deleteditems__" not in deltas
