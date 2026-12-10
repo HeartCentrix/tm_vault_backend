@@ -10,14 +10,16 @@ them to '{site}/lists/{library}{sub}' only when it lists them (_sharepoint_libra
 tree now selects and counts folders by stored path, so this stores that display path once. Rows whose
 library cannot be found keep their path (the read-time mapping and restore still handle them).
 
-Batched (BATCH_SIZE rows per transaction, keyset by id within each snapshot, committed per batch) so a
-tenant with millions of legacy rows neither holds one transaction nor loads them all. Idempotent: a
+Batched (BATCH_SIZE rows per transaction, committed per batch) so a tenant with millions of legacy rows
+neither holds one transaction nor loads them all. Keyset by external_id within each snapshot: it walks
+uq_snapshot_items_snap_ext_type (snapshot_id, external_id, item_type) in order, so each snapshot's rows
+are read once in all (keyed by id, every batch re-read the snapshot's FILE rows to sort them: ~806M-row
+tables at TM). Idempotent: a
 rewritten row no longer starts with '/drives/'. Data only.
 """
 
 from typing import Union
 from urllib.parse import unquote
-from uuid import UUID
 
 from alembic import op
 from sqlalchemy import text
@@ -50,11 +52,11 @@ SELECT name, folder_path, web_url, site_label FROM (
 """
 
 BATCH_SQL = """
-SELECT id, folder_path, metadata->'structured'->>'web_url' AS web_url,
+SELECT id, external_id, folder_path, metadata->'structured'->>'web_url' AS web_url,
        metadata->'structured'->>'site_label' AS site_label
   FROM snapshot_items
- WHERE snapshot_id = :sid AND item_type = 'FILE' AND folder_path LIKE '/drives/%' AND id > :last
- ORDER BY id LIMIT :n
+ WHERE snapshot_id = :sid AND external_id > :last AND item_type = 'FILE' AND folder_path LIKE '/drives/%'
+ ORDER BY snapshot_id, external_id LIMIT :n
 """
 
 UPDATE_SQL = """
@@ -97,13 +99,13 @@ def _url_length(library):
 def upgrade() -> None:
     libraries = {}
     for snapshot_id, resource_id in op.get_bind().execute(text(SITE_SNAPSHOTS_SQL)).all():
-        last = UUID(int=0)
+        last = ""
         while True:
             bind = op.get_bind()
             rows = bind.execute(text(BATCH_SQL), {"sid": snapshot_id, "last": last, "n": BATCH_SIZE}).all()
             if not rows:
                 break
-            last = rows[-1].id
+            last = rows[-1].external_id
             if resource_id not in libraries:
                 libraries[resource_id] = _libraries(bind, resource_id)
             mapped = [(r.id, path) for r in rows

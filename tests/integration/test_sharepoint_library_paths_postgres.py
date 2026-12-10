@@ -76,8 +76,11 @@ async def test_0048_stores_legacy_library_files_under_their_display_folder(monke
             await conn.execute(text("CREATE TABLE resources (id uuid PRIMARY KEY, type text)"))
             await conn.execute(text("CREATE TABLE snapshots (id uuid PRIMARY KEY, resource_id uuid, created_at timestamp)"))
             await conn.execute(text(
-                "CREATE TABLE snapshot_items (id uuid, snapshot_id uuid, item_type text, name text, folder_path text, "
-                "metadata json, PRIMARY KEY (id, snapshot_id)) PARTITION BY HASH (snapshot_id)"))
+                "CREATE TABLE snapshot_items (id uuid, snapshot_id uuid, external_id text, item_type text, name text, "
+                "folder_path text, metadata json, PRIMARY KEY (id, snapshot_id)) PARTITION BY HASH (snapshot_id)"))
+            # The index 0048 walks in order (TM: uq_snapshot_items_snap_ext_type on ~806M rows).
+            await conn.execute(text("CREATE UNIQUE INDEX uq_snapshot_items_snap_ext_type "
+                                    "ON snapshot_items (snapshot_id, external_id, item_type)"))
             for i in range(2):
                 await conn.execute(text(f"CREATE TABLE snapshot_items_p{i} PARTITION OF snapshot_items "
                                         f"FOR VALUES WITH (MODULUS 2, REMAINDER {i})"))
@@ -88,8 +91,9 @@ async def test_0048_stores_legacy_library_files_under_their_display_folder(monke
                                    (oth, other, at + timedelta(days=60))):
                 await conn.execute(text("INSERT INTO snapshots VALUES (:i, :r, :c)"), {"i": sid, "r": rid, "c": when})
             for key, (sid, itype, nm, folder, md) in rows.items():
-                await conn.execute(text("INSERT INTO snapshot_items VALUES (:i, :s, :t, :n, :f, CAST(:m AS json))"),
-                                   {"i": ids[key], "s": sid, "t": itype, "n": nm, "f": folder, "m": json.dumps(md)})
+                await conn.execute(text("INSERT INTO snapshot_items VALUES (:i, :s, :e, :t, :n, :f, CAST(:m AS json))"),
+                                   {"i": ids[key], "s": sid, "e": key, "t": itype, "n": nm, "f": folder,
+                                    "m": json.dumps(md)})
 
         async def paths():
             async with engine.connect() as conn:
