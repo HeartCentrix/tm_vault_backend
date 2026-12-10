@@ -775,6 +775,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     # errors: resource-level problems; incomplete: {chat id: why that chat is not complete}.
     errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], {}
     inaccessible = {}   # refused, and the user's whole Teams export holds nothing of it: named, not PARTIAL
+    chats = {}   # the run's chat listing; names the chats the summary lists
     # Chats Microsoft refused directly this turn (403/404/410), captured after the loop from one export sweep.
     refused, refused_status, export_empty, export_fallback = {}, {}, [], export_fallback_enabled()
     laps, lap_at, processed = {}, [turn_started], 0
@@ -1233,6 +1234,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         summary = [incomplete_summary(incomplete, planned)] if incomplete else []
         reason = "; ".join([*summary, *dict.fromkeys(errors)])[:300] or None
         unavailable = await source_unavailable_items(session, snapshot_id)
+        fallback = sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
+            ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
+            cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all()))
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
             # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
@@ -1240,12 +1244,13 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid]} for cid in sorted(incomplete)],
             "incomplete_chat_count": len(incomplete),
             # Captured from the user's Teams export (Microsoft refused the direct read): partial fidelity.
-            "export_fallback_chats": sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
-                ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
-                cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all())),
+            "export_fallback_chats": fallback,
             "export_fallback_empty": sorted(set(export_empty)),
             "inaccessible_chats": [{"chat_id": cid, "reason": inaccessible[cid]} for cid in sorted(inaccessible)],
             "inaccessible_chat_count": len(inaccessible),
+            # Display names of the chats listed above (the Activity drilldown shows names, not Graph ids).
+            "chat_names": {cid: chat_folder(chats[cid], principal).removeprefix("chats/")
+                           for cid in {*incomplete, *inaccessible, *fallback} if cid in chats},
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}

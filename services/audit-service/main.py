@@ -35,7 +35,7 @@ from shared.database import async_session_factory, Base
 from shared.db_retry import first_db_sqlstate
 from shared.models import AuditEvent, Resource, Tenant, Organization, Job, JobStatus, SlaPolicy, ResourceType
 from shared.config import settings
-from shared.batch_rollup import SNAPSHOT_REASON_SQL, job_issues_sql
+from shared.batch_rollup import SNAPSHOT_ISSUE_SQL, SNAPSHOT_REASON_SQL, job_issues_sql, snapshot_issue_details
 from shared.job_outcome import job_outcome
 from shared.graph_client import GraphClient
 from shared.multi_app_manager import multi_app_manager
@@ -2428,7 +2428,9 @@ async def get_batch_children(batch_id: str):
                                   AND p.created_at < s.created_at
                                   AND p.status IN ('COMPLETED', 'PARTIAL')) AS first_backup,
                    COALESCE(s.extra_data::jsonb ? 'chat_list_done_at', false) AS chat_list_done,
-                   """ + SNAPSHOT_REASON_SQL.replace("ps.", "s.") + """ AS reason
+                   """ + SNAPSHOT_REASON_SQL.replace("ps.", "s.") + """ AS reason,
+                   """ + SNAPSHOT_ISSUE_SQL.replace("ps.", "s.") + """ AS issue,
+                   s.extra_data::jsonb->'mail_attachments_skipped' AS attachments_skipped
               FROM snapshots s
               JOIN jobs j ON j.id = s.job_id
              WHERE s.resource_id = ANY(CAST(:rids AS UUID[]))
@@ -2453,6 +2455,8 @@ async def get_batch_children(batch_id: str):
             }
             if sr.status in ("PARTIAL", "FAILED"):
                 snap_by_rid[sr.resource_id]["reason"] = sr.reason or "no reason recorded"
+            # Per-folder / per-chat breakdown behind the reason, and mail attachments skipped.
+            snap_by_rid[sr.resource_id].update(snapshot_issue_details(sr.issue, sr.attachments_skipped))
 
         snap_ids = [v["snapshotId"] for v in snap_by_rid.values()]
         parts_by_sid: Dict[str, Dict[str, int]] = {}

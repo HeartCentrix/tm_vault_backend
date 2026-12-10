@@ -128,6 +128,60 @@ async def test_partial_job_reason_reaches_the_drilldown_and_the_activity_rows(st
     assert none.issue_count == 0
 
 
+async def test_partial_drilldown_shows_folder_and_chat_breakdown(store, monkeypatch):
+    # TM: a reason per chat and per folder behind every Partial, and how many items it affects.
+    from shared.batch_rollup import ISSUE_LIST_CAP
+    scope = await store.new_scope()
+    batch_id = str(uuid4())
+    user_id, archive_id, chats_id, mail_id, job_id = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+    breakdown = {"items": [{"kind": "identity_conflict", "count": 214880,
+                            "top_paths": [{"path": "Junk Email", "count": 52324}]}],
+                 "folders": [{"kind": "count_shortfall", "status": None, "count": 18, "paths": ["Inbox"]},
+                             {"kind": "folder_unreadable", "status": "404", "count": 6, "paths": ["Old"]}]}
+    many = [{"chat_id": f"c{i:03}", "reason": "attachments unresolved"} for i in range(ISSUE_LIST_CAP + 5)]
+    async with store.factory.begin() as session:
+        tenant_id = await session.scalar(text("SELECT tenant_id FROM resources WHERE id=:id"), {"id": scope.resource_id})
+        session.add(models.Resource(id=user_id, tenant_id=tenant_id, type=models.ResourceType.ENTRA_USER,
+                                    external_id="aad-p", display_name="Pat"))
+        await session.flush()
+        for rid, rtype in ((archive_id, models.ResourceType.USER_ARCHIVE), (chats_id, models.ResourceType.USER_CHATS),
+                           (mail_id, models.ResourceType.USER_MAIL)):
+            session.add(models.Resource(id=rid, tenant_id=tenant_id, type=rtype, external_id="aad-p",
+                                        display_name=rtype.value, parent_resource_id=user_id))
+        await session.flush()
+        session.add(models.Job(id=job_id, type=models.JobType.BACKUP, tenant_id=tenant_id, resource_id=archive_id,
+                               status=models.JobStatus.PARTIAL, spec={"batch_id": batch_id},
+                               batch_resource_ids=[user_id, archive_id, chats_id, mail_id]))
+        await session.flush()
+        session.add(models.Snapshot(resource_id=archive_id, job_id=job_id, backend_id=scope.backend_id,
+                                    status=models.SnapshotStatus.PARTIAL, type=models.SnapshotType.INCREMENTAL,
+                                    extra_data={"failure_reason": "214,880 items identity_conflict",
+                                                "archive_failure_breakdown": breakdown}))
+        session.add(models.Snapshot(resource_id=chats_id, job_id=job_id, backend_id=scope.backend_id,
+                                    status=models.SnapshotStatus.PARTIAL, type=models.SnapshotType.INCREMENTAL,
+                                    extra_data={"failure_reason": "56 of 612 chats incomplete", "chat_catalogue_scopes": {
+                                        "p1": {"incomplete_chats": many, "incomplete_chat_count": len(many),
+                                               "inaccessible_chats": [], "export_fallback_chats": ["f1"],
+                                               "chat_names": {"c000": "Ana, Bo", "f1": "Standup"},
+                                               "external_tenant_chats": ["not-sent"]},
+                                        "p2": {"incomplete_chats": [{"chat_id": "z", "reason": "changed during capture"}],
+                                               "incomplete_chat_count": 1}}}))
+        session.add(models.Snapshot(resource_id=mail_id, job_id=job_id, backend_id=scope.backend_id,
+                                    status=models.SnapshotStatus.COMPLETED, type=models.SnapshotType.INCREMENTAL,
+                                    extra_data={"mail_attachments_skipped": {"message_gone": 3}}))
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+    children = {c["type"]: c for r in (await _as.get_batch_children(batch_id))["resources"] for c in r.get("children") or []}
+    assert children["USER_ARCHIVE"]["archiveGaps"] == breakdown
+    chats = children["USER_CHATS"]["chatGaps"]
+    assert chats["incompleteCount"] == ISSUE_LIST_CAP + 6 and chats["incompleteTotal"] == ISSUE_LIST_CAP + 6
+    assert len(chats["incomplete"]) == ISSUE_LIST_CAP
+    assert chats["incomplete"][0] == {"chatId": "c000", "name": "Ana, Bo", "reason": "attachments unresolved"}
+    assert chats["exportFallback"] == [{"chatId": "f1", "name": "Standup", "reason": None}]
+    assert chats["inaccessibleTotal"] == 0 and "not-sent" not in str(chats)
+    assert "archiveGaps" not in children["USER_CHATS"] and "chatGaps" not in children["USER_ARCHIVE"]
+    assert children["USER_MAIL"]["attachmentsSkipped"] == {"message_gone": 3} and "reason" not in children["USER_MAIL"]
+
+
 async def test_partial_batch_and_job_rows_in_the_activity_list_say_why(store, monkeypatch):
     scope = await store.new_scope()
     batch_id, mail_id, job_id, single_id = uuid4(), uuid4(), uuid4(), uuid4()
