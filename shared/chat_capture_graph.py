@@ -405,24 +405,50 @@ class StrictChatGraphSource:
         params = {"$top": "50", "$orderby": "createdDateTime desc"}
         if before is not None:
             params["$filter"] = f"createdDateTime lt {before.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%S.000Z}"
+        short = None
         async for page in self._pages(path, params=params):
             if len(page) > 50 or any(row.get("chatId", chat_id) != chat_id for row in page):
                 raise ChatGraphError("Graph message page changed collection scope")
-            yield page
+            if short is not None:
+                yield short
+                async for skipped in self._jumped_over(path, chat_id, short, page):
+                    yield skipped
+            short = page if len(page) < 50 else None
+            if short is None:
+                yield page
+        if short is not None:
+            yield short
+
+    async def _jumped_over(self, path, chat_id, short, following):
+        """Messages created between a short page and the next one. On a real tenant (8wkpkx 2026-12-10)
+        the createdDateTime listing's continuation after a short page jumped straight to the next user
+        message, skipping the chat's membersAdded system event in between (5 of 17 chats' events); a
+        lastModifiedDateTime window over that gap returned it. One request per short page that has a
+        next page (1 of 115 pages on a 5,664-message chat); an edited message keeps its place by creation."""
+        from shared.chat_catalogue_entry import _graph_time
+        upper = [_graph_time(row.get("createdDateTime")) for row in short]
+        lower = [_graph_time(row.get("createdDateTime")) for row in following]
+        if not upper or not lower or None in upper or None in lower or max(lower) >= min(upper):
+            return
+        upper, lower = min(upper), max(lower)
+        stamp = lambda when: when.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        params = {"$top": "50", "$orderby": "lastModifiedDateTime desc",
+                  "$filter": f"lastModifiedDateTime gt {stamp(lower)} and lastModifiedDateTime lt {stamp(upper)}"}
+        async for page in self._pages(path, params=params):
+            if any(row.get("chatId", chat_id) != chat_id for row in page):
+                raise ChatGraphError("Graph message page changed collection scope")
+            inside = [row for row in page if (when := _graph_time(row.get("createdDateTime"))) is not None and lower < when < upper]
+            if inside:
+                yield inside
 
     async def message_slice(self, chat_id: str, before, *, max_pages: int):
         """(messages created before ``before`` (None: from the newest), newest first, at most ``max_pages``
         pages of 50; True when the listing ended): one bounded slice of the rolling full check. Graph
         documents createdDateTime lt together with $orderby on it; the cursor is whole seconds."""
-        params = {"$top": "50", "$orderby": "createdDateTime desc"}
-        if before is not None:
-            params["$filter"] = f"createdDateTime lt {before:%Y-%m-%dT%H:%M:%S.000Z}"
         # ponytail: holds the slice's payloads (max_pages x 50 messages) until its window is known; lower
         # CHAT_RECONCILE_SLICE_PAGES if memory gets tight, or stream the window into the rebuild page by page.
         found, pages = [], 0
-        async for page in self._pages(f"/chats/{_component(chat_id)}/messages", params=params):
-            if len(page) > 50 or any(row.get("chatId", chat_id) != chat_id for row in page):
-                raise ChatGraphError("Graph message page changed collection scope")
+        async for page in self.iter_message_pages(chat_id, before=before):
             found.extend(page)
             pages += 1
             if pages >= max_pages:

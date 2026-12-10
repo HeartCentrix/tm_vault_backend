@@ -1467,3 +1467,62 @@ async def test_share_lookup_400_the_path_cannot_settle_stays_400_unresolved(sour
         with pytest.raises(ChatGraphError) as raised:
             await source.resolve_file(DEAD_LINK)
     assert raised.value.status_code == 400 and not _source_unavailable(raised.value)
+
+
+def _jumping_listing(event_listed_by_modified=True):
+    """8wkpkx 2026-12-10: the createdDateTime desc listing returned a short page whose continuation
+    jumped past the chat's membersAdded event (created between that page and the next); a
+    lastModifiedDateTime window between the two pages returned it."""
+    def msg(i, created, kind="message"):
+        return {"id": str(i), "chatId": "chat", "messageType": kind, "createdDateTime": created,
+                "lastModifiedDateTime": created}
+    newest = [msg(i, f"2026-12-06T15:52:{59 - i // 10:02d}.{i:03d}Z") for i in range(50)]
+    short = [msg(100 + i, f"2026-12-06T15:52:{33 - i:02d}.758Z") for i in range(3)]
+    older = [msg(200 + i, f"2025-03-27T07:02:{10 - i:02d}.355Z") for i in range(5)]
+    event = msg(999, "2026-03-04T19:59:32.962Z", "unknownFutureValue")
+    seen = []
+
+    def handler(request):
+        params = dict(request.url.params)
+        seen.append(params)
+        if "lastModifiedDateTime" in params.get("$filter", ""):
+            return httpx.Response(200, json={"value": [event] if event_listed_by_modified else []})
+        page = params.get("$skiptoken")
+        if page is None:
+            return httpx.Response(200, json={"value": newest, "@odata.nextLink": str(request.url.copy_merge_params({"$skiptoken": "2"}))})
+        if page == "2":
+            return httpx.Response(200, json={"value": short, "@odata.nextLink": str(request.url.copy_merge_params({"$skiptoken": "3"}))})
+        return httpx.Response(200, json={"value": older})
+    return handler, seen
+
+
+async def test_message_listing_recovers_rows_the_created_listing_jumps_over(source_factory):
+    make, *_ = source_factory
+    handler, seen = _jumping_listing()
+    async with make(handler) as source:
+        ids = [m["id"] for page in [p async for p in source.iter_message_pages("chat")] for m in page]
+    assert "999" in ids and len(ids) == len(set(ids)) == 59
+    gap = [p for p in seen if "lastModifiedDateTime" in p.get("$filter", "")]
+    assert gap == [{"$top": "50", "$orderby": "lastModifiedDateTime desc",
+                    "$filter": "lastModifiedDateTime gt 2025-03-27T07:02:10.355Z and lastModifiedDateTime lt 2026-12-06T15:52:31.758Z"}]
+
+
+async def test_message_listing_probes_only_after_a_short_page_with_a_next_page(source_factory):
+    make, *_ = source_factory
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json={"value": [{"id": "1", "chatId": "chat", "messageType": "message",
+                                                    "createdDateTime": "2026-01-01T00:00:00Z"}]})
+    async with make(handler) as source:
+        assert len([p async for p in source.iter_message_pages("chat")]) == 1
+    assert len(seen) == 1
+
+
+async def test_reconcile_slice_lists_the_rows_the_created_listing_jumps_over(source_factory):
+    make, *_ = source_factory
+    handler, _ = _jumping_listing()
+    async with make(handler) as source:
+        found, ended = await source.message_slice("chat", None, max_pages=100)
+    assert ended and "999" in {m["id"] for m in found} and len(found) == 59
