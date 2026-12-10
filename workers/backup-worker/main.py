@@ -5758,6 +5758,15 @@ def _reusable_sp_copy(previous: Optional[Dict[str, Any]], version: Optional[str]
     return bool(key and previous.get("blob_path") and _sp_content_key(previous.get("file")) == key)
 
 
+def _chat_exclusion_candidate(raw: dict) -> dict:
+    """A chat message as the exclusion rules see it. body.content may be null (Graph system and
+    meeting messages): that raised TypeError and failed the chat's enumeration (TM finding 04)."""
+    candidate = dict(raw)
+    candidate.setdefault("name", ((raw.get("body") or {}).get("content") or "")[:120])
+    candidate["folderPath"] = raw.get("_chat_folder_path") or ""
+    return candidate
+
+
 class BackupWorker:
     """High-performance backup worker with parallelism and Server-Side Copy"""
 
@@ -8540,10 +8549,7 @@ class BackupWorker:
                 filter_hash = hashlib.sha256(json.dumps(exclusions, sort_keys=True,
                     separators=(",", ":"), default=str).encode()).hexdigest()
                 def predicate(raw):
-                    candidate = dict(raw)
-                    candidate.setdefault("name", (raw.get("body") or {}).get("content", "")[:120] or "")
-                    candidate["folderPath"] = raw.get("_chat_folder_path", "")
-                    return self._item_is_excluded_compiled("CHAT_MESSAGE", candidate, compiled)
+                    return self._item_is_excluded_compiled("CHAT_MESSAGE", _chat_exclusion_candidate(raw), compiled)
 
             partition_raw = (message or {}).get("partitionId")
             partition_id = uuid.UUID(str(partition_raw)) if partition_raw else None

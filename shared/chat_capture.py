@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import traceback
 import re
 import sqlite3
 import tempfile
@@ -194,11 +195,14 @@ class ChatObservationLedger:
              _identifier(getattr(error, "request_id", None))))
         # ChatGraphError messages are fixed adapter strings (no URLs); other exception text is not logged.
         reason = str(error)[:80] if isinstance(error, ChatGraphError) and status is None else None
+        # An unexpected error's frames (file:line:function only, never its text) locate the bug.
+        frames = None if isinstance(error, ChatGraphError) else " < ".join(
+            f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}" for f in reversed(traceback.extract_tb(getattr(error, "__traceback__", None))[-8:]))
         resource_progress.error(f"chat {phase}: {type(error).__name__} status={status}")
-        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s %s",
+        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s frames=%s %s",
                        observation, phase, type(error).__name__, status,
                        _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason,
-                       resource_progress.label())
+                       frames, resource_progress.label())
 
     def unavailable(self, observation, item_type, graph_id, parent_graph_id):
         """Microsoft could not serve this listed child's bytes: not a required binary."""

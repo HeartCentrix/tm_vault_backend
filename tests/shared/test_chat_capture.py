@@ -416,3 +416,22 @@ def test_pass_two_resume_count_reads_only_the_messages_between_two_cursors():
         steps = [row[-1] for row in plan]
         assert any("created>?" in step for step in steps), steps
         assert not [step for step in steps if step.startswith(("SCAN m", "SCAN o")) or step.endswith("(pass=?)")], steps
+
+
+def test_unexpected_failure_logs_its_frames_but_never_its_text(caplog):
+    """Finding 04: 20 enumeration failures logged only "error=TypeError" with no traceback. Frames
+    (file:line:function) are logged; exception text is not (it can hold signed URLs)."""
+    import logging
+    module = importlib.import_module("shared.chat_capture")
+
+    def explode():
+        raise TypeError("https://tenant.sharepoint.com/file?tempauth=secret")
+    try:
+        explode()
+    except TypeError as exc:
+        error = exc
+    with caplog.at_level(logging.WARNING, logger=module.logger.name), module.ChatObservationLedger(scope()) as ledger:
+        ledger.failure(0, "message_enumeration", error)
+    line = next(m for m in caplog.messages if m.startswith("chat_capture_failure"))
+    assert "test_chat_capture.py:" in line and ":explode" in line
+    assert "secret" not in line and "tempauth" not in line
