@@ -31282,6 +31282,16 @@ class BackupWorker:
 
     async def backup_sharepoint(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                                 tenant: Tenant, message: Dict) -> Dict:
+        """A site's turn waits out SharePoint's throttling in place (provider_hold_turn_scope, bounded by
+        GRAPH_MAX_CUMULATIVE_WAIT_SECONDS): a turn handed back restarted the site from its first list, and
+        under SharePoint's ~50 s Retry-After no turn finished (dev tenant 2026-12-10: 12 sites, 227 turns
+        each, no row stored for 80 min). Cancellation (shutdown, lost lease) still stops it."""
+        from shared.provider_runtime import provider_hold_turn_scope
+        async with provider_hold_turn_scope():
+            return await self._backup_sharepoint_site(graph_client, resource, snapshot, tenant, message)
+
+    async def _backup_sharepoint_site(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
+                                      tenant: Tenant, message: Dict) -> Dict:
         """Backup a single SharePoint site at enterprise scale.
 
         Design notes (see docs — SharePoint v2 bounded-queue backup):

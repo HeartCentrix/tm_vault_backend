@@ -387,6 +387,16 @@ class AdmittedHttpClient:
     async def request(self, method, url, **kwargs):
         if identity_request(self.owner, url):
             return await self.raw.request(method, url, **kwargs)
+        from shared.provider_runtime import ProviderTurnDeferred, wait_held_deferral
+        while True:
+            try:
+                return await self._request_once(method, url, **kwargs)
+            except ProviderTurnDeferred as deferred:
+                # Under provider_hold_turn_scope: slept out, then sent again (a deferral means the request
+                # was never sent, or was a read). Otherwise re-raised as before: the turn is handed back.
+                await wait_held_deferral(deferred)
+
+    async def _request_once(self, method, url, **kwargs):
         if _target(url).path in ('/v1.0/$batch', '/beta/$batch'):
             return await self._batch(method, url, **kwargs)
         started = time.monotonic()
@@ -397,7 +407,18 @@ class AdmittedHttpClient:
 
     @asynccontextmanager
     async def stream(self, method, url, **kwargs):
-        async with self._stream_hops(method, url, **kwargs) as response:
+        from contextlib import AsyncExitStack
+        from shared.provider_runtime import ProviderTurnDeferred, wait_held_deferral
+        while True:
+            stack = AsyncExitStack()
+            try:
+                response = await stack.enter_async_context(self._stream_hops(method, url, **kwargs))
+            except ProviderTurnDeferred as deferred:
+                await stack.aclose()
+                await wait_held_deferral(deferred)   # held: wait and open again (nothing handed out yet)
+                continue
+            break
+        async with stack:
             yield response
 
     async def get(self, url, **kwargs):
