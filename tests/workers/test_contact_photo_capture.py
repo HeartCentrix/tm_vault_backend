@@ -55,6 +55,8 @@ class _FakeGraph:
             return {"value": [{"id": "f1", "displayName": "Vendors"}]}
         if url.endswith("/childFolders"):
             return {"value": []}
+        if "/contactFolders/deleteditems/" in url:  # Deleted Items holds no contact here
+            return {"value": [], "@odata.deltaLink": url}
         if "/contacts/delta" in url:
             assert "$expand" not in (params or {})
             if "deltatoken=old" in url:  # incremental: only c2 changed, c9 deleted

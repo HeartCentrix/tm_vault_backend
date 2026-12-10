@@ -4907,6 +4907,17 @@ async def _backup_contacts_for_user(
         )
         for c in await _fetch_contacts_delta(fid, f_url):
             _ingest_delta_row(c)
+    photo_fids = set(folder_map)
+    if settings.BACKUP_CONTACTS_INCLUDE_DELETED:
+        # Deleted contacts are not messages: /mailFolders('deleteditems')/messages never returns them
+        # (dev tenant 2026-12-11: 0 of Adele's 5). The contacts endpoint binds to the well-known folder.
+        del_url = f"{graph_client.GRAPH_URL}/users/{user_id}/contactFolders/deleteditems/contacts/delta"
+        for c in await _fetch_contacts_delta("__deleteditems__", del_url):
+            cid = c.get("id")
+            if cid and not c.get("@removed") and cid not in aggregated:
+                folder_override[cid] = "Deleted Items"
+                photo_fids.add(c.get("parentFolderId"))
+            _ingest_delta_row(c)
     # Only this run's delta rows changed: photos are fetched for those alone.
     # An unchanged contact keeps its older row (newest-wins reads) and so its
     # earlier "photo" metadata, with no refetch.
@@ -4917,7 +4928,7 @@ async def _backup_contacts_for_user(
     photos: Dict[str, Dict[str, Any]] = {}
     if photo_store is not None and aggregated:
         photos, _photo_unresolved = await _capture_contact_photos(
-            graph_client, user_id, dict(aggregated), set(folder_map), photo_store,
+            graph_client, user_id, dict(aggregated), photo_fids, photo_store,
             errors=enumeration_errors, strict=require_complete,
         )
         for cid in _photo_unresolved:
@@ -4940,20 +4951,6 @@ async def _backup_contacts_for_user(
         f"singleValueExtendedProperties($filter=id eq '{MSG_CLASS_EP}')"
     )
 
-    if settings.BACKUP_CONTACTS_INCLUDE_DELETED:
-        del_url = (
-            f"{graph_client.GRAPH_URL}/users/{user_id}"
-            f"/mailFolders('deleteditems')/messages"
-            f"?$filter={_q(contact_class_filter)}"
-            f"&$expand={_q(contact_class_expand)}"
-            f"&$top={item_limit}"
-        )
-        for msg in await _fetch_messages(del_url):
-            shape = _message_to_contact_shape(msg)
-            cid = shape.get("id")
-            if cid and cid not in aggregated:
-                aggregated[cid] = shape
-                folder_override[cid] = "Deleted Items"
 
     if settings.BACKUP_CONTACTS_INCLUDE_RECOVERABLE:
         rec_url = (

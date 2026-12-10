@@ -134,6 +134,8 @@ class _FakeGraph:
             return {"value": [{"id": "f1", "displayName": "Vendors"}]}
         if url.endswith("/childFolders"):
             return {"value": []}
+        if "/contactFolders/deleteditems/" in url:
+            return {"value": [], "@odata.deltaLink": url}
         if "/contacts/delta" in url:
             return {
                 "value": [{"id": "c1", "displayName": "Ada", "parentFolderId": "root"}],
@@ -158,8 +160,8 @@ def test_folder_enumeration_failure_is_logged_recorded_and_default_walk_kept(cap
     assert [(r[0], r[1], r[2], r[4]) for r in rows] == [("USER_CONTACT", "Ada", "c1", "Contacts")]
     assert "__root__" in deltas
     assert expired == set()
-    # and no per-folder walk could have run
-    assert not any("/contactFolders/" in u for u in g.calls)
+    # and no custom-folder walk could have run
+    assert not any("/contactFolders/f1/" in u for u in g.calls)
 
 
 def test_folder_enumeration_success_records_nothing(capsys):
