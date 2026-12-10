@@ -31099,9 +31099,15 @@ class BackupWorker:
                     await _bulk_upsert_snapshot_items(session, rows)
             return rows, nbytes
 
-        results = await asyncio.gather(
-            *[process_and_save(m, streams[i % len(streams)]) for i, m in enumerate(messages_with_attachments)],
-            return_exceptions=True,
+        # A bounded window, not one task per message: with thousands started at once the $batch sender
+        # queued for a mailbox slot behind every listing, so nothing was saved until all were listed
+        # (tmv-a 2026-12-10: 5,644 messages, 0 attachments stored for 15+ min). A window keeps
+        # listings and content reads interleaved and saves each message as it finishes.
+        window = mailbox_batch_concurrency(os.getenv("MAIL_ATTACHMENT_WINDOW"), default=32)
+        results = await gather_bounded(
+            [(lambda m=m, st=streams[i % len(streams)]: process_and_save(m, st))
+             for i, m in enumerate(messages_with_attachments)],
+            window,
         )
         # A turn pause is not a failed message: end the turn here (rows already saved stay; the
         # resumed turn skips them) so it is never counted, held back or stamped as a failure.

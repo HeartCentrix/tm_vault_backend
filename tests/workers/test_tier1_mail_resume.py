@@ -379,3 +379,38 @@ def test_a_throttled_or_failing_next_page_keeps_the_saved_place_for_the_next_tur
     res, events = _drain(graph, resume={"next": "next-2", "rows": 2, "fresh": True})
     assert [u for u, _ in graph.urls] == ["next-2"]
     assert not res["ok"] and not res.get("restarted") and events == []
+
+
+def test_attachments_are_saved_while_later_messages_are_still_being_listed(monkeypatch):
+    """tmv-a 2026-12-10: the shared inbox's attachment step started 5,644 message tasks at once; the
+    $batch sender waited for a mailbox slot behind every listing, so nothing was saved for 15+ minutes
+    (and a pause would have lost all of it). Messages now go through in a bounded window."""
+    import base64
+    events = []
+
+    async def upsert(session, rows):
+        events.extend(("save", r["external_id"].split("::")[0]) for r in rows)
+
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+    monkeypatch.setattr(_bw, "upload_blob_with_retry", lambda *a, **k: asyncio.sleep(0, {"success": True}))
+    monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "1")
+
+    async def list_message_attachments(mailbox, msg_id):
+        events.append(("list", msg_id))
+        await asyncio.sleep(0.001)
+        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.fileAttachment", "size": 10}]
+
+    async def batch(requests):
+        await asyncio.sleep(0.001)
+        return {r.id: SimpleNamespace(status=200, body={"contentBytes": base64.b64encode(b"x").decode()})
+                for r in requests}
+
+    graph = SimpleNamespace(list_message_attachments=list_message_attachments, batch=batch)
+    msgs = [{"id": f"m{i:03d}"} for i in range(200)]
+    asyncio.run(_bw.BackupWorker._backup_message_attachments(
+        SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx", id="r"), SimpleNamespace(id="s"),
+        SimpleNamespace(id="t"), "container", None, msgs))
+    first_save = events.index(("save", "m000"))
+    last_list = events.index(("list", "m199"))
+    assert first_save < last_list, "no message was saved before every message had been listed"
+    assert sum(1 for e in events if e[0] == "save") == 200
