@@ -45,7 +45,7 @@ from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
 from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, failed_items, item_done, item_failed,
-                                   job_resumed, report_progress, restore_key, resumed_since, with_restore_key)
+                                   job_resumed, report_progress, restore_day, restore_key, resumed_since, with_restore_key)
 from shared.power_bi_client import PowerBIClient
 from shared.power_platform_client import PowerPlatformClient
 from shared.azure_storage import azure_storage_manager
@@ -1597,7 +1597,7 @@ class RestoreWorker:
                     }
 
                     handler = handlers.get(restore_type, self.export_download)
-                    bind_job(job_id, lambda: _job_cancelled(job_id), resumed)
+                    bind_job(job_id, lambda: _job_cancelled(job_id), resumed, getattr(_existing, "created_at", None))
                     print(f"[{self.worker_id}] invoking handler={handler.__name__} job={job_id}", flush=True)
                     # Items finished -> bar 5..95% + a log line, instead of a flat 5% until the end.
                     # (PST streams: no item list, it reports its own progress.)
@@ -4442,7 +4442,7 @@ class RestoreWorker:
         """Build the path prefix used by SEPARATE_FOLDER mode. Empty string for
         OVERWRITE — landing path is the original location."""
         if conflict_mode == "SEPARATE_FOLDER":
-            return f"Restored by TM/{datetime.utcnow().strftime('%Y-%m-%d')}/"
+            return f"Restored by TM/{restore_day()}/"
         return ""
 
     @staticmethod
@@ -4506,7 +4506,7 @@ class RestoreWorker:
             tenant_id=str(resource.tenant_id),
             mode=OdMode.OVERWRITE if conflict_mode == "OVERWRITE" else OdMode.SEPARATE_FOLDER,
             separate_folder_root=(
-                f"Restored by TM/{datetime.utcnow().strftime('%Y-%m-%d')}"
+                f"Restored by TM/{restore_day()}"
                 if conflict_mode != "OVERWRITE" else None
             ),
             worker_id=self.worker_id,

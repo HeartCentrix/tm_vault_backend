@@ -33,7 +33,7 @@ from shared.models import Resource, SnapshotItem
 from shared._graph_retry import _is_retryable, _retry_after_seconds  # noqa: F401  (re-exported so mail tests work unchanged)
 from shared.provider_read import ProviderReadBudget, ProviderReadError
 from shared.restore_passes import (ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed,
-                                   retry_throttled, write_may_have_run)
+                                   restore_day, retry_throttled, write_may_have_run)
 
 
 def _utc(iso: Optional[str]) -> datetime:
@@ -112,7 +112,7 @@ class MailRestoreEngine:
         # falls back to a timestamped default so the original tree never
         # collides with live data.
         if not separate_folder_root:
-            separate_folder_root = f"/Restored by TM/{datetime.utcnow().strftime('%Y-%m-%d')}"
+            separate_folder_root = f"/Restored by TM/{restore_day()}"
         if not separate_folder_root.startswith("/"):
             separate_folder_root = "/" + separate_folder_root
         self.separate_folder_root = separate_folder_root.rstrip("/")

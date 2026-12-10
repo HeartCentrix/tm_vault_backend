@@ -991,3 +991,12 @@ def test_in_flight_wait_never_takes_a_task_an_earlier_item_already_matched(monke
                         "/planner/plans/P-mine/tasks": [{"id": "T-x", "title": "a"}]})
     _task_run("_restore_planner_items", graph, items, datetime(2026, 12, 9, 10, 0, 0), receipts=rec)
     assert graph.posts == [("/planner/tasks", {"planId": "P-mine", "title": "a"})]
+
+
+
+def test_separate_folder_date_is_the_jobs_so_a_resume_after_midnight_lands_in_the_same_folder():
+    """A job queued at 23:59 UTC and resumed after midnight must not start a second dated folder (every item again)."""
+    from datetime import datetime
+    restore_passes.bind_job(JOB, None, resumed=datetime(2026, 12, 9, 23, 59), created_at=datetime(2026, 12, 9, 23, 59))
+    assert restore_passes.restore_day() == "2026-12-09"
+    assert _worker_module().RestoreWorker._conflict_path_prefix("SEPARATE_FOLDER") == "Restored by TM/2026-12-09/"

@@ -46,6 +46,7 @@ _DONE: contextvars.ContextVar = contextvars.ContextVar("restore_done", default=N
 # it, so items the first run created are already in Microsoft. The worker binds the job's
 # created_at (naive UTC): nothing the first run made is older.
 _RESUMED: contextvars.ContextVar = contextvars.ContextVar("restore_resumed", default=False)
+_CREATED: contextvars.ContextVar = contextvars.ContextVar("restore_created", default=None)   # jobs.created_at
 
 # The bound job's failed items, named in jobs.result (the first FAILED_ITEMS_CAP).
 _FAILED: contextvars.ContextVar = contextvars.ContextVar("restore_failed", default=None)
@@ -56,12 +57,22 @@ FAILED_ITEMS_CAP = 50
 RESTORE_KEY_PROP = "String {796ecb0b-6b0f-4ab1-aba8-5cef673b224e} Name TMVaultRestoreKey"
 
 
-def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]], resumed=False) -> None:
+def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]], resumed=False, created_at=None) -> None:
     """``resumed``: False, or True / the job's created_at (datetime) for a re-run."""
     _JOB.set((job_id, cancelled))
+    _CREATED.set(created_at)
     _DONE.set([0])
     _RESUMED.set(resumed)
     _FAILED.set([])
+
+
+def restore_day() -> str:
+    """'YYYY-MM-DD' (UTC) of the bound job's creation, for "Restored by TM/<day>": a run resumed after
+    midnight lands in the first run's folder, not a new one (every item again)."""
+    created = _CREATED.get()
+    if isinstance(created, datetime) and created.tzinfo:
+        created = created.astimezone(timezone.utc)
+    return (created if isinstance(created, datetime) else datetime.utcnow()).strftime("%Y-%m-%d")
 
 
 def job_resumed() -> bool:
