@@ -2387,3 +2387,52 @@ async def test_link_outside_microsoft_storage_is_kept_as_metadata_not_partial(st
         payload = await session.scalar(select(ChatItemVersion.payload).where(
             ChatItemVersion.item_type == "CHAT_ATTACHMENT", ChatItemVersion.chat_id == scope.chat_id))
     assert payload["contentUrl"] == link and payload["chat_catalogue_source_unavailable"] is True
+
+
+async def test_second_pass_is_skipped_when_the_first_did_not_finish(store, adapters):
+    """TM finding 05: a chat whose listing fails was listed a second time in the same attempt, for nothing."""
+    adapters.source.messages = [message()]
+    adapters.source.fail_page = True
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "partial" and adapters.source.passes == 1
+
+
+async def _attempt_and_association(store, scope):
+    async with store.factory() as session:
+        attempt = await session.scalar(select(ChatCaptureAttempt).where(
+            ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.state.in_(("PARTIAL", "FAILED")))
+            .order_by(ChatCaptureAttempt.generation.desc()).limit(1))
+        association = await session.get(SnapshotChatInventory, (scope.snapshot_id, scope.chat_id))
+    return attempt, association
+
+
+async def test_partial_chat_names_its_unresolved_attachments_on_attempt_and_inventory(store, adapters):
+    """TM finding 06: a PARTIAL chat had attempt.failure_reason null and only the generic "source coverage,
+    reconciliation or durable content is incomplete" elsewhere. Its reason now names what is missing."""
+    adapters.source.messages = [message(attached=True)]
+
+    async def denied(url):
+        error = _graph_error(403)
+        error.code = "accessDenied"
+        raise error
+    adapters.source.resolve_file = denied
+    scope, result = await run_capture(store, adapters)
+    assert result.outcome == "partial"
+    assert result.failure_reason == "attachments unresolved: 1 (403 accessDenied)"
+    attempt, association = await _attempt_and_association(store, scope)
+    assert attempt.state == "PARTIAL" and attempt.failure_reason == result.failure_reason
+    assert association.failure_reason == result.failure_reason
+
+
+async def test_partial_chat_names_its_interrupted_listing(store, adapters):
+    adapters.source.messages = [message()]
+    adapters.source.fail_page = True
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "partial" and result.failure_reason == "message enumeration incomplete (RuntimeError)"
+
+
+async def test_partial_chat_names_source_movement(store, adapters):
+    adapters.source.messages = [message()]
+    adapters.source.movement = lambda n: [message(str(n))]
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "partial" and result.failure_reason == "changed during capture (1 conflicts)"

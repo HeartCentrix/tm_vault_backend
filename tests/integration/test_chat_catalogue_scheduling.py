@@ -163,7 +163,8 @@ async def test_individual_errors_leave_remaining_chats_and_honest_outcome(
     result = await scheduled_source.run(scope)
     assert result["outcome"] == outcome and result["item_count"] == item_count
     assert result["failed"] == (outcome == "failed")
-    assert result["failure_reason"] == "chat capture did not complete (ChatCatalogueIntegrityError)"
+    n = len(failed_chats)
+    assert result["failure_reason"] == f"{n} of 3 chats incomplete: {n} chat capture did not complete"
     assert all(source.started[cid].is_set() for cid in source.chat_ids)
     assert source.peak <= 2 and source.list_calls == 2
     assert source.closed and source.drained_on_close
@@ -172,6 +173,8 @@ async def test_individual_errors_leave_remaining_chats_and_honest_outcome(
         record = snapshot.extra_data["chat_catalogue_scopes"]["resource"]
         assert not record["complete"] and record["planned_chats"] == 3
         assert record["completed_chats"] == item_count
+        assert record["incomplete_chats"] == [{"chat_id": cid, "reason": "chat capture did not complete (ChatCatalogueIntegrityError)"}
+                                              for cid in failed_chats]
 
 
 async def test_turn_hand_back_keeps_free_slots_working_while_a_long_chat_holds_the_turn(store, scheduled_source, monkeypatch):

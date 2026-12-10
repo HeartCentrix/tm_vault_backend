@@ -1545,7 +1545,7 @@ class _ExportMessages(_FeedMessages):
         try:
             listed = [item async for item in self._source.iter_hosted_contents(chat_id, message_id)]
         except ChatGraphError as exc:
-            if exc.status_code != 403:
+            if exc.status_code not in (403, 404, 410):
                 raise
             message = next((m for m in self._messages if m.get("id") == message_id), {})
             listed = [{"id": hcid} for hcid in dict.fromkeys(_HOSTED_ID.findall(json.dumps(message)))]
@@ -2275,7 +2275,9 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                             await _rebuild_first_pass(session_factory, ledger, keeper.lease.staged_inventory_id)
                         if resume and first.complete and not first.unresolved and not pass_two:
                             await save({"pass": 1})
-                        if (not verify and first.complete and not first.unresolved and _single_pass_enabled() and
+                        if not first.complete:
+                            pass   # pass 1 did not finish: the attempt cannot verify, a second listing is wasted
+                        elif (not verify and first.complete and not first.unresolved and _single_pass_enabled() and
                                 await _verified_state(session_factory, scope, ledger.fingerprint(0), lease.observation_hash_version)):
                             # Pass 1 reproduced a state two passes already verified COMPLETE:
                             # that is a consistent observation, so the second listing is skipped.

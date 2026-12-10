@@ -536,6 +536,59 @@ def _evidence_json(evidence):
     return values
 
 
+_GENERIC_INCOMPLETE = "source coverage, reconciliation or durable content is incomplete"
+_CHILD_PHASES = {"CHAT_ATTACHMENT": "attachments", "CHAT_HOSTED_CONTENT": "hosted contents", "hosted_list": "hosted contents"}
+
+
+def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0) -> str:
+    """Why a capture is not COMPLETE, from its evidence and recorded capture errors (TM finding 06), e.g.
+    "attachments unresolved: 2 (403 accessDenied ×2); changed during capture (1 conflicts)". Each part's
+    label (text before ':' or '(') is what ``incomplete_summary`` counts."""
+    from collections import Counter
+    from shared.chat_capture_graph import source_unavailable
+    if evidence is None:
+        return _GENERIC_INCOMPLETE
+    errors = {}
+    for entry in history or []:
+        for error in (entry.get("capture_errors") or []) if isinstance(entry, dict) else []:
+            if isinstance(error, dict):
+                errors.setdefault((error.get("phase"), error.get("graph_id"), error.get("parent_graph_id")), error)
+
+    def why(found):
+        labels = Counter(" ".join(str(v) for v in (e.get("status_code"), e.get("provider_code")) if v)
+                         or str(e.get("error_type") or "error") for e in found)
+        return ", ".join(label if n == 1 else f"{label} ×{n}" for label, n in labels.most_common())
+    parts = []
+    if not (evidence.enumeration_complete and evidence.reconciliation_complete):
+        listing = [e for (phase, _, _), e in errors.items() if phase == "message_enumeration"]
+        parts.append("message enumeration incomplete" + (f" ({why(listing)})" if listing else ""))
+    elif evidence.conflicting_observations or evidence.membership_sha256 != evidence.reconciliation_sha256:
+        parts.append(f"changed during capture ({evidence.conflicting_observations} conflicts)")
+    for name in dict.fromkeys(_CHILD_PHASES.values()):
+        found = [e for (phase, _, _), e in errors.items() if _CHILD_PHASES.get(phase) == name
+                 and not source_unavailable(e.get("status_code"), e.get("provider_code"))]
+        if found:
+            parts.append(f"{name} unresolved: {len(found)} ({why(found)})")
+    if not parts:
+        # Only when nothing above explains it: an unresolved child is also a gap and a missing content row.
+        if evidence.unresolved_required_count:
+            parts.append(f"items unresolved: {evidence.unresolved_required_count}")
+        if gaps:
+            parts.append(f"validation gaps: {len(gaps)}")
+        if required != durable:
+            parts.append(f"content not stored: {required - durable} of {required}")
+    return "; ".join(parts) or _GENERIC_INCOMPLETE
+
+
+def incomplete_summary(reasons: dict, planned: int) -> str:
+    """"3 of 612 chats incomplete: 2 attachments unresolved, 1 changed during capture" from {chat id: reason}."""
+    import re
+    from collections import Counter
+    labels = Counter(label for reason in reasons.values() for label in dict.fromkeys(
+        re.split(r"[:(]", part, 1)[0].strip() for part in (reason or _GENERIC_INCOMPLETE).split("; ")))
+    return f"{len(reasons)} of {planned} chats incomplete: " + ", ".join(f"{n} {label}" for label, n in labels.most_common())
+
+
 def _evidence(value):
     if value is None:
         return None
@@ -840,7 +893,8 @@ async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None)
                 evidence.durable_content_count == durable and required == durable and not gaps)
     started = evidence.started_at if evidence else attempt.created_at
     finished = evidence.finished_at if evidence else now
-    reason = None if complete else attempt.failure_reason or "source coverage, reconciliation or durable content is incomplete"
+    reason = None if complete else attempt.failure_reason or incomplete_reason(
+        evidence, attempt.evidence_history, gaps=gaps, required=required, durable=durable)
     # Logged once decided: a refused chat's FAILED publish read like a save (Azure rehearsal 2026-12-04).
     logger.info("chat_publish_validated attempt_id=%s chat=%s items=%s seconds=%.1f outcome=%s reason=%s",
                 attempt.id, scope.chat_id, staged.item_count, time.monotonic() - clock,
@@ -897,6 +951,7 @@ async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None)
         coverage_status="COMPLETE" if complete else "PARTIAL", started_at=started, finished_at=finished, failure_reason=reason)
     session.add(association)
     attempt.state = "PUBLISHED" if complete else "PARTIAL"
+    attempt.failure_reason = reason
     uploaded = staged.uploaded
     association.uploaded_bytes = uploaded
     await session.flush()

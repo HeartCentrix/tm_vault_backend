@@ -31,15 +31,15 @@ def row(chat_id, mid, minutes, *, body=None, modified=None, sender="home-user", 
             "from": {"user": {"id": sender, "tenantId": tenant, "userIdentityType": "aadUser"}}, **extra}
 
 
-def blocked_source(source_adapter, export, *, refused=("x-tenant", "removed")):
-    """Graph as probed: direct reads of ``refused`` chats 403, the export holds their rows."""
+def blocked_source(source_adapter, export, *, refused=("x-tenant", "removed"), status=403):
+    """Graph as probed: direct reads of ``refused`` chats 403 (or ``status``), the export holds their rows."""
     from shared.chat_capture_graph import ChatGraphError
     source = source_adapter.source
     source.home_tenant_id = "home-tenant"
     source.chats += [{"id": "x-tenant", "topic": None, "chatType": "oneOnOne", "tenantId": "other-tenant"},
                      {"id": "removed", "topic": "Old project", "chatType": "group", "tenantId": "home-tenant"}]
     original_pages, original_latest = source.iter_message_pages, source.latest_message_change
-    denied = lambda: ChatGraphError("Graph capture metadata failed with HTTP 403", status_code=403)
+    denied = lambda: ChatGraphError(f"Graph capture metadata failed with HTTP {status}", status_code=status)
 
     async def pages(chat_id):
         if chat_id in refused:
@@ -171,7 +171,7 @@ async def test_refused_chat_stays_incomplete_when_the_export_sweep_fails(store, 
     scope = await legacy_scope(store)
     assert (await source_adapter.run(scope))["outcome"] == "partial"
     record = await scope_record(store, scope.snapshot_id)
-    assert record["incomplete_chats"] == ["removed"] and record["external_tenant_chats"] == ["x-tenant"]
+    assert [c["chat_id"] for c in record["incomplete_chats"]] == ["removed"] and record["external_tenant_chats"] == ["x-tenant"]
     assert record["inaccessible_chats"] == [] and record["inaccessible_chat_count"] == 0
 
 
@@ -181,7 +181,7 @@ async def test_flag_off_keeps_the_old_behaviour(store, source_adapter, monkeypat
     scope = await legacy_scope(store)
     assert (await source_adapter.run(scope))["outcome"] == "partial"
     record = await scope_record(store, scope.snapshot_id)
-    assert record["incomplete_chats"] == ["removed"] and record["external_tenant_chats"] == ["x-tenant"]
+    assert [c["chat_id"] for c in record["incomplete_chats"]] == ["removed"] and record["external_tenant_chats"] == ["x-tenant"]
     assert sweeps == []
 
 
@@ -270,7 +270,7 @@ async def test_rejected_export_fallback_is_not_retried_every_turn(store, source_
     scope = await legacy_scope(store)
     for _turn in range(3):
         assert (await source_adapter.run(scope))["outcome"] == "partial"
-        assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == ["removed"]
+        assert [c["chat_id"] for c in (await scope_record(store, scope.snapshot_id))["incomplete_chats"]] == ["removed"]
     assert len(sweeps) == 1   # the export was tried once this run, not every turn
 
 
@@ -411,7 +411,7 @@ async def test_export_fallback_interrupted_every_turn_stops_after_three_tries(st
     assert await interrupted_attempts(store, scope.snapshot_id) == ["removed"] * 3
     for _turn in range(2):
         assert (await source_adapter.run(scope))["outcome"] == "partial"
-        assert (await scope_record(store, scope.snapshot_id))["incomplete_chats"] == ["removed"]
+        assert [c["chat_id"] for c in (await scope_record(store, scope.snapshot_id))["incomplete_chats"]] == ["removed"]
     assert len(sweeps) == 3
 
 
@@ -434,5 +434,40 @@ async def test_export_fallback_cut_short_three_times_on_a_chat_hosted_elsewhere_
             await source_adapter.run(scope)
     assert (await source_adapter.run(scope))["outcome"] == "partial"
     record = await scope_record(store, scope.snapshot_id)
-    assert record["incomplete_chats"] == ["x-tenant"]
+    assert [c["chat_id"] for c in record["incomplete_chats"]] == ["x-tenant"]
     assert "x-tenant" not in (record.get("external_tenant_chats") or [])
+
+
+def meeting_chat_404(source_adapter, export, status=404):
+    """TM finding 05: Graph answers a meeting chat's /chats/{id}/messages with 404 NotFound on every read."""
+    sweeps = blocked_source(source_adapter, export, refused=("meeting",), status=status)
+    source = source_adapter.source
+    source.chats = [chat for chat in source.chats if chat["id"] not in ("x-tenant", "removed")]
+    source.chats.append({"id": "meeting", "topic": "Weekly sync", "chatType": "meeting", "tenantId": "home-tenant"})
+    return sweeps
+
+
+@pytest.mark.parametrize("status", [404, 410])
+async def test_meeting_chat_graph_answers_404_is_captured_from_the_export(store, source_adapter, status):
+    """Its messages (and its inline image's id) come from the user's Teams export, stored in that chat."""
+    url = "https://graph.microsoft.com/v1.0/chats/meeting/messages/m1/hostedContents/hc-1/$value"
+    sweeps = meeting_chat_404(source_adapter, [row("meeting", "m1", 1, body=f'<img src="{url}">'), row("meeting", "m2", 2)],
+                              status)
+    scope = await legacy_scope(store)
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["export_fallback_chats"] == ["meeting"] and record["incomplete_chats"] == []
+    assert record["source_unavailable_items"] == 1 and len(sweeps) == 1
+    assert await chat_items(store, scope.snapshot_id, "meeting") >= {"m1", "m2"}
+
+
+async def test_meeting_chat_without_a_message_thread_is_named_not_partial(store, source_adapter):
+    """404 and nothing in the export: a meeting chat nobody wrote in. Named, not a failed or PARTIAL chat."""
+    meeting_chat_404(source_adapter, [])
+    scope = await legacy_scope(store)
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    record = await scope_record(store, scope.snapshot_id)
+    assert record["incomplete_chats"] == [] and record["complete"]
+    assert record["inaccessible_chats"] == [{"chat_id": "meeting", "reason":
+        "Microsoft has no message thread for this chat (404/410 Not Found, e.g. a meeting chat nobody wrote in); "
+        "its Teams export shows no messages to this user"}]

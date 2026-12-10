@@ -471,10 +471,10 @@ async def test_chat_hosted_in_another_tenant_is_listed_not_partial(store, source
     # snapshot's own record is the only place left that names the chat it could not read.
     async with store.factory() as session:
         record = (await session.get(models.Snapshot, third.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
-    assert record["incomplete_chats"] == ["same-tenant-denied"] and record["completed_chats"] == record["planned_chats"] - 1
+    assert [c["chat_id"] for c in record["incomplete_chats"]] == ["same-tenant-denied"] and record["completed_chats"] == record["planned_chats"] - 1
 
 
-@pytest.mark.parametrize("status, reread", [(403, False), (401, True), (429, True), (503, True)])
+@pytest.mark.parametrize("status, reread", [(403, False), (404, False), (410, False), (401, True), (429, True), (503, True)])
 async def test_same_tenant_refused_chat_is_read_once_per_snapshot_run(store, source_adapter, status, reread):
     """Azure rehearsal 2026-12-04: a same-tenant chat Microsoft refuses for good (403 "The chat is no
     longer accessible") was read again in every turn of the same snapshot (one snapshot 5 generations),
@@ -500,7 +500,7 @@ async def test_same_tenant_refused_chat_is_read_once_per_snapshot_run(store, sou
         reads.append(source.message_calls.count("gone"))
         async with store.factory() as session:
             record = (await session.get(models.Snapshot, scope.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
-        assert record["incomplete_chats"] == ["gone"] and not record["complete"]
+        assert [c["chat_id"] for c in record["incomplete_chats"]] == ["gone"] and not record["complete"]
     assert (reads[0] < reads[1] < reads[2]) if reread else (0 < reads[0] == reads[1] == reads[2])
     nxt = await store.new_scope()
     assert (await source_adapter.run(nxt))["outcome"] == "partial"
@@ -1078,3 +1078,25 @@ async def test_failed_run_drops_the_delta_cursor_even_with_promote_on_partial(st
     feed.append(set())
     assert (await source_adapter.run(await store.new_scope()))["outcome"] == "failed"
     assert await delta_cursor(store, first.resource_id) is None
+
+
+async def test_partial_snapshot_summarises_which_chats_are_incomplete_and_why(store, source_adapter):
+    """TM finding 06: the snapshot named incomplete chats by id only, with a generic reason. Each now carries
+    its reason, and extra_data.failure_reason (read by the UI/API) gets a short summary."""
+    scope = await legacy_scope(store)
+    source = source_adapter.source
+    source.chats.append({"id": "broken", "topic": "Broken"})
+    original = source.iter_message_pages
+    async def broken(chat_id):
+        if chat_id == "broken":
+            raise RuntimeError("source chat is unavailable")
+        async for page in original(chat_id):
+            yield page
+    source.iter_message_pages = broken
+    result = await source_adapter.run(scope)
+    assert result["outcome"] == "partial"
+    assert result["failure_reason"] == "1 of 2 chats incomplete: 1 message enumeration incomplete"
+    async with store.factory() as session:
+        record = (await session.get(models.Snapshot, scope.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
+    assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)"}]
+    assert record["incomplete_chat_count"] == 1 and record["failure_reason"] == result["failure_reason"]
