@@ -1813,10 +1813,10 @@ async def _carry_forward_prior_mail_snapshot_items(
         + "   AND src.item_type = 'EMAIL' "
         + whitelist_sql
         + pathless_sql
-        # Tier-1 archive / recoverable tiers are re-listed in full every run
-        # (no delta on those roots), so their rows are always fresh and a
-        # carried copy would resurrect server-side deletions. USER_MAIL rows
-        # carry no source_mailbox key and fall through as 'primary'.
+        # Archive / recoverable tiers (Tier-1, and USER_MAIL's recoverable tier) are
+        # re-listed in full every run (no delta on those roots), so a carried copy
+        # would resurrect server-side deletions. USER_MAIL primary rows carry no
+        # source_mailbox key and fall through as 'primary'.
         + "   AND COALESCE(" + nul_safe_metadata("src") + "->>'source_mailbox', 'primary') = 'primary' "
         + "   AND NOT (COALESCE(src.folder_path, '') = ANY(CAST(:excl_paths AS TEXT[]))) "
         + "   AND NOT (src.external_id = ANY(CAST(:excl_ids AS TEXT[]))) "
@@ -9795,6 +9795,15 @@ class BackupWorker:
                         f"({rate:.1f} msg/s)"
                     )
 
+                    # Recoverable Items (policy backup_exchange_recoverable), once per snapshot: the
+                    # unpartitioned run or partition 0. Its rows are never carried by the primary carry
+                    # below (source_mailbox <> primary), so they are written here, before it.
+                    _mail_recoverable_cands: List[tuple] = []
+                    if _mail_streaming_enabled and (
+                            not _running_as_mail_shard or int((message or {}).get("partitionIndex") or 0) == 0):
+                        _mail_recoverable_cands = await self._usermail_recoverable_tier(
+                            graph_client, resource, snapshot, tenant, user_id, message)
+
                     # Persist per-folder delta tokens so subsequent runs
                     # only pull new messages per folder.
                     # Which folders earned a cursor / fingerprint advance.
@@ -10142,7 +10151,7 @@ class BackupWorker:
                             f"persist: {_mail_persisted_total} msgs, "
                             f"{_mail_persisted_bytes} bytes committed"
                         )
-                        _cands = _mail_attachment_candidates(out)
+                        _cands = _mail_attachment_candidates(out) + _mail_recoverable_cands
                         if _mail_resumed_paths:
                             try:
                                 async with async_session_factory() as _ps:
@@ -30236,6 +30245,116 @@ class BackupWorker:
             result.update(messages=msgs, tombstoned=tomb, delta_token=token, ok=True, count=count)
             return result
 
+    async def _list_secondary_mail(self, graph_client: GraphClient, user_id: str, source: str, root: str,
+                                   items: List[Dict[str, Any]], failed: List[str],
+                                   select: Optional[str] = None) -> int:
+        """Archive / Recoverable Items tier: no delta on those roots, so every folder is listed in full
+        (only the ``select`` fields when given). Messages are tagged with their tier and path and appended
+        to ``items``; a tree or folder that cannot be read is appended to ``failed``. Returns the number
+        of messages listed."""
+        try:
+            tree = await graph_client.get_mail_folder_tree(user_id, well_known_root=root)
+        except Exception as exc:
+            # get_mail_folder_tree already maps 403/404 to {}; anything
+            # reaching here is infrastructure (429 exhaustion, 5xx,
+            # transport). The tier's rows are neither fresh nor carried
+            # (source_mailbox <> primary is excluded) → record the loss.
+            print(f"[{self.worker_id}]   [{source.upper()}] folder tree failed: {type(exc).__name__}: {exc}")
+            failed.append(f"__{source}_tree__")
+            return 0
+        collected = 0
+        for sfid, path in (tree or {}).items():
+            try:
+                folder_msgs = await (graph_client.list_messages_in_folder(user_id, sfid, select=select) if select
+                                     else graph_client.list_messages_in_folder(user_id, sfid))
+            except Exception as exc:
+                print(f"[{self.worker_id}]   [{source.upper()}] folder {sfid[:8]} list failed: {type(exc).__name__}: {exc}")
+                failed.append(f"__{source}_folder__:{sfid}")
+                continue
+            for m in folder_msgs:
+                m["_source_mailbox"] = source
+                m["_source_folder_id"] = sfid
+                m["_full_folder_path"] = path
+            items.extend(folder_msgs)
+            collected += len(folder_msgs)
+        return collected
+
+    async def _read_secondary_messages(self, graph_client: GraphClient, user_id: str,
+                                       stubs: List[Dict[str, Any]], failed: List[str]) -> List[Dict[str, Any]]:
+        """Full messages for id-only listing rows (tier tags kept). A folder with few of them reads each
+        by id; one with many re-lists the folder in full. A message gone since the listing is skipped."""
+        sem = asyncio.Semaphore(8)
+        tags = ("_source_mailbox", "_source_folder_id", "_full_folder_path")
+
+        async def _one(stub):
+            async with sem:
+                try:
+                    m = await graph_client._get(f"{graph_client.GRAPH_URL}/users/{user_id}/messages/{stub['id']}")
+                    return dict(m, id=stub["id"]) if isinstance(m, dict) else None
+                except Exception as exc:
+                    if not (getattr(getattr(exc, "response", None), "status_code", None) == 404
+                            or "404 Not Found" in str(exc)):
+                        failed.append(f"__{stub.get('_source_mailbox')}_message__:{stub['id']}")
+                        print(f"[{self.worker_id}]   [{str(stub.get('_source_mailbox')).upper()}] message "
+                              f"{str(stub['id'])[:8]} read failed: {type(exc).__name__}: {exc}")
+                    return None
+
+        by_folder: Dict[str, List[Dict[str, Any]]] = {}
+        for stub in stubs:
+            by_folder.setdefault(stub.get("_source_folder_id"), []).append(stub)
+        out: List[Dict[str, Any]] = []
+        for fid, group in by_folder.items():
+            # ponytail: fixed cut-over; a first run / bulk change lists the folder (999 per page) instead.
+            if len(group) > 50:
+                want = {str(s["id"]) for s in group}
+                try:
+                    full = [m for m in await graph_client.list_messages_in_folder(user_id, fid)
+                            if str(m.get("id")) in want]
+                except Exception as exc:
+                    print(f"[{self.worker_id}]   folder {str(fid)[:8]} list failed: {type(exc).__name__}: {exc}")
+                    failed.append(f"__{group[0].get('_source_mailbox')}_folder__:{fid}")
+                    continue
+            else:
+                full = [m for m in await asyncio.gather(*[_one(s) for s in group]) if m]
+            stub_of = {str(s["id"]): s for s in group}
+            for m in full:
+                m.update({k: stub_of[str(m["id"])].get(k) for k in tags})
+            out.extend(full)
+        return out
+
+    async def _usermail_recoverable_tier(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
+                                         tenant: Tenant, user_id: str, message: Dict) -> List[tuple]:
+        """USER_MAIL's Recoverable Items, when the policy says backup_exchange_recoverable: read and stored
+        as the Tier-1 mailbox path does (source_mailbox 'recoverable'; unchanged messages copy their prior
+        rows, nothing uploaded, not new). Returns attachment candidates for the messages stored fresh: the
+        Tier-1 attachment reader uses resource.external_id ('<user>:mail' here) as the Graph user id."""
+        policy = await self.get_sla_policy(resource, message)
+        if not (policy and getattr(policy, "backup_exchange_recoverable", False)):
+            return []
+        items: List[Dict[str, Any]] = []
+        failed: List[str] = []
+        # Ids first: the carry compares only id / changeKey / folder, and a recoverable tier is mostly
+        # unchanged run to run (Adele: 9,321 messages, 4 s id-only vs 214 s listed in full).
+        listed = await self._list_secondary_mail(graph_client, user_id, "recoverable", "recoverableitemsroot",
+                                                 items, failed, select="id,changeKey,parentFolderId")
+        items, carried = await _carry_unchanged_secondary_mail(
+            resource_id=str(resource.id), target_snapshot_id=str(snapshot.id),
+            current_job_id=getattr(snapshot, "job_id", None), items=items)
+        items = await self._read_secondary_messages(graph_client, user_id, items, failed)
+        _n, _b, persist_failed = await self._persist_tier1_mail_items(
+            graph_client, resource, snapshot, tenant, items, store_attachments=False, count_carried=False)
+        if failed or persist_failed:
+            await self._stamp_snapshot_degraded(
+                snapshot.id, f"Recoverable Items incomplete: {len(failed)} listing(s) / read(s) failed, "
+                             f"{len(persist_failed)} folder(s) not stored")
+        done = await _mail_attachment_parents_done(snapshot.id, [m.get("id") for m in items]) if items else set()
+        print(f"[{self.worker_id}] [USER_MAIL] recoverable: {listed} listed, {carried} unchanged row(s) copied, "
+              f"{len(items)} stored fresh")
+        return [("EMAIL", m.get("subject") or "(no subject)", m.get("id"), {"raw": m},
+                 m.get("_full_folder_path") or "")
+                for m in items if _mail_needs_attachments(m) and m.get("id") not in done
+                and m.get("_source_folder_id") not in persist_failed]
+
     async def _backup_mailbox_delta(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                                     tenant: Tenant, message: Dict) -> Dict:
         """Tier-1 mailbox backup, incremental: per-folder /messages/delta on the
@@ -30421,31 +30540,7 @@ class BackupWorker:
 
         # Secondary tiers: same full per-folder listings as the legacy walk.
         async def _collect_from_secondary(source: str, root: str) -> int:
-            try:
-                tree = await graph_client.get_mail_folder_tree(user_id, well_known_root=root)
-            except Exception as exc:
-                # get_mail_folder_tree already maps 403/404 to {}; anything
-                # reaching here is infrastructure (429 exhaustion, 5xx,
-                # transport). The tier's rows are neither fresh nor carried
-                # (source_mailbox <> primary is excluded) → record the loss.
-                print(f"[{self.worker_id}]   [{source.upper()}] folder tree failed: {type(exc).__name__}: {exc}")
-                failed.append(f"__{source}_tree__")
-                return 0
-            collected = 0
-            for sfid, path in (tree or {}).items():
-                try:
-                    folder_msgs = await graph_client.list_messages_in_folder(user_id, sfid)
-                except Exception as exc:
-                    print(f"[{self.worker_id}]   [{source.upper()}] folder {sfid[:8]} list failed: {type(exc).__name__}: {exc}")
-                    failed.append(f"__{source}_folder__:{sfid}")
-                    continue
-                for m in folder_msgs:
-                    m["_source_mailbox"] = source
-                    m["_source_folder_id"] = sfid
-                    m["_full_folder_path"] = path
-                items.extend(folder_msgs)
-                collected += len(folder_msgs)
-            return collected
+            return await self._list_secondary_mail(graph_client, user_id, source, root, items, failed)
         if backup_archive:
             n = await _collect_from_secondary("archive", "archive")
             print(f"[{self.worker_id}]   [ARCHIVE] Collected {n} messages")

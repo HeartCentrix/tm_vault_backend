@@ -292,8 +292,10 @@ def test_terminal_write_preserves_a_row_only_degraded_stamp():
 # ── review round 2 (2026-09-04) pins ──────────────────────────────────────
 
 def test_secondary_tier_tree_failure_is_recorded_not_swallowed():
-    body = _method_src("_backup_mailbox_delta")
-    assert 'failed.append(f"__{source}' in body
+    # The listing lives in _list_secondary_mail (shared with USER_MAIL's recoverable tier).
+    assert "self._list_secondary_mail(graph_client, user_id, source, root, items, failed)" in _method_src(
+        "_backup_mailbox_delta")
+    assert 'failed.append(f"__{source}_tree__")' in _method_src("_list_secondary_mail")
 
 
 def test_degraded_reason_names_folders_and_labels_carry_failures():
@@ -332,7 +334,7 @@ def test_legacy_parallel_mailbox_drain_has_no_top_either():
 # ── review round 3 (2026-09-04) pins ──────────────────────────────────────
 
 def test_secondary_tier_messages_are_tagged_and_list_failures_recorded():
-    body = _method_src("_backup_mailbox_delta")
+    body = _method_src("_list_secondary_mail")
     assert 'm["_source_folder_id"] = sfid' in body
     assert 'failed.append(f"__{source}_folder__' in body
 
