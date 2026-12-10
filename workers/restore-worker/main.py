@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import time
 import uuid
 import zipfile
 import io
@@ -1155,12 +1156,31 @@ async def _receipted(receipts, live_ids=None) -> Dict[str, str]:
     return {k: v[1] for k, v in rows.items() if v[0] == "done" and (live_ids is None or v[1] in live_ids)}
 
 
-async def _receipt(receipts, item, target_id) -> None:
-    """Receipt a Planner plan / bucket / task or To Do list this job created (never fails the restore)."""
-    if receipts is None or getattr(item, "id", None) is None or not target_id:
+# A resumed Planner job waits this long for its in-flight create to show in the listing (it lags minutes).
+_PLANNER_INFLIGHT_WAIT_S = 300
+_PLANNER_INFLIGHT_POLL_S = 15
+
+
+async def _inflight(receipts) -> Optional[str]:
+    """Snapshot item id of this job's newest 'pending' receipt: Planner creates one item at a time, so it is
+    the only create a killed worker can have sent without receipting it (older pending ones failed)."""
+    if receipts is None:
+        return None
+    try:
+        rows = await receipts.load()
+    except Exception:
+        return None
+    pending = [(v[2] is not None, v[2], k) for k, v in rows.items() if v[0] == "pending"]
+    return max(pending)[2] if pending else None
+
+
+async def _receipt(receipts, item, target_id, state="done") -> None:
+    """Receipt a Planner plan / bucket / task or To Do list this job created (never fails the restore);
+    state 'pending' (no target id yet) goes in just before the create."""
+    if receipts is None or getattr(item, "id", None) is None or (state == "done" and not target_id):
         return
     try:
-        await receipts.mark(str(item.id), "done", target_id)
+        await receipts.mark(str(item.id), state, target_id)
     except Exception as exc:
         print(f"restore receipt for item {item.id} not written ({type(exc).__name__}: {exc})", flush=True)
 
@@ -6245,6 +6265,19 @@ class RestoreWorker:
                   f"its items are created again", flush=True)
             return []
 
+    async def _landed_late(self, graph_client, path: str, match) -> Optional[str]:
+        """A resumed job's in-flight create (pending receipt, not listed yet): Microsoft's listing lags creation
+        by minutes, so poll it until the item shows up or the wait runs out (then it is created again)."""
+        # ponytail: fixed wait for the one in-flight item; a POST that never reached Microsoft costs one wait.
+        deadline = time.monotonic() + _PLANNER_INFLIGHT_WAIT_S
+        while True:
+            hit = next((r.get("id") for r in await self._resumed_listing(graph_client, path) if match(r)), None)
+            if hit or time.monotonic() >= deadline:
+                print(f"[{self.worker_id}] resumed job: in-flight create {'found as ' + hit if hit else 'not found'} "
+                      f"in {path}", flush=True)
+                return hit
+            await asyncio.sleep(_PLANNER_INFLIGHT_POLL_S)
+
     # ==================== Planner Restore ====================
 
     async def _restore_planner_items(
@@ -6287,9 +6320,11 @@ class RestoreWorker:
         made_plans: Dict[Any, List[str]] = {}
         made_buckets: Dict[str, Dict[Any, List[str]]] = {}
         made_tasks: Dict[str, Dict[Any, List[str]]] = {}
+        inflight = None
         if since is not None:
             plans = await self._resumed_listing(graph_client, f"/groups/{group_id}/planner/plans")
             done = await _receipted(receipts)
+            inflight = await _inflight(receipts)
             receipted = {k: v for k, v in done.items() if v in {p.get("id") for p in plans}}
             made_plans = _ids_by([p for p in plans if p.get("id") not in receipted.values() and _made_since([p], since)],
                                  lambda p: p.get("title"))
@@ -6305,6 +6340,10 @@ class RestoreWorker:
             pid = receipted.get(str(item.id))
             if not pid and made_plans.get(title):
                 pid = made_plans[title].pop(0)
+            if not pid and str(item.id) == inflight:
+                pid = await self._landed_late(graph_client, f"/groups/{group_id}/planner/plans", lambda p: (
+                    p.get("title") == title and p.get("id") not in {*done.values(), *plan_id_map.values()} and _made_since([p], since)))
+                await _receipt(receipts, item, pid)
             if pid:   # the first run's plan
                 plan_id_map[item.external_id] = pid
                 mine = set(done.values())
@@ -6314,6 +6353,7 @@ class RestoreWorker:
                     graph_client, f"/planner/plans/{pid}/tasks") if t.get("id") not in mine], lambda t: t.get("title"))
                 restored += 1
                 continue
+            await _receipt(receipts, item, None, "pending")
             try:
                 created = await graph_client._post(
                     f"{graph_client.GRAPH_URL}/planner/plans",
@@ -6335,6 +6375,10 @@ class RestoreWorker:
                 fail(item, f"{name} (bucket)", "parent plan not restored")
                 continue
             first = done.get(str(item.id)) or (made_buckets.get(new_plan_id, {}).get(name) or [None]).pop(0)
+            if not first and str(item.id) == inflight:
+                first = await self._landed_late(graph_client, f"/planner/plans/{new_plan_id}/buckets", lambda b: (
+                    b.get("name") == name and b.get("id") not in {*done.values(), *bucket_id_map.values()}))
+                await _receipt(receipts, item, first)
             if first:   # the first run made it
                 bucket_id_map[item.external_id] = first
                 restored += 1
@@ -6342,6 +6386,7 @@ class RestoreWorker:
             # ponytail: the backed-up orderHint is refused (400 "invalid format"), so buckets take
             # Microsoft's default order; computing new hints from the old order would keep it.
             payload = {"name": name, "planId": new_plan_id}
+            await _receipt(receipts, item, None, "pending")
             try:
                 created = await graph_client._post(f"{graph_client.GRAPH_URL}/planner/buckets", payload)
                 bucket_id_map[item.external_id] = created.get("id")
@@ -6371,10 +6416,15 @@ class RestoreWorker:
             if raw.get("bucketId") in bucket_id_map:   # else the plan's default (no bucket backed up)
                 payload["bucketId"] = bucket_id_map[raw["bucketId"]]
             first = done.get(str(item.id)) or (made_tasks.get(new_plan_id, {}).get(title) or [None]).pop(0)
+            if not first and str(item.id) == inflight:
+                first = await self._landed_late(graph_client, f"/planner/plans/{new_plan_id}/tasks", lambda t: (
+                    t.get("title") == title and t.get("id") not in {*done.values(), *task_id_map.values()}))
+                await _receipt(receipts, item, first)
             if first:   # the first run made it; its details are set again
                 task_id_map[item.external_id] = first
                 restored += 1
                 continue
+            await _receipt(receipts, item, None, "pending")
             try:
                 created = await graph_client._post(
                     f"{graph_client.GRAPH_URL}/planner/tasks", payload,

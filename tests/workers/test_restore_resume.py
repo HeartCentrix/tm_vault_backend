@@ -912,15 +912,82 @@ def test_resumed_planner_run_skips_receipted_buckets_and_tasks_the_listing_does_
                         "/planner/plans/P-mine/buckets": [], "/planner/plans/P-mine/tasks": []})
     out = _task_run("_restore_planner_items", graph, items, datetime(2026, 12, 9, 10, 0, 0), receipts=rec)
     assert graph.posts == [("/planner/tasks", {"planId": "P-mine", "title": "a", "bucketId": "B-mine"})]
-    assert rec.log == [(str(items[3].id), "done", "new1")]
+    assert [e for e in rec.log if e[1] == "done"] == [(str(items[3].id), "done", "new1")]
     assert out["restored_count"] == 4 and out["failed_count"] == 0
 
 
-def test_planner_restore_receipts_every_plan_bucket_and_task_it_creates():
+class _LaggingGraph(_TaskGraph):
+    """The plan's task listing shows a task only from the ``lag``-th listing on (Microsoft lags minutes)."""
+    def __init__(self, reads, late, lag):
+        super().__init__(reads)
+        self.late, self.lag, self.listed = late, lag, 0
+
+    async def _get(self, url, params=None):
+        out = await super()._get(url, params)
+        if url.endswith("/planner/plans/P-mine/tasks"):
+            self.listed += 1
+            if self.listed >= self.lag:
+                out["value"] = out["value"] + self.late
+        return out
+
+
+def _inflight_run(monkeypatch, lag, wait=5):
+    """tmv-a 2026-12-10: the worker was killed between a task POST and its receipt, and the restarted
+    worker made "task 083" a 2nd time 5 s later (the listing lagged). The task has a 'pending' receipt."""
+    from datetime import datetime
+    main = _worker_module()
+    monkeypatch.setattr(main, "_PLANNER_INFLIGHT_POLL_S", 0, raising=False)
+    monkeypatch.setattr(main, "_PLANNER_INFLIGHT_WAIT_S", wait, raising=False)
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a"}),
+             _row("PLANNER_TASK", "t2", planId="p1", raw={"title": "b"})]
+    rec = _TaskReceipts({str(items[0].id): ("done", "P-mine", None),
+                         str(items[1].id): ("pending", None, datetime(2026, 12, 9, 10, 0, 9))})
+    graph = _LaggingGraph({"/groups/g1/planner/plans": [{"id": "P-mine", "title": "Plan",
+                                                         "createdDateTime": "2026-12-09T10:00:05Z"}],
+                           "/planner/plans/P-mine/tasks": []},
+                          late=[{"id": "T-a", "title": "a"}], lag=lag)
+    out = _task_run("_restore_planner_items", graph, items, datetime(2026, 12, 9, 10, 0, 0), receipts=rec)
+    return graph, rec, items, out
+
+
+def test_resumed_planner_run_waits_for_the_in_flight_task_instead_of_creating_it_again(monkeypatch):
+    graph, rec, items, out = _inflight_run(monkeypatch, lag=3)
+    assert graph.posts == [("/planner/tasks", {"planId": "P-mine", "title": "b"})]
+    assert rec.rows[str(items[1].id)][:2] == ("done", "T-a")
+    assert out["restored_count"] == 3 and out["failed_count"] == 0
+
+
+def test_resumed_planner_run_creates_the_in_flight_task_when_it_never_reached_microsoft(monkeypatch):
+    graph, rec, items, out = _inflight_run(monkeypatch, lag=10 ** 9, wait=0)
+    assert [p["title"] for _, p in graph.posts] == ["a", "b"]
+    assert out["restored_count"] == 3 and out["failed_count"] == 0
+
+
+def test_planner_restore_writes_a_pending_receipt_before_each_create():
     items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
              _row("PLANNER_BUCKET", "b1", planId="p1", raw={"id": "b1", "name": "Doing"}),
              _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a", "bucketId": "b1"})]
     rec = _TaskReceipts()
     _task_run("_restore_planner_items", _TaskGraph({}), items, False, receipts=rec)
-    assert rec.log == [(str(items[0].id), "done", "new1"), (str(items[1].id), "done", "new2"),
-                       (str(items[2].id), "done", "new3")]
+    assert rec.log == [(str(items[0].id), "pending", None), (str(items[0].id), "done", "new1"),
+                       (str(items[1].id), "pending", None), (str(items[1].id), "done", "new2"),
+                       (str(items[2].id), "pending", None), (str(items[2].id), "done", "new3")]
+
+
+def test_in_flight_wait_never_takes_a_task_an_earlier_item_already_matched(monkeypatch):
+    """Two backed-up tasks titled "a": the listed one answers for the first; the in-flight second never reached
+    Microsoft, so it is created, not mapped onto the first one's task."""
+    from datetime import datetime
+    main = _worker_module()
+    monkeypatch.setattr(main, "_PLANNER_INFLIGHT_POLL_S", 0)
+    monkeypatch.setattr(main, "_PLANNER_INFLIGHT_WAIT_S", 0)
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a"}),
+             _row("PLANNER_TASK", "t2", planId="p1", raw={"title": "a"})]
+    rec = _TaskReceipts({str(items[0].id): ("done", "P-mine", None), str(items[2].id): ("pending", None, None)})
+    graph = _TaskGraph({"/groups/g1/planner/plans": [{"id": "P-mine", "title": "Plan",
+                                                      "createdDateTime": "2026-12-09T10:00:05Z"}],
+                        "/planner/plans/P-mine/tasks": [{"id": "T-x", "title": "a"}]})
+    _task_run("_restore_planner_items", graph, items, datetime(2026, 12, 9, 10, 0, 0), receipts=rec)
+    assert graph.posts == [("/planner/tasks", {"planId": "P-mine", "title": "a"})]
