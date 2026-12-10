@@ -120,3 +120,22 @@ async def test_a_response_body_that_stops_arriving_times_out(adapter, monkeypatc
     client.raw = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     with pytest.raises(httpx.ReadTimeout):
         await asyncio.wait_for(client.get("https://graph.microsoft.com/v1.0/users/u/mailFolders/delta"), 5)
+
+
+async def test_a_response_that_never_starts_times_out(adapter, monkeypatch):
+    """tmv-a 2026-12-10: the shared inbox's attachment step waited 15+ minutes for response headers on the
+    shared HTTP/2 connection (httpcore _receive_response); the body deadline alone did not cover it."""
+    import httpx
+    runtime, client, execution, sleeps, sent = adapter
+    monkeypatch.setenv("PROVIDER_RESPONSE_READ_S", "0.05")
+
+    async def handler(request):
+        await asyncio.Event().wait()                 # no headers ever
+    client.raw = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.ReadTimeout):
+        await asyncio.wait_for(client.get("https://graph.microsoft.com/v1.0/users/u/messages/m/attachments"), 5)
+    with pytest.raises(httpx.ReadTimeout):
+        async def opened():
+            async with client.stream("GET", "https://graph.microsoft.com/v1.0/users/u/messages/m/$value"):
+                pass
+        await asyncio.wait_for(opened(), 5)

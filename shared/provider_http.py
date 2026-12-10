@@ -291,7 +291,7 @@ class AdmittedHttpClient:
             async with self.limiter.admit_many(costs):
                 await account_provider_attempt(context)
                 kwargs['follow_redirects'] = False
-                async with self.raw.stream(method, url, **kwargs) as streamed:
+                async with self._deadline(url), self.raw.stream(method, url, **kwargs) as streamed:
                     if streamed.status_code in (429, 500, 502, 503, 504):
                         # Headers establish cooldown even when an error body is
                         # oversized. No response payload is required to defer.
@@ -338,18 +338,23 @@ class AdmittedHttpClient:
                 return response
 
     @staticmethod
-    async def _read_response(response, limit):
-        # A whole-body deadline: on a shared HTTP/2 connection httpx's read timeout is per socket read,
-        # and other streams keep the socket busy, so a response whose body stops arriving never timed
-        # out (tmv-a 2026-12-10: two mailbox turns hung 25+ min in aread). ReadTimeout is retried by
-        # every caller like any other.
+    @asynccontextmanager
+    async def _deadline(request_url):
+        """Deadline for one network exchange (headers, or a buffered body), taken after admission: on the shared HTTP/2 connection httpx's
+        timeouts are per socket read and other streams keep the socket busy, so a response that never
+        starts, or stops arriving, never timed out (tmv-a 2026-12-10: mailbox turns hung 25+ min waiting
+        for headers and for a body). Raises httpx.ReadTimeout, which every caller already retries."""
         seconds = float(os.getenv("PROVIDER_RESPONSE_READ_S", "300"))
         try:
             async with asyncio.timeout(seconds):
-                return await AdmittedHttpClient._read_body(response, limit)
+                yield
         except TimeoutError:
-            raise httpx.ReadTimeout(f"response body not read within {seconds:.0f}s",
-                                    request=response.request) from None
+            raise httpx.ReadTimeout(f"no complete response within {seconds:.0f}s",
+                                    request=httpx.Request("GET", str(request_url))) from None
+
+    @staticmethod
+    async def _read_response(response, limit):
+        return await AdmittedHttpClient._read_body(response, limit)
 
     @staticmethod
     async def _read_body(response, limit):
@@ -382,7 +387,8 @@ class AdmittedHttpClient:
             # Opaque CDN routes retain the verified originating workload/resource.
             async with admitted(self.limiter, original):
                 await account_provider_attempt(original)
-                response = await self.raw.send(request, stream=True, follow_redirects=False, auth=auth)
+                async with self._deadline(request.url):   # after admission: times the network only
+                    response = await self.raw.send(request, stream=True, follow_redirects=False, auth=auth)
                 try:
                     await self._response(response, original, request.method)
                     next_request = response.next_request if follow else None
@@ -415,7 +421,8 @@ class AdmittedHttpClient:
             return await self._batch(method, url, **kwargs)
         started = time.monotonic()
         async with self._stream_hops(method, url, **kwargs) as streamed:
-            response = await self._read_response(streamed, _response_limit.get())
+            async with self._deadline(url):
+                response = await self._read_response(streamed, _response_limit.get())
         response.elapsed = timedelta(seconds=time.monotonic() - started)
         return response
 
