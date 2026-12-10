@@ -169,7 +169,8 @@ def _fixture_db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE resources (id TEXT, tenant_id TEXT, type TEXT, "
-        "status TEXT, display_name TEXT, email TEXT, sla_policy_id TEXT)"
+        "status TEXT, display_name TEXT, email TEXT, sla_policy_id TEXT, "
+        "external_id TEXT, archived_at TEXT)"
     )
     rows = [
         # (type, status, name, sla)
@@ -188,8 +189,8 @@ def _fixture_db() -> sqlite3.Connection:
         ("TEAMS_CHANNEL", "ARCHIVED", "General", "policy-1"),
     ]
     conn.executemany(
-        "INSERT INTO resources VALUES (?,?,?,?,?,?,?)",
-        [(f"r{i}", _TENANT, t, s, n, None, p) for i, (t, s, n, p) in enumerate(rows)],
+        "INSERT INTO resources VALUES (?,?,?,?,?,?,?,?,NULL)",
+        [(f"r{i}", _TENANT, t, s, n, None, p, f"x{i}") for i, (t, s, n, p) in enumerate(rows)],
     )
     conn.commit()
     return conn
@@ -279,8 +280,42 @@ def test_scope_clause_is_bind_free_and_injection_safe():
     assert not re.search(r"(?<!:):[A-Za-z_]", clause), (
         f"scope clause grew a bind parameter: {clause!r}"
     )
-    assert not re.search(r"[^A-Za-z0-9_', ()\n.:]", clause.replace("\n", " "))
+    assert not re.search(r"[^A-Za-z0-9_', ()\n.:=]", clause.replace("\n", " "))
     for name in _rs.PROTECTION_SCOPE_EXCLUDED_TYPES:
         assert re.fullmatch(r"[A-Z0-9_]+", name), (
             f"{name!r} is not an enum-shaped literal — it must not be inlined"
         )
+
+
+# ── a shared / room mailbox's own account is that mailbox, counted once ──────
+
+def _with_mailbox_accounts(conn):
+    """Microsoft gives every shared / room mailbox an Entra account: discovery lists the same
+    mailbox as SHARED_MAILBOX / ROOM_MAILBOX and as ENTRA_USER (same external_id)."""
+    conn.executemany(
+        "INSERT INTO resources VALUES (?,?,?,?,?,?,?,?,?)",
+        [("m1", _TENANT, "SHARED_MAILBOX", "DISCOVERED", "Shared Inbox", None, "policy-1", "acct-1", None),
+         ("m2", _TENANT, "ENTRA_USER", "DISCOVERED", "Shared Inbox", None, "policy-1", "acct-1", None),
+         ("m3", _TENANT, "ROOM_MAILBOX", "DISCOVERED", "Room 1", None, None, "acct-2", None),
+         ("m4", _TENANT, "ENTRA_USER", "DISCOVERED", "Room 1", None, None, "acct-2", None),
+         # a mailbox converted back to a user mailbox: its archived Tier-1 row no longer claims the account
+         ("m5", _TENANT, "SHARED_MAILBOX", "ARCHIVED", "Was Shared", None, None, "acct-3", "2026-12-01"),
+         ("m6", _TENANT, "ENTRA_USER", "DISCOVERED", "Was Shared", None, None, "acct-3", None)],
+    )
+    return conn
+
+
+def test_mailbox_accounts_are_not_counted_as_users():
+    conn = _with_mailbox_accounts(_fixture_db())
+    for include_hidden in (False, True):
+        clause = _sqlite(_rs.protection_scope_clause("r", include_hidden_types=include_hidden))
+        assert _count(conn, clause + " AND r.type = 'ENTRA_USER'") == 4   # 3 people + the converted one
+        assert _count(conn, clause + " AND r.type = 'SHARED_MAILBOX'") == 3
+        assert _count(conn, clause + " AND r.type = 'ROOM_MAILBOX'") == 2
+
+
+def test_protection_status_card_applies_the_same_mailbox_account_rule():
+    from shared.models import MAILBOX_ACCOUNT_SCOPE_SQL
+
+    assert "MAILBOX_ACCOUNT_SCOPE_SQL" in _protection_status_src()
+    assert MAILBOX_ACCOUNT_SCOPE_SQL.format(a="r") in _rs.protection_scope_clause("r")

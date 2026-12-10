@@ -15,7 +15,7 @@ from shared.config import settings
 from shared.database import get_db, init_db, close_db, AsyncSession
 from shared.models import (
     Resource, SlaPolicy, ResourceType, ResourceStatus, Tenant, TenantType,
-    SlaExclusion, ResourceGroup, GroupPolicyAssignment, UI_HIDDEN_TYPES,
+    SlaExclusion, ResourceGroup, GroupPolicyAssignment, UI_HIDDEN_TYPES, MAILBOX_ACCOUNT_SCOPE_SQL,
 )
 from shared.schemas import (
     ResourceResponse, ResourceListResponse, UserResourceResponse,
@@ -171,6 +171,7 @@ def protection_scope_clause(alias: str = "r", include_hidden_types: bool = False
     if PROTECTION_SCOPE_EXCLUDED_TYPES and not include_hidden_types:
         vals = ", ".join(f"'{t}'" for t in sorted(PROTECTION_SCOPE_EXCLUDED_TYPES))
         parts.append(f"AND {alias}.type::text NOT IN ({vals})")
+    parts.append("AND " + MAILBOX_ACCOUNT_SCOPE_SQL.format(a=alias))
     return "\n        ".join(parts)
 
 

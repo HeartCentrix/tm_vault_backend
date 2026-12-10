@@ -54,7 +54,7 @@ from shared.config import settings
 from shared.database import get_db, close_db, AsyncSession, engine, async_session_factory
 from shared.models import (
     Resource, Job, JobType, JobStatus, Snapshot, SnapshotItem, SnapshotStatus,
-    ResourceType, ResourceStatus, Tenant, TenantType, UI_HIDDEN_TYPES,
+    ResourceType, ResourceStatus, Tenant, TenantType, UI_HIDDEN_TYPES, MAILBOX_ACCOUNT_SCOPE_SQL,
 )
 from shared.storage_rollup import exclude_tier2_storage_dupes_clause
 
@@ -682,6 +682,8 @@ async def get_protection_status(
     # either. The Groups & Teams tab shows 11; this query summed 15 before
     # the exclusion. See shared.models.UI_HIDDEN_TYPES for per-type rationale.
     filters.append(Resource.type.notin_(PROTECTION_SCOPE_EXCLUDED_TYPES))
+    # A shared / room mailbox's own account counts once, under Shared mailboxes / Rooms (same rule as /by-type).
+    filters.append(text(MAILBOX_ACCOUNT_SCOPE_SQL.format(a="resources")))
 
     stmt = (
         select(

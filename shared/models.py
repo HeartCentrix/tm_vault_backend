@@ -131,6 +131,16 @@ UI_HIDDEN_TYPES: set[str] = {
     "TEAMS_CHANNEL",
 }
 
+# Microsoft gives every shared / room mailbox an Entra account, so discovery lists the same mailbox
+# as SHARED_MAILBOX / ROOM_MAILBOX and as an ENTRA_USER (same external_id). Protection lists and
+# counts it once, under Shared mailboxes / Rooms (tier2_discovery keeps it from backing up twice).
+# `{a}` = the outer `resources` alias. Bind-free: interpolated into f-string SQL.
+MAILBOX_ACCOUNT_SCOPE_SQL = (
+    "NOT ({a}.type::text = 'ENTRA_USER' AND EXISTS (SELECT 1 FROM resources mbx"
+    " WHERE mbx.tenant_id = {a}.tenant_id AND mbx.external_id = {a}.external_id"
+    " AND mbx.type::text IN ('SHARED_MAILBOX', 'ROOM_MAILBOX') AND mbx.archived_at IS NULL))"
+)
+
 
 class ResourceStatus(str, enum.Enum):
     DISCOVERED = "DISCOVERED"

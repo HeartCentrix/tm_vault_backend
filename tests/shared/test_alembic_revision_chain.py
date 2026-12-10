@@ -91,6 +91,7 @@ EXPECTED_CHAIN = [
     ('0044', '0043'),            # chat rows orphaned in running backups (5b00dad collector)
     ('0045', '0044'),            # discovery staging unique key (fresh-install gap)
     ('0046', '0045'),            # restore item receipts (archive restore resume)
+    ('0047', '0046'),            # shared / room mailbox accounts stop backing their mailbox up twice
 ]
 
 # Substring that must appear in the module docstring of each pending revision,
@@ -134,6 +135,7 @@ PENDING_SUBJECTS = {
     "0044": "Chat rows orphaned in running backups",
     "0045": "Discovery staging unique key",
     "0046": "Restore item receipts",
+    "0047": "Shared / room mailbox accounts stop backing their mailbox up twice",
 }
 
 

@@ -441,9 +441,40 @@ async def ensure_tier2_children(
         if archive_child is not None:
             out.append(archive_child)
 
+    await _defer_to_tier1_mailbox(db, user_resource, out)
+
     if commit:
         await db.commit()
     return out
+
+
+async def _defer_to_tier1_mailbox(db: AsyncSession, user_resource: Resource, children: List[Resource]) -> None:
+    """A shared / room mailbox's own Entra account: its SHARED_MAILBOX / ROOM_MAILBOX row already backs
+    up the mail and calendar, so keep this account's USER_MAIL / USER_CALENDAR out of every backup
+    fan-out (INACCESSIBLE) instead of copying the mailbox twice. Skipped when the account is
+    protected but its mailbox row is not (the account is then the only cover)."""
+    try:
+        rows = (await db.execute(
+            select(Resource.sla_policy_id).where(
+                Resource.tenant_id == user_resource.tenant_id,
+                Resource.external_id == user_resource.external_id,
+                Resource.type.in_((ResourceType.SHARED_MAILBOX, ResourceType.ROOM_MAILBOX)),
+                Resource.archived_at.is_(None),
+            ).limit(1)
+        )).all()
+    except Exception:   # unknown: back up both rather than risk neither
+        return
+    covered = bool(rows) and (rows[0][0] is not None or user_resource.sla_policy_id is None)
+    for child in children:
+        if child.type not in (ResourceType.USER_MAIL, ResourceType.USER_CALENDAR):
+            continue
+        extra = dict(child.extra_data or {})
+        if covered:
+            child.status = ResourceStatus.INACCESSIBLE
+            extra["covered_by_mailbox"] = True
+        elif extra.pop("covered_by_mailbox", None) and not extra.get("license_missing"):
+            child.status = ResourceStatus.DISCOVERED   # the mailbox row went away: back up here again
+        child.extra_data = extra
 
 
 async def _ensure_archive_child(
