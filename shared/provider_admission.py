@@ -16,6 +16,7 @@ import math
 import time
 from uuid import uuid4
 
+from shared import resource_progress
 from shared.provider_read import ProviderReadError
 
 logger = logging.getLogger(__name__)
@@ -395,7 +396,9 @@ class ScopedProviderAdmission:
                     logger.debug('provider_network_granted workload=%s weight=%d wait_s=%.3f polls=%d',
                         workload, weight, time.monotonic()-started, polls)
                     if polls > 1:
-                        logger.info('provider_network_wait workload=%s weight=%d wait_s=%.3f polls=%d',
+                        # Many a second under load: folded into resource_progress admission_waits instead.
+                        resource_progress.admission_wait(time.monotonic()-started)
+                        logger.debug('provider_network_wait workload=%s weight=%d wait_s=%.3f polls=%d',
                             workload, weight, time.monotonic()-started, polls)
                     break
                 delay = float(delay)

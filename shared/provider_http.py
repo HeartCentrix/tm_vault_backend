@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from urllib.parse import unquote, urlsplit
 
+from shared import resource_progress
 from shared.graph_ratelimit import parse_retry_after
 from shared.provider_admission import ProviderDeferred, ProviderRequestContext
 from shared.provider_read import ProviderReadError
@@ -242,6 +243,7 @@ class AdmittedHttpClient:
             raise
 
     async def _response(self, response, context, method):
+        resource_progress.response(response.status_code, response.request.url.path)
         key = (self.owner.client_id, method.upper(), str(response.request.url))
         if response.status_code not in (429, 500, 502, 503, 504):
             await _clear_failing(self.limiter, key)

@@ -9,13 +9,16 @@ import logging
 import os
 import time
 from uuid import uuid4
-from sqlalchemy import exists, func, select
-from shared import provider_work as work
+from sqlalchemy import event, exists, func, select
+from shared import provider_work as work, resource_progress
 from shared.db_retry import run_db_transaction
-from shared.models import ProviderWork, ProviderWorkUnit, Snapshot, SnapshotPartition
+from shared.models import ProviderWork, ProviderWorkUnit, Resource, Snapshot, SnapshotItem, SnapshotPartition
 from shared.provider_admission import ProviderDeferred
 
 logger = logging.getLogger(__name__)
+# ORM-added snapshot_items count toward the current resource's items/bytes (bulk Core inserts report themselves).
+event.listen(SnapshotItem, 'after_insert',
+             lambda _mapper, _connection, row: resource_progress.stored(1, row.content_size or 0))
 _EXECUTION = ContextVar('provider_execution', default=None)
 _UNIT = ContextVar('provider_unit', default=None)
 _ATTEMPT = ContextVar('provider_prepared_attempt', default=None)
@@ -385,8 +388,9 @@ async def wait_held_deferral(deferred):
         raise execution.defer(deferred.error) from deferred.error
     left[0] -= wait
     check_provider_turn()
-    logger.info('provider_held_wait stage=%s wait_s=%.1f budget_left_s=%.0f',
-                getattr(deferred.error, 'stage', None), wait, left[0])
+    resource_progress.throttled(wait)
+    logger.info('provider_held_wait stage=%s wait_s=%.1f budget_left_s=%.0f %s',
+                getattr(deferred.error, 'stage', None), wait, left[0], resource_progress.label())
     await asyncio.sleep(wait)
     check_provider_turn()
 
@@ -587,6 +591,7 @@ class ProviderWorkRunner:
             for index in range(self.concurrency):
                 self._tasks.add(asyncio.create_task(self._worker(), name=f'provider-work-{index}'))
             self._tasks.add(asyncio.create_task(self._settle(), name='provider-settlement'))
+            self._tasks.add(asyncio.create_task(resource_progress.heartbeat(), name='resource-progress'))
 
     async def close(self):
         self._closing = True
@@ -622,8 +627,11 @@ class ProviderWorkRunner:
             if claim is None:
                 return None
             started = time.monotonic()
-            logger.info('provider_turn_started work_id=%s snapshot_id=%s job_id=%s generation=%s local_slot_wait_s=%.3f claim_transaction_s=%.3f',
-                claim.work_id, claim.snapshot_id, claim.job_id, claim.generation, admitted-entered, started-admitted)
+            progress = resource_progress.begin_turn(claim.work_id, snapshot=claim.snapshot_id,
+                partition=claim.partition_id, **await self._describe(claim))
+            who = resource_progress.label(snapshot=False)
+            logger.info('provider_turn_started work_id=%s snapshot_id=%s %s job_id=%s generation=%s local_slot_wait_s=%.3f claim_transaction_s=%.3f',
+                claim.work_id, claim.snapshot_id, who, claim.job_id, claim.generation, admitted-entered, started-admitted)
             execution = ProviderExecution(self.factory, claim)
             token = _EXECUTION.set(execution)
             renewer = asyncio.create_task(self._renew(execution, asyncio.current_task()))
@@ -682,17 +690,32 @@ class ProviderWorkRunner:
             except Exception as error:
                 from shared.provider_observability import workflow_error_details
                 reason, locations = workflow_error_details(error)
-                logger.warning('provider_turn_error work_id=%s snapshot_id=%s job_id=%s generation=%s error_type=%s reason=%s locations=%s',
-                    claim.work_id, claim.snapshot_id, claim.job_id, claim.generation,
+                resource_progress.error(f'{type(error).__name__}: {reason}')
+                logger.warning('provider_turn_error work_id=%s snapshot_id=%s %s job_id=%s generation=%s error_type=%s reason=%s locations=%s',
+                    claim.work_id, claim.snapshot_id, who, claim.job_id, claim.generation,
                     type(error).__name__, reason, locations)
                 raise
             finally:
-                logger.info('provider_turn_ended work_id=%s snapshot_id=%s elapsed_s=%.3f',
-                    claim.work_id, claim.snapshot_id, time.monotonic()-started)
+                logger.info('provider_turn_ended work_id=%s snapshot_id=%s %s elapsed_s=%.3f',
+                    claim.work_id, claim.snapshot_id, who, time.monotonic()-started)
                 await _join_provider_tasks(execution)
                 renewer.cancel()
                 await asyncio.gather(renewer, return_exceptions=True)
                 _EXECUTION.reset(token)
+                resource_progress.end_turn(progress)
+
+    async def _describe(self, claim):
+        """The claimed snapshot's resource type and name for the logs (looked up once per work on this worker)."""
+        if resource_progress.known(claim.work_id):
+            return {}
+        try:
+            async with asyncio.timeout(5), self.factory() as session:
+                row = (await session.execute(select(Resource.type, Resource.display_name)
+                    .join(Snapshot, Snapshot.resource_id == Resource.id)
+                    .where(Snapshot.id == claim.snapshot_id))).first()
+            return {'type': getattr(row[0], 'value', row[0]), 'name': row[1]} if row else {}
+        except Exception:
+            return {}
 
     async def _commit_deferral(self, execution, error, renewer):
         execution.defer(error)
@@ -705,8 +728,8 @@ class ProviderWorkRunner:
         await run_db_transaction(self.factory, lambda session:
             work.suspend_current_work(session, claim, next_eligible_at=error.next_eligible_at,
                 reason=getattr(error, 'stage', 'provider_wait')))
-        logger.info('provider_turn_deferred work_id=%s snapshot_id=%s stage=%s reason=%s scope=%s retry_after_s=%s next_eligible_at=%s',
-            claim.work_id, claim.snapshot_id, getattr(error, 'stage', 'provider_wait'),
+        logger.info('provider_turn_deferred work_id=%s snapshot_id=%s %s stage=%s reason=%s scope=%s retry_after_s=%s next_eligible_at=%s',
+            claim.work_id, claim.snapshot_id, resource_progress.label(snapshot=False), getattr(error, 'stage', 'provider_wait'),
             getattr(error, 'reason', None), getattr(error, 'scope', None),
             error.retry_after, error.next_eligible_at)
         return {'provider_waiting': True, 'provider_work_id': str(claim.work_id)}

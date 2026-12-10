@@ -37,6 +37,7 @@ def _assert_graph_target(url: str) -> None:
     if h not in _ALLOWED_GRAPH_HOSTS and not h.endswith(_ALLOWED_GRAPH_SUFFIXES):
         raise ValueError(f"refusing credentialed request to non-allowlisted host {h}")
 
+from shared import resource_progress
 from shared.provider_read import ProviderReadBudget, ProviderReadError
 from shared.power_bi_client import PowerBIClient
 from shared.graph_ratelimit import (
@@ -948,6 +949,7 @@ class GraphClient:
                     elif "value" not in data and "@odata.nextLink" not in data:
                         return data
 
+                    resource_progress.page(data)
                     observed_count += len(data.get("value", []))
                     if on_page is None:
                         all_items.extend(data.get("value", []))
@@ -1112,6 +1114,7 @@ class GraphClient:
                     print(f"[GraphClient/hardened] {resp.status_code} on "
                           f"{next_url[:80]} — {action.reason} "
                           f"(sleeping {_sleep_s:.1f}s, clamped)")
+                    resource_progress.throttled(_sleep_s)
                     await asyncio.sleep(_sleep_s)
                     if s.GRAPH_POST_THROTTLE_BRAKE_MS > 0:
                         await asyncio.sleep(
@@ -1170,6 +1173,7 @@ class GraphClient:
                 elif "value" not in data and "@odata.nextLink" not in data:
                     return data
 
+                resource_progress.page(data)
                 observed_count += len(data.get("value", []))
                 if on_page is None:
                     all_items.extend(data.get("value", []))
@@ -1217,9 +1221,11 @@ class GraphClient:
         from shared.config import settings as _s
         if _s.GRAPH_HARDENING_ENABLED:
             async for p in self._iter_pages_hardened(url, params, headers=headers):
+                resource_progress.page(p)
                 yield p
             return
         async for p in self._iter_pages_legacy(url, params, headers=headers):
+            resource_progress.page(p)
             yield p
 
     @staticmethod

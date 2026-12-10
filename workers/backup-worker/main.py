@@ -50,6 +50,7 @@ except ImportError:
 
 
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
+from shared import resource_progress  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
 
 # This worker logs via print(); shared.* modules log via logging. Without a
@@ -288,6 +289,7 @@ async def _insert_snapshot_items(
         rows = sorted(rows, key=lambda row: shapes[frozenset(row)])
     from sqlalchemy.dialects.postgresql import insert as _pg_insert
     from sqlalchemy.exc import IntegrityError as _IntegrityError
+    from shared import resource_progress
     total = 0
     # Cap the chunk by BIND PARAMETERS, not just row count. The wire
     # protocol allows at most 32,767 bound params per statement (int16),
@@ -340,6 +342,7 @@ async def _insert_snapshot_items(
                 ) from e
             raise
         total += len(chunk)
+        resource_progress.stored(len(chunk), sum(row.get("content_size") or 0 for row in chunk))
     return total
 
 
@@ -3532,7 +3535,10 @@ def small_attachment_reader(graph_client, user_id: str, per_batch: int, sem: asy
         except (ProviderDeferred, ProviderBudgetExhausted):
             raise
         except Exception as exc:
-            print(f"  [ATT-BATCH] content batch failed ({type(exc).__name__}: {exc}); reading each $value")
+            from shared import resource_progress
+            resource_progress.error(f"attachment batch failed: {type(exc).__name__}")
+            print(f"  [ATT-BATCH] content batch failed ({type(exc).__name__}: {exc}); reading each $value "
+                  f"{resource_progress.label()}")
             res = {}
         for i, (_, _, _, fut) in enumerate(take):
             resp = res.get(str(i))
@@ -4737,7 +4743,9 @@ async def _backup_contacts_for_user(
             try:
                 page_data = await graph_client._get(next_url, params=params)
             except Exception as exc:
-                logger.warning("Contact fetch failed on %s: %s", next_url, exc)
+                from shared import resource_progress
+                resource_progress.error(f"contact fetch failed: {type(exc).__name__}")
+                logger.warning("Contact fetch failed on %s: %s %s", next_url, exc, resource_progress.label())
                 break
             all_rows.extend(page_data.get("value", []) or [])
             next_url = page_data.get("@odata.nextLink")
@@ -4773,9 +4781,11 @@ async def _backup_contacts_for_user(
             try:
                 page_data = await graph_client._get(next_url, params=params)
             except Exception as exc:
+                from shared import resource_progress
+                resource_progress.error(f"contact delta fetch failed: {type(exc).__name__}")
                 logger.warning(
-                    "Contact delta fetch failed on %s: %s",
-                    next_url[:120], exc,
+                    "Contact delta fetch failed on %s: %s %s",
+                    next_url[:120], exc, resource_progress.label(),
                 )
                 # On error we deliberately DO NOT update new_deltas[key]
                 # — the caller will fall back to prior_deltas (or full
@@ -6390,6 +6400,10 @@ class BackupWorker:
                 current = await session.get(Snapshot, snapshot.id)
                 if current.status not in (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL, SnapshotStatus.FAILED, SnapshotStatus.SKIPPED):
                     return False
+                try:
+                    resource_progress.done(current, await session.get(Resource, current.resource_id))
+                except Exception:
+                    pass   # the summary line is best-effort; settlement goes on
                 if job.batch_resource_ids:
                     await self._finalize_bulk_parent_if_complete(session, job.id)
                 else:
@@ -6558,6 +6572,7 @@ class BackupWorker:
                 current = await session.get(Snapshot, snapshot.id)
                 if current.status not in (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL, SnapshotStatus.FAILED, SnapshotStatus.SKIPPED):
                     return False
+                resource_progress.done(current, resource)
                 if job.batch_resource_ids:
                     await self._finalize_bulk_parent_if_complete(session, job.id)
                 else:
@@ -9679,6 +9694,8 @@ class BackupWorker:
 
                         mail_progress["folders_done"] += 1
                         mail_progress["msgs"] += len(local_out)
+                        resource_progress.progress("mail folders", done=mail_progress["folders_done"],
+                                                   total=len(mail_folder_ids))
                         if mail_progress["folders_done"] % 5 == 0:
                             print(
                                 f"[{self.worker_id}] [USER_MAIL] "
@@ -23408,6 +23425,7 @@ class BackupWorker:
                     del updates[:len(pending)]
                 for external_id, _bp, size, _sha, _extra in pending:
                     checkpoint.record_file_done(external_id=external_id, size=size)
+                resource_progress.progress("onedrive files", done=committed_count, total=total_files)
                 print(
                     f"[{self.worker_id}] [USER_ONEDRIVE] "
                     f"{resource.display_name}: "
@@ -26305,6 +26323,8 @@ class BackupWorker:
                             )
 
                         totals["folders_done"] += 1
+                        resource_progress.progress("mail folders", done=totals["folders_done"],
+                                                   total=len(folder_ids))
                         if totals["folders_done"] % 5 == 0:
                             print(
                                 f"[{self.worker_id}] [MAILBOX] "
@@ -30276,6 +30296,7 @@ class BackupWorker:
             res = await self._drain_tier1_folder_delta(
                 graph_client, user_id, f, saved.get(f), on_page=lambda msgs, f=f: _store_page(f, msgs),
                 on_cursor=lambda link, f=f, **kw: _record_page(f, link, **kw), resume=part_read.get(f))
+            resource_progress.progress("mail folders", advance=1, total=len(to_drain))
             # Recorded the moment this folder is stored, so a turn killed while other folders are
             # still being read resumes past it (not after the whole mailbox was read).
             if (isinstance(res, dict) and res.get("ok") and res.get("delta_token") and not res.get("tombstoned")
@@ -31933,6 +31954,7 @@ class BackupWorker:
             except Exception as exc:
                 stats["drive_fail"] += 1
                 stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
+                resource_progress.error(f"sharepoint file failed: {type(exc).__name__}")
                 print(f"[{self.worker_id}]   [SP_FILE FAIL] {item.get('name','?')}: "
                       f"{type(exc).__name__}: {exc}")
                 return
@@ -31964,9 +31986,11 @@ class BackupWorker:
                 if r.get("success"):
                     stats["drive_ok"] += 1
                     stats["drive_bytes"] += r.get("size", 0)
+                    resource_progress.progress("sharepoint files", done=stats["drive_ok"])
                 else:
                     stats["drive_fail"] += 1
                     stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
+                    resource_progress.error(f"sharepoint file failed: {r.get('method', '?')}")
                     print(f"[{self.worker_id}]   [SP_FILE FAIL] "
                           f"{r.get('file_name','?')}: method={r.get('method','?')} "
                           f"reason={r.get('reason','no reason')}")

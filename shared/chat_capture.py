@@ -23,7 +23,7 @@ from sqlalchemy import Text, and_, any_, bindparam, delete, exists, func, or_, s
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
-from shared import chat_catalogue as catalogue
+from shared import chat_catalogue as catalogue, resource_progress
 from shared.chat_catalogue_identity import (
     SOURCE_UNAVAILABLE_FIELD,
     CaptureEvidence, CaptureResult, CapturedChatItem, ChatContentDescriptor,
@@ -194,9 +194,11 @@ class ChatObservationLedger:
              _identifier(getattr(error, "request_id", None))))
         # ChatGraphError messages are fixed adapter strings (no URLs); other exception text is not logged.
         reason = str(error)[:80] if isinstance(error, ChatGraphError) and status is None else None
-        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s",
+        resource_progress.error(f"chat {phase}: {type(error).__name__} status={status}")
+        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s %s",
                        observation, phase, type(error).__name__, status,
-                       _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason)
+                       _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason,
+                       resource_progress.label())
 
     def unavailable(self, observation, item_type, graph_id, parent_graph_id):
         """Microsoft could not serve this listed child's bytes: not a required binary."""
@@ -920,6 +922,7 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                             await pool.submit(capture_binary(kind, child, identifier, marker))
                         await flush(200)
             stats.pages += 1
+            resource_progress.progress("chat messages")
             if advance is not None and page:
                 frozen = frozen or None in created or bool(stats.unresolved)
                 if not frozen and time.monotonic() >= advance_at:
