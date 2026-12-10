@@ -81,5 +81,5 @@ def test_guard_is_inside_the_bounded_rewalk_loop():
                  and n.name == "_drain_pages_persist")
     assert "_accept_mail_page" in ast.unparse(pager)
     rewalk = next(n for n in ast.walk(folder) if isinstance(n, ast.While))
-    assert "_drain_pages_persist(url, params)" in ast.unparse(rewalk)
+    assert "_drain_pages_persist(url, params, record_pages=True)" in ast.unparse(rewalk)
     assert "_drain_subsharded_baseline()" in ast.unparse(rewalk)

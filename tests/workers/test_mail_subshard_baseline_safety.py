@@ -65,7 +65,7 @@ class Graph:
 
 
 async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fail_replay=False, shard=True,
-               earlier=None, small=False):
+               earlier=None, small=False, part_read=None):
     worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
     worker.worker_id = "test"
     checkpoints, writes, deletes, stored = [], [], [], {}
@@ -90,6 +90,11 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
 
     async def record(session, snapshot_id, fid, *, token, rows, fresh):
         recorded.append((fid, token, rows, fresh))
+
+    pages_recorded = []
+
+    async def record_page(session, snapshot_id, fid, *, next_link, rows, fresh):
+        pages_recorded.append((fid, next_link, rows, fresh, sorted(stored)))
 
     class Session:
         async def __aenter__(self):
@@ -127,6 +132,7 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
         "_mail_folders_token_evicted": set(), "mail_tombstoned_ids": set(),
         "_mail_drained_earlier": earlier or {}, "_mail_resumed_paths": [],
         "record_folder_drained": record, "test_recorded": recorded,
+        "_mail_part_read": part_read or {}, "record_folder_page": record_page, "test_pages": pages_recorded,
         "settings": SimpleNamespace(MAIL_INTRA_FOLDER_SUBSHARD_ENABLED=True,
             MAIL_INTRA_FOLDER_MIN_BYTES=128, MAIL_INTRA_FOLDER_INCREMENTAL_JUMP_BYTES=128,
             MAIL_INTRA_FOLDER_TARGET_BYTES=200, MAIL_INTRA_FOLDER_MAX_SUBSHARDS=4),
@@ -315,3 +321,56 @@ def test_copy_protocol_keeps_its_own_checkpoints():
     finally:
         _bw._COPY_CAPTURE_LEAF.reset(token)
     assert env["test_recorded"] == []
+
+
+# ── A pause inside a folder resumes from the next page, not the folder's first ──────────────────
+
+class PagedGraph(Graph):
+    """A small folder's plain delta walk: three pages, nextLink "next-1", "next-2", then the deltaLink."""
+    def __init__(self, refuse=None, status=400):
+        super().__init__()
+        self.refuse, self.status = refuse, status
+
+    async def _iter_pages(self, url, params=None, headers=None):
+        self.calls.append((url, params, headers))
+        if url == self.refuse:
+            import httpx
+            raise httpx.HTTPStatusError("refused", request=httpx.Request("GET", "https://g"),
+                                        response=httpx.Response(self.status))
+        start = int(url.rsplit("-", 1)[1]) if url.startswith("next-") else 0
+        for i in range(start, 3):
+            page = {"value": [_message(f"m{i}")]}
+            page["@odata.nextLink" if i < 2 else "@odata.deltaLink"] = f"next-{i + 1}" if i < 2 else "final"
+            yield page
+
+
+def test_each_next_page_is_recorded_once_every_page_before_it_is_stored():
+    """Shared inbox, tmv-a 2026-12-10: a restart 220k messages into one folder read all 220k again."""
+    _, env, _, _ = asyncio.run(_run(PagedGraph(), small=True))
+    assert env["test_pages"] == [("folder", "next-1", 1, True, ["m0"]), ("folder", "next-2", 2, True, ["m0", "m1"])]
+    assert env["test_recorded"] == [("folder", "final", 3, True)]
+
+
+def test_a_part_read_folder_resumes_at_its_saved_page_and_counts_earlier_rows():
+    graph = PagedGraph()
+    rows, env, _, _ = asyncio.run(_run(graph, small=True,
+                                       part_read={"folder": {"next": "next-2", "rows": 2, "fresh": True}}))
+    assert [c[0] for c in graph.calls] == ["next-2"]
+    assert [r[2] for r in rows] == ["m2"]
+    assert env["test_recorded"] == [("folder", "final", 3, True)]
+    assert env["_mail_resumed_paths"] == ["/Inbox"]      # earlier pages' attachment work is re-queued
+
+
+def test_a_refused_saved_page_reads_the_folder_from_its_start():
+    graph = PagedGraph(refuse="next-2")
+    rows, env, _, _ = asyncio.run(_run(graph, small=True,
+                                       part_read={"folder": {"next": "next-2", "rows": 2, "fresh": True}}))
+    assert [c[0] for c in graph.calls] == ["next-2", f"{graph.GRAPH_URL}/users/user/mailFolders/folder/messages/delta"]
+    assert env["test_recorded"] == [("folder", "final", 3, True)]   # this turn's rows only, not 2 + 3
+
+
+def test_a_throttled_saved_page_fails_the_folder_and_keeps_the_place():
+    graph = PagedGraph(refuse="next-2", status=503)
+    _, env, _, _ = asyncio.run(_run(graph, small=True,
+                                    part_read={"folder": {"next": "next-2", "rows": 2, "fresh": True}}))
+    assert [c[0] for c in graph.calls] == ["next-2"] and env["test_recorded"] == [] and env["test_pages"] == []

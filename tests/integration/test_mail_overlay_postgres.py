@@ -953,6 +953,25 @@ async def test_settled_snapshot_offers_no_resume(db):
     assert await _resume_state(db, sid, {"F1": "Inbox"}) == {}
 
 
+async def test_a_folder_paused_part_way_resumes_from_its_saved_page_while_its_rows_are_stored(db):
+    from shared.mail_turn_resume import folder_pages_earlier, record_folder_page
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid)
+    for m in ("a", "b"):
+        await db.item(sid, m, folder="Inbox")
+    async with db.factory.begin() as session:
+        await record_folder_page(session, sid, "F1", next_link="next-1", rows=1, fresh=True)
+        await record_folder_page(session, sid, "F1", next_link="next-2", rows=2, fresh=True)   # newest wins
+        await record_folder_page(session, sid, "F2", next_link="next-9", rows=5, fresh=False)  # rows gone
+    async with db.factory() as session:
+        got = await folder_pages_earlier(session, sid, {"F1": "Inbox", "F2": "Sent"})
+    assert got == {"F1": {"next": "next-2", "rows": 2, "fresh": True}}
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET status = 'COMPLETED' WHERE id = :s"), {"s": sid})
+    async with db.factory() as session:
+        assert await folder_pages_earlier(session, sid, {"F1": "Inbox"}) == {}
+
+
 async def test_resumed_folders_requeue_messages_still_waiting_for_attachments(db):
     from shared.mail_turn_resume import messages_awaiting_attachments
     rid = await db.resource()

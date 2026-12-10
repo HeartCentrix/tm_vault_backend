@@ -297,3 +297,85 @@ def test_small_file_attachments_are_read_in_batches_large_ones_from_value(monkey
     assert sorted(values) == [f"m{i}-big" for i in range(4)]
     assert sorted(a for b in batches for a in b) == sorted(f"m{i}-s{k}" for i in range(4) for k in (1, 2))
     assert max(map(len, batches)) <= 4 and count == 12
+
+
+# ── A pause inside a folder resumes from the next page, not the folder's first ──────────────────
+
+class _Pages:
+    """A folder's delta walk: page n carries a nextLink "next-n", the last one the deltaLink."""
+    GRAPH_URL = "https://graph.example/v1.0"
+
+    def __init__(self, n=3, tomb_on=None, fail_url=None, fail_status=400):
+        self.n, self.tomb_on, self.fail_url, self.fail_status, self.urls = n, tomb_on, fail_url, fail_status, []
+
+    async def _iter_pages(self, url, params=None, headers=None):
+        self.urls.append((url, params))
+        if url == self.fail_url:
+            import httpx
+            raise httpx.HTTPStatusError(f"{self.fail_status}", request=httpx.Request("GET", "https://g"),
+                                        response=httpx.Response(self.fail_status))
+        start = int(url.rsplit("-", 1)[1]) if url.startswith("next-") else 0
+        for i in range(start, self.n):
+            page = {"value": [_msg(f"m{i}")]}
+            if i == self.tomb_on:
+                page["value"].append({"id": "gone", "@removed": {}})
+            page["@odata.nextLink" if i < self.n - 1 else "@odata.deltaLink"] = (
+                f"next-{i + 1}" if i < self.n - 1 else "cursor")
+            yield page
+
+
+def _drain(graph, saved=None, resume=None):
+    events = []
+
+    async def on_page(msgs):
+        events.append(("page", [m["id"] for m in msgs]))
+
+    async def on_cursor(link, *, fresh, restarted):
+        events.append(("cursor", link, fresh, restarted))
+
+    worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
+    worker.worker_id = "t"
+    res = asyncio.run(worker._drain_tier1_folder_delta(
+        graph, "u", "F", saved, on_page=on_page, on_cursor=on_cursor, resume=resume))
+    return res, events
+
+
+def test_each_next_page_is_reported_once_the_page_before_it_is_stored():
+    """Shared inbox, tmv-a 2026-12-10: a restart 220k messages into one folder read all 220k again."""
+    res, events = _drain(_Pages())
+    assert events == [("page", ["m0"]), ("cursor", "next-1", True, False),
+                      ("page", ["m1"]), ("cursor", "next-2", True, False), ("page", ["m2"])]
+    assert res["ok"] and res["delta_token"] == "cursor"
+
+
+def test_no_place_is_saved_once_the_walk_has_seen_a_deletion():
+    """Deletions are applied at the end of the walk: a resume past one would carry the message forward."""
+    _, events = _drain(_Pages(tomb_on=0))
+    assert [e for e in events if e[0] == "cursor"] == []
+
+
+def test_a_resumed_walk_starts_at_the_saved_next_page():
+    graph = _Pages()
+    res, events = _drain(graph, saved="saved-delta", resume={"next": "next-2", "rows": 2, "fresh": False})
+    assert graph.urls == [("next-2", None)]
+    assert events == [("page", ["m2"])] and res["ok"] and res["delta_token"] == "cursor"
+    assert not res.get("restarted") and not res["evicted"]
+
+
+def test_a_walk_resumed_after_an_eviction_is_still_a_fresh_read():
+    res, events = _drain(_Pages(), saved="saved-delta", resume={"next": "next-1", "rows": 1, "fresh": True})
+    assert res["evicted"] and ("cursor", "next-2", True, False) in events
+
+
+def test_an_expired_next_page_reads_the_folder_from_its_start_again():
+    graph = _Pages(fail_url="next-2")
+    res, events = _drain(graph, resume={"next": "next-2", "rows": 2, "fresh": True})
+    assert [u for u, _ in graph.urls] == ["next-2", f"{graph.GRAPH_URL}/users/u/mailFolders/F/messages/delta"]
+    assert res["ok"] and res["restarted"] and ("cursor", "next-1", True, True) in events
+
+
+def test_a_throttled_or_failing_next_page_keeps_the_saved_place_for_the_next_turn():
+    graph = _Pages(fail_url="next-2", fail_status=503)
+    res, events = _drain(graph, resume={"next": "next-2", "rows": 2, "fresh": True})
+    assert [u for u, _ in graph.urls] == ["next-2"]
+    assert not res["ok"] and not res.get("restarted") and events == []

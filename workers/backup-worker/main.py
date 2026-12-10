@@ -9124,6 +9124,14 @@ class BackupWorker:
                             _mail_resumed_paths.append(folder_tree.get(fid) or "")
                             mail_progress["folders_done"] += 1
                             return []
+                        # An earlier turn stopped inside this folder: read on from the page it had not
+                        # stored (mail_turn_resume.record_folder_page); its stored pages keep their rows.
+                        _part = _mail_part_read.get(fid) if fid else None
+                        _part_restarted = False
+                        if _part:
+                            _mail_resumed_paths.append(folder_tree.get(fid) or "")
+                            if _part.get("fresh"):
+                                mail_existing_tokens.pop(_tok_key, None)
                         # Bare bootstrap (no-cursor) target for this folder,
                         # derived up front so the 410/resyncRequired arm below
                         # can fall back to it without re-deriving anything.
@@ -9157,6 +9165,9 @@ class BackupWorker:
                         else:
                             url = _bootstrap_url
                             params = _bootstrap_params
+                        if _part:
+                            url, params = _part["next"], None
+                        _pages_read = [0]
 
                         local_out: List = []
                         delta_out: Optional[str] = None
@@ -9211,19 +9222,42 @@ class BackupWorker:
                                     # order after all baseline writes have settled.
                                     await _page_task
 
-                        async def _drain_pages_persist(p_url, p_params, *, skip_seen=False, replace_existing=False):
+                        async def _record_mail_page(link: str) -> None:
+                            """Every page up to ``link`` is stored: a turn paused from here on resumes at it."""
+                            if not (fid and _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None):
+                                return
+                            done = await asyncio.gather(*persist_tasks, return_exceptions=True)
+                            if any(isinstance(r, BaseException) for r in done):
+                                return   # a page that did not land is read again: keep the place before it
+                            try:
+                                async with async_session_factory() as _rp:
+                                    await record_folder_page(
+                                        _rp, snapshot.id, fid, next_link=link,
+                                        rows=(0 if _part_restarted else int((_part or {}).get("rows") or 0)) + len(local_out),
+                                        fresh=(not mail_existing_tokens.get(_tok_key)
+                                               or _tok_key in _mail_folders_token_evicted))
+                                    await _rp.commit()
+                            except Exception as _rp_err:
+                                print(f"[{self.worker_id}] [USER_MAIL] folder {fid[:8]} page record failed: {_rp_err}")
+
+                        async def _drain_pages_persist(p_url, p_params, *, skip_seen=False, replace_existing=False,
+                                                       record_pages=False):
                             nonlocal delta_out
                             async with mail_sem:
                                 async for page in graph_client._iter_pages(
                                     p_url, params=p_params,
                                     headers=mail_delta_request_headers(),
                                 ):
+                                    _pages_read[0] += 1
                                     await _accept_mail_page(
                                         page.get("value", []) or [], skip_seen=skip_seen,
                                         replace_existing=replace_existing,
                                     )
                                     if "@odata.deltaLink" in page:
                                         delta_out = page["@odata.deltaLink"]
+                                    elif record_pages and page.get("@odata.nextLink") and not _folder_tombstoned_ids:
+                                        # Deletions apply at the walk's end: no resume past one.
+                                        await _record_mail_page(page["@odata.nextLink"])
 
                         async def _drain_subsharded_baseline():
                             # Anchor BEFORE reading bodies. Replaying this cursor
@@ -9316,7 +9350,7 @@ class BackupWorker:
                             try:
                                 _ss_info = folder_tree_full.get(fid) if fid else None
                                 _ss_cur_bytes = int((_ss_info or {}).get("sizeInBytes") or 0) if isinstance(_ss_info, dict) else 0
-                                _use_subshards = bool(fid) and self._should_intra_folder_subshard(
+                                _use_subshards = not (_part and url == _part["next"]) and bool(fid) and self._should_intra_folder_subshard(
                                     enabled=settings.MAIL_INTRA_FOLDER_SUBSHARD_ENABLED,
                                     size_bytes=_ss_cur_bytes, prev_size_bytes=0,
                                     saved_token=saved,
@@ -9326,10 +9360,22 @@ class BackupWorker:
                                 if _use_subshards:
                                     await _drain_subsharded_baseline()
                                 else:
-                                    await _drain_pages_persist(url, params)
+                                    await _drain_pages_persist(url, params, record_pages=True)
                             except Exception as e:
                                 _folder_walk_ok = False
                                 fid_disp = fid[:8] if fid else "__all__"
+                                _status = getattr(getattr(e, "response", None), "status_code", None)
+                                if (_part and url == _part["next"] and _pages_read[0] == 0 and not _part_restarted
+                                        and (tier1_is_resync_gone(e)
+                                             or (isinstance(_status, int) and 400 <= _status < 500 and _status != 429))):
+                                    # The saved next page is refused (expired skiptoken): read the folder from
+                                    # its start again. A throttle or 5xx fails the folder as before instead,
+                                    # and the next turn tries the saved page again.
+                                    _part_restarted = True
+                                    url, params = (saved, None) if saved else (_bootstrap_url, _bootstrap_params)
+                                    print(f"[{self.worker_id}] [USER_MAIL] folder {fid_disp}: saved next page "
+                                          f"refused ({type(e).__name__}) — reading the folder from its start again")
+                                    continue
                                 # ── 410 Gone / resyncRequired ──
                                 # This is how Graph says "the deltaLink you
                                 # resumed from is dead, re-bootstrap the
@@ -9619,7 +9665,8 @@ class BackupWorker:
                             try:
                                 async with async_session_factory() as _rf:
                                     await record_folder_drained(
-                                        _rf, snapshot.id, fid, token=delta_out, rows=len(local_out),
+                                        _rf, snapshot.id, fid, token=delta_out,
+                                        rows=(0 if _part_restarted else int((_part or {}).get("rows") or 0)) + len(local_out),
                                         fresh=(not mail_existing_tokens.get(_tok_key)
                                                or _tok_key in _mail_folders_token_evicted))
                                     await _rf.commit()
@@ -9654,21 +9701,28 @@ class BackupWorker:
                                 out.extend(r)
 
                     from shared.mail_turn_resume import (
-                        folders_drained_earlier, messages_awaiting_attachments, record_folder_drained,
+                        folder_pages_earlier, folders_drained_earlier, messages_awaiting_attachments,
+                        record_folder_drained, record_folder_page,
                     )
                     _mail_drained_earlier: Dict[str, Dict[str, Any]] = {}
+                    _mail_part_read: Dict[str, Dict[str, Any]] = {}
                     _mail_resumed_paths: List[str] = []
                     if _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None:
                         try:
                             async with async_session_factory() as _rs:
-                                _mail_drained_earlier = await folders_drained_earlier(
-                                    _rs, snapshot.id, {f: folder_tree.get(f) or "" for f in mail_folder_ids if f})
+                                _paths = {f: folder_tree.get(f) or "" for f in mail_folder_ids if f}
+                                _mail_drained_earlier = await folders_drained_earlier(_rs, snapshot.id, _paths)
+                                _mail_part_read = {f: r for f, r in (await folder_pages_earlier(
+                                    _rs, snapshot.id, _paths)).items() if f not in _mail_drained_earlier}
                         except Exception as _rs_err:
                             print(f"[{self.worker_id}] [USER_MAIL] resume state unreadable "
                                   f"(reading every folder): {_rs_err}")
                         if _mail_drained_earlier:
                             print(f"[{self.worker_id}] [USER_MAIL] {user_label_mail}: resuming — "
                                   f"{len(_mail_drained_earlier)} folder(s) already stored by an earlier turn")
+                        if _mail_part_read:
+                            print(f"[{self.worker_id}] [USER_MAIL] {user_label_mail}: resuming "
+                                  f"{len(_mail_part_read)} folder(s) part way")
                     try:
                         await asyncio.wait_for(
                             _drain_mail_parallel(), timeout=mail_timeout_s,
@@ -29996,6 +30050,8 @@ class BackupWorker:
         fid: str,
         saved_token: Optional[str],
         on_page=None,
+        on_cursor=None,
+        resume: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Drain ONE primary-mailbox folder's message delta.
 
@@ -30009,16 +30065,24 @@ class BackupWorker:
         the folder from scratch once (``evicted=True``). Any other failure
         returns ``ok=False`` with no token so the cursor is held back and
         the folder's prior rows are carried forward.
+
+        ``on_cursor(next_link, fresh=, restarted=)`` is awaited once a page is stored (on_page) with
+        the walk's nextLink, while the walk has seen no deletion (they apply at its end). ``resume``
+        (``{next, fresh}``, mail_turn_resume.record_folder_page) starts at that nextLink; if it is
+        refused, the folder is read from its start again (``restarted=True``).
         """
         result: Dict[str, Any] = {
             "messages": [], "tombstoned": set(), "delta_token": None,
-            "ok": False, "evicted": False,
+            # A walk resumed after an eviction is still the fresh read it began as.
+            "ok": False, "evicted": bool(resume and resume.get("fresh") and saved_token),
         }
         bootstrap_url = (
             f"{graph_client.GRAPH_URL}/users/{user_id}"
             f"/mailFolders/{fid}/messages/delta"
         )
-        if saved_token:
+        if resume and resume.get("next"):
+            url, params = resume["next"], None
+        elif saved_token:
             url, params = saved_token, None
         else:
             url, params = bootstrap_url, mail_delta_initial_params(None)
@@ -30029,11 +30093,13 @@ class BackupWorker:
             tomb: Set[str] = set()
             token: Optional[str] = None
             count = 0
+            pages = 0
             try:
                 async for page in graph_client._iter_pages(
                     url, params=params,
                     headers=mail_delta_request_headers(),
                 ):
+                    pages += 1
                     page_msgs: List[Dict[str, Any]] = []
                     for m in page.get("value", []) or []:
                         if is_delta_tombstone(m):
@@ -30049,8 +30115,26 @@ class BackupWorker:
                         msgs.extend(page_msgs)
                     if "@odata.deltaLink" in page:
                         token = page["@odata.deltaLink"]
+                    elif on_cursor is not None and not tomb and page.get("@odata.nextLink"):
+                        await on_cursor(page["@odata.nextLink"], fresh=bool(result["evicted"] or not saved_token),
+                                        restarted=bool(result.get("restarted")))
             except Exception as exc:
-                if saved_token and attempts == 1 and tier1_is_resync_gone(exc):
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                refused = tier1_is_resync_gone(exc) or (isinstance(status, int) and 400 <= status < 500 and status != 429)
+                # Only a link Graph refuses (expired skiptoken) costs the re-read: a throttle or 5xx
+                # fails the folder as before and the next turn tries the saved page again.
+                if url == (resume or {}).get("next") and pages == 0 and refused and not result.get("restarted"):
+                    print(
+                        f"[{self.worker_id}]   [TIER1-MAIL] folder {fid[:8]}: saved next page refused "
+                        f"({type(exc).__name__}) — reading the folder from its start again"
+                    )
+                    result["restarted"] = True
+                    if saved_token and not result["evicted"]:
+                        url, params = saved_token, None
+                    else:
+                        url, params = bootstrap_url, mail_delta_initial_params(None)
+                    continue
+                if saved_token and url == saved_token and not result["evicted"] and tier1_is_resync_gone(exc):
                     print(
                         f"[{self.worker_id}]   [TIER1-MAIL] folder {fid[:8]}: saved "
                         f"deltaLink expired (410 resyncRequired) — evicting and "
@@ -30109,16 +30193,24 @@ class BackupWorker:
         # Folders an earlier, paused turn of THIS snapshot drained and stored in full: reported as
         # that turn did (its cursor), not read again (shared/mail_turn_resume.py).
         from shared.mail_turn_resume import (
-            folders_drained_earlier, messages_awaiting_attachments, record_folder_drained,
+            folder_pages_earlier, folders_drained_earlier, messages_awaiting_attachments,
+            record_folder_drained, record_folder_page,
         )
         earlier: Dict[str, Dict[str, Any]] = {}
+        # Folders an earlier turn stopped inside: read on from the next page it had not stored.
+        part_read: Dict[str, Dict[str, Any]] = {}
         try:
             async with async_session_factory() as _rs:
                 earlier = await folders_drained_earlier(_rs, snapshot.id, primary_tree)
+                part_read = {f: r for f, r in (await folder_pages_earlier(_rs, snapshot.id, primary_tree)).items()
+                             if f not in earlier}
         except Exception as _rs_err:
             print(f"[{self.worker_id}]   [TIER1-MAIL] resume state unreadable (reading every folder): {_rs_err}")
         if earlier:
             print(f"[{self.worker_id}]   [TIER1-MAIL] resuming — {len(earlier)} folder(s) already stored by an earlier turn")
+        if part_read:
+            print(f"[{self.worker_id}]   [TIER1-MAIL] resuming {len(part_read)} folder(s) part way: "
+                  f"{sum(int(r.get('rows') or 0) for r in part_read.values())} message(s) already stored")
         to_drain = [f for f in fids if f not in earlier]
         # Pages are stored while the folders are read: a cancelled job must stop before any write.
         await _raise_if_job_cancelled(getattr(snapshot, "job_id", None))
@@ -30150,9 +30242,26 @@ class BackupWorker:
             fresh_stats["bytes"] += b
             stream_failed.update(failed_fids)
 
+        def _rows_so_far(f: str, restarted: bool) -> int:
+            # A walk read from its start again re-stores what earlier turns stored: count only this turn's.
+            base = 0 if restarted else int((part_read.get(f) or {}).get("rows") or 0)
+            return base + stored_per_folder.get(f, 0)
+
+        async def _record_page(f: str, link: str, *, fresh: bool, restarted: bool) -> None:
+            if f in stream_failed:
+                return   # a page that did not land must be read again: keep the place before it
+            try:
+                async with async_session_factory() as _rp:
+                    await record_folder_page(_rp, snapshot.id, f, next_link=link,
+                                             rows=_rows_so_far(f, restarted), fresh=fresh)
+                    await _rp.commit()
+            except Exception as _rp_err:
+                print(f"[{self.worker_id}]   [TIER1-MAIL] folder {f[:8]} page record failed: {_rp_err}")
+
         async def _drain_store_record(f: str) -> Dict[str, Any]:
             res = await self._drain_tier1_folder_delta(
-                graph_client, user_id, f, saved.get(f), on_page=lambda msgs, f=f: _store_page(f, msgs))
+                graph_client, user_id, f, saved.get(f), on_page=lambda msgs, f=f: _store_page(f, msgs),
+                on_cursor=lambda link, f=f, **kw: _record_page(f, link, **kw), resume=part_read.get(f))
             # Recorded the moment this folder is stored, so a turn killed while other folders are
             # still being read resumes past it (not after the whole mailbox was read).
             if (isinstance(res, dict) and res.get("ok") and res.get("delta_token") and not res.get("tombstoned")
@@ -30160,7 +30269,8 @@ class BackupWorker:
                 try:
                     async with async_session_factory() as _rf:
                         await record_folder_drained(
-                            _rf, snapshot.id, f, token=res["delta_token"], rows=stored_per_folder.get(f, 0),
+                            _rf, snapshot.id, f, token=res["delta_token"],
+                            rows=_rows_so_far(f, bool(res.get("restarted"))),
                             fresh=not saved.get(f) or bool(res.get("evicted")))
                         await _rf.commit()
                 except Exception as _rf_err:
@@ -30273,11 +30383,14 @@ class BackupWorker:
         # Attachment work an earlier turn left for the folders skipped above, and attachments a
         # PARTIAL backup in this mailbox's history never captured.
         attachment_only: List[Dict[str, Any]] = []
-        if earlier:
+        if earlier or part_read:
             try:
                 async with async_session_factory() as _ps:
-                    attachment_only += await messages_awaiting_attachments(
-                        _ps, snapshot.id, [primary_tree.get(f) or "" for f in earlier])
+                    waiting = await messages_awaiting_attachments(
+                        _ps, snapshot.id, [primary_tree.get(f) or "" for f in (*earlier, *part_read)])
+                # A part-read folder's pages stored this turn are already queued (att_candidates).
+                queued = {c.get("id") for c in att_candidates}
+                attachment_only += [m for m in waiting if m.get("id") not in queued]
             except Exception as _ps_err:
                 await self._stamp_snapshot_degraded(
                     snapshot.id, f"attachments of resumed folders not re-queued: {type(_ps_err).__name__}")
