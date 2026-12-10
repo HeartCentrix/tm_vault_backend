@@ -80,6 +80,9 @@ def graph_priority(priority: int) -> Iterator[None]:
 
 # Timeout constants — tuned for Graph API and token endpoint behavior
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=10.0)
+# Every network failure a retry should cover: connect/read/write/pool timeouts, connection and read
+# errors, a dropped stream (tests/shared/test_transient_http_handlers.py).
+_TRANSIENT_HTTP = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 _TOKEN_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
 
 # Module-level cache of GraphClient instances keyed by (app_client_id,
@@ -588,7 +591,7 @@ class GraphClient:
                     expires_in = data.get("expires_in", 3600)
                     self._token_expiry = datetime.utcnow() + timedelta(seconds=expires_in - 300)
                     return self._access_token
-            except (httpx.ReadTimeout, httpx.ConnectTimeout) as e:
+            except _TRANSIENT_HTTP as e:
                 last_exc = e
                 wait = 2 ** attempt
                 print(f"[GraphClient] Token fetch timeout (attempt {attempt}/3), retry in {wait}s: {e}")
@@ -1338,7 +1341,7 @@ class GraphClient:
                     next_url = data.get("@odata.nextLink")
                     params = None  # params only on the first request
 
-            except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.RemoteProtocolError) as e:
+            except _TRANSIENT_HTTP as e:
                 if retry_count < max_retries:
                     retry_count += 1
                     wait = min(5 * retry_count, 30)
@@ -5702,7 +5705,7 @@ class GraphClient:
                                 if chunk:
                                     buf.extend(chunk)
                         return bytes(buf)
-                    except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout) as exc:
+                    except _TRANSIENT_HTTP as exc:
                         # Connection dropped mid-stream. If size is known and
                         # we already received everything, accept what we have
                         # (some CDNs close without proper framing on the last
@@ -5976,8 +5979,7 @@ class GraphClient:
                             except OSError:
                                 pass
                             raise
-                except (httpx.ReadTimeout, httpx.ConnectTimeout,
-                        httpx.RemoteProtocolError) as exc:
+                except _TRANSIENT_HTTP as exc:
                     action = policy.decide_transient_error()
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
@@ -6013,8 +6015,7 @@ class GraphClient:
                     resp = await client.get(
                         url, headers={"Authorization": f"Bearer {token}"},
                     )
-                except (httpx.ReadTimeout, httpx.ConnectTimeout,
-                        httpx.RemoteProtocolError) as exc:
+                except _TRANSIENT_HTTP as exc:
                     action = policy.decide_transient_error()
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
@@ -7047,7 +7048,7 @@ class GraphClient:
                     attempt += 1
                     try:
                         resp = await c.put(upload_url, headers=put_headers, content=chunk)
-                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError):
+                    except _TRANSIENT_HTTP:
                         if attempt >= 3:
                             raise
                         await asyncio.sleep(min(2 ** attempt, 30))
@@ -7169,8 +7170,7 @@ class GraphClient:
                             upload_url, headers=put_headers,
                             content=chunk_bytes,
                         )
-                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ReadTimeout,
-                            httpx.RemoteProtocolError):
+                    except _TRANSIENT_HTTP:
                         if attempt >= 3:
                             raise
                         await asyncio.sleep(min(2 ** attempt, 30))
@@ -7504,8 +7504,7 @@ class GraphClient:
                     attempt += 1
                     try:
                         r = await client.put(upload_url, content=chunk, headers=headers)
-                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ReadTimeout,
-                            httpx.RemoteProtocolError):
+                    except _TRANSIENT_HTTP:
                         if attempt >= 3:
                             raise
                         await asyncio.sleep(min(2 ** attempt, 30))
