@@ -73,19 +73,31 @@ async def test_scope_restart_discards_stale_census_and_cycle_is_gap(store):
 
 
 async def test_same_names_and_changed_identity_do_not_heal_gaps(store):
+    # Same display names never merge folders, a count gap stays a gap, and one item id seen with two
+    # changeKeys is a conflict. The same id and changeKey under two folder facets / mailbox locations
+    # (auto-expanding archive, TM: 215,660 items failed) is one item: stored once, not a conflict.
     ledger = await capture(store)
     root = await ledger.claim_scope()
-    await ledger.page(root, {'value': [{'id': 'a', 'displayName': 'Same', 'childFolderCount': 2}, {'id': 'b', 'displayName': 'Same', 'childFolderCount': 0}]}, BASE)
+    aux = BASE.replace('MBX:Primary', 'MBX:Aux')
+    await ledger.page(root, {'value': [{'id': 'a', 'displayName': 'Same', 'childFolderCount': 2},
+        {'id': 'b', 'displayName': 'Same', 'childFolderCount': 0, 'parentMailboxUrl': aux[:-8]}]}, BASE)
     while (scope := await ledger.claim_scope()):
         if scope['phase'] == 'items':
-            await ledger.page(scope, {'value': [{'id': 'collision', 'changeKey': scope['folder_id']}]}, scope['next_url'])
+            await ledger.page(scope, {'value': [{'id': 'collision', 'changeKey': scope['folder_id']},
+                {'id': 'shared', 'changeKey': 'same'}]}, scope['next_url'])
         else:
             await ledger.page(scope, {'value': []}, scope['next_url'])
     summary = await ledger.summary()
     assert summary['folders_failed'] == 1
-    assert summary['items_enumerated'] == 1
+    assert summary['items_enumerated'] == 2
+    async with store.factory() as db:
+        sightings = (await db.execute(text("SELECT DISTINCT location, folder_id FROM archive_item_work WHERE external_id='shared'"))).all()
+    assert len(sightings) == 2 and len({s[0] for s in sightings}) == 2
     await ledger.classify(None, force_full=False)
-    assert (await ledger.manifest_batch())[0]['state'] == 'failed'
+    states = {r['external_id']: (r['state'], r['gap_kind']) for r in await ledger.manifest_batch()}
+    assert states == {'collision': ('failed', 'identity_conflict'), 'shared': ('export_pending', None)}
+    assert len(await ledger.commit_rows([content_row(store, ledger, iid='shared', ck='same')])) == 1
+    assert (await ledger.summary())['items_failed'] == 1  # only the changed-identity item
 
 
 async def observed_item(ledger, *, iid='i', ck='a', more=()):

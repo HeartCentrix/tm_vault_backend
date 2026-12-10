@@ -11,7 +11,9 @@ Reproduced live 2026-08-18 against jrue's archive (162GB, 1,114,978 items):
     primary base. The same logical folder therefore has one FACET per
     location, and the tree must be unioned by PATH.
   * Items live in exactly one location, so deduping by item id collapses
-    facet overlap.
+    facet overlap. A customer archive (2026-12) still served the same item
+    id and changeKey under several locations/folder facets: one item, kept
+    once; only a changed changeKey is an identity conflict.
   * These endpoints default to 10-per-page and honor ``$top`` (folders
     $top=100 returned 5 top-level folders the default page never
     surfaced; items $top=1000 → 1000/page).

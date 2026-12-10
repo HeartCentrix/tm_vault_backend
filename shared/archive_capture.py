@@ -594,8 +594,10 @@ class ArchiveCapture:
             ids = [r['external_id'] for r in batch]
             async with self.factory.begin() as db:
                 await self.lock(db)
+                # An auto-expanding archive serves one item under several mailbox locations / folder
+                # facets; only a changed changeKey (NULL included) is a different identity.
                 await db.execute(text('''WITH current AS (
-                    SELECT i.external_id, count(DISTINCT jsonb_build_array(i.location,i.folder_id,i.change_key)) AS proofs,
+                    SELECT i.external_id, count(DISTINCT jsonb_build_array(i.change_key)) AS proofs,
                         bool_or(i.gap_kind IS NOT NULL) AS failed
                     FROM archive_item_work i JOIN archive_folder_work f
                       ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
