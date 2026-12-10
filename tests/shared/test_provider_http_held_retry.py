@@ -99,3 +99,24 @@ async def test_a_sharepoint_site_backup_runs_with_its_turn_held(monkeypatch):
     monkeypatch.setattr(worker, "_backup_sharepoint_site", site, raising=False)
     assert await worker.backup_sharepoint(None, None, None, None, {}) == {"item_count": 0}
     assert seen == [True] and runtime._HOLD.get() is None
+
+
+async def test_a_response_body_that_stops_arriving_times_out(adapter, monkeypatch):
+    """tmv-a 2026-12-10: two mailbox turns waited 25+ minutes in aread() on a mailFolders/delta
+    response; on the shared HTTP/2 connection other streams kept the socket busy, so httpx's per-read
+    timeout (600 s) never fired and the turn hung with its lease renewed."""
+    import httpx
+    from shared import provider_http
+    runtime, client, execution, sleeps, sent = adapter
+    monkeypatch.setenv("PROVIDER_RESPONSE_READ_S", "0.05")
+
+    class Stalled(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"value": ['
+            await asyncio.Event().wait()          # the rest never arrives
+
+    async def handler(request):
+        return httpx.Response(200, stream=Stalled())
+    client.raw = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.ReadTimeout):
+        await asyncio.wait_for(client.get("https://graph.microsoft.com/v1.0/users/u/mailFolders/delta"), 5)

@@ -339,6 +339,20 @@ class AdmittedHttpClient:
 
     @staticmethod
     async def _read_response(response, limit):
+        # A whole-body deadline: on a shared HTTP/2 connection httpx's read timeout is per socket read,
+        # and other streams keep the socket busy, so a response whose body stops arriving never timed
+        # out (tmv-a 2026-12-10: two mailbox turns hung 25+ min in aread). ReadTimeout is retried by
+        # every caller like any other.
+        seconds = float(os.getenv("PROVIDER_RESPONSE_READ_S", "300"))
+        try:
+            async with asyncio.timeout(seconds):
+                return await AdmittedHttpClient._read_body(response, limit)
+        except TimeoutError:
+            raise httpx.ReadTimeout(f"response body not read within {seconds:.0f}s",
+                                    request=response.request) from None
+
+    @staticmethod
+    async def _read_body(response, limit):
         if limit is None:
             await response.aread()
             return response
