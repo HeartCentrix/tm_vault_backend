@@ -131,8 +131,10 @@ class MailRestoreEngine:
             kind = getattr(it, "item_type", None)
             extra = getattr(it, "extra_data", None) or {}
             if kind == "EMAIL":
-                tier = extra.get("_source_mailbox") or "primary"
+                tier = extra.get("source_mailbox") or "primary"   # the key backup writes
                 path = (getattr(it, "folder_path", None) or "").strip() or "/"
+                if tier == "recoverable":   # Graph can't create items under recoverableitemsroot: restore visibly
+                    tier, path = "primary", "/Recoverable Items" + ("" if path == "/" else path)
                 plan.messages.setdefault((tier, path), []).append(it)
             elif kind == "EMAIL_ATTACHMENT":
                 parent = extra.get("parent_item_id")
