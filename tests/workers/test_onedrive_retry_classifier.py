@@ -204,3 +204,15 @@ def test_source_moved_is_source_changed_not_stream_drop(stage):
     exception name), hiding that the file itself changed."""
     assert _classify(f"ProviderReadError: provider read {stage}: status=None "
                      "code=unknown attempts=1") == "source_changed"
+
+
+@pytest.mark.parametrize("err", [
+    "RuntimeError: Graph download HTTP 404 for Margin_057.docx: b'{\"error\":{\"code\":\"itemNotFound\"}}'",
+    "RuntimeError: Download failed with HTTP 404 for page2-0150.docx",
+])
+def test_a_download_404_on_a_pre_signed_url_gets_a_fresh_url_first(err):
+    """tmv-a 2026-12-10: two OneDrive files that still exist answered 404 itemNotFound on their pre-signed
+    download URL and were stamped FAILED_PERMANENT at once (a false PARTIAL). One fresh metadata + URL
+    fetch comes first; a file really deleted then fails its metadata read and stays permanent."""
+    assert _bw._onedrive_source_moved(err)
+    assert _bw._classify_onedrive_file_error(err) == "permanent"

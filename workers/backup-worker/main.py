@@ -2625,8 +2625,11 @@ _REFETCH = object()
 
 
 def _onedrive_source_moved(err_text: str) -> bool:
+    # A 404 on the pre-signed download URL of a file that still exists (tmv-a 2026-12-10, itemNotFound)
+    # also gets fresh metadata + URL; a file really gone then fails its metadata read.
     return any(stage in (err_text or "") for stage in (
-        "download_source_length_changed", "download_version_changed", "download_length_exceeded"))
+        "download_source_length_changed", "download_version_changed", "download_length_exceeded",
+        "Graph download HTTP 404 ", "Download failed with HTTP 404 "))
 
 
 class OneDriveFilesPartlyFailed(EnumerationFailed):
