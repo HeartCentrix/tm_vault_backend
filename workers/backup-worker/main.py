@@ -25819,7 +25819,9 @@ class BackupWorker:
                             consecutive_no_progress = 0
 
                     except (httpx.RemoteProtocolError, httpx.ReadError,
-                            httpx.ReadTimeout, httpx.ConnectError, httpx.WriteError) as e:
+                            httpx.ReadTimeout, httpx.ConnectError, httpx.WriteError,
+                            # A slow TCP/TLS setup or a briefly full pool is as transient as a reset.
+                            httpx.ConnectTimeout, httpx.PoolTimeout) as e:
                         # All retryable transport errors — resume on next iteration
                         if bytes_received == progress_before:
                             consecutive_no_progress += 1

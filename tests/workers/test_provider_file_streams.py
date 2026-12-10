@@ -191,3 +191,23 @@ async def test_small_files_stream_together_under_the_default_budget(worker, monk
         len(body), 'c', f'p{i}', Storage(), 'n', {}) for i in range(8)))
     assert all(r['success'] for r in results)
     assert peak == 8
+
+
+@pytest.mark.parametrize('error', [httpx.ConnectTimeout, httpx.PoolTimeout])
+async def test_a_connection_that_times_out_is_tried_again(worker, monkeypatch, tmp_path, error):
+    """tmv-a 2026-12-10: a 932-byte SharePoint file failed its site's backup on one ConnectTimeout; the
+    download retried ConnectError and ReadTimeout but not a connect or pool timeout."""
+    obj, transport = worker
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    calls = []
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise error('synthetic', request=request)
+        return httpx.Response(200, content=b'abc')
+    transport(handler)
+    async def no_sleep(*a): pass
+    monkeypatch.setattr(asyncio, 'sleep', no_sleep)
+    path, digest = await obj._download_to_temp_resumable('https://tenant.sharepoint.com/file', 3, 'name')
+    assert len(calls) == 2 and digest == hashlib.sha256(b'abc').hexdigest()
+    os.unlink(path)

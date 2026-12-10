@@ -7047,7 +7047,7 @@ class GraphClient:
                     attempt += 1
                     try:
                         resp = await c.put(upload_url, headers=put_headers, content=chunk)
-                    except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError):
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError):
                         if attempt >= 3:
                             raise
                         await asyncio.sleep(min(2 ** attempt, 30))
@@ -7169,7 +7169,7 @@ class GraphClient:
                             upload_url, headers=put_headers,
                             content=chunk_bytes,
                         )
-                    except (httpx.ConnectError, httpx.ReadTimeout,
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ReadTimeout,
                             httpx.RemoteProtocolError):
                         if attempt >= 3:
                             raise
@@ -7504,7 +7504,7 @@ class GraphClient:
                     attempt += 1
                     try:
                         r = await client.put(upload_url, content=chunk, headers=headers)
-                    except (httpx.ConnectError, httpx.ReadTimeout,
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ReadTimeout,
                             httpx.RemoteProtocolError):
                         if attempt >= 3:
                             raise
