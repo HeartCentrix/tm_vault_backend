@@ -42,3 +42,15 @@ async def test_no_version_proof_returns_before_any_bytes_are_published():
         with pytest.raises(RangeProofUnavailable):
             async with ordered_ranges(client, 'https://tenant.sharepoint.com/file', 20, segment_size=10, concurrency=2):
                 pytest.fail('must use a fresh full-body download instead')
+
+
+async def test_malware_403_keeps_its_error_code():
+    """A large file SharePoint flagged answers every range with 403 malwareDetected: the code must
+    survive so the drive backup skips the file instead of failing it (tmv-a 2026-12-11)."""
+    body = b'{"error":{"code":"malwareDetected","message":"Malware detected"}}'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(403, content=body))) as client:
+        with pytest.raises(ProviderReadError) as e:
+            async with ordered_ranges(client, 'https://tenant.sharepoint.com/file', 20, segment_size=10, concurrency=2) as stream:
+                _ = [block async for block in stream]
+    assert e.value.status_code == 403 and e.value.code == 'malwareDetected'
+    assert 'status=403' in str(e.value) and 'malwareDetected' in str(e.value)
