@@ -236,3 +236,48 @@ async def test_refetch_waits_for_the_edit_to_reach_item_metadata(store, bw, monk
     env.worker._stream_graph_to_backend = stream
     assert await env.run() == (1, 1024)
     assert fetched_at[0] - failed_at[0] >= 0.2
+
+
+MALWARE_403 = ("Graph download HTTP 403 for eicar.txt: "
+               "b'{\"error\":{\"code\":\"malwareDetected\",\"message\":\"Malware detected\"}}'")
+
+
+@pytest.mark.parametrize("shape", ["raised", "returned"])
+async def test_file_flagged_as_malware_is_skipped_not_failed(store, bw, monkeypatch, shape):
+    """tmv-a 2026-12-11: SharePoint answers 403 malwareDetected to every download of a file it
+    flagged (eicar.txt). Retrying never helps, so the file must not fail the drive (PARTIAL
+    forever, delta cursor held, full re-read every run) or enter the retry queue."""
+    from test_onedrive_resume_postgres import file_item as item
+    env = await setup_worker(store, bw, monkeypatch, [item("file-1"), item("eicar.txt")])
+    env.worker._enqueue_onedrive_retry = AsyncMock()
+
+    async def stream(**kwargs):
+        if kwargs["file_name"] != "eicar.txt":
+            return {"success": True, "content_sha256": "d"}
+        if shape == "raised":
+            raise RuntimeError(MALWARE_403)
+        return {"success": False, "error": f"RuntimeError: {MALWARE_403}"}
+
+    env.worker._stream_graph_to_backend = stream
+    assert await env.run() == (1, 1024)
+    env.worker._enqueue_onedrive_retry.assert_not_awaited()
+    async with store.factory() as session:
+        rows = {r.external_id: r for r in await session.scalars(select(models.SnapshotItem).where(
+            models.SnapshotItem.snapshot_id == env.scope.snapshot_id))}
+    assert rows["file-1"].blob_path and rows["eicar.txt"].blob_path is None
+
+
+async def test_other_403_still_fails_the_file(store, bw, monkeypatch):
+    from test_onedrive_resume_postgres import file_item as item
+    env = await setup_worker(store, bw, monkeypatch, [item("file-1"), item("secret.txt")])
+    env.worker._enqueue_onedrive_retry = AsyncMock()
+
+    async def stream(**kwargs):
+        if kwargs["file_name"] == "secret.txt":
+            raise RuntimeError("Graph download HTTP 403 for secret.txt: b'{\"error\":{\"code\":\"accessDenied\"}}'")
+        return {"success": True, "content_sha256": "d"}
+
+    env.worker._stream_graph_to_backend = stream
+    with pytest.raises(bw.OneDriveFilesPartlyFailed):
+        await env.run()
+    env.worker._enqueue_onedrive_retry.assert_awaited_once()

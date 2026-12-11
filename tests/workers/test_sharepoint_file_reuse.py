@@ -86,3 +86,32 @@ def test_unchanged_library_file_reuses_its_previous_copy(monkeypatch):
 def test_changed_library_file_is_downloaded(monkeypatch):
     r, lookups, created, streamed, versions = _run(monkeypatch, None)
     assert len(streamed) == 1 and created == []
+
+
+def _download(monkeypatch, error):
+    async def get_download_url(drive_id, file_id):
+        return "https://download.invalid/x", 68, ""
+
+    async def download(**kw):
+        raise RuntimeError(error)
+
+    worker = SimpleNamespace(worker_id="t", backup_semaphore=asyncio.Semaphore(1),
+                             _download_to_temp_resumable=download)
+    return asyncio.run(_bw.BackupWorker._stream_file_snapshot(
+        worker, None, None, {"size": 68}, SimpleNamespace(get_download_url=get_download_url),
+        "d1", "f1", "eicar.txt", "c", "p", None, "e"))
+
+
+def test_file_flagged_as_malware_is_skipped_not_failed(monkeypatch):
+    """tmv-a 2026-12-11 "Mark 8 Project Team": SharePoint answers every download of a file it
+    flagged with 403 malwareDetected. Counted as failed, it held the site PARTIAL and the drive's
+    delta cursor forever (full re-read every run). It is a skip, like a non-downloadable file."""
+    r = _download(monkeypatch, "Download failed with HTTP 403 for eicar.txt: "
+                  "b'{\"error\":{\"code\":\"malwareDetected\",\"message\":\"Malware detected\"}}'")
+    assert r["success"] and r["method"] == "skipped_malware"
+    assert "flagged this file as malware" in r["reason"]
+
+
+def test_other_403_still_fails_the_file(monkeypatch):
+    r = _download(monkeypatch, "Download failed with HTTP 403 for a.txt: b'{\"error\":{\"code\":\"accessDenied\"}}'")
+    assert not r["success"] and r["method"] == "failed"

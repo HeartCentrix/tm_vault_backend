@@ -2655,6 +2655,16 @@ def _onedrive_source_moved(err_text: str) -> bool:
         "Graph download HTTP 404 ", "Download failed with HTTP 404 "))
 
 
+MALWARE_SKIP_REASON = "Microsoft flagged this file as malware; SharePoint does not allow it to be downloaded"
+
+
+def _malware_blocked(err_text: str) -> bool:
+    """SharePoint/OneDrive answer every download of a file they flagged with 403 malwareDetected
+    (tmv-a 2026-12-11, eicar.txt): never served, so a skip, not a failure to retry."""
+    from shared.chat_capture_graph import MALWARE_DETECTED
+    return _extract_http_status(err_text or "") == 403 and MALWARE_DETECTED in err_text
+
+
 class OneDriveFilesPartlyFailed(EnumerationFailed):
     """Some files of a drive still failed after their inline re-fetch; the rest are durable.
     A single-shard drive settles PARTIAL (the cursor is only promoted on COMPLETED, and the
@@ -23765,6 +23775,9 @@ class BackupWorker:
                     err_text = f"{type(e).__name__}: {e}"
                     if refetch < _ONEDRIVE_SOURCE_REFETCHES and _onedrive_source_moved(err_text):
                         return _REFETCH
+                    if _malware_blocked(err_text):
+                        print(f"[{self.worker_id}] [USER_ONEDRIVE] skipped {file_name}: {MALWARE_SKIP_REASON}")
+                        return
                     state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] stream-backup failed for {file_name}: {err_text}")
                     await self._enqueue_onedrive_retry(
@@ -23777,6 +23790,9 @@ class BackupWorker:
                     err_msg = str(upload_result.get('error') or "")
                     if refetch < _ONEDRIVE_SOURCE_REFETCHES and _onedrive_source_moved(err_msg):
                         return _REFETCH
+                    if _malware_blocked(err_msg):
+                        print(f"[{self.worker_id}] [USER_ONEDRIVE] skipped {file_name}: {MALWARE_SKIP_REASON}")
+                        return
                     state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] blob upload failed for {file_name}: {err_msg}")
                     await self._enqueue_onedrive_retry(
@@ -24840,6 +24856,10 @@ class BackupWorker:
                     "blob_path": blob_path, "sha256": sha256,
                     "item_id": file_id, "file_name": file_name}
         except Exception as e:
+            if _malware_blocked(str(e)):
+                print(f"[{self.worker_id}] FILE SKIP {file_name}: {MALWARE_SKIP_REASON}")
+                return {"success": True, "size": 0, "method": "skipped_malware",
+                        "item_id": file_id, "file_name": file_name, "reason": MALWARE_SKIP_REASON}
             print(f"[{self.worker_id}] FILE FAIL {file_name} ({file_size_hint} bytes): "
                   f"{type(e).__name__}: {e}")
             return {"success": False, "size": 0, "method": "failed",
