@@ -49,3 +49,31 @@ def test_interleaved_email_and_attachment_rows_insert_in_one_statement_per_shape
     session = Session()
     assert asyncio.run(_bw._insert_snapshot_items(session, rows)) == 10
     assert session.statements == [["m0", "m1", "m2", "m3", "m4"], ["a0", "a1", "a2", "a3", "a4"]]
+
+
+def test_progress_counts_rows_actually_inserted_not_conflicting_retries():
+    # 2026-12-11 Adele's mail: the heartbeat said items=22,698 while 15,686 rows existed; a re-sent
+    # chunk (ON CONFLICT DO NOTHING) was counted again.
+    from shared import resource_progress as rp
+
+    class Returning:
+        def __init__(self):
+            self.seen = set()
+
+        async def execute(self, stmt):
+            rows = [{getattr(k, "key", k): v for k, v in row.items()} for row in stmt._multi_values[0]]
+            fresh = [r for r in rows if r["external_id"] not in self.seen]
+            self.seen |= {r["external_id"] for r in rows}
+            return type("R", (), {"all": lambda _self: [(r.get("content_size"),) for r in fresh]})()
+
+    snap, tenant = uuid4(), uuid4()
+    rows = [{"snapshot_id": snap, "tenant_id": tenant, "external_id": f"a{n}", "item_type": "EMAIL_ATTACHMENT",
+             "name": f"a{n}", "parent_external_id": "m", "content_size": 10} for n in range(4)]
+    session, handle = Returning(), rp.begin_turn("w-insert", snapshot="s", type="USER_MAIL", name="Mail")
+    try:
+        asyncio.run(_bw._insert_snapshot_items(session, rows))
+        asyncio.run(_bw._insert_snapshot_items(session, rows[:3] + [dict(rows[0], external_id="a9")]))
+    finally:
+        rp.end_turn(handle)
+    entry = rp._ENTRIES.pop("w-insert")
+    assert (entry.items, entry.bytes) == (5, 50)

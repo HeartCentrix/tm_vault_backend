@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 import importlib.util
 import os
+import re
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -145,8 +146,17 @@ async def box(monkeypatch):
         uploads.clear()
         degraded.clear()
         graph.calls.clear()
-        cands = await w.BackupWorker._usermail_recoverable_tier(
-            fake, graph, resource, SimpleNamespace(id=sid, job_id=job), SimpleNamespace(id=tenant), "u1", {})
+        from shared import resource_progress as rp
+        handle = rp.begin_turn(f"w-{sid}", snapshot=sid, type="USER_MAIL", name="Mail — Adele Vance")
+        try:
+            cands = await w.BackupWorker._usermail_recoverable_tier(
+                fake, graph, resource, SimpleNamespace(id=sid, job_id=job), SimpleNamespace(id=tenant), "u1", {})
+        finally:
+            rp.end_turn(handle)
+        step = rp._ENTRIES.pop(f"w-{sid}").step
+        async with factory() as session:
+            live = (await session.execute(text("SELECT item_count, new_item_count FROM snapshots WHERE id = :s"),
+                                          {"s": sid})).one()
         async with factory.begin() as session:
             rows = (await session.execute(text(
                 "SELECT external_id, folder_path, blob_path, metadata->>'source_mailbox' AS src "
@@ -156,7 +166,8 @@ async def box(monkeypatch):
             await session.execute(text("UPDATE snapshots SET status = 'COMPLETED', completed_at = :t, "
                                        "item_count = :n, bytes_total = 1 WHERE id = :s"),
                                   {"s": sid, "t": clock[0], "n": len(rows)})
-        return SimpleNamespace(cands=[c[2] for c in cands], uploads=sorted(uploads), new=new,
+        return SimpleNamespace(cands=[c[2] for c in cands], uploads=sorted(uploads), new=new, step=step,
+                               live=tuple(live),
                                degraded=list(degraded), calls=list(graph.calls),
                                rows={r.external_id: (r.folder_path, r.blob_path, r.src) for r in rows})
 
@@ -180,6 +191,8 @@ async def test_recoverable_items_are_backed_up_once_and_copied_forward_while_unc
     assert ("tree", "u1", "recoverableitemsroot") in first.calls
 
     assert first.rows["R1"][1]   # blob written
+    # The logs and the live row say what is running: the step, and the stored rows before the settle.
+    assert first.step == "recoverable items" and first.live == (3, 3)
 
     second = await box.run()   # nothing changed: rows copied, nothing uploaded, nothing new
     assert second.uploads == [] and second.cands == [] and second.new == 0
@@ -191,6 +204,15 @@ async def test_recoverable_items_are_backed_up_once_and_copied_forward_while_unc
     assert set(third.rows) == {"R2", "L1"} and third.uploads == ["R2"] and third.cands == ["R2"]
     assert third.rows["L1"] == first.rows["L1"]
     assert [c for c in third.calls if c[0] in ("get", "list")] == [("get", "u1", "R2")]
+
+
+async def test_recoverable_tier_logs_its_start_and_end_with_the_resource_name(box, capsys):
+    box.graph.folders["RF-del"] = [msg("R1", "1"), msg("R2", "1")]
+    await box.run()
+    out = capsys.readouterr().out
+    assert 'Recoverable Items: reading type=USER_MAIL name="Mail — Adele Vance"' in out
+    assert re.search(r'Recoverable Items done type=USER_MAIL name="Mail — Adele Vance" .*2 listed, '
+                     r'0 unchanged copied, 2 stored fresh, \d+ attachment message\(s\) queued in [\d.]+s', out)
 
 
 async def test_many_changed_messages_in_a_folder_are_read_by_one_full_listing(box):

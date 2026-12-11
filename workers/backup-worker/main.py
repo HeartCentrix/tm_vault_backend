@@ -327,9 +327,9 @@ async def _insert_snapshot_items(
         # every batched insert, landing every bulk-backup with 0 items.
         stmt = _pg_insert(SnapshotItem).values(chunk).on_conflict_do_nothing(
             index_elements=["snapshot_id", "external_id", "item_type"],
-        )
+        ).returning(SnapshotItem.content_size)
         try:
-            await session.execute(stmt)
+            result = await session.execute(stmt)
         except _IntegrityError as e:
             # Detect "parent snapshot row deleted mid-flight" specifically
             # and surface as SnapshotVanishedError so handlers can break
@@ -342,7 +342,12 @@ async def _insert_snapshot_items(
                 ) from e
             raise
         total += len(chunk)
-        resource_progress.stored(len(chunk), sum(row.get("content_size") or 0 for row in chunk))
+        # Rows actually inserted: a re-sent chunk (conflicts) is not progress. Logging never fails a write.
+        try:
+            inserted = result.all()
+            resource_progress.stored(len(inserted), sum(size or 0 for (size,) in inserted))
+        except Exception:
+            resource_progress.stored(len(chunk), sum(row.get("content_size") or 0 for row in chunk))
     return total
 
 
@@ -15409,17 +15414,21 @@ class BackupWorker:
         """
         from shared.provider_admission import ProviderDeferred
         from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferred
+        from shared import resource_progress   # tests exec this method outside the module namespace
         # A chunk at a time: list, download and save it before the next. One turn listed a whole
         # 2.5k-message backlog first (minutes), so a 429 then ended it with nothing saved and the next
         # turn listed it all again (fresh-1 2026-12-07). A pause now loses at most one chunk.
         chunk = mailbox_batch_concurrency(os.getenv("USER_MAIL_ATT_CHUNK"), default=100)
+        resource_progress.progress("mail attachments")
         if len(messages_with_attachments) > chunk:
             kept: List[SnapshotItem] = []
             total = 0
+            resource_progress.progress("mail attachments", done=0, total=len(messages_with_attachments))
             for start in range(0, len(messages_with_attachments), chunk):
                 part, nbytes = await self._usermail_backup_attachments(
                     graph_client, resource, snapshot, tenant, user_id,
                     messages_with_attachments[start:start + chunk])
+                resource_progress.progress(advance=len(messages_with_attachments[start:start + chunk]))
                 total += nbytes
                 # Same rule as a paused turn: a message is done once all its files are; the rest
                 # stay with the caller (gap accounting) and the next turn retries them.
@@ -30353,10 +30362,14 @@ class BackupWorker:
             return []
         items: List[Dict[str, Any]] = []
         failed: List[str] = []
+        started = time.monotonic()
+        resource_progress.progress("recoverable items")
+        print(f"[{self.worker_id}] [USER_MAIL] Recoverable Items: reading {resource_progress.label()}")
         # Ids first: the carry compares only id / changeKey / folder, and a recoverable tier is mostly
         # unchanged run to run (Adele: 9,321 messages, 4 s id-only vs 214 s listed in full).
         listed = await self._list_secondary_mail(graph_client, user_id, "recoverable", "recoverableitemsroot",
                                                  items, failed, select="id,changeKey,parentFolderId")
+        resource_progress.progress(done=0, total=listed)   # messages of the tier settled, of listed
         items, carried = await _carry_unchanged_secondary_mail(
             resource_id=str(resource.id), target_snapshot_id=str(snapshot.id),
             current_job_id=getattr(snapshot, "job_id", None), items=items)
@@ -30367,13 +30380,25 @@ class BackupWorker:
             await self._stamp_snapshot_degraded(
                 snapshot.id, f"Recoverable Items incomplete: {len(failed)} listing(s) / read(s) failed, "
                              f"{len(persist_failed)} folder(s) not stored")
+        resource_progress.progress(done=listed)
+        if _n:
+            # The live row shows rows stored so far (the settle rewrites both): without this a 9.5k-message
+            # tier read as the 16 primary messages until the end.
+            async with async_session_factory() as _s:
+                await _s.execute(text(
+                    "UPDATE snapshots SET item_count = COALESCE(item_count, 0) + :n, "
+                    "new_item_count = COALESCE(new_item_count, 0) + :n WHERE id = :s AND status = 'IN_PROGRESS'"),
+                    {"n": _n, "s": snapshot.id})
+                await _s.commit()
         done = await _mail_attachment_parents_done(snapshot.id, [m.get("id") for m in items]) if items else set()
-        print(f"[{self.worker_id}] [USER_MAIL] recoverable: {listed} listed, {carried} unchanged row(s) copied, "
-              f"{len(items)} stored fresh")
-        return [("EMAIL", m.get("subject") or "(no subject)", m.get("id"), {"raw": m},
-                 m.get("_full_folder_path") or "")
-                for m in items if _mail_needs_attachments(m) and m.get("id") not in done
-                and m.get("_source_folder_id") not in persist_failed]
+        cands = [("EMAIL", m.get("subject") or "(no subject)", m.get("id"), {"raw": m},
+                  m.get("_full_folder_path") or "")
+                 for m in items if _mail_needs_attachments(m) and m.get("id") not in done
+                 and m.get("_source_folder_id") not in persist_failed]
+        print(f"[{self.worker_id}] [USER_MAIL] Recoverable Items done {resource_progress.label()}: {listed} listed, "
+              f"{carried} unchanged copied, {len(items)} stored fresh, {len(cands)} attachment message(s) queued "
+              f"in {time.monotonic() - started:.1f}s")
+        return cands
 
     async def _backup_mailbox_delta(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                                     tenant: Tenant, message: Dict) -> Dict:

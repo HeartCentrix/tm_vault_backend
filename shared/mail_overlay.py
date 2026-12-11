@@ -162,6 +162,7 @@ async def try_mail_overlay(session_scope, **kwargs) -> Optional[dict]:
         print(f"[MAIL-OVERLAY] resource {resource}: full copy into snapshot {target} — {reason}")
     else:
         print(f"[MAIL-OVERLAY] resource {resource}: snapshot {target} overlays base {result['base']} — "
-              f"{result['own']} own rows ({result['carried']} carried), {result['removed']} removed, "
+              f"{result['own']} own primary-mailbox rows ({result['carried']} carried; archive / Recoverable Items "
+              f"rows are counted on their own lines), {result['removed']} removed, "
               f"{result['base_rows']} base rows inherited")
     return result
