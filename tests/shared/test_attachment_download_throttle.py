@@ -128,3 +128,57 @@ async def test_mailbox_requests_per_app_never_exceed_graphs_four(monkeypatch):
     await asyncio.gather(*tasks, return_exceptions=True)
     await http.aclose()
     assert peak == 4
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("header", ["0", "-5", "1e-50", "-Inf"])
+async def test_throttle_cannot_replenish_its_own_wait_budget(monkeypatch, status, header):
+    monkeypatch.setenv("GRAPH_THROTTLE_RETRY_BUDGET_S", "2")
+    calls, waits = [], []
+
+    def handler(request):
+        calls.append(request.url.path)
+        # Even the unfixed client must terminate this offline regression test.
+        if len(calls) > 3:
+            return httpx.Response(200, content=b"past the budget")
+        return httpx.Response(status, headers={"Retry-After": header})
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    g, http = _client(monkeypatch, handler)
+    monkeypatch.setattr("shared.graph_client.asyncio.sleep", sleep)
+    async with http:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            await g.get_message_attachment_content("u", "m", "a")
+    assert failure.value.response.status_code == status
+    assert len(calls) <= 3 and all(delay >= 1 for delay in waits)
+    assert sum(waits) <= 2
+
+
+@pytest.mark.parametrize("budget", ["inf", "NaN", "-Inf"])
+async def test_download_rejects_nonfinite_throttle_budget_before_io(monkeypatch, budget):
+    monkeypatch.setenv("GRAPH_THROTTLE_RETRY_BUDGET_S", budget)
+    g, http = _client(monkeypatch, lambda request: pytest.fail("unexpected request"))
+    async with http:
+        with pytest.raises(ValueError, match="GRAPH_THROTTLE_RETRY_BUDGET_S"):
+            await g.get_event_attachment_content("u", "e", "a")
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_zero_delay_retry_can_still_recover_bytes(monkeypatch, status):
+    monkeypatch.setenv("GRAPH_THROTTLE_RETRY_BUDGET_S", "1")
+    waits = []
+    responses = iter([
+        httpx.Response(status, headers={"Retry-After": "0"}),
+        httpx.Response(200, content=b"full-attachment"),
+    ])
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    g, http = _client(monkeypatch, lambda request: next(responses))
+    monkeypatch.setattr("shared.graph_client.asyncio.sleep", sleep)
+    async with http:
+        assert await g.get_event_attachment_content("u", "e", "a") == b"full-attachment"
+    assert waits == [1]

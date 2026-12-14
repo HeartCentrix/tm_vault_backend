@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import httpx
@@ -185,25 +186,15 @@ def _still_throttled(resp: httpx.Response, stage: str) -> ProviderReadError:
 
 
 def _parse_retry_after(resp: httpx.Response, default: float = 30.0, cap: float = 120.0) -> float:
-    """Parse Retry-After (seconds or HTTP-date) from a 429/503 response.
-
-    Falls back to ``default`` when the header is missing or unparseable.
-    Clamped to ``cap`` so a hostile Retry-After doesn't stall a worker
-    for hours on a single throttle event.
-    """
+    """Bound Graph waits. A zero delay cannot consume a time-only retry budget."""
     raw = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
-    if not raw:
-        return min(default, cap)
     try:
-        return min(float(raw), cap)
+        delay = float(raw) if raw else default
     except ValueError:
-        try:
-            from email.utils import parsedate_to_datetime
-            dt = parsedate_to_datetime(raw)
-            delta = (dt - datetime.utcnow()).total_seconds()
-            return min(max(delta, 1.0), cap)
-        except Exception:
-            return min(default, cap)
+        delay = parse_retry_after(raw)
+    if delay is None or not math.isfinite(delay):
+        delay = default
+    return min(max(delay, 1.0), cap)
 
 
 def _is_resync_gone(e: Exception) -> bool:
@@ -5004,8 +4995,10 @@ class GraphClient:
         other transients get 5 attempts. `mailbox` holds one of the app's
         4 per-mailbox slots for the request only, never during a sleep."""
         from shared.graph_rate_limiter import graph_rate_limiter
-        token = await self._get_token()
         throttle_budget_s = float(os.getenv("GRAPH_THROTTLE_RETRY_BUDGET_S", "600"))
+        if not math.isfinite(throttle_budget_s):
+            raise ValueError("GRAPH_THROTTLE_RETRY_BUDGET_S must be finite")
+        token = await self._get_token()
         throttled_s = 0.0
         backoff_s = 2.0
         auth_retries = 0

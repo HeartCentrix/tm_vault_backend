@@ -240,3 +240,21 @@ def test_hardened_get_throttle_sleep_is_clamped():
     # the UNCLAMPED sleep must not remain on the throttle branch
     throttle = blk[blk.find("(429, 502, 503, 504)"): blk.find("_auth_retry_budget(resp)")]
     assert "await asyncio.sleep(action.sleep_seconds)" not in throttle
+
+
+def test_retry_date_is_measured_from_utc_and_invalid_waits_are_finite(monkeypatch):
+    from shared import graph_client as gc
+    from shared import graph_ratelimit
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(graph_ratelimit, "time", SimpleNamespace(time=lambda: 0))
+
+    def parse(value):
+        return gc._parse_retry_after(httpx.Response(429, headers={"Retry-After": value}))
+
+    assert parse("Thu, 01 Jan 1970 00:00:17 GMT") == 17
+    assert parse("Wed, 31 Dec 1969 23:59:59 GMT") == 1
+    assert parse("1.5") == 1.5
+    assert parse("0") == parse("-1") == 1
+    assert parse("NaN") == parse("Inf") == 30
