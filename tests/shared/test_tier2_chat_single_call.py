@@ -45,6 +45,10 @@ def _graph(monkeypatch, chat_calls: list, fail: str | None = None, total=ALL_IDS
             out["@odata.nextLink"] = f"{url.split('&page=')[0]}&page={page + 1}"
         return out
 
+    async def pages(url):
+        yield await get(url)
+
+    monkeypatch.setattr(graph, "_iter_pages", pages)
     monkeypatch.setattr(graph, "_get", get)
     return graph
 
@@ -129,3 +133,41 @@ async def test_upgrade_overwrites_stale_paged_metadata_and_keeps_other_keys(monk
     assert old.extra_data["chat_count"] is None
     assert old.extra_data["chat_ids"] == ALL_IDS[:50]
     assert old.extra_data["chats_delta_token"] == "keep-me"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hardened", [False, True])
+async def test_discovery_stops_at_wire_page_but_backup_enumerates_all(monkeypatch, hardened):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    import httpx
+    from shared.config import settings
+    from shared.graph_client import GraphClient
+
+    monkeypatch.setattr(settings, "GRAPH_HARDENING_ENABLED", hardened)
+    monkeypatch.setattr(settings, "ARCHIVE_BACKUP_ENABLED", False)
+    graph = GraphClient("app", "secret", "tenant")
+    endpoint = graph.GRAPH_URL + "/users/u1/chats"
+    requests = []
+
+    async def send(request):
+        requests.append(request)
+        if request.url.params.get("page") == "2":
+            return httpx.Response(200, json={"value": [{"id": "second"}]})
+        return httpx.Response(200, json={
+            "value": [{"id": "first"}], "@odata.nextLink": endpoint + "?page=2",
+        })
+
+    @asynccontextmanager
+    async def transport(*a, **k):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+            yield client
+
+    monkeypatch.setattr(graph, "_get_token", AsyncMock(return_value="test"))
+    monkeypatch.setattr(graph, "_http_session", transport)
+    [row] = await graph.discover_user_content("u1", workloads=["chats"], include_archive=False)
+    assert len(requests) == 1
+    assert row["metadata"]["chat_ids"] == ["first"]
+    assert row["metadata"]["chat_count"] is None
+    assert [r["id"] for r in (await graph._get(endpoint))["value"]] == ["first", "second"]
+    assert len(requests) == 3

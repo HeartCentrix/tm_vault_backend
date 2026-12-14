@@ -38,6 +38,10 @@ def _patch_fast_sleep(monkeypatch):
 
 def _run_discover(monkeypatch, fake_get):
     _patch_fast_sleep(monkeypatch)
+    async def pages(self, url):
+        yield await fake_get(self, url)
+
+    monkeypatch.setattr(GraphClient, "_iter_pages", pages)
     monkeypatch.setattr(GraphClient, "_get", fake_get)
     client = _mk_client()
     return asyncio.run(

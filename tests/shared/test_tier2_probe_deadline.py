@@ -34,6 +34,10 @@ def _graph(monkeypatch, hang: str, timeout: float = 0.2):
             return {"id": "d1"}
         return {"value": [{"id": "x", "name": "x"}]}
 
+    async def pages(url):
+        yield await get(url)
+
+    monkeypatch.setattr(graph, "_iter_pages", pages)
     monkeypatch.setattr(graph, "_get", get)
     return graph
 
