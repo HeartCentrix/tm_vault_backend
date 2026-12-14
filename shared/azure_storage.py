@@ -17,7 +17,7 @@ import re
 import time
 import uuid
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from azure.storage.blob import BlobServiceClient
 from azure.storage.blob.aio import BlobServiceClient as AsyncBlobServiceClient
 from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
@@ -954,24 +954,20 @@ class AzureStorageManager:
         return self.shards[0]
 
     def get_shard_for_item(self, item):
-        """Resolve the shard that owns the source data for the given item.
-        Uses item.backend_id when present so RESTORE paths hit the right
-        backend even after a toggle. Falls back to active-backend routing."""
-        try:
-            backend_id = getattr(item, "backend_id", None)
-            if backend_id:
-                from shared.storage.router import router as _router
-                store = _router.get_store_by_id(str(backend_id)).shard_for(
-                    str(item.tenant_id), str(item.resource_id),
-                )
-                return _StoreFacade(store)
-        except Exception:
-            pass
+        """Read a stored row from its recorded backend and resolved resource shard."""
+        backend_id = getattr(item, "backend_id", None)
+        if backend_id and getattr(item, "resource_id", None) is not None:
+            from shared.storage.router import router as _router
+            store = _router.get_store_by_id(str(backend_id)).shard_for(
+                str(item.tenant_id), str(item.resource_id),
+            )
+            return _StoreFacade(store)
+        # Legacy objects without complete storage coordinates.
         try:
             return self.get_shard_for_resource(str(item.resource_id), str(item.tenant_id))
         except Exception:
             return self.get_default_shard()
-    
+
     def get_container_name(self, tenant_id: str, resource_type: str) -> str:
         """
         Generate container name following Azure naming conventions.
@@ -2121,3 +2117,33 @@ async def upload_blob_with_dedup_from_file(tenant_id, content_hash, container_na
         return existing
     return await upload_blob_with_retry_from_file(container_name, blob_path, file_path,
         shard, file_size=file_size, max_retries=max_retries, metadata=metadata)
+
+
+_SNAPSHOT_RESOURCE: Dict[Tuple[str, str], Any] = {}
+
+
+async def with_item_resource(item, *, factory=None):
+    """Resolve the original shard before reading a stored item, including retained rows."""
+    from shared.models import Resource, Snapshot, SnapshotItem
+    if not isinstance(item, SnapshotItem) or getattr(item, "resource_id", None) is not None:
+        return item
+    origin = (item.extra_data or {}).get("source_resource_id")
+    if origin:
+        item.resource_id = origin
+        return item
+    key = str(item.tenant_id), str(item.snapshot_id)
+    resource_id = _SNAPSHOT_RESOURCE.get(key)
+    if resource_id is None:
+        from sqlalchemy import select
+        from shared import database
+        async with (factory or database.async_session_factory)() as session:
+            resource_id = await session.scalar(select(Snapshot.resource_id).join(
+                Resource, Resource.id == Snapshot.resource_id).where(
+                Snapshot.id == item.snapshot_id, Resource.tenant_id == item.tenant_id))
+        if resource_id is None:
+            raise ValueError("source resource for shard routing is missing")
+        if len(_SNAPSHOT_RESOURCE) >= 100_000:
+            _SNAPSHOT_RESOURCE.clear()
+        _SNAPSHOT_RESOURCE[key] = resource_id
+    item.resource_id = resource_id
+    return item

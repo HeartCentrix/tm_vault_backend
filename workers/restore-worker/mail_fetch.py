@@ -314,9 +314,9 @@ async def _file_attachment_ref(att, ed: dict, source_container: ContainerCandida
         if ed.get("inline_b64"):
             raw = _b64.b64decode(ed["inline_b64"])
         elif getattr(att, "blob_path", None):
-            from shared.azure_storage import azure_storage_manager
+            from shared.azure_storage import azure_storage_manager, with_item_resource
             raw, _hit = await _download_first_hit(
-                azure_storage_manager.get_shard_for_item(att),
+                azure_storage_manager.get_shard_for_item(await with_item_resource(att)),
                 _normalize_containers(source_container, _row_containers(att)),
                 att.blob_path,
             )

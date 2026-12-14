@@ -105,9 +105,9 @@ class MailPstWriter(PstWriterBase):
             raw = None
             inline_b64 = ed.get("inline_b64")
             if blob_path:
-                from shared.azure_storage import azure_storage_manager
+                from shared.azure_storage import azure_storage_manager, with_item_resource
                 from mail_fetch import _normalize_containers, _download_first_hit
-                att_shard = azure_storage_manager.get_shard_for_item(att)
+                att_shard = azure_storage_manager.get_shard_for_item(await with_item_resource(att))
                 item_extra = list(
                     getattr(att, "_source_container_candidates", None) or ()
                 )
@@ -292,9 +292,9 @@ class MailPstWriter(PstWriterBase):
         # SnapshotItem.backend_id column is the source of truth.
         # azure_storage_manager.get_shard_for_item resolves to the
         # correct backend's shard via shared.storage.router.
-        from shared.azure_storage import azure_storage_manager
+        from shared.azure_storage import azure_storage_manager, with_item_resource
         from mail_fetch import _normalize_containers, _download_first_hit
-        att_shard = azure_storage_manager.get_shard_for_item(att)
+        att_shard = azure_storage_manager.get_shard_for_item(await with_item_resource(att))
         # Build candidate list: orchestrator's source_container
         # (which may itself be a sequence) + any per-item override
         # the dedup-relocation pass stamped on the row. Walking the
