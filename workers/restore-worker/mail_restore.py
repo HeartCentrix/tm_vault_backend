@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from shared.azure_storage import azure_storage_manager, with_item_resource
-from shared.mail_raw import MailRawUnavailable, email_blob_reader, load_mail_raw, raw_in_blob
+from shared.mail_raw import attachment_parent, MailRawUnavailable, email_blob_reader, load_mail_raw, raw_in_blob
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
@@ -137,7 +137,7 @@ class MailRestoreEngine:
                     tier, path = "primary", "/Recoverable Items" + ("" if path == "/" else path)
                 plan.messages.setdefault((tier, path), []).append(it)
             elif kind == "EMAIL_ATTACHMENT":
-                parent = extra.get("parent_item_id")
+                parent = attachment_parent(it)
                 if not parent:
                     # Orphaned attachment — nothing to hang it off. The
                     # caller may report these as skipped; we just don't
@@ -660,7 +660,8 @@ class MailRestoreEngine:
                 # into this branch for itemAttachment / referenceAttachment
                 # kinds even if `resolved` is true, because those have
                 # their own handlers below.
-                is_file = "fileattachment" in kind or (not kind and att.blob_path and ed.get("resolved"))
+                is_file = "fileattachment" in kind or (not kind and (
+                    ed.get("inline_b64") is not None or (att.blob_path and ed.get("resolved"))))
                 if is_file:
                     content_bytes = await self._read_attachment_blob(att)
                     if content_bytes is None:
@@ -697,12 +698,10 @@ class MailRestoreEngine:
                         ))
                 elif "itemattachment" in kind:
                     raw_bytes = await self._read_attachment_blob(att)
-                    inner = {}
-                    if raw_bytes:
-                        try:
-                            inner = json.loads(raw_bytes.decode("utf-8"))
-                        except Exception:
-                            inner = {}
+                    inner = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else None
+                    if not isinstance(inner, dict) or not inner:
+                        failed += 1
+                        continue
                     await self._throttled(lambda: self.graph.post_small_attachment(
                         self.graph_user_id,
                         new_message_id,
@@ -737,29 +736,8 @@ class MailRestoreEngine:
         return failed
 
     async def _read_attachment_blob(self, att: SnapshotItem) -> Optional[bytes]:
-        """Read an EMAIL_ATTACHMENT's blob bytes. Returns None on failure.
-
-        Uses the shard routing from azure_storage_manager (same pattern as
-        _download_blob_content in the file restore worker). Mail attachment
-        blobs are written to the "email" container, but legacy MAILBOX bulk
-        backups shipped them under "mailbox" and group mailboxes under
-        "group-mailbox" — the same candidate walk the PST exporter does
-        (main.py export_as_pst). Trying only "email" silently restored
-        those messages attachment-less."""
-        if not getattr(att, "blob_path", None):
-            return None
-        tenant_id = str(self.target.tenant_id)
-        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(att))   # the row's backend, as export reads it
-        for workload in ("email", "mailbox", "group-mailbox"):
-            container = azure_storage_manager.get_container_name(tenant_id, workload)
-            try:
-                data = await shard.download_blob(container, att.blob_path)
-            except Exception as e:
-                print(f"[{self.worker_id}] [MAIL-RESTORE] blob read failed {container}/{att.blob_path}: {type(e).__name__}: {e}")
-                continue
-            if data is not None:
-                return data
-        return None
+        from mail_fetch import mailbox_attachment_bytes
+        return await mailbox_attachment_bytes(att, self.target.tenant_id)
 
     @staticmethod
     async def _throttled(call, resend_5xx: bool = False):

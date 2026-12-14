@@ -40,7 +40,7 @@ from shared.models import (
 )
 from shared.message_bus import message_bus
 from shared.config import settings
-from shared.mail_raw import email_blob_reader, load_mail_raw, raw_in_blob
+from shared.mail_raw import attachment_parent, email_blob_reader, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
@@ -2235,19 +2235,25 @@ class RestoreWorker:
         """Captured attachment rows carry no folder path, so a folder- or message-scoped selection
         holds the messages without them; add each picked message's attachments the way the export
         pre-fetch finds them (fresh-1 2026-12-06: a folder restore created 11 messages bare)."""
-        held = {(getattr(i, "extra_data", None) or {}).get("parent_item_id")
-                for i in mail_items if i.item_type == "EMAIL_ATTACHMENT"}
-        missing = {i.external_id for i in mail_items if i.item_type == "EMAIL"} - held
-        if not missing:
+        mail_items = [i for i in mail_items
+                      if i.item_type != "EMAIL_ATTACHMENT" or not getattr(i, "is_deleted", False)]
+        picked = {i.external_id for i in mail_items if i.item_type == "EMAIL"}
+        if not picked:
             return mail_items
-        found: List[SnapshotItem] = []
+        # One selected child does not prove that its siblings were selected.
+        held = {i.external_id for i in mail_items if i.item_type == "EMAIL_ATTACHMENT"}
         async for batch in self.stream_snapshot_items_by_group(
             async_session_factory,
             snapshot_ids=sorted({str(i.snapshot_id) for i in mail_items if i.item_type == "EMAIL"}),
             item_ids=[], item_types={"EMAIL_ATTACHMENT"},
         ):
-            found += [a for a in batch if (getattr(a, "extra_data", None) or {}).get("parent_item_id") in missing]
-        return list(mail_items) + found
+            for row in batch:
+                if getattr(row, "is_deleted", False):
+                    continue
+                if row.external_id not in held and attachment_parent(row, selected=picked) is not None:
+                    held.add(row.external_id)
+                    mail_items.append(row)
+        return mail_items
 
     async def restore_in_place(
         self,
@@ -4348,52 +4354,41 @@ class RestoreWorker:
             lambda: azure_storage_manager.get_shard_for_item(item), _body_tenant))
         user_id = _mail_graph_user_id(resource)   # USER_MAIL rows carry a ':mail' suffix
 
-        # Pull the EMAIL_ATTACHMENT children for this message so we can
-        # inline their bytes into the MIME. Match on parent_item_id.
-        att_items: List[SnapshotItem] = []
+        from mail_fetch import mailbox_attachment_bytes
+        from sqlalchemy import func, or_
+
+        # Restrict the query before materializing rows. A legacy restore used to fetch
+        # the entire mailbox's attachment inventory separately for every message.
+        att_items = []
         if session is not None:
             from shared.snapshot_reuse import items_scope
             att_stmt = select(SnapshotItem).where(
-                await items_scope(session, item.snapshot_id),   # an overlay's message keeps its base attachments
+                await items_scope(session, item.snapshot_id),
                 SnapshotItem.item_type == "EMAIL_ATTACHMENT",
+                SnapshotItem.tenant_id == item.tenant_id,
+                SnapshotItem.is_deleted.is_not(True),
+                or_(SnapshotItem.parent_external_id == item.external_id,
+                    SnapshotItem.extra_data["parent_item_id"].as_string() == item.external_id,
+                    func.split_part(SnapshotItem.external_id, "::", 1) == item.external_id),
             )
             rows = (await session.execute(att_stmt)).scalars().all()
-            att_items = [
-                r for r in rows
-                if (r.extra_data or {}).get("parent_item_id") == item.external_id
-            ]
+            att_items = [r for r in rows if attachment_parent(r) == item.external_id]
 
-        attachments_with_bytes: List[tuple] = []
-        att_failed = 0   # unreadable or refused attachments; returned so callers count the message failed too
+        attachments_with_bytes = []
+        att_failed = 0
         for att in att_items:
-            # Inline path: small attachments (signatures, logos,
-            # thumbnails) live in extra_data.inline_b64 instead of
-            # Azure blob. Check that first since it avoids the network
-            # round-trip and works even if the storage backend is
-            # offline. blob_path stays None for inline rows.
             ed = att.extra_data or {}
-            inline_b64 = ed.get("inline_b64")
-            if inline_b64:
-                try:
-                    import base64 as _b64
-                    blob_bytes = _b64.b64decode(inline_b64)
-                    attachments_with_bytes.append((att, blob_bytes))
-                except Exception as e:
-                    print(f"[{self.worker_id}] inline_b64 decode failed for {att.external_id}: {type(e).__name__}: {e}")
-                    att_failed += 1
-                continue
-            if not getattr(att, "blob_path", None):
+            if "referenceattachment" in (ed.get("attachment_kind") or "").lower():
+                attachments_with_bytes.append((att, None))
                 continue
             try:
-                tenant_id = str(resource.tenant_id)
-                shard = azure_storage_manager.get_shard_for_item(await with_item_resource(att))   # the row's backend, as export reads it
-                container = azure_storage_manager.get_container_name(tenant_id, "email")
-                blob_client = shard.get_blob_client(container, att.blob_path)
-                stream = await blob_client.download_blob()
-                blob_bytes = await stream.readall()
-                attachments_with_bytes.append((att, blob_bytes))
-            except Exception as e:
-                print(f"[{self.worker_id}] attachment read failed for {att.external_id}: {type(e).__name__}: {e}")
+                blob_bytes = await mailbox_attachment_bytes(att, _body_tenant)
+                if blob_bytes is None:
+                    att_failed += 1
+                else:
+                    attachments_with_bytes.append((att, blob_bytes))
+            except Exception as exc:
+                print(f"[{self.worker_id}] attachment read failed: {type(exc).__name__}")
                 att_failed += 1
 
         # Hybrid JSON-create + extended-property overlay — same path
@@ -4442,11 +4437,10 @@ class RestoreWorker:
             try:
                 if "itemattachment" in kind:
                     import json as _json
-                    inner = {}
-                    try:
-                        inner = _json.loads(blob_bytes.decode("utf-8"))
-                    except Exception:
-                        pass
+                    inner = _json.loads(blob_bytes.decode("utf-8"))
+                    if not isinstance(inner, dict) or not inner:
+                        att_failed += 1
+                        continue
                     await graph_client.post_small_attachment(user_id, new_id, {
                         "@odata.type": "#microsoft.graph.itemAttachment",
                         "name": att.name or "attachment",

@@ -353,10 +353,28 @@ def test_mail_create_5xx_every_time_is_failed_unconfirmed(monkeypatch):
     assert "create_unconfirmed" in summary["items"][0]["reason"]
 
 
+def _stored_mail_item():
+    import base64
+    raw = b'{"@odata.type":"#microsoft.graph.message","subject":"attached"}'
+    return SimpleNamespace(name="a", blob_path=None, content_size=len(raw), extra_data={
+        "attachment_kind": "#microsoft.graph.itemAttachment",
+        "inline_b64": base64.b64encode(raw).decode("ascii"),
+    })
+
+
+def test_mail_attachment_without_content_is_not_posted():
+    attach = _Fails([])
+    engine = _mail_engine(_mail_graph(None, attach=attach))
+    att = _stored_mail_item()
+    del att.extra_data["inline_b64"]
+    assert asyncio.run(engine._replay_attachments("new-id", [att])) == 1
+    assert attach.calls == 0
+
+
 def test_mail_attachment_5xx_is_not_resent():
     attach = _Fails([_http(503)])
     engine = _mail_engine(_mail_graph(None, attach=attach))
-    att = SimpleNamespace(name="a", blob_path=None, extra_data={"attachment_kind": "#microsoft.graph.itemAttachment"})
+    att = _stored_mail_item()
     assert asyncio.run(engine._replay_attachments("new-id", [att])) == 1
     assert attach.calls == 1
 
@@ -364,7 +382,7 @@ def test_mail_attachment_5xx_is_not_resent():
 def test_mail_attachment_429_is_resent():
     attach = _Fails([_http(429)])
     engine = _mail_engine(_mail_graph(None, attach=attach))
-    att = SimpleNamespace(name="a", blob_path=None, extra_data={"attachment_kind": "#microsoft.graph.itemAttachment"})
+    att = _stored_mail_item()
     assert asyncio.run(engine._replay_attachments("new-id", [att])) == 0
     assert attach.calls == 2
 
