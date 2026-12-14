@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
@@ -1335,6 +1336,32 @@ async def handle_discovery_message(message: Dict[str, Any]):
     )
 
 
+async def _retry_or_dlq(message: IncomingMessage, queue_name: str) -> None:
+    """Republish with a bounded attempt count and acknowledge only after confirmation."""
+    headers = dict(message.headers or {})
+    try:
+        retry_count = int(headers.get("x-retry-count", 0))
+    except (ValueError, TypeError, OverflowError):
+        retry_count = -1
+    if not 0 <= retry_count < 5:
+        logger.error("[%s] Invalid or exhausted retry count, routing to DLQ", queue_name)
+        await message.reject(requeue=False)
+        return
+    headers["x-retry-count"] = retry_count + 1
+    try:
+        retry = aio_pika.Message(message.body, delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                                 priority=message.priority, headers=headers)
+        timeout = float(os.getenv("RABBITMQ_PUBLISH_TIMEOUT_S", "30")) or None
+        await asyncio.wait_for(message_bus.exchange.publish(retry, routing_key=queue_name), timeout)
+    except Exception:
+        # A broker outage is not a failed discovery attempt. Retain the original delivery.
+        logger.exception("[%s] Retry publish unconfirmed, returning original delivery", queue_name)
+        await asyncio.sleep(1)
+        await message.nack(requeue=True)
+        return
+    await message.ack()
+
+
 async def consume_discovery_queue():
     """Consume messages from discovery.m365 queue."""
     # Retry connecting to RabbitMQ
@@ -1384,18 +1411,7 @@ async def consume_discovery_queue():
                 )
             except Exception as e:
                 logger.exception("[discovery-worker] Error processing discovery message: %s", e)
-                try:
-                    headers = message.headers or {}
-                    retry_count = int(headers.get("x-retry-count", 0))
-                    if retry_count >= 5:
-                        logger.error(
-                            "[discovery-worker] Message exceeded max retries (5), routing to DLQ"
-                        )
-                        await message.reject(requeue=False)  # goes to DLQ
-                    else:
-                        await message.nack(requeue=True)
-                except Exception:
-                    pass
+                await _retry_or_dlq(message, "discovery.m365")
 
 
 async def discover_azure_tenant(tenant_id: UUID) -> int:
@@ -1597,16 +1613,7 @@ async def consume_azure_discovery_queue():
                 logger.info("[azure-discovery] Azure discovery complete for tenant %s: %d resources upserted, message acked", tenant_id, result_count)
             except Exception as e:
                 logger.exception("[azure-discovery] Error processing Azure discovery message: %s", e)
-                try:
-                    headers = message.headers or {}
-                    retry_count = int(headers.get("x-retry-count", 0))
-                    if retry_count >= 5:
-                        logger.error("[azure-discovery] Message exceeded max retries (5), routing to DLQ")
-                        await message.reject(requeue=False)
-                    else:
-                        await message.nack(requeue=True)
-                except Exception:
-                    pass
+                await _retry_or_dlq(message, "discovery.azure")
 
 
 async def _consume_tier2_discovery():
@@ -1858,16 +1865,7 @@ async def _consume_tier2_discovery():
 
             except Exception as e:
                 logger.exception("[tier2-discovery] error processing message: %s", e)
-                try:
-                    headers = message.headers or {}
-                    retry_count = int(headers.get("x-retry-count", 0))
-                    if retry_count >= 5:
-                        logger.error("[tier2-discovery] exceeded max retries (5), routing to DLQ")
-                        await message.reject(requeue=False)
-                    else:
-                        await message.nack(requeue=True)
-                except Exception:
-                    pass
+                await _retry_or_dlq(message, "discovery.tier2")
 
 
 async def run_all_discoveries():
