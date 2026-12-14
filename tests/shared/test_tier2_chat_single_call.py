@@ -171,3 +171,21 @@ async def test_discovery_stops_at_wire_page_but_backup_enumerates_all(monkeypatc
     assert row["metadata"]["chat_count"] is None
     assert [r["id"] for r in (await graph._get(endpoint))["value"]] == ["first", "second"]
     assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_access_probe_closes_pager_before_discovery_returns(monkeypatch):
+    graph = _graph(monkeypatch, [])
+    closed = []
+
+    async def pages(url):
+        try:
+            yield {"value": [], "@odata.nextLink": url + "&page=2"}
+            pytest.fail("the access probe must leave further paging to backup")
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(graph, "_iter_pages", pages)
+    row = await _chats_row(graph)
+    assert closed == [True]
+    assert row["metadata"]["chat_count"] is None
