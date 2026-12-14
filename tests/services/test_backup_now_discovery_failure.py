@@ -80,13 +80,13 @@ class _Tasks:
         self.tasks.append((fn, args))
 
 
-def test_discovery_failure_fails_the_batch_and_queues_nothing(tenant_service, monkeypatch):
+def _run_click(tenant_service, monkeypatch, previous=None, children=None):
     from shared.models import ResourceType
     from shared.provider_read import ProviderReadError
 
     tenant = SimpleNamespace(id=uuid4(), external_tenant_id="ext")
     user = SimpleNamespace(id=uuid4(), type=ResourceType.ENTRA_USER, sla_policy_id=uuid4(),
-                           external_id="u1", display_name="U", email="u@x", extra_data={})
+                           external_id="u1", display_name="U", email="u@x", extra_data={}, last_backup_at=previous)
     request_db = _DB(tenant, user, 0)
     bg_db = _DB()
     bg_db.user = user
@@ -95,10 +95,13 @@ def test_discovery_failure_fails_the_batch_and_queues_nothing(tenant_service, mo
     monkeypatch.setattr(tenant_service, "settings", SimpleNamespace(
         MICROSOFT_CLIENT_ID="app", MICROSOFT_CLIENT_SECRET="secret", JOB_SERVICE_URL="http://job"))
 
-    async def failing_discovery(*_a, **_k):
+    async def discover(*_a, **_k):
+        if children is not None:
+            return children
         raise ProviderReadError("coordinator_unavailable", retry_after=5, attempts=3)
 
-    monkeypatch.setattr(tenant_service, "ensure_tier2_children", failing_discovery)
+    monkeypatch.setattr(tenant_service, "ensure_tier2_children", discover)
+    monkeypatch.setattr(tenant_service, "internal_audit_headers", lambda: {})
     posts = []
 
     class _Client:
@@ -124,6 +127,36 @@ def test_discovery_failure_fails_the_batch_and_queues_nothing(tenant_service, mo
     assert out["accepted"] is True
     asyncio.run(tasks.tasks[0][0]())
 
+    return out, bg_db, posts
+
+
+def test_discovery_failure_fails_the_batch_and_queues_nothing(tenant_service, monkeypatch):
+    out, bg_db, posts = _run_click(tenant_service, monkeypatch)
     assert posts == [], "a failed discovery must not queue a user-only backup"
     failed = [(s, p) for s, p in bg_db.sql if "backup_batches" in s and "FAILED" in s]
     assert failed and failed[0][1]["bid"] == out["batchId"], bg_db.sql
+
+
+@pytest.mark.parametrize("parent_history, child_history, full", [
+    (False, False, True),
+    (True, True, False),
+    (False, True, False),
+    (True, False, False),
+])
+def test_backup_now_requests_full_only_for_fresh_user_scope(
+    tenant_service, monkeypatch, parent_history, child_history, full,
+):
+    from datetime import datetime
+    from shared.models import ResourceStatus
+
+    prior = datetime(2026, 1, 1)
+    child = SimpleNamespace(id=uuid4(), status=ResourceStatus.DISCOVERED,
+                            last_backup_at=prior if child_history else None)
+    excluded = SimpleNamespace(id=uuid4(), status=ResourceStatus.INACCESSIBLE, last_backup_at=prior)
+    out, _, posts = _run_click(tenant_service, monkeypatch, prior if parent_history else None,
+                                [child, excluded])
+    [(url, request)] = posts
+    assert url.endswith("/backups/trigger-bulk")
+    assert request["json"]["batchId"] == out["batchId"]
+    assert request["json"]["resourceIds"] == [out["userResourceId"], str(child.id)]
+    assert request["json"]["fullBackup"] is full
