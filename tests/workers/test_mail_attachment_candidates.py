@@ -83,8 +83,8 @@ async def test_embedded_item_uses_direct_mime_even_with_stale_inline_bytes():
 
     attached = {"id": "fwd", "@odata.type": "#microsoft.graph.itemAttachment",
                 "name": "attached.EML", "contentBytes": "e30="}
-    assert mail_attachment_fields(attached) == (
-        "#microsoft.graph.fileAttachment", "attached.EML", "message/rfc822", True)
+    assert mail_attachment_fields(attached, reused=object()) == (
+        "#microsoft.graph.fileAttachment", "attached.EML", "message/rfc822", {"item_attachment": True}, None)
     assert await listed_attachment_bytes(attached, "mail", unexpected, 1024) is None
 
 

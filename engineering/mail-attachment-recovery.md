@@ -76,3 +76,27 @@ Unit coverage includes initial and existing cursors, duplicate IDs, omitted expa
 For older completed snapshots, preserve the original and compare suspect items with the source. A new full capture may be necessary. Unchanged historical messages with no evidence of a skipped attachment are not automatically repaired. On rollback, drain the affected workers and revert the code. The catalog requires no migration.
 
 After adding the old-link fallback, a second pair of clean full requests also included OneDrive, contacts, calendar and user directory records. They settled in 41 and 59 seconds across four jobs and ten snapshots. All 122 attachments again matched independent Graph reads, with no jobs requeued. The 503 focused tests and 74 isolated PostgreSQL tests passed. Teams ran separately. These small dev runs do not establish production-scale throughput.
+
+### Attachment errors and checkpoint ownership
+
+```mermaid
+sequenceDiagram
+    participant F as Mail folder
+    participant W as Attachment worker
+    participant S as Storage and catalog
+    participant C as Checkpoint owner
+    F->>W: Messages with attachment evidence
+    W->>S: Persist each successful message
+    alt All required attachments present
+        W-->>C: Saved count and bytes
+        C->>C: Advance eligible folder cursors
+    else Required list, download or storage fails
+        W-->>C: Failed parent IDs or enumeration error
+        C->>C: Retain affected cursors
+    else Worker turn paused
+        W-->>C: Propagate the pause
+        C->>C: Resume with committed rows
+    end
+```
+
+The parallel mailbox path used to log an attachment failure and proceed to the cursor write. It now raises before the write if it has no folder-level failure collector. A caller with a collector receives the failed parent IDs. A terminal error and a worker pause remain distinct. Two regression tests reproduced false success on the old code. The revised worker passed 585 focused tests and 74 isolated PostgreSQL tests.

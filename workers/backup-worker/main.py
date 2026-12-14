@@ -5764,6 +5764,25 @@ def _mail_needs_attachments(raw) -> bool:
     return "cid:" in body.lower()
 
 
+def _settle_mail_attachment_results(messages, results, failures, failed_out):
+    """Propagate turn pauses. Every other failure reaches a folder owner or fails the batch."""
+    count = total_bytes = 0
+    for message, result in zip(messages, results):
+        if isinstance(result, BaseException):
+            if not isinstance(result, Exception):
+                raise result
+            failures.add(str(message["id"]))
+            continue
+        items, added = result
+        count += len(items)
+        total_bytes += added
+    if failed_out is not None:
+        failed_out.update(failures)
+    elif failures:
+        raise EnumerationFailed(f"mail attachment capture failed for {len(failures)} messages")
+    return count, total_bytes
+
+
 def _messages_with_attachments(messages):
     from shared.mail_raw import note_expanded_attachments
     for msg in messages:
@@ -15560,9 +15579,8 @@ class BackupWorker:
         Three Graph attachment kinds, each handled:
           - fileAttachment (binary): read `contentBytes` if inline, else
             fetch via /$value — upload bytes to blob.
-          - itemAttachment (nested Outlook item): serialize the payload's
-            `.item` field to JSON — upload to blob. Lets us restore the
-            nested email/event even though Graph doesn't ship raw MIME.
+          - itemAttachment (nested Outlook item): read the MIME from
+            /$value and store an .eml file, including its original bytes.
           - referenceAttachment (OneDrive/SharePoint link): resolve the
             `sourceUrl` via /shares/{id}/driveItem and download the file.
             Falls back to metadata-only if the link isn't resolvable
@@ -15958,9 +15976,8 @@ class BackupWorker:
                             f"required mail attachment listing failed: {type(e).__name__}"
                         ) from None
                 att_lists_cache[msg_id] = attachments
-            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, matches_expanded_attachments
-            if not matches_expanded_attachments(msg, attachments):
-                raise EnumerationFailed("mail attachment list omitted a known attachment")
+            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, require_attachment_list
+            require_attachment_list(msg, attachments, EnumerationFailed)
             if only_att_ids is not None:
                 attachments = [a for a in attachments if a.get("id") in only_att_ids]
 
@@ -15984,12 +16001,11 @@ class BackupWorker:
                 att_id = att.get("id")
                 if not att_id:
                     return None, 0
-                att_kind, att_name, content_type, item_att = mail_attachment_fields(att)
+                att_kind, att_name, content_type, flags, hit = mail_attachment_fields(
+                    att, reuse_map.get((msg_id, att_id)))
                 declared_size = att.get("size") or 0
                 content_bytes: Optional[bytes] = None
                 permanent = False
-                # A previous worker could have stored an empty JSON object for an embedded item.
-                hit = None if item_att else reuse_map.get((msg_id, att_id))
                 if hit is not None:
                     pass  # bytes already stored from another mailbox's copy
                 elif att_kind.endswith("fileAttachment"):
@@ -16094,7 +16110,7 @@ class BackupWorker:
                             # blob_path stays None for inline rows.
                             "inline_b64": inline_b64,
                             **({"permanent": True} if permanent and not resolved else {}),
-                            **({"item_attachment": True} if item_att else {}),
+                            **flags,
                         },
                     ),
                     bytes_added,
@@ -26725,6 +26741,9 @@ class BackupWorker:
                                 f"attachment capture failed: "
                                 f"{type(att_err).__name__}: {att_err}"
                             )
+                            # The parallel path has no per-message failure collector.
+                            # Leave the previous folder cursors in place for a retry.
+                            raise
 
                     # Atomic per-row UPSERT for every token the run
                     # produced — the safe path under concurrent folder
@@ -31457,16 +31476,15 @@ class BackupWorker:
         held_out: Optional[Set[str]] = None,
     ) -> Tuple[int, int]:
         """For each message flagged hasAttachments, list and capture its
-        attachments. fileAttachment binaries are downloaded as separate blobs;
-        item/reference attachments are recorded as metadata-only SnapshotItems
-        (their content is either nested or external).
+        attachments. Files and embedded Outlook MIME are stored as separate
+        blobs. Reference attachments retain the source link.
 
         Bounded concurrency keeps us under Graph throttling — each message
         round-trip + N attachment downloads can add up fast on big inboxes."""
         # Every request here hits this one mailbox: Exchange runs at most 4 per (app, mailbox).
         sem = asyncio.Semaphore(mailbox_batch_concurrency(
             os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4))
-        total_bytes = 0
+        failures: Set[str] = set()
         # GraphClient paces requests per instance, so one mailbox on one client is one stream
         # (test VM 2026-12-05: 0.35 requests in flight against Exchange's 4). Spread the messages
         # over a few clients on the same app, each with its own pacing: the per-mailbox cap above
@@ -31502,30 +31520,25 @@ class BackupWorker:
                           f"compressed response twice ({e}); attachments re-read next run")
                     if held_out is not None:
                         held_out.add(str(msg_id))
-                    elif failed_out is not None:
-                        failed_out.add(str(msg_id))
+                    else:
+                        failures.add(str(msg_id))
                     return [], 0
                 except Exception as e:
                     print(f"[{self.worker_id}]   [ATTACHMENT LIST FAIL] msg {msg_id}: {type(e).__name__}: {e}")
-                    if failed_out is not None:
-                        failed_out.add(str(msg_id))
+                    failures.add(str(msg_id))
                     return [], 0
 
             local_items: List[dict] = []
             local_bytes = 0
-            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, matches_expanded_attachments
-            if not matches_expanded_attachments(msg, attachments):
-                if failed_out is None:
-                    raise EnumerationFailed("mail attachment list omitted a known attachment")
-                failed_out.add(str(msg_id))
-                return [], 0
+            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, require_attachment_list
+            require_attachment_list(msg, attachments, EnumerationFailed)
             if not attachments:
                 skipped[str(msg_id)] = "attachment_list_empty"
             for att in attachments:
                 att_id = att.get("id")
                 if not att_id:
                     continue
-                att_kind, att_name, content_type, item_att = mail_attachment_fields(att)
+                att_kind, att_name, content_type, flags, _ = mail_attachment_fields(att)
                 att_size = att.get("size") or 0
                 content_bytes: Optional[bytes] = None
                 blob_path: Optional[str] = None
@@ -31541,13 +31554,11 @@ class BackupWorker:
                                 )
                         except Exception as e:
                             print(f"[{self.worker_id}]   [ATTACHMENT FAIL] {att_name} on msg {msg_id}: {type(e).__name__}: {e}")
-                            if failed_out is not None:
-                                failed_out.add(str(msg_id))
+                            failures.add(str(msg_id))
                             continue
 
                     if content_bytes is None:
-                        if failed_out is not None:
-                            failed_out.add(str(msg_id))
+                        failures.add(str(msg_id))
                         continue
                     content_hash = hashlib.sha256(content_bytes).hexdigest()
                     # Same length-mitigation as the USER_MAIL path —
@@ -31564,8 +31575,7 @@ class BackupWorker:
                         container, blob_path, content_bytes, shard, max_retries=3,
                     )
                     if not (isinstance(upload_result, dict) and upload_result.get("success")):
-                        if failed_out is not None:
-                            failed_out.add(str(msg_id))
+                        failures.add(str(msg_id))
                         continue
                     local_bytes += len(content_bytes)
                 # referenceAttachment: metadata only (a link, no content).
@@ -31596,7 +31606,7 @@ class BackupWorker:
                         "is_inline": att.get("isInline", False),
                         "content_id": att.get("contentId") or att.get("contentID"),
                         "source_url": att.get("sourceUrl"),  # referenceAttachment
-                        **({"item_attachment": True} if item_att else {}),
+                        **flags,
                     },
                 })
             return local_items, local_bytes
@@ -31625,21 +31635,7 @@ class BackupWorker:
         if skipped:   # before a pause too: the resumed turn must not list them again
             await _mark_mail_attachments_skipped(
                 snapshot.id, getattr(resource, "display_name", None) or resource.external_id, skipped)
-        # A turn pause is not a failed message: end the turn here (rows already saved stay; the
-        # resumed turn skips them) so it is never counted, held back or stamped as a failure.
-        for r in results:
-            if isinstance(r, BaseException) and not isinstance(r, Exception):
-                raise r
-        all_rows: List[dict] = []
-        for _m, r in zip(messages_with_attachments, results):
-            if isinstance(r, tuple):
-                items, b = r
-                all_rows.extend(items)
-                total_bytes += b
-            elif failed_out is not None and _m.get("id"):
-                failed_out.add(str(_m.get("id")))
-
-        return len(all_rows), total_bytes
+        return _settle_mail_attachment_results(messages_with_attachments, results, failures, failed_out)
 
     async def backup_onedrive(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                               tenant: Tenant, message: Dict) -> Dict:

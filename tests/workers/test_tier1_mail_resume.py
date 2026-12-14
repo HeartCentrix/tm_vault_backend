@@ -6,6 +6,7 @@ drew the next throttle). The folder-skip / re-queue SQL is pinned against Postgr
 tests/integration/test_mail_overlay_postgres.py.
 """
 import asyncio
+import pytest
 import hashlib
 import importlib.util
 import json
@@ -440,16 +441,25 @@ def test_a_message_whose_attachment_list_is_empty_is_skipped_not_requeued(monkey
         return [] if msg_id == "gone" else [
             {"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
 
-    graph = SimpleNamespace(list_message_attachments=list_message_attachments)
-    asyncio.run(_bw.BackupWorker._backup_message_attachments(
-        SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
+    async def attached_message(*args):
+        return b"Subject: kept\r\n\r\nmessage"
+
+    async def upload(*args, **kwargs):
+        return {"success": True}
+
+    monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
+    graph = SimpleNamespace(list_message_attachments=list_message_attachments,
+                            get_message_attachment_content=attached_message)
+    count, _ = asyncio.run(_bw.BackupWorker._backup_message_attachments(
+        SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx", id="r"), SimpleNamespace(id="s"),
         SimpleNamespace(id="t"), "container", None, [{"id": "gone", "hasAttachments": True}, {"id": "kept"}]))
+    assert count == 1
     assert marked == {"gone": "attachment_list_empty"}
 
 
 # ── F-M4: Tier-1 attached e-mails / events are stored, not metadata only ──
 
-def _tier1_attachments(monkeypatch, value):
+def _tier1_attachments(monkeypatch, value, *, capture_failures=True, message=None):
     rows, uploads = [], {}
 
     async def upsert(session, batch):
@@ -480,7 +490,8 @@ def _tier1_attachments(monkeypatch, value):
     failed = set()
     asyncio.run(_bw.BackupWorker._backup_message_attachments(
         w, graph, SimpleNamespace(external_id="mbx", id="r", display_name="Room"), SimpleNamespace(id="s"),
-        SimpleNamespace(id="t"), "email", None, [{"id": "m1"}], failed_out=failed))
+        SimpleNamespace(id="t"), "email", None, [message or {"id": "m1"}],
+        failed_out=failed if capture_failures else None))
     return w, rows, uploads, failed
 
 
@@ -507,3 +518,23 @@ def test_tier1_attached_email_read_failure_fails_the_message(monkeypatch):
     _, rows, _, failed = _tier1_attachments(monkeypatch, value)
     assert failed == {"m1"}
     assert rows == []
+
+
+def test_parallel_mailbox_cannot_ignore_a_failed_attachment(monkeypatch):
+    async def value(*args):
+        raise RuntimeError("unavailable")
+
+    with pytest.raises(_bw.EnumerationFailed):
+        _tier1_attachments(monkeypatch, value, capture_failures=False)
+
+
+def test_omitted_known_attachment_reaches_the_caller(monkeypatch):
+    async def value(*args):
+        pytest.fail("a mismatched list must stop before reads")
+
+    msg = {"id": "m1", "_tmvAttachmentHint": {"ids": ["different"], "minimum": 1}}
+    _, rows, _, failed = _tier1_attachments(monkeypatch, value, message=msg)
+    assert rows == []
+    assert failed == {"m1"}
+    with pytest.raises(_bw.EnumerationFailed):
+        _tier1_attachments(monkeypatch, value, capture_failures=False, message=msg)

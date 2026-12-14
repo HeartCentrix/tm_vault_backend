@@ -30,15 +30,16 @@ def attachment_id_expansion():
     return {"$expand": "attachments($select=id)"}
 
 
-def mail_attachment_fields(att):
+def mail_attachment_fields(att, reused=None):
     """An embedded Outlook item is captured through $value as a MIME file."""
     name = att.get("name") or att["id"]
     kind = att.get("@odata.type") or ""
     if not kind.endswith("itemAttachment"):
-        return kind, name, att.get("contentType"), False
+        return kind, name, att.get("contentType"), {}, reused
     if not name.lower().endswith(".eml"):
         name += ".eml"
-    return "#microsoft.graph.fileAttachment", name, "message/rfc822", True
+    # Old snapshots may have stored only an empty JSON object for this ID.
+    return "#microsoft.graph.fileAttachment", name, "message/rfc822", {"item_attachment": True}, None
 
 
 async def listed_attachment_bytes(att, msg_id, read_small, small_max):
@@ -96,6 +97,12 @@ def matches_expanded_attachments(message, attachments):
     if len(ids) != len(attachments):
         return False
     return len(ids) >= hint["minimum"] and ids.issuperset(hint["ids"])
+
+
+def require_attachment_list(message, attachments, error_type):
+    """Both workers must reject a listing that drops known attachment identities."""
+    if not matches_expanded_attachments(message, attachments):
+        raise error_type("mail attachment list omitted a known attachment")
 
 
 def attachment_parent(item, *, selected=None):
