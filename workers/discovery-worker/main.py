@@ -41,6 +41,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("discovery-worker")
 
+_DISCOVERY_M365 = "discovery.m365"
+_DISCOVERY_AZURE = "discovery.azure"
+_DISCOVERY_TIER2 = "discovery.tier2"
+
 _DEFAULT_DISCOVERY_TIME = "02:00"
 _DEFAULT_DISCOVERY_TZ = "America/Phoenix"
 
@@ -1380,7 +1384,7 @@ async def consume_discovery_queue():
                 logger.error("[discovery-worker] Failed to connect to RabbitMQ after %d attempts", max_retries)
                 raise
 
-    queue = await message_bus.channel.get_queue("discovery.m365")
+    queue = await message_bus.channel.get_queue(_DISCOVERY_M365)
     logger.info("[discovery-worker] Listening on discovery.m365...")
 
     # Discovery is low-volume, high-leverage (feeds every downstream
@@ -1388,7 +1392,7 @@ async def consume_discovery_queue():
     # a backlog of backup.normal traffic can't delay new-tenant onboarding.
     from shared.graph_client import graph_priority
     from shared.graph_priority import priority_for_queue
-    queue_priority = priority_for_queue("discovery.m365")
+    queue_priority = priority_for_queue(_DISCOVERY_M365)
 
     async with queue.iterator() as queue_iter:
         async for message in queue_iter:
@@ -1411,7 +1415,7 @@ async def consume_discovery_queue():
                 )
             except Exception as e:
                 logger.exception("[discovery-worker] Error processing discovery message: %s", e)
-                await _retry_or_dlq(message, "discovery.m365")
+                await _retry_or_dlq(message, _DISCOVERY_M365)
 
 
 async def discover_azure_tenant(tenant_id: UUID) -> int:
@@ -1589,7 +1593,7 @@ async def consume_azure_discovery_queue():
                 raise
 
     try:
-        queue = await message_bus.channel.get_queue("discovery.azure")
+        queue = await message_bus.channel.get_queue(_DISCOVERY_AZURE)
     except Exception:
         logger.warning("[azure-discovery] Queue discovery.azure not found, skipping Azure discovery consumer")
         return
@@ -1599,7 +1603,7 @@ async def consume_azure_discovery_queue():
     # Same elevated priority as m365 discovery — low volume, high leverage.
     from shared.graph_client import graph_priority
     from shared.graph_priority import priority_for_queue
-    queue_priority = priority_for_queue("discovery.azure")
+    queue_priority = priority_for_queue(_DISCOVERY_AZURE)
 
     async with queue.iterator() as queue_iter:
         async for message in queue_iter:
@@ -1613,7 +1617,7 @@ async def consume_azure_discovery_queue():
                 logger.info("[azure-discovery] Azure discovery complete for tenant %s: %d resources upserted, message acked", tenant_id, result_count)
             except Exception as e:
                 logger.exception("[azure-discovery] Error processing Azure discovery message: %s", e)
-                await _retry_or_dlq(message, "discovery.azure")
+                await _retry_or_dlq(message, _DISCOVERY_AZURE)
 
 
 async def _consume_tier2_discovery():
@@ -1653,7 +1657,7 @@ async def _consume_tier2_discovery():
                 raise
 
     try:
-        queue = await message_bus.channel.get_queue("discovery.tier2")
+        queue = await message_bus.channel.get_queue(_DISCOVERY_TIER2)
     except Exception:
         logger.warning("[tier2-discovery] Queue discovery.tier2 not declared yet, skipping consumer")
         return
@@ -1665,7 +1669,7 @@ async def _consume_tier2_discovery():
     # Reuse the m365 discovery priority — Tier-2 is a downstream fan-out of
     # the same discovery class and shouldn't queue behind heavy backups on
     # the Graph rate limiter.
-    queue_priority = priority_for_queue("discovery.m365")
+    queue_priority = priority_for_queue(_DISCOVERY_M365)
 
     async with queue.iterator() as queue_iter:
         async for message in queue_iter:
@@ -1865,7 +1869,7 @@ async def _consume_tier2_discovery():
 
             except Exception as e:
                 logger.exception("[tier2-discovery] error processing message: %s", e)
-                await _retry_or_dlq(message, "discovery.tier2")
+                await _retry_or_dlq(message, _DISCOVERY_TIER2)
 
 
 async def run_all_discoveries():

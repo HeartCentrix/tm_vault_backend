@@ -595,12 +595,7 @@ async def status_or_sse(
     )
 
 
-@router.post("/{job_id}/cancel", status_code=202)
-async def cancel(
-    job_id: str,
-    user: dict = Depends(get_current_user_from_token),
-    sess: AsyncSession = Depends(get_db),
-):
+async def _job_by_id(sess: AsyncSession, job_id: str) -> Job:
     try:
         jid = uuid.UUID(job_id)
     except (ValueError, TypeError):
@@ -608,24 +603,41 @@ async def cancel(
     job = (await sess.execute(select(Job).where(Job.id == jid))).scalar_one_or_none()
     if not job:
         raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
-    await _ensure_job_access(sess, user, job)
-    # Only the chat-export worker settles CANCELLING -> CANCELLED; any other
-    # job (backup, restore-pipeline export) flipped here sat CANCELLING forever.
+    return job
+
+
+def _chat_export_scope(job: Job):
+    """Guard both writes against stale reads. A backup cannot settle chat export cancellation."""
     if job.type != JobType.EXPORT or (job.spec or {}).get("kind") != KIND:
         raise HTTPException(409, detail={"error": "NOT_A_CHAT_EXPORT"})
+    return (Job.id == job.id, Job.tenant_id == job.tenant_id,
+            Job.type == JobType.EXPORT, Job.spec.op("->>")("kind") == KIND)
+
+
+_CONFLICT = {409: {"description": "The job changed or is outside the chat export scope."}}
+
+
+@router.post("/{job_id}/cancel", status_code=202, responses=_CONFLICT)
+async def cancel(
+    job_id: str,
+    user: dict = Depends(get_current_user_from_token),
+    sess: AsyncSession = Depends(get_db),
+):
+    job = await _job_by_id(sess, job_id)
+    await _ensure_job_access(sess, user, job)
+    scope = _chat_export_scope(job)
     terminal = (JobStatus.COMPLETED, JobStatus.PARTIAL, JobStatus.FAILED, JobStatus.CANCELLED)
     if job.status in terminal:
         return {"status": job.status.value}
     # The worker can finish between authorization and this update.
     changed = await sess.execute(
         update(Job)
-        .where(Job.id == jid, Job.type == JobType.EXPORT, Job.spec.op("->>")("kind") == KIND,
-               Job.status.notin_(terminal))
+        .where(*scope, Job.status.notin_(terminal))
         .values(status=JobStatus.CANCELLING, updated_at=datetime.now(timezone.utc).replace(tzinfo=None))
         .execution_options(synchronize_session=False)
     )
     if changed.rowcount == 0:
-        current = await sess.scalar(select(Job.status).where(Job.id == jid))
+        current = await sess.scalar(select(Job.status).where(*scope))
         if current in terminal:
             return {"status": current.value}
         raise HTTPException(409, detail={"error": "JOB_CHANGED"})
@@ -633,7 +645,7 @@ async def cancel(
     return {"status": "CANCELLING"}
 
 
-@router.delete("/{job_id}", status_code=204)
+@router.delete("/{job_id}", status_code=204, responses=_CONFLICT)
 async def force_delete(
     job_id: str,
     user: dict = Depends(get_current_user_from_token),
@@ -644,26 +656,20 @@ async def force_delete(
     # on its next sweep.
     if not _is_admin(user):
         raise HTTPException(403, detail={"error": "AUTH_DENIED"})
-    try:
-        jid = uuid.UUID(job_id)
-    except (ValueError, TypeError):
-        raise HTTPException(400, detail={"error": "INVALID_JOB_ID"})
-    job = (await sess.execute(select(Job).where(Job.id == jid))).scalar_one_or_none()
-    if not job:
-        raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
-    # Admin rights are not global: this queues the export blob for deletion,
-    # so the job must also live in a tenant this admin is entitled to.
+    job = await _job_by_id(sess, job_id)
     await _ensure_job_access(sess, user, job)
-    if job.type != JobType.EXPORT or (job.spec or {}).get("kind") != KIND:
-        raise HTTPException(409, detail={"error": "NOT_A_CHAT_EXPORT"})
+    scope = _chat_export_scope(job)
     new_result = {
         **(job.result or {}),
         "force_deleted": True,
         "admin_user_id": str(user.get("id", "")),
         "force_deleted_at": datetime.now(timezone.utc).isoformat(),
     }
-    await sess.execute(
-        update(Job).where(Job.id == jid).values(status=JobStatus.CANCELLED, result=new_result)
+    changed = await sess.execute(
+        update(Job).where(*scope).values(status=JobStatus.CANCELLED, result=new_result)
+        .execution_options(synchronize_session=False)
     )
+    if changed.rowcount == 0:
+        raise HTTPException(409, detail={"error": "JOB_CHANGED"})
     await sess.commit()
     return None
