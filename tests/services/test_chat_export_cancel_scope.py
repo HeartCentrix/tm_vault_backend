@@ -83,12 +83,14 @@ def test_non_chat_export_job_is_409(job, monkeypatch):
 
 def test_partial_chat_export_is_terminal(monkeypatch):
     out, sess = _cancel(_job(JobType.EXPORT, JobStatus.PARTIAL), monkeypatch)
-    assert out == {"status": "PARTIAL"} and sess.updates == 0
+    assert out == {"status": "PARTIAL"}
+    assert sess.updates == 0
 
 
 def test_running_chat_export_goes_cancelling(monkeypatch):
     out, sess = _cancel(_job(JobType.EXPORT, JobStatus.RUNNING), monkeypatch)
-    assert out == {"status": "CANCELLING"} and sess.updates == 1
+    assert out == {"status": "CANCELLING"}
+    assert sess.updates == 1
 
 
 def test_cancel_does_not_overwrite_concurrent_completion(monkeypatch):
@@ -118,6 +120,8 @@ def test_export_delete_cannot_cancel_backup(monkeypatch):
     sess = _Sess(job)
     monkeypatch.setattr(_ce, "_is_admin", lambda user: True)
     monkeypatch.setattr(_ce, "_ensure_job_access", allowed)
+    action = _ce.force_delete(str(job.id), user={}, sess=sess)
     with pytest.raises(HTTPException) as err:
-        asyncio.run(_ce.force_delete(str(job.id), user={}, sess=sess))
-    assert err.value.status_code == 409 and sess.updates == 0
+        asyncio.run(action)
+    assert err.value.status_code == 409
+    assert sess.updates == 0
