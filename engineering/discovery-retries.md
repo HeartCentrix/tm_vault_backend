@@ -35,3 +35,29 @@ A controlled queue delivered the same failing message eight times on the old cod
 A second transaction changed the job type, export kind or tenant after the first read. Both endpoints now return HTTP 409 without changing the replacement job. Before the extra write guard the delete path could mark the replacement cancelled. The check uses disposable PostgreSQL rows and makes no external changes.
 
 Run the discovery worker tests, job service chat export tests and `tests/integration/test_chat_export_cancel_scope_postgres.py`. These use simulated broker delivery and isolated database sessions. No tenant-wide discovery or deletion is required. On rollback, retain original queues, dead letters and job history.
+
+## Teams discovery before a user backup
+
+A Teams access probe must stop after its first successful page. The generic Graph reader followed every continuation even with a page size of 50. A large user could reach the discovery deadline before any backup job started. Discovery now closes the page iterator after one page. A continuation means the count is unknown. The backup worker still enumerates all chats and verifies the messages.
+
+```mermaid
+flowchart TB
+    subgraph Before
+      A[User backup requested] --> B[Read every chat page during discovery]
+      B --> C{Finished within discovery deadline?}
+      C -- Yes --> D[Worker reads every page again]
+      C -- No --> E[Discovery pending]
+    end
+    subgraph Implemented
+      F[User backup requested] --> G[Check access on the first page]
+      G -- Success --> H[Worker enumerates all chats]
+      G -- Error --> I[Existing error and retry handling]
+      H --> J[Verify and persist per-chat inventories]
+    end
+```
+
+### Dev verification on 14 December 2026
+
+The same licensed account had 5,190 chats. Discovery on the original build fetched 104 distinct pages. The updated probe fetched one page of 50 IDs in 0.964 seconds and left the total unknown. Another licensed account with 5,181 chats reached job creation in 2.48 seconds after the change. The first account took 88.67 seconds before the change. Account differences preclude estimating a speedup from those two job timings.
+
+The HTTP transport regression in `tests/shared/test_tier2_chat_single_call.py` failed on both original reader paths. The updated tests cover both paths and verify the backup reader still follows the next page. Run `python -m pytest tests/shared/test_tier2*.py tests/shared/test_archive_discovery.py tests/shared/test_chats_probe_top50_and_400.py tests/services/test_backup_now_discovery_failure.py`. All 65 checks passed on this branch. This measures discovery separately from message capture and end-to-end completion.
