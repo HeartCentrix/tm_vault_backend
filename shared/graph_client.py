@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import time
 import weakref
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
 # SSRF guard (Check-17): every credential-attaching helper below re-issues
@@ -317,6 +317,39 @@ def _http_status(exc: BaseException):
     if code is None:
         code = getattr(getattr(exc, "response", None), "status_code", None)
     return code if isinstance(code, int) else None
+
+
+
+async def _read_event_files(graph, url):
+    """Reject incomplete pages and a continuation for another parent before requesting it."""
+    from contextlib import aclosing
+    from shared.calendar_attachments import valid_attachment_list
+
+    origin = urlsplit(url)
+    files = []
+    expected = None
+    async with aclosing(graph._iter_pages(url, params={"$top": "100"})) as pages:
+        async for page in pages:
+            if ("error" in page or "odata.error" in page or "@odata.deltaLink" in page
+                    or not isinstance(page.get("value"), list)):
+                raise ProviderReadError("invalid_event_attachment_page")
+            if "@odata.count" in page:
+                count = page["@odata.count"]
+                if type(count) is not int or count < 0 or expected not in (None, count):
+                    raise ProviderReadError("invalid_event_attachment_count")
+                expected = count
+            files.extend(page["value"])
+            if "@odata.nextLink" not in page:
+                if (not valid_attachment_list(files) or any("@removed" in item for item in files)
+                        or (expected is not None and len(files) != expected)):
+                    raise ProviderReadError("invalid_event_attachment_listing")
+                return files
+            target = urlsplit(page["@odata.nextLink"])
+            if (target.scheme != origin.scheme or target.netloc != origin.netloc
+                    or unquote(target.path) != unquote(origin.path) or target.fragment):
+                raise ProviderReadError("event_attachment_page_origin")
+    raise ProviderReadError("missing_event_attachment_page")
+
 
 class GraphClient:
     """Client for Microsoft Graph API calls with multi-app support"""
@@ -5800,27 +5833,32 @@ class GraphClient:
             print(f"[GraphClient] shared URL download failed ({label}…): {type(e).__name__}: {e}")
             return None
 
-    async def list_event_attachments(self, user_id: str, event_id: str) -> List[Dict[str, Any]]:
-        """List attachments on a calendar event."""
-        url = f"{self.GRAPH_URL}/users/{user_id}/events/{event_id}/attachments"
+    async def list_event_attachments(self, user_id: str, event_id: str, *, calendar_id=None) -> List[Dict[str, Any]]:
+        """A refused parent, malformed collection or interrupted walk never proves zero files."""
+        root = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}"
+        path = f"/events/{quote(event_id, safe='')}/attachments"
         try:
-            result = await self._get(url, params={"$top": "100"})
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 404):
-                return []
-            raise
-        items = result.get("value", []) or []
-        while "@odata.nextLink" in result:
-            result = await self._get(result["@odata.nextLink"])
-            items.extend(result.get("value", []))
-        return items
+            return await _read_event_files(self, root + path)
+        except httpx.HTTPStatusError as exc:
+            if (not calendar_id or getattr(exc, "graph_continuation", False)
+                    or exc.response.status_code not in (403, 404)):
+                raise
+            calendar = "/calendar" if calendar_id == "default" else "/calendars/" + quote(calendar_id, safe="")
+            return await _read_event_files(self, root + calendar + path)
 
     async def get_event_attachment_content(
-        self, user_id: str, event_id: str, attachment_id: str
+        self, user_id: str, event_id: str, attachment_id: str, *, calendar_id=None,
     ) -> bytes:
-        """Download a calendar event fileAttachment's binary content via /$value."""
-        url = f"{self.GRAPH_URL}/users/{user_id}/events/{event_id}/attachments/{attachment_id}/$value"
-        return await self._get_bytes_retrying(url, "graph_event_attachment", mailbox=user_id)
+        """Match the alternate calendar route used when listing files."""
+        root = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}"
+        path = f"/events/{quote(event_id, safe='')}/attachments/{quote(attachment_id, safe='')}/$value"
+        try:
+            return await self._get_bytes_retrying(root + path, "graph_event_attachment", mailbox=user_id)
+        except httpx.HTTPStatusError as exc:
+            if not calendar_id or exc.response.status_code not in (403, 404):
+                raise
+            calendar = "/calendar" if calendar_id == "default" else "/calendars/" + quote(calendar_id, safe="")
+            return await self._get_bytes_retrying(root + calendar + path, "graph_event_attachment", mailbox=user_id)
 
     # ── File version endpoints ──────────────────────────────────────────────
     # OneDrive/SharePoint files retain a version history when versioning is
@@ -6275,16 +6313,20 @@ class GraphClient:
         )
         return (resp or {}).get("value", []) or []
 
-    async def list_restore_keys(self, path: str) -> set:
-        """Restore keys (shared.restore_passes.RESTORE_KEY_PROP) on every item of a contacts / events
-        collection, e.g. ``/users/{id}/contactFolders/{fid}/contacts``. All pages: a resumed restore
-        only. ponytail: one full listing of the target; a $filter on the job's key if it gets big."""
+    async def list_restore_key_ids(self, path: str) -> Dict[str, str]:
+        """Resolve resume markers to the original destination items across all pages."""
         from shared.restore_passes import RESTORE_KEY_PROP
-        resp = await self._get(f"{self.GRAPH_URL}{path}", params={
+        response = await self._get(f"{self.GRAPH_URL}{path}", params={
             "$select": "id", "$top": "1000",
             "$expand": f"singleValueExtendedProperties($filter=id eq '{RESTORE_KEY_PROP}')"})
-        return {p.get("value") for row in (resp or {}).get("value") or []
-                for p in row.get("singleValueExtendedProperties") or [] if p.get("value")}
+        # _get consumes the whole collection and rejects repeated continuations.
+        if not isinstance(response.get("value"), list) or "@odata.nextLink" in response:
+            raise ProviderReadError("restore_inventory_incomplete")
+        return {prop["value"]: row["id"] for row in response["value"]
+                for prop in row.get("singleValueExtendedProperties") or [] if prop.get("value")}
+
+    async def list_restore_keys(self, path: str) -> set:
+        return set(await self.list_restore_key_ids(path))
 
     async def create_contact_folder(
         self, user_id: str, name: str, parent_folder_id: Optional[str] = None,
@@ -6304,7 +6346,7 @@ class GraphClient:
     async def attach_file_to_event(
         self, user_id: str, event_id: str, name: str,
         content_bytes: bytes, content_type: Optional[str] = None,
-        is_inline: bool = False,
+        is_inline: bool = False, content_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """POST /users/{id}/events/{eid}/attachments — inline base64 upload."""
         import base64 as _b64
@@ -6316,6 +6358,8 @@ class GraphClient:
             "contentBytes": _b64.b64encode(content_bytes).decode("ascii"),
             "isInline": is_inline,
         }
+        if content_id:
+            payload["contentId"] = content_id
         try:
             return await self._post(url, payload)
         except httpx.HTTPStatusError as e:
@@ -7525,11 +7569,14 @@ class GraphClient:
         content_bytes: bytes,
         content_type: Optional[str] = None,
         is_inline: bool = False,
+        *, parent: str = "messages", content_id: Optional[str] = None,
     ) -> None:
         """Chunked upload for attachments >= MAIL_RESTORE_ATTACH_LARGE_MB
         using Graph's uploadSession endpoint."""
+        if parent not in ("messages", "events"):
+            raise ValueError("invalid attachment parent")
         create_url = (
-            f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}"
+            f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/{parent}/{quote(message_id, safe='')}"
             f"/attachments/createUploadSession"
         )
         session = await self._post(create_url, {
@@ -7539,6 +7586,7 @@ class GraphClient:
                 "size": size,
                 "contentType": content_type or "application/octet-stream",
                 "isInline": is_inline,
+                **({"contentId": content_id} if content_id else {}),
             }
         })
         upload_url = session.get("uploadUrl") if isinstance(session, dict) else None

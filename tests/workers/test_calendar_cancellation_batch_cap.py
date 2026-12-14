@@ -101,5 +101,8 @@ def test_forgetting_a_calendar_refresh_drops_only_its_stamps():
 def test_calendar_handler_settles_partial_and_forgets_the_refresh_of_throttled_calendars():
     src = (_REPO / "workers" / "backup-worker" / "main.py").read_text()
     call = src.index("= await _capture_calendar_cancellations(graph_client, user_id, out_rows)")
-    after = src[call:call + 1500]
-    assert "_stamp_snapshot_degraded(" in after and "_forget_calendar_refresh(r.extra_data" in after
+    stage = src.index("await _stage_calendar_state(", call)
+    assert "_stamp_snapshot_degraded(" in src[call:stage]
+    assert "retry_calendars = set(_cal_retry)" in src[call:stage]
+    assert "retry_calendars=retry_calendars" in src[stage:src.index("# ── Inherit subjects", stage)]
+    assert "_forget_calendar_refresh(resource.extra_data, retry_calendars)" in src

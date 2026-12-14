@@ -151,6 +151,7 @@ NOT_EMAIL_BODY = {
     "_restore_file_to_sharepoint": "SharePoint rows",
     "_restore_group_thread_to_conversation": "GROUP_MAILBOX_THREAD rows",
     "_restore_event_to_calendar": "CALENDAR_EVENT rows",
+    "_replay_event_attachments": "CALENDAR_EVENT rows",
     "_restore_contact_to_mailbox": "CONTACT rows",
     "_restore_entra_user": "Entra rows", "_restore_entra_group": "Entra rows",
     "_restore_entra_app": "Entra rows", "_restore_entra_sp": "Entra rows",

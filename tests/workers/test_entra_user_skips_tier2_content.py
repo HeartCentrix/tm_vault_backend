@@ -44,6 +44,11 @@ class _Graph:
         self.calls.append("calendar")
         return {"value": [{"id": "e1"}], "@odata.deltaLink": "d"}
 
+    async def list_event_attachments(self, uid, event_id):
+        assert (uid, event_id) == ("u1", "e1")
+        self.calls.append("attachments")
+        return []
+
     async def get_user_manager(self, uid):
         return None
 
@@ -93,6 +98,7 @@ def _run(monkeypatch, owned, upload_ok=lambda path: True, snapshot=None):
 
     worker = SimpleNamespace(worker_id="t", get_sla_policy=none, _owned_elsewhere=owned_elsewhere,
                              update_resource_backup_info=none, _stamp_snapshot_degraded=stamp)
+    worker._backup_event_attachments = _bw.BackupWorker._backup_event_attachments.__get__(worker)
     resource = SimpleNamespace(id=uuid.uuid4(), external_id="u1", display_name="U",
                                type=SimpleNamespace(value="ENTRA_USER"), extra_data={})
     graph = _Graph()
@@ -111,7 +117,7 @@ def test_protected_tier2_children_own_contacts_and_calendar(monkeypatch):
 
 def test_without_tier2_owners_entra_user_still_backs_them_up(monkeypatch):
     calls, types = _run(monkeypatch, {})
-    assert sorted(calls) == ["calendar", "contacts", "profile"]
+    assert sorted(calls) == ["attachments", "calendar", "contacts", "profile"]
     assert types == {"USER_PROFILE", "USER_CONTACT", "CALENDAR_EVENT"}
 
 

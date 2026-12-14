@@ -58,8 +58,9 @@ def test_calendar_evicts_410_expired_delta_tokens():
         "a 410 must mark the calendar's token for eviction"
     )
     # And the persist step must actually evict before merging.
-    p = _region('merged_deltas = dict(ed.get("calendar_delta_tokens")', 900)
-    assert "_expired_delta_cal_ids" in p and "pop(" in p, (
+    assert "cal_delta_map, _expired_delta_cal_ids," in _region("await _stage_calendar_state(", 500)
+    p = _region("async def _stage_calendar_state(", 2000)
+    assert p.index("tokens.pop(calendar, None)") < p.index("stash_pending_cursor_map("), (
         "expired tokens must be popped BEFORE the merge, or the stale value "
         "survives and the dead cursor is resumed again"
     )

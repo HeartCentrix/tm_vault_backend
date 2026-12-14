@@ -2548,7 +2548,7 @@ class RestoreWorker:
                 resource_items, lambda it: self._get_item_metadata(it).get("raw"))
             # Re-run after a worker restart: events its first run created carry their restore key.
             events_done = await self._restored_event_keys(graph_client, resource) if job_resumed() and any(
-                it.item_type == "CALENDAR_EVENT" for it in resource_items) else set()
+                it.item_type == "CALENDAR_EVENT" for it in resource_items) else {}
             passes = ThrottlePasses(resource_items)
             async for item in passes:
                 try:
@@ -2581,13 +2581,21 @@ class RestoreWorker:
                     elif item.item_type == "CALENDAR_EVENT":
                         if item.id in series_children:
                             continue  # its series master recreates this occurrence
-                        if restore_key(item.id) not in events_done:   # else: in the calendar already
-                            cancellation_failed = await self._restore_event_to_calendar(
+                        existing = events_done.get(restore_key(item.id))
+                        if existing:
+                            cancellation_failed = 0
+                            attachment_failures = await self._replay_event_attachments(
+                                session, graph_client, _calendar_graph_user_id(resource),
+                                item, existing, check_existing=True,
+                            )
+                        else:
+                            cancellation_failed, attachment_failures = await self._restore_event_to_calendar(
                                 session, graph_client, resource, item,
                             )
-                            if cancellation_failed:
-                                failed_count += 1  # The series exists, with incomplete exclusions.
-                                incomplete_calendar_series += 1
+                        failed_count += attachment_failures
+                        if cancellation_failed:
+                            failed_count += 1
+                            incomplete_calendar_series += 1
                     elif item.item_type == "USER_CONTACT":
                         await self._restore_contact_to_mailbox(graph_client, resource, item)
                     elif item.item_type == "FILE_VERSION":
@@ -5298,16 +5306,9 @@ class RestoreWorker:
             flush=True,
         )
 
-    async def _restored_event_keys(self, graph_client, resource) -> set:
-        """Restore keys of the events in the target calendar (a resumed job only; empty if unlisted)."""
-        try:
-            done = await graph_client.list_restore_keys(f"/users/{_calendar_graph_user_id(resource)}/events")
-        except Exception as e:
-            print(f"[{self.worker_id}] resumed job: listing the calendar failed ({type(e).__name__}: {e}); "
-                  f"its events are created again", flush=True)
-            return set()
-        print(f"[{self.worker_id}] resumed job: {len(done)} events in the calendar carry a restore key", flush=True)
-        return done
+    async def _restored_event_keys(self, graph_client, resource) -> dict:
+        """A resumed event can still be missing files. Keep the destination ID."""
+        return await graph_client.list_restore_key_ids(f"/users/{_calendar_graph_user_id(resource)}/events")
 
     async def _restore_event_to_calendar(
         self,
@@ -5315,18 +5316,17 @@ class RestoreWorker:
         graph_client: GraphClient,
         resource: Resource,
         event_item: SnapshotItem,
-    ) -> int:
+    ) -> Tuple[int, int]:
         """Create an event, then replay its cancellations and attachments against the new ID.
 
-        Return the number of cancellation failures so the caller can report partial success.
+        Return separate counts of failed cancellations and failed attachments.
         """
         meta = self._get_item_metadata(event_item)
         raw_event = meta.get("raw") or {}
         if not raw_event:
             print(f"[{self.worker_id}] CALENDAR_EVENT {event_item.id} has no raw payload")
-            return 0
+            return 0, 0
 
-        original_event_id = raw_event.get("id")
         # Tier 2 USER_CALENDAR resources carry external_id = "{user}:calendar";
         # route through the helper so /users/<uuid>:calendar/events 404s
         # stop happening.
@@ -5370,7 +5370,7 @@ class RestoreWorker:
             # nothing, and the outer loop counts it correctly.
             raise RuntimeError(
                 f"create_calendar_event returned no id for "
-                f"{raw_event.get('subject', original_event_id)}"
+                f"{raw_event.get('subject', event_item.id)}"
             )
 
         cancellation_failures = 0
@@ -5393,45 +5393,84 @@ class RestoreWorker:
                     print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
                 cancellation_failures += 1
 
-        # Find captured EVENT_ATTACHMENT rows linked to the original event.
-        # External ID convention from backup-worker._backup_event_attachments:
-        #   "{event_id}::{attachment_id}"
-        if not original_event_id:
-            return cancellation_failures
-        att_stmt = (
-            select(SnapshotItem)
-            .where(
-                SnapshotItem.snapshot_id == event_item.snapshot_id,
-                SnapshotItem.item_type == "EVENT_ATTACHMENT",
-                SnapshotItem.external_id.like(f"{original_event_id}::%"),
-            )
+        missing = await self._replay_event_attachments(
+            session, graph_client, graph_user_id, event_item, new_event_id,
+            check_existing=job_resumed(),
         )
-        attachments = (await session.execute(att_stmt)).scalars().all()
-        if not attachments:
-            return cancellation_failures
+        return cancellation_failures, missing
 
-        applied = 0
-        for att in attachments:
-            att_meta = self._get_item_metadata(att)
-            content = await self._download_blob_content(att)
-            if not content:
+    @staticmethod
+    async def _existing_event_files(graph, user_id, event_id):
+        """Match duplicates by name, content, inline flag and multiplicity on resume."""
+        present = Counter()
+        for row in await graph.list_event_attachments(user_id, event_id):
+            if not row.get("@odata.type", "").endswith("fileAttachment"):
                 continue
-            try:
-                await graph_client.attach_file_to_event(
-                    user_id=graph_user_id,
-                    event_id=new_event_id,
-                    name=att.name or "attachment",
-                    content_bytes=content,
-                    content_type=att_meta.get("content_type"),
-                    is_inline=bool(att_meta.get("is_inline")),
-                )
-                applied += 1
-            except Exception as e:
-                print(f"[{self.worker_id}] event attachment replay failed: {type(e).__name__}: {e}")
+            encoded = row.get("contentBytes")
+            data = (base64.b64decode(encoded, validate=True) if encoded is not None
+                    else await graph.get_event_attachment_content(user_id, event_id, row["id"]))
+            inline = bool(row.get("isInline"))
+            cid = (row.get("contentId") or row.get("contentID")) if inline else None
+            present[(row.get("name"), hashlib.sha256(data).digest(), inline, cid)] += 1
+        return present
 
-        if applied:
-            print(f"[{self.worker_id}] [EVENT RESTORE] {raw_event.get('subject', original_event_id)} → {applied} attachment(s) restored")
-        return cancellation_failures
+    async def _replay_event_attachments(self, session, graph, user_id, event, event_id, *, check_existing):
+        """Replay only files belonging to the selected event revision, including empty files."""
+        meta = self._get_item_metadata(event)
+        parent = (meta.get("raw") or {}).get("id")
+        if not parent:
+            return 0
+        # Legacy rows lack parent_external_id. Use an escaped prefix to keep
+        # underscores and percent signs in an event ID literal.
+        files = (await session.execute(select(SnapshotItem).where(
+            SnapshotItem.snapshot_id == event.snapshot_id,
+            SnapshotItem.item_type == "EVENT_ATTACHMENT",
+            SnapshotItem.external_id.startswith(f"{parent}::", autoescape=True),
+        ))).scalars().all()
+        expected = meta.get("event_attachment_ids")
+        failures = 0
+        if expected is not None:
+            keys = {f"{parent}::{key}" for key in expected}
+            files = [row for row in files if row.external_id in keys]
+            failures = len(keys.difference(row.external_id for row in files))
+            if failures:
+                item_failed(event.id, parent, event.name, f"{failures} attachment record(s) missing")
+        if not files:
+            return failures
+        present = await self._existing_event_files(graph, user_id, event_id) if check_existing else Counter()
+        for row in files:
+            try:
+                await self._attach_event_file(graph, user_id, event_id, row, present)
+            except Exception as exc:
+                item_failed(row.id, row.external_id, row.name, f"{type(exc).__name__}: {exc}")
+                failures += 1
+        return failures
+
+    async def _attach_event_file(self, graph, user_id, event_id, row, present):
+        meta = self._get_item_metadata(row)
+        content = await self._download_blob_content(row)
+        if content is None:
+            kind = meta.get("attachment_kind", "attachment").rsplit(".", 1)[-1]
+            raise ValueError(f"{kind} bytes could not be read from the backup")
+        name = row.name or "attachment"
+        inline = bool(meta.get("is_inline"))
+        key = (name, hashlib.sha256(content).digest(), inline, meta.get("content_id") if inline else None)
+        if present[key]:
+            present[key] -= 1
+            return
+        options = {"content_type": meta.get("content_type"), "is_inline": inline}
+        if meta.get("content_id"):
+            options["content_id"] = meta["content_id"]
+        if len(content) >= 3 * 1024 * 1024:
+            await graph.upload_large_attachment(
+                user_id, event_id, name, len(content), content, parent="events", **options,
+            )
+            return
+        result = await graph.attach_file_to_event(
+            user_id=user_id, event_id=event_id, name=name, content_bytes=content, **options,
+        )
+        if result is None:
+            raise RuntimeError("Microsoft refused the attachment upload")
 
     async def _restore_contact_to_mailbox(
         self,
@@ -5541,23 +5580,38 @@ class RestoreWorker:
         print(f"[{self.worker_id}] [VERSION RESTORE] {original_name} v={version_id} → {versioned_name}")
 
     async def _download_blob_content(self, item: SnapshotItem) -> Optional[bytes]:
-        """Fetch a SnapshotItem's content from Azure Blob Storage. Returns the
+        """Read the item from its original storage backend. Returns the
         raw bytes or None on failure (logged). Used by version + attachment
         restore paths where the original `raw_data.content` isn't available."""
         if not item.blob_path:
             return None
         try:
             from shared.azure_storage import azure_storage_manager
-            shard = azure_storage_manager.get_shard_for_resource(
-                str(item.tenant_id), str(item.tenant_id),
-            )
-            # Blob path stored on SnapshotItem includes the container-relative path.
-            # Container name follows the same workload mapping used at backup time;
-            # for FILE / FILE_VERSION it's the "files" container.
-            container = azure_storage_manager.get_container_name(str(item.tenant_id), "files")
-            blob_client = shard.get_blob_client(container, item.blob_path)
-            stream = await blob_client.download_blob()
-            return await stream.readall()
+            # SnapshotItem has no resource_id column. Use the original shard even
+            # after a backend switch or a retention merge into a newer snapshot.
+            if isinstance(item, SnapshotItem) and getattr(item, "resource_id", None) is None:
+                resource_id = (item.extra_data or {}).get("source_resource_id")
+                if not resource_id:
+                    async with async_session_factory() as db:
+                        resource_id = await db.scalar(select(Snapshot.resource_id).where(
+                            Snapshot.id == item.snapshot_id, Snapshot.tenant_id == item.tenant_id))
+                if not resource_id:
+                    raise ValueError("source resource for shard routing is missing")
+                item.resource_id = resource_id
+            shard = azure_storage_manager.get_shard_for_item(item)
+            # Containers the backup worker writes these rows to: FILE_VERSION -> "files";
+            # EVENT_ATTACHMENT -> "mailbox" (USER_CALENDAR) or "entra" (ENTRA_USER calendar).
+            workloads = ("mailbox", "entra") if item.item_type == "EVENT_ATTACHMENT" else ("files",)
+            for workload in workloads:
+                container = azure_storage_manager.get_container_name(str(item.tenant_id), workload)
+                data = await shard.download_blob(container, item.blob_path)
+                if data is not None:
+                    checksum = getattr(item, "content_checksum", None)
+                    if item.item_type == "EVENT_ATTACHMENT" and checksum and hashlib.sha256(data).hexdigest() != checksum:
+                        raise ValueError("event attachment checksum mismatch")
+                    return data
+            print(f"[{self.worker_id}] [DOWNLOAD] {item.blob_path} not in {workloads}")
+            return None
         except Exception as e:
             print(f"[{self.worker_id}] [DOWNLOAD] failed for {item.blob_path}: {type(e).__name__}: {e}")
             return None
