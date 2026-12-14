@@ -7,3 +7,4 @@
 | What did the tests actually cover? | [Failure cases, live sample, and scale check](backup-completion-checks.md) |
 | How can I reproduce the database checks? | [Test commands](backup-completion-checks.md#reproduction) |
 | How are missing event files detected, retried and restored? | [Calendar attachments, live recovery and storage failure tests](calendar-attachments.md) |
+| Why did a Teams chat finish partial? | [Teams capture evidence and retry checks](teams-partial-reasons.md) |

@@ -6,7 +6,7 @@ import logging
 import pytest
 from sqlalchemy import delete, func, select
 
-from test_chat_capture_postgres import adapters, message, run_capture, store
+from test_chat_capture_postgres import VIDEO, adapters, message, run_capture, store
 from test_chat_catalogue_reads import snapshot_api
 from shared.models import Snapshot, SnapshotItem
 
@@ -184,7 +184,7 @@ async def test_hosted_content_microsoft_cannot_serve_is_recorded_not_partial(sto
     the failure is still logged with its status."""
     from shared.models import ChatItemVersion
     caplog.set_level(logging.INFO, logger='shared.chat_capture')
-    adapters.source.messages = [dict(message(hosted=True), etag='stable')]
+    adapters.source.messages = [dict(message(hosted=True, hosted_id=VIDEO if status == 500 else 'image'), etag='stable')]
     _hosted_unavailable(adapters, status)
     _, result = await run_capture(store, adapters)
     assert result.outcome == 'complete' and result.item_count == 2

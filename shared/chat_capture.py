@@ -627,10 +627,10 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
             mark("stage")
         return report(item)
 
-def _source_unavailable(exc) -> bool:
+def _source_unavailable(exc, kind=None, graph_id=None) -> bool:
     """See ``source_unavailable``: only Graph errors qualify."""
-    return isinstance(exc, ChatGraphError) and source_unavailable(getattr(exc, "status_code", None),
-                                                                  getattr(exc, "code", None))
+    return isinstance(exc, ChatGraphError) and source_unavailable(
+        getattr(exc, "status_code", None), getattr(exc, "code", None), kind, graph_id)
 
 
 def _without_home_tenant(message: dict, home_tenant) -> dict:
@@ -736,7 +736,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             raise
         except Exception as exc:
             ledger.failure(observation, kind, exc, child["id"], identifier)
-            if _source_unavailable(exc):
+            if _source_unavailable(exc, kind, child["id"]):
                 ledger.unavailable(observation, kind, child["id"], identifier)
                 captured = CapturedChatItem(kind, child["id"], identifier,
                                             {**child, SOURCE_UNAVAILABLE_FIELD: True}, None)
@@ -814,13 +814,16 @@ async def _known_unavailable(factory, scope) -> set:
     """(graph id, parent id) of this chat's hosted contents already recorded unavailable (byte-less).
     That is final: a re-read records them unavailable again without a request (Railway 2026-11-06:
     every re-read of a 1:1 chat fetched a call recording's /views/video, which Microsoft never serves;
-    the recording itself is backed up from the organizer's OneDrive). A new hosted id is fetched."""
+    the recording itself is backed up from the organizer's OneDrive). A new hosted id is fetched.
+    Only videos: older builds also recorded an image's 500 unavailable, so other items are asked again."""
+    from shared.chat_capture_graph import _hosted_view
+
     async def find(session):
         return set((await session.execute(select(ChatItemVersion.graph_id, ChatItemVersion.parent_graph_id).where(
             ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
             ChatItemVersion.item_type == "CHAT_HOSTED_CONTENT", ChatItemVersion.object_id.is_(None),
             func.cast(ChatItemVersion.payload, JSONB)[SOURCE_UNAVAILABLE_FIELD].astext == "true"))).all())
-    return await run_catalogue_transaction(factory, find)
+    return {(g, p) for g, p in await run_catalogue_transaction(factory, find) if _hosted_view(g) == "video"}
 
 
 async def _observe_pages(*, scope, keeper, factory, source, ledger, observation, exclude_message, folder_path,
