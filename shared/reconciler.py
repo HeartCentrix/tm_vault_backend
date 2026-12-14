@@ -22,7 +22,7 @@ from typing import List, Optional
 
 from sqlalchemy import text
 
-from shared.batch_rollup import job_partial_sql
+from shared.batch_rollup import BULK_HAS_GAPS_SQL, job_partial_sql
 from shared.copy_workflow import pending_copy_sql
 
 
@@ -858,7 +858,7 @@ async def sweep_orphans(session) -> SweepStats:
                                   -- SKIPPED: concurrency placeholder, done not failed
                                   AND s.status::text IN ('COMPLETED', 'PARTIAL', 'SKIPPED')
                            ) THEN 'FAILED'::jobstatus
-                           WHEN {job_partial_sql('j.id')} THEN 'PARTIAL'::jobstatus
+                           WHEN {job_partial_sql('j.id')} OR {BULK_HAS_GAPS_SQL} THEN 'PARTIAL'::jobstatus
                            ELSE 'COMPLETED'::jobstatus
                        END,
                        completed_at     = NOW(),
@@ -872,8 +872,30 @@ async def sweep_orphans(session) -> SweepStats:
                         WHERE s.job_id = j.id
                           AND s.status = 'IN_PROGRESS'::snapshotstatus
                    )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM snapshot_partitions sp
+                        WHERE sp.job_id = j.id AND sp.status NOT IN ('COMPLETED','FAILED')
+                   )
                    AND EXISTS (
                        SELECT 1 FROM snapshots s WHERE s.job_id = j.id
+                   )
+                   -- A bulk member whose resource exists but has no snapshot
+                   -- yet may still be in intake: hold while the job's
+                   -- snapshots are fresh (intake creates them back to back).
+                   -- Past the grace, or for deleted resources, flip as before.
+                   AND NOT (
+                       EXISTS (
+                           SELECT 1 FROM unnest(j.batch_resource_ids) AS m(rid)
+                            WHERE EXISTS (SELECT 1 FROM resources r WHERE r.id = m.rid)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM snapshots s
+                                   WHERE s.job_id = j.id AND s.resource_id = m.rid)
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM snapshots s
+                            WHERE s.job_id = j.id
+                              AND s.created_at > (NOW() AT TIME ZONE 'UTC') - INTERVAL '10 minutes'
+                       )
                    )
                 RETURNING j.id, j.status::text
                 """

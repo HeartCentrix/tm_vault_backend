@@ -445,3 +445,52 @@ async def test_batch_with_every_subrequest_throttled_still_defers():
         client = AdmittedHttpClient(raw, Owner(), limiter=BatchLimiter())
         with pytest.raises(ProviderDeferred):
             await client.post('https://graph.microsoft.com/v1.0/$batch', json=payload)
+
+
+class _SilentAfterFirstChunk(httpx.AsyncByteStream):
+    """Microsoft sends one chunk, then nothing, while the shared connection stays open."""
+    async def __aiter__(self):
+        yield b'first'
+        import asyncio
+        await asyncio.Event().wait()
+    async def aclose(self):
+        pass
+
+
+async def test_a_streamed_body_that_goes_silent_raises_read_timeout_after_the_idle_bound(monkeypatch):
+    import asyncio
+    from shared.provider_http import AdmittedHttpClient
+    monkeypatch.setenv('PROVIDER_STREAM_IDLE_S', '0.2')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, stream=_SilentAfterFirstChunk()))) as raw:
+        client = AdmittedHttpClient(raw, Owner(), limiter=Limiter())
+        chunks = []
+        async with client.stream('GET', 'https://graph.microsoft.com/v1.0/sites/s/drives/d/items/i/content') as response:
+            with pytest.raises(httpx.ReadTimeout):
+                async with asyncio.timeout(3):   # the hang this guards against
+                    async for chunk in response.aiter_bytes():
+                        chunks.append(chunk)
+        assert chunks == [b'first']
+
+
+async def test_every_streamed_chunk_is_turn_liveness():
+    from shared import resource_progress as rp
+    from shared.provider_http import AdmittedHttpClient
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'one'
+            entry.last_progress = 0.0   # the stall clock as it stood before the next chunk
+            yield b'two'
+        async def aclose(self):
+            pass
+    handle = rp.begin_turn('stream-liveness', snapshot='s1')
+    entry = handle[0]
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, stream=Body()))) as raw:
+            client = AdmittedHttpClient(raw, Owner(), limiter=Limiter())
+            async with client.stream('GET', 'https://graph.microsoft.com/v1.0/sites/s/drives/d/items/i/content') as response:
+                assert await response.aread() == b'onetwo'
+        assert entry.last_progress > 0
+    finally:
+        rp.end_turn(handle)

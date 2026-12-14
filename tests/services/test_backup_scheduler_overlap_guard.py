@@ -518,3 +518,31 @@ def test_alert_send_isolates_per_violation_failures():
         "the try/except must be INSIDE the loop so one bad violation "
         "doesn't abort every later alert"
     )
+
+
+# ─── L8: QUEUED bulk job no worker ever started ────────────────────────
+
+def test_bulk_requeue_backs_off_exponentially_to_an_hour():
+    t0 = datetime(2026, 12, 1)
+    # attempts → minutes since the last publish before the next one is due
+    for attempts, due_min in ((0, 3), (1, 6), (2, 12), (3, 24), (4, 48), (5, 60), (9, 60)):
+        before = t0 + timedelta(minutes=due_min) - timedelta(seconds=1)
+        at = t0 + timedelta(minutes=due_min)
+        assert dp.bulk_requeue_action(t0, t0, attempts, before, 86400) == "wait"
+        assert dp.bulk_requeue_action(t0, t0, attempts, at, 86400) == "publish"
+
+
+def test_bulk_requeue_waits_from_the_last_publish_not_creation():
+    t0 = datetime(2026, 12, 1)
+    last = t0 + timedelta(hours=2)
+    assert dp.bulk_requeue_action(t0, last, 3, last + timedelta(minutes=23), 86400) == "wait"
+    # Upgraded rows may carry no updated_at: fall back to created_at.
+    assert dp.bulk_requeue_action(t0, None, 0, t0 + timedelta(minutes=3), 86400) == "publish"
+
+
+def test_bulk_requeue_fails_only_past_the_age_limit():
+    t0 = datetime(2026, 12, 1)
+    # Many attempts alone never fail a job queued behind a long backlog.
+    assert dp.bulk_requeue_action(t0, t0, 50, t0 + timedelta(hours=23), 86400) != "fail"
+    assert dp.bulk_requeue_action(t0, t0, 0, t0 + timedelta(hours=24), 86400) == "fail"
+    assert dp.bulk_requeue_action(t0, t0, 0, t0 + timedelta(days=9), 0) == "publish"

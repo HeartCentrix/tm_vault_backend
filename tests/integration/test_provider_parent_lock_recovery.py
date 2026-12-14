@@ -1,5 +1,6 @@
 """Parent lock contention and ownership recovery on real PostgreSQL."""
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -8,8 +9,10 @@ import pytest
 from sqlalchemy import event, select, text, update
 
 from shared import models, provider_work as work, provider_runtime as runtime
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
 from test_provider_work_postgres import claim, enqueue
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 
@@ -23,7 +26,7 @@ async def test_waiting_parent_guard_allows_sibling_foreign_key_write(store, guar
 
     def record(conn, cursor, statement, parameters, context, executemany):
         sql = statement.lower()
-        if 'from snapshots' in sql and 'for ' in sql:
+        if 'from snapshots' in sql and 'for ' in sql and 'from jobs' not in sql:
             reached_snapshot.set()
 
     async def guard():
@@ -65,6 +68,75 @@ async def sibling(store, first):
         await db.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
             .values(job_id=first.job_id, resource_id=resource.id))
         return await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0)
+
+
+async def test_ownership_guard_uses_five_statements_and_no_batch_array(store):
+    receipt = await enqueue(store)
+    owner = await claim(store)
+    sql = []
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        sql.append(statement.lower())
+
+    async with store.factory.begin() as db:
+        await db.execute(text("SET LOCAL lock_timeout = '17s'"))
+        event.listen(store.engine.sync_engine, 'before_cursor_execute', capture)
+        try:
+            row, job, snapshot, _ = await work._owned(db, owner)
+        finally:
+            event.remove(store.engine.sync_engine, 'before_cursor_execute', capture)
+        assert (row.id, job.id, snapshot.id) == (receipt.work_id, receipt.job_id, receipt.snapshot_id)
+        assert await db.scalar(text("SHOW lock_timeout")) == '17s'
+    assert len(sql) <= 5, [s[:42] for s in sql]
+    assert not any('batch_resource_ids' in s for s in sql)
+
+
+async def test_same_owner_cannot_mix_sibling_claims_or_jobs(store):
+    first = await enqueue(store)
+    await sibling(store, first)
+    worker = uuid4()
+    async with store.factory.begin() as db:
+        a = await work.claim_due_work(db, owner_id=worker)
+    async with store.factory.begin() as db:
+        b = await work.claim_due_work(db, owner_id=worker)
+    assert a.generation == b.generation and a.parent_token == b.parent_token
+    for bad in (replace(a, snapshot_id=b.snapshot_id), replace(a, job_id=uuid4())):
+        with pytest.raises(work.ProviderWorkConflict):
+            async with store.factory.begin() as db:
+                await work.record_unit_checkpoint(db, bad, unit_key='page', kind='mail')
+    async with store.factory.begin() as db:
+        assert not await db.scalar(select(models.ProviderWorkUnit.id))
+        await work.record_unit_checkpoint(db, a, unit_key='page', kind='mail')
+
+
+async def test_lease_expiring_while_waiting_for_work_lock_cannot_checkpoint(store):
+    await enqueue(store)
+    owner = await claim(store)
+    waiting = asyncio.Event()
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if 'FROM provider_work ' in statement.replace('\n', ' ') and 'FOR UPDATE' in statement:
+            waiting.set()
+
+    async def checkpoint():
+        async with store.factory.begin() as db:
+            await work.record_unit_checkpoint(db, owner, unit_key='late', kind='mail')
+
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE provider_work SET lease_expires_at=clock_timestamp()+interval '300 ms'"))
+    async with store.factory.begin() as holder:
+        await holder.execute(text('SELECT id FROM provider_work FOR UPDATE'))
+        event.listen(store.engine.sync_engine, 'before_cursor_execute', record)
+        task = asyncio.create_task(checkpoint())
+        try:
+            await asyncio.wait_for(waiting.wait(), 3)
+            await holder.execute(text("SELECT pg_sleep(greatest(0, extract(epoch FROM "
+                                      "lease_expires_at-clock_timestamp())) + 0.02) FROM provider_work"))
+        finally:
+            event.remove(store.engine.sync_engine, 'before_cursor_execute', record)
+    with pytest.raises(work.ProviderWorkConflict):
+        await asyncio.wait_for(task, 3)
+    async with store.factory() as db:
+        assert not await db.scalar(select(models.ProviderWorkUnit.id))
 
 
 @pytest.mark.parametrize('operation', ['validate', 'finish'])

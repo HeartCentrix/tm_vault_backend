@@ -152,7 +152,7 @@ def _row(rtype="USER_MAIL", last_backup_at=None):
 def wired(monkeypatch):
     dp = sched.dispatch_policy
     monkeypatch.setattr(dp, "build_inflight_resource_count_query", lambda pid: _Q_INFLIGHT_COUNT)
-    monkeypatch.setattr(dp, "build_inflight_resource_ids_query", lambda: _Q_INFLIGHT_IDS)
+    monkeypatch.setattr(dp, "build_inflight_resource_ids_query", lambda *_: _Q_INFLIGHT_IDS)
     monkeypatch.setattr(dp, "build_drain_candidates_query", lambda pid, since, types_: _Q_CANDIDATES)
     monkeypatch.setattr(dp, "build_cycle_batch_id_query", lambda pid, since: _Q_BATCH_ID)
     monkeypatch.setattr(dp, "build_cycle_max_wave_query", lambda pid, since: _Q_MAX_WAVE)

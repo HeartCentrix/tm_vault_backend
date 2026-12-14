@@ -13,10 +13,12 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select, text
 
-from test_chat_catalogue_postgres import store  # noqa: F401
+import test_chat_catalogue_postgres as _catalogue
 from test_chat_presentation import drain_labels
 from shared import copy_workflow, lease as lease_mod, models
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 LABELS = [{"chat_id": "chat-a", "folder_path": "chats/Frozen", "quality": 3, "provenance": "current_topic"}]
@@ -179,3 +181,29 @@ async def test_refused_shard_is_requeued_unless_its_lease_moved(store, monkeypat
     else:
         assert (row.status, row.lease_owner_id, row.retry_count) == ("QUEUED", None, 1)
         assert await w._claim_partition(second, w.worker_id) is not None
+
+
+async def test_a_refused_shard_under_provider_work_is_retried_not_failed(store, monkeypatch, bw):
+    """Under provider work the refusal returned with the shard still running; L7 then failed the shard."""
+    from shared import provider_work as work
+    from shared.provider_runtime import ProviderWorkRunner
+    scope, _, second = await prepare(store, monkeypatch, bw, "CHATS")
+    async with store.factory.begin() as db:
+        receipt = await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0,
+                                         partition_id=second, partition_token=1)
+    w = worker(bw)
+
+    async def refused(*args, **kwargs):
+        raise ChatCatalogueWorkLeaseMoved("ownership check refused this attempt")
+    w.create_snapshot = refused
+
+    async def resume(claim):
+        return await run_shard(w, "CHATS", second)
+
+    assert (await ProviderWorkRunner(store.factory, resume, AsyncMock()).run_once())["provider_waiting"]
+    row = await partition(store, second)
+    async with store.factory() as db:
+        provider_row = await db.get(models.ProviderWork, receipt.work_id)
+    assert row.status == "IN_PROGRESS", "a refused attempt is not a failed shard"
+    assert provider_row.state == "WAITING" and provider_row.last_reason == "ownership_moved"
+    assert provider_row.continuation["no_progress_turns"] == 1

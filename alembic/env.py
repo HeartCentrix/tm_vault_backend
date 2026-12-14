@@ -9,7 +9,8 @@ Run order
    change is a new revision file.
 
 2. `online` mode (the only mode we run): drives the async engine
-   from `shared.database.engine` using `run_sync(do_run_migrations)`
+   built from `shared.database._engine_kwargs` (no client statement
+   bound) using `run_sync(do_run_migrations)`
    — Alembic's async pattern. Falls back to a one-off engine when
    imported standalone (e.g. CI runs `alembic upgrade head` against
    a fresh DB with no app loaded).
@@ -18,7 +19,7 @@ Run order
    without a live connection. Useful for review (PR-time) and for
    running migrations manually via psql.
 
-Why we route through `shared.database.engine` when available
+Why we reuse `shared.database`'s engine config when available
 ------------------------------------------------------------
 The app uses `statement_cache_size=0` (see `shared/database.py`)
 because asyncpg's prepared-statement cache survives DDL, producing
@@ -110,14 +111,22 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_migrations_online() -> None:
     """Run migrations against an async engine.
 
-    Tries to reuse `shared.database.engine` so we share pool / cache
-    config. If that isn't importable in this context (CI bootstrap),
-    falls back to building a one-off engine from the resolved DSN.
+    Builds a one-off engine from `shared.database._engine_kwargs` so we
+    share the cache/search_path config, without the app's client-side
+    statement bound. If that isn't importable in this context (CI
+    bootstrap), falls back to a plain engine from the resolved DSN.
     """
     engine = None
     try:
-        from shared.database import engine as _shared_engine
-        engine = _shared_engine
+        # Same connect config as the app minus its client-side statement bound
+        # (DB_COMMAND_TIMEOUT_S): online index builds legitimately run longer.
+        from sqlalchemy.ext.asyncio import create_async_engine
+        from shared.database import _engine_kwargs
+        kwargs = _engine_kwargs()
+        kwargs["connect_args"]["command_timeout"] = None
+        for pool_only in ("pool_size", "max_overflow", "pool_timeout", "pool_use_lifo"):
+            kwargs.pop(pool_only, None)
+        engine = create_async_engine(_get_dsn(), poolclass=pool.NullPool, **kwargs)
     except Exception:
         engine = None
 

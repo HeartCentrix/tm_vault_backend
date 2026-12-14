@@ -4,10 +4,12 @@ from uuid import uuid4
 from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select, update
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
 from test_archive_capture_postgres import capture, observed_item, content_row, BASE
 import importlib.util
 from pathlib import Path
+
+store = _catalogue.store
 _spec = importlib.util.spec_from_file_location('archive_worker_regression_fixture', Path(__file__).parents[1] / 'workers/test_durable_copy_worker_handoff.py')
 _fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_fixture)
@@ -317,3 +319,77 @@ def test_failure_reason_reports_http_status_and_stays_short():
     assert text.startswith('214,880 items identity_conflict (Former Employees/')
     assert '18 folders count_shortfall (A)' in text and '6 folders HTTP 404 (B, C)' in text
     assert len(text) <= 300
+
+
+async def test_archive_finalizer_leaves_job_and_snapshot_to_lease_renewals(store, monkeypatch, worker_module):
+    """archive_final_gate reads the whole inventory (1.1 M items) inside the terminal transaction. Holding the
+    job and snapshot FOR UPDATE there blocked the KEY SHARE that this turn's and every sibling leaf's lease
+    renewal takes (provider_work._parents, 120 s lock timeout: the turns are cancelled)."""
+    from sqlalchemy import text
+    from shared import archive_capture, copy_workflow, chat_presentation
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': []}, BASE)
+    async with store.factory() as db:
+        snapshot = await db.get(models.Snapshot, ledger.fence.snapshot_id)
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    monkeypatch.setattr(copy_workflow, 'has_pending_copy', AsyncMock(return_value=False))
+    monkeypatch.setattr(copy_workflow, 'verify_copy_resume', AsyncMock(return_value=True))
+    monkeypatch.setattr(chat_presentation, 'presentation_ready', AsyncMock(return_value=True))
+    async def coerce(snapshot, proposed): return proposed
+    monkeypatch.setattr(worker_module, '_coerce_snapshot_terminal_on_cancel', coerce)
+    seen = []
+    real_gate = archive_capture.archive_final_gate
+    async def gate(db, live, **kw):
+        async with store.factory.begin() as renewal:
+            for table, rid in (('jobs', live.job_id), ('snapshots', live.id)):
+                seen.append(await renewal.scalar(text(f'SELECT id FROM {table} WHERE id=:i FOR KEY SHARE NOWAIT'),
+                                                 {'i': rid}))
+        return await real_gate(db, live, **kw)
+    monkeypatch.setattr(archive_capture, 'archive_final_gate', gate)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'archive-finalizer-locks'
+    worker.flush_version_rows = AsyncMock(return_value=0)
+    result = {'item_count': 0, 'new_item_count': 0, 'bytes_total': 0, 'bytes_added': 0,
+              'archive_snapshot_token': 0, 'archive_job_token': 0,
+              'archive_capture_generation': str(ledger.generation)}
+    async with store.factory() as caller:
+        async with asyncio.timeout(10):
+            await worker.complete_snapshot(caller, snapshot, result)
+    assert seen == [snapshot.job_id, snapshot.id]
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, snapshot.id)).status == models.SnapshotStatus.COMPLETED
+
+
+async def test_archive_finalize_runs_under_the_statement_bound(store, monkeypatch, worker_module):
+    """archive_final_gate reads the whole inventory with no bound (retried 8x by run_with_db_retry). Under
+    ARCHIVE_STATEMENT_TIMEOUT_S it ends as a retryable error naming the step, and the run stays open."""
+    from sqlalchemy import text
+    from shared import archive_capture, copy_workflow, chat_presentation
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': []}, BASE)
+    async with store.factory() as db:
+        snapshot = await db.get(models.Snapshot, ledger.fence.snapshot_id)
+    monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '0.2')
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    monkeypatch.setattr(copy_workflow, 'has_pending_copy', AsyncMock(return_value=False))
+    monkeypatch.setattr(copy_workflow, 'verify_copy_resume', AsyncMock(return_value=True))
+    monkeypatch.setattr(chat_presentation, 'presentation_ready', AsyncMock(return_value=True))
+    real_gate = archive_capture.archive_final_gate
+    async def slow_gate(db, live, **kw):
+        await db.execute(text('SELECT pg_sleep(1)'))      # a 1.1 M-item gate
+        return await real_gate(db, live, **kw)
+    monkeypatch.setattr(archive_capture, 'archive_final_gate', slow_gate)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'archive-finalize-bound'
+    worker.flush_version_rows = AsyncMock(return_value=0)
+    result = {'item_count': 0, 'new_item_count': 0, 'bytes_total': 0, 'bytes_added': 0,
+              'archive_snapshot_token': 0, 'archive_job_token': 0,
+              'archive_capture_generation': str(ledger.generation)}
+    with pytest.raises(worker_module.EnumerationFailed, match='archive finalize exceeded'):
+        async with store.factory() as caller:
+            async with asyncio.timeout(10):
+                await worker.complete_snapshot(caller, snapshot, result)
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, snapshot.id)).status == models.SnapshotStatus.IN_PROGRESS

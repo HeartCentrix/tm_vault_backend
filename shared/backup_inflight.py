@@ -55,7 +55,7 @@ def snapshot_is_placeholder():
     ).in_(("true", "t", "1"))
 
 
-def inflight_members(policy_id: Any = None):
+def inflight_members(policy_id: Any = None, created_after: Any = None):
     """``(job_id, job_status, resource_id)`` — one row per member of every
     QUEUED/RUNNING BACKUP job, optionally only jobs stamped
     ``spec.sla_policy_id = policy_id``.
@@ -73,6 +73,8 @@ def inflight_members(policy_id: Any = None):
     ]
     if policy_id is not None:
         conds.append(Job.spec["sla_policy_id"].as_string() == str(policy_id))
+    if created_after is not None:
+        conds.append(Job.created_at >= created_after)
     batch_shape = select(
         Job.id.label("job_id"),
         Job.status.label("job_status"),

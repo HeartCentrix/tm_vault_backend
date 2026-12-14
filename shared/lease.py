@@ -459,14 +459,21 @@ class LeaseExtender:
                 ("snapshot_partitions", "IN_PROGRESS"),
                 ("jobs", "RUNNING"),
             ):
+                # SKIP LOCKED: a row another transaction holds (an archive statement
+                # runs up to ARCHIVE_STATEMENT_TIMEOUT_S inside its snapshot lock) is
+                # bumped next round. Waiting for it parked this one UPDATE — every
+                # other row of the worker missed its bump too.
                 if not scoped:
                     await session.execute(
                         text(
                             f"""
                             UPDATE {table}
                                SET lease_expires_at = NOW() + (:ttl * INTERVAL '1 second')
-                             WHERE lease_owner_id = cast(:owner AS uuid)
-                               AND status::text = :sts
+                             WHERE id = ANY(ARRAY(
+                                   SELECT id FROM {table}
+                                    WHERE lease_owner_id = cast(:owner AS uuid)
+                                      AND status::text = :sts
+                                      FOR NO KEY UPDATE SKIP LOCKED))
                             """
                         ),
                         {"owner": self.owner_id, "ttl": self.ttl_seconds, "sts": in_prog},
@@ -475,15 +482,23 @@ class LeaseExtender:
                 ids = registered_ids(table)
                 if not ids:
                     continue
-                renewed = (await session.execute(
+                # Returns the rows to forget: locked here and no longer ours/active,
+                # or gone. A busy (skipped) row stays registered.
+                dropped = (await session.execute(
                     text(
                         f"""
-                        UPDATE {table}
-                           SET lease_expires_at = NOW() + (:ttl * INTERVAL '1 second')
-                         WHERE lease_owner_id = cast(:owner AS uuid)
-                           AND status::text = :sts
-                           AND id = ANY(cast(:ids AS uuid[]))
-                     RETURNING id
+                        WITH locked AS (
+                            SELECT id, (lease_owner_id = cast(:owner AS uuid)
+                                        AND status::text = :sts) AS ours
+                              FROM {table} WHERE id = ANY(cast(:ids AS uuid[]))
+                               FOR NO KEY UPDATE SKIP LOCKED),
+                        bumped AS (
+                            UPDATE {table} t
+                               SET lease_expires_at = NOW() + (:ttl * INTERVAL '1 second')
+                              FROM locked WHERE t.id = locked.id AND locked.ours)
+                        SELECT cast(u.id AS text) FROM unnest(cast(:ids AS uuid[])) u(id)
+                         WHERE u.id IN (SELECT id FROM locked WHERE ours IS NOT TRUE)
+                            OR NOT EXISTS (SELECT 1 FROM {table} x WHERE x.id = u.id)
                         """
                     ),
                     {
@@ -493,14 +508,12 @@ class LeaseExtender:
                         "ids": ids,
                     },
                 )).all()
-                kept = {str(r[0]) for r in renewed}
-                for rid in ids:
-                    if rid not in kept:
-                        # Terminal, released, or re-leased by someone
-                        # else: nothing left for this process to keep
-                        # alive, and a forgotten unregister must not
-                        # grow the set forever.
-                        unregister(table, rid)
+                for (rid,) in dropped:
+                    # Terminal, released, re-leased by someone else, or
+                    # deleted: nothing left for this process to keep
+                    # alive, and a forgotten unregister must not grow
+                    # the set forever.
+                    unregister(table, rid)
             await session.commit()
 
     async def _loop(self) -> None:

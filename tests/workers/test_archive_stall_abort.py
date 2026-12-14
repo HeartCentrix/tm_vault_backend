@@ -241,3 +241,41 @@ def test_stall_guard_disabled_when_threshold_is_zero(monkeypatch):
             worker_id="wk", settings=_settings(ARCHIVE_STALL_ABORT_S=0),
             load_prev=_load_prev, persist_batch=_persist, carry_forward=_carry,
         ), timeout=2)
+
+
+def test_stall_guard_keeps_cancelling_until_the_run_ends(monkeypatch):
+    """LIVENESS-AUDIT L11: the guard cancelled once and returned. A cancel that is swallowed (py3.11
+    wait_for returns the result when the inner future finished in the same tick, d280200's walker lanes)
+    left the run unguarded, and the next hang lasted forever."""
+    import shared.database as dbmod
+    monkeypatch.setattr(dbmod, "async_session_factory", lambda: _StubSession(),
+                        raising=False)
+
+    class _SwallowsFirstCancel(_HangingGraph):
+        async def _post_json(self, url, body, timeout=None):
+            self.post_calls += 1
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass                        # the swallowed cancel
+            await asyncio.Event().wait()   # and a later hang
+            raise AssertionError("unreachable")
+
+    graph = _SwallowsFirstCancel([{"id": "i1", "changeKey": "ck1"}])
+
+    async def main():
+        # asyncio.wait, not wait_for: a timeout must not hand the run the second cancel the guard owes it.
+        run = asyncio.ensure_future(ab.run_archive_backup(
+            graph, _resource(), _snapshot(), _tenant(),
+            worker_id="wk", settings=_settings(),
+            load_prev=_load_prev, persist_batch=_persist, carry_forward=_carry,
+        ))
+        done, _ = await asyncio.wait({run}, timeout=3)
+        if not done:
+            run.cancel()
+            await asyncio.wait({run}, timeout=1)
+            pytest.fail("the run outlived the stall guard's one-shot cancel")
+        return run.result()
+
+    with pytest.raises(ab.EnumerationFailed, match="progress"):
+        _run(main(), timeout=10)

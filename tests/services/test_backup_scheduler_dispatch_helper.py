@@ -133,7 +133,7 @@ def _resource(rtype="USER_MAIL", last_backup_at=None):
 def wired(monkeypatch):
     dp = sched.dispatch_policy
     monkeypatch.setattr(dp, "build_scheduled_inflight_query", lambda pid: _Q_INFLIGHT_JOBS)
-    monkeypatch.setattr(dp, "build_inflight_resource_ids_query", lambda: _Q_INFLIGHT_IDS)
+    monkeypatch.setattr(dp, "build_inflight_resource_ids_query", lambda *_: _Q_INFLIGHT_IDS)
     monkeypatch.setattr(dp, "build_inflight_resource_count_query", lambda pid: _Q_INFLIGHT_COUNT)
 
     events: list = []

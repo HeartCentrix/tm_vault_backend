@@ -61,6 +61,9 @@ class _FakeSession:
     async def rollback(self):
         pass
 
+    def begin_nested(self):     # set_client_check's one-time probe savepoint
+        return self
+
 
 def _wire(monkeypatch, grants):
     sessions: list = []

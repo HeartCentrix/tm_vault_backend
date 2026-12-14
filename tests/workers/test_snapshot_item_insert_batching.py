@@ -69,10 +69,13 @@ def test_progress_counts_rows_actually_inserted_not_conflicting_retries():
     snap, tenant = uuid4(), uuid4()
     rows = [{"snapshot_id": snap, "tenant_id": tenant, "external_id": f"a{n}", "item_type": "EMAIL_ATTACHMENT",
              "name": f"a{n}", "parent_external_id": "m", "content_size": 10} for n in range(4)]
-    session, handle = Returning(), rp.begin_turn("w-insert", snapshot="s", type="USER_MAIL", name="Mail")
+    from sqlalchemy.orm import Session
+    session, handle = Returning(), rp.begin_turn("w-insert", snapshot=snap, type="USER_MAIL", name="Mail")
     try:
-        asyncio.run(_bw._insert_snapshot_items(session, rows))
-        asyncio.run(_bw._insert_snapshot_items(session, rows[:3] + [dict(rows[0], external_id="a9")]))
+        with Session() as session.sync_session, session.sync_session.begin():
+            asyncio.run(_bw._insert_snapshot_items(session, rows))
+            asyncio.run(_bw._insert_snapshot_items(session, rows[:3] + [dict(rows[0], external_id="a9")]))
+            assert (rp.current().items, rp.current().bytes) == (0, 0)
     finally:
         rp.end_turn(handle)
     entry = rp._ENTRIES.pop("w-insert")

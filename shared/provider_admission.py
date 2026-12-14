@@ -404,6 +404,7 @@ class ScopedProviderAdmission:
                 delay = float(delay)
                 if delay <= 0 or not math.isfinite(delay):
                     raise ProviderDeferred(context, 5, stage='invalid_coordinator_reply')
+                resource_progress.alive_for(delay)   # queued for our own admission is not a stalled turn
                 if time.monotonic() - started + delay > wait_budget:
                     index = int(denied)
                     key = buckets[index - 1] if index > 0 else slots[-index - 1] if slots else None

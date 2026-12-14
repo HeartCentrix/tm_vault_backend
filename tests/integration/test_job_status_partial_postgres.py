@@ -21,9 +21,13 @@ os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://fake:fake@localhost/
 
 import pytest
 
-from test_chat_catalogue_postgres import store
-from test_copy_worker_handoff_postgres import bw, prepare
+import test_chat_catalogue_postgres as _catalogue
+from test_copy_worker_handoff_postgres import prepare
+import test_copy_worker_handoff_postgres as _handoff
 from shared import models
+
+store = _catalogue.store
+bw = _handoff.bw
 
 pytestmark = pytest.mark.integration
 
@@ -171,3 +175,164 @@ async def test_activity_details_of_a_partial_restore_say_why(store, monkeypatch)
                                                     operation="RESTORE", limit=50, status=None)
     assert row["id"] == str(restore) and row["status"] == "Partial"
     assert row["details"].endswith("1 of 10 items failed · 1 mail attachment(s) could not be restored")
+
+
+async def test_reconciler_waits_for_bulk_members_still_being_taken_in(store):
+    """Sub-audit: STEP C flipped a bulk job terminal as soon as every EXISTING snapshot was,
+    even while intake was still creating its other members' snapshots. A member whose resource
+    exists but has no snapshot yet holds the flip while the job's snapshots are fresh; past that
+    grace (intake long over) or for deleted resources, the backstop flips as before."""
+    from datetime import timedelta
+    from sqlalchemy import text, update
+    from shared.reconciler import sweep_orphans
+    scope = await store.new_scope()
+    waiting = uuid4()
+    async with store.factory.begin() as db:
+        await db.execute(text("CREATE TABLE worker_heartbeats (worker_id uuid, last_seen_at timestamp)"))
+        db.add(models.Resource(id=waiting, tenant_id=store.tenant, type=models.ResourceType.ENTRA_USER,
+                               external_id="aad-waiting", display_name="Not yet taken in"))
+        head = await db.get(models.Snapshot, scope.snapshot_id)
+        head.status, head.completed_at = models.SnapshotStatus.COMPLETED, datetime.utcnow()
+        job = await db.get(models.Job, head.job_id)
+        job.resource_id, job.batch_resource_ids = None, [store.resource, waiting, uuid4()]
+        job_id = job.id
+    async with store.factory() as db:
+        assert (await sweep_orphans(db)).jobs_finalized == 0
+    async with store.factory.begin() as db:
+        await db.execute(update(models.Snapshot).where(models.Snapshot.job_id == job_id)
+                         .values(created_at=datetime.utcnow() - timedelta(minutes=20)))
+    async with store.factory() as db:
+        assert (await sweep_orphans(db)).jobs_finalized == 1
+
+
+async def test_bulk_parent_with_a_deleted_member_settles_when_the_rest_do(store, monkeypatch, bw):
+    """A member whose resource was deleted after the job was created never gets a snapshot (intake
+    skips it), so `terminal < members` held the flip forever; only reconciler STEP C settled the job,
+    minutes later. The finalizer counts the members that can still produce a snapshot, settles at
+    once, and names the skipped one (all members gone is intake's L8 FAILED)."""
+    from sqlalchemy import delete
+    scope, _ = await prepare(store, monkeypatch, bw)
+    second, gone = uuid4(), uuid4()
+    async with store.factory.begin() as db:
+        for rid in (second, gone):
+            db.add(models.Resource(id=rid, tenant_id=store.tenant, type=models.ResourceType.USER_CHATS,
+                                   external_id=f"member-{rid}", display_name="Member", extra_data={}))
+        head = await db.get(models.Snapshot, scope.snapshot_id)
+        head.status, head.completed_at = models.SnapshotStatus.COMPLETED, datetime.utcnow()
+        job = await db.get(models.Job, head.job_id)
+        job.batch_resource_ids = [store.resource, second, gone]
+        await db.flush()
+        await _add_snapshot(db, store, job.id, models.SnapshotStatus.COMPLETED, second)
+        job_id = job.id
+    async with store.factory.begin() as db:
+        await db.execute(delete(models.Resource).where(models.Resource.id == gone))
+    worker = _worker(bw)
+    worker._stamp_unsettled_bulk_job_resources_failed = AsyncMock(return_value=0)
+    async with store.factory() as db:
+        assert await worker._finalize_bulk_parent_if_complete(db, job_id) == "PARTIAL"
+    async with store.factory() as db:
+        job = await db.get(models.Job, job_id)
+    assert job.status == models.JobStatus.PARTIAL and job.completed_at is not None
+    assert job.result["missing_resource_ids"] == [str(gone)]
+    assert str(gone) in job.error_message and "no longer exist" in job.error_message
+
+
+@pytest.mark.parametrize("second_state, same_job, refused, expected", [
+    ("IN_PROGRESS", True, False, None),
+    ("FAILED", False, False, "PARTIAL"),
+    ("PARTIAL", False, False, "PARTIAL"),
+    ("SKIPPED", False, False, "PARTIAL"),
+    ("IN_PROGRESS", False, False, "PARTIAL"),
+    ("COMPLETED", False, True, "PARTIAL"),
+    ("COMPLETED", False, False, "COMPLETED"),
+])
+async def test_duplicate_terminal_rows_do_not_mask_a_busy_or_unprotected_sibling(
+        store, monkeypatch, bw, second_state, same_job, refused, expected):
+    scope, _ = await prepare(store, monkeypatch, bw)
+    second = uuid4()
+    other = await store.new_scope()
+    async with store.factory.begin() as db:
+        head = await db.get(models.Snapshot, scope.snapshot_id)
+        head.status, head.completed_at = models.SnapshotStatus.COMPLETED, datetime.utcnow()
+        job = await db.get(models.Job, head.job_id)
+        job.batch_resource_ids = [store.resource, second]
+        db.add(models.Resource(id=second, tenant_id=store.tenant, type=models.ResourceType.USER_CHATS,
+                               external_id="sibling", display_name="Second", extra_data={}))
+        await db.flush()
+        await _add_snapshot(db, store, job.id, models.SnapshotStatus.COMPLETED)
+        sibling = await db.get(models.Snapshot, other.snapshot_id)
+        sibling.resource_id = second
+        if same_job:
+            sibling.job_id = job.id
+        sibling.status = models.SnapshotStatus(second_state)
+        if second_state == "COMPLETED":
+            sibling.completed_at = datetime.utcnow()
+        sibling.extra_data = {"provider_refused": {"chat_refused": {"count": 1}}} if refused else {}
+        job_id = job.id
+    worker = _worker(bw)
+    worker._stamp_unsettled_bulk_job_resources_failed = AsyncMock(return_value=0)
+    async with store.factory() as db:
+        assert await worker._finalize_bulk_parent_if_complete(db, job_id) == expected
+    async with store.factory() as db:
+        job = await db.get(models.Job, job_id)
+        if expected is None:
+            assert job.status == models.JobStatus.RUNNING and job.completed_at is None
+            assert "snapshots_missing" not in job.result
+        elif expected == "PARTIAL":
+            assert job.result["missing_resource_ids"] == [str(second)]
+            assert job.completed_at is not None
+
+
+def _scheduler_sql(anchor):
+    """Run the scheduler's actual statement without starting its recurring jobs."""
+    import ast
+    from shared import batch_rollup, copy_workflow
+    from sqlalchemy import text
+
+    path = pathlib.Path(__file__).parents[2] / "services/backup-scheduler/main.py"
+    tree = ast.parse(path.read_text())
+    statement, = [n for n in ast.walk(tree) if isinstance(n, ast.JoinedStr)
+                  and any(isinstance(v, ast.Constant) and anchor in v.value for v in n.values)]
+    fragments = {
+        "BULK_COVERED_COUNT_SQL": batch_rollup.BULK_COVERED_COUNT_SQL,
+        "BULK_HAS_GAPS_SQL": batch_rollup.BULK_HAS_GAPS_SQL,
+        "BULK_STILL_BUSY_SQL": batch_rollup.BULK_STILL_BUSY_SQL,
+        "pending_copy_sql(job_expr='j.id')": copy_workflow.pending_copy_sql(job_expr="j.id"),
+        "job_partial_sql('j.id')": batch_rollup.job_partial_sql('j.id'),
+    }
+    return text("".join(v.value if isinstance(v, ast.Constant) else fragments[ast.unparse(v.value)]
+                        for v in statement.values))
+
+
+@pytest.mark.parametrize("anchor", ["WITH bulk_jobs AS", "WITH terminal_per_job AS"])
+async def test_scheduler_waits_for_shards_then_exposes_a_masked_gap(store, bw, monkeypatch, anchor):
+    from datetime import timedelta
+    from sqlalchemy import update
+    statement = _scheduler_sql(anchor)
+    scope, _ = await prepare(store, monkeypatch, bw)
+    second = uuid4()
+    async with store.factory.begin() as db:
+        head = await db.get(models.Snapshot, scope.snapshot_id)
+        head.status, head.completed_at = models.SnapshotStatus.COMPLETED, datetime.utcnow()
+        job = await db.get(models.Job, head.job_id)
+        job_id = job.id
+        job.resource_id, job.batch_resource_ids = None, [store.resource, second]
+        job.updated_at = datetime.utcnow() - timedelta(hours=2)
+        db.add(models.Resource(id=second, tenant_id=store.tenant, type=models.ResourceType.USER_CHATS,
+                               external_id="no-evidence", display_name="Missing", extra_data={}))
+        for _ in range(2):
+            await _add_snapshot(db, store, job_id, models.SnapshotStatus.COMPLETED)
+        db.add(models.SnapshotPartition(job_id=job_id, snapshot_id=head.id, resource_id=store.resource,
+                                        tenant_id=store.tenant, partition_index=0, status="QUEUED"))
+    async with store.factory.begin() as db:
+        assert (await db.execute(statement)).all() == []
+        await db.execute(update(models.SnapshotPartition).where(
+            models.SnapshotPartition.job_id == job_id).values(status="COMPLETED"))
+        assert (await db.execute(statement)).scalars().all() == [job_id]
+        assert (await db.execute(statement)).all() == []
+    async with store.factory() as db:
+        job = await db.get(models.Job, job_id)
+        assert job.status == models.JobStatus.PARTIAL
+        if anchor == "WITH terminal_per_job AS":
+            assert job.result["completed"] == 1
+            assert job.result["failed"] == 1

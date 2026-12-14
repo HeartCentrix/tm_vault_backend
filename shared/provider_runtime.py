@@ -10,15 +10,13 @@ import os
 import time
 from uuid import uuid4
 from sqlalchemy import event, exists, func, select
+from sqlalchemy.orm import Session, object_session
 from shared import provider_work as work, resource_progress
 from shared.db_retry import run_db_transaction
 from shared.models import ProviderWork, ProviderWorkUnit, Resource, Snapshot, SnapshotItem, SnapshotPartition
 from shared.provider_admission import ProviderDeferred
 
 logger = logging.getLogger(__name__)
-# ORM-added snapshot_items count toward the current resource's items/bytes (bulk Core inserts report themselves).
-event.listen(SnapshotItem, 'after_insert',
-             lambda _mapper, _connection, row: resource_progress.stored(1, row.content_size or 0))
 _EXECUTION = ContextVar('provider_execution', default=None)
 _UNIT = ContextVar('provider_unit', default=None)
 _ATTEMPT = ContextVar('provider_prepared_attempt', default=None)
@@ -28,7 +26,60 @@ _RECEIPT = ContextVar('provider_receipt_drain', default=None)
 _LIVE_WAIT = ContextVar('provider_live_wait', default=None)
 _HOLD = ContextVar('provider_hold_turn', default=None)
 _DRAIN_EXPIRED = 'provider_concurrency_drain_expired'
+_TURN_STALLED = 'provider_turn_stalled'
 CONCURRENCY_DRAIN_SECONDS = 300
+_RENEW_TIMEOUT_S = 60  # Includes waiting for control capacity. Leases last 120 seconds.
+OWNERSHIP_RETRY_S = 60   # work another owner or a chat-level fence holds for now is retried this much later
+
+
+_PENDING_WRITES = 'tmvault_pending_snapshot_writes'
+
+
+def pending_writes(session, snapshot_id, items, size):
+    """Flush is not a receipt. Keep totals on the transaction until the outer commit."""
+    entry = resource_progress.current()
+    if not items or session is None or entry is None or entry.snapshot != str(snapshot_id):
+        return
+    tx = session.get_nested_transaction() or session.get_transaction()
+    if tx is None:
+        return
+    counts = session.info.setdefault(_PENDING_WRITES, {}).setdefault(tx, [entry, 0, 0])
+    counts[1] += items
+    counts[2] += size
+
+
+@event.listens_for(SnapshotItem, 'after_insert')
+def _pending_item(mapper, connection, row):
+    pending_writes(object_session(row), row.snapshot_id, 1, row.content_size or 0)
+
+
+@event.listens_for(Session, 'after_commit')
+def _committed_items(session):
+    pending = session.info.get(_PENDING_WRITES)
+    if not pending:
+        return
+    tx = session.get_nested_transaction() or session.get_transaction()
+    counts = pending.pop(tx, None)
+    if not counts:
+        return
+    entry, items, size = counts
+    if tx.nested:
+        # RELEASE SAVEPOINT can still be undone by a rollback of its parent.
+        parent = pending.setdefault(tx.parent, [entry, 0, 0])
+        parent[1] += items
+        parent[2] += size
+    elif entry is resource_progress.current():
+        resource_progress.stored(items, size)
+
+
+@event.listens_for(Session, 'after_transaction_end')
+def _forget_uncommitted_items(session, transaction):
+    # Also runs for implicit rollback, failed flush and close without commit.
+    pending = session.info.get(_PENDING_WRITES)
+    if pending is not None:
+        pending.pop(transaction, None)
+        if not pending or transaction.parent is None:
+            session.info.pop(_PENDING_WRITES, None)
 
 
 class ProviderTurnDeferred(BaseException):
@@ -129,6 +180,11 @@ class ProviderExecution:
     # Held deferrals raised to a task and not yet waited out (wait_held_deferral): one still here when the
     # turn's work returns was swallowed by a collector, so the turn is a deferral, never complete.
     unwaited: dict = field(default_factory=dict)
+    stall_s: float = 0.0          # extend_turn_stall: this turn's own no-progress bound, above the default
+    stalled: bool = False         # the watchdog found the turn without progress and is ending it
+    ended: bool = False           # the turn's work has unwound; the watchdog stops cancelling it
+    progressed: bool = False      # a durable unit checkpoint this turn
+    items_at_start: int = 0       # resource_progress items when the turn began (stored items are durable)
 
     def defer(self, error):
         if self.deferred is None or error.next_eligible_at > self.deferred.next_eligible_at:
@@ -327,8 +383,9 @@ async def wait_provider_concurrency(error, *, wait=None, withdraw=None):
 
 def check_provider_turn():
     execution = _EXECUTION.get()
-    if execution and execution.deferred:
-        raise ProviderTurnDeferred(execution.deferred)
+    if execution and (execution.deferred or execution.lease_lost):
+        # A lost lease belongs to another owner now: no further requests in its name.
+        raise ProviderTurnDeferred(execution.deferred or ProviderDeferred(None, 0, stage='lease_lost'))
     live = _LIVE_WAIT.get()
     if live is not None and live[0] is execution and time.monotonic() >= live[1]:
         raise ProviderBudgetExhausted('provider unit original deadline exhausted')
@@ -503,10 +560,11 @@ async def checkpoint_unit(*, receipt_id=None, state='COMPLETED', reconciliations
     execution, unit = _EXECUTION.get(), _UNIT.get()
     if execution is None or unit is None:
         return
-    row = await run_db_transaction(execution.factory, lambda session:
+    row, changed = await run_db_transaction(execution.factory, lambda session:
         work.record_unit_checkpoint(session, execution.claim, unit_key=unit.key,
             kind=unit.kind, state=state, receipt_id=receipt_id, reconciliations=reconciliations,
-            checkpoint=checkpoint, extend=extend))
+            checkpoint=checkpoint, extend=extend, report_change=True))
+    execution.progressed = execution.progressed or changed
     unit.reconciliations, unit.checkpoint = row.reconciliations, row.checkpoint
     if extend and row.deadline_at > unit.deadline_at:
         # Progress inside a turn moves its running deadline too, not only the next turn's.
@@ -548,9 +606,45 @@ async def provider_slot(semaphore, *, stage, retry_seconds=10):
         yield
 
 
+def extend_turn_stall(seconds):
+    """Raise this turn's no-progress bound (PROVIDER_TURN_STALL_S) for a handler with its own, longer stall
+    guard that must act first (archive), or a legitimately silent phase longer than the default."""
+    execution = current_execution()
+    if execution is not None:
+        execution.stall_s = max(execution.stall_s, float(seconds))
+
+
+def _statement_bound():
+    """The database's own statement backstop: the bound while resource_progress.long_statement() is open."""
+    return float(os.getenv('DB_COMMAND_TIMEOUT_S') or max(14400.0,
+        float(os.getenv('ARCHIVE_STATEMENT_TIMEOUT_S') or 1800) + 300))
+
+
+def _progressed(execution):
+    """Durable progress this turn: a unit checkpoint, or a stored item."""
+    entry = resource_progress.current()
+    return execution.progressed or (entry is not None and entry.items > execution.items_at_start)
+
+
+def _failure_text(error):
+    """A failed attempt for the work row and, if it settles, the snapshot's customer-visible degraded reason:
+    the class name, plus the message only of our own fixed-string conflicts. Remote text (Graph bodies,
+    URLs, tokens) never: the same rule as workflow_error_details for the logs."""
+    from shared.chat_catalogue import ChatCatalogueConflict
+    from shared.copy_work import CopyWorkConflict
+    if isinstance(error, (work.ProviderWorkConflict, ChatCatalogueConflict, CopyWorkConflict)):
+        return f'{type(error).__name__}: {resource_progress._clean(error, 200)}'
+    return type(error).__name__
+
+
+def _watchdog_on():
+    return os.getenv('PROVIDER_TURN_WATCHDOG', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
 async def _join_provider_tasks(execution):
     # A child that outlives cancel (fresh-1: a stuck transport close) must not hold the turn and
     # its renewed lease forever. Abandoned children cannot write: ending the turn moves the lease.
+    execution.ended = True   # every way a turn ends joins here first: the watchdog stops cancelling it
     deadline = time.monotonic() + float(os.getenv('PROVIDER_TASK_JOIN_TIMEOUT_S', '30'))
     drain = {execution.drain_task} if execution.drain_task is not None else set()
     while True:
@@ -581,6 +675,7 @@ class ProviderWorkRunner:
         self.owner_id, self.budget = owner_id or uuid4(), budget or execution_budget()
         self._tasks, self._closing = set(), False
         self._wake = asyncio.Event()
+        self._zombies = 0   # stalled turns in this process that never unwound (_abandon)
 
     def wake(self):
         self._wake.set()
@@ -600,13 +695,92 @@ class ProviderWorkRunner:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
 
+    def _stalled(self, execution):
+        """The no-progress watchdog (LIVENESS-AUDIT L1): a turn whose resource has not moved, nor waited out a
+        throttle or admission, for PROVIDER_TURN_STALL_S (default 1800) is ended. Its lease was renewed as long
+        as the database answered, so one parked await held the snapshot IN_PROGRESS and the job RUNNING forever."""
+        entry = resource_progress.current()
+        if entry is None or not _watchdog_on():
+            return False
+        bound = max(float(os.getenv('PROVIDER_TURN_STALL_S', '1800')), execution.stall_s,
+                    _statement_bound() if entry.long_statements else 0)
+        if bound <= 0:
+            return False
+        idle = resource_progress.idle_s(entry)
+        if idle <= bound:
+            return False
+        from shared.asyncio_handlers import dump_task_stacks
+        print(dump_task_stacks(), flush=True)   # where the turn is parked: the evidence for the fix
+        claim = execution.claim
+        logger.warning('provider_turn_stalled work_id=%s snapshot_id=%s %s idle_s=%.0f bound_s=%.0f',
+            claim.work_id, claim.snapshot_id, resource_progress.label(entry, snapshot=False), idle, bound)
+        execution.stalled = True
+        if execution.deferred is None:
+            # Every lane's next provider request ends too.
+            execution.deferred = ProviderDeferred(None, 0, stage='turn_stalled')
+        return True
+
+    async def _abandon(self, execution):
+        """A stalled turn that ignores every cancel (a transport close or swallowed cancel that never returns):
+        record its strike in one fenced update and stop renewing, so the lease lapses and another worker
+        reclaims it (the generation bump fences this zombie). Its turn permit, semaphore slots and bytes never
+        come back, so after PROVIDER_ZOMBIE_EXIT_AFTER (default 3) of them the process leaves the way a worker
+        that lost its heartbeat does (heartbeat._fatal_exit) and the platform restarts it."""
+        execution.lease_lost = True
+        self._zombies += 1
+        claim = execution.claim
+        logger.error('provider_turn_zombie work_id=%s snapshot_id=%s generation=%s zombies=%d',
+            claim.work_id, claim.snapshot_id, claim.generation, self._zombies)
+        try:
+            async with asyncio.timeout(30):
+                await run_db_transaction(self.factory, lambda session:
+                    work.record_turn(session, claim, progressed=_progressed(execution), stalled=True))
+        except Exception as error:
+            logger.warning('provider_turn_zombie_strike_failed work_id=%s error_type=%s',
+                claim.work_id, type(error).__name__)
+        limit = int(os.getenv('PROVIDER_ZOMBIE_EXIT_AFTER', '3'))
+        if limit > 0 and self._zombies >= limit:
+            print(f'[PROVIDER_WORK] FATAL: {self._zombies} stalled provider turns ignore cancellation '
+                  f'(PROVIDER_ZOMBIE_EXIT_AFTER={limit}); exiting so the worker restarts', flush=True)
+            from shared import heartbeat
+            heartbeat._fatal_exit(1)
+
     async def _renew(self, execution, owner_task):
+        async def renew(session):
+            await work.renew_work(session, execution.claim)
+            # A busy reader can produce responses forever without advancing a cursor.
+            # Check the existing planning budget even on turns with no new requests.
+            # A nested checkpoint can extend it in the database, so only consult the
+            # row when the cached deadline is due, under the renewed ownership fence.
+            planning = execution.planning_unit
+            if planning and not execution.ended and datetime.now(timezone.utc) >= planning.deadline_at:
+                return await session.scalar(select(ProviderWorkUnit.deadline_at).where(
+                    ProviderWorkUnit.work_id == execution.claim.work_id, ProviderWorkUnit.unit_key == 'planning'))
+
+        cancels = 0
         try:
             while True:
                 await asyncio.sleep(self.renew_s)
-                async with self.budget.permit(control=True):
-                    await run_db_transaction(self.factory, lambda session:
-                        work.renew_work(session, execution.claim))
+                if not execution.ended and (execution.stalled or self._stalled(execution)):
+                    cancels += 1
+                    if cancels > 2:
+                        return await self._abandon(execution)
+                    # Every tick until the turn unwinds: py3.11 wait_for can swallow one cancel.
+                    owner_task.cancel(_TURN_STALLED)
+                # This task is also the watchdog. It cannot wait for the general
+                # statement timeout while its owner is parked and the lease expires.
+                async with asyncio.timeout(_RENEW_TIMEOUT_S), self.budget.permit(control=True):
+                    deadline = await run_db_transaction(self.factory, renew)
+                if deadline is not None and not execution.ended and not execution.stalled:
+                    planning = execution.planning_unit
+                    planning.deadline_at = max(planning.deadline_at, deadline)
+                    if datetime.now(timezone.utc) >= planning.deadline_at:
+                        # One fenced suspension. Re-entry checks the durable deadline
+                        # before running any handler and settles exhausted work.
+                        execution.stalled = True
+                        execution.deferred = ProviderDeferred(None, 0, stage='turn_deadline')
+                        cancels += 1
+                        owner_task.cancel(_TURN_STALLED)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -616,7 +790,15 @@ class ProviderWorkRunner:
                 execution.claim.work_id, execution.claim.snapshot_id, execution.claim.generation,
                 type(error).__name__, reason, locations)
             execution.lease_lost = True
-            owner_task.cancel()
+            # A client may swallow the first cancellation. Never renew after
+            # losing ownership, and leave cleanup alone once the handler exited.
+            for _ in range(2):
+                if execution.ended or self._closing:
+                    return
+                owner_task.cancel()
+                await asyncio.sleep(self.renew_s)
+            if not execution.ended and not self._closing:
+                await self._abandon(execution)
 
     async def run_once(self):
         entered = time.monotonic()
@@ -632,12 +814,14 @@ class ProviderWorkRunner:
             who = resource_progress.label(snapshot=False)
             logger.info('provider_turn_started work_id=%s snapshot_id=%s %s job_id=%s generation=%s local_slot_wait_s=%.3f claim_transaction_s=%.3f',
                 claim.work_id, claim.snapshot_id, who, claim.job_id, claim.generation, admitted-entered, started-admitted)
-            execution = ProviderExecution(self.factory, claim)
+            execution = ProviderExecution(self.factory, claim, items_at_start=getattr(progress[0], 'items', 0))
             token = _EXECUTION.set(execution)
-            renewer = asyncio.create_task(self._renew(execution, asyncio.current_task()))
+            cancellations = execution.owner_task.cancelling()
+            renewer = asyncio.create_task(self._renew(execution, execution.owner_task))
             try:
                 with work.work_scope(claim):
-                    async with unit_scope('planning', 'planning'):
+                    async with unit_scope('planning', 'planning') as planning:
+                        execution.planning_unit = planning
                         async with _turn_hold():
                             result = await self.resume_callback(claim)
                         if execution.unwaited:
@@ -654,7 +838,7 @@ class ProviderWorkRunner:
                                 return {'copy_waiting': True}
                         await checkpoint_unit()
                     await run_db_transaction(self.factory, lambda session:
-                        work.finish_work(session, claim))
+                        work.finish_work(session, claim, handler_returned=True))
                 renewer.cancel()
                 await asyncio.gather(renewer, return_exceptions=True)
                 await self.settle_once(claim.work_id)
@@ -677,27 +861,62 @@ class ProviderWorkRunner:
                 if (cancelled.args == (_DRAIN_EXPIRED,) and execution.congestion is not None
                         and not execution.lease_lost and not self._closing):
                     return await self._commit_deferral(execution, execution.congestion, renewer)
+                if execution.stalled and not execution.lease_lost and not self._closing:
+                    return await self._commit_deferral(execution, execution.deferred, renewer)
+                # A cancelled child propagates CancelledError without cancelling
+                # this worker. Count the interrupted attempt and keep the consumer
+                # alive. A real shutdown or loss of ownership takes its own path.
+                if (not self._closing and not execution.lease_lost and not execution.ended
+                        and execution.owner_task.cancelling() == cancellations):
+                    return await self._commit_deferral(execution, ProviderDeferred(
+                        None, OWNERSHIP_RETRY_S, stage='child_cancelled'), renewer,
+                        failure='provider child task cancelled')
                 await _join_provider_tasks(execution)
                 # Only an owned nonterminal leaf can be released; user cancellation
                 # wins under the same parent locks. A hard crash is lease-recovered.
+                # A renewal can fail while the original lease is still valid.
+                # Without a counted backoff, that leaf is immediately reclaimed
+                # forever. A replacement owner or cancelled job rejects this write.
+                lost = execution.lease_lost and not self._closing and not execution.stalled
+                retry = OWNERSHIP_RETRY_S if lost else 0
                 with suppress(work.ProviderWorkConflict):
                     await run_db_transaction(self.factory, lambda session:
                         work.suspend_current_work(session, claim,
-                            next_eligible_at=datetime.now(timezone.utc), reason='worker_interrupted'))
+                            next_eligible_at=datetime.now(timezone.utc) + timedelta(seconds=retry),
+                            reason='renewal_failed' if lost else 'worker_interrupted',
+                            progressed=_progressed(execution) if lost else False,
+                            error='provider lease renewal failed' if lost else None))
                 if execution.lease_lost and not self._closing:
                     return {'provider_lease_lost': True}
                 raise
             except Exception as error:
+                from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
+                if isinstance(error, ChatCatalogueWorkLeaseMoved) and not execution.lease_lost and not self._closing:
+                    # Another owner or a chat-level fence holds the work for now: a counted retry after a short
+                    # backoff (L10 settles it after its count and age), never a failed snapshot at once. If the
+                    # provider lease itself moved, the fenced suspension raises ProviderWorkConflict and writes nothing.
+                    return await self._commit_deferral(execution, ProviderDeferred(None, OWNERSHIP_RETRY_S,
+                        stage='ownership_moved'), renewer, failure=_failure_text(error))
                 from shared.provider_observability import workflow_error_details
                 reason, locations = workflow_error_details(error)
                 resource_progress.error(f'{type(error).__name__}: {reason}')
                 logger.warning('provider_turn_error work_id=%s snapshot_id=%s %s job_id=%s generation=%s error_type=%s reason=%s locations=%s',
                     claim.work_id, claim.snapshot_id, who, claim.job_id, claim.generation,
                     type(error).__name__, reason, locations)
+                await _join_provider_tasks(execution)   # the turn ends first: the watchdog stops cancelling it
+                # The lease is left to lapse as before; count the failed attempt (LIVENESS-AUDIT L10) so a
+                # turn that fails every time settles instead of retrying every ~2 min for the 7-day budget.
+                with suppress(Exception):   # a moved lease or terminal leaf: nothing of ours to count
+                    await run_db_transaction(self.factory, lambda session: work.record_turn(
+                        session, claim, progressed=_progressed(execution), error=_failure_text(error)))
                 raise
             finally:
                 logger.info('provider_turn_ended work_id=%s snapshot_id=%s %s elapsed_s=%.3f',
                     claim.work_id, claim.snapshot_id, who, time.monotonic()-started)
+                if execution.deferred is None:
+                    # However the turn ended, a lane it left behind (abandoned by the join, or one that swallowed
+                    # its cancel) must not keep sending requests and holding admission slots in its name.
+                    execution.deferred = ProviderDeferred(None, 0, stage='turn_ended')
                 await _join_provider_tasks(execution)
                 renewer.cancel()
                 await asyncio.gather(renewer, return_exceptions=True)
@@ -717,7 +936,8 @@ class ProviderWorkRunner:
         except Exception:
             return {}
 
-    async def _commit_deferral(self, execution, error, renewer):
+    async def _commit_deferral(self, execution, error, renewer, failure=None):
+        """``failure``: the turn counts as one attempt without progress (LIVENESS-AUDIT L10)."""
         execution.defer(error)
         await _join_provider_tasks(execution)
         # Stop renewing before the suspension moves the lease; a renewal after it fails and
@@ -725,11 +945,13 @@ class ProviderWorkRunner:
         renewer.cancel()
         await asyncio.gather(renewer, return_exceptions=True)
         error, claim = execution.deferred, execution.claim
+        stage = 'turn_stalled' if execution.stalled else getattr(error, 'stage', 'provider_wait')
+        progressed, stalled = _progressed(execution), execution.stalled
         await run_db_transaction(self.factory, lambda session:
             work.suspend_current_work(session, claim, next_eligible_at=error.next_eligible_at,
-                reason=getattr(error, 'stage', 'provider_wait')))
+                reason=stage, progressed=progressed, stalled=stalled, error=failure))
         logger.info('provider_turn_deferred work_id=%s snapshot_id=%s %s stage=%s reason=%s scope=%s retry_after_s=%s next_eligible_at=%s',
-            claim.work_id, claim.snapshot_id, resource_progress.label(snapshot=False), getattr(error, 'stage', 'provider_wait'),
+            claim.work_id, claim.snapshot_id, resource_progress.label(snapshot=False), stage,
             getattr(error, 'reason', None), getattr(error, 'scope', None),
             error.retry_after, error.next_eligible_at)
         return {'provider_waiting': True, 'provider_work_id': str(claim.work_id)}

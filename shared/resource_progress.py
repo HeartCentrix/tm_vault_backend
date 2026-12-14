@@ -9,6 +9,7 @@ swallows its own errors and is O(1): logging must never break or slow a backup.
 """
 from __future__ import annotations
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import functools
@@ -57,6 +58,8 @@ class Entry:
     api: str = ''
     turn_started: float | None = None   # None between turns
     last_progress: float = field(default_factory=time.monotonic)
+    alive_until: float = 0.0   # end of the latest throttle/admission wait: the turn watchdog's clock, not progress
+    long_statements: int = 0   # long_statement()s open in this turn
     last_seen: float = field(default_factory=time.monotonic)
     turns: int = 0
     requests: int = 0
@@ -183,8 +186,41 @@ def throttled(wait_s):
     """A Microsoft throttle (429/503 Retry-After) slept out for this resource."""
     entry = _CURRENT.get()
     if entry is not None:
+        alive_for(wait_s)
         entry.throttle_waits += 1
         entry.throttle_wait_s += max(0.0, float(wait_s))
+
+
+@_safe
+def alive_for(wait_s):
+    """A wait that is not a stall (Microsoft's Retry-After, our own admission, a carry slot): the turn
+    watchdog counts the resource as alive until it ends. Steady throttling must never strike a turn."""
+    entry = _CURRENT.get()
+    if entry is not None:
+        entry.alive_until = max(entry.alive_until, time.monotonic() + max(0.0, float(wait_s)))
+
+
+@contextmanager
+def long_statement():
+    """A DB statement that may legitimately run longer than PROVIDER_TURN_STALL_S (an inline carry-forward
+    INSERT...SELECT with COPY_WORK_ENABLED=false; one over an hour is on record): while it runs the turn
+    watchdog's bound is the database's statement backstop (provider_runtime._statement_bound). Counted, not
+    saved and restored, so concurrent lanes cannot shorten each other's bound."""
+    entry = _CURRENT.get()
+    if entry is None:
+        yield
+        return
+    entry.long_statements += 1
+    try:
+        yield
+    finally:
+        entry.long_statements -= 1
+        _moved(entry)   # the statement ended: silence is measured from here
+
+
+def idle_s(entry, now=None):
+    """Seconds since ``entry`` last moved or ended a wait; the turn watchdog's stall clock."""
+    return (time.monotonic() if now is None else now) - max(entry.last_progress, entry.alive_until)
 
 
 @_safe

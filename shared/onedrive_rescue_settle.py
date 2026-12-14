@@ -12,10 +12,13 @@ for file content alone, and every non-empty ONEDRIVE_FILE row carrying a blob.
 """
 from sqlalchemy import text
 
+# NO KEY UPDATE, not FOR UPDATE: the eligibility scan below reads every file row of the snapshot while
+# this is held, and sibling leaves' lease renewals take KEY SHARE on the job (provider_work._parents).
+# Concurrent settlers and cancellation (FOR UPDATE) still wait.
 _PARENT = text("""
     SELECT j.id FROM jobs j JOIN snapshots s ON s.job_id = j.id
      WHERE s.id = :sid AND j.status::text NOT IN ('CANCELLED', 'CANCELLING')
-     FOR UPDATE OF j
+     FOR NO KEY UPDATE OF j
 """)
 
 _ELIGIBLE = text("""
@@ -48,7 +51,7 @@ _ELIGIBLE = text("""
                 AND NOT coalesce(i.is_deleted, false)
                 -- a 0-byte OneDrive file has nothing to store (Graph size 0, quickXor all zeros)
                 AND coalesce((i.metadata::jsonb -> 'raw' ->> 'size')::bigint, i.content_size, 1) > 0)
-     FOR UPDATE OF s
+     FOR NO KEY UPDATE OF s
 """)
 
 _SNAPSHOT = text("""

@@ -15,6 +15,15 @@ for _flag in LEGACY_PATH_FLAGS:
 
 
 @pytest.fixture(autouse=True)
+def fresh_client_check_probe(monkeypatch):
+    """set_client_check caches what one server answered; a fake session must not decide it for a real one."""
+    import sys
+    database = sys.modules.get("shared.database")
+    if database is not None:
+        monkeypatch.setattr(database, "_client_check_ok", None)
+
+
+@pytest.fixture(autouse=True)
 def fresh_server_error_counts(monkeypatch):
     """The admitted client's per-worker 5xx pause count is process state; no test inherits another's."""
     from shared import provider_http

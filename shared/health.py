@@ -245,12 +245,16 @@ async def check_leases() -> Dict[str, Any]:
     (the orphaned-partition stall we hit this session)."""
     try:
         from shared.database import engine
+        from shared.provider_work import pending_provider_sql
         async with engine.connect() as conn:
+            # Live provider work is not orphaned: a long archive statement holds its row,
+            # so neither renewal can bump the lease until it commits.
             n = (await conn.execute(text(
                 "SELECT count(*) FROM snapshot_partitions "
                 "WHERE status = 'IN_PROGRESS' "
                 "  AND lease_expires_at IS NOT NULL "
-                "  AND lease_expires_at < NOW() - make_interval(secs => :grace)"
+                "  AND lease_expires_at < NOW() - make_interval(secs => :grace) "
+                "  AND " + pending_provider_sql(partition_expr='snapshot_partitions.id')
             ), {"grace": LEASE_GRACE_S})).scalar() or 0
         if n == 0:
             return {"status": HEALTHY, "detail": "0 orphaned partitions"}

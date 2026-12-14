@@ -101,3 +101,97 @@ def test_no_pause_returns_producer_results_with_their_failures():
     results = _run(main())
     assert results[0] == "done" and isinstance(results[1], RuntimeError)
     assert sorted(handled) == ["a", "b"]
+
+
+async def _pipeline_with_consumers_cancelled(*cancel_args, maxsize=0, execution=None):
+    """Both consumers are mid-transfer (handle never returns) when they are cancelled; with ``maxsize`` the
+    producer is also blocked on put."""
+    q = asyncio.Queue(maxsize=maxsize)
+    owners = []
+
+    async def handle(item):
+        owners.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    async def producer():
+        for i in range(6):
+            await q.put(i)
+
+    pipeline = asyncio.ensure_future(_bw.drain_sp_pipeline([producer()], [(q, handle, 2)]))
+    async def both_active():
+        while len(owners) < 2:
+            if pipeline.done():
+                await pipeline
+                pytest.fail("pipeline ended before cancellation")
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(both_active(), 1)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    if execution is not None:
+        execution.defer(ProviderDeferred(None, 0, stage="concurrency"))
+    for task in owners:
+        task.cancel(*cancel_args)
+    await asyncio.wait_for(pipeline, 1)
+
+
+def test_consumers_killed_by_drain_expiry_defer_the_turn():
+    # LIVENESS-AUDIT L4: a congestion drain past its deadline cancels every consumer mid-transfer; with no
+    # consumer left, queue.join() waited forever and the turn renewed its lease forever.
+    from shared import provider_runtime
+
+    async def main():
+        execution = provider_runtime.ProviderExecution(None, None)
+        token = provider_runtime._EXECUTION.set(execution)
+        try:
+            await _pipeline_with_consumers_cancelled(provider_runtime._DRAIN_EXPIRED, execution=execution)
+        finally:
+            provider_runtime._EXECUTION.reset(token)
+
+    with pytest.raises(ProviderTurnDeferred):
+        asyncio.run(main())
+
+
+def test_plain_consumer_cancel_ends_the_pipeline():
+    with pytest.raises(RuntimeError, match="consumer"):
+        asyncio.run(_pipeline_with_consumers_cancelled())
+
+
+def test_consumer_cancel_also_frees_a_producer_blocked_on_put():
+    with pytest.raises(RuntimeError, match="consumer"):
+        asyncio.run(_pipeline_with_consumers_cancelled(maxsize=1))
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_closed_provider_turn_cannot_start_buffered_transfers(lost):
+    from shared import provider_runtime as runtime
+
+    async def main():
+        execution = runtime.ProviderExecution(None, None)
+        token = runtime._EXECUTION.set(execution)
+        queue = asyncio.Queue(maxsize=2048)
+        started = []
+
+        async def produce():
+            for n in range(5000):
+                await queue.put(n)
+
+        async def transfer(item):
+            started.append(item)
+            if not item:
+                if lost:
+                    execution.lease_lost = True
+                    runtime.check_provider_turn()
+                raise execution.defer(_pause().error)
+
+        try:
+            with pytest.raises(ProviderTurnDeferred) as exc:
+                await _bw.drain_sp_pipeline([produce()], [(queue, transfer, 20)])
+            assert exc.value.error.stage == ("lease_lost" if lost else "test_pause")
+            assert queue.empty()
+            await queue.join()
+            assert len(started) == 1
+        finally:
+            runtime._EXECUTION.reset(token)
+
+    _run(main())

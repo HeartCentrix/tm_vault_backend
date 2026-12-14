@@ -4,9 +4,11 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import pytest
 from sqlalchemy import event, func, select, text, update
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
 from shared import models
 from shared import provider_work as work
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 
@@ -148,6 +150,8 @@ async def test_runner_commits_long_wait_and_resumes_without_message_publish(stor
         if calls == 1:
             async with provider_request_scope():
                 raise ProviderDeferred(ProviderRequestContext('tenant', 'app', 'graph'), 3600)
+        async with store.factory.begin() as db:   # a handler settles its snapshot before it returns (L7)
+            (await db.get(models.Snapshot, owner.snapshot_id)).status = models.SnapshotStatus.COMPLETED
         return {'completed': True}
     async def settle(work_id):
         async with store.factory.begin() as db:
@@ -1410,3 +1414,89 @@ async def test_resource_done_is_claimed_once_across_workers(store):
                                     for _ in range(6)))
     assert sorted(claims) == [False] * 5 + [True]
     assert not await resource_progress.first_done(store.factory, 'provider_work', receipt.work_id)
+
+
+async def _bulk_intake(store, monkeypatch, worker_module, job_id, resource_ids):
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'provider-intake'
+    assert await worker._enqueue_provider_message({'jobId': str(job_id), 'resourceIds': [str(r) for r in resource_ids]})
+    async with store.factory() as db:
+        return await db.get(models.Job, job_id)
+
+
+async def test_bulk_intake_with_no_member_left_settles_the_job(store, monkeypatch, worker_module):
+    """L8 root: every member's resource is gone, so intake acks having created no work. The job
+    must settle here; left QUEUED with 0 snapshots the scheduler republished it forever."""
+    scope = await store.new_scope()
+    job_id, gone = uuid4(), [uuid4(), uuid4()]
+    async with store.factory.begin() as db:
+        db.add(models.Job(id=job_id, type=models.JobType.BACKUP, tenant_id=scope.tenant_id,
+                          status=models.JobStatus.QUEUED, batch_resource_ids=gone))
+    job = await _bulk_intake(store, monkeypatch, worker_module, job_id, gone)
+    assert job.status == models.JobStatus.FAILED and job.completed_at is not None
+    assert 'none of its 2 resources exist' in job.error_message
+
+
+async def test_bulk_intake_keeps_a_job_that_already_has_work(store, monkeypatch, worker_module):
+    scope = await store.new_scope()
+    async with store.factory.begin() as db:
+        job = await db.get(models.Job, (await db.get(models.Snapshot, scope.snapshot_id)).job_id)
+        job.status, job.resource_id, job.batch_resource_ids = models.JobStatus.QUEUED, None, [uuid4()]
+    job = await _bulk_intake(store, monkeypatch, worker_module, job.id, job.batch_resource_ids)
+    assert job.status == models.JobStatus.QUEUED and job.error_message is None
+
+
+async def test_lease_renewal_survives_an_archive_transaction_holding_the_snapshot(store, monkeypatch):
+    """Archive classify/reuse/overlay run whole-inventory statements inside ArchiveCapture.lock. Held FOR
+    UPDATE, renewal's _owned (KEY SHARE) waited at most PROVIDER_OWNED_LOCK_TIMEOUT_S (120 s), then the turn
+    was cancelled and the overlay rolled back; the next turn redid it and was cut again (1.1 M items)."""
+    from shared.archive_capture import ArchiveCapture, ArchiveFence
+    monkeypatch.setenv('PROVIDER_OWNED_LOCK_TIMEOUT_S', '0.5')
+    await enqueue(store)
+    owner = await claim(store)
+    async with store.factory() as db:
+        snap = await db.get(models.Snapshot, owner.snapshot_id)
+        job = await db.get(models.Job, owner.job_id)
+        fence = ArchiveFence(snap.id, snap.job_id, snap.resource_id, job.tenant_id, snap.lease_token,
+                             job.lease_token, snapshot_owner=snap.lease_owner_id)
+    ledger = ArchiveCapture(store.factory, fence)
+    async with store.factory.begin() as a:
+        await ledger.lock(a)      # held as across _overlay's statements
+        renewal = await renew_concurrently(store, owner)
+        await asyncio.wait_for(asyncio.shield(renewal), 5)
+
+
+async def test_a_shard_does_not_take_the_snapshot_lease_while_sibling_work_is_live(store, monkeypatch, worker_module):
+    """Pin: create_snapshot's dead-lease re-claim (lease_token + 1) must never run in a provider turn. A shard
+    re-claiming a partitioned snapshot whose visible lease only looks expired (a sibling's long statement holds
+    the row) would fence out every writer that captured the snapshot token (copy workflows, archive). The
+    provider path returns the owned snapshot before that UPDATE; only the legacy path reaches it."""
+    from types import SimpleNamespace
+    monkeypatch.setenv('PROVIDER_WORK_ENABLED', 'true')
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    scope = await store.new_scope()
+    shards = [uuid4(), uuid4()]
+    async with store.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+        snapshot.extra_data = {'partitioned': True}
+        snapshot.lease_owner_id, snapshot.lease_token = uuid4(), 5
+        snapshot.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        for index, pid in enumerate(shards):
+            db.add(models.SnapshotPartition(id=pid, snapshot_id=snapshot.id, tenant_id=store.tenant,
+                resource_id=store.resource, job_id=snapshot.job_id, drive_id='', file_ids=[], partition_index=index,
+                total_files=1, total_bytes_est=0, partition_type='MAIL_FOLDERS', status='IN_PROGRESS', lease_token=1))
+    async with store.factory.begin() as db:
+        for pid in shards:
+            await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=5, job_token=0,
+                                   partition_id=pid, partition_token=1)
+    shard = await claim(store)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id, worker._heartbeat = 'sibling-shard', SimpleNamespace(worker_uuid=uuid4())
+    async with store.factory() as db:
+        resource = await db.get(models.Resource, store.resource)
+    with work.work_scope(shard):
+        resumed = await worker.create_snapshot(resource, {'partitionId': str(shard.partition_id)}, snapshot.job_id)
+    assert resumed.id == scope.snapshot_id
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, scope.snapshot_id)).lease_token == 5

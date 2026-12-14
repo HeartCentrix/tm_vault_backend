@@ -6,10 +6,12 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import delete, func, select, text
 
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
 from test_archive_receipt_regressions import worker_module
 from shared import copy_executor, copy_work, copy_workflow, models
 from shared.retention_cleanup import _delete_snapshots
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 
@@ -390,3 +392,24 @@ async def test_archive_baseline_is_a_prior_the_copy_pin_accepts(store, monkeypat
     legacy, _ = await archive._default_load_prev(str(store.resource), str(current.fence.snapshot_id))
     chosen, _ = await current.baseline()
     assert chosen == good.fence.snapshot_id and legacy == str(good.fence.snapshot_id)
+
+
+@pytest.mark.parametrize('sqlstate', ['40P01', '40001'])
+async def test_source_lookup_that_hits_a_deadlock_or_serialization_failure_once_is_retried(store, monkeypatch, sqlstate):
+    """A deadlock / serialization abort of the pin statement is as transient as a timeout: retried
+    (bounded), not raised into the capture."""
+    from sqlalchemy.exc import DBAPIError
+    chosen = await source(store)
+    sid = await target(store)
+    monkeypatch.setattr(copy_work, 'PIN_RETRY_BASE_S', 0.01)
+    real, calls = copy_executor.pin_intent_sources, []
+
+    async def flaky(session, task):
+        calls.append(1)
+        if len(calls) == 1:
+            orig = type('PgError', (Exception,), {'sqlstate': sqlstate})('aborted')
+            raise DBAPIError('pin', {}, orig)
+        return await real(session, task)
+    monkeypatch.setattr(copy_executor, 'pin_intent_sources', flaky)
+    task = await enqueue(store, sid)
+    assert len(calls) == 2 and task.state == 'READY' and task.params['prior_snapshot_id'] == str(chosen)

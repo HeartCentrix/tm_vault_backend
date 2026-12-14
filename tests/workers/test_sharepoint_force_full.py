@@ -46,7 +46,11 @@ class Session:
     def add(self, row):
         self.added.append(row)
 
-    async def execute(self, statement):
+    async def execute(self, statement, params=None):
+        if params is not None:
+            assert "FROM snapshot_partitions" in str(statement)
+            assert set(params) == {"sid"}
+            return SimpleNamespace(all=lambda: [])
         return SimpleNamespace(first=lambda: True)
 
     async def commit(self):

@@ -269,3 +269,18 @@ async def test_settle_re_rolls_the_batch_the_activity_row_reads(factory, extra_b
         assert await settle_rescued_onedrive_snapshot(s, ids["snap"]) is True
     async with factory() as s:
         assert (await s.get(models.BackupBatch, batch)).status == expected
+
+
+async def test_settlement_leaves_the_job_row_to_its_sibling_leaves_lease_renewals(factory):
+    """The eligibility scan reads every ONEDRIVE_FILE row of the snapshot (1 M-file drives) while the job
+    row is locked. FOR UPDATE blocked the KEY SHARE every sibling leaf's lease renewal takes on that job
+    (provider_work._parents, 120 s lock timeout: the sibling turn is cancelled)."""
+    ids = await scenario(factory)
+    async with factory.begin() as s:
+        assert await settle_rescued_onedrive_snapshot(s, ids["snap"]) is True
+        async with factory.begin() as renewal:
+            assert await renewal.scalar(text("SELECT id FROM jobs WHERE id=:j FOR KEY SHARE NOWAIT"),
+                                        {"j": ids["job"]}) == ids["job"]
+        async with factory.begin() as cancel:     # cancellation (FOR UPDATE) still waits for it
+            with pytest.raises(Exception, match="could not obtain lock"):
+                await cancel.execute(text("SELECT id FROM jobs WHERE id=:j FOR UPDATE NOWAIT"), {"j": ids["job"]})

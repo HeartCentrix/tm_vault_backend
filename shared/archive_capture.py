@@ -24,6 +24,25 @@ from shared.models import Job, Resource, Tenant, Snapshot, SnapshotItem, Snapsho
 from shared.copy_executor import nul_safe_metadata
 
 
+def statement_limit_s():
+    """ARCHIVE_STATEMENT_TIMEOUT_S (default 1800, 0 = none): the bound on each classify/overlay/carry
+    statement. A nested loop on stale statistics held the snapshot
+    row for hours with no Graph request and no error; bounded, the turn ends and is retried."""
+    import os
+    try:
+        return max(0.0, float(os.getenv('ARCHIVE_STATEMENT_TIMEOUT_S') or 1800))
+    except ValueError:
+        return 1800.0
+
+
+async def _bounded(db):
+    # SET LOCAL: this transaction only; worker sessions keep no global timeout.
+    await db.execute(text("SELECT set_config('statement_timeout', :ms, true)"),
+                     {'ms': str(int(statement_limit_s() * 1000))})
+    from shared.database import set_client_check
+    await set_client_check(db)      # a killed worker's statement ends, not runs on holding the row
+
+
 class ArchiveConflict(RuntimeError):
     pass
 
@@ -123,6 +142,7 @@ class ArchiveCapture:
         self.factory, self.fence = factory, fence
         self.generation = None
         self.max_locations = max(1, min(8, max_locations))
+        self.on_progress = lambda step=None, **kw: None    # the runner's progress clock + resource_progress
 
     async def lock(self, db):
         f = self.fence
@@ -130,8 +150,14 @@ class ArchiveCapture:
         # UPDATEs flowing (a FOR UPDATE held across _overlay's removals INSERT blocked 39 sessions for
         # 12 min live) while cancellation (FOR UPDATE) still waits, as in provider_work._parents.
         job = await db.get(Job, f.job_id, with_for_update={'read': True, 'key_share': True}, populate_existing=True)
-        snap = await db.get(Snapshot, f.snapshot_id, with_for_update=True, populate_existing=True)
-        part = await db.get(SnapshotPartition, f.partition_id, with_for_update=True, populate_existing=True) if f.partition_id else None
+        # NO KEY UPDATE, not FOR UPDATE: this transaction can run a whole-inventory statement for up to
+        # ARCHIVE_STATEMENT_TIMEOUT_S, and the turn's own lease renewal (provider_work._parents) reads
+        # these rows FOR KEY SHARE. FOR UPDATE made it fail at its lock timeout, cancelling the turn
+        # mid-overlay every time. Every writer (UPDATE), FOR SHARE reader, cancellation
+        # and finalizer (FOR UPDATE / NO KEY UPDATE) still waits for this transaction.
+        snap = await db.get(Snapshot, f.snapshot_id, with_for_update={'key_share': True}, populate_existing=True)
+        part = await db.get(SnapshotPartition, f.partition_id, with_for_update={'key_share': True},
+                            populate_existing=True) if f.partition_id else None
         resource = await db.get(Resource, f.resource_id)
         tenant = await db.get(Tenant, f.tenant_id)
         if (not job or not snap or not resource or resource.tenant_id != f.tenant_id
@@ -158,6 +184,7 @@ class ArchiveCapture:
     async def begin(self, base, visibility):
         base = canonical_base(base)
         async with self.factory.begin() as db:
+            await _bounded(db)      # also bounds the wait for a row a stuck session holds
             snap = await self.lock(db)
             context = (snap.extra_data or {}).get('archive_capture')
             source = {'base': base, 'visibility': str(visibility), 'tenant_id': str(self.fence.tenant_id), 'resource_id': str(self.fence.resource_id)}
@@ -174,6 +201,7 @@ class ArchiveCapture:
 
     async def recover(self):
         async with self.factory.begin() as db:
+            await _bounded(db)
             await self.lock(db)
             await db.execute(update(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                 Folder.capture_generation == self.generation, Folder.state == 'reading')
@@ -563,6 +591,7 @@ class ArchiveCapture:
 
     async def baseline(self, days=30):
         async with self.factory.begin() as db:
+            await _bounded(db)      # the retained count reads the prior's whole effective inventory
             snap = await self.lock(db)
             context = dict(snap.extra_data['archive_capture'])
             if 'baseline_count' in context:
@@ -591,12 +620,27 @@ class ArchiveCapture:
             snap.extra_data = {**snap.extra_data, 'archive_capture': context}
             return chosen
 
+    async def _analyze(self):
+        """This census's rows postdate the last autovacuum ANALYZE; the classify/overlay plans were made
+        on ~1 row. A sampled ANALYZE is bounded whatever the table size; busy or not
+        permitted, the hash-join plans still hold, so it is skipped."""
+        from shared.db_retry import first_db_sqlstate
+        try:
+            async with self.factory.begin() as db:
+                await db.execute(text("SET LOCAL lock_timeout = '5s'"))
+                await _bounded(db)
+                await db.execute(text('ANALYZE archive_item_work'))
+        except Exception as exc:
+            logger.info('[ARCHIVE] ANALYZE archive_item_work skipped: %s', first_db_sqlstate(exc) or type(exc).__name__)
+
     async def classify(self, prior_id, *, force_full=False, copy_collection=None):
+        await self._analyze()
         after = ''
         while batch := await self.manifest_batch(after=after):
             after = batch[-1]['external_id']
             ids = [r['external_id'] for r in batch]
             async with self.factory.begin() as db:
+                await _bounded(db)
                 await self.lock(db)
                 # An auto-expanding archive serves one item under several mailbox locations / folder
                 # facets; only a changed changeKey (NULL included) is a different identity.
@@ -616,14 +660,18 @@ class ArchiveCapture:
                         gap_kind=CASE WHEN c.proofs>1 OR c.failed THEN 'identity_conflict' ELSE NULL END
                     FROM current c WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=c.external_id
                     AND i.state='discovered' '''), self.params(ids=ids, prior=prior_id, full=force_full))
+            self.on_progress(advance=len(ids))
         if not prior_id or (not force_full and await self._point_at_prior(prior_id)) or await self._overlay(prior_id):
             return
+        self.on_progress('archive carry', done=0)
         after = ''
         while batch := await self.manifest_batch(after=after):
             after = batch[-1]['external_id']
             async with self.factory.begin() as db:
+                await _bounded(db)
                 await self.lock(db)
                 await self._carry(db, prior_id, [r['external_id'] for r in batch], copy_collection)
+            self.on_progress(advance=len(batch))
 
     async def _point_at_prior(self, prior_id):
         """An unchanged archive - complete census, every item copy_pending (same changeKey as a stored
@@ -637,8 +685,10 @@ class ArchiveCapture:
         census = await self.summary()
         if census['scopes_pending'] or not census['items_enumerated']:
             return False
+        self.on_progress('archive reuse')
         from shared.snapshot_reuse import point_at
         async with self.factory.begin() as db:
+            await _bounded(db)
             await self.lock(db)
             prior = await db.get(Snapshot, prior_id, with_for_update={'read': True})
             if (not prior or prior.resource_id != self.fence.resource_id
@@ -713,8 +763,10 @@ class ArchiveCapture:
             ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key
             AND f.scope_generation=i.scope_generation WHERE i.snapshot_id=:sid AND i.capture_generation=:gen
             AND f.state<>'excluded' AND i.state='copy_pending' AND i.copy_task_id IS NULL"""
+        self.on_progress('archive overlay')
         try:
             async with self.factory.begin() as db:
+                await _bounded(db)
                 snap = await self.lock(db)
                 if snap.overlay_base_id is not None:
                     return True     # built by an earlier attempt of this capture
@@ -771,6 +823,10 @@ class ArchiveCapture:
                         AND NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id=:sid
                             AND o.item_type='ARCHIVE_ITEM' AND o.external_id=k.external_id))
                     ON CONFLICT DO NOTHING"""), p)
+                # The reuse UPDATE's twin (_point_at_prior): on statistics from before this census the planner
+                # estimates 1 row and nested-loops the whole inventory per row, holding the snapshot row for
+                # hours across a worker upgrade. A hash join is linear.
+                await db.execute(text('SET LOCAL enable_nestloop = off'))
                 await db.execute(text("""UPDATE archive_item_work i SET state='stored', receipt_item_id=s.id,
                     receipt=json_build_object('kind','overlay','change_key',i.change_key,'hash',s.content_hash,
                         'size',s.content_size,'blob_path',s.blob_path,'backend_id',s.backend_id::text,
@@ -779,6 +835,7 @@ class ArchiveCapture:
                     FROM snapshot_items_effective(CAST(:sid AS uuid)) s
                     WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.state='copy_pending'
                       AND i.copy_task_id IS NULL AND s.item_type='ARCHIVE_ITEM' AND s.external_id=i.external_id"""), p)
+                await db.execute(text('SET LOCAL enable_nestloop = on'))
                 churn = await db.scalar(text("""SELECT count(*) FROM (
                     SELECT external_id FROM snapshot_items WHERE snapshot_id=:sid AND item_type='ARCHIVE_ITEM'
                     UNION SELECT external_id FROM snapshot_overlay_removals WHERE snapshot_id=:sid AND item_type='ARCHIVE_ITEM'

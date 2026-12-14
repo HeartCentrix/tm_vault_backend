@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+import re
 import uuid
 from typing import Dict, List, Optional, Tuple
 
@@ -245,7 +246,7 @@ class _Session:
     async def execute(self, statement, binds: Optional[Dict] = None):
         sql = str(statement)
         self.executed.append((sql, dict(binds or {})))
-        table = sql.split("UPDATE ", 1)[1].split()[0]
+        table = re.search(r"UPDATE (snapshots|snapshot_partitions|jobs)\b", sql).group(1)
         return _Result([(rid,) for rid in self._returning.get(table, [])])
 
     async def commit(self):
@@ -270,7 +271,7 @@ class _Factory:
 
 
 def _tables(session: _Session) -> List[str]:
-    return [sql.split("UPDATE ", 1)[1].split()[0] for sql, _ in session.executed]
+    return [re.search(r"UPDATE (snapshots|snapshot_partitions|jobs)\b", sql).group(1) for sql, _ in session.executed]
 
 
 def test_bump_is_owner_wide_while_nothing_has_ever_registered():
@@ -280,7 +281,8 @@ def test_bump_is_owner_wide_while_nothing_has_ever_registered():
     _run(ext._bump_once())
     assert _tables(session) == ["snapshots", "snapshot_partitions", "jobs"]
     for sql, binds in session.executed:
-        assert "ANY(" not in sql and "ids" not in binds, sql
+        assert ":ids" not in sql and "ids" not in binds, sql
+        assert "SKIP LOCKED" in sql      # a row another transaction holds never parks the bump
         assert "lease_owner_id = cast(:owner AS uuid)" in sql
         assert binds["owner"] == str(owner)
     assert session.committed
@@ -290,7 +292,7 @@ def test_bump_renews_only_registered_rows_once_the_registry_is_used():
     owner = uuid.uuid4()
     pid = uuid.uuid4()
     register("snapshot_partitions", pid)
-    session = _Session(returning={"snapshot_partitions": [str(pid)]})
+    session = _Session()
     ext = LeaseExtender(owner_id=owner, session_factory=_Factory(session))
     _run(ext._bump_once())
     # Only the table with a registered row is touched — a dead handler's
@@ -300,7 +302,7 @@ def test_bump_renews_only_registered_rows_once_the_registry_is_used():
     assert "id = ANY(cast(:ids AS uuid[]))" in sql
     assert "lease_owner_id = cast(:owner AS uuid)" in sql
     assert "status::text = :sts" in sql
-    assert "RETURNING id" in sql
+    assert "SKIP LOCKED" in sql
     assert binds["ids"] == [str(pid)]
     assert binds["owner"] == str(owner)
     assert binds["sts"] == "IN_PROGRESS"
@@ -308,12 +310,13 @@ def test_bump_renews_only_registered_rows_once_the_registry_is_used():
     assert session.committed
 
 
-def test_bump_prunes_rows_the_update_did_not_renew():
+def test_bump_prunes_rows_the_database_reports_dropped():
     keep, gone = uuid.uuid4(), uuid.uuid4()
     register("snapshots", keep)
     register("snapshots", gone)
-    # The DB renewed only `keep`: `gone` is terminal / released / re-leased.
-    session = _Session(returning={"snapshots": [str(keep)]})
+    # The statement returns the rows to forget: `gone` is terminal / released / re-leased / deleted.
+    # A row it skipped as busy is not returned and stays registered.
+    session = _Session(returning={"snapshots": [str(gone)]})
     ext = LeaseExtender(owner_id=uuid.uuid4(), session_factory=_Factory(session))
     _run(ext._bump_once())
     assert registered_ids("snapshots") == [str(keep)]

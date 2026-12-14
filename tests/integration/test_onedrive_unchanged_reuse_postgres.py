@@ -10,7 +10,11 @@ import pytest
 from sqlalchemy import update
 
 from shared import models
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
+import test_copy_worker_handoff_postgres as _handoff
+
+store = _catalogue.store
+bw = _handoff.bw
 
 pytestmark = pytest.mark.integration
 
@@ -54,7 +58,6 @@ async def test_copy_from_a_failed_or_other_resource_snapshot_is_not_reused(store
             quickxor="QX1=", size=5000, exclude_snapshot_id=uuid4()) is None
 
 
-from test_copy_worker_handoff_postgres import bw  # noqa: E402
 from test_onedrive_resume_postgres import setup_worker, file_item  # noqa: E402
 
 
@@ -244,7 +247,6 @@ async def test_sharepoint_rerun_does_not_reuse_a_deleted_row(store, bw, monkeypa
     assert len(streamed) == 1 and row is None
 
 
-from test_copy_worker_handoff_postgres import bw as bw  # noqa: E402,F811
 
 
 async def test_sharepoint_file_row_records_its_snapshot_backend(store, bw, monkeypatch):
@@ -332,3 +334,39 @@ async def test_onedrive_full_walk_tombstones_files_it_no_longer_sees(store, bw, 
     assert n == 1
     assert [(r.external_id, r.is_deleted, r.item_type, r.blob_path, r.backend_id) for r in rows] == \
         [("gone", True, "ONEDRIVE_FILE", None, store.backend)]
+
+
+async def test_full_backup_reuses_files_stored_by_more_earlier_runs_than_the_bind_limit(store, bw, monkeypatch):
+    """The reuse pin looked its donor restore points up one bound parameter per snapshot
+    (snapshots.id IN (...), snapshot_items.snapshot_id IN (...)): a drive whose unchanged files were last
+    stored by more than 32,767 different runs failed the whole backup."""
+    from datetime import datetime, timedelta
+    from sqlalchemy import func, insert, select, text
+    n, start = 32_800, datetime(2016, 1, 1)
+    async with store.factory.begin() as session:
+        await session.execute(insert(models.Snapshot), [dict(
+            id=uuid4(), resource_id=store.resource, backend_id=store.backend, status=models.SnapshotStatus.COMPLETED,
+            type=models.SnapshotType.INCREMENTAL, item_count=1, created_at=start + timedelta(hours=g),
+            started_at=start + timedelta(hours=g)) for g in range(n)])
+        await session.execute(text(
+            "INSERT INTO snapshot_items (id, snapshot_id, tenant_id, backend_id, item_type, external_id, name, "
+            "content_size, content_checksum, blob_path, is_deleted, metadata, created_at) "
+            "SELECT gen_random_uuid(), s.id, :t, :b, 'ONEDRIVE_FILE', 'f-' || s.rn, 'f-' || s.rn, 1024, "
+            "'sha-' || s.rn, 'prev/f-' || s.rn, false, json_build_object('raw', src, 'onedrive_download_source', src), "
+            "s.created_at FROM (SELECT id, created_at, row_number() OVER (ORDER BY id) rn FROM snapshots "
+            "WHERE resource_id = :r) s, LATERAL json_build_object('id', 'f-' || s.rn, 'name', 'f-' || s.rn, "
+            "'size', 1024, 'eTag', 'version-1', 'parentReference', json_build_object('driveId', 'drive-A')) src"),
+            {"t": store.tenant, "b": store.backend, "r": store.resource})
+    env = await setup_worker(store, bw, monkeypatch, [file_item(f"f-{g}") for g in range(1, n + 1)])
+    streamed = []
+
+    async def stream(**kwargs):
+        streamed.append(kwargs.get("file_name"))
+        return {"success": True, "content_sha256": "sha-new"}
+    env.worker._stream_graph_to_backend = stream
+    await env.run()
+    async with store.factory() as session:
+        reused = await session.scalar(select(func.count()).select_from(models.SnapshotItem).where(
+            models.SnapshotItem.snapshot_id == env.scope.snapshot_id,
+            models.SnapshotItem.blob_path.like("prev/%")))
+    assert streamed == [] and reused == n
