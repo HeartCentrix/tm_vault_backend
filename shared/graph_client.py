@@ -86,6 +86,47 @@ _DEFAULT_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=10.0)
 _TRANSIENT_HTTP = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 _TOKEN_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
 
+def _validate_page_cursor(page, current: str, seen: Set[bytes]) -> None:
+    """Validate before a consumer can durably checkpoint a broken page.
+
+    Only successful pages advance the walk. Retries of a request are allowed.
+    Keep digests instead of long provider tokens for large collections.
+    """
+    # A terminal single-object response is valid only outside a collection.
+    # Otherwise _get would replace all earlier rows with that last object.
+    if not isinstance(page, dict) or (
+        (seen or "@odata.nextLink" in page or "@odata.deltaLink" in page)
+        and not isinstance(page.get("value"), list)
+    ):
+        raise ProviderReadError("page_payload_invalid")
+    if "@odata.deltaLink" in page:
+        delta = page["@odata.deltaLink"]
+        if not isinstance(delta, str) or not delta.strip():
+            raise ProviderReadError("page_cursor_invalid")
+    if "@odata.nextLink" not in page:
+        return
+    link = page["@odata.nextLink"]
+    if not isinstance(link, str) or not link.strip() or "@odata.deltaLink" in page:
+        raise ProviderReadError("page_cursor_invalid")
+    seen.add(hashlib.sha256(current.encode()).digest())
+    if hashlib.sha256(link.encode()).digest() in seen:
+        raise ProviderReadError("page_cursor_cycle")
+
+
+def _raise_page_status(response, seen: Set[bytes]) -> None:
+    """Preserve HTTP status for resync while marking failures inside a walk."""
+    try:
+        response.raise_for_status()
+        # These are complete JSON GETs. A partial response can itself
+        # contain valid JSON and even a terminal cursor.
+        if response.status_code != 200:
+            raise ProviderReadError("page_status_invalid", status=response.status_code)
+    except httpx.HTTPStatusError as exc:
+        if seen:
+            exc.graph_continuation = True
+        raise
+
+
 # Module-level cache of GraphClient instances keyed by (app_client_id,
 # tenant_id). Populated lazily by `get_messages_mime_concurrent` so a
 # 12-app rotation against one mailbox doesn't reopen 12 token exchanges
@@ -839,6 +880,7 @@ class GraphClient:
         delivering_page = False
         needs_consistency = bool(params and params.get("$count") == "true")
         next_url = url
+        seen_pages: Set[bytes] = set()
         max_retries = 5
         retry_count = 0
         delta_link = None
@@ -901,7 +943,7 @@ class GraphClient:
                             )
                             await __import__('asyncio').sleep(retry_after)
                             continue
-                        resp.raise_for_status()
+                        _raise_page_status(resp, seen_pages)
 
                     if auth_retries < _auth_retry_budget(resp):
                         # Token aged out mid-walk (typically a 429-migrated
@@ -913,7 +955,7 @@ class GraphClient:
                         await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         continue
 
-                    resp.raise_for_status()
+                    _raise_page_status(resp, seen_pages)
                     # Adaptive circuit-breaker feedback: tell the
                     # multi-app manager this app served a clean 2xx so
                     # it can exit probation + recover its rate cap.
@@ -935,6 +977,7 @@ class GraphClient:
                         raise httpx.ReadError(
                             f"malformed response body: {_je}"
                         ) from _je
+                    _validate_page_cursor(data, next_url, seen_pages)
                     last_data = data
                     retry_count = 0  # Reset on success
                     _activity()  # one successful page fetched
@@ -1024,6 +1067,7 @@ class GraphClient:
         observed_count = 0
         needs_consistency = bool(params and params.get("$count") == "true")
         next_url: Optional[str] = url
+        seen_pages: Set[bytes] = set()
         delta_link: Optional[str] = None
         last_data: Dict[str, Any] = {}
 
@@ -1132,7 +1176,7 @@ class GraphClient:
                     await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                     continue
 
-                resp.raise_for_status()
+                _raise_page_status(resp, seen_pages)
                 policy.reset_on_success()
                 _activity()  # one successful page fetched
                 auth_retries = 0  # re-arm the 401 retries for the next page
@@ -1166,6 +1210,7 @@ class GraphClient:
                     await asyncio.sleep(action.sleep_seconds)
                     token = await self._get_token()
                     continue
+                _validate_page_cursor(data, next_url, seen_pages)
                 last_data = data
 
                 if on_page is not None:
@@ -1251,6 +1296,7 @@ class GraphClient:
         (plus the ``headers`` overlay shared with the hardened path)."""
         needs_consistency = bool(params and params.get("$count") == "true")
         next_url = url
+        seen_pages: Set[bytes] = set()
         max_retries = 5
         retry_count = 0
         # NOTE: the terminal @odata.deltaLink is deliberately NOT stashed
@@ -1317,7 +1363,7 @@ class GraphClient:
                             )
                             await asyncio.sleep(retry_after)
                             continue
-                        resp.raise_for_status()
+                        _raise_page_status(resp, seen_pages)
 
                     if auth_retries < _auth_retry_budget(resp):
                         # Token aged out mid-stream (typically a 429-migrated
@@ -1329,7 +1375,7 @@ class GraphClient:
                         await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         continue
 
-                    resp.raise_for_status()
+                    _raise_page_status(resp, seen_pages)
                     # Adaptive circuit-breaker feedback (legacy stream path).
                     try:
                         from shared.multi_app_manager import multi_app_manager as _mam
@@ -1343,6 +1389,7 @@ class GraphClient:
                     # Graph returns @odata.deltaLink on the FINAL page of a
                     # delta stream (mutually exclusive with @odata.nextLink);
                     # it rides the yielded page — callers capture it there.
+                    _validate_page_cursor(data, next_url, seen_pages)
                     yield data
                     next_url = data.get("@odata.nextLink")
                     params = None  # params only on the first request
@@ -1387,6 +1434,7 @@ class GraphClient:
         pages_on_failover = 0
         needs_consistency = bool(params and params.get("$count") == "true")
         next_url: Optional[str] = url
+        seen_pages: Set[bytes] = set()
         # Minted per page at the loop top — a single up-front mint dies with
         # a 401 on walks that outlive the ~60-min token (2026-07-29 archive
         # pilot, same fix as _get_hardened), and _get_token() caches with a
@@ -1518,7 +1566,7 @@ class GraphClient:
                     await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                     continue
 
-                resp.raise_for_status()
+                _raise_page_status(resp, seen_pages)
                 policy.reset_on_success()
                 auth_retries = 0  # re-arm the 401 retries for the next page
                 # Adaptive circuit-breaker feedback (hardened stream path).
@@ -1530,6 +1578,7 @@ class GraphClient:
                 except Exception:
                     pass
                 data = resp.json() or {}
+                _validate_page_cursor(data, next_url, seen_pages)
                 yield data
 
                 next_url = data.get("@odata.nextLink")

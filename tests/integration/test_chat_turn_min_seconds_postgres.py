@@ -83,8 +83,14 @@ async def _turns_until_done(store, source_adapter, scope, monkeypatch, *, betwee
         return await real(session, chat_scope)
     monkeypatch.setattr(entry, "refresh_catalogue_progress", counting)
     async def resume(owner):
-        return await source_adapter.run(scope, concurrency=1,
+        result = await source_adapter.run(scope, concurrency=1,
             snapshot_lease_token=owner.snapshot_token, job_lease_token=owner.job_token)
+        if result.get("outcome"):
+            # The worker settles the snapshot inline after the catalogue run (the caller of
+            # run_chat_catalogue_resource); a turn may not return with its leaf still running (L7).
+            async with store.factory.begin() as db:
+                (await db.get(models.Snapshot, scope.snapshot_id)).status = models.SnapshotStatus.COMPLETED
+        return result
     runner = ProviderWorkRunner(store.factory, resume, AsyncMock())
     for turn[0] in range(20):
         result = await runner.run_once()

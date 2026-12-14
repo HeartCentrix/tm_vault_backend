@@ -1,6 +1,7 @@
 """Shared message bus for inter-service communication via RabbitMQ"""
 import asyncio
 import json
+import os
 from typing import Optional, Callable, Dict, Any
 from datetime import datetime
 import aio_pika
@@ -248,15 +249,21 @@ class MessageBus:
             return
         
         message_body = json.dumps(message).encode()
-        await self.exchange.publish(
-            Message(
-                message_body,
-                delivery_mode=DeliveryMode.PERSISTENT,
-                priority=priority,
-                headers={"published_at": datetime.utcnow().isoformat()},
-            ),
-            routing_key=routing_key,
-        )
+        # Bounded: a confirm that never comes (blocked/half-open broker) must not park the
+        # caller, e.g. the scheduler holding its per-policy lock. 0 = unbounded.
+        timeout_s = float(os.getenv("RABBITMQ_PUBLISH_TIMEOUT_S", "30")) or None
+        try:
+            await asyncio.wait_for(self.exchange.publish(
+                Message(
+                    message_body,
+                    delivery_mode=DeliveryMode.PERSISTENT,
+                    priority=priority,
+                    headers={"published_at": datetime.utcnow().isoformat()},
+                ),
+                routing_key=routing_key,
+            ), timeout_s)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"publish to {routing_key} not confirmed within {timeout_s:g} s") from None
     
     async def consume(self, queue_name: str, callback: Callable):
         """Consume messages from queue"""

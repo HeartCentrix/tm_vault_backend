@@ -22,6 +22,7 @@ from azure.storage.blob import BlobServiceClient
 from azure.storage.blob.aio import BlobServiceClient as AsyncBlobServiceClient
 from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
 
+from shared import resource_progress
 from shared.config import settings
 
 
@@ -169,6 +170,7 @@ class AzureStorageShard:
                 block_ids.append(block_id)
                 offset += length
                 idx += 1
+                resource_progress.progress()   # a multi-GB server-side copy is turn liveness
             await blob_client.commit_block_list(block_ids, metadata=sanitized_meta)
 
         props = await blob_client.get_blob_properties()
@@ -553,6 +555,7 @@ class AzureStorageShard:
             
             # Still pending
             progress = props.get("copy_progress", "unknown")
+            resource_progress.alive_for(poll_interval)
             await asyncio.sleep(poll_interval)
         
         return {"success": False, "error": "Copy timed out", "status": "timeout"}

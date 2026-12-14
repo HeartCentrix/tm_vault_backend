@@ -44,8 +44,11 @@ async def test_renewal_failure_cancels_owner_and_logs_safe_reason(monkeypatch, c
     monkeypatch.setattr(provider_work, 'renew_work', renew)
     runner = ProviderWorkRunner(factory, None, None, renew_s=.01)
     claim = SimpleNamespace(work_id=uuid4(), snapshot_id=uuid4(), generation=3)
-    execution = SimpleNamespace(claim=claim, lease_lost=False)
+    execution = SimpleNamespace(claim=claim, lease_lost=False, ended=False, stalled=False)
     owner = Mock()
+    # This owner honors the first cancellation. Further ticks must leave
+    # its cleanup alone. The PostgreSQL suite also covers a swallowed cancel.
+    owner.cancel.side_effect = lambda: setattr(execution, 'ended', True)
     with caplog.at_level('WARNING', logger='shared.provider_runtime'):
         await runner._renew(execution, owner)
     assert execution.lease_lost
@@ -66,3 +69,13 @@ async def test_unexpected_resume_error_does_not_log_sensitive_exception_text(cap
     assert 'RuntimeError' in caplog.text
     assert 'secret-example' not in caplog.text
     assert 'test_workflow_diagnostics.py' in caplog.text
+
+
+def test_a_failed_attempt_is_recorded_without_remote_text():
+    """last_error becomes the customer-visible degraded reason: never a token, secret or pre-authenticated URL."""
+    from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
+    from shared.provider_runtime import _failure_text
+    remote = RuntimeError('GET https://t.sharepoint.com/f?tempauth=secret-example failed; Bearer eyJsecret-example')
+    assert _failure_text(remote) == 'RuntimeError'
+    assert (_failure_text(ChatCatalogueWorkLeaseMoved('another live capture owns this chat'))
+            == 'ChatCatalogueWorkLeaseMoved: another live capture owns this chat')

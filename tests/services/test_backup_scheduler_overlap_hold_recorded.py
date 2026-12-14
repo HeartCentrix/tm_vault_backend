@@ -162,7 +162,7 @@ def wired(monkeypatch):
     monkeypatch.setattr(dp, "build_scheduled_inflight_query",
                         lambda pid: _Q_INFLIGHT_JOBS)
     monkeypatch.setattr(dp, "build_inflight_resource_ids_query",
-                        lambda: _Q_INFLIGHT_IDS)
+                        lambda *_: _Q_INFLIGHT_IDS)
     monkeypatch.setattr(dp, "build_inflight_resource_count_query",
                         lambda pid: _Q_INFLIGHT_COUNT)
 
@@ -359,8 +359,35 @@ async def test_sla_check_ignores_workloads_the_policy_disables(monkeypatch):
     async def send(violations):
         sent.extend(violations)
 
-    monkeypatch.setattr(sched.dispatch_policy, "build_inflight_resource_ids_query", lambda: _Q_INFLIGHT_IDS)
+    monkeypatch.setattr(sched.dispatch_policy, "build_inflight_resource_ids_query", lambda *_: _Q_INFLIGHT_IDS)
     monkeypatch.setattr(sched, "send_violations_to_alert_service", send)
     monkeypatch.setattr(sched, "async_session_factory", lambda: _SlaSession(policy, [], set(), 0, None))
     await sched.check_sla_violations()
     assert [v["resource_type"] for v in sent] == ["USER_MAIL"]
+
+
+async def test_hold_ignores_jobs_past_the_policy_stale_horizon(wired, monkeypatch):
+    """L9: the per-resource hold asks only for jobs younger than the overlap horizon, so one
+    wedged manual / AUTO_RETRY job cannot hold its resource's scheduled backups forever."""
+    dp = sched.dispatch_policy
+    horizons = []
+    monkeypatch.setattr(dp, "build_inflight_resource_ids_query",
+                        lambda *a: horizons.append(a) or _Q_INFLIGHT_IDS)
+    await wired(resources=[_resource("ENTRA_USER")], inflight_ids=set(), inflight_jobs=0)
+    assert horizons and all(a == (dp.overlap_stale_after_hours(_policy().frequency),) for a in horizons)
+
+
+async def test_a_hung_loop_tick_is_cut_off_so_the_next_tick_runs(monkeypatch):
+    """L19: the orphan-sweeper and job-retry loops awaited each tick with no bound; one hung
+    await (DB, broker) stopped orphan recovery or retries for good."""
+    import asyncio
+    monkeypatch.setenv("SCHEDULER_TICK_TIMEOUT_S", "0.1")
+    calls = []
+
+    async def tick():
+        calls.append(1)
+        await asyncio.Event().wait()
+
+    await asyncio.wait_for(sched._bounded_tick("TEST", tick), 5)
+    await asyncio.wait_for(sched._bounded_tick("TEST", tick), 5)
+    assert len(calls) == 2

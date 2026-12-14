@@ -65,7 +65,7 @@ async def test_single_job_whose_only_snapshot_is_skipped_completes(store, monkey
 
 
 @pytest.mark.parametrize("head_status", ["COMPLETED", "SKIPPED"])
-async def test_bulk_parent_with_skipped_children_completes(store, monkeypatch, bw, head_status):
+async def test_skipped_bulk_members_without_a_verified_sibling_finish_partial(store, monkeypatch, bw, head_status):
     scope, _ = await prepare(store, monkeypatch, bw)
     second = uuid4()
     async with store.factory.begin() as db:
@@ -82,7 +82,14 @@ async def test_bulk_parent_with_skipped_children_completes(store, monkeypatch, b
     worker = _worker(bw)
     worker._stamp_unsettled_bulk_job_resources_failed = AsyncMock(return_value=0)
     async with store.factory() as db:
-        assert await worker._finalize_bulk_parent_if_complete(db, job_id) == "COMPLETED"
+        assert await worker._finalize_bulk_parent_if_complete(db, job_id) == "PARTIAL"
+    async with store.factory() as db:
+        job = await db.get(models.Job, job_id)
+        assert job.completed_at is not None
+        missing = {str(second)}
+        if head_status == "SKIPPED":
+            missing.add(str(store.resource))
+        assert set(job.result["missing_resource_ids"]) == missing
 
 
 async def test_reconciler_orphan_job_with_only_skipped_snapshot_completes(store):
@@ -157,8 +164,11 @@ def _scheduler_finalizer_sql(main):
 
 
 def test_scheduler_finalizers_treat_skipped_as_terminal_and_done():
-    # Each counts SKIPPED once as settled and once as done; otherwise a SKIPPED-only
-    # job sits RUNNING (not terminal) or lands FAILED (no COMPLETED child).
+    # A skipped placeholder settles. The bulk reaper requires actual evidence to
+    # count a resource as protected. Other finalizers count settled snapshot rows.
     main = (ROOT / "services/backup-scheduler/main.py").read_text()
     for start, sql in _scheduler_finalizer_sql(main):
-        assert sql.count("'SKIPPED'") == 2, start
+        if start == "_reap_stuck_running_jobs():":
+            assert sql.count("'SKIPPED'") == 1 and "{BULK_COVERED_COUNT_SQL}" in sql
+        else:
+            assert sql.count("'SKIPPED'") == 2, start

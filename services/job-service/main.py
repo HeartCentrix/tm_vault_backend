@@ -602,11 +602,21 @@ async def _create_batch_backup_jobs(
             # earlier (no snapshot yet) was missed and both captured the same
             # chats in parallel.
             from shared.backup_inflight import inflight_members, member_in_flight
-            _m = inflight_members()
+            from sqlalchemy import any_, bindparam
+            from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
+            # A job older than 24 h (the floor of the scheduler's overlap
+            # horizon) no longer counts: one wedged job must not block
+            # "Backup now" of its resource forever. A genuinely live capture
+            # is still caught by the IN_PROGRESS check above and worker G2.
+            from datetime import timedelta
+            _m = inflight_members(created_after=datetime.utcnow() - timedelta(hours=24))
             inflight_rows += (await db.execute(
                 select(_m.c.resource_id, _m.c.job_id).where(
                     member_in_flight(_m),
-                    _m.c.resource_id.in_([UUID(r) for r in requested_ids]),
+                    # One array parameter: a service-wide trigger passes every eligible
+                    # resource in scope, past the 32,767 bind-parameter limit as an IN list.
+                    _m.c.resource_id == any_(bindparam(None, [UUID(r) for r in requested_ids],
+                                                       type_=ARRAY(PGUUID(as_uuid=True)))),
                 ).distinct()
             )).all()
         if inflight_rows:
@@ -769,6 +779,10 @@ async def lifespan(app: FastAPI):
     await startup_router()
     from shared.database import async_session_factory as _copy_factory
     await initialize_copy_guards(_copy_factory)
+    try:
+        await resume_requested_cancels()
+    except Exception as e:
+        print(f"[JOB] resuming requested cancels failed (non-fatal): {e}")
     # At-rest encryption hook so blob downloads decrypt (no-op unless
     # BACKUP_ENCRYPTION_* env is configured).
     try:
@@ -1153,8 +1167,73 @@ async def _revert_snapshot_storage(db: AsyncSession, snapshot) -> dict:
     }
 
 
+# A backup statement can hold its job/snapshot rows for up to ARCHIVE_STATEMENT_TIMEOUT_S (archive classify).
+# The cancel request waits this long for them, then answers 202 and finishes in the background.
+CANCEL_LOCK_WAIT_S = 5.0
+
+
+def cancel_session_factory():
+    from shared.database import async_session_factory
+    return async_session_factory
+
+
+def _cancel_requested(job) -> bool:
+    return job.status == JobStatus.CANCELLING and bool((job.result or {}).get("cancel_requested_at"))
+
+
+async def _finish_cancel(jid: UUID) -> None:
+    """Retry the full cancel until the rows are free. Each attempt waits at most CANCEL_LOCK_WAIT_S, so it
+    never holds the batch advisory lock for long (sibling cancels of the batch wait on it)."""
+    from shared.db_retry import first_db_sqlstate
+    while True:
+        try:
+            async with cancel_session_factory()() as db:
+                await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S)
+                await db.commit()
+            return
+        except Exception as exc:
+            if first_db_sqlstate(exc) != "55P03":
+                print(f"[JOB_SERVICE] cancel finish job={jid} failed: {type(exc).__name__}: {exc}", flush=True)
+                return
+        await asyncio.sleep(CANCEL_LOCK_WAIT_S)
+
+
+async def resume_requested_cancels() -> None:
+    """A cancel answered 202 whose finisher died with its process: finish it (startup)."""
+    async with cancel_session_factory()() as db:
+        ids = (await db.scalars(select(Job.id).where(Job.status == JobStatus.CANCELLING,
+                                                     Job.result["cancel_requested_at"].isnot(None)))).all()
+    for jid in ids:
+        asyncio.create_task(_finish_cancel(jid))
+
+
 @app.post("/api/v1/jobs/{job_id}/cancel", status_code=204, dependencies=[Depends(require_principal)])
 async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
+    """Cancel now, or, when a running statement holds the job's rows past CANCEL_LOCK_WAIT_S: mark the job
+    CANCELLING (a plain UPDATE, compatible with the writers' KEY SHARE; workers stop at their next parent
+    check), answer 202 and finish the cancel in the background once the rows are free. Only that finish makes
+    the cancel final, under the same FOR UPDATE as before."""
+    from fastapi.responses import Response
+    from shared.db_retry import first_db_sqlstate
+    try:
+        await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S)
+        return None
+    except Exception as exc:
+        if first_db_sqlstate(exc) != "55P03":
+            raise
+    await db.rollback()
+    jid = _parse_uuid(job_id, "job_id")
+    await db.execute(text("SELECT set_config('lock_timeout', :t, true)"), {"t": f"{int(CANCEL_LOCK_WAIT_S * 1000)}ms"})
+    await db.execute(text(
+        "UPDATE jobs SET status = 'CANCELLING', result = (COALESCE(result::jsonb, '{}'::jsonb) "
+        "|| jsonb_build_object('cancel_requested_at', now()::text))::json "
+        "WHERE id = :j AND status IN ('QUEUED', 'RUNNING', 'RETRYING')"), {"j": jid})
+    await db.commit()
+    asyncio.create_task(_finish_cancel(jid))
+    return Response(status_code=202)
+
+
+async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[float] = None):
     """Cancel a job and fully revert any partial work.
 
     Concurrency model: the UI fires Cancel POSTs for every sibling job
@@ -1214,7 +1293,10 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
         print(f"[JOB_SERVICE] cancel advisory_xact_lock failed (continuing): {_le}")
 
     # FOR UPDATE: in-flight writers hold KEY SHARE on the parent, so cancellation
-    # waits for their commit instead of racing it.
+    # waits for their commit instead of racing it (at most lock_wait_s, for this
+    # and every later row lock of the cancel).
+    if lock_wait_s:
+        await db.execute(text("SELECT set_config('lock_timeout', :t, true)"), {"t": f"{int(lock_wait_s * 1000)}ms"})
     job = (await db.execute(select(Job).where(Job.id == job.id).with_for_update()
                             .execution_options(populate_existing=True))).scalar_one_or_none()
     if not job:
@@ -1222,7 +1304,7 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
 
     cancelled_copy_workflows = await cancel_copy_work(db, job_id=job.id, reason="job_cancelled")
 
-    if job.status not in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING):
+    if job.status not in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING) and not _cancel_requested(job):
         # The targeted job is already terminal, but the batch it belonged
         # to may still be IN_PROGRESS because sibling jobs / partition
         # consumers are still draining. The user clicking Cancel a second

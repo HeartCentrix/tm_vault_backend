@@ -29,9 +29,9 @@ async def copy_guard_db(monkeypatch):
             "CREATE TABLE resources (id uuid PRIMARY KEY, type text DEFAULT 'USER_MAILBOX', archived_at timestamp, sla_policy_id uuid)",
             "CREATE TABLE backup_batches (id uuid PRIMARY KEY, status text DEFAULT 'IN_PROGRESS', "
             "created_at timestamp DEFAULT NOW()-INTERVAL '3 days', scope_user_ids uuid[], completed_at timestamp)",
-            "CREATE TABLE jobs (id uuid PRIMARY KEY, status jobstatus DEFAULT 'RUNNING', "
+            "CREATE TABLE jobs (id uuid PRIMARY KEY, type text DEFAULT 'BACKUP', resource_id uuid, status jobstatus DEFAULT 'RUNNING', "
             "lease_owner_id uuid, lease_expires_at timestamp, lease_token bigint DEFAULT 0, "
-            "created_at timestamp DEFAULT NOW()-INTERVAL '2 days', completed_at timestamp, spec json DEFAULT '{}')",
+            "created_at timestamp DEFAULT NOW()-INTERVAL '2 days', completed_at timestamp, spec json DEFAULT '{}', batch_resource_ids uuid[])",
             "CREATE TABLE snapshots (id uuid PRIMARY KEY, resource_id uuid, job_id uuid, "
             "status snapshotstatus DEFAULT 'IN_PROGRESS', lease_owner_id uuid, lease_expires_at timestamp, "
             "lease_token bigint DEFAULT 0, started_at timestamp DEFAULT NOW()-INTERVAL '2 days', "
@@ -211,7 +211,7 @@ async def test_batch_finalizer_waits_for_required_copy_even_if_snapshot_is_termi
     async with db.factory() as session:
         await session.execute(text("INSERT INTO backup_batches(id,scope_user_ids) VALUES (:b,ARRAY[:r]::uuid[])"),
                               {"b": batch, "r": db.resource})
-        await session.execute(text("UPDATE jobs SET spec=CAST(:spec AS json) WHERE id=:j"),
+        await session.execute(text("UPDATE jobs SET status='COMPLETED', spec=CAST(:spec AS json) WHERE id=:j"),
                               {"spec": json.dumps({"batch_id": str(batch)}), "j": db.job})
         await session.execute(text("UPDATE snapshots SET status='COMPLETED' WHERE id=:s"), {"s": db.snapshot})
         await session.execute(text("UPDATE snapshot_partitions SET status='COMPLETED' WHERE id=:p"), {"p": db.partition})

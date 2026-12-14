@@ -1,15 +1,18 @@
 """A changed in-place archive is an OVERLAY of a full base snapshot: it owns the items exported (or
 carried from the prior overlay) this run and records as removals the base items the census no longer
 holds, instead of ARCHIVE_CARRY copying every unchanged row (TM's largest archive: 1.1 M items)."""
+import asyncio
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, text
 
-from test_chat_catalogue_postgres import store  # noqa: F401
+import test_chat_catalogue_postgres as _catalogue
 from test_archive_capture_postgres import capture, BASE
 from shared import models
 from shared.archive_capture import archive_final_gate
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 ITEMS = {f'm{n:02d}': '1' for n in range(40)}
@@ -207,3 +210,60 @@ async def test_overlay_removals_insert_leaves_job_row_writable_and_plans_custom(
     assert not blocked, 'job row write blocked while the removals INSERT ran'
     async with store.factory() as db:
         assert (await db.execute(text('SELECT mode FROM plan_probe'))).scalars().all() == ['force_custom_plan']
+
+
+async def test_overlay_marks_items_with_a_hash_join_whatever_the_statistics(store, monkeypatch):
+    """The archive overlay's UPDATE ... FROM snapshot_items_effective(target)
+    is the reuse UPDATE's twin. On statistics from before this run's census the planner estimates 1
+    archive_item_work row and nested-loops the whole effective inventory per row (O(n^2): 20k items took
+    minutes in a small fixture), holding the snapshot row the whole time: no Graph request, no
+    error, the lease extender's UPDATE blocked, the stall guard blocked on the same row. Nested loops off
+    for that UPDATE only, as the reuse UPDATE."""
+    from sqlalchemy import event
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'true')
+    prior, _ = await _run(store, ITEMS)
+    ledger = await capture(store)
+    await _observe(ledger, {**ITEMS, 'm01': '2'})
+    seen = []
+    def record(conn, cursor, statement, params, context, executemany):
+        if 'enable_nestloop' in statement or "'kind','overlay'" in statement:
+            seen.append(statement.split()[0] + (' off' if 'off' in statement else ' on' if 'enable_nestloop' in statement else ''))
+    engine = store.factory.kw['bind'].sync_engine
+    event.listen(engine, 'before_cursor_execute', record)
+    try:
+        await ledger.classify(prior)
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
+    assert seen == ['SET off', 'UPDATE', 'SET on']
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, ledger.fence.snapshot_id)).overlay_base_id == prior
+
+
+async def test_overlay_statements_are_bounded_by_the_archive_statement_timeout(store, monkeypatch):
+    """A plan gone wrong held the snapshot row for hours: the overlay transaction runs under
+    ARCHIVE_STATEMENT_TIMEOUT_S (SET LOCAL), so a stuck statement is cancelled by Postgres."""
+    from sqlalchemy import event
+    from shared.archive_capture import ArchiveCapture
+    from shared.db_retry import first_db_sqlstate
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'true')
+    prior, _ = await _run(store, ITEMS)
+    ledger = await capture(store)
+    await _observe(ledger, {**ITEMS, 'm01': '2'})
+    async def tighten(self, prior_id):          # classify batches done; bound only what follows
+        monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '0.3')
+        return False
+    monkeypatch.setattr(ArchiveCapture, '_point_at_prior', tighten)
+    def stuck(conn, cursor, statement, params, context, executemany):   # the overlay UPDATE never ends
+        if "'kind','overlay'" in statement:
+            statement = statement.replace('WHERE i.snapshot_id=', 'WHERE (SELECT true FROM pg_sleep(30)) AND i.snapshot_id=')
+        return statement, params
+    engine = store.factory.kw['bind'].sync_engine
+    event.listen(engine, 'before_cursor_execute', stuck, retval=True)
+    try:
+        with pytest.raises(Exception) as caught:
+            await asyncio.wait_for(ledger.classify(prior), 20)
+    finally:
+        event.remove(engine, 'before_cursor_execute', stuck)
+    assert first_db_sqlstate(caught.value) == '57014'
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, ledger.fence.snapshot_id)).overlay_base_id is None

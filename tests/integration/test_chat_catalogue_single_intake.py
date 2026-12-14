@@ -9,10 +9,12 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import delete, select
 
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
 from shared import models
 from shared.chat_catalogue_entry import adopt_chat_catalogue
 from shared.storage.router import router
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 
@@ -78,3 +80,40 @@ async def test_catalogue_single_intake_cannot_reactivate_terminal_or_cancelling_
     async with store.factory() as db:
         assert (await db.get(models.Job, job_id)).status == status
         assert await db.scalar(select(models.Snapshot.id).where(models.Snapshot.job_id == job_id)) is None
+
+
+@pytest.mark.parametrize("where", ["handler", "create_snapshot"])
+async def test_a_moved_catalogue_fence_under_provider_work_is_retried_not_failed(store, worker_module, monkeypatch, where):
+    """`except ChatCatalogueWorkLeaseMoved: return` acked the delivery for a replacement owner. Under provider work
+    that return settled the turn with its snapshot still running (L7 then failed it): it must be a retry."""
+    from shared import provider_work as work
+    from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
+    from shared.provider_runtime import ProviderWorkRunner
+    scope = await store.new_scope()
+    async with store.factory.begin() as db:
+        receipt = await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0)
+    monkeypatch.setattr(worker_module, "async_session_factory", store.factory)
+    monkeypatch.setattr(worker_module.settings, "CHAT_CATALOGUE_WRITER_ENABLED", True)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = "moved-fence-test"
+    worker.get_graph_client = AsyncMock(return_value=object())
+    worker.audit_logger = SimpleNamespace(log=AsyncMock())
+
+    async def fenced(graph, resource, snapshot, tenant, envelope):
+        raise ChatCatalogueWorkLeaseMoved("another live capture owns this chat; deferring finalization")
+
+    if where == "handler":
+        worker._backup_user_content_single = fenced
+    else:
+        worker.create_snapshot = AsyncMock(side_effect=ChatCatalogueWorkLeaseMoved("capture fence was superseded"))
+
+    async def resume(claim):
+        return await worker._process_single_backup(claim.job_id, {"jobId": str(claim.job_id)}, str(scope.resource_id))
+
+    assert (await ProviderWorkRunner(store.factory, resume, AsyncMock()).run_once())["provider_waiting"]
+    async with store.factory() as db:
+        snapshot = await db.get(models.Snapshot, scope.snapshot_id)
+        row = await db.get(models.ProviderWork, receipt.work_id)
+    assert snapshot.status == models.SnapshotStatus.IN_PROGRESS
+    assert row.state == "WAITING" and row.last_reason == "ownership_moved"
+    assert row.continuation["no_progress_turns"] == 1

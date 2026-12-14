@@ -289,7 +289,7 @@ async def _insert_snapshot_items(
         rows = sorted(rows, key=lambda row: shapes[frozenset(row)])
     from sqlalchemy.dialects.postgresql import insert as _pg_insert
     from sqlalchemy.exc import IntegrityError as _IntegrityError
-    from shared import resource_progress
+    from shared.provider_runtime import pending_writes
     total = 0
     # Cap the chunk by BIND PARAMETERS, not just row count. The wire
     # protocol allows at most 32,767 bound params per statement (int16),
@@ -345,9 +345,12 @@ async def _insert_snapshot_items(
         # Rows actually inserted: a re-sent chunk (conflicts) is not progress. Logging never fails a write.
         try:
             inserted = result.all()
-            resource_progress.stored(len(inserted), sum(size or 0 for (size,) in inserted))
+            point = chunk[0].get("snapshot_id")
+            if inserted and point and all(r.get("snapshot_id") == point for r in chunk):
+                pending_writes(session.sync_session, point, len(inserted), sum(size or 0 for (size,) in inserted))
         except Exception:
-            resource_progress.stored(len(chunk), sum(row.get("content_size") or 0 for row in chunk))
+            # A missing RETURNING result cannot prove that any row was inserted.
+            logger.debug("snapshot insert progress unavailable", exc_info=True)
     return total
 
 
@@ -430,10 +433,14 @@ async def _mail_rows_stored(snapshot_id, ids) -> dict:
     ids = sorted({str(i) for i in ids if i})
     if not ids:
         return {}
+    from sqlalchemy import Text, any_, bindparam
+    from sqlalchemy.dialects.postgresql import ARRAY
     async with async_session_factory() as session:
+        # One array parameter, not one per id: a Recoverable Items root of 33,704 messages hit the
+        # 32,767 bind-parameter limit (_PG_MAX_BIND_PARAMS).
         rows = await session.execute(select(SnapshotItem.external_id, SnapshotItem.content_hash).where(
             SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == "EMAIL",
-            SnapshotItem.external_id.in_(ids)))
+            SnapshotItem.external_id == any_(bindparam("stored_ids", ids, type_=ARRAY(Text)))))
         return {r[0]: r[1] for r in rows}
 
 
@@ -2560,6 +2567,11 @@ async def _partition_lease_moved(session, partition_id, lease) -> bool:
     return False
 
 
+def _provider_turn() -> bool:
+    from shared.provider_work import current_claim
+    return current_claim() is not None
+
+
 def _note_partition_lease_stolen(worker_id, partition_id) -> None:
     """Log the steal once and flag the bound record so
     `_finalize_partitioned_snapshot` stands down for this shard."""
@@ -2592,6 +2604,7 @@ def is_delta_tombstone(item) -> bool:
 
 ONEDRIVE_DELTA_LINK_KEY = "onedrive_delta_link"
 ONEDRIVE_DELTA_LINK_PENDING_KEY = "onedrive_delta_link_pending"
+ONEDRIVE_DELTA_RESUME_KEY = "onedrive_delta_resume"
 
 
 def should_requeue_failed_delivery(
@@ -2800,6 +2813,8 @@ CALENDAR_DELTA_TOKENS_PENDING_KEY = "calendar_delta_tokens_pending"
 # this endpoint (~10/page) because $top is rejected there, so this is the
 # real cap on how many contacts one walk can capture (~20k).
 CONTACTS_DELTA_MAX_PAGES = int(os.getenv("CONTACTS_DELTA_MAX_PAGES", "2000"))
+# One run reads at most this many OneDrive delta pages (memory guard); the rest resumes next run.
+ONEDRIVE_DELTA_MAX_PAGES = 10000
 
 CONTACTS_DELTAS_KEY = "contacts_deltas"
 CONTACTS_DELTAS_PENDING_KEY = "contacts_deltas_pending"
@@ -4589,6 +4604,8 @@ def contacts_enumeration_degraded_reason(
     if not errs:
         return None
     # 300 chars matches _stamp_snapshot_degraded's truncation.
+    if errs[0].startswith("contact delta"):
+        return f"Incomplete Contacts backup: {errs[0]}"[:300]
     return (
         "contact folder enumeration failed — contacts in custom folders "
         f"were not walked ({errs[0]})"
@@ -4818,10 +4835,7 @@ async def _backup_contacts_for_user(
             except Exception as exc:
                 from shared import resource_progress
                 resource_progress.error(f"contact delta fetch failed: {type(exc).__name__}")
-                logger.warning(
-                    "Contact delta fetch failed on %s: %s %s",
-                    next_url[:120], exc, resource_progress.label(),
-                )
+                logger.warning("Contact delta fetch failed: %s %s", type(exc).__name__, resource_progress.label())
                 # On error we deliberately DO NOT update new_deltas[key]
                 # — the caller will fall back to prior_deltas (or full
                 # fetch on next run if there was none), which is the
@@ -4833,14 +4847,19 @@ async def _backup_contacts_for_user(
                 # the run "succeeds" with 0 contacts, forever. Signal an
                 # eviction so the caller drops the token and the next run
                 # does a full fetch (the OneDrive handler does the same).
-                _cmsg = str(exc)
-                if "410" in _cmsg or "resyncrequired" in _cmsg.lower():
+                # A request ID or cursor containing the digits 410 is not a status.
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
+                if status is None:
+                    status = _extract_http_status(str(exc))
+                code = str(getattr(exc, "code", "") or "").lower()
+                if prior and (status == 410 or code == "resyncrequired" or "resyncrequired" in str(exc).lower()):
                     expired_delta_keys.add(source_key)
                     logger.warning(
                         "Contact deltaLink expired (410) for %s — evicting token, "
                         "next run does a full fetch", source_key,
                     )
-                if require_complete and enumeration_errors is not None:
+                if enumeration_errors is not None:
                     enumeration_errors.append(f"contact delta walk failed ({type(exc).__name__})")
                 return all_rows
             all_rows.extend(page_data.get("value", []) or [])
@@ -4866,7 +4885,7 @@ async def _backup_contacts_for_user(
                 "run re-walks in full",
                 CONTACTS_DELTA_MAX_PAGES, source_key, len(all_rows),
             )
-        if require_complete and enumeration_errors is not None and source_key not in new_deltas:
+        if enumeration_errors is not None and source_key not in new_deltas:
             enumeration_errors.append("contact delta walk returned no final cursor")
         return all_rows
 
@@ -5462,31 +5481,56 @@ async def drain_sp_pipeline(producers, queues):
     (ProviderTurnDeferred, a BaseException) from a producer or a handler is re-raised only once
     the queues are drained: a consumer it killed never marked its queue's later items done, so
     join() hung and the turn renewed its lease forever (first real tenant, 2026-12-06)."""
-    from shared.provider_runtime import ProviderTurnDeferred
-    paused = []
+    from shared.provider_runtime import ProviderTurnDeferred, check_provider_turn, current_execution
+    paused = None
+    execution = current_execution()
 
     async def consume(queue, handle):
+        nonlocal paused
         while True:
             item = await queue.get()
             try:
+                # Once the whole turn is closed, release queue backpressure without starting
+                # storage or Graph work. The pause below prevents finalization and cursor advance.
+                if paused and execution and (execution.deferred or execution.lease_lost):
+                    continue
+                check_provider_turn()
                 await handle(item)
             except ProviderTurnDeferred as exc:
-                paused.append(exc)
+                paused = paused or exc
             finally:
                 queue.task_done()
 
-    consumers = [asyncio.create_task(consume(q, h)) for q, h, n in queues for _ in range(n)]
-    try:
+    async def drain():
         results = await asyncio.gather(*producers, return_exceptions=True)
         for queue, _, _ in queues:
             await queue.join()
+        return results
+
+    consumers = [asyncio.create_task(consume(q, h)) for q, h, n in queues for _ in range(n)]
+    body = asyncio.ensure_future(drain())
+    try:
+        # A consumer ends only when a cancel kills it mid-item (a congestion drain past its deadline cancels
+        # every transfer's owner): its item is lost, and with no consumer left join() and the producers'
+        # put() waited forever. The first consumer death ends the pipeline.
+        await asyncio.wait((body, *consumers), return_when=asyncio.FIRST_COMPLETED)
+        dead = [task for task in consumers if task.done()]
     finally:
-        for task in consumers:
+        for task in (body, *consumers):
             task.cancel()
-        await asyncio.gather(*consumers, return_exceptions=True)
-    paused += [r for r in results if isinstance(r, ProviderTurnDeferred)]
+        await asyncio.gather(body, *consumers, return_exceptions=True)
+    if dead:
+        check_provider_turn()           # the turn was deferred: ProviderTurnDeferred
+        if not dead[0].cancelled():
+            raise dead[0].exception()
+        raise RuntimeError("SharePoint pipeline consumer was cancelled mid-item")
+    results = body.result()
+    check_provider_turn()
     if paused:
-        raise paused[0]
+        raise paused
+    for result in results:
+        if isinstance(result, ProviderTurnDeferred):
+            raise result
     return results
 
 
@@ -5897,7 +5941,9 @@ class BackupWorker:
                 recovery_s=float(os.getenv("COPY_WORK_RECOVERY_SECONDS", "5")),
             )
             await self._copy_work_runner.start()
-        from shared.provider_work import guards_enabled as provider_guards
+        from shared.provider_work import guards_enabled as provider_guards, kill_switch_warning
+        if kill_switch_warning():
+            print(kill_switch_warning(), flush=True)
         self._provider_work_runner = None
         if provider_guards():
             from shared.provider_runtime import ProviderWorkRunner
@@ -6379,10 +6425,12 @@ class BackupWorker:
             if not ids or not message.get('jobId'):
                 return False
             job_id = uuid.UUID(str(message['jobId']))
+            missing = 0
             for resource_id in ids:
                 async with async_session_factory() as session:
                     job = await session.get(Job, job_id)
                     resource = await session.get(Resource, uuid.UUID(str(resource_id)))
+                    missing += job is not None and resource is None
                     if job is None or resource is None or job.status in (JobStatus.CANCELLED, JobStatus.CANCELLING):
                         continue
                     pending = await session.scalar(select(ProviderWork.id).where(
@@ -6407,6 +6455,16 @@ class BackupWorker:
                     session, snapshot_id=snapshot.id, snapshot_token=snapshot.lease_token,
                     job_token=original_job_token, continuation={'message': leaf_message}))
                 lease_unregister('snapshots', snapshot.id)
+            if missing == len(ids):
+                # Every member's resource is gone: no snapshot can ever appear, and a QUEUED job
+                # with none was republished every 3 min forever (L8). FAILED, not COMPLETED:
+                # nothing was backed up. The snapshot guard keeps a job another delivery started.
+                async with async_session_factory.begin() as session:
+                    await session.execute(sa_update(Job).where(Job.id == job_id,
+                        Job.status.in_((JobStatus.QUEUED, JobStatus.PENDING)),
+                        ~select(Snapshot.id).where(Snapshot.job_id == job_id).exists()).values(
+                        status=JobStatus.FAILED, completed_at=datetime.utcnow(),
+                        error_message=f"Backup could not start: none of its {len(ids)} resources exist any more"))
         runner = getattr(self, '_provider_work_runner', None)
         if runner:
             runner.wake()
@@ -7787,6 +7845,8 @@ class BackupWorker:
         try:
             snapshot = await self.create_snapshot(resource, message, job_id)
         except ChatCatalogueWorkLeaseMoved:
+            if _provider_turn():
+                raise   # the provider runner retries it (counted); returning would settle the turn
             return
         # Live-progress tick — snapshot row now exists, handler about to run.
         await _update_job_pct(job_id, 15)
@@ -7846,6 +7906,8 @@ class BackupWorker:
             # A replacement owner (or an active same-snapshot peer) owns
             # settlement. ACK this delivery without failing its live work.
             print(f"[{self.worker_id}] catalogue ownership moved; deferring snapshot {snapshot.id}")
+            if _provider_turn():
+                raise   # the provider runner retries it (counted); returning would settle the turn
             return
         except Exception as e:
             _is_cancel = isinstance(e, JobCancelledMidFlight) or (
@@ -10221,6 +10283,15 @@ class BackupWorker:
                     # pre-download dedup still skips re-downloading unchanged
                     # blobs, so the extra cost is drive enumeration only.
                     force_full = is_force_full_backup_message(message)
+                    # A walk stopped at ONEDRIVE_DELTA_MAX_PAGES left its nextLink: continue there once
+                    # that run settled (its part is stored); after a crash re-walk from the cursor.
+                    _delta_resume = (resource.extra_data or {}).get(ONEDRIVE_DELTA_RESUME_KEY)
+                    if isinstance(_delta_resume, dict) and _delta_resume.get("snapshot") and not force_full:
+                        async with async_session_factory() as _s:
+                            _capped = await _s.get(Snapshot, uuid.UUID(str(_delta_resume.get("snapshot"))))
+                        if _capped is not None and _capped.status in (
+                                SnapshotStatus.PARTIAL, SnapshotStatus.COMPLETED):
+                            saved_delta = _delta_resume.get("link")
                     if force_full and saved_delta:
                         print(
                             f"[{self.worker_id}] [USER_ONEDRIVE] "
@@ -10249,6 +10320,7 @@ class BackupWorker:
                     else:
                         next_url = f"{graph_client.GRAPH_URL}/drives/{drive_id}/root/delta"
                     pages_seen = 0
+                    resume_link: Optional[str] = None
                     while next_url:
                         try:
                             page = await graph_client._get(
@@ -10312,8 +10384,9 @@ class BackupWorker:
                             new_delta_link = page["@odata.deltaLink"]
                         next_url = page.get("@odata.nextLink")
                         pages_seen += 1
-                        if pages_seen > 10000:
-                            break  # runaway guard, not an intentional cap
+                        if next_url and pages_seen >= ONEDRIVE_DELTA_MAX_PAGES:
+                            resume_link = next_url  # memory guard: the rest is read next run
+                            break
 
                     # Stash the new deltaLink as PENDING — the active
                     # cursor only advances when this snapshot reaches
@@ -10334,12 +10407,26 @@ class BackupWorker:
                                             snapshot.id if snapshot else None
                                         ),
                                     )
+                                    r.extra_data.pop(ONEDRIVE_DELTA_RESUME_KEY, None)
                                     await _s.commit()
                         except Exception as _e:
                             print(
                                 f"[{self.worker_id}] [USER_ONEDRIVE] "
                                 f"deltaLink stash failed: {_e}"
                             )
+                    if resume_link:
+                        # The active cursor stays put (no deltaLink yet); failed files of
+                        # this part are in the retry queue. Next run continues at resume_link.
+                        async with async_session_factory() as _s:
+                            r = await _s.get(Resource, resource.id)
+                            if r is not None:
+                                r.extra_data = {**(r.extra_data or {}), ONEDRIVE_DELTA_RESUME_KEY: {
+                                    "link": resume_link, "snapshot": str(snapshot.id) if snapshot else None}}
+                                await _s.commit()
+                        if snapshot is not None:
+                            await self._stamp_snapshot_degraded(
+                                snapshot.id, f"OneDrive delta stopped at {pages_seen} pages; "
+                                             f"the rest of the drive is read next run")
 
                     # Record deletions so the newest restore point hides them. The cursor only
                     # advances when this snapshot COMPLETES, so a failed run re-reports them.
@@ -10355,7 +10442,7 @@ class BackupWorker:
                             ])
                     # A full walk (first run, 410 re-bootstrap, force-full) carries no deletions:
                     # tombstone what the last restore point shows but this complete walk did not return.
-                    if _record_deletions and not saved_delta and pages_seen <= 10000:
+                    if _record_deletions and not saved_delta and not resume_link:
                         await self._tombstone_unseen_onedrive_files(
                             snapshot, resource.tenant_id, {r[2] for r in out})
 
@@ -10415,30 +10502,13 @@ class BackupWorker:
                     if _full_contacts and not _contact_enum_errors and snapshot is not None:
                         out_rows += await _unseen_contact_tombstones(snapshot, {r[2] for r in out_rows})
                     folder_names = sorted({r[4] for r in out_rows})
-                    # STASH the new delta links as PENDING — only the ones
-                    # the helper successfully captured a deltaLink for.
-                    # Folders that hit pagination errors retain their prior
-                    # cursor (or stay unset, forcing the next run to do a
-                    # fresh delta walk for that folder only).
-                    #
-                    # The active map may not move here: _fetch_for runs
-                    # BEFORE _backup_one's persist step and before any
-                    # finalize. Writing it here is the OneDrive
-                    # lost-baseline bug — a first run that enumerates
-                    # everything and then dies strands it all behind a
-                    # cursor that says "already captured".
-                    #
-                    # EXCEPTION — a 410-expired cursor leaves the ACTIVE
-                    # map right now, outside the pending/promote gate.
-                    # Graph has already destroyed that stream, so keeping
-                    # the token meant every later run resumed it, failed on
-                    # page 1, and reported 0 contacts for that folder —
-                    # silently, forever. Dropping a cursor is fail-safe
-                    # (worst case the next run re-walks in full); only
-                    # ADVANCING one can lose data, so only eviction is
-                    # allowed to bypass the gate.
-                    _contacts_incomplete = _full_contacts and bool(_contact_enum_errors)
-                    if (_new_contact_deltas or _expired_contact_deltas) and not _contacts_incomplete:
+                    # Stage new links only after a complete walk. Finalization
+                    # promotes them after the corresponding items are durable.
+                    # Drop only a confirmed expired link immediately so the
+                    # next run starts that folder again from the beginning.
+                    if _contact_enum_errors:
+                        _new_contact_deltas = {}
+                    if _new_contact_deltas or _expired_contact_deltas:
                         try:
                             async with async_session_factory() as _cs:
                                 _res = await _cs.get(Resource, resource.id)
@@ -10460,21 +10530,19 @@ class BackupWorker:
                                             ) or {}
                                         )
                                         for _dead_key in _expired_contact_deltas:
-                                            _active_contacts.pop(_dead_key, None)
+                                            if _active_contacts.get(_dead_key) == _prior_contact_deltas.get(_dead_key):
+                                                _active_contacts.pop(_dead_key, None)
                                         _ed_contacts[CONTACTS_DELTAS_KEY] = (
                                             _active_contacts
                                         )
                                     _res.extra_data = _ed_contacts
                                     await _cs.commit()
                         except Exception as _ed_err:
-                            print(
-                                f"[{self.worker_id}] [USER_CONTACTS] "
-                                f"stash deltas failed: "
-                                f"{type(_ed_err).__name__}: {_ed_err}"
-                            )
+                            _contact_enum_errors.append(f"contact delta save failed ({type(_ed_err).__name__})")
+                            logger.warning("Contact delta save failed: %s", type(_ed_err).__name__)
                     _contacts_reason = (
                         f"Incomplete Contacts full backup: {_contact_enum_errors[0]}"[:300]
-                        if _contacts_incomplete else contacts_enumeration_degraded_reason(_contact_enum_errors)
+                        if _full_contacts and _contact_enum_errors else contacts_enumeration_degraded_reason(_contact_enum_errors)
                     )
                     if _contacts_reason and snapshot is not None:
                         print(
@@ -16693,6 +16761,11 @@ class BackupWorker:
                                     f"{type(e).__name__}: {e}"
                                 )
                                 bytes_result = None
+                            except BaseException:
+                                # A cancelled download must still settle the copies waiting on it, or they wait forever.
+                                if not fut.done():
+                                    fut.set_exception(RuntimeError("download cut short"))
+                                raise
                     else:
                         try:
                             async with download_sem:
@@ -17402,6 +17475,30 @@ class BackupWorker:
             shard_bytes[i] += int(f.get("size") or 0)
         return shards
 
+    async def _partition_family(
+        self, session, snapshot_id: uuid.UUID, partition_type: str,
+    ) -> Tuple[int, Optional[List[str]]]:
+        """Where a fan-out's shards go on its snapshot, decided under the snapshot row lock.
+
+        Several families can share one snapshot (a partitioned team's shard 0 partitions the team
+        site), so a new family takes the indexes after those already there: uq_snap_partition is
+        (snapshot_id, partition_index). Returns (first index, None).
+
+        A family already fanned out (a resumed coordinator turn) is not inserted again: returns
+        (0, ids of its still-QUEUED shards) to publish again, as their message may be lost. A shard
+        claimed or terminal is left alone; consumers drop a duplicate message for a claimed row."""
+        await session.execute(select(Snapshot.id).where(Snapshot.id == snapshot_id).with_for_update())
+        rows = (await session.execute(text(
+            "SELECT id::text AS id, partition_type, partition_index, status FROM snapshot_partitions "
+            "WHERE snapshot_id = :sid ORDER BY partition_index"), {"sid": str(snapshot_id)})).all()
+        mine = [r for r in rows if (r.partition_type or "ONEDRIVE_FILES") == partition_type]
+        if mine:
+            requeue = [r.id for r in mine if r.status == "QUEUED"]
+            print(f"[{self.worker_id}] [PARTITION] {partition_type} already fanned out on snapshot "
+                  f"{snapshot_id}: {len(mine)} shard(s), publishing {len(requeue)} queued again")
+            return 0, requeue
+        return max((r.partition_index for r in rows), default=-1) + 1, None
+
     async def _fanout_onedrive_partitions(
         self,
         *,
@@ -17416,11 +17513,9 @@ class BackupWorker:
         shard, mark the snapshot as partitioned, and publish one
         backup.onedrive_partition message per shard.
 
-        Idempotent on coordinator redelivery: the partition rows have a
-        UNIQUE(snapshot_id, partition_index) constraint and the INSERT
-        uses ON CONFLICT DO NOTHING. Re-publishing the messages is also
-        safe — partition consumers ack-drop if the row is already
-        terminal or claimed by another worker.
+        Idempotent on coordinator redelivery (_partition_family): the rows
+        are inserted once; a redelivery publishes the still-QUEUED shards
+        again — consumers ack-drop a row already terminal or claimed.
         """
         # Decide shard count from total bytes vs target-per-shard.
         total_bytes = sum(int(f.get("size") or 0) for f in file_items)
@@ -17454,8 +17549,12 @@ class BackupWorker:
             # Mark the snapshot itself as partitioned so the coordinator
             # path skips the inline finalize block and so any human
             # reading the snapshot row can tell at a glance.
+            base, requeue = await self._partition_family(session, snapshot.id, "ONEDRIVE_FILES")
+            if requeue is not None:   # fanned out by an earlier turn: publish its unclaimed shards again
+                shards = []
+                partition_msgs = [(pid, str(snapshot.id), drive_id) for pid in requeue]
             snap = await session.get(Snapshot, snapshot.id)
-            if snap is not None:
+            if snap is not None and requeue is None:
                 ed = dict(snap.extra_data or {})
                 ed["partitioned"] = True
                 ed["partition_count"] = len(shards)
@@ -17472,7 +17571,7 @@ class BackupWorker:
                     resource_id=resource.id,
                     job_id=job_id,
                     drive_id=drive_id,
-                    partition_index=idx,
+                    partition_index=base + idx,
                     file_ids=file_ids,
                     shard_unit_count=len(file_ids),  # unit: OneDrive files
                     total_bytes_est=shard_bytes,
@@ -17672,8 +17771,12 @@ class BackupWorker:
             else str(resource.type)
         )
         async with async_session_factory() as session:
+            base, requeue = await self._partition_family(session, snapshot.id, "MAIL_FOLDERS")
+            if requeue is not None:   # fanned out by an earlier turn: publish its unclaimed shards again
+                shards = []
+                partition_msgs = [(pid, str(snapshot.id), []) for pid in requeue]
             snap = await session.get(Snapshot, snapshot.id)
-            if snap is not None:
+            if snap is not None and requeue is None:
                 ed = dict(snap.extra_data or {})
                 ed["partitioned"] = True
                 ed["partition_type"] = "MAIL_FOLDERS"
@@ -17692,7 +17795,7 @@ class BackupWorker:
                     job_id=job_id,
                     partition_type="MAIL_FOLDERS",
                     drive_id=None,
-                    partition_index=idx,
+                    partition_index=base + idx,
                     file_ids=None,
                     payload={
                         "folder_ids": shard_fids,
@@ -17807,8 +17910,12 @@ class BackupWorker:
 
         partition_msgs: List[Tuple[str, str, List[str]]] = []
         async with async_session_factory() as session:
+            base, requeue = await self._partition_family(session, snapshot.id, "CHATS")
+            if requeue is not None:   # fanned out by an earlier turn: publish its unclaimed shards again
+                shards = []
+                partition_msgs = [(pid, str(snapshot.id), []) for pid in requeue]
             snap = await session.get(Snapshot, snapshot.id)
-            if snap is not None:
+            if snap is not None and requeue is None:
                 ed = dict(snap.extra_data or {})
                 ed["partitioned"] = True
                 ed["partition_type"] = "CHATS"
@@ -17825,7 +17932,7 @@ class BackupWorker:
                     job_id=job_id,
                     partition_type="CHATS",
                     drive_id=None,
-                    partition_index=idx,
+                    partition_index=base + idx,
                     file_ids=None,
                     payload={"chat_ids": shard_chat_ids},
                     shard_unit_count=len(shard_chat_ids),  # unit: chats
@@ -18000,8 +18107,12 @@ class BackupWorker:
 
         partition_msgs: List[Tuple[str, str, List[str]]] = []
         async with async_session_factory() as session:
+            base, requeue = await self._partition_family(session, snapshot.id, "SHAREPOINT_DRIVES")
+            if requeue is not None:   # fanned out by an earlier turn: publish its unclaimed shards again
+                shards = []
+                partition_msgs = [(pid, str(snapshot.id), []) for pid in requeue]
             snap = await session.get(Snapshot, snapshot.id)
-            if snap is not None:
+            if snap is not None and requeue is None:
                 ed = dict(snap.extra_data or {})
                 ed["partitioned"] = True
                 ed["partition_type"] = "SHAREPOINT_DRIVES"
@@ -18022,7 +18133,7 @@ class BackupWorker:
                     job_id=job_id,
                     partition_type="SHAREPOINT_DRIVES",
                     drive_id=None,
-                    partition_index=idx,
+                    partition_index=base + idx,
                     file_ids=None,
                     payload={
                         "drive_ids": shard_dids,
@@ -18149,8 +18260,12 @@ class BackupWorker:
 
         partition_msgs: List[Tuple[str, str, List[str]]] = []
         async with async_session_factory() as session:
+            base, requeue = await self._partition_family(session, snapshot.id, "GROUPS_CHANNELS")
+            if requeue is not None:   # fanned out by an earlier turn: publish its unclaimed shards again
+                shards = []
+                partition_msgs = [(pid, str(snapshot.id), []) for pid in requeue]
             snap = await session.get(Snapshot, snapshot.id)
-            if snap is not None:
+            if snap is not None and requeue is None:
                 ed = dict(snap.extra_data or {})
                 ed["partitioned"] = True
                 ed["partition_type"] = "GROUPS_CHANNELS"
@@ -18167,7 +18282,7 @@ class BackupWorker:
                     job_id=job_id,
                     partition_type="GROUPS_CHANNELS",
                     drive_id=None,
-                    partition_index=idx,
+                    partition_index=base + idx,
                     file_ids=None,
                     payload={
                         "channel_ids": shard_cids,
@@ -18301,8 +18416,12 @@ class BackupWorker:
 
         partition_msgs: List[Tuple[str, str, List[str]]] = []
         async with async_session_factory() as session:
+            base, requeue = await self._partition_family(session, snapshot.id, "ENTRA_CATEGORIES")
+            if requeue is not None:   # fanned out by an earlier turn: publish its unclaimed shards again
+                shards = []
+                partition_msgs = [(pid, str(snapshot.id), []) for pid in requeue]
             snap = await session.get(Snapshot, snapshot.id)
-            if snap is not None:
+            if snap is not None and requeue is None:
                 ed = dict(snap.extra_data or {})
                 ed["partitioned"] = True
                 ed["partition_type"] = "ENTRA_CATEGORIES"
@@ -18319,7 +18438,7 @@ class BackupWorker:
                     job_id=job_id,
                     partition_type="ENTRA_CATEGORIES",
                     drive_id=None,
-                    partition_index=idx,
+                    partition_index=base + idx,
                     file_ids=None,
                     payload={
                         "category_ids": shard_cats,
@@ -21652,9 +21771,10 @@ class BackupWorker:
         except ChatCatalogueWorkLeaseMoved as e:
             from shared.provider_work import current_claim
             if current_claim() is not None:
-                # Provider work owns retries of its own turns.
+                # Provider work owns retries of its own turns: the runner suspends this one as a counted
+                # retry (returning would settle the turn with the shard still running).
                 _note_partition_lease_stolen(self.worker_id, partition_id)
-                return
+                raise
             # Ack only when the lease really moved (or the shard went FAILED);
             # a refused attempt that is still ours is requeued and redelivered,
             # never left IN_PROGRESS under a lease this process keeps renewing.
@@ -23122,15 +23242,20 @@ class BackupWorker:
                     # this target-link commit. A claim that won becomes a miss.
                     live = await _owned_snapshot(session)
                     source_ids = sorted({uuid.UUID(row[4]["reused_from_snapshot"]) for row in updates})
+                    # Donor restore points and reusable rows each bind as one array parameter: a drive's
+                    # files stored by more than 32,767 earlier runs (or 231k files) passed the IN-list limit.
                     valid_sources = set((await session.scalars(select(Snapshot.id).where(
-                        Snapshot.id.in_(source_ids), Snapshot.resource_id == resource.id,
+                        Snapshot.id == any_(bindparam("donor_ids", source_ids, type_=ARRAY(PGUUID(as_uuid=True)))),
+                        Snapshot.resource_id == resource.id,
                         Snapshot.backend_id == live.backend_id,
                         Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL,
                                              SnapshotStatus.FAILED]),
                     ).order_by(Snapshot.id).with_for_update(read=True))).all())
                     source_rows = (await session.scalars(select(SnapshotItem).where(
-                        SnapshotItem.id.in_(list(reuse_source_items.values())),
-                        SnapshotItem.snapshot_id.in_(valid_sources),
+                        SnapshotItem.id == any_(bindparam("reuse_ids", list(reuse_source_items.values()),
+                                                          type_=ARRAY(PGUUID(as_uuid=True)))),
+                        SnapshotItem.snapshot_id == any_(bindparam("valid_donor_ids", list(valid_sources),
+                                                                   type_=ARRAY(PGUUID(as_uuid=True)))),
                         SnapshotItem.is_deleted.is_(False),
                     ).order_by(SnapshotItem.id).with_for_update(read=True))).all()
                     sources = {item.id: item for item in source_rows}
@@ -31708,6 +31833,7 @@ class BackupWorker:
         # Bounded queues — size tuned so 8 streaming consumers never starve
         # but producers can't stampede ahead by more than a few thousand
         # items. At 2048 × ~2KB per drive-item dict that's ~4 MB peak.
+        from shared.provider_runtime import check_provider_turn
         drive_queue: asyncio.Queue = asyncio.Queue(maxsize=2048)
         rest_queue: asyncio.Queue = asyncio.Queue(maxsize=512)
         # (site id, list id) whose REST read or a row failed this run: not marked complete, so a PARTIAL
@@ -31802,6 +31928,7 @@ class BackupWorker:
                     if compiled_exclusions and self._item_is_excluded_compiled("FILE", item, compiled_exclusions):
                         stats["drive_excluded"] += 1
                         continue
+                    check_provider_turn()
                     await drive_queue.put(item)
                 # A library listed without a delta token (first run, reset, resync) reports no deletions.
                 full_listings = [d for d in per_drive_out if not per_drive_in.get(d)]
@@ -32122,6 +32249,7 @@ class BackupWorker:
                             sp_hostname, sp_site_web_url, lst_id, modified_since=_since, person_fields=_people,
                         ):
                             _changed_ids.append(f"{lst_id}:{row.get('Id') or row.get('ID')}")
+                            check_provider_turn()
                             await rest_queue.put(_rest_work(row))
                         _copied = await self._copy_forward_sp_list_rows(
                             snapshot.id, prior_lists_id, site_id, lst_id, skip_external_ids=_changed_ids,
@@ -32142,6 +32270,7 @@ class BackupWorker:
                     async for row in graph_client.iter_sharepoint_list_items_via_rest(
                         sp_hostname, sp_site_web_url, lst_id, person_fields=_people,
                     ):
+                        check_provider_turn()
                         await rest_queue.put(_rest_work(row))
                 except Exception as exc:
                     stats["rest_enum_fail"] = stats.get("rest_enum_fail", 0) + 1
@@ -33190,20 +33319,25 @@ class BackupWorker:
 
     async def _complete_archive_snapshot(self, snapshot, result):
         """Receipt gate and terminal publication share one fenced transaction."""
-        from shared.archive_capture import ArchiveConflict, archive_final_gate
+        from shared.archive_capture import ArchiveConflict, _bounded, archive_final_gate, statement_limit_s
         from shared.copy_workflow import has_pending_copy, verify_copy_resume
-        from shared.db_retry import run_with_db_retry
+        from shared.db_retry import first_db_sqlstate, run_with_db_retry
         snapshot_id = snapshot.id
         expected_snapshot = result.get('archive_snapshot_token')
         expected_job = result.get('archive_job_token')
         generation = result.get('archive_capture_generation')
+        timed_out = object()
         async def publish():
             async with async_session_factory() as db:
                 hint = await db.get(Snapshot, snapshot_id)
                 if hint is None:
                     return None
-                job = await db.get(Job, hint.job_id, with_for_update=True, populate_existing=True)
-                live = await db.get(Snapshot, snapshot_id, with_for_update=True, populate_existing=True)
+                # archive_final_gate below reads the whole inventory. The job is only validated (KEY SHARE)
+                # and the snapshot taken NO KEY UPDATE: FOR UPDATE blocked the KEY SHARE every lease renewal
+                # of this job takes (provider_work._parents); cancellation (FOR UPDATE) still waits.
+                job = await db.get(Job, hint.job_id, with_for_update={'read': True, 'key_share': True},
+                                   populate_existing=True)
+                live = await db.get(Snapshot, snapshot_id, with_for_update={'key_share': True}, populate_existing=True)
                 if (live.lease_token != expected_snapshot or job is None or job.lease_token != expected_job
                     or job.status in (JobStatus.CANCELLED, JobStatus.CANCELLING)):
                     raise ArchiveConflict('archive finalization parent generation changed')
@@ -33215,7 +33349,13 @@ class BackupWorker:
                     return live
                 if not await verify_copy_resume(db) or await has_pending_copy(db, snapshot_id=snapshot_id):
                     return None
-                summary = await archive_final_gate(db, live, generation=generation)
+                await _bounded(db)      # the gate reads the whole inventory (1.1 M items)
+                try:
+                    summary = await archive_final_gate(db, live, generation=generation)
+                except Exception as exc:
+                    if first_db_sqlstate(exc) != '57014':
+                        raise
+                    return timed_out    # run_with_db_retry would repeat a timed-out gate 8 times
                 if (live.extra_data or {}).get('partitioned'):
                     return None
                 live.item_count = int(summary['files_succeeded'])
@@ -33241,6 +33381,10 @@ class BackupWorker:
         try:
             live = await run_with_db_retry(publish, attempts=8, max_delay=15,
                 label='archive-terminal:' + str(snapshot_id)[:8])
+            if live is timed_out:
+                # Retryable: the run stays IN_PROGRESS and the next turn finalizes again.
+                raise EnumerationFailed(f"archive finalize exceeded the {statement_limit_s() / 60:g} min "
+                                        "statement limit (ARCHIVE_STATEMENT_TIMEOUT_S)")
             if live is None:
                 return False
             for key in ('status', 'item_count', 'new_item_count', 'bytes_total', 'bytes_added',
@@ -35064,6 +35208,7 @@ class BackupWorker:
         refresh is naturally idempotent (same SUM under PG row
         lock), so late-arriving finalizers can converge the row to
         the correct totals even after status terminal."""
+        from shared.batch_rollup import uncovered_bulk_member_sql
         from shared.copy_workflow import has_pending_copy, pending_copy_sql, verify_copy_resume
         if await has_pending_copy(session, job_id=job_id):
             return None
@@ -35076,28 +35221,30 @@ class BackupWorker:
             # by construction (one-shot status CASE, pure re-SUM).
             from shared.db_retry import run_with_db_retry as _db_retry
 
-            _flip_sql = text("""
-                    WITH expected AS (
-                        SELECT COALESCE(array_length(batch_resource_ids, 1), 0) AS n,
+            _flip_sql = text(f"""
+                    WITH gone AS (
+                        -- Members whose resource was deleted since the job was
+                        -- created: intake skips them, so they never get a
+                        -- snapshot. Counted as expected they held the flip
+                        -- forever (only reconciler STEP C settled the job);
+                        -- they are named instead (all gone: intake's L8 FAILED).
+                        SELECT COUNT(*) AS n,
+                               array_to_string((array_agg(rid::text ORDER BY rid))[1:50], ', ') AS ids
+                        FROM jobs j3, unnest(j3.batch_resource_ids) AS rid
+                        WHERE j3.id = :jid
+                          AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.id = rid)
+                    ),
+                    expected AS (
+                        SELECT COALESCE(array_length(batch_resource_ids, 1), 0)
+                                 - (SELECT n FROM gone) AS n,
                                status::text AS prev_status,
                                completed_at AS prev_completed_at,
                                id
                         FROM jobs WHERE id = :jid
                     ),
                     missing AS (
-                        -- Resources this batch dispatched that have NO
-                        -- snapshot row at all (dispatch message lost /
-                        -- dead-lettered before any worker ran). counts
-                        -- below tallies ROWS, so duplicate rows for one
-                        -- resource can mask an uncovered sibling — job
-                        -- eb557418 (2026-08-25) flipped COMPLETED with
-                        -- snapshots_failed=0 while a resource had no row.
-                        -- A resource with a snapshot under a SIBLING job
-                        -- since this job was created is NOT missing: the
-                        -- fanout's G2 dedup deliberately skips resources
-                        -- already in flight under another job, and
-                        -- listing those here would invite a duplicate
-                        -- re-drive of a covered resource.
+                        -- Duplicate terminal rows must not hide a resource.
+                        -- A clean sibling can prove coverage after G2 dedup.
                         SELECT COUNT(*) AS n_missing,
                                COALESCE(jsonb_agg(rid::text)
                                         FILTER (WHERE ord <= 50),
@@ -35108,12 +35255,7 @@ class BackupWorker:
                                 SELECT rid
                                 FROM jobs j2, unnest(j2.batch_resource_ids) AS rid
                                 WHERE j2.id = :jid
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM snapshots s
-                                       WHERE s.resource_id = rid
-                                         AND (s.job_id = j2.id
-                                              OR s.created_at >= j2.created_at)
-                                  )
+                                  AND {uncovered_bulk_member_sql("j2")}
                             ) u
                         ) v
                     ),
@@ -35136,6 +35278,7 @@ class BackupWorker:
                           COUNT(*) FILTER (
                               WHERE status::text IN ('COMPLETED','FAILED','PARTIAL','SKIPPED')
                           ) AS terminal,
+                          COUNT(*) FILTER (WHERE status = 'IN_PROGRESS') AS active,
                           COUNT(*) FILTER (WHERE status = 'FAILED') AS failed,
                           -- SKIPPED (concurrency placeholder) is done, not failed.
                           COUNT(*) FILTER (WHERE status::text IN ('COMPLETED','SKIPPED')) AS completed,
@@ -35156,7 +35299,7 @@ class BackupWorker:
                             WHEN e.prev_status IN (
                                 'COMPLETED','PARTIAL','FAILED','CANCELLED','CANCELLING'
                             ) THEN j.status
-                            WHEN c.terminal < e.n THEN j.status
+                            WHEN c.terminal < e.n OR c.active > 0 THEN j.status
                             WHEN p.n_pending > 0 THEN j.status
                             WHEN c.completed = 0 AND c.partial = 0 THEN 'FAILED'::jobstatus
                             WHEN c.partial > 0 OR c.failed > 0 OR m.n_missing > 0
@@ -35165,8 +35308,17 @@ class BackupWorker:
                         END),
                         completed_at = (CASE
                             WHEN e.prev_completed_at IS NOT NULL THEN j.completed_at
-                            WHEN c.terminal = e.n AND p.n_pending = 0 THEN NOW()
+                            WHEN c.terminal >= e.n AND c.active = 0 AND p.n_pending = 0 THEN NOW()
                             ELSE j.completed_at
+                        END),
+                        error_message = (CASE
+                            WHEN e.prev_status NOT IN (
+                                'COMPLETED','PARTIAL','FAILED','CANCELLED','CANCELLING'
+                            ) AND c.terminal >= e.n AND p.n_pending = 0 AND c.active = 0 AND g.n > 0
+                            THEN COALESCE(j.error_message, g.n::text || ' of '
+                                || (e.n + g.n)::text || ' resource(s) no longer exist and '
+                                || 'were not backed up: ' || g.ids)
+                            ELSE j.error_message
                         END),
                         progress_pct = (CASE
                             WHEN e.prev_status IN (
@@ -35182,8 +35334,8 @@ class BackupWorker:
                         -- rollup even after the parent flipped terminal.
                         items_processed = c.items,
                         bytes_processed = c.bytes,
-                        result = COALESCE(j.result::jsonb, '{}'::jsonb) || jsonb_build_object(
-                            'snapshots_total', e.n,
+                        result = COALESCE(j.result::jsonb, '{{}}'::jsonb) || jsonb_build_object(
+                            'snapshots_total', e.n + g.n,
                             'snapshots_completed', c.completed,
                             'snapshots_failed', c.failed,
                             'snapshots_partial', c.partial,
@@ -35200,14 +35352,14 @@ class BackupWorker:
                         -- queue are not "failed" yet.
                         || (CASE
                             WHEN c.terminal >= e.n AND p.n_pending = 0
-                                 AND m.n_missing > 0
+                                 AND m.n_missing > 0 AND c.active = 0
                             THEN jsonb_build_object(
                                 'snapshots_failed', c.failed + m.n_missing,
                                 'snapshots_missing', m.n_missing,
                                 'missing_resource_ids', m.ids)
-                            ELSE '{}'::jsonb
+                            ELSE '{{}}'::jsonb
                         END)
-                    FROM counts c, expected e, parts_pending p, missing m
+                    FROM counts c, expected e, parts_pending p, missing m, gone g
                     WHERE j.id = :jid
                       AND e.n > 0
                     RETURNING j.status::text AS new_status,

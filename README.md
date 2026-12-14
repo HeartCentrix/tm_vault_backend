@@ -2,6 +2,8 @@
 
 Python FastAPI backend built with a microservices architecture for the TM Vault M365/Azure backup platform.
 
+[Backup engineering and recovery checks](engineering/README.md)
+
 ## Architecture
 
 ```

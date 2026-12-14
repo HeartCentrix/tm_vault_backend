@@ -117,3 +117,12 @@ async def test_every_turn_runs_its_work_held(monkeypatch):
     from shared import provider_runtime as runtime
     src = inspect.getsource(runtime.ProviderWorkRunner.run_once)
     assert "_turn_hold()" in src and "resume_callback(claim)" in src.split("_turn_hold()", 1)[1].split("\n", 2)[1]
+
+
+async def test_no_request_goes_out_for_a_turn_whose_lease_was_lost(turn):
+    runtime, execution, _ = turn
+    execution.lease_lost = True   # renewal failed: another owner (or a cancel) holds the work now
+    with pytest.raises(runtime.ProviderTurnDeferred) as raised:
+        async with runtime.provider_request_scope():
+            pytest.fail('a request was sent for a turn that no longer owns its lease')
+    assert raised.value.error.stage == "lease_lost"

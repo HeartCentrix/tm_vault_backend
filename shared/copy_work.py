@@ -200,13 +200,13 @@ _PIN_TIMEOUTS = {'57014', '55P03'}  # statement_timeout, lock_timeout
 
 
 async def _pin_or_fail(session, task):
-    """A cold-cache lookup can time out once and take 22 ms next try (TM finding F), so retry.
-    Still timing out, or a source that cannot be pinned (gone, being deleted, over the pin cap):
+    """A cold-cache lookup can time out once and succeed on retry. A
+    deadlock or serialization abort is retried the same way. Still failing, or a source that cannot be pinned (gone, being deleted, over the pin cap):
     register the task FAILED. Raising here was kept as the capture's error and failed the whole
     resource at seal, hours later, leaving it IN_PROGRESS; a FAILED task settles the snapshot
     through the normal copy_required_failed -> PARTIAL path."""
     from shared.copy_executor import CopySourceUnavailable, pin_intent_sources
-    from shared.db_retry import first_db_sqlstate
+    from shared.db_retry import first_db_sqlstate, is_retryable_db_transaction_error
     for attempt in range(3):
         try:
             async with session.begin_nested():
@@ -222,9 +222,12 @@ async def _pin_or_fail(session, task):
             break
         except DBAPIError as exc:
             state = first_db_sqlstate(exc)
-            if state not in _PIN_TIMEOUTS:
+            if state in _PIN_TIMEOUTS:
+                error = {'code': 'copy_source_pin_timeout', 'sqlstate': state}
+            elif is_retryable_db_transaction_error(exc):   # deadlock / serialization abort
+                error = {'code': 'copy_source_pin_conflict', 'sqlstate': state}
+            else:
                 raise
-            error = {'code': 'copy_source_pin_timeout', 'sqlstate': state}
         if attempt < 2:
             await asyncio.sleep(PIN_RETRY_BASE_S * 2 ** attempt)
     await session.refresh(task)

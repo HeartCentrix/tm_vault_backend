@@ -171,3 +171,25 @@ def test_a_broken_input_never_raises_into_the_backup():
         rp.throttled("y")
     finally:
         rp.end_turn(handle)
+
+
+async def test_a_wait_for_our_own_admission_keeps_the_turn_alive_until_it_ends():
+    """The turn watchdog (PROVIDER_TURN_STALL_S) must never strike a turn that is only queued for admission."""
+    from shared.provider_admission import ProviderRequestContext, ScopedProviderAdmission
+    grants = iter([[b'0', b'0.4', b'0', b'rate', b'1', b'0-0'], [b'1', b'0', b'0', b'', b'0', b'0-0']])
+
+    class Redis:
+        def register_script(self, source):
+            async def script(keys=None, args=None):
+                return next(grants) if source == ScopedProviderAdmission._GRANT else 1
+            return script
+
+    admission = ScopedProviderAdmission(Redis())
+    handle = rp.begin_turn('admission-wait', snapshot='s1')
+    try:
+        started = rp.time.monotonic()
+        async with admission.admit(ProviderRequestContext('tenant', 'app', 'graph'), wait_budget=5):
+            pass
+        assert handle[0].alive_until >= started + 0.4, 'the rate wait was not counted as alive'
+    finally:
+        rp.end_turn(handle)

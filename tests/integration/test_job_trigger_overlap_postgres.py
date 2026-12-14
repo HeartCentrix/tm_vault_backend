@@ -160,3 +160,37 @@ async def test_scheduler_dispatch_during_manual_trigger_creates_one_job(env):
     await schedule()
     await manual
     assert await job_count() == 1
+
+
+async def test_tenant_wide_trigger_of_more_resources_than_the_bind_limit(env):
+    """A service-wide "Backup now" passes every eligible resource. The in-flight check binds them."""
+    factory, tenant, resource, trigger, job_count, schedule = env
+    n = 32_800
+    async with factory.begin() as s:
+        policy = await s.scalar(select(models.Resource.sla_policy_id).where(models.Resource.id == resource))
+        await s.execute(models.Resource.__table__.insert(), [dict(
+            id=uuid4(), tenant_id=tenant, type=models.ResourceType.USER_CHATS, external_id=f"u-{i}",
+            display_name="chats", sla_policy_id=policy, status=models.ResourceStatus.ACTIVE) for i in range(n)])
+        everything = list((await s.scalars(select(models.Resource))).all())
+        s.add(models.Job(id=uuid4(), type=models.JobType.BACKUP, tenant_id=tenant,   # all already queued
+                         batch_resource_ids=[r.id for r in everything], status=models.JobStatus.QUEUED,
+                         spec={"triggered_by": "SCHEDULED", "batch_id": str(uuid4())}))
+    async with factory() as db:
+        out = await js._create_batch_backup_jobs({str(r.id): r for r in everything}, db,
+                                                 trigger_label="MANUAL_BATCH", batch_id=str(uuid4()), tier2=True)
+    assert out[0].get("deduped") is True, out
+    assert await job_count() == 1
+
+
+async def test_manual_trigger_is_not_blocked_by_a_job_wedged_past_the_horizon(env):
+    """A job stuck RUNNING 25 h must not dedup "Backup now" of its resource forever (same
+    24 h floor the scheduler's overlap horizon uses)."""
+    from datetime import datetime, timedelta
+    factory, tenant, resource, trigger, job_count, schedule = env
+    async with factory.begin() as s:
+        s.add(models.Job(id=uuid4(), type=models.JobType.BACKUP, tenant_id=tenant, resource_id=resource,
+                         status=models.JobStatus.RUNNING, created_at=datetime.utcnow() - timedelta(hours=25),
+                         spec={"triggered_by": "MANUAL"}))
+    out = await trigger()
+    assert not out[0].get("deduped"), out
+    assert await job_count() == 2

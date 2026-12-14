@@ -99,6 +99,22 @@ def _stale_multiplier_from_env() -> float:
     return value if value > 0 else _DEFAULT_STALE_MULTIPLIER
 
 
+# A QUEUED bulk job no worker has started is republished on this backoff (3 min doubling to
+# 1 h): it may legitimately wait hours behind a backlog, so attempts alone never fail it.
+BULK_REQUEUE_BASE_S = 180
+BULK_REQUEUE_CAP_S = 3600
+
+
+def bulk_requeue_action(created_at: datetime, last_at: Optional[datetime], attempts: Any,
+                        now: datetime, max_age_s: float) -> str:
+    """'fail' past ``max_age_s`` (BULK_QUEUED_MAX_AGE_S, 0 = never), else 'publish' when the
+    backoff since the last publish (``last_at``, the row's updated_at) has run out, else 'wait'."""
+    if max_age_s > 0 and (now - created_at).total_seconds() >= max_age_s:
+        return "fail"
+    due = min(BULK_REQUEUE_BASE_S * 2 ** min(int(attempts or 0), 10), BULK_REQUEUE_CAP_S)
+    return "publish" if (now - (last_at or created_at)).total_seconds() >= due else "wait"
+
+
 def overlap_guard_enabled() -> bool:
     """``BACKUP_OVERLAP_GUARD=off`` is the 30-second rollback, matching
     the ``ACTIVITY_GROUP_DEFAULT`` escape hatch on audit-service."""
@@ -611,8 +627,13 @@ def sla_alert_message(violation: Dict[str, Any]) -> str:
     )
 
 
-def build_inflight_resource_ids_query():
+def build_inflight_resource_ids_query(stale_after_hours: Optional[float] = None):
     """Distinct resource ids whose backup is genuinely in flight.
+
+    With ``stale_after_hours`` (the policy's overlap horizon), a job created
+    longer ago than that holds nothing, whatever its origin: one wedged
+    manual / AUTO_RETRY job must not stop a resource's scheduled backups
+    forever (the cycle-level OVERRIDE only ever looked at SCHEDULED jobs).
 
     Resource-granular (see ``_member_in_flight``): a QUEUED job holds
     every member; a RUNNING job holds only the members whose own
@@ -627,7 +648,8 @@ def build_inflight_resource_ids_query():
     overlap/drain holds and read as in-progress by check_sla_violations.
     One column per row (``resource_id``), never NULL.
     """
-    members = _inflight_members()
+    members = _inflight_members(created_after=None if stale_after_hours is None else
+                                datetime.utcnow() - timedelta(hours=stale_after_hours))
     return (
         select(members.c.resource_id)
         .where(_member_in_flight(members))

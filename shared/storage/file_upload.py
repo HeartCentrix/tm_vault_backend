@@ -2,6 +2,8 @@
 import asyncio
 import os
 
+from shared import resource_progress
+
 READ_SIZE = 1024 * 1024
 
 
@@ -162,6 +164,7 @@ async def send_file_parts(path, size, *, part_size, concurrency, send):
                 if isinstance(outcome, BaseException):
                     raise outcome
                 results.append(outcome)
+                resource_progress.progress()   # a big file's upload is turn liveness, part by part
         if file_identity(path) != identity:
             raise OSError('upload source changed during transfer')
         return [result for _, result in sorted(results)]
@@ -197,6 +200,7 @@ async def send_spooled_parts(source, *, part_size, concurrency, send):
             if isinstance(outcome, BaseException):
                 raise outcome
             results.append(outcome)
+            resource_progress.progress()
     async def submit():
         nonlocal current, written, number
         while len(pending) >= concurrency:

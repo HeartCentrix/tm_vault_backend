@@ -135,3 +135,26 @@ def test_connect_reconnects_after_connection_closed(monkeypatch):
     bus.connection.is_closed = True  # broker dropped us, robust gave up
     _run(bus.connect())
     assert counter["n"] == 2, "a closed connection must be replaced"
+
+
+def test_publish_is_bounded_when_the_broker_never_confirms(monkeypatch):
+    """L19: a publish awaiting a confirm that never comes held the scheduler's per-policy
+    lock forever; bounded, the caller's error path (reconciler republish) takes over."""
+    monkeypatch.setattr("shared.message_bus.settings.RABBITMQ_ENABLED", True)
+    monkeypatch.setenv("RABBITMQ_PUBLISH_TIMEOUT_S", "0.1")
+
+    class Hung:
+        async def publish(self, *args, **kwargs):
+            await asyncio.Event().wait()
+
+    bus = MessageBus()
+    bus.exchange = Hung()
+
+    async def go():
+        try:
+            await asyncio.wait_for(bus.publish("backup.urgent", {"jobId": "x"}), 5)
+        except TimeoutError as exc:
+            return exc
+    exc = _run(go())
+    # The bus's own bound fired, not the 5 s test guard.
+    assert isinstance(exc, TimeoutError) and "publish" in str(exc)

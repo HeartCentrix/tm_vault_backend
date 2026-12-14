@@ -480,6 +480,9 @@ class _StubSession:
     async def __aexit__(self, *exc):
         return False
 
+    def begin_nested(self):     # set_client_check's one-time probe savepoint
+        return self
+
     async def execute(self, statement, binds=None):
         sql = str(statement)
         self.executed.append((sql, dict(binds or {})))

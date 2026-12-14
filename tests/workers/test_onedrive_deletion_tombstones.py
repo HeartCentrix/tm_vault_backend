@@ -50,4 +50,4 @@ def test_walk_records_deletions_only_when_enabled():
 def test_full_walk_tombstones_unseen_files_only_when_enabled_and_complete():
     i = _FLAT.index("await self._tombstone_unseen_onedrive_files(")
     gate = _FLAT[i - 400:i]
-    assert "not saved_delta" in gate and "pages_seen <= 10000" in gate and "_record_deletions" in gate
+    assert "not saved_delta" in gate and "not resume_link" in gate and "_record_deletions" in gate

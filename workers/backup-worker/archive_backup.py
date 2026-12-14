@@ -1162,6 +1162,9 @@ async def run_archive_backup(
     ``complete_snapshot`` finalizes PARTIAL rather than COMPLETED."""
     if settings is None:
         from shared.config import settings as settings  # noqa: PLW0127
+    from shared.provider_runtime import extend_turn_stall
+    # The archive's own stall abort fails the snapshot honestly; the generic turn watchdog must not race it.
+    extend_turn_stall((float(getattr(settings, "ARCHIVE_STALL_ABORT_S", 5400)) or 5400) + 600)
     if load_prev is None:
         return await _run_durable_archive(graph_client, resource, snapshot, tenant,
             worker_id=worker_id, force_full=force_full, settings=settings, fence=archive_fence,
@@ -1325,6 +1328,11 @@ async def run_archive_backup(
         stall_s = float(getattr(settings, "ARCHIVE_STALL_ABORT_S", 5400))
         while True:
             await asyncio.sleep(probe_s)
+            if (_stalled.is_set() or _liveness_lost.is_set()) and _victim is not None:
+                # Again on every probe until the run ends (its finally cancels this guard): one cancel
+                # can be swallowed (py3.11 wait_for), and the run then went on with no guard at all.
+                _victim.cancel()
+                continue
             if stall_s > 0:
                 _idle = time.monotonic() - _progress["at"]
                 if _idle > stall_s:
@@ -1338,7 +1346,7 @@ async def run_archive_backup(
                     _stalled.set()
                     if _victim is not None:
                         _victim.cancel()
-                    return
+                    continue
             try:
                 async with _lsf() as _ls:
                     _res = await _ls.execute(
@@ -1361,7 +1369,7 @@ async def run_archive_backup(
                     _liveness_lost.set()
                     if _victim is not None:
                         _victim.cancel()
-                    return
+                    continue
             except Exception as _lx:
                 # Transient DB blips must not kill a healthy run; the
                 # normal lease extender still covers the row.
@@ -1706,12 +1714,14 @@ class _DurableArchiveWalker:
             nonlocal active
             while True:
                 async with lock:
+                    # Cleared before the claim: a page stored or a lane finishing while the claim ran
+                    # sets it again, so "nothing to claim" is checked once more instead of trusted.
+                    changed.clear()
                     scope = await self.ledger.claim_scope()
                     if scope is None:
-                        if active == 0:
+                        if active == 0 and not changed.is_set():
                             changed.set()
                             return
-                        changed.clear()
                     else:
                         active += 1
                 if scope is None:
@@ -1760,9 +1770,11 @@ class _DurableArchiveWalker:
                         raise
                     await self.ledger.fail_scope(scope, exc)
                 finally:
-                    async with lock:
-                        active -= 1
-                        changed.set()
+                    # No await: a lane cancelled while it waited for the lock here never counted itself
+                    # out, and a lane that outlived its own cancel then waited for it for good
+                    # A finished census could wait until the stall abort.
+                    active -= 1
+                    changed.set()
 
         tasks = [asyncio.create_task(worker()) for _ in range(max(1, self.settings.ARCHIVE_FOLDER_CONCURRENCY))]
         try:
@@ -1850,38 +1862,70 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         or (resource.extra_data or {}).get('archive_mailbox_id') or resource.external_id)
     base = canonical_base(f'https://graph.microsoft.com/{settings.ARCHIVE_GRAPH_VERSION}/admin/exchange/mailboxes/{mbx}/folders')
     ledger = ArchiveCapture(factory, fence, max_locations=getattr(settings, 'ARCHIVE_MAX_LOCATIONS', 8))
-    await ledger.begin(base, archive_source_visibility(graph_client))
-    # Carry the marker into the detached caller object; later finalization must see it.
-    async with factory() as db:
-        from shared.models import Snapshot
-        persisted = await db.get(Snapshot, snapshot.id)
-        snapshot.extra_data = dict(persisted.extra_data or {})
-    prior_id, baseline = await ledger.baseline(getattr(settings, 'ARCHIVE_BASELINE_LOOKBACK_DAYS', 30))
-    progress = {'at': time.monotonic()}
-    def mark_progress():
+    from shared import resource_progress
+    from shared.archive_capture import statement_limit_s
+    from shared.db_retry import first_db_sqlstate
+    from sqlalchemy import text
+    progress = {'at': time.monotonic(), 'step': 'archive start'}
+    def mark_progress(step=None, **kw):
+        # The stall guard's clock, and the phase resource_progress/resource_stalled report.
         progress['at'] = time.monotonic()
-    walker = _DurableArchiveWalker(graph_client, ledger, settings, mark_progress)
+        if step:
+            progress['step'] = step
+        resource_progress.progress(step, **kw)
+    ledger.on_progress = mark_progress
     victim = asyncio.current_task()
     guard_error = []
 
     async def guard():
+        interval = float(getattr(settings, 'ARCHIVE_LIVENESS_PROBE_S', 120))
+        threshold = float(getattr(settings, 'ARCHIVE_STALL_ABORT_S', 5400))
         while True:
-            await asyncio.sleep(float(getattr(settings, 'ARCHIVE_LIVENESS_PROBE_S', 120)))
+            delay = interval
+            if threshold > 0 and not guard_error:
+                delay = min(delay, max(0, progress['at'] + threshold - time.monotonic()))
+            await asyncio.sleep(delay)
+            if guard_error:
+                victim.cancel()     # again each probe until the run ends: one cancel can be swallowed
+                continue
             try:
-                async with factory.begin() as db:
-                    await ledger.lock(db)
-                threshold = float(getattr(settings, 'ARCHIVE_STALL_ABORT_S', 5400))
-                if threshold and time.monotonic() - progress['at'] > threshold:
-                    raise EnumerationFailed('archive work exceeded its progress deadline')
+                # The clock first: a stuck statement of this run holds the snapshot row the fence
+                # check locks. The guard could wait behind it for hours.
+                idle = time.monotonic() - progress['at']
+                if threshold > 0 and idle >= threshold:
+                    raise EnumerationFailed(f"{progress['step']} exceeded {threshold / 60:g} min without progress")
+                # SQL lock_timeout cannot bound pool checkout or a stalled connection.
+                # Recheck the live progress clock when this probe's budget expires.
+                budget = asyncio.timeout(threshold - idle if threshold > 0 else None)
+                try:
+                    async with budget, factory.begin() as db:
+                        await db.execute(text("SET LOCAL lock_timeout = '5s'"))
+                        await ledger.lock(db)
+                except TimeoutError:
+                    if not budget.expired():
+                        raise
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError):
                     raise
+                if first_db_sqlstate(exc) == '55P03':
+                    continue        # row busy (this run's own statement): the clock decides
                 guard_error.append(exc)
                 victim.cancel()
-                return
+                continue
 
+    # Started before begin/recover/baseline: a block there is seen at the archive bound, with its step.
     monitor = asyncio.create_task(guard())
     try:
+        await ledger.begin(base, archive_source_visibility(graph_client))
+        # Carry the marker into the detached caller object; later finalization must see it.
+        async with factory() as db:
+            from shared.models import Snapshot
+            persisted = await db.get(Snapshot, snapshot.id)
+            snapshot.extra_data = dict(persisted.extra_data or {})
+        mark_progress('archive baseline')
+        prior_id, baseline = await ledger.baseline(getattr(settings, 'ARCHIVE_BASELINE_LOOKBACK_DAYS', 30))
+        walker = _DurableArchiveWalker(graph_client, ledger, settings, mark_progress)
+        mark_progress('archive census')
         await walker.run()
         probe_calls = max(0, min(3, int(getattr(settings, 'ARCHIVE_LOCATION_PROBE_CALLS', 3))))
         if prior_id and probe_calls:
@@ -1898,6 +1942,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                     # Existing gaps retain this failed repair attempt; a probe does not certify coverage.
                     pass
             await walker.run()
+        mark_progress('archive repair')
         await ledger.repair(read_folder=graph_client._get)
         await walker.run()
         await ledger.verify_repair_counts(graph_client._get)
@@ -1912,7 +1957,9 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
             raise EnumerationFailed('archive coverage gaps exceeded the configured failure cap')
         if summary['folders_failed'] and not summary['items_enumerated']:
             raise EnumerationFailed('archive census has no recoverable items and unresolved folders')
+        mark_progress('archive classify', done=0, total=summary['items_enumerated'])
         await ledger.classify(prior_id, force_full=force_full, copy_collection=copy_capture)
+        mark_progress('archive export', done=0)
         if persist_batch is None:
             persist_batch = _make_durable_persist(resource, snapshot, tenant, ledger, settings)
         byte_limit = max(1024, int(getattr(settings, 'ARCHIVE_EXPORT_RESPONSE_BYTES', 16 * 1024 * 1024)))
@@ -1974,7 +2021,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                 missing = [item['id'] for item, _ in pairs if item['id'] not in received]
                 if missing:
                     await ledger.fail_items(missing, 'missing_storage_receipt')
-            mark_progress()
+            mark_progress(advance=len(pairs))
             return redirects
 
         async def export_worker():
@@ -1995,9 +2042,14 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        if guard_error:
+            raise guard_error[0]
+        mark_progress('archive finalize')
         async with factory.begin() as db:
             current = await ledger.lock(db)
             summary = await archive_final_gate(db, current, generation=ledger.generation)
+            if guard_error:
+                raise guard_error[0]
             summary.update(items_baseline=baseline, coverage_pct=coverage)
             current.delta_tokens_json = {**(current.delta_tokens_json or {}), **summary}
             snapshot.delta_tokens_json = dict(current.delta_tokens_json)
@@ -2018,6 +2070,12 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         if guard_error:
             raise guard_error[0] from None
         raise
+    except Exception as exc:
+        if first_db_sqlstate(exc) != '57014':
+            raise
+        # Retryable, whichever step hit the bound (a classify retry ANALYZEs this census first).
+        raise EnumerationFailed(f"{progress['step']} exceeded the {statement_limit_s() / 60:g} min "
+                                'statement limit (ARCHIVE_STATEMENT_TIMEOUT_S)') from exc
     finally:
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)

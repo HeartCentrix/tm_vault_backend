@@ -25,7 +25,9 @@ import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from shared.database import async_session_factory
-from shared.batch_rollup import job_partial_sql
+from shared.batch_rollup import (
+    BULK_COVERED_COUNT_SQL, BULK_HAS_GAPS_SQL, BULK_STILL_BUSY_SQL, job_partial_sql, uncovered_bulk_member_sql,
+)
 from shared.copy_workflow import (
     copy_source_pinned_sql, initialize_copy_guards, pending_copy_sql,
 )
@@ -836,6 +838,7 @@ async def startup():
                                     THEN 'FAILED'::jobstatus
                                 WHEN c.partial > 0 OR c.failed > 0
                                     THEN 'PARTIAL'::jobstatus
+                                WHEN {BULK_HAS_GAPS_SQL} THEN 'PARTIAL'::jobstatus
                                 ELSE 'COMPLETED'::jobstatus
                             END),
                             completed_at = NOW(),
@@ -857,6 +860,7 @@ async def startup():
                           AND {pending_copy_sql(job_expr='j.id')}
                           AND j.id = c.job_id
                           AND c.terminal >= bj.n
+                          AND NOT {BULK_STILL_BUSY_SQL}
                           AND j.status NOT IN (
                               'COMPLETED'::jobstatus, 'PARTIAL'::jobstatus,
                               'FAILED'::jobstatus,
@@ -1642,6 +1646,23 @@ async def startup():
                                   f"single-resource republish failed for "
                                   f"{job.id}: {_spe}")
                         continue
+                    max_age_s = float(os.getenv("BULK_QUEUED_MAX_AGE_S", "86400"))
+                    action = dispatch_policy.bulk_requeue_action(
+                        job.created_at, job.updated_at, job.attempts, datetime.utcnow(), max_age_s)
+                    if action == "wait":
+                        continue
+                    if action == "fail":
+                        job.status = JobStatus.FAILED
+                        job.completed_at = datetime.utcnow()
+                        job.error_message = (
+                            f"Backup not picked up by any worker in {max_age_s / 3600:g} h"
+                        )
+                        await session.commit()
+                        print(f"[backup-scheduler] outbox_reconcile: bulk job "
+                              f"{job.id} FAILED — never picked up")
+                        continue
+                    job.attempts = int(job.attempts or 0) + 1
+                    await session.commit()
                     queue = (job.spec or {}).get("queue", "backup.urgent")
                     msg = create_mass_backup_message(
                         job_id=str(job.id),
@@ -1745,9 +1766,9 @@ async def startup():
             async with async_session_factory() as session:
                 result = await session.execute(text("""
                     UPDATE batch_pending_users
-                       SET state = 'DISCOVERY_FAILED', updated_at = NOW()
+                       SET state = 'DISCOVERY_FAILED', updated_at = NOW() AT TIME ZONE 'UTC'
                      WHERE state = 'WAITING_DISCOVERY'
-                       AND deadline_at < NOW()
+                       AND deadline_at < (NOW() AT TIME ZONE 'UTC')
                 """))
                 await session.commit()
                 if result.rowcount and result.rowcount > 0:
@@ -1771,65 +1792,40 @@ async def startup():
     # for every IN_PROGRESS batch (catches lost finalize events), and
     # flips long-stalled rows to PARTIAL / FAILED so operators see a
     # terminal status rather than a row stuck "In Progress" forever.
+    batch_cursor = None
+
     async def _sweep_inflight_batches():
-        try:
-            from shared.config import settings as _s
-            if not _s.BATCH_ROW_REDESIGN_ENABLED:
-                return
-            from shared.batch_rollup import _finalize_batch_if_complete
-            async with async_session_factory() as session:
-                rows = (await session.execute(text("""
-                    SELECT id FROM backup_batches
-                     WHERE status = 'IN_PROGRESS'
-                       AND created_at > NOW() - make_interval(hours => :hh)
-                     ORDER BY created_at ASC
-                     LIMIT 500
-                """), {"hh": _s.BATCH_STALL_TIMEOUT_HOURS})).all()
-                for r in rows:
-                    try:
-                        await _finalize_batch_if_complete(r.id, session)
-                    except Exception as fex:
-                        print(
-                            f"[backup-scheduler] batch re-finalize {r.id} "
-                            f"failed: {fex}"
-                        )
+        nonlocal batch_cursor
+        from shared.config import settings as _s
+        if not _s.BATCH_ROW_REDESIGN_ENABLED:
+            return
+        from shared.batch_rollup import sweep_batch
+        async with async_session_factory() as session:
+            # Rotate beyond the first page even when every early batch is still busy.
+            rows = (await session.execute(text("""
+                SELECT id FROM backup_batches
+                 WHERE status = 'IN_PROGRESS'
+                   AND (cast(:after_id AS uuid) IS NULL OR id > cast(:after_id AS uuid))
+                 ORDER BY id LIMIT 500
+            """), {"after_id": batch_cursor})).all()
+            await session.rollback()
+            for row in rows:
+                batch_cursor = row.id
+                try:
+                    # A busy batch must not hold every later batch or the entire
+                    # page's row locks. The next sweep revisits a skipped row.
+                    await session.execute(text("SET LOCAL lock_timeout = '2s'"))
+                    result = await sweep_batch(session, row.id, _s.BATCH_STALL_TIMEOUT_HOURS)
+                    if result:
+                        print(f"[backup-scheduler] batch {row.id} finished {result}")
+                except Exception as exc:
+                    print(f"[backup-scheduler] batch {row.id} finalize failed: {type(exc).__name__}")
+                finally:
+                    await session.rollback()
+            if len(rows) < 500:
+                batch_cursor = None
 
-                stalled = (await session.execute(text(f"""
-                    SELECT b.id,
-                           EXISTS(
-                               SELECT 1 FROM snapshots s
-                                 JOIN jobs j ON j.id = s.job_id
-                                WHERE COALESCE(j.spec::jsonb->>'batch_id','') = b.id::text
-                                  AND s.created_at > b.created_at
-                           ) AS has_any_snapshot
-                      FROM backup_batches b
-                     WHERE b.status = 'IN_PROGRESS'
-                       AND NOT EXISTS (
-                           SELECT 1 FROM jobs copy_job
-                            WHERE COALESCE(copy_job.spec::jsonb->>'batch_id','') = b.id::text
-                              AND NOT ({pending_copy_sql(job_expr='copy_job.id')})
-                       )
-                       AND b.created_at < NOW() - make_interval(hours => :hh)
-                     LIMIT 500
-                """), {"hh": _s.BATCH_STALL_TIMEOUT_HOURS})).all()
-                for r in stalled:
-                    new_status = "PARTIAL" if r.has_any_snapshot else "FAILED"
-                    await session.execute(text("""
-                        UPDATE backup_batches
-                           SET status = :ns, completed_at = NOW()
-                         WHERE id = cast(:bid AS uuid)
-                           AND status = 'IN_PROGRESS'
-                    """), {"ns": new_status, "bid": str(r.id)})
-                    await session.commit()
-                    print(
-                        f"[backup-scheduler] stalled batch {r.id} → "
-                        f"{new_status} (no progress in "
-                        f"{_s.BATCH_STALL_TIMEOUT_HOURS}h)"
-                    )
-        except Exception as exc:
-            print(f"[backup-scheduler] _sweep_inflight_batches failed: {exc}")
-
-    scheduler.add_job(_sweep_inflight_batches, "interval", minutes=5)
+    scheduler.add_job(_bounded_tick, "interval", args=["BATCH_SWEEP", _sweep_inflight_batches], minutes=5)
 
     # Stuck-RUNNING job reaper — fixes the "all snapshots COMPLETED
     # but job stays RUNNING forever" failure mode.
@@ -1858,9 +1854,8 @@ async def startup():
                                (SELECT count(*) FROM snapshots s
                                 WHERE s.job_id = j.id
                                   AND s.status::text IN ('COMPLETED','FAILED','PARTIAL','SKIPPED')) AS n_terminal,
-                               (SELECT count(*) FROM snapshots s
-                                WHERE s.job_id = j.id
-                                  AND s.status::text IN ('COMPLETED','SKIPPED')) AS n_completed,
+                               -- Count covered members once even with duplicate terminal snapshots.
+                               {BULK_COVERED_COUNT_SQL} AS n_completed,
                                (SELECT COALESCE(SUM(s.item_count), 0) FROM snapshots s
                                 WHERE s.job_id = j.id) AS items_total,
                                (SELECT COALESCE(SUM(s.bytes_total), 0) FROM snapshots s
@@ -1872,7 +1867,7 @@ async def startup():
                           AND cardinality(j.batch_resource_ids) > 0
                     )
                     UPDATE jobs j SET
-                        status = (CASE WHEN {job_partial_sql('j.id')}
+                        status = (CASE WHEN {job_partial_sql('j.id')} OR t.n_completed < t.n_resources
                                        THEN 'PARTIAL' ELSE 'COMPLETED'
                                   END)::jobstatus,
                         progress_pct = 100,
@@ -1891,6 +1886,7 @@ async def startup():
                     WHERE j.id = t.job_id
                       AND {pending_copy_sql(job_expr='j.id')}
                       AND t.n_terminal >= t.n_resources
+                      AND NOT {BULK_STILL_BUSY_SQL}
                     RETURNING j.id
                 """))
                 rows = result.fetchall()
@@ -2000,11 +1996,7 @@ async def startup():
                                               SELECT rid,
                                                      row_number() OVER (ORDER BY rid) AS ord
                                                 FROM unnest(j.batch_resource_ids) AS rid
-                                               WHERE NOT EXISTS (
-                                                   SELECT 1 FROM snapshots s
-                                                    WHERE s.resource_id = rid
-                                                      AND (s.job_id = j.id
-                                                           OR s.created_at >= j.created_at))
+                                               WHERE {uncovered_bulk_member_sql("j")}
                                           ) v
                                     ),
                                     'item_count', t.items_total,
@@ -2739,7 +2731,7 @@ async def _dispatch_policy_backups_impl(
         if overlap_hold:
             inflight_ids = {
                 row[0] for row in (await session.execute(
-                    dispatch_policy.build_inflight_resource_ids_query()
+                    dispatch_policy.build_inflight_resource_ids_query(stale_after_hours)
                 )).all() if row[0] is not None
             }
             enabled_resources, held = dispatch_policy.partition_overlap_holds(
@@ -2950,7 +2942,8 @@ async def _dispatch_resources(
         from shared.backup_inflight import lock_backup_trigger_tenants
         await lock_backup_trigger_tenants(session, (r.tenant_id for r in resources))
         inflight = {str(row[0]) for row in (await session.execute(
-            dispatch_policy.build_inflight_resource_ids_query())).all() if row[0] is not None}
+            dispatch_policy.build_inflight_resource_ids_query(
+                dispatch_policy.overlap_stale_after_hours(policy.frequency)))).all() if row[0] is not None}
         late = [str(r.id) for r in resources if str(r.id) in inflight]
         if late:
             print(f"[SCHEDULER] {len(late)} resource(s) went in flight before commit, held: {late[:5]}")
@@ -3230,7 +3223,8 @@ async def drain_policy_cycle(
             # (manual, preemptive, or an earlier wave still running).
             inflight_ids = {
                 row[0] for row in (await session.execute(
-                    dispatch_policy.build_inflight_resource_ids_query()
+                    dispatch_policy.build_inflight_resource_ids_query(
+                        dispatch_policy.overlap_stale_after_hours(policy.frequency))
                 )).all() if row[0] is not None
             }
             candidates, held = dispatch_policy.partition_overlap_holds(rows, inflight_ids)
@@ -3375,11 +3369,9 @@ async def check_sla_violations():
         # data protection was in fact happening. The run-overlap guard
         # makes this more common, since a skipped cycle ages
         # last_backup_at further, so the two fixes ship together.
-        inflight_ids = {
-            row[0] for row in (await session.execute(
-                dispatch_policy.build_inflight_resource_ids_query()
-            )).all() if row[0] is not None
-        }
+        # Per policy horizon, as the dispatch holds: a job wedged past it is not
+        # "in progress", so the resource escalates instead of a WARNING forever.
+        inflight_by_horizon: Dict[float, set] = {}
 
         violations = []
         for resource, policy in resources_result.all():
@@ -3405,7 +3397,14 @@ async def check_sla_violations():
                 policy.frequency
             )
 
-            in_progress = resource.id in inflight_ids
+            horizon = dispatch_policy.overlap_stale_after_hours(policy.frequency)
+            if horizon not in inflight_by_horizon:
+                inflight_by_horizon[horizon] = {
+                    row[0] for row in (await session.execute(
+                        dispatch_policy.build_inflight_resource_ids_query(horizon)
+                    )).all() if row[0] is not None
+                }
+            in_progress = resource.id in inflight_by_horizon[horizon]
             never_backed_up = resource.last_backup_at is None
             hours_since_backup = (
                 None if never_backed_up
@@ -3853,6 +3852,19 @@ async def start_reconciler_loop():
 ORPHAN_SWEEP_INTERVAL_S = int(os.environ.get("ORPHAN_SWEEP_INTERVAL_S", "60"))
 
 
+async def _bounded_tick(name, tick):
+    """One loop tick under SCHEDULER_TICK_TIMEOUT_S (default 900, 0 = none): a hung await must
+    cost one tick, not every later one (the loops run no other way)."""
+    timeout_s = float(os.getenv("SCHEDULER_TICK_TIMEOUT_S", "900")) or None
+    try:
+        async with asyncio.timeout(timeout_s):
+            await tick()
+    except TimeoutError:
+        print(f"[{name}] tick exceeded {timeout_s:g}s — cancelled; next tick runs on schedule")
+    except Exception as exc:
+        print(f"[{name}] tick failed: {exc}")
+
+
 async def start_orphan_sweeper_loop():
     """Distributed-reconciliation orphan sweeper.
 
@@ -3911,7 +3923,7 @@ async def start_orphan_sweeper_loop():
         # the first time this code lands on a fresh DB.
         await asyncio.sleep(5)
         while True:
-            await _sweep_tick()
+            await _bounded_tick("ORPHAN_SWEEPER", _sweep_tick)
             await asyncio.sleep(ORPHAN_SWEEP_INTERVAL_S)
 
     asyncio.create_task(_loop())
@@ -3963,12 +3975,28 @@ async def _job_retry_tick() -> int:
     lookback_min = max(JOB_RETRY_LOOKBACK_HOURS * 60, delay_min + 120)
 
     async with async_session_factory() as session:
+        # The chain budget is decided in SQL so LIMIT counts only retryable
+        # rows: spent chains used to fill all 50 slots every pass and were
+        # skipped in Python, so a retryable failure past them never ran.
+        #
+        # Chain root: a failed retry's snapshot chains back via its
+        # AUTO_RETRY job's spec; any OTHER failure roots a fresh chain at
+        # its own SNAPSHOT id. Per-resource: scheduled cycles put up to
+        # 1000 resources on ONE bulk job id, so rooting at the job made
+        # retry_max a SHARED budget across the whole batch (critical
+        # review finding).
         candidates = (await session.execute(text("""
+          WITH latest AS (
             SELECT DISTINCT ON (s.resource_id)
                    s.id AS snapshot_id, s.resource_id, s.job_id,
-                   s.completed_at, r.tenant_id
+                   s.completed_at, r.tenant_id,
+                   CASE WHEN fj.spec->>'triggered_by' = 'AUTO_RETRY'
+                             AND coalesce(fj.spec->>'retry_root', '') <> ''
+                        THEN fj.spec->>'retry_root'
+                        ELSE s.id::text END AS root
               FROM snapshots s
               JOIN resources r ON r.id = s.resource_id
+              LEFT JOIN jobs fj ON fj.id = s.job_id
              WHERE s.status = 'FAILED'
                AND s.completed_at > NOW() - make_interval(mins => :lookback)
                AND s.completed_at <= NOW() - make_interval(mins => :delay)
@@ -3996,6 +4024,7 @@ async def _job_retry_tick() -> int:
                AND NOT EXISTS (
                      SELECT 1 FROM jobs jf
                       WHERE jf.resource_id = s.resource_id
+                        AND jf.type = 'BACKUP'
                         AND jf.status IN ('QUEUED','PENDING','RUNNING','RETRYING')
                    )
                -- nothing in flight and nothing newer for this resource:
@@ -4015,8 +4044,22 @@ async def _job_retry_tick() -> int:
                                        false)))
                    )
              ORDER BY s.resource_id, s.completed_at DESC
-             LIMIT 50
-        """), {"lookback": lookback_min, "delay": delay_min})).all()
+          )
+          SELECT l.*, u.used
+            FROM latest l
+           CROSS JOIN LATERAL (
+                 SELECT count(*) AS used FROM jobs
+                  WHERE spec->>'retry_root' = l.root
+                    AND spec->>'triggered_by' = 'AUTO_RETRY'
+                    AND resource_id = l.resource_id
+                    -- a retry whose AMQP publish failed never ran (legacy
+                    -- FAILED/publish_failed rows) and must not burn budget
+                    AND coalesce(result->>'publish_failed', '') <> 'true'
+               ) u
+           WHERE u.used < :retry_max
+           ORDER BY l.completed_at
+           LIMIT 50
+        """), {"lookback": lookback_min, "delay": delay_min, "retry_max": retry_max})).all()
 
         dispatched = 0
         for cand in candidates:
@@ -4025,34 +4068,7 @@ async def _job_retry_tick() -> int:
                       f"{len(candidates) - dispatched} candidate(s) wait for the next pass")
                 break
 
-            # Resolve the failure chain root. A failed retry's snapshot
-            # chains back via its AUTO_RETRY job's spec; any OTHER failure
-            # roots a fresh chain at its own SNAPSHOT id. The root must be
-            # per-resource: scheduled cycles put up to 1000 resources on
-            # ONE bulk job id, so rooting at the job made retry_max a
-            # SHARED budget across the whole batch (critical review
-            # finding) — snapshot ids are per-resource per-run by
-            # construction.
-            root = str(cand.snapshot_id)
-            failed_job = None
-            if cand.job_id is not None:
-                failed_job = await session.get(Job, cand.job_id)
-            if failed_job is not None:
-                spec = failed_job.spec or {}
-                if spec.get("triggered_by") == "AUTO_RETRY" and spec.get("retry_root"):
-                    root = str(spec["retry_root"])
-
-            used = (await session.execute(text("""
-                SELECT count(*) FROM jobs
-                 WHERE spec->>'retry_root' = :root
-                   AND spec->>'triggered_by' = 'AUTO_RETRY'
-                   AND resource_id = CAST(:rid AS uuid)
-                   -- a retry whose AMQP publish failed never ran; it is
-                   -- marked FAILED/publish_failed and must not burn budget
-                   AND coalesce(result->>'publish_failed', '') <> 'true'
-            """), {"root": root, "rid": str(cand.resource_id)})).scalar() or 0
-            if used >= retry_max:
-                continue
+            root, used = cand.root, int(cand.used)
             # An already-queued retry for this chain that hasn't produced a
             # snapshot yet also shows up in `used`, so double-dispatch on
             # consecutive passes is bounded by the same counter.
@@ -4100,24 +4116,21 @@ async def _job_retry_tick() -> int:
                 # Publish-after-commit dual-write: without this the row
                 # sits QUEUED forever (no reaper covers zero-snapshot
                 # single-resource jobs) while still counting against the
-                # chain budget. Mark it failed-at-publish; the budget
-                # count excludes that marker, and the outbox reconciler
-                # (single-resource branch) re-sends any that slipped
-                # through a crash between commit and here.
+                # chain budget. The retry never ran, so remove it: marking
+                # it FAILED showed the customer a junk failed backup per
+                # candidate per pass while the broker was down. Stop the
+                # pass too; the next one retries. The budget count still
+                # excludes legacy publish_failed rows, and the outbox
+                # reconciler (single-resource branch) re-sends any that
+                # slipped through a crash between commit and here.
                 print(f"[JOB_RETRY] publish failed for job {job_id} "
-                      f"({type(_pe).__name__}: {_pe}) — marking publish_failed")
+                      f"({type(_pe).__name__}: {_pe}) — removed; pass stopped")
                 async with async_session_factory() as _fs:
                     await _fs.execute(text(
-                        "UPDATE jobs SET status = 'FAILED', "
-                        "       completed_at = NOW(), "
-                        # jobs.result is json (not jsonb): concat in jsonb,
-                        # cast back on assignment
-                        "       result = (coalesce(result::jsonb, '{}'::jsonb) "
-                        "                || '{\"publish_failed\": \"true\"}'::jsonb)::json "
-                        " WHERE id = CAST(:jid AS uuid) AND status = 'QUEUED'"
+                        "DELETE FROM jobs WHERE id = CAST(:jid AS uuid) AND status = 'QUEUED'"
                     ), {"jid": str(job_id)})
                     await _fs.commit()
-                continue
+                break
             try:
                 await emit_backup_triggered(
                     job=job, resource=resource,
@@ -4142,10 +4155,7 @@ async def start_job_retry_loop():
         # first pass.
         await asyncio.sleep(20)
         while True:
-            try:
-                await _job_retry_tick()
-            except Exception as exc:
-                print(f"[JOB_RETRY] tick failed: {exc}")
+            await _bounded_tick("JOB_RETRY", _job_retry_tick)
             await asyncio.sleep(JOB_RETRY_SWEEP_INTERVAL_S)
 
     asyncio.create_task(_loop())

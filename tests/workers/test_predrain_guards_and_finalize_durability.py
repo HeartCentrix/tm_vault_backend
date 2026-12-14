@@ -171,9 +171,11 @@ class TestBulkParentCoverageHonesty:
     def test_missing_cte_derives_from_batch_resource_ids(self):
         b = self._block()
         assert "unnest(j2.batch_resource_ids)" in b
-        # sibling-coverage aware: a resource snapshotted under ANOTHER
-        # job since dispatch (G2 dedup skip) is covered, not missing
-        assert "OR s.created_at >= j2.created_at" in b
+        from shared.batch_rollup import uncovered_bulk_member_sql
+        assert 'uncovered_bulk_member_sql("j2")' in b
+        predicate = uncovered_bulk_member_sql("j2")
+        assert "cover.created_at >= j2.created_at" in predicate
+        assert "cover.status = 'COMPLETED'" in predicate and "provider_refused" in predicate
 
     def test_flip_time_result_includes_missing(self):
         b = self._block()
@@ -197,7 +199,7 @@ class TestBulkParentCoverageHonesty:
 
     def test_flip_gate_unchanged(self):
         b = self._block()
-        assert "WHEN c.terminal < e.n THEN j.status" in b, (
+        assert "WHEN c.terminal < e.n OR c.active > 0 THEN j.status" in b, (
             "missing resources must not make the parent flip mid-drain"
         )
 

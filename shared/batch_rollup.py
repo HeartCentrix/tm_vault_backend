@@ -289,6 +289,45 @@ def derive_batch_status(
     return ("Done", warnings or None)
 
 
+def _bulk_member_evidence_sql(job: str, *, warnings: bool) -> str:
+    """Predicate for one unnest(batch_resource_ids) AS rid, using an internal jobs alias.
+
+    Own failures and partial rows are already counted as warnings. A
+    concurrency placeholder never proves coverage. A different job can
+    supply evidence only through a clean, settled snapshot of this resource.
+    """
+    warning = (f"(cover.job_id = {job}.id AND cover.status::text IN ('PARTIAL', 'FAILED')) OR "
+               if warnings else "")
+    return f"""EXISTS (
+        SELECT 1 FROM snapshots cover
+        WHERE cover.resource_id = rid
+          AND ({warning}(cover.status = 'COMPLETED'
+               AND (cover.job_id = {job}.id OR
+                    (cover.job_id IS NOT NULL AND cover.created_at >= {job}.created_at
+                     AND cover.completed_at IS NOT NULL))
+               AND COALESCE(cover.extra_data->>'skipped_concurrent', 'false') <> 'true'
+               AND COALESCE(cover.extra_data->>'provider_refused', '{{}}') = '{{}}'))
+    )"""
+
+
+def uncovered_bulk_member_sql(job: str) -> str:
+    return "NOT " + _bulk_member_evidence_sql(job, warnings=True)
+
+
+BULK_COVERED_COUNT_SQL = f"""(
+    SELECT count(*) FROM unnest(j.batch_resource_ids) AS rid
+    WHERE {_bulk_member_evidence_sql('j', warnings=False)}
+)"""
+BULK_HAS_GAPS_SQL = f"""EXISTS (
+    SELECT 1 FROM unnest(j.batch_resource_ids) AS rid WHERE {uncovered_bulk_member_sql('j')}
+)"""
+BULK_STILL_BUSY_SQL = """(
+    EXISTS (SELECT 1 FROM snapshots live WHERE live.job_id = j.id AND live.status = 'IN_PROGRESS')
+    OR EXISTS (SELECT 1 FROM snapshot_partitions sp WHERE sp.job_id = j.id
+               AND sp.status NOT IN ('COMPLETED', 'FAILED'))
+)"""
+
+
 def job_partial_sql(job_expr: str) -> str:
     """SQL predicate: the job left a PARTIAL or FAILED snapshot.
 
@@ -1422,6 +1461,82 @@ async def _dispatched_leaves(session, leaf_ids):
     return [leaf for leaf in leaf_ids if leaf not in disabled]
 
 
+async def _batch_dispatch(session, batch_id):
+    """What this batch's BACKUP jobs actually dispatched, frozen at dispatch time.
+
+    Returns ``(members, skipped)``: ``members`` maps every resource a job of the batch
+    carried to whether all of those jobs are terminal; ``skipped`` is what the SLA workload filter
+    recorded as not dispatched (spec.sla_skipped_resource_ids). Both empty when no job exists yet
+    (click committed the batch row before its jobs) or for rows older builds left - callers then
+    keep the current-state rule."""
+    rows = (await session.execute(text("""
+        WITH bj AS (
+            SELECT j.id, j.resource_id, j.batch_resource_ids, j.spec,
+                   j.status::text IN ('COMPLETED','PARTIAL','FAILED','CANCELLED') AS done
+              FROM jobs j
+             WHERE COALESCE(j.spec::jsonb->>'batch_id', '') = :bid
+               AND j.type::text = 'BACKUP'
+        )
+        SELECT m.rid, bool_and(bj.done) AS settled, false AS skipped
+          FROM bj
+          CROSS JOIN LATERAL unnest(COALESCE(bj.batch_resource_ids, ARRAY[]::uuid[])
+                                    || bj.resource_id) AS m(rid)
+         WHERE m.rid IS NOT NULL
+         GROUP BY m.rid
+        UNION ALL
+        SELECT DISTINCT cast(sk.rid AS uuid), false, true
+          FROM bj
+          CROSS JOIN LATERAL jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(bj.spec::jsonb->'sla_skipped_resource_ids') = 'array'
+                   THEN bj.spec::jsonb->'sla_skipped_resource_ids' ELSE '[]'::jsonb END) AS sk(rid)
+    """), {"bid": str(batch_id)})).all()
+    members = {str(r.rid): bool(r.settled) for r in rows if not r.skipped}
+    skipped = {str(r.rid) for r in rows if r.skipped}
+    return members, skipped
+
+
+def _batch_idle_sql() -> str:
+    """Both strict completion and timeout recovery must leave live work alone."""
+    return f"""NOT EXISTS (
+        SELECT 1 FROM jobs owner
+         WHERE COALESCE(owner.spec::jsonb->>'batch_id','') = backup_batches.id::text
+           AND owner.type::text = 'BACKUP'
+           AND (owner.status::text NOT IN ('COMPLETED','PARTIAL','FAILED','CANCELLED')
+                OR NOT ({pending_copy_sql(job_expr='owner.id')})
+                OR EXISTS (SELECT 1 FROM snapshots active
+                           WHERE active.job_id = owner.id AND active.status = 'IN_PROGRESS')
+                OR EXISTS (SELECT 1 FROM snapshot_partitions part
+                           WHERE part.job_id = owner.id AND part.status NOT IN ('COMPLETED','FAILED')))
+    )"""
+
+
+async def sweep_batch(session, batch_id, timeout_hours):
+    """First reconcile the batch, even after a multi-day run. Expire only an idle orphan."""
+    result = await _finalize_batch_if_complete(batch_id, session)
+    if result is not None:
+        return result
+    row = (await session.execute(text(f"""
+        UPDATE backup_batches
+           SET status = CASE WHEN EXISTS (
+                   SELECT 1 FROM snapshots s JOIN jobs j ON j.id = s.job_id
+                    WHERE j.spec::jsonb->>'batch_id' = backup_batches.id::text
+                      AND j.type::text = 'BACKUP' AND s.created_at > backup_batches.created_at
+               ) THEN 'PARTIAL' ELSE 'FAILED' END, completed_at = NOW() AT TIME ZONE 'UTC'
+         WHERE id = cast(:bid AS uuid) AND status = 'IN_PROGRESS'
+           AND created_at < (NOW() AT TIME ZONE 'UTC') - make_interval(hours => :hours)
+           AND {_batch_idle_sql()}
+           AND NOT EXISTS (
+               SELECT 1 FROM batch_pending_users p WHERE p.batch_id = backup_batches.id
+                 AND p.state = 'WAITING_DISCOVERY' AND p.deadline_at > (NOW() AT TIME ZONE 'UTC')
+           )
+         RETURNING status
+    """), {"bid": str(batch_id), "hours": timeout_hours})).first()
+    if row is not None:
+        await session.commit()
+        return row.status
+    return None
+
+
 async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
     """Strict 4-condition completion gate for a backup_batches row.
 
@@ -1458,11 +1573,7 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
           FROM backup_batches
          WHERE id = cast(:bid AS uuid)
            AND status = 'IN_PROGRESS'
-           AND NOT EXISTS (
-               SELECT 1 FROM jobs copy_job
-                WHERE COALESCE(copy_job.spec::jsonb->>'batch_id','') = backup_batches.id::text
-                  AND NOT ({pending_copy_sql(job_expr='copy_job.id')})
-           )
+           AND {_batch_idle_sql()}
          FOR UPDATE
     """), {"bid": str(batch_id)})).first()
     if not locked:
@@ -1490,18 +1601,18 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
            AND archived_at IS NULL
     """), {"ids": scope_str})).all()
     entra_ids = [str(r.id) for r in entra_rows]
-    non_entra = [s for s in scope_str if s not in set(entra_ids)]
+    entra_set = set(entra_ids)
+    non_entra = [s for s in scope_str if s not in entra_set]
 
     # Gate 0: Tier-2 discovery commits a user's mail/OneDrive/... children
     # before its (slow, paged) chat listing ends, so "has children" no longer
     # means "discovery done". Any WAITING_DISCOVERY user may still add a chat
     # child — wait (the watchdog flips stuck rows at deadline_at). Only
     # ENTRA_USERs get pending rows.
-    if entra_ids and (await session.execute(text("""
-        SELECT 1 FROM batch_pending_users
-         WHERE batch_id = cast(:bid AS uuid) AND state = 'WAITING_DISCOVERY'
-         LIMIT 1
-    """), {"bid": str(batch_id)})).first():
+    pending_states = {row.state for row in (await session.execute(text("""
+        SELECT DISTINCT state FROM batch_pending_users WHERE batch_id = cast(:bid AS uuid)
+    """), {"bid": str(batch_id)})).all()} if entra_ids else set()
+    if "WAITING_DISCOVERY" in pending_states:
         return None
 
     # Gate 1: every ENTRA_USER in scope must be reachable from EITHER
@@ -1565,6 +1676,11 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
                    -- USER_ARCHIVE in the leaf set would pin the batch forever.
                    -- Gated to match the DISPLAY rollup (archive_backup_enabled).
                    AND (:archive_on OR r.type::text <> 'USER_ARCHIVE')
+                   -- Only children dispatch backs up (it refuses INACCESSIBLE /
+                   -- SUSPENDED / PENDING_DELETION), as the display rollup does: a
+                   -- shared / room mailbox account's covered_by_mailbox USER_MAIL is
+                   -- INACCESSIBLE and never gets a snapshot.
+                   AND r.status::text IN ('DISCOVERED', 'ACTIVE')
             )
             SELECT DISTINCT resource_id FROM targets
         """), {"ids": entra_ids, "archive_on": archive_backup_enabled()})).all()
@@ -1574,9 +1690,28 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
     leaf_ids.extend(non_entra)
     leaf_ids = list(dict.fromkeys(leaf_ids))  # dedupe, preserve order
     leaf_ids = await _dispatched_leaves(session, leaf_ids)
+    # The leaf set above reads the CURRENT policy flags / licence / status / archived_at. Once the batch
+    # has jobs, what they dispatched is the truth: a workload the SLA filter skipped stays out even if its
+    # flag is turned on mid-batch, and a member they carried stays
+    # in even if it is turned off / archived / unlicensed / INACCESSIBLE meanwhile (else COMPLETED while
+    # its backup still runs).
+    dispatched, skipped = await _batch_dispatch(session, batch_id)
+    leaf_ids = [lid for lid in leaf_ids if lid in dispatched or lid not in skipped]
+    known = set(leaf_ids)   # built once: a tenant-wide batch has tens of thousands of leaves
+    leaf_ids += [rid for rid in dispatched if rid not in known]
 
     if not leaf_ids:
         return None
+
+    if not all(dispatched.values()):
+        return None
+    # A newer snapshot of the same resource can belong to a competing backup.
+    # Require the dispatching batch for known members. Batches written before
+    # dispatch tracking keep the legacy scope rule for their unlinked rows.
+    owned = """AND (NOT (s.resource_id = ANY(cast(:dispatched AS uuid[]))) OR s.job_id IN (
+        SELECT j.id FROM jobs j WHERE j.spec::jsonb->>'batch_id' = :bid AND j.type::text = 'BACKUP'
+    ))"""
+    binds = {"lids": leaf_ids, "created": batch_created_at, "dispatched": list(dispatched), "bid": str(batch_id)}
 
     # Gates 2 + 3: every leaf must have a terminal snapshot newer than batch.created_at.
     pending = (await session.execute(text(f"""
@@ -1589,42 +1724,50 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
                    {pending_copy_sql(snapshot_expr='s.id')} AS copy_ready
               FROM snapshots s
               JOIN leaves l ON s.resource_id = l.rid
-             WHERE s.created_at > cast(:created AS timestamp)
+             WHERE s.created_at > cast(:created AS timestamp) {owned}
              ORDER BY s.resource_id, s.created_at DESC
         )
-        SELECT l.rid
+        SELECT l.rid, la.resource_id IS NULL AS no_snapshot
           FROM leaves l
           LEFT JOIN latest la ON la.resource_id = l.rid
          WHERE la.resource_id IS NULL
             OR la.status NOT IN ('COMPLETED','PARTIAL','FAILED','SKIPPED')
             OR NOT la.copy_ready
-    """), {"lids": leaf_ids, "created": batch_created_at})).all()
-    if pending:
+    """), binds)).all()
+    # A dispatched member whose jobs all settled without it ever getting a snapshot (archived / lost
+    # before intake; the job layer counts it missing) will never get one: it ends the batch PARTIAL.
+    never_snapshotted = any(p.no_snapshot and dispatched.get(str(p.rid)) for p in pending)
+    if any(not (p.no_snapshot and dispatched.get(str(p.rid))) for p in pending):
         return None
 
     # Gate 4: every snapshot_partition for those snapshots must be terminal.
-    inflight = (await session.execute(text("""
+    inflight = (await session.execute(text(f"""
         SELECT 1
           FROM snapshot_partitions sp
           JOIN snapshots s ON s.id = sp.snapshot_id
          WHERE s.resource_id = ANY(cast(:lids AS uuid[]))
-           AND s.created_at > cast(:created AS timestamp)
+           AND s.created_at > cast(:created AS timestamp) {owned}
            AND sp.status::text IN ('QUEUED','IN_PROGRESS')
          LIMIT 1
-    """), {"lids": leaf_ids, "created": batch_created_at})).first()
+    """), binds)).first()
     if inflight:
         return None
 
     # Resolve target status — PARTIAL if any leaf snapshot is PARTIAL/FAILED.
-    any_partial = (await session.execute(text("""
+    any_partial = (await session.execute(text(f"""
         SELECT 1
           FROM snapshots s
          WHERE s.resource_id = ANY(cast(:lids AS uuid[]))
-           AND s.created_at > cast(:created AS timestamp)
+           AND s.created_at > cast(:created AS timestamp) {owned}
            AND s.status::text IN ('PARTIAL','FAILED')
          LIMIT 1
-    """), {"lids": leaf_ids, "created": batch_created_at})).first()
-    new_status = "PARTIAL" if any_partial else "COMPLETED"
+    """), binds)).first()
+    failed_job = (await session.execute(text("""
+        SELECT 1 FROM jobs j WHERE j.spec::jsonb->>'batch_id' = :bid AND j.type::text = 'BACKUP'
+          AND j.status::text IN ('PARTIAL','FAILED','CANCELLED') LIMIT 1
+    """), {"bid": str(batch_id)})).first()
+    incomplete = any_partial or never_snapshotted or failed_job or "DISCOVERY_FAILED" in pending_states
+    new_status = "PARTIAL" if incomplete else "COMPLETED"
 
     await session.execute(text("""
         UPDATE backup_batches

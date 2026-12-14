@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
 import json
 import math
@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import case, exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, defer
 from shared.models import (Job, Snapshot, SnapshotPartition, Resource, SlaPolicy,
     ProviderWork, ProviderWorkUnit, ProviderWorkQueue, ProviderWorkControl)
 
@@ -42,6 +42,14 @@ class ProviderClaim:
 
 def enabled():
     return os.getenv('PROVIDER_WORK_ENABLED', 'true').lower() in ('true', '1', 'yes', 'on')
+
+
+def kill_switch_warning():
+    if enabled():
+        return None
+    return ('[PROVIDER_WORK] WARNING: PROVIDER_WORK_ENABLED=false (kill switch). Reapers no longer see live work: '
+            'a backup statement longer than ~25 min (archive classify) can be swept FAILED while it runs, and a '
+            'second job can back up the same resource meanwhile. Re-enable as soon as the incident allows.')
 
 
 def guards_enabled():
@@ -101,6 +109,50 @@ def _bounded(value):
     return value
 
 
+def _count_turn(row, now, *, progressed=False, stalled=False, error=None):
+    """Durable no-progress accounting in the work row's continuation (LIVENESS-AUDIT L1, L10): the turn clock
+    lives on one worker and begin_turn resets it on reclaim, so strikes must persist. Only a turn that ended
+    by error, stall or lost lease without durable progress counts; throttle, congestion, hold, fair-checkpoint
+    and busy-slot deferrals never do. Durable progress (a stored item, a unit checkpoint) clears it all."""
+    continuation = dict(row.continuation or {})
+    if progressed:
+        for key in ('stall_strikes', 'no_progress_turns', 'first_no_progress_at'):
+            continuation.pop(key, None)
+    if stalled:
+        continuation['stall_strikes'] = continuation.get('stall_strikes', 0) + 1
+        error = error or 'turn stalled without progress'
+    if error is not None and not progressed:
+        continuation['no_progress_turns'] = continuation.get('no_progress_turns', 0) + 1
+        continuation.setdefault('first_no_progress_at', now.isoformat())
+        continuation['last_error'] = str(error)[:200]
+    row.continuation = _bounded(continuation)
+
+
+def _exhausted(continuation, now):
+    """Why a work row must stop being retried, or None."""
+    continuation = continuation or {}
+    strikes = int(os.getenv('PROVIDER_TURN_STALL_STRIKES', '3'))
+    if strikes > 0 and continuation.get('stall_strikes', 0) >= strikes:
+        minutes = float(os.getenv('PROVIDER_TURN_STALL_S', '1800')) / 60
+        return f"no progress for {minutes:.0f} min in {continuation['stall_strikes']} turns"
+    # Count AND age: a shorter infrastructure outage must not fail every job it touched.
+    turns, first = int(os.getenv('PROVIDER_NO_PROGRESS_TURNS', '10')), continuation.get('first_no_progress_at')
+    if (turns > 0 and continuation.get('no_progress_turns', 0) >= turns and first and
+            (now - datetime.fromisoformat(first)).total_seconds() >= float(os.getenv('PROVIDER_NO_PROGRESS_MIN_S', '7200'))):
+        return f"{continuation['no_progress_turns']} attempts failed without progress: {continuation.get('last_error')}"
+    return None
+
+
+async def record_turn(session, claim, *, progressed=False, stalled=False, error=None):
+    """One fenced update of the accounting of a turn that leaves its lease to lapse (an error, a turn that
+    never unwinds); the reclaim then knows it was counted."""
+    row, *_ = await _owned(session, claim, share_job=True)
+    _count_turn(row, await session.scalar(select(func.clock_timestamp())), progressed=progressed, stalled=stalled,
+                error=error)
+    row.continuation = {**row.continuation, 'turn_accounted': True}
+    await session.flush()
+
+
 def _receipt(row):
     return ProviderClaim(row.id, row.snapshot_id, row.partition_id, row.job_id,
         row.lease_owner_id, row.generation, row.parent_lease_token,
@@ -108,25 +160,30 @@ def _receipt(row):
 
 
 async def _parents(session, snapshot_id, partition_id=None, *, skip_locked=False, share_job=False):
-    hint = await session.get(Snapshot, _uuid(snapshot_id))
-    if hint is None:
-        raise ProviderWorkConflict('provider snapshot removed')
-    # The job row is only validated here, never written: KEY SHARE keeps sibling
-    # progress/lease UPDATEs flowing while cancellation (FOR UPDATE) still waits.
-    job = await session.scalar(select(Job).where(Job.id == hint.job_id)
+    sid = _uuid(snapshot_id)
+    # Look up the ID inside the job query. Keep the separate Job -> Snapshot
+    # locks and recheck the relationship after any wait for the second lock.
+    parent_id = select(Snapshot.job_id).where(Snapshot.id == sid).scalar_subquery()
+    # Read-only guards need no batch array, result or spec. Return scalar
+    # columns so we never leave a partially loaded Job in the identity map.
+    query = (select(Job.id, Job.tenant_id, Job.status, Job.priority, Job.lease_token)
+             if share_job else select(Job).options(defer(Job.spec)))
+    result = await session.execute(query.where(Job.id == parent_id)
         .with_for_update(skip_locked=skip_locked, read=True, key_share=True)
         .execution_options(populate_existing=True))
+    job = result.one_or_none() if share_job else result.scalar_one_or_none()
     if job is None:
         raise ProviderWorkConflict('provider parent locked or removed')
     # Leaf rows are validated here; writers UPDATE afterwards (implicit NO KEY UPDATE).
-    snapshot = await session.scalar(select(Snapshot).where(Snapshot.id == hint.id)
+    snapshot = await session.scalar(select(Snapshot).where(Snapshot.id == sid, Snapshot.job_id == job.id)
         .with_for_update(skip_locked=skip_locked, read=True, key_share=True)
         .execution_options(populate_existing=True))
     if snapshot is None:
         raise ProviderWorkConflict('provider parent locked or removed')
     partition = await session.scalar(select(SnapshotPartition).where(SnapshotPartition.id == _uuid(partition_id))
         .with_for_update(skip_locked=skip_locked, read=True, key_share=True).execution_options(populate_existing=True)) if partition_id else None
-    if partition_id and partition is None:
+    if partition_id and (partition is None or partition.snapshot_id != sid or partition.job_id != job.id
+                         or partition.tenant_id != job.tenant_id or partition.resource_id != snapshot.resource_id):
         raise ProviderWorkConflict('provider parent locked or removed')
     return job, snapshot, partition
 
@@ -195,12 +252,23 @@ async def ensure_work(session, *, snapshot_id, snapshot_token, job_token, partit
 
 
 async def _owned(session, claim, *, allow_terminal=False, share_job=True):
+    # A row lock held by a stuck transaction fails this call instead of parking the turn.
+    # Default = the provider lease: a longer wait always ends in ProviderWorkConflict anyway,
+    # so a slow holder (archive classify holds the snapshot FOR UPDATE) costs no more than today.
+    prior_lock_timeout = await session.scalar(text("SELECT current_setting('lock_timeout'), "
+        "set_config('lock_timeout', :ms, true)"),
+        {'ms': f"{max(0, int(float(os.getenv('PROVIDER_OWNED_LOCK_TIMEOUT_S') or 120) * 1000))}ms"})
     job, snapshot, partition = await _parents(session, claim.snapshot_id, claim.partition_id, share_job=share_job)
     row = await session.scalar(select(ProviderWork).where(ProviderWork.id == claim.work_id).with_for_update()
         .execution_options(populate_existing=True))
+    # The lease clock must be sampled AFTER the work row lock is acquired.
+    now = await session.scalar(text("SELECT clock_timestamp(), set_config('lock_timeout', :prior, true)"),
+                               {'prior': prior_lock_timeout})
     leaf = partition or snapshot
-    now = await session.scalar(select(func.clock_timestamp()))
     if (row is None or row.state not in ('DRAINING', 'RESUMING') or row.generation != claim.generation
+        or row.job_id != job.id or row.job_id != claim.job_id or row.snapshot_id != snapshot.id
+        or row.partition_id != claim.partition_id or row.tenant_id != job.tenant_id
+        or row.resource_id != snapshot.resource_id
         or row.lease_owner_id != claim.owner_id or row.lease_expires_at is None or row.lease_expires_at <= now
         or (not _active(job, snapshot, partition) and not (allow_terminal and job.status.value != 'CANCELLED'
             and (leaf.status.value if hasattr(leaf.status, 'value') else leaf.status) in ('COMPLETED', 'PARTIAL', 'FAILED')))
@@ -403,7 +471,20 @@ async def _admit_reserved(session, reserved, *, owner_id):
     row.parent_lease_token, row.snapshot_lease_token, row.job_lease_token = leaf.lease_token, snapshot.lease_token, job.lease_token
     if copy is not None:
         copy.parent_lease_token, copy.snapshot_lease_token, copy.job_lease_token = row.parent_lease_token, row.snapshot_lease_token, row.job_lease_token
+    now = await session.scalar(select(func.clock_timestamp()))
+    continuation = dict(row.continuation or {})
+    accounted = continuation.pop('turn_accounted', False)
+    if accounted or reserved.prior[0] in ('DRAINING', 'RESUMING'):
+        row.continuation = continuation
+        if not accounted:   # its turn never wrote an end: the worker crashed, was OOM-killed or lost the DB
+            _count_turn(row, now, error='lease expired: the worker running the turn was lost')
     await session.flush()
+    exhausted = _exhausted(row.continuation, now)
+    if exhausted:
+        # The one decision point for every way a turn ends without progress (stall, zombie, error, crash):
+        # settle the leaf with the reason instead of running the work again.
+        await fail_exhausted_work(session, _receipt(row), reason=exhausted)
+        return None
     return _receipt(row)
 
 
@@ -426,7 +507,7 @@ async def renew_work(session, claim, *, lease_seconds=120):
 
 async def record_unit_checkpoint(session, claim, *, unit_key, kind, state='PENDING', checkpoint=None,
         receipt_id=None, source_version=None, attempts=0, waited_s=0, reconciliations=0, deadline_at=None,
-        extend=False):
+        extend=False, report_change=False):
     """extend: durable progress (a chat resume cursor moved, a chat finished). The unit's and the
     work's planning deadlines then count PROVIDER_UNIT_MAX_AGE_S from now, never past
     PROVIDER_UNIT_MAX_TOTAL_S after the unit was created; a 200x chat needs more than 7 days."""
@@ -446,7 +527,14 @@ async def record_unit_checkpoint(session, claim, *, unit_key, kind, state='PENDI
         session.add(row)
     elif row.kind != kind or row.source_version != source_version:
         raise ProviderWorkConflict('provider unit identity changed')
-    if extend:
+    # Compare under the unit lock. Replaying a completed child or the same
+    # cursor must not erase a parent's strikes or extend a stuck turn's budget.
+    changed = ((row.state != 'COMPLETED' and (
+        state == 'COMPLETED' or (checkpoint is not None and checkpoint != (row.checkpoint or {}))))
+        or (receipt_id is not None and row.receipt_id != receipt_id
+            and (row.state != 'COMPLETED' or state == 'COMPLETED')))
+    explicit_extension = not report_change and checkpoint is None and receipt_id is None and state == 'PENDING'
+    if extend and (changed or explicit_extension):
         # Planning is COMPLETED at every turn end, so it moves by a direct UPDATE whatever its state.
         idle, total = (float(os.getenv(name, default)) for name, default in
                        (('PROVIDER_UNIT_MAX_AGE_S', '604800'), ('PROVIDER_UNIT_MAX_TOTAL_S', '2592000')))
@@ -464,7 +552,7 @@ async def record_unit_checkpoint(session, claim, *, unit_key, kind, state='PENDI
                 raise ProviderWorkConflict('provider receipt changed')
             row.receipt_id = receipt_id
             await session.flush()
-        return row
+        return (row, changed) if report_change else row
     row.state = state
     row.attempts += attempts
     row.waited_s += waited_s
@@ -474,10 +562,11 @@ async def record_unit_checkpoint(session, claim, *, unit_key, kind, state='PENDI
     if receipt_id is not None:
         row.receipt_id = receipt_id
     await session.flush()
-    return row
+    return (row, changed) if report_change else row
 
 
-async def suspend_current_work(session, claim, *, next_eligible_at, reason, continuation=None):
+async def suspend_current_work(session, claim, *, next_eligible_at, reason, continuation=None,
+                               progressed=False, stalled=False, error=None):
     # Lost commit acknowledgement re-reads the deterministic suspension receipt.
     hint = await session.get(ProviderWork, claim.work_id)
     if hint and hint.state == 'WAITING' and hint.suspension_generation == claim.generation:
@@ -487,6 +576,8 @@ async def suspend_current_work(session, claim, *, next_eligible_at, reason, cont
     job.result = {**(job.result or {}), 'provider_phase': 'WAITING', 'provider_next_eligible_at': next_eligible_at.isoformat()}
     snapshot.extra_data = {**(snapshot.extra_data or {}), 'provider_phase': 'WAITING', 'provider_next_eligible_at': next_eligible_at.isoformat()}
     now = await session.scalar(select(func.clock_timestamp()))
+    if progressed or stalled or error is not None:
+        _count_turn(row, now, progressed=progressed, stalled=stalled, error=error)
     await session.execute(update(ProviderWorkUnit).where(ProviderWorkUnit.work_id == row.id,
         ProviderWorkUnit.state.in_(('PENDING', 'RUNNING'))).values(
             state='PENDING', next_eligible_at=next_eligible_at,
@@ -508,32 +599,52 @@ async def suspend_current_work(session, claim, *, next_eligible_at, reason, cont
     return _receipt(row)
 
 
-async def finish_work(session, claim, *, state='COMPLETED'):
+async def finish_work(session, claim, *, state='COMPLETED', handler_returned=False):
+    """``handler_returned``: the turn's handler returned normally (ProviderWorkRunner), so its leaf must be
+    terminal by now unless another owner settles it: the shards of a partitioned snapshot
+    (_finalize_partitioned_snapshot) or an active copy workflow. The copy hand-off itself finishes the row
+    before the runner gets here."""
     from shared.provider_runtime import check_provider_turn
     check_provider_turn()
     row, _, snapshot, partition = await _owned(session, claim, allow_terminal=True)
     if state not in ('COMPLETED', 'PARTIAL', 'FAILED'):
         raise ValueError('invalid provider completion')
-    pending = await session.scalar(select(exists(select(ProviderWorkUnit.id).where(
-        ProviderWorkUnit.work_id == row.id, ProviderWorkUnit.state.in_(('PENDING', 'RUNNING'))))))
+    # The work row is locked. Read both unit outcomes from one database snapshot.
+    units = select(ProviderWorkUnit.id).where(ProviderWorkUnit.work_id == row.id)
+    pending, failed, completed_at = (await session.execute(select(
+        units.where(ProviderWorkUnit.state.in_(('PENDING', 'RUNNING'))).exists(),
+        units.where(ProviderWorkUnit.state.in_(('FAILED', 'CANCELLED'))).exists(),
+        func.clock_timestamp()))).one()
     if pending:
         raise ProviderWorkConflict('provider work still has pending units')
-    failed = await session.scalar(select(exists(select(ProviderWorkUnit.id).where(
-        ProviderWorkUnit.work_id == row.id, ProviderWorkUnit.state.in_(('FAILED', 'CANCELLED'))))))
     leaf_status = partition.status if partition else snapshot.status.value
+    if handler_returned and leaf_status in ('IN_PROGRESS', 'QUEUED') and not (
+            (partition is None and (snapshot.extra_data or {}).get('partitioned'))
+            or await _copy_owns_leaf(session, row)):
+        # LIVENESS-AUDIT L7: settled COMPLETED with the leaf still running, its settlement failed every 30 s
+        # forever and parent_settle_pending hid the row from every reaper.
+        return await fail_exhausted_work(session, claim, reason='handler_returned_nonterminal')
     if state == 'COMPLETED':
         if leaf_status == 'FAILED':
             state = 'FAILED'
         elif failed or leaf_status == 'PARTIAL':
             state = 'PARTIAL'
     row.state, row.parent_settle_pending = state, True
-    row.completed_at = await session.scalar(select(func.clock_timestamp()))
+    row.completed_at = completed_at
     row.lease_owner_id, row.lease_expires_at = None, None
     await session.flush()
 
 
-async def fail_exhausted_work(session, claim):
-    """Settle a spent original budget once, retaining already durable content."""
+async def _copy_owns_leaf(session, row):
+    from shared.models import CopyWorkflow
+    return bool(await session.scalar(select(exists(select(CopyWorkflow.id).where(
+        CopyWorkflow.target_snapshot_id == row.snapshot_id,
+        CopyWorkflow.partition_id.is_not_distinct_from(row.partition_id), CopyWorkflow.state.in_(ACTIVE))))))
+
+
+async def fail_exhausted_work(session, claim, *, reason=None):
+    """Settle a spent original budget once, retaining already durable content. ``reason``: why the work
+    stops (shown as the snapshot's degraded reason); default the spent planning budget."""
     from shared.models import CopyWorkflow, SnapshotItem, SnapshotStatus
     # Copy cancellation below also writes Job.result; do not upgrade a shared lock.
     row, _, snapshot, partition = await _owned(session, claim, allow_terminal=True, share_job=False)
@@ -550,7 +661,7 @@ async def fail_exhausted_work(session, claim):
     from shared.chat_catalogue import drop_unresumed_captures
     await drop_unresumed_captures(session, snapshot.id, row.partition_id)
     snapshot.extra_data = {**(snapshot.extra_data or {}), 'degraded_reason':
-        (snapshot.extra_data or {}).get('degraded_reason') or 'provider retry budget exhausted',
+        reason or (snapshot.extra_data or {}).get('degraded_reason') or 'provider retry budget exhausted',
         'provider_phase': 'INCOMPLETE'}
     now = await session.scalar(select(func.clock_timestamp()))
     if partition:
@@ -570,7 +681,7 @@ async def fail_exhausted_work(session, claim):
         snapshot.completed_at = now.replace(tzinfo=None)
     await session.flush()
     await finish_work(session, claim, state='FAILED')
-    row.last_reason = 'provider_budget_exhausted'
+    row.last_reason = (reason or 'provider_budget_exhausted')[:80]
 
 
 async def claim_parent_settlement(session, *, owner_id, work_id=None, lease_seconds=120):
@@ -578,7 +689,14 @@ async def claim_parent_settlement(session, *, owner_id, work_id=None, lease_seco
     if lease_seconds <= 0:
         raise ValueError('provider settlement lease must be positive')
     now = func.clock_timestamp()
-    query = select(ProviderWork).where(ProviderWork.parent_settle_pending,
+    # A live shard still owns the snapshot. Reclaiming its coordinator (or
+    # each finished sibling) every 30 seconds cannot finish it. Keep the
+    # receipt pending so an expired lease or the last shard reopens settlement.
+    sibling = aliased(ProviderWork)
+    live_shard = exists(select(sibling.id).where(
+        sibling.snapshot_id == ProviderWork.snapshot_id, sibling.partition_id.is_not(None),
+        sibling.state.in_(('DRAINING', 'RESUMING')), sibling.lease_expires_at > now))
+    query = select(ProviderWork).where(ProviderWork.parent_settle_pending, ~live_shard,
         ProviderWork.state.in_(('COMPLETED', 'PARTIAL', 'FAILED')),
         ProviderWork.next_eligible_at <= now,
         ProviderWork.lease_expires_at.is_(None) | (ProviderWork.lease_expires_at <= now))
@@ -595,12 +713,17 @@ async def claim_parent_settlement(session, *, owner_id, work_id=None, lease_seco
     return _receipt(row)
 
 
+def _claim_matches(claim):
+    return (ProviderWork.id == claim.work_id, ProviderWork.job_id == claim.job_id,
+            ProviderWork.snapshot_id == claim.snapshot_id, ProviderWork.partition_id == claim.partition_id,
+            ProviderWork.generation == claim.generation, ProviderWork.lease_owner_id == claim.owner_id)
+
+
 async def release_parent_settlement(session, claim, *, retry_seconds=30):
     """Only the current settler can release its lease and defer an unfinished receipt."""
     if retry_seconds < 0:
         raise ValueError('provider settlement retry must be nonnegative')
-    result = await session.execute(update(ProviderWork).where(ProviderWork.id == claim.work_id,
-        ProviderWork.generation == claim.generation, ProviderWork.lease_owner_id == claim.owner_id,
+    result = await session.execute(update(ProviderWork).where(*_claim_matches(claim),
         ProviderWork.state.in_(('COMPLETED', 'PARTIAL', 'FAILED')),
         ProviderWork.lease_expires_at > func.clock_timestamp())
         .values(lease_owner_id=None, lease_expires_at=None,
@@ -612,20 +735,29 @@ async def finish_parent_settlement(session, work_id):
     hint = await session.get(ProviderWork, _uuid(work_id))
     if hint is None:
         return False
-    job, snapshot, _ = await _parents(session, hint.snapshot_id, hint.partition_id, share_job=True)
+    job, snapshot, _ = await _parents(session, hint.snapshot_id, hint.partition_id)
     row = await session.scalar(select(ProviderWork).where(ProviderWork.id == hint.id).with_for_update()
         .execution_options(populate_existing=True))
+    if (row is None or row.snapshot_id != snapshot.id or row.job_id != job.id
+            or row.tenant_id != job.tenant_id or row.resource_id != snapshot.resource_id):
+        raise ProviderWorkConflict('provider settlement parent changed')
     settlement = _SETTLING.get()
     if isinstance(settlement, ProviderClaim):
         now = await session.scalar(select(func.clock_timestamp()))
         if (row.id != settlement.work_id or row.generation != settlement.generation
+            or row.job_id != settlement.job_id or row.snapshot_id != settlement.snapshot_id
+            or row.partition_id != settlement.partition_id
             or row.lease_owner_id != settlement.owner_id or row.lease_expires_at is None
             or row.lease_expires_at <= now or not row.parent_settle_pending or row.state == 'CANCELLED'):
             raise ProviderWorkConflict('provider settlement ownership changed')
     if row.state not in TERMINAL:
         raise ProviderWorkConflict('provider work has not finished')
+    # A bulk member is settled once its snapshot is: the member that finishes last flips the
+    # job (reconciler STEP C is the backstop). Retrying every 30 s until the job ended cost
+    # ~33 finalizer queries/s with 999 of 1000 members done (L13).
     if (snapshot.status.value not in ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED', 'SKIPPED')
-            or job.status.value not in ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED')):
+            or (job.status.value not in ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED')
+                and not job.batch_resource_ids)):
         return False
     row.parent_settle_pending = False
     row.lease_owner_id = row.lease_expires_at = None
@@ -654,16 +786,23 @@ def pending_provider_sql(snapshot_expr=None, partition_expr=None, job_expr=None)
     if not _SETTLING.get():
         active = '(' + active + ' OR pw.parent_settle_pending)'
     own = _guard_claim()
-    exclusion = " AND pw.id <> '" + str(own.work_id) + "'::uuid" if own else ''
+    exclusion = f" AND pw.id <> '{_uuid(own.work_id)}'::uuid" if own else ''
     predicate = 'NOT EXISTS (SELECT 1 FROM provider_work pw WHERE ' + active + ' AND ' + ' AND '.join(conditions) + exclusion + ')'
     if own:
         state = "ow.state IN ('COMPLETED','PARTIAL','FAILED') AND ow.parent_settle_pending" if isinstance(_SETTLING.get(), ProviderClaim) else "ow.state='RESUMING'"
-        predicate += " AND EXISTS (SELECT 1 FROM provider_work ow WHERE ow.id='" + str(own.work_id) + "'::uuid AND ow.generation=" + str(own.generation) + " AND " + state + " AND ow.lease_owner_id='" + str(own.owner_id) + "'::uuid AND ow.lease_expires_at > NOW())"
+        partition = (f"ow.partition_id='{_uuid(own.partition_id)}'::uuid"
+                     if own.partition_id else "ow.partition_id IS NULL")
+        # NOW() is frozen at transaction start and can outlive the lease.
+        predicate += (
+            f" AND EXISTS (SELECT 1 FROM provider_work ow WHERE ow.id='{_uuid(own.work_id)}'::uuid"
+            f" AND ow.job_id='{_uuid(own.job_id)}'::uuid AND ow.snapshot_id='{_uuid(own.snapshot_id)}'::uuid"
+            f" AND {partition} AND ow.generation={int(own.generation)} AND {state}"
+            f" AND ow.lease_owner_id='{_uuid(own.owner_id)}'::uuid AND ow.lease_expires_at > clock_timestamp())")
     return '(' + predicate + ')'
 
 
-async def has_pending_provider(session, *, snapshot_id=None, partition_id=None, job_id=None):
-    # Explicit calls are useful before initialization; SQL integration is gated.
+def pending_provider_check(*, snapshot_id=None, partition_id=None, job_id=None):
+    """An expired owner blocks settlement even when no other work is pending."""
     conditions = []
     for column, value in ((ProviderWork.snapshot_id, snapshot_id), (ProviderWork.partition_id, partition_id), (ProviderWork.job_id, job_id)):
         if value is not None:
@@ -674,16 +813,19 @@ async def has_pending_provider(session, *, snapshot_id=None, partition_id=None, 
     if own:
         state = (ProviderWork.state.in_(('COMPLETED', 'PARTIAL', 'FAILED')) & ProviderWork.parent_settle_pending
             if isinstance(_SETTLING.get(), ProviderClaim) else ProviderWork.state == 'RESUMING')
-        valid = await session.scalar(select(ProviderWork.id).where(ProviderWork.id == own.work_id,
-            ProviderWork.generation == own.generation, state,
-            ProviderWork.lease_owner_id == own.owner_id, ProviderWork.lease_expires_at > func.clock_timestamp()))
-        if valid is None:
-            return True
+        valid = select(ProviderWork.id).where(*_claim_matches(own), state,
+            ProviderWork.lease_expires_at > func.clock_timestamp()).exists()
         conditions.append(ProviderWork.id != own.work_id)
     active = ProviderWork.state.in_(ACTIVE)
     if not _SETTLING.get():
         active = active | ProviderWork.parent_settle_pending
-    return bool(await session.scalar(select(exists(select(ProviderWork.id).where(active, *conditions)))))
+    pending = select(ProviderWork.id).where(active, *conditions).exists()
+    return (~valid | pending) if own else pending
+
+
+async def has_pending_provider(session, *, snapshot_id=None, partition_id=None, job_id=None):
+    return bool(await session.scalar(select(pending_provider_check(
+        snapshot_id=snapshot_id, partition_id=partition_id, job_id=job_id))))
 
 
 async def cancel_provider_work(session, *, snapshot_id=None, partition_id=None, job_id=None, reason='cancelled'):

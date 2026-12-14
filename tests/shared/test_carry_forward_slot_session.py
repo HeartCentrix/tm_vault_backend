@@ -68,6 +68,10 @@ class _FakeSession:
         self.rolled_back = True
         self._events.append(("rollback", self._tag))
 
+    def begin_nested(self):     # set_client_check's one-time probe savepoint
+        import contextlib
+        return contextlib.nullcontext()
+
 
 def _wire(monkeypatch, grants):
     """Patch the session factory to hand out fake sessions granting/denying

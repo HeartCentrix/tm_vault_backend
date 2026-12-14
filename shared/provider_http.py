@@ -221,6 +221,35 @@ async def _clear_failing(limiter, key) -> None:
         pass
 
 
+class _IdleBoundStream(httpx.AsyncByteStream):
+    """A streamed body's network reads: one that waits longer than PROVIDER_STREAM_IDLE_S (default 120)
+    for its next chunk raises httpx.ReadTimeout, which callers already retry. _deadline covers headers only,
+    and on the shared HTTP/2 connection httpx's per-read timeout never fires while other streams keep the
+    socket busy, so a stalled body parked its turn forever. Every chunk is the turn's liveness."""
+    def __init__(self, stream, request):
+        self.stream, self.request = stream, request
+
+    async def __aiter__(self):
+        seconds = float(os.getenv("PROVIDER_STREAM_IDLE_S", "120"))
+        chunks = self.stream.__aiter__()
+        while True:
+            idle = asyncio.timeout(seconds)
+            try:
+                async with idle:
+                    chunk = await chunks.__anext__()
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                if not idle.expired():
+                    raise
+                raise httpx.ReadTimeout(f"no body bytes for {seconds:.0f}s", request=self.request) from None
+            resource_progress.progress()
+            yield chunk
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+
 class AdmittedHttpClient:
     def __init__(self, raw, owner, *, limiter=None):
         if limiter is None:
@@ -441,6 +470,7 @@ class AdmittedHttpClient:
                 await wait_held_deferral(deferred)   # held: wait and open again (nothing handed out yet)
                 continue
             break
+        response.stream = _IdleBoundStream(response.stream, response.request)
         async with stack:
             yield response
 

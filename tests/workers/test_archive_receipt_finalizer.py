@@ -33,12 +33,17 @@ async def test_complete_snapshot_uses_persisted_receipt_gate(monkeypatch, worker
     job = SimpleNamespace(lease_token=2, status=worker_module.JobStatus.RUNNING)
     async def get(model, id, **kwargs):
         return job if model is worker_module.Job else live
-    session = SimpleNamespace(get=get, scalar=AsyncMock(return_value=live.extra_data), commit=AsyncMock(), expunge=lambda row: None)
+    @asynccontextmanager
+    async def savepoint():
+        yield
+    session = SimpleNamespace(get=get, scalar=AsyncMock(return_value=live.extra_data),
+        execute=AsyncMock(), begin_nested=savepoint, commit=AsyncMock(), expunge=lambda row: None)
     @asynccontextmanager
     async def factory():
         yield session
     monkeypatch.setattr(worker_module, 'async_session_factory', factory)
     async def gate(db, current, **kwargs):
+        assert any("statement_timeout" in str(c.args[0]) for c in db.execute.await_args_list)
         assert current.extra_data['archive_capture'] == marker
         current.delta_tokens_json = {'files_failed': missing}
         return {'files_failed': missing, 'files_succeeded': 1 - missing}

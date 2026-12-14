@@ -13,7 +13,9 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 
@@ -116,3 +118,24 @@ async def test_snapshot_validation_lock_does_not_block_snapshot_progress_update(
             "UPDATE snapshots SET item_count=7, lease_expires_at=NOW() WHERE id=:id", {"id": scope.snapshot_id})
         await holder.rollback()
     assert not blocked, f"{hold.__name__} still serializes snapshot progress writes"
+
+
+async def test_provider_owned_fails_fast_behind_a_held_job_lock(store, monkeypatch):
+    """L6b: a stuck transaction holding the job row must not park a provider turn's _owned forever."""
+    import asyncio
+    from shared.provider_work import ProviderWorkConflict, _owned
+    monkeypatch.setenv("PROVIDER_OWNED_LOCK_TIMEOUT_S", "0.5")
+    scope = await store.new_scope()
+    job_id = await _job_id(store.factory, scope.snapshot_id)
+    claim = SimpleNamespace(snapshot_id=scope.snapshot_id, partition_id=None, work_id=uuid4())
+    async with store.factory() as holder:
+        await holder.execute(text("SELECT id FROM jobs WHERE id=:id FOR UPDATE"), {"id": job_id})
+        async with store.factory() as turn:
+            with pytest.raises(DBAPIError, match="lock timeout"):
+                await asyncio.wait_for(_owned(turn, claim), 10)
+        await holder.rollback()
+    # Unblocked, the bound is scoped to _owned's own lock waits: the caller's transaction keeps its setting.
+    async with store.factory() as turn:
+        with pytest.raises(ProviderWorkConflict):
+            await _owned(turn, claim)
+        assert await turn.scalar(text("SELECT current_setting('lock_timeout')")) == "0"

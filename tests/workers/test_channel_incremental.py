@@ -13,6 +13,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -350,6 +351,7 @@ async def test_full_channel_partition_keeps_the_requested_mode_after_claim(monke
                              _claim_partition=claim, _emit_partition_audit=no_op, get_graph_client=no_op,
                              _mark_partition_terminal=no_op, _finalize_partitioned_snapshot=no_op,
                              backup_teams_single=drain)
+    worker._partition_family = AsyncMock(return_value=(0, None))
     worker._acquire_tenant_slot = lambda *args: asyncio.sleep(0, asyncio.Semaphore(1))
     worker.get_graph_client = lambda *args, **kwargs: asyncio.sleep(0, object())
     monkeypatch.setattr(_bw, "_is_job_cancelled", no_op)

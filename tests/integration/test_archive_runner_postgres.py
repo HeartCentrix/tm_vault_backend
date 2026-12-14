@@ -2,14 +2,17 @@
 import asyncio
 import base64
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 import pytest
 from sqlalchemy import select
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
 from test_archive_capture_postgres import ArchiveFence, ArchiveCapture, content_row
 from shared import models
+
+store = _catalogue.store
 
 spec = importlib.util.spec_from_file_location('durable_archive_test', Path(__file__).resolve().parents[2] / 'workers/backup-worker/archive_backup.py')
 archive = importlib.util.module_from_spec(spec)
@@ -136,3 +139,200 @@ async def test_page_commit_survives_process_cancel_without_false_completion(stor
     scope = await ledger.claim_scope()
     assert scope['phase'] == 'root'
     assert scope['next_url'].endswith('?page=2')
+
+
+async def _backend_sleeping(store):
+    from sqlalchemy import text
+    async with store.factory() as db:
+        return await db.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep(30)%' "
+                                    "AND state='active' AND pid<>pg_backend_pid()"))
+
+
+async def test_stall_guard_fires_while_a_stuck_statement_holds_the_snapshot_row(store, monkeypatch):
+    """A classify statement ran for hours holding the snapshot row FOR UPDATE; the guard
+    first locked that same row, so it waited behind the statement and never fired. The guard must
+    fire on the run's own progress clock, cancel the statement and end the turn with the step named."""
+    from sqlalchemy import text
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    async def stuck(self, prior_id, **kwargs):
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            await db.execute(text('SELECT pg_sleep(30)'))
+    monkeypatch.setattr(ArchiveCapture, 'classify', stuck)
+    resource, snapshot, tenant, fence = await setup(store)
+    fast = settings()
+    fast.ARCHIVE_LIVENESS_PROBE_S, fast.ARCHIVE_STALL_ABORT_S = 0.2, 1.5
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(archive.EnumerationFailed, match='archive classify exceeded'):
+        await asyncio.wait_for(archive.run_archive_backup(Source(count=5), resource, snapshot, tenant,
+            settings=fast, archive_fence=fence, capture_factory=store.factory), 15)
+    assert asyncio.get_running_loop().time() - started < 10
+    for _ in range(20):
+        if not await _backend_sleeping(store):
+            break
+        await asyncio.sleep(.1)
+    assert not await _backend_sleeping(store)      # the stuck statement was cancelled in Postgres
+
+
+async def test_archive_phases_report_their_step_to_resource_progress(store, monkeypatch):
+    """resource_stalled showed step=start api=- for the whole post-census phase: the archive names
+    each phase (census, classify with done/total, export, finalize)."""
+    from shared import resource_progress
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    steps = []
+    real = resource_progress.progress
+    def record(step=None, **kwargs):
+        if step and (not steps or steps[-1][0] != step):
+            steps.append((step, kwargs.get('total')))
+        return real(step, **kwargs)
+    monkeypatch.setattr(resource_progress, 'progress', record)
+    handle = resource_progress.begin_turn('archive-progress-test', snapshot='s', type='USER_ARCHIVE', name='A')
+    try:
+        result, _, _ = await run(store, monkeypatch, Source(count=205))
+        assert resource_progress.current().done == 205     # export: stored of the census
+    finally:
+        resource_progress.end_turn(handle)
+    assert result['item_count'] == 205
+    names = [s for s, _ in steps]
+    order = ['archive census', 'archive repair', 'archive classify', 'archive export', 'archive finalize']
+    assert [n for n in names if n in order] == order, names
+    assert ('archive classify', 205) in steps
+
+
+async def test_a_timed_out_classify_statement_ends_the_turn_with_a_clear_reason(store, monkeypatch):
+    """ARCHIVE_STATEMENT_TIMEOUT_S bounds the heavy classify/overlay statements (SET LOCAL, these
+    transactions only); a statement that hits it ends the turn as a retryable EnumerationFailed
+    naming the step instead of an anonymous database error."""
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    real = ArchiveCapture.classify
+    async def classify(self, *args, **kwargs):
+        monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '0.001')    # start/baseline are bounded too
+        return await real(self, *args, **kwargs)
+    monkeypatch.setattr(ArchiveCapture, 'classify', classify)
+    resource, snapshot, tenant, fence = await setup(store)
+    with pytest.raises(archive.EnumerationFailed, match='archive classify exceeded') as caught:
+        await archive.run_archive_backup(Source(count=205), resource, snapshot, tenant, settings=settings(),
+            archive_fence=fence, capture_factory=store.factory)
+    assert getattr(caught.value, 'retryable', True) is not False
+
+
+async def test_stall_guard_keeps_cancelling_a_run_that_swallowed_its_first_cancel(store, monkeypatch):
+    """LIVENESS-AUDIT L11: the guard cancelled once and returned. A swallowed cancel (py3.11 wait_for, as
+    in d280200's walker lanes) left the run unguarded, and the next hang lasted forever."""
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    async def stuck(self, prior_id, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass                            # the swallowed cancel
+        await asyncio.Event().wait()       # and a later hang
+    monkeypatch.setattr(ArchiveCapture, 'classify', stuck)
+    resource, snapshot, tenant, fence = await setup(store)
+    fast = settings()
+    fast.ARCHIVE_LIVENESS_PROBE_S, fast.ARCHIVE_STALL_ABORT_S = 0.2, 1
+    # asyncio.wait, not wait_for: a timeout must not hand the run the second cancel the guard owes it.
+    run = asyncio.ensure_future(archive.run_archive_backup(Source(count=5), resource, snapshot, tenant,
+        settings=fast, archive_fence=fence, capture_factory=store.factory))
+    done, _ = await asyncio.wait({run}, timeout=8)
+    if not done:
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+        pytest.fail("the run outlived the stall guard's one-shot cancel")
+    with pytest.raises(archive.EnumerationFailed, match='archive classify exceeded'):
+        run.result()
+
+
+async def _run_behind_a_stuck_session(store, monkeypatch, fast):
+    """After a worker restart, a statement from the previous process still held the snapshot
+    row; the new run waited in begin() with no bound and no guard: resource_stalled step=start for hours."""
+    from sqlalchemy import text
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    resource, snapshot, tenant, fence = await setup(store)
+    async with store.factory.begin() as orphan:
+        await orphan.execute(text('SELECT id FROM snapshots WHERE id=:s FOR UPDATE'), {'s': snapshot.id})
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(archive.EnumerationFailed) as failed:
+            await asyncio.wait_for(archive.run_archive_backup(Source(count=5), resource, snapshot, tenant,
+                settings=fast, archive_fence=fence, capture_factory=store.factory), 15)
+        assert asyncio.get_running_loop().time() - started < 10
+    return str(failed.value)
+
+
+async def test_a_stuck_session_holding_the_snapshot_ends_the_start_at_the_statement_bound(store, monkeypatch):
+    monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '1')
+    message = await _run_behind_a_stuck_session(store, monkeypatch, settings())
+    assert message.startswith('archive start exceeded the') and 'statement limit' in message
+
+
+async def test_the_stall_guard_watches_the_start_too(store, monkeypatch):
+    monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '0')     # no statement bound: the guard decides
+    fast = settings()
+    fast.ARCHIVE_LIVENESS_PROBE_S, fast.ARCHIVE_STALL_ABORT_S = 0.2, 1.5
+    message = await _run_behind_a_stuck_session(store, monkeypatch, fast)
+    assert message.startswith('archive start exceeded') and 'without progress' in message
+
+
+async def test_waiting_for_the_ownership_probe_cannot_disable_the_clock(store, monkeypatch):
+    """A blocked connection or an unresponsive database precedes the SQL lock timeout."""
+    resource, snapshot, tenant, fence = await setup(store)
+    probe_started = asyncio.Event()
+    probe_closed = asyncio.Event()
+
+    async def stalled_start(self, *args):
+        await asyncio.Event().wait()
+
+    async def stalled_probe(self, db):
+        probe_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            probe_closed.set()
+
+    monkeypatch.setattr(ArchiveCapture, 'begin', stalled_start)
+    monkeypatch.setattr(ArchiveCapture, 'lock', stalled_probe)
+    fast = settings()
+    fast.ARCHIVE_LIVENESS_PROBE_S, fast.ARCHIVE_STALL_ABORT_S = 0.05, 0.4
+    with pytest.raises(archive.EnumerationFailed, match='archive start exceeded'):
+        await asyncio.wait_for(archive.run_archive_backup(Source(count=5), resource, snapshot, tenant,
+            settings=fast, archive_fence=fence, capture_factory=store.factory), 2)
+    assert probe_started.is_set() and probe_closed.is_set()
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, snapshot.id)).status == models.SnapshotStatus.IN_PROGRESS
+
+
+async def test_probe_deadline_rechecks_recent_progress_and_allows_a_clean_finish(store, monkeypatch):
+    """A control connection can stall while the writer continues to make durable progress."""
+    real_settings = settings
+    real_lock = ArchiveCapture.lock
+    real_begin = ArchiveCapture.begin
+    blocked = asyncio.Event()
+    ended = asyncio.Event()
+
+    def fast(*args):
+        cfg = real_settings(*args)
+        cfg.ARCHIVE_LIVENESS_PROBE_S, cfg.ARCHIVE_STALL_ABORT_S = 0.05, 0.5
+        return cfg
+
+    async def begin(self, *args):
+        self.test_writer = asyncio.current_task()
+        await blocked.wait()
+        while not ended.is_set():
+            self.on_progress('archive baseline')
+            await asyncio.sleep(0.05)
+        return await real_begin(self, *args)
+
+    async def lock(self, db):
+        if getattr(self, 'test_writer', None) and asyncio.current_task() != self.test_writer and not blocked.is_set():
+            blocked.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.set()
+        return await real_lock(self, db)
+
+    monkeypatch.setattr(ArchiveCapture, 'lock', lock)
+    monkeypatch.setattr(ArchiveCapture, 'begin', begin)
+    monkeypatch.setattr(sys.modules[__name__], 'settings', fast)
+    monkeypatch.setenv("ARCHIVE_APP_LEASE", "false")
+    result, _, _ = await asyncio.wait_for(run(store, monkeypatch, Source(count=5)), 4)
+    assert ended.is_set() and result['files_succeeded'] == 5 and result['files_failed'] == 0

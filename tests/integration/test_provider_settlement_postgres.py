@@ -1,5 +1,6 @@
 """Durable, bounded parent settlement across independent provider runners."""
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -8,8 +9,10 @@ from sqlalchemy import select, text, update
 
 from shared import models, provider_work as work
 from shared.provider_runtime import ProviderWorkRunner
-from test_chat_catalogue_postgres import store
+import test_chat_catalogue_postgres as _catalogue
 from test_provider_work_postgres import claim, enqueue
+
+store = _catalogue.store
 
 pytestmark = pytest.mark.integration
 
@@ -21,6 +24,43 @@ async def completed(store):
         await work.finish_work(db, owner)
         (await db.get(models.Snapshot, receipt.snapshot_id)).status = models.SnapshotStatus.COMPLETED
     return receipt
+
+
+async def test_settlement_guards_sample_expiry_after_transaction_start(store):
+    receipt = await completed(store)
+    async with store.factory.begin() as db:
+        owner = await work.claim_parent_settlement(db, owner_id=uuid4())
+    with work.settling_parent(owner):
+        async with store.factory.begin() as db:
+            predicate = work.pending_provider_sql(job_expr=f"'{receipt.job_id}'::uuid")
+            assert await db.scalar(text('SELECT ' + predicate))
+            await db.execute(text("UPDATE provider_work SET lease_expires_at=transaction_timestamp() "
+                                  "+ interval '1 millisecond'"))
+            await db.execute(text('SELECT pg_sleep(0.01)'))
+            assert await work.has_pending_provider(db, job_id=receipt.job_id)
+            assert not await db.scalar(text('SELECT ' + predicate))
+            with pytest.raises(work.ProviderWorkConflict):
+                await work.finish_parent_settlement(db, receipt.work_id)
+
+
+@pytest.mark.parametrize('field', ['job_id', 'snapshot_id', 'partition_id'])
+async def test_settlement_rejects_mixed_claim_identity(store, field):
+    receipt = await completed(store)
+    async with store.factory.begin() as db:
+        (await db.get(models.Job, receipt.job_id)).status = models.JobStatus.COMPLETED
+        owner = await work.claim_parent_settlement(db, owner_id=uuid4())
+    bad = replace(owner, **{field: uuid4()})
+    with work.settling_parent(bad):
+        async with store.factory.begin() as db:
+            assert await work.has_pending_provider(db, job_id=receipt.job_id)
+            predicate = work.pending_provider_sql(job_expr=f"'{receipt.job_id}'::uuid")
+            assert not await db.scalar(text('SELECT ' + predicate))
+            with pytest.raises(work.ProviderWorkConflict):
+                await work.finish_parent_settlement(db, receipt.work_id)
+            assert not await work.release_parent_settlement(db, bad)
+    with work.settling_parent(owner):
+        async with store.factory.begin() as db:
+            assert await work.finish_parent_settlement(db, receipt.work_id)
 
 
 async def test_twenty_runners_execute_one_settlement_callback(store):
@@ -241,3 +281,51 @@ async def test_cancelled_settler_preserves_pending_receipt_and_defers_retry(stor
     async with store.factory() as db:
         row = await db.get(models.ProviderWork, receipt.work_id)
         assert row.parent_settle_pending and row.lease_owner_id is None and row.lease_expires_at is None
+
+
+@pytest.mark.parametrize('bulk', [True, False])
+async def test_finished_bulk_member_stops_resettling_while_siblings_run(store, bulk):
+    """L13: 999 of 1000 members done re-settled every 30 s until the job ended (~33 finalizer
+    queries/s). A bulk member settles once; whichever member finishes last flips the job (the
+    reconciler's STEP C is the backstop). A single-resource job still retries its own flip."""
+    receipt = await completed(store)
+    async with store.factory.begin() as db:
+        job = await db.get(models.Job, receipt.job_id)
+        if bulk:
+            job.batch_resource_ids = [job.resource_id, uuid4()]
+
+    async def settle(work_id):
+        with work.settling_parent():
+            async with store.factory.begin() as db:
+                return await work.finish_parent_settlement(db, work_id)
+
+    assert await ProviderWorkRunner(store.factory, None, settle).settle_once(receipt.work_id)
+    async with store.factory() as db:
+        assert (await db.get(models.ProviderWork, receipt.work_id)).parent_settle_pending is not bulk
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+async def test_live_shard_prevents_repeated_parent_claims_but_expiry_reopens_them(store, scoped):
+    coordinator = await enqueue(store)
+    owner = await claim(store)
+    async with store.factory.begin() as db:
+        snap = await db.get(models.Snapshot, owner.snapshot_id)
+        snap.extra_data = {"partitioned": True}
+        part = models.SnapshotPartition(snapshot_id=snap.id, job_id=snap.job_id, tenant_id=store.tenant,
+            resource_id=store.resource, partition_type="MAIL_FOLDERS", partition_index=0)
+        db.add(part)
+        await work.finish_work(db, owner, handler_returned=True)
+        await db.flush()
+        await work.ensure_work(db, snapshot_id=snap.id, snapshot_token=snap.lease_token,
+                               job_token=0, partition_id=part.id, partition_token=0)
+    active = await claim(store)
+    assert active.partition_id == part.id
+    options = {"owner_id": uuid4(), "work_id": coordinator.work_id if scoped else None}
+    async with store.factory.begin() as db:
+        assert await work.claim_parent_settlement(db, **options) is None
+        row = await db.get(models.ProviderWork, coordinator.work_id)
+        assert row.parent_settle_pending and row.generation == owner.generation
+        child = await db.get(models.ProviderWork, active.work_id)
+        child.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    async with store.factory.begin() as db:
+        assert (await work.claim_parent_settlement(db, **options)).work_id == coordinator.work_id

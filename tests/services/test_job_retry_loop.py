@@ -67,8 +67,8 @@ def test_retry_candidate_sql_safety_rails():
 
 def test_retry_chain_is_bounded_and_capped():
     blk = _tick()
-    assert "spec->>'retry_root' = :root" in blk, "chain accounting missing"
-    assert "used >= retry_max" in blk
+    assert "spec->>'retry_root' = l.root" in blk, "chain accounting missing"
+    assert "u.used < :retry_max" in blk, "budget must filter before LIMIT"
     assert "JOB_RETRY_DISPATCH_CAP" in blk, "per-pass dispatch cap missing"
     assert "retry_max <= 0" in blk, "0 must disable the sweep"
 
@@ -115,14 +115,14 @@ def test_app_settings_validation_bounds():
 
 def test_budget_is_per_resource_and_per_failure():
     blk = _tick()
-    assert "AND resource_id = CAST(:rid AS uuid)" in blk, (
+    assert "AND resource_id = l.resource_id" in blk, (
         "bulk cycles put 1000 resources on ONE job id — the budget count "
         "must scope to the resource or retry_max is a shared batch budget"
     )
     # chain roots at the failed SNAPSHOT (per-resource per-run), never the
     # (possibly bulk) job id
-    assert "root = str(cand.snapshot_id)" in blk
-    assert "root = str(failed_job.id)" not in blk
+    assert "ELSE s.id::text END AS root" in blk
+    assert "fj.id::text" not in blk
 
 
 def test_queued_jobs_suppress_candidacy():

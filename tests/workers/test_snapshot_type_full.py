@@ -287,7 +287,7 @@ class FakeGraph:
         }
 
 
-def _run_tier2(monkeypatch, *, kind, message, resource_extra):
+def _run_tier2(monkeypatch, *, kind, message, resource_extra, graph=None):
     """Drive the real Tier-2 handler far enough to exercise the
     enumerate-and-decide code, recording every _mark_snapshot_full call."""
     snap_row = types.SimpleNamespace(
@@ -359,7 +359,7 @@ def _run_tier2(monkeypatch, *, kind, message, resource_extra):
     w._compute_snapshot_delta_from_prior = _delta
     w.update_resource_backup_info = _update_info
 
-    graph = FakeGraph([{"id": "f1", "name": "one.docx", "size": 1024}])
+    graph = graph or FakeGraph([{"id": "f1", "name": "one.docx", "size": 1024}])
     tenant = types.SimpleNamespace(id=uuid.uuid4())
     _run(w._backup_user_content_parallel(
         [resource], graph, tenant, message, snap_row.job_id,
@@ -412,6 +412,80 @@ def test_force_full_on_a_type_that_ignores_it_stays_incremental(monkeypatch):
         resource_extra={"user_id": "u1"},
     )
     assert marked == []
+
+
+class PagedGraph(FakeGraph):
+    """Three delta pages; the last carries the deltaLink."""
+
+    async def _get(self, url, params=None):
+        self.urls.append(url)
+        n = 1 if url.endswith("/root/delta") else int(url.rsplit("page=", 1)[1])
+        page = {"value": [{"id": f"f{n}", "name": f"{n}.docx", "size": 1, "file": {},
+                           "parentReference": {"path": "/drives/drive-A/root:"}}]}
+        if n < 3:
+            page["@odata.nextLink"] = f"{self.GRAPH_URL}/drives/drive-A/root/delta?page={n + 1}"
+        else:
+            page["@odata.deltaLink"] = f"{self.GRAPH_URL}/drives/drive-A/root/delta?token=NEW"
+        return page
+
+
+def _capped(monkeypatch, resource_extra):
+    degraded: list = []
+
+    async def _degrade(self, snapshot_id, reason):
+        degraded.append(reason)
+        return True
+
+    monkeypatch.setattr(_bw, "ONEDRIVE_DELTA_MAX_PAGES", 2)
+    monkeypatch.setattr(_bw.BackupWorker, "_stamp_snapshot_degraded", _degrade)
+    graph = PagedGraph([])
+    _marked, _snap, res_row, _g = _run_tier2(
+        monkeypatch, kind="USER_ONEDRIVE", message={"type": "INCREMENTAL"},
+        resource_extra={"user_id": "u1", "drive_id": "drive-A", **resource_extra}, graph=graph)
+    return graph, res_row, degraded
+
+
+def test_delta_page_cap_settles_partial_and_keeps_the_next_link(monkeypatch):
+    # F-P1-11: the walk stopped at the page cap with no cursor and no degraded flag: COMPLETED
+    # without the rest of the drive, and the next run restarted from page 1 (so it never ended).
+    graph, res_row, degraded = _capped(monkeypatch, {})
+    assert len(graph.urls) == 2 and degraded
+    assert res_row.extra_data["onedrive_delta_resume"]["link"].endswith("page=3")
+    assert "onedrive_delta_link_pending" not in res_row.extra_data
+
+
+_CAPPED_RUN = str(uuid.uuid4())
+
+
+def _capped_run_settled(monkeypatch, status):
+    real_get = HandlerSession.get
+
+    async def get(self, model, pk):
+        if getattr(model, "__name__", "") == "Snapshot" and str(pk) == _CAPPED_RUN:
+            return types.SimpleNamespace(id=pk, status=status)
+        return await real_get(self, model, pk)
+    monkeypatch.setattr(HandlerSession, "get", get)
+
+
+def test_next_run_resumes_from_the_kept_next_link(monkeypatch):
+    _capped_run_settled(monkeypatch, SnapshotStatus.PARTIAL)
+    link = f"{FakeGraph.GRAPH_URL}/drives/drive-A/root/delta?page=3"
+    graph, res_row, degraded = _capped(monkeypatch, {
+        "onedrive_delta_link": "https://graph/old-token",
+        "onedrive_delta_resume": {"link": link, "snapshot": _CAPPED_RUN}})
+    assert graph.urls == [link] and not degraded
+    assert res_row.extra_data["onedrive_delta_link_pending"].endswith("token=NEW")
+    assert "onedrive_delta_resume" not in res_row.extra_data
+
+
+def test_a_capped_run_that_never_settled_is_not_resumed(monkeypatch):
+    # The capped run died before its first part was stored: resuming would skip that part for good.
+    _capped_run_settled(monkeypatch, SnapshotStatus.FAILED)
+    link = f"{FakeGraph.GRAPH_URL}/drives/drive-A/root/delta?page=3"
+    graph, _res_row, _degraded = _capped(monkeypatch, {
+        "onedrive_delta_link": f"{FakeGraph.GRAPH_URL}/drives/drive-A/root/delta?page=1",
+        "onedrive_delta_resume": {"link": link, "snapshot": _CAPPED_RUN}})
+    assert graph.urls[0].endswith("page=1")
 
 
 # ─── the predicate itself (single source of the force-full signal) ───

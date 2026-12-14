@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
+from shared import resource_progress
 from shared.config import settings
 
 SCHEMA_INIT_LOCK_ID = 1234567890
@@ -99,6 +100,22 @@ REQUIRED_COLUMNS = {
 logger = logging.getLogger(__name__)
 
 
+def _command_timeout():
+    """DB_COMMAND_TIMEOUT_S (0 = off): asyncpg's client-side bound on every statement, so a
+    black-holed socket or a lock wait behind a stuck transaction cannot park a turn forever
+    (pgbouncer transaction mode ignores session settings; this needs none). Default 4 h, or
+    ARCHIVE_STATEMENT_TIMEOUT_S + 300 if larger: a backstop for hangs, not a statement budget.
+    The carry-forward INSERT..SELECTs with the copy protocol off carry no own bound and one ran
+    >1 h; killing those would fail the backup on every retry. Off for the offline schema
+    bootstrap; alembic builds its own unbounded engine."""
+    if os.getenv("DB_SCHEMA_MODE", "verify").lower() == "bootstrap":
+        return None
+    archive_s = float(os.getenv("ARCHIVE_STATEMENT_TIMEOUT_S") or 1800)
+    raw = os.getenv("DB_COMMAND_TIMEOUT_S")
+    value = float(raw) if raw else max(14400.0, archive_s + 300)
+    return value or None
+
+
 def _engine_kwargs() -> dict:
     kw = dict(
         echo=False,
@@ -117,6 +134,7 @@ def _engine_kwargs() -> dict:
         connect_args={
             "server_settings": {"search_path": SEARCH_PATH},
             "statement_cache_size": int(os.getenv("STATEMENT_CACHE_SIZE", "0")),
+            "command_timeout": _command_timeout(),
         },
     )
     if settings.DB_PGBOUNCER:
@@ -2169,6 +2187,40 @@ def _carry_forward_local_gate(lane: str, bucket: int) -> asyncio.Lock:
     return gate
 
 
+# A killed worker's statement otherwise runs to its end (hours for an unbounded one) holding its row
+# locks: Postgres notices a gone client only when it next writes to it.
+CLIENT_CHECK_INTERVAL_MS = 5000
+_client_check_ok = None     # None: not probed yet in this process
+
+
+async def set_client_check(session) -> None:
+    """Transaction-local client_connection_check_interval (SET LOCAL semantics, so it is safe behind
+    PgBouncer transaction pooling) for a transaction that runs a long statement. Needs Postgres >= 14
+    on a platform that can poll for a closed socket; probed once per process in a savepoint, then
+    skipped when the server refuses it."""
+    global _client_check_ok
+    if _client_check_ok is False:
+        return
+    stmt = text("SELECT set_config('client_connection_check_interval', :ms, true)")
+    params = {"ms": str(int(CLIENT_CHECK_INTERVAL_MS))}
+    if _client_check_ok:
+        await session.execute(stmt, params)
+        return
+    from shared.db_retry import first_db_sqlstate
+    try:
+        async with session.begin_nested():
+            await session.execute(stmt, params)
+    except Exception as exc:
+        # 42704: no such setting (< 14); 22023: this platform cannot check its clients.
+        if first_db_sqlstate(exc) not in ("42704", "22023"):
+            raise
+        _client_check_ok = False
+        logger.info("client_connection_check_interval unavailable (%s): orphaned statements "
+                    "are not ended early", first_db_sqlstate(exc))
+        return
+    _client_check_ok = True
+
+
 @asynccontextmanager
 async def carry_forward_slot_session(
     key: str,
@@ -2246,6 +2298,7 @@ async def carry_forward_slot_session(
 
     def tick_wait():
         nonlocal last_log
+        resource_progress.alive_for(0)   # waiting for a carry slot is not a stalled provider turn
         if on_wait is not None:
             try:
                 on_wait()
@@ -2276,12 +2329,15 @@ async def carry_forward_slot_session(
                             {"cls": CARRY_FORWARD_LOCK_CLASS, "b": bucket},
                         )).scalar()
                         if got:
+                            await set_client_check(session)
                             await check_wait()
                             timeout.reschedule(None)
                             acquired = True
                             if attempt or waited_locally:
                                 log("acquired")
-                            yield session
+                            # The caller's copy can legitimately outlive a provider turn's no-progress bound.
+                            with resource_progress.long_statement():
+                                yield session
                             return
                         # Release the pooler connection before any wait.
                         await session.rollback()
