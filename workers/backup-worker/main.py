@@ -5805,14 +5805,16 @@ class _MailboxAttachmentWriter:
                 data = await stream.get_message_attachment_content(self.resource.external_id, msg_id, att["id"])
         if data is None:
             raise EnumerationFailed("attachment content unavailable")
-        # Keep the existing short, deterministic object key for replay after a pause.
-        key = hashlib.sha1(f"{msg_id}_{att['id']}".encode()).hexdigest()
+        # Match externalized mail. Replays use the snapshot time and cannot overwrite different bytes.
+        digest = hashlib.sha256(data).hexdigest()
+        created = getattr(self.snapshot, "created_at", None)
         path = azure_storage_manager.build_blob_path(
-            str(self.tenant_id), str(self.resource.id), str(self.snapshot.id), f"att_{key}")
+            str(self.tenant_id), str(self.resource.id), str(self.snapshot.id), f"att_{digest[:40]}",
+            timestamp=created.strftime("%Y%m%dT%H%M%S") if created else None)
         stored = await upload_blob_with_retry(self.container, path, data, self.shard, max_retries=3)
         if not isinstance(stored, dict) or not stored.get("success"):
             raise EnumerationFailed("attachment storage failed")
-        return path, hashlib.sha256(data).hexdigest(), len(data)
+        return path, digest, len(data)
 
     async def _row(self, stream, msg, att):
         from shared.mail_raw import mail_attachment_fields

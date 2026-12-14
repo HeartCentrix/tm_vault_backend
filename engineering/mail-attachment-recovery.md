@@ -106,3 +106,23 @@ The parallel mailbox path used to log an attachment failure and proceed to the c
 The shared mailbox resume query treats an existing child as evidence that its parent has finished. A targeted failure on the second attachment reproduced the risk of committing the first alone. The attachment writer now prepares every sibling before publishing that parent's catalog rows together. A failed parent leaves no partial set of catalog rows, and storage retries use deterministic object names. Objects uploaded before a failure may exist without published rows. The caller retains the old cursor.
 
 The worker distinguishes short Graph throttles, exhausted provider budgets and content failures. A direct component test without the worker's normal provider wait context initially hit a batch throttle. With the production wait context, the same live reads returned all 62 and 60 attachments. The component test used an in-memory destination to compare lengths and hashes with the existing browser backups. The earlier browser runs exercised actual SeaweedFS writes. Separate tests cover deferrals, a missing sibling, failed uploads, historical resume and a valid zero-length file.
+
+### Stable retry paths
+
+```mermaid
+flowchart LR
+    A[Previous mailbox writer] --> B[Current time and attachment identifiers]
+    B --> C[Different bytes can reuse a path within a second]
+    B --> D[The same bytes may get a new path after a pause]
+    E[Updated mailbox writer] --> F[Snapshot creation time and content digest]
+    F --> G[Identical retry uses the same path]
+    F --> H[Changed content gets a different path]
+    G --> I[Catalog records path and full SHA-256]
+    H --> I
+```
+
+The object name uses the first 40 hex characters of the SHA-256 content digest, as in externalized user mail. The full hash stays in the receipt. The snapshot creation time replaces wall-clock time for persisted snapshots. The restore worker reads the recorded path, so old objects require no rename. Failed attempts may still leave unreferenced objects. This change does not remove them.
+
+A regression test reproduced the old same-second overwrite. With the updated code, 588 focused tests and 74 PostgreSQL tests passed. The mailbox component then read 122 attachments from 111 parent messages through Graph and wrote them to separate test paths in SeaweedFS. Read-back of each matched its reference hash and length. The test intercepted the catalog commit to preserve the existing UI snapshots. The source was two user mailboxes exercising the shared mailbox handler, not two actual shared mailboxes.
+
+The final browser replay of the user handler finished both five-workload full requests in 42 and 58 seconds with no requeues. All 833 message IDs matched. The 122 mail attachments, 151 OneDrive files and three event attachments matched independent downloads. No-change incremental requests took 6 and 7 seconds. These browser runs preceded the shared mailbox path change above.

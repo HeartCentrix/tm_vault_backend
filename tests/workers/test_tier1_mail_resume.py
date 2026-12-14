@@ -15,6 +15,7 @@ import pathlib
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
@@ -476,7 +477,6 @@ def _tier1_attachments(monkeypatch, value, *, capture_failures=True, message=Non
     monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
     monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
     monkeypatch.setattr(_bw, "async_session_factory", session_factory)
-    monkeypatch.setattr(_bw.azure_storage_manager, "build_blob_path", lambda *parts: "/".join(map(str, parts)))
     monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "1")
 
     async def listing(mailbox, msg_id):
@@ -490,8 +490,9 @@ def _tier1_attachments(monkeypatch, value, *, capture_failures=True, message=Non
     w = SimpleNamespace(worker_id="tier1-test")
     failed = set()
     asyncio.run(_bw.BackupWorker._backup_message_attachments(
-        w, graph, SimpleNamespace(external_id="mbx", id="r", display_name="Room"), SimpleNamespace(id="s"),
-        SimpleNamespace(id="t"), "email", None, [message or {"id": "m1"}],
+        w, graph, SimpleNamespace(external_id="mbx", id="r", display_name="Room"),
+        SimpleNamespace(id="s", created_at=datetime(2026, 12, 14, 4, 5, 6)), SimpleNamespace(id="t"),
+        "email", None, [message or {"id": "m1"}],
         failed_out=failed if capture_failures else None))
     return w, rows, uploads, failed
 
@@ -510,6 +511,20 @@ def test_tier1_attached_email_is_stored_as_mime(monkeypatch):
     assert rows[0]["name"] == "Fwd: hello.eml"
     assert rows[0]["extra_data"]["content_type"] == "message/rfc822"
     assert rows[0]["extra_data"]["attachment_kind"] == "#microsoft.graph.fileAttachment"
+
+
+def test_retry_reuses_the_snapshot_path_without_overwriting_changed_content(monkeypatch):
+    async def value(*args):
+        return content
+
+    content = b"original"
+    _, first, _, _ = _tier1_attachments(monkeypatch, value)
+    _, retry, _, _ = _tier1_attachments(monkeypatch, value)
+    content = b"replacement"
+    _, changed, _, _ = _tier1_attachments(monkeypatch, value)
+    assert first[0]["blob_path"] == retry[0]["blob_path"]
+    assert first[0]["blob_path"] != changed[0]["blob_path"]
+    assert first[0]["blob_path"] == f"t/r/s/20261214T040506/att_{first[0]['content_hash'][:40]}"
 
 
 def test_tier1_attached_email_read_failure_fails_the_message(monkeypatch):
