@@ -15,6 +15,7 @@ scripts/tm_findings/README.md). Rolling back the writers means unsetting the fla
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -22,6 +23,38 @@ import os
 HEAVY_RAW_KEYS = ("body", "uniqueBody", "attachments", "internetMessageHeaders")
 MAIL_BODY_WORKLOAD = "email"
 MARKER = "raw_in_blob"
+
+
+def attachment_id_expansion():
+    """Request only attachment identities, leaving content to the binary reader."""
+    return {"$expand": "attachments($select=id)"}
+
+
+def mail_attachment_fields(att):
+    """An embedded Outlook item is captured through $value as a MIME file."""
+    name = att.get("name") or att["id"]
+    kind = att.get("@odata.type") or ""
+    if not kind.endswith("itemAttachment"):
+        return kind, name, att.get("contentType"), False
+    if not name.lower().endswith(".eml"):
+        name += ".eml"
+    return "#microsoft.graph.fileAttachment", name, "message/rfc822", True
+
+
+async def listed_attachment_bytes(att, msg_id, read_small, small_max):
+    """Return inline or batched file bytes. None requests a direct $value read."""
+    if (att.get("@odata.type") or "").endswith("itemAttachment"):
+        return None
+    content = att.get("contentBytes")
+    if content:
+        try:
+            return base64.b64decode(content, validate=True)
+        except (ValueError, TypeError):
+            pass  # An invalid inline value must fall back to reading the file.
+    size = att.get("size") or 0
+    if size <= small_max:
+        return await read_small(msg_id, att["id"], size)
+    return None
 
 
 def note_expanded_attachments(message):

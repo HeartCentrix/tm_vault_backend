@@ -342,6 +342,13 @@ async def _read_event_files(graph, url):
     raise ProviderReadError("missing_event_attachment_page")
 
 
+def _check_binary_response(response):
+    """A reader without a Range header must never accept part of a file."""
+    response.raise_for_status()
+    if response.status_code == 206 or _graph_error_trailer(response.content):
+        raise httpx.RemoteProtocolError("incomplete Graph binary response")
+
+
 def _graph_error_trailer(body: bytes) -> bool:
     """A Graph stream can end in a provider error after HTTP 200 and some file bytes.
 
@@ -5063,12 +5070,7 @@ class GraphClient:
                         await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         token = await self._get_token()
                         continue
-                    resp.raise_for_status()
-                    # This reader never asks for a range. A 206 or a stream ending
-                    # in a Graph error must spend a bounded transport retry before
-                    # the caller hashes or stores any bytes.
-                    if resp.status_code == 206 or _graph_error_trailer(resp.content):
-                        raise httpx.RemoteProtocolError("incomplete Graph binary response")
+                    _check_binary_response(resp)
                     try:
                         from shared.multi_app_manager import multi_app_manager
                         _lat_ms = (
@@ -7675,7 +7677,8 @@ class GraphClient:
         else:
             # Full secondary message reads need attachment identities, even
             # for embedded items whose parent has a false attachment flag.
-            params["$expand"] = "attachments($select=id)"
+            from shared.mail_raw import attachment_id_expansion
+            params.update(attachment_id_expansion())
         try:
             result = await self._get(url, params=params)
         except httpx.HTTPStatusError as e:

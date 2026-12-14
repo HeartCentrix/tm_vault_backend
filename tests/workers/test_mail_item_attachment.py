@@ -332,7 +332,8 @@ async def test_eml_attached_email_captured_as_mime_embeds_rfc822(monkeypatch):
     _msg, eml_bytes = await _folder_task(item)._build_eml_for_item(item)
     parsed = email.message_from_bytes(eml_bytes)
     nested = [p for p in parsed.walk() if p.get_content_type() == "message/rfc822"]
-    assert nested and b"MIME-NESTED-7" in eml_bytes
+    assert nested
+    assert b"MIME-NESTED-7" in eml_bytes
 
 
 async def test_pst_attached_email_captured_as_mime_is_attached(monkeypatch):
@@ -342,4 +343,5 @@ async def test_pst_attached_email_captured_as_mime_is_attached(monkeypatch):
                content_type="message/rfc822")
     msg_json = await MailPstWriter()._collect_graph_item(_Item([att]), _FakeShard(), "src-c")
     [a] = msg_json["attachments"]
-    assert a["contentType"] == "message/rfc822" and base64.b64decode(a["contentBytes"]) == ATTACHED_MIME
+    assert a["contentType"] == "message/rfc822"
+    assert base64.b64decode(a["contentBytes"]) == ATTACHED_MIME

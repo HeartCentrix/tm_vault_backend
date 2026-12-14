@@ -3883,7 +3883,8 @@ def mail_delta_initial_params(select_fields: Optional[str]) -> Dict[str, str]:
     """
     # The service can set hasAttachments=false on an embedded message.
     # Read IDs only. Binary data is fetched by the attachment worker.
-    params = {"$expand": "attachments($select=id)"}
+    from shared.mail_raw import attachment_id_expansion
+    params = attachment_id_expansion()
     if select_fields:
         params["$select"] = select_fields
     return params
@@ -5761,6 +5762,14 @@ def _mail_needs_attachments(raw) -> bool:
         return True
     body = (raw.get("body") or {}).get("content") or ""
     return "cid:" in body.lower()
+
+
+def _messages_with_attachments(messages):
+    from shared.mail_raw import note_expanded_attachments
+    for msg in messages:
+        note_expanded_attachments(msg)
+        if _mail_needs_attachments(msg):
+            yield msg
 
 
 def _mail_attachment_candidates(rows):
@@ -15949,7 +15958,7 @@ class BackupWorker:
                             f"required mail attachment listing failed: {type(e).__name__}"
                         ) from None
                 att_lists_cache[msg_id] = attachments
-            from shared.mail_raw import matches_expanded_attachments
+            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, matches_expanded_attachments
             if not matches_expanded_attachments(msg, attachments):
                 raise EnumerationFailed("mail attachment list omitted a known attachment")
             if only_att_ids is not None:
@@ -15975,35 +15984,16 @@ class BackupWorker:
                 att_id = att.get("id")
                 if not att_id:
                     return None, 0
-                att_kind = att.get("@odata.type", "")
-                att_name = att.get("name") or att_id
-                content_type = att.get("contentType")
+                att_kind, att_name, content_type, item_att = mail_attachment_fields(att)
                 declared_size = att.get("size") or 0
-
                 content_bytes: Optional[bytes] = None
-                permanent = False   # Microsoft refused the bytes for good: later runs do not ask again
-                hit = reuse_map.get((msg_id, att_id))
-
-                # An attached e-mail / event: the listing carries no nested item, so its $value (MIME) is
-                # stored as an .eml file, which every restore / export path attaches (Graph cannot
-                # create an itemAttachment from MIME).
-                item_att = att_kind.endswith("itemAttachment")
-                if item_att:
-                    hit = None  # Prior builds could store an empty JSON object for this ID.
-                    att_kind, content_type = "#microsoft.graph.fileAttachment", "message/rfc822"
-                    att_name = att_name if att_name.lower().endswith(".eml") else f"{att_name}.eml"
+                permanent = False
+                # A previous worker could have stored an empty JSON object for an embedded item.
+                hit = None if item_att else reuse_map.get((msg_id, att_id))
                 if hit is not None:
                     pass  # bytes already stored from another mailbox's copy
                 elif att_kind.endswith("fileAttachment"):
-                    raw_b64 = att.get("contentBytes")
-                    if raw_b64:
-                        import base64 as _b64
-                        try:
-                            content_bytes = _b64.b64decode(raw_b64)
-                        except Exception:
-                            content_bytes = None
-                    if content_bytes is None and declared_size <= small_max and not item_att:
-                        content_bytes = await read_small(msg_id, att_id, declared_size)
+                    content_bytes = await listed_attachment_bytes(att, msg_id, read_small, small_max)
                     if content_bytes is None:
                         try:
                             async with sem:
@@ -26580,11 +26570,7 @@ class BackupWorker:
                         persist_ok = not folder_msgs
 
                         if folder_msgs:
-                            from shared.mail_raw import note_expanded_attachments
-                            for _m in folder_msgs:
-                                note_expanded_attachments(_m)
-                                if _mail_needs_attachments(_m):
-                                    att_msgs_global.append(_m)
+                            att_msgs_global.extend(_messages_with_attachments(folder_msgs))
                             try:
                                 n, b = await _stream_persist(folder_msgs, folder_path)
                                 totals["items"] += n
@@ -30629,7 +30615,7 @@ class BackupWorker:
                 try:
                     m = await graph_client._get(
                         f"{graph_client.GRAPH_URL}/users/{user_id}/messages/{stub['id']}",
-                        params={"$expand": "attachments($select=id)"})
+                        params=mail_delta_initial_params(None))
                     return dict(m, id=stub["id"]) if isinstance(m, dict) else None
                 except Exception as exc:
                     if not (getattr(getattr(exc, "response", None), "status_code", None) == 404
@@ -31527,7 +31513,7 @@ class BackupWorker:
 
             local_items: List[dict] = []
             local_bytes = 0
-            from shared.mail_raw import matches_expanded_attachments
+            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, matches_expanded_attachments
             if not matches_expanded_attachments(msg, attachments):
                 if failed_out is None:
                     raise EnumerationFailed("mail attachment list omitted a known attachment")
@@ -31539,30 +31525,14 @@ class BackupWorker:
                 att_id = att.get("id")
                 if not att_id:
                     continue
-                att_kind = att.get("@odata.type", "")
-                att_name = att.get("name") or att_id
+                att_kind, att_name, content_type, item_att = mail_attachment_fields(att)
                 att_size = att.get("size") or 0
                 content_bytes: Optional[bytes] = None
                 blob_path: Optional[str] = None
                 content_hash: Optional[str] = None
-                # An attached e-mail / event: stored as its $value (MIME), an .eml file (as USER_MAIL).
-                item_att = att_kind.endswith("itemAttachment")
-                if item_att:
-                    att_kind, att_name = "#microsoft.graph.fileAttachment", (
-                        att_name if att_name.lower().endswith(".eml") else f"{att_name}.eml")
 
                 if att_kind.endswith("fileAttachment"):
-                    # Inline contentBytes is included for small attachments;
-                    # for larger ones we hit /$value.
-                    raw_b64 = att.get("contentBytes")
-                    if raw_b64:
-                        import base64 as _b64
-                        try:
-                            content_bytes = _b64.b64decode(raw_b64)
-                        except Exception:
-                            content_bytes = None
-                    if content_bytes is None and att_size <= small_max and not item_att:
-                        content_bytes = await read_small(msg_id, att_id, att_size)
+                    content_bytes = await listed_attachment_bytes(att, msg_id, read_small, small_max)
                     if content_bytes is None:
                         try:
                             async with sem:
@@ -31622,7 +31592,7 @@ class BackupWorker:
                     "extra_data": {
                         "parent_item_id": msg_id,
                         "attachment_kind": att_kind,
-                        "content_type": "message/rfc822" if item_att else att.get("contentType"),
+                        "content_type": content_type,
                         "is_inline": att.get("isInline", False),
                         "content_id": att.get("contentId") or att.get("contentID"),
                         "source_url": att.get("sourceUrl"),  # referenceAttachment

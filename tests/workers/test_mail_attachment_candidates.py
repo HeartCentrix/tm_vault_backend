@@ -72,3 +72,29 @@ def test_continuation_keeps_known_ids_and_rejects_duplicate_list(bw):
     note_expanded_attachments(msg)
     assert not matches_expanded_attachments(msg, [{"id": "first"}, {"id": "first"}])
     assert matches_expanded_attachments(msg, [{"id": "first"}, {"id": "second"}])
+
+
+@pytest.mark.asyncio
+async def test_embedded_item_uses_direct_mime_even_with_stale_inline_bytes():
+    from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields
+
+    async def unexpected(*args):
+        pytest.fail("an embedded email needs its own MIME read")
+
+    attached = {"id": "fwd", "@odata.type": "#microsoft.graph.itemAttachment",
+                "name": "attached.EML", "contentBytes": "e30="}
+    assert mail_attachment_fields(attached) == (
+        "#microsoft.graph.fileAttachment", "attached.EML", "message/rfc822", True)
+    assert await listed_attachment_bytes(attached, "mail", unexpected, 1024) is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_inline_base64_is_retrieved_again():
+    from shared.mail_raw import listed_attachment_bytes
+
+    async def read_small(mid, aid, size):
+        assert (mid, aid, size) == ("mail", "file", 4)
+        return b"good"
+
+    att = {"id": "file", "contentBytes": "Y!mFk", "size": 4}
+    assert await listed_attachment_bytes(att, "mail", read_small, 1024) == b"good"

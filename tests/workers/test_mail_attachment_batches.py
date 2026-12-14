@@ -784,10 +784,13 @@ async def test_an_attached_email_is_stored_as_its_mime_not_an_empty_json(capture
     graph.get_message_attachment_content = value
     items, size = await run_capture(capture, graph, ["m"])
     ed = items[0].extra_data
-    assert ed["resolved"] is True and size == len(ATTACHED_MIME)
+    assert ed["resolved"] is True
+    assert size == len(ATTACHED_MIME)
     assert base64.b64decode(ed["inline_b64"]) == ATTACHED_MIME
-    assert items[0].name == "Fwd: hello.eml" and ed["content_type"] == "message/rfc822"
-    assert ed["attachment_kind"] == "#microsoft.graph.fileAttachment" and ed["item_attachment"] is True
+    assert items[0].name == "Fwd: hello.eml"
+    assert ed["content_type"] == "message/rfc822"
+    assert ed["attachment_kind"] == "#microsoft.graph.fileAttachment"
+    assert ed["item_attachment"] is True
 
 
 async def test_an_attached_email_that_cannot_be_read_is_a_gap(capture):

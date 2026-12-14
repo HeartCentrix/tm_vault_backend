@@ -491,8 +491,10 @@ def test_tier1_attached_email_is_stored_as_mime(monkeypatch):
         return mime
 
     _, rows, uploads, failed = _tier1_attachments(monkeypatch, value)
-    assert failed == set() and len(rows) == 1
-    assert rows[0]["blob_path"] and uploads[rows[0]["blob_path"]] == mime
+    assert failed == set()
+    assert len(rows) == 1
+    assert rows[0]["blob_path"]
+    assert uploads[rows[0]["blob_path"]] == mime
     assert rows[0]["name"] == "Fwd: hello.eml"
     assert rows[0]["extra_data"]["content_type"] == "message/rfc822"
     assert rows[0]["extra_data"]["attachment_kind"] == "#microsoft.graph.fileAttachment"
@@ -503,4 +505,5 @@ def test_tier1_attached_email_read_failure_fails_the_message(monkeypatch):
         raise RuntimeError("unavailable")
 
     _, rows, _, failed = _tier1_attachments(monkeypatch, value)
-    assert failed == {"m1"} and rows == []
+    assert failed == {"m1"}
+    assert rows == []
