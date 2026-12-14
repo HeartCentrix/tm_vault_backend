@@ -61,3 +61,9 @@ flowchart TB
 The same licensed account had 5,190 chats. Discovery on the original build fetched 104 distinct pages. The updated probe fetched one page of 50 IDs in 0.964 seconds and left the total unknown. Another licensed account with 5,181 chats reached job creation in 2.48 seconds after the change. The first account took 88.67 seconds before the change. Account differences preclude estimating a speedup from those two job timings.
 
 The HTTP transport regression in `tests/shared/test_tier2_chat_single_call.py` failed on both original reader paths. The updated tests cover both paths and verify the backup reader still follows the next page. Run `python -m pytest tests/shared/test_tier2*.py tests/shared/test_archive_discovery.py tests/shared/test_chats_probe_top50_and_400.py tests/services/test_backup_now_discovery_failure.py`. All 66 checks passed on this branch. This measures discovery separately from message capture and end-to-end completion.
+
+### Integration with first-run full requests
+
+With the first-run request change from PR #115, two additional browser launches for mail and recoverable items reached job creation in 2.35 and 2.33 seconds. Both jobs carried the full request flag. These timings exclude capture and cannot predict Teams completion. The combined discovery and first-run test command above passed all 70 checks after integrating that change.
+
+Use the completed chat inventory count and recent commit times to check progress. A fixed percentage in Activity can reflect one unfinished workload. Repeatedly launching another backup for the same user can obscure the original job.
