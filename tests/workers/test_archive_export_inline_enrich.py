@@ -36,7 +36,7 @@ try:
 except Exception as exc:  # pragma: no cover
     pytest.skip(f"restore-worker module failed to import: {exc}", allow_module_level=True)
 
-from shared import archive_enrichment  # noqa: E402
+from shared import archive_enrichment, azure_storage  # noqa: E402
 from shared.azure_storage import azure_storage_manager  # noqa: E402
 from shared.models import SnapshotItem  # noqa: E402
 
@@ -114,7 +114,15 @@ def archive(monkeypatch):
                     yield it, {"id": "scratch-1", "subject": "Board pack", "body": {"content": "hi"}}
 
     monkeypatch.setattr(archive_enrichment, "_build_stager", lambda **kw: _Stager(kw["download_blob"]))
-    monkeypatch.setattr(azure_storage_manager, "get_shard_for_item", lambda it: store)
+    # This fixture has no SQL engine. Mirror its snapshot in the routing cache.
+    # The uncached lookup runs against PostgreSQL in test_item_shard_routing_postgres.
+    monkeypatch.setitem(azure_storage._SNAPSHOT_RESOURCE, (str(tenant), str(sid)), resource_id)
+
+    def _shard(it):
+        assert it.tenant_id == tenant and it.resource_id == resource_id
+        return store
+
+    monkeypatch.setattr(azure_storage_manager, "get_shard_for_item", _shard)
     monkeypatch.setattr(azure_storage_manager, "get_shard_for_resource", lambda *a: store)
     monkeypatch.setattr(azure_storage_manager, "get_default_shard", lambda: store)
     monkeypatch.setattr(_rw, "async_session_factory", lambda: _Session(db))
