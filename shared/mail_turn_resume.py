@@ -77,7 +77,7 @@ async def messages_awaiting_attachments(session, snapshot_id, paths) -> list:
     rows = await session.scalars(text(
         f"SELECT {m}->'raw' FROM snapshot_items e WHERE e.snapshot_id = CAST(:sid AS uuid) "
         "AND e.item_type = 'EMAIL' AND e.folder_path = ANY(CAST(:paths AS TEXT[])) "
-        f"AND (({m}->'raw'->>'hasAttachments') = 'true' OR strpos(lower({m}->'raw'->'body'->>'content'), 'cid:') > 0) "
+        f"AND (({m}->'raw'->>'hasAttachments') = 'true' OR {m}->'raw'->>'_tmvAttachmentHint' IS NOT NULL OR strpos(lower({m}->'raw'->'body'->>'content'), 'cid:') > 0) "
         f"AND ({m}->>'attachments_skipped') IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM snapshot_items a WHERE a.snapshot_id = e.snapshot_id "
         "AND a.item_type = 'EMAIL_ATTACHMENT' "

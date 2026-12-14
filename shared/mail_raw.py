@@ -15,6 +15,7 @@ scripts/tm_findings/README.md). Rolling back the writers means unsetting the fla
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -22,6 +23,86 @@ import os
 HEAVY_RAW_KEYS = ("body", "uniqueBody", "attachments", "internetMessageHeaders")
 MAIL_BODY_WORKLOAD = "email"
 MARKER = "raw_in_blob"
+
+
+def attachment_id_expansion():
+    """Request only attachment identities, leaving content to the binary reader."""
+    return {"$expand": "attachments($select=id)"}
+
+
+def mail_attachment_fields(att, reused=None):
+    """An embedded Outlook item is captured through $value as a MIME file."""
+    name = att.get("name") or att["id"]
+    kind = att.get("@odata.type") or ""
+    if not kind.endswith("itemAttachment"):
+        return kind, name, att.get("contentType"), {}, reused
+    if not name.lower().endswith(".eml"):
+        name += ".eml"
+    # Old snapshots may have stored only an empty JSON object for this ID.
+    return "#microsoft.graph.fileAttachment", name, "message/rfc822", {"item_attachment": True}, None
+
+
+async def listed_attachment_bytes(att, msg_id, read_small, small_max):
+    """Return inline or batched file bytes. None requests a direct $value read."""
+    if (att.get("@odata.type") or "").endswith("itemAttachment"):
+        return None
+    content = att.get("contentBytes")
+    if content:
+        try:
+            return base64.b64decode(content, validate=True)
+        except (ValueError, TypeError):
+            pass  # An invalid inline value must fall back to reading the file.
+    size = att.get("size") or 0
+    if size <= small_max:
+        return await read_small(msg_id, att["id"], size)
+    return None
+
+
+def note_expanded_attachments(message):
+    """Keep the ID evidence from a message page when the body is externalized.
+
+    Graph can return an embedded item with hasAttachments=false and no cid.
+    A continuation, a malformed entry or a positive count also needs a list.
+    """
+    entries = message.pop("attachments", None)
+    message.pop("attachments@odata.context", None)
+    more = bool(message.pop("attachments@odata.nextLink", None))
+    count = message.pop("attachments@odata.count", None)
+    if not entries and not more and not count:
+        # Old opaque delta and continuation links may not request expansion.
+        # A missing list needs a lookup. An explicit empty list does not.
+        if not isinstance(entries, list) and message.get("hasAttachments") is False:
+            message.setdefault("_tmvAttachmentHint", {"ids": [], "minimum": 0})
+        return
+    rows = entries if isinstance(entries, list) else []
+    ids = list(dict.fromkeys(
+        a["id"] for a in rows if isinstance(a, dict)
+        and isinstance(a.get("id"), str) and a["id"].strip()
+    ))
+    message["_tmvAttachmentHint"] = {
+        "ids": ids,
+        "minimum": max(1, len(rows) + int(more), count if type(count) is int else 0),
+    }
+
+
+def matches_expanded_attachments(message, attachments):
+    """A re-list must include every identity already seen on the message page."""
+    hint = message.get("_tmvAttachmentHint")
+    if not hint:
+        return True
+    if not isinstance(attachments, list):
+        return False
+    ids = {a["id"] for a in attachments if isinstance(a, dict)
+           and isinstance(a.get("id"), str) and a["id"].strip()}
+    if len(ids) != len(attachments):
+        return False
+    return len(ids) >= hint["minimum"] and ids.issuperset(hint["ids"])
+
+
+def require_attachment_list(message, attachments, error_type):
+    """Both workers must reject a listing that drops known attachment identities."""
+    if not matches_expanded_attachments(message, attachments):
+        raise error_type("mail attachment list omitted a known attachment")
 
 
 def attachment_parent(item, *, selected=None):

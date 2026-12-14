@@ -72,8 +72,8 @@ def test_mail_delta_initial_params_never_sends_top():
     assert params["$select"] == SELECT
 
 
-def test_mail_delta_initial_params_is_only_select():
-    assert _bw.mail_delta_initial_params(SELECT) == {"$select": SELECT}
+def test_mail_delta_limits_attachment_expansion_to_ids():
+    assert _bw.mail_delta_initial_params(SELECT) == {"$select": SELECT, "$expand": "attachments($select=id)"}
 
 
 def test_mail_delta_request_headers_ask_for_max_page_size():
