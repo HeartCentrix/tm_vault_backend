@@ -750,3 +750,18 @@ async def test_refused_attachment_upload_is_logged(capture, monkeypatch, capsys)
     items, _ = await run_capture(capture, graph, ["m1"])
     assert items[0].extra_data["resolved"] is False
     assert "no free volumes left" in capsys.readouterr().out
+
+
+async def test_a_failed_mime_part_marks_the_mail_snapshot_partial(capture):
+    from unittest.mock import AsyncMock
+
+    worker, resource, snapshot, tenant, ns = capture
+    worker._stamp_snapshot_degraded = AsyncMock(return_value=True)
+    graph = Graph([{"m": response("m")}])
+    graph.get_messages_mime_concurrent = AsyncMock(return_value={"m": b"mime"})
+    graph.get_message_mime_source = AsyncMock(return_value=b"mime")
+    ns["_parse_mime_inline_parts"] = lambda data: [{"content_id": "inline", "payload": b"data"}]
+    await worker._usermail_backup_attachments(graph, resource, snapshot, tenant, "user",
+                                              [{"id": "m", "body": {"content": "<img src='cid:inline'>"}}])
+    worker._stamp_snapshot_degraded.assert_awaited_once()
+    assert worker._stamp_snapshot_degraded.await_args.args[0] == snapshot.id
