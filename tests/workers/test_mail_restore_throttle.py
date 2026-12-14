@@ -171,3 +171,37 @@ async def test_message_with_failed_attachments_is_kept_but_counts_as_failed(slee
     item = summary["items"][0]
     assert item["outcome"] == "partial" and item["graph_message_id"] == "new-id"
     assert item["reason"] == "attachments_failed=2"
+
+
+@pytest.mark.parametrize("kind", ["zero", "corrupt", "invalid_nested", "inline", "raw"])
+async def test_direct_restore_replays_only_verified_captured_bytes(kind):
+    import base64
+    import hashlib
+    from unittest.mock import AsyncMock
+
+    graph = _Graph()
+    graph.post_small_attachment = AsyncMock()
+    target = SimpleNamespace(external_id="user-1", tenant_id="t-1")
+    engine = mail_restore.MailRestoreEngine(graph, target, mail_restore.MODE_SEPARATE)
+    data = {"zero": b"", "invalid_nested": b"{}", "raw": b"x"}.get(kind, b"abc")
+    meta = {"attachment_kind": "itemAttachment" if kind == "invalid_nested" else "fileAttachment",
+            "inline_b64": base64.b64encode(data).decode(), "resolved": True}
+    if kind == "raw":
+        del meta["attachment_kind"]
+    att = SimpleNamespace(name="a.txt", blob_path=None, extra_data=meta, content_size=len(data),
+                          content_checksum=hashlib.sha256(b"xyz" if kind == "corrupt" else data).hexdigest())
+    failed = await engine._replay_attachments("new", [att])
+    if kind in ("corrupt", "invalid_nested"):
+        assert failed == 1
+        graph.post_small_attachment.assert_not_called()
+    else:
+        assert failed == 0
+        assert graph.post_small_attachment.await_args.args[2]["contentBytes"] == meta["inline_b64"]
+
+
+@pytest.mark.parametrize("field", ["column", "composite", "metadata"])
+def test_attachment_parent_survives_each_historical_row_format(field):
+    row = SimpleNamespace(item_type="EMAIL_ATTACHMENT", external_id="m::a" if field == "composite" else "legacy",
+                          parent_external_id="m" if field == "column" else None,
+                          extra_data={"parent_item_id": "m"} if field == "metadata" else {})
+    assert mail_restore.MailRestoreEngine.build_plan([row]).attachments == {"m": [row]}

@@ -203,3 +203,33 @@ async def test_legacy_mail_attachment_failures_end_the_job_partial(handler, monk
     assert (result["restored_count"], result["failed_count"]) == (2, 1)
     assert any("2 mail attachment(s)" in note for note in result["manual_actions"])
     assert _rw.decide_restore_terminal_status(result["restore_type"], result).status.value == "PARTIAL"
+
+
+async def test_partial_mail_selection_recovers_all_siblings_without_duplicating_one():
+    worker = object.__new__(_rw.RestoreWorker)
+    sid = uuid.uuid4()
+    parent = SimpleNamespace(item_type="EMAIL", external_id="m", snapshot_id=sid)
+
+    def att(key):
+        return SimpleNamespace(item_type="EMAIL_ATTACHMENT", external_id=key, snapshot_id=sid,
+                               extra_data={}, parent_external_id=None)
+
+    removed = att("m::deleted")
+    removed.is_deleted = True
+    unrelated = att("other::three")
+    unrelated.parent_external_id = "another"
+
+    async def stream(*args, **kwargs):
+        assert kwargs["snapshot_ids"] == [str(sid)]
+        yield [att("m::one"), att("m::two"), unrelated, removed]
+
+    worker.stream_snapshot_items_by_group = stream
+    rows = await worker._with_email_attachments([parent, att("m::one"), removed])
+    assert [i.external_id for i in rows] == ["m", "m::one", "m::two"]
+
+
+def test_conflicting_parent_receipts_cannot_attach_to_another_message():
+    from shared.mail_raw import attachment_parent
+    row = SimpleNamespace(extra_data={"parent_item_id": "m"}, parent_external_id="m", external_id="other::file")
+    with pytest.raises(ValueError, match="conflicting attachment"):
+        attachment_parent(row)

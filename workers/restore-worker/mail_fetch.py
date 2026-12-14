@@ -217,6 +217,51 @@ async def fetch_message(item, shard, source_container: ContainerCandidates) -> O
     return json.loads(raw.decode("utf-8"))
 
 
+async def read_attachment_bytes(att, source_container: ContainerCandidates):
+    """Return None only for an unresolved row. An empty captured file is valid content."""
+    import base64
+    import hashlib
+
+    ed = getattr(att, "extra_data", None) or {}
+    path = getattr(att, "blob_path", None)
+    inline = ed.get("inline_b64")
+    expected = getattr(att, "content_checksum", None)
+    size = getattr(att, "content_size", None)
+    if not path and inline is None:
+        if expected or ed.get("resolved"):
+            raise AttachmentUnavailable("attachment receipt has no storage location")
+        return None
+    try:
+        if path:
+            from shared.azure_storage import azure_storage_manager, with_item_resource
+            shard = azure_storage_manager.get_shard_for_item(await with_item_resource(att))
+            containers = _normalize_containers(source_container, _row_containers(att))
+            data, _ = await _download_first_hit(shard, containers, path)
+        else:
+            data = base64.b64decode(inline, validate=True)
+    except Exception as exc:
+        raise AttachmentUnavailable("attachment read failed") from exc
+    if data is None:
+        raise AttachmentUnavailable("attachment storage unavailable")
+    if expected:
+        if (size is not None and len(data) != size) or hashlib.sha256(data).hexdigest() != expected:
+            raise AttachmentUnavailable("attachment receipt mismatch")
+    elif not data and (size or not path):
+        raise AttachmentUnavailable("unverified empty attachment")
+    return data
+
+
+async def mailbox_attachment_bytes(att, tenant_id):
+    """Read the source catalog row even when the restore targets another mailbox."""
+    containers = []
+    if getattr(att, "blob_path", None):
+        from shared.azure_storage import azure_storage_manager as storage
+        tenant = str(getattr(att, "tenant_id", None) or tenant_id)
+        containers = [storage.get_container_name(tenant, name)
+                      for name in ("email", "mailbox", "group-mailbox")]
+    return await read_attachment_bytes(att, containers)
+
+
 async def gather_item_attachments(
     email_att_rows: list,
     shard,

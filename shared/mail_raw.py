@@ -24,6 +24,19 @@ MAIL_BODY_WORKLOAD = "email"
 MARKER = "raw_in_blob"
 
 
+def attachment_parent(item, *, selected=None):
+    """Resolve an attachment parent across the three catalog formats. Never guess on conflict."""
+    meta = (getattr(item, "extra_data", None) or {}).get("parent_item_id")
+    external = getattr(item, "external_id", None) or ""
+    composite = external.split("::", 1)[0] if "::" in external else None
+    parents = {v for v in (getattr(item, "parent_external_id", None), meta, composite) if v}
+    if selected is not None and parents.isdisjoint(selected):
+        return None
+    if len(parents) > 1:
+        raise ValueError("conflicting attachment parent identity")
+    return next(iter(parents), None)
+
+
 class MailRawUnavailable(Exception):
     """reason: missing | unreachable | checksum | corrupt"""
 
