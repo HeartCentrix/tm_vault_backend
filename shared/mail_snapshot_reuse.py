@@ -112,7 +112,7 @@ async def _gap_messages(session, prior_id, *, folder_ids=None, limit=1000):
         f"SELECT {m}->'raw' FROM snapshot_items_effective(CAST(:prior AS uuid)) e "
         f"WHERE e.item_type = 'EMAIL' AND ({m}->>'attachments_skipped') IS NULL "
         f"AND (NOT :whitelist OR ({m}->'raw'->>'parentFolderId') = ANY(CAST(:fids AS TEXT[]))) "
-        f"AND ((({m}->'raw'->>'hasAttachments') = 'true' AND e.external_id NOT IN (SELECT {_parent('a')} "
+        f"AND (((({m}->'raw'->>'hasAttachments') = 'true' OR {m}->'raw'->>'_tmvAttachmentHint' IS NOT NULL) AND e.external_id NOT IN (SELECT {_parent('a')} "
         "    FROM snapshot_items_effective(CAST(:prior AS uuid)) a WHERE a.item_type = 'EMAIL_ATTACHMENT' "
         f"    AND {_parent('a')} IS NOT NULL)) "
         f"  OR e.external_id IN (SELECT {_parent('u')} FROM snapshot_items_effective(CAST(:prior AS uuid)) u "

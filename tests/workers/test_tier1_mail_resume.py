@@ -6,6 +6,7 @@ drew the next throttle). The folder-skip / re-queue SQL is pinned against Postgr
 tests/integration/test_mail_overlay_postgres.py.
 """
 import asyncio
+import pytest
 import hashlib
 import importlib.util
 import json
@@ -14,6 +15,7 @@ import pathlib
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
@@ -121,7 +123,7 @@ def test_each_messages_attachments_are_saved_before_the_phase_ends(monkeypatch):
         if msg_id == "m2":
             await asyncio.sleep(0.05)              # m1 finishes first
             seen_when_m2_listed.extend(saved)
-        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
+        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.referenceAttachment", "size": 1}]
 
     graph = SimpleNamespace(list_message_attachments=list_message_attachments)
     asyncio.run(_bw.BackupWorker._backup_message_attachments(
@@ -248,7 +250,7 @@ def test_a_pause_during_the_attachment_step_ends_the_turn_and_fails_nothing(monk
         if msg_id == "m2":
             await asyncio.sleep(0.01)
             raise ProviderTurnDeferred(SimpleNamespace(next_eligible_at=None, stage="app_pace_wait"))
-        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
+        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.referenceAttachment", "size": 1}]
 
     graph = SimpleNamespace(list_message_attachments=list_message_attachments)
     failed = set()
@@ -440,8 +442,139 @@ def test_a_message_whose_attachment_list_is_empty_is_skipped_not_requeued(monkey
         return [] if msg_id == "gone" else [
             {"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
 
-    graph = SimpleNamespace(list_message_attachments=list_message_attachments)
-    asyncio.run(_bw.BackupWorker._backup_message_attachments(
-        SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
+    async def attached_message(*args):
+        return b"Subject: kept\r\n\r\nmessage"
+
+    async def upload(*args, **kwargs):
+        return {"success": True}
+
+    monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
+    graph = SimpleNamespace(list_message_attachments=list_message_attachments,
+                            get_message_attachment_content=attached_message)
+    count, _ = asyncio.run(_bw.BackupWorker._backup_message_attachments(
+        SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx", id="r"), SimpleNamespace(id="s"),
         SimpleNamespace(id="t"), "container", None, [{"id": "gone", "hasAttachments": True}, {"id": "kept"}]))
+    assert count == 1
     assert marked == {"gone": "attachment_list_empty"}
+
+
+# ── F-M4: Tier-1 attached e-mails / events are stored, not metadata only ──
+
+def _tier1_attachments(monkeypatch, value, *, capture_failures=True, message=None, ids=("fwd",)):
+    rows, uploads = [], {}
+
+    async def upsert(session, batch):
+        rows.extend(batch)
+
+    async def upload(container, path, data, shard, max_retries=3):
+        uploads[path] = data
+        return {"success": True}
+
+    @asynccontextmanager
+    async def session_factory():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+    monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
+    monkeypatch.setattr(_bw, "async_session_factory", session_factory)
+    monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "1")
+
+    async def listing(mailbox, msg_id):
+        return [{"id": aid, "name": "Fwd: hello", "@odata.type": "#microsoft.graph.itemAttachment", "size": 900}
+                for aid in ids]
+
+    async def batch(requests):
+        return {}
+
+    graph = SimpleNamespace(list_message_attachments=listing, get_message_attachment_content=value, batch=batch)
+    w = SimpleNamespace(worker_id="tier1-test")
+    failed = set()
+    asyncio.run(_bw.BackupWorker._backup_message_attachments(
+        w, graph, SimpleNamespace(external_id="mbx", id="r", display_name="Room"),
+        SimpleNamespace(id="s", created_at=datetime(2026, 12, 14, 4, 5, 6)), SimpleNamespace(id="t"),
+        "email", None, [message or {"id": "m1"}],
+        failed_out=failed if capture_failures else None))
+    return w, rows, uploads, failed
+
+
+def test_tier1_attached_email_is_stored_as_mime(monkeypatch):
+    mime = b"From: a@example.com\r\nSubject: hello\r\n\r\ninner"
+
+    async def value(mailbox, msg_id, att_id):
+        return mime
+
+    _, rows, uploads, failed = _tier1_attachments(monkeypatch, value)
+    assert failed == set()
+    assert len(rows) == 1
+    assert rows[0]["blob_path"]
+    assert uploads[rows[0]["blob_path"]] == mime
+    assert rows[0]["name"] == "Fwd: hello.eml"
+    assert rows[0]["extra_data"]["content_type"] == "message/rfc822"
+    assert rows[0]["extra_data"]["attachment_kind"] == "#microsoft.graph.fileAttachment"
+
+
+def test_retry_reuses_the_snapshot_path_without_overwriting_changed_content(monkeypatch):
+    async def value(*args):
+        return content
+
+    content = b"original"
+    _, first, _, _ = _tier1_attachments(monkeypatch, value)
+    _, retry, _, _ = _tier1_attachments(monkeypatch, value)
+    content = b"replacement"
+    _, changed, _, _ = _tier1_attachments(monkeypatch, value)
+    assert first[0]["blob_path"] == retry[0]["blob_path"]
+    assert first[0]["blob_path"] != changed[0]["blob_path"]
+    assert first[0]["blob_path"] == f"t/r/s/20261214T040506/att_{first[0]['content_hash'][:40]}"
+
+
+def test_tier1_attached_email_read_failure_fails_the_message(monkeypatch):
+    async def value(mailbox, msg_id, att_id):
+        raise RuntimeError("unavailable")
+
+    _, rows, _, failed = _tier1_attachments(monkeypatch, value)
+    assert failed == {"m1"}
+    assert rows == []
+
+
+def test_parallel_mailbox_cannot_ignore_a_failed_attachment(monkeypatch):
+    async def value(*args):
+        raise RuntimeError("unavailable")
+
+    with pytest.raises(_bw.EnumerationFailed):
+        _tier1_attachments(monkeypatch, value, capture_failures=False)
+
+
+def test_omitted_known_attachment_reaches_the_caller(monkeypatch):
+    async def value(*args):
+        pytest.fail("a mismatched list must stop before reads")
+
+    msg = {"id": "m1", "_tmvAttachmentHint": {"ids": ["different"], "minimum": 1}}
+    _, rows, _, failed = _tier1_attachments(monkeypatch, value, message=msg)
+    assert rows == []
+    assert failed == {"m1"}
+    with pytest.raises(_bw.EnumerationFailed):
+        _tier1_attachments(monkeypatch, value, capture_failures=False, message=msg)
+
+
+def test_partial_siblings_cannot_mark_a_parent_complete_on_resume(monkeypatch):
+    async def value(mailbox, msg_id, att_id):
+        if att_id == "missing":
+            raise RuntimeError("unavailable")
+        return b"Subject: first sibling\r\n\r\nmessage"
+
+    _, rows, _, failed = _tier1_attachments(monkeypatch, value, ids=("first", "missing"))
+    assert failed == {"m1"}
+    assert rows == []
+
+
+def test_provider_pause_is_not_converted_to_an_attachment_failure():
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import ProviderBudgetExhausted
+
+    for reason in (ProviderDeferred(None, 2, stage="provider_batch_throttle"),
+                   ProviderBudgetExhausted("time budget")):
+        failed = set()
+        with pytest.raises(type(reason)) as caught:
+            _bw._settle_mail_attachment_results([{"id": "m"}], [reason], failed)
+        assert caught.value is reason
+        assert not failed
