@@ -5764,14 +5764,117 @@ def _mail_needs_attachments(raw) -> bool:
     return "cid:" in body.lower()
 
 
-def _settle_mail_attachment_results(messages, results, failures, failed_out):
+class _MailboxAttachmentWriter:
+    """Capture one mailbox. Only publish a parent's rows when all siblings are ready."""
+
+    def __init__(self, graph_client, resource, snapshot, tenant, container, shard, held_out):
+        self.resource = resource
+        self.snapshot = snapshot
+        self.tenant_id = tenant.id
+        self.container = container
+        self.shard = shard
+        self.held_out = held_out
+        self.skipped = {}
+        limit = mailbox_batch_concurrency(
+            os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4)
+        self.sem = asyncio.Semaphore(limit)
+        self.read_small = small_attachment_reader(graph_client, resource.external_id, limit, self.sem)
+        self.small_max = mail_attachment_batch_max_bytes()
+
+    async def _list(self, stream, msg):
+        from shared.mail_raw import require_attachment_list
+
+        msg_id = msg["id"]
+        async with self.sem:
+            try:
+                attachments = await stream.list_message_attachments(self.resource.external_id, msg_id)
+            except httpx.DecodingError:
+                # A corrupt gzip response is often transient. Retry the list once.
+                attachments = await stream.list_message_attachments(self.resource.external_id, msg_id)
+        require_attachment_list(msg, attachments, EnumerationFailed)
+        if not isinstance(attachments, list) or any(not isinstance(a, dict) or not a.get("id") for a in attachments):
+            raise EnumerationFailed("invalid attachment list")
+        return attachments
+
+    async def _store_file(self, stream, msg_id, att):
+        from shared.mail_raw import listed_attachment_bytes
+
+        data = await listed_attachment_bytes(att, msg_id, self.read_small, self.small_max)
+        if data is None:
+            async with self.sem:
+                data = await stream.get_message_attachment_content(self.resource.external_id, msg_id, att["id"])
+        if data is None:
+            raise EnumerationFailed("attachment content unavailable")
+        # Keep the existing short, deterministic object key for replay after a pause.
+        key = hashlib.sha1(f"{msg_id}_{att['id']}".encode()).hexdigest()
+        path = azure_storage_manager.build_blob_path(
+            str(self.tenant_id), str(self.resource.id), str(self.snapshot.id), f"att_{key}")
+        stored = await upload_blob_with_retry(self.container, path, data, self.shard, max_retries=3)
+        if not isinstance(stored, dict) or not stored.get("success"):
+            raise EnumerationFailed("attachment storage failed")
+        return path, hashlib.sha256(data).hexdigest(), len(data)
+
+    async def _row(self, stream, msg, att):
+        from shared.mail_raw import mail_attachment_fields
+
+        kind, name, content_type, flags, _ = mail_attachment_fields(att)
+        path, digest, size = None, None, att.get("size") or 0
+        if kind.endswith("fileAttachment"):
+            path, digest, size = await self._store_file(stream, msg["id"], att)
+        return {
+            "snapshot_id": self.snapshot.id,
+            "tenant_id": self.tenant_id,
+            "external_id": f"{msg['id']}::{att['id']}",
+            "item_type": "EMAIL_ATTACHMENT",
+            "name": name,
+            "folder_path": msg.get("parentFolderName"),
+            "content_hash": digest,
+            "content_size": size,
+            "blob_path": path,
+            "content_checksum": digest,
+            # _bulk_upsert_snapshot_items maps the ORM attribute, not the database column.
+            "extra_data": {
+                "parent_item_id": msg["id"],
+                "attachment_kind": kind,
+                "content_type": content_type,
+                "is_inline": att.get("isInline", False),
+                "content_id": att.get("contentId") or att.get("contentID"),
+                "source_url": att.get("sourceUrl"),
+                **flags,
+            },
+        }
+
+    async def save(self, stream, msg):
+        if not msg.get("id"):
+            raise EnumerationFailed("attachment parent has no ID")
+        try:
+            attachments = await self._list(stream, msg)
+        except httpx.DecodingError:
+            if self.held_out is None:
+                raise
+            self.held_out.add(str(msg["id"]))
+            return [], 0
+        if not attachments:
+            # A deleted parent can legitimately have no attachments. Do not loop on it.
+            self.skipped[str(msg["id"])] = "attachment_list_empty"
+            return [], 0
+        # Resume treats an existing child as evidence of a finished parent. If any sibling
+        # fails, its exception reaches the owner and no partial set of rows becomes visible.
+        rows = [await self._row(stream, msg, att) for att in attachments]
+        async with async_session_factory() as session:
+            await _bulk_upsert_snapshot_items(session, rows)
+        return rows, sum(row["content_size"] for row in rows if row["blob_path"] is not None)
+
+
+def _settle_mail_attachment_results(messages, results, failed_out):
     """Propagate turn pauses. Every other failure reaches a folder owner or fails the batch."""
+    failures = set()
     count = total_bytes = 0
-    for message, result in zip(messages, results):
+    for message, result in zip(messages, results, strict=True):
         if isinstance(result, BaseException):
-            if not isinstance(result, Exception):
-                raise result
-            failures.add(str(message["id"]))
+            # Mail shares the same cancellation, lease and provider controls as chat.
+            _raise_chat_control_signal(result)
+            failures.add(str(message.get("id") or "unknown"))
             continue
         items, added = result
         count += len(items)
@@ -31481,161 +31584,21 @@ class BackupWorker:
 
         Bounded concurrency keeps us under Graph throttling — each message
         round-trip + N attachment downloads can add up fast on big inboxes."""
-        # Every request here hits this one mailbox: Exchange runs at most 4 per (app, mailbox).
-        sem = asyncio.Semaphore(mailbox_batch_concurrency(
-            os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4))
-        failures: Set[str] = set()
-        # GraphClient paces requests per instance, so one mailbox on one client is one stream
-        # (test VM 2026-12-05: 0.35 requests in flight against Exchange's 4). Spread the messages
-        # over a few clients on the same app, each with its own pacing: the per-mailbox cap above
-        # and the fleet-wide admission still bound the total.
+        writer = _MailboxAttachmentWriter(graph_client, resource, snapshot, tenant, container, shard, held_out)
+        # Independently paced streams share a mailbox limit. A bounded window interleaves
+        # listings, downloads and per-parent commits even when thousands of parents are queued.
         streams = [graph_client] + [_fresh_graph_stream(graph_client)
                                     for _ in range(mailbox_attachment_streams() - 1)]
-        read_small = small_attachment_reader(graph_client, resource.external_id, mailbox_batch_concurrency(
-            os.getenv("MAIL_BATCH_PER_MAILBOX") or os.getenv("MAIL_ATTACHMENT_PROBE_BATCH_PER_MAILBOX"), default=4), sem)
-        small_max = mail_attachment_batch_max_bytes()
-        # Messages Graph lists no attachment for (a 404 for one deleted since it was listed reads as an
-        # empty list): no row, so without a mark every resumed turn queued them again.
-        skipped: Dict[str, str] = {}
-
-        async def process_one_message(msg: Dict[str, Any], graph_client=graph_client) -> Tuple[List[dict], int]:
-            msg_id = msg.get("id")
-            if not msg_id:
-                return [], 0
-            async with sem:
-                try:
-                    try:
-                        attachments = await graph_client.list_message_attachments(
-                            resource.external_id, msg_id,
-                        )
-                    except httpx.DecodingError:
-                        # Microsoft sometimes sends a corrupt gzip body: ask once more.
-                        attachments = await graph_client.list_message_attachments(
-                            resource.external_id, msg_id,
-                        )
-                except httpx.DecodingError as e:
-                    # Twice corrupt: not a failed backup. Say why; the folder's cursor holds so
-                    # the next run reads this message's attachments again.
-                    print(f"[{self.worker_id}]   [ATTACHMENT LIST] msg {msg_id}: Microsoft returned a corrupt "
-                          f"compressed response twice ({e}); attachments re-read next run")
-                    if held_out is not None:
-                        held_out.add(str(msg_id))
-                    else:
-                        failures.add(str(msg_id))
-                    return [], 0
-                except Exception as e:
-                    print(f"[{self.worker_id}]   [ATTACHMENT LIST FAIL] msg {msg_id}: {type(e).__name__}: {e}")
-                    failures.add(str(msg_id))
-                    return [], 0
-
-            local_items: List[dict] = []
-            local_bytes = 0
-            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, require_attachment_list
-            require_attachment_list(msg, attachments, EnumerationFailed)
-            if not attachments:
-                skipped[str(msg_id)] = "attachment_list_empty"
-            for att in attachments:
-                att_id = att.get("id")
-                if not att_id:
-                    continue
-                att_kind, att_name, content_type, flags, _ = mail_attachment_fields(att)
-                att_size = att.get("size") or 0
-                content_bytes: Optional[bytes] = None
-                blob_path: Optional[str] = None
-                content_hash: Optional[str] = None
-
-                if att_kind.endswith("fileAttachment"):
-                    content_bytes = await listed_attachment_bytes(att, msg_id, read_small, small_max)
-                    if content_bytes is None:
-                        try:
-                            async with sem:
-                                content_bytes = await graph_client.get_message_attachment_content(
-                                    resource.external_id, msg_id, att_id,
-                                )
-                        except Exception as e:
-                            print(f"[{self.worker_id}]   [ATTACHMENT FAIL] {att_name} on msg {msg_id}: {type(e).__name__}: {e}")
-                            failures.add(str(msg_id))
-                            continue
-
-                    if content_bytes is None:
-                        failures.add(str(msg_id))
-                        continue
-                    content_hash = hashlib.sha256(content_bytes).hexdigest()
-                    # Same length-mitigation as the USER_MAIL path —
-                    # raw msg_id + att_id concatenation overflows the
-                    # 255-byte filename limit on SeaweedFS / ext4.
-                    _att_key = hashlib.sha1(
-                        f"{msg_id}_{att_id}".encode()
-                    ).hexdigest()
-                    blob_path = azure_storage_manager.build_blob_path(
-                        str(tenant.id), str(resource.id), str(snapshot.id),
-                        f"att_{_att_key}",
-                    )
-                    upload_result = await upload_blob_with_retry(
-                        container, blob_path, content_bytes, shard, max_retries=3,
-                    )
-                    if not (isinstance(upload_result, dict) and upload_result.get("success")):
-                        failures.add(str(msg_id))
-                        continue
-                    local_bytes += len(content_bytes)
-                # referenceAttachment: metadata only (a link, no content).
-
-                local_items.append({
-                    "snapshot_id": snapshot.id,
-                    "tenant_id": tenant.id,
-                    "external_id": f"{msg_id}::{att_id}",
-                    "item_type": "EMAIL_ATTACHMENT",
-                    "name": att_name,
-                    "folder_path": msg.get("parentFolderName"),
-                    "content_hash": content_hash,
-                    "content_size": len(content_bytes) if content_bytes else att_size,
-                    "blob_path": blob_path,
-                    "content_checksum": content_hash,
-                    # Key on the MAPPED ATTRIBUTE name. SnapshotItem maps
-                    # extra_data -> Column("metadata") (shared/models.py:612).
-                    # These rows now go to _bulk_upsert_snapshot_items, which
-                    # compiles the ORM ENTITY, so "metadata" would resolve to
-                    # Base.metadata and raise AttributeError("'MetaData'
-                    # object has no attribute '_bulk_update_tuples'") — the
-                    # raw DB column name is correct ONLY for the two
-                    # _pg_insert(SnapshotItem.__table__) call sites.
-                    "extra_data": {
-                        "parent_item_id": msg_id,
-                        "attachment_kind": att_kind,
-                        "content_type": content_type,
-                        "is_inline": att.get("isInline", False),
-                        "content_id": att.get("contentId") or att.get("contentID"),
-                        "source_url": att.get("sourceUrl"),  # referenceAttachment
-                        **flags,
-                    },
-                })
-            return local_items, local_bytes
-
-        async def process_and_save(msg: Dict[str, Any], stream) -> Tuple[List[dict], int]:
-            # Each message's rows land as soon as it finishes: a turn paused or killed mid-phase
-            # keeps them, and its resumed turn skips those messages (_persist_tier1_mail_items).
-            # Before, one upsert at the end lost every attachment of the phase on any pause.
-            # ponytail: one small transaction per message; buffer into chunks if that ever shows up.
-            rows, nbytes = await process_one_message(msg, stream)
-            if rows:
-                async with async_session_factory() as session:
-                    await _bulk_upsert_snapshot_items(session, rows)
-            return rows, nbytes
-
-        # A bounded window, not one task per message: with thousands started at once the $batch sender
-        # queued for a mailbox slot behind every listing, so nothing was saved until all were listed
-        # (tmv-a 2026-12-10: 5,644 messages, 0 attachments stored for 15+ min). A window keeps
-        # listings and content reads interleaved and saves each message as it finishes.
         window = mailbox_batch_concurrency(os.getenv("MAIL_ATTACHMENT_WINDOW"), default=32)
         results = await gather_bounded(
-            [(lambda m=m, st=streams[i % len(streams)]: process_and_save(m, st))
+            [(lambda m=m, st=streams[i % len(streams)]: writer.save(st, m))
              for i, m in enumerate(messages_with_attachments)],
             window,
         )
-        if skipped:   # before a pause too: the resumed turn must not list them again
+        if writer.skipped:
             await _mark_mail_attachments_skipped(
-                snapshot.id, getattr(resource, "display_name", None) or resource.external_id, skipped)
-        return _settle_mail_attachment_results(messages_with_attachments, results, failures, failed_out)
+                snapshot.id, getattr(resource, "display_name", None) or resource.external_id, writer.skipped)
+        return _settle_mail_attachment_results(messages_with_attachments, results, failed_out)
 
     async def backup_onedrive(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                               tenant: Tenant, message: Dict) -> Dict:

@@ -459,7 +459,7 @@ def test_a_message_whose_attachment_list_is_empty_is_skipped_not_requeued(monkey
 
 # ── F-M4: Tier-1 attached e-mails / events are stored, not metadata only ──
 
-def _tier1_attachments(monkeypatch, value, *, capture_failures=True, message=None):
+def _tier1_attachments(monkeypatch, value, *, capture_failures=True, message=None, ids=("fwd",)):
     rows, uploads = [], {}
 
     async def upsert(session, batch):
@@ -480,7 +480,8 @@ def _tier1_attachments(monkeypatch, value, *, capture_failures=True, message=Non
     monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "1")
 
     async def listing(mailbox, msg_id):
-        return [{"id": "fwd", "name": "Fwd: hello", "@odata.type": "#microsoft.graph.itemAttachment", "size": 900}]
+        return [{"id": aid, "name": "Fwd: hello", "@odata.type": "#microsoft.graph.itemAttachment", "size": 900}
+                for aid in ids]
 
     async def batch(requests):
         return {}
@@ -538,3 +539,27 @@ def test_omitted_known_attachment_reaches_the_caller(monkeypatch):
     assert failed == {"m1"}
     with pytest.raises(_bw.EnumerationFailed):
         _tier1_attachments(monkeypatch, value, capture_failures=False, message=msg)
+
+
+def test_partial_siblings_cannot_mark_a_parent_complete_on_resume(monkeypatch):
+    async def value(mailbox, msg_id, att_id):
+        if att_id == "missing":
+            raise RuntimeError("unavailable")
+        return b"Subject: first sibling\r\n\r\nmessage"
+
+    _, rows, _, failed = _tier1_attachments(monkeypatch, value, ids=("first", "missing"))
+    assert failed == {"m1"}
+    assert rows == []
+
+
+def test_provider_pause_is_not_converted_to_an_attachment_failure():
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import ProviderBudgetExhausted
+
+    for reason in (ProviderDeferred(None, 2, stage="provider_batch_throttle"),
+                   ProviderBudgetExhausted("time budget")):
+        failed = set()
+        with pytest.raises(type(reason)) as caught:
+            _bw._settle_mail_attachment_results([{"id": "m"}], [reason], failed)
+        assert caught.value is reason
+        assert not failed

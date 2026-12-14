@@ -100,3 +100,9 @@ sequenceDiagram
 ```
 
 The parallel mailbox path used to log an attachment failure and proceed to the cursor write. It now raises before the write if it has no folder-level failure collector. A caller with a collector receives the failed parent IDs. A terminal error and a worker pause remain distinct. Two regression tests reproduced false success on the old code. The revised worker passed 585 focused tests and 74 isolated PostgreSQL tests.
+
+### Parent-level commits and retry handling
+
+The shared mailbox resume query treats an existing child as evidence that its parent has finished. A targeted failure on the second attachment reproduced the risk of committing the first alone. The attachment writer now prepares every sibling before publishing that parent's catalog rows together. A failed parent leaves no partial set of catalog rows, and storage retries use deterministic object names. Objects uploaded before a failure may exist without published rows. The caller retains the old cursor.
+
+The worker distinguishes short Graph throttles, exhausted provider budgets and content failures. A direct component test without the worker's normal provider wait context initially hit a batch throttle. With the production wait context, the same live reads returned all 62 and 60 attachments. The component test used an in-memory destination to compare lengths and hashes with the existing browser backups. The earlier browser runs exercised actual SeaweedFS writes. Separate tests cover deferrals, a missing sibling, failed uploads, historical resume and a valid zero-length file.
