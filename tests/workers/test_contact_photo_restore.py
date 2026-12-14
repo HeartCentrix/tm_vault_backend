@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import importlib.util
 import os
 import pathlib
@@ -37,7 +38,7 @@ except Exception as exc:  # pragma: no cover
 
 PHOTO = bytes(range(256)) * 3  # 768 bytes -> base64 well past one 75-char line
 META = {"blob_path": "t/r/s/ts/contact_photo_ab", "container": "backup-mailbox-t1",
-        "sha256": "ab", "size": len(PHOTO), "contentType": "image/jpeg"}
+        "sha256": hashlib.sha256(PHOTO).hexdigest(), "size": len(PHOTO), "contentType": "image/jpeg"}
 
 
 # ── VCF ────────────────────────────────────────────────────────────────
@@ -158,3 +159,21 @@ def test_nested_contact_folder_zips_as_nested_dirs():
     assert _rw._contact_zip_dir("TMV-Vendors/TMV-Key-Accounts") == "TMV-Vendors/TMV-Key-Accounts"
     assert _rw._contact_zip_dir("A:b/ /c?") == "A_b/c_"
     assert _rw._contact_zip_dir("") == "Contacts"
+
+
+@pytest.mark.parametrize("fault", ["short", "empty", "same_size", "missing", "path", "size"])
+def test_export_cannot_silently_discard_a_stored_photo(monkeypatch, fault):
+    class Shard:
+        async def download_blob(self, container, path):
+            if fault == "missing":
+                raise FileNotFoundError("missing test object")
+            return {"short": PHOTO[:-1], "empty": b"", "same_size": b"x"*len(PHOTO)}.get(fault, PHOTO)
+    monkeypatch.setattr("shared.azure_storage.azure_storage_manager.get_shard_for_item",
+                        lambda item: Shard())
+    meta = dict(META)
+    if fault == "path":
+        meta.pop("blob_path")
+    elif fault == "size":
+        meta.update(size=len(PHOTO)+1)
+    with pytest.raises((ValueError, FileNotFoundError, OSError)):
+        asyncio.run(contact_restore.load_contact_photo(SimpleNamespace(extra_data={"photo":meta})))

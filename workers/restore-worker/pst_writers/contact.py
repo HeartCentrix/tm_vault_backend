@@ -42,10 +42,10 @@ class ContactPstWriter(PstWriterBase):
                 getattr(item, "external_id", "?"),
             )
             return None
-        if isinstance(extra.get("photo"), dict):
+        if extra.get("photo") is not None:
             import contact_restore  # restore-worker module; lazy (httpx import chain)
             photo = await contact_restore.load_contact_photo(item)
-            if photo:  # unreadable blob: the contact still exports, without photo
+            if photo:
                 raw = {**raw, "_photo": {"contentBytes": base64.b64encode(photo[0]).decode("ascii"),
                                          "contentType": photo[1]}}
         return raw

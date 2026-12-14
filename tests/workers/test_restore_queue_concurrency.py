@@ -43,7 +43,7 @@ class FakeMessage:
         self.outcome = None
 
     @asynccontextmanager
-    async def process(self):
+    async def process(self, **_):
         try:
             yield
         except Exception:

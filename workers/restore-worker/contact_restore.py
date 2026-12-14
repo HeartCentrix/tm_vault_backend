@@ -97,24 +97,24 @@ class _RunStats:
 
 
 async def load_contact_photo(item) -> Optional[Tuple[bytes, str]]:
-    """``(bytes, contentType)`` of the photo backup stored for this contact
-    (``extra_data["photo"]``), or None when it has none / the blob is gone
-    or unreadable."""
+    """Return None for a contact without a photo. A recorded photo must be readable and intact."""
+    import hashlib
+    from shared.azure_storage import azure_storage_manager, with_item_resource
+
     meta = getattr(item, "extra_data", None) or {}
-    photo = meta.get("photo") if isinstance(meta, dict) else None
-    if not isinstance(photo, dict) or not photo.get("blob_path"):
+    if not isinstance(meta, dict) or meta.get("photo") is None:
         return None
-    from shared.azure_storage import azure_storage_manager
-    from mail_fetch import _download_first_hit
-    try:
-        data, _ = await _download_first_hit(
-            azure_storage_manager.get_shard_for_item(item),
-            [photo.get("container")], photo["blob_path"],
-        )
-    except Exception as e:  # a photo never fails the export / restore it rides on
-        print(f"[CONTACT-PHOTO] {photo['blob_path']}: {type(e).__name__}: {e}")
-        return None
-    return (data, photo.get("contentType") or "image/jpeg") if data else None
+    photo = meta["photo"]
+    if not isinstance(photo, dict) or not photo.get("blob_path") or not photo.get("container"):
+        raise ValueError("contact photo location missing")
+    shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
+    data = await shard.download_blob(photo["container"], photo["blob_path"])
+    if data is None:
+        raise FileNotFoundError("contact photo not found")
+    if (not data or type(photo.get("size")) is not int or len(data) != photo["size"]
+            or hashlib.sha256(data).hexdigest() != photo.get("sha256")):
+        raise ValueError("contact photo integrity check failed")
+    return data, photo.get("contentType") or "image/jpeg"
 
 
 async def restore_contact_photo(graph, user_id: str, contact_id: Optional[str],
@@ -123,7 +123,7 @@ async def restore_contact_photo(graph, user_id: str, contact_id: Optional[str],
     restore, True = restored, False = failed (logged; never raises — a
     missing photo must not fail the contact)."""
     meta = getattr(item, "extra_data", None) or {}
-    if not isinstance(meta, dict) or not isinstance(meta.get("photo"), dict):
+    if not isinstance(meta, dict) or meta.get("photo") is None:
         return None
     try:
         if not contact_id:

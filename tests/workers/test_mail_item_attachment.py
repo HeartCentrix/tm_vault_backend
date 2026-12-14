@@ -97,6 +97,9 @@ def _patch_common(monkeypatch, download_bytes):
     fake_az.azure_storage_manager = types.SimpleNamespace(
         get_shard_for_item=lambda att: _FakeShard()
     )
+    async def _as_is(item):   # shard routing's resource lookup: the fake shard ignores it
+        return item
+    fake_az.with_item_resource = _as_is
     monkeypatch.setitem(sys.modules, "shared.azure_storage", fake_az)
 
 

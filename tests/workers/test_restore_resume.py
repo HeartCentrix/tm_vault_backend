@@ -231,6 +231,46 @@ def test_a_job_already_running_at_intake_is_a_resumed_run(monkeypatch, status, r
     assert seen == [resumed]
 
 
+@pytest.mark.parametrize("status", ["COMPLETED", "PARTIAL", "FAILED", "CANCELLED", "CANCELLING"])
+def test_a_redelivered_message_for_a_finished_job_is_left_alone(monkeypatch, status):
+    """Worker died after saving COMPLETED but before the ack: RabbitMQ redelivers. Re-running it as a
+    fresh (non-resumed) job would create every item a second time in the user's mailbox/drive."""
+    main = _worker_module()
+    job = SimpleNamespace(status=main.JobStatus[status], progress_pct=100, created_at=None)
+
+    class Session:
+        async def get(self, model, key):
+            return job
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    class Factory:
+        async def __aenter__(self):
+            return Session()
+
+        async def __aexit__(self, *a):
+            return False
+    monkeypatch.setattr(main, "async_session_factory", Factory)
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id, worker.semaphore = "test", asyncio.Semaphore(1)
+    calls = []
+
+    async def record(*a, **k):
+        calls.append(a)
+
+    async def items(*a, **k):
+        calls.append("fetch")
+        return [SimpleNamespace(item_type="USER_CONTACT")]
+    worker.update_job_status = worker.log_audit_event = worker.restore_in_place = record
+    worker.fetch_snapshot_items = items
+    asyncio.run(worker.process_restore_message({"jobId": str(uuid.uuid4()), "restoreType": "IN_PLACE"}))
+    assert calls == [] and job.status == main.JobStatus[status]
+
+
 def test_list_restore_keys_reads_the_marker_from_every_item():
     graph = GraphClient.__new__(GraphClient)
     calls = []

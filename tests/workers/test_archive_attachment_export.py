@@ -69,6 +69,9 @@ def _env(monkeypatch):
         get_shard_for_item=lambda att: _Shard(),
         get_container_name=lambda t, w: f"backup-{w}-{t}",
     )
+    async def _as_is(item):   # shard routing's resource lookup: the fake shard ignores it
+        return item
+    fake_az.with_item_resource = _as_is
     monkeypatch.setitem(sys.modules, "shared.azure_storage", fake_az)
 
 

@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from shared.azure_storage import azure_storage_manager
-from shared.mail_raw import MailRawUnavailable, email_blob_reader, load_mail_raw
+from shared.azure_storage import azure_storage_manager, with_item_resource
+from shared.mail_raw import MailRawUnavailable, email_blob_reader, load_mail_raw, raw_in_blob
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
@@ -323,6 +323,8 @@ class MailRestoreEngine:
         ItemOutcome and never propagate.
         """
         try:
+            if raw_in_blob(msg_item):
+                await with_item_resource(msg_item)
             raw = await load_mail_raw(msg_item, email_blob_reader(
                 lambda: azure_storage_manager.get_shard_for_item(msg_item),
                 getattr(msg_item, "tenant_id", None) or self.target.tenant_id))
@@ -747,7 +749,7 @@ class MailRestoreEngine:
         if not getattr(att, "blob_path", None):
             return None
         tenant_id = str(self.target.tenant_id)
-        shard = azure_storage_manager.get_shard_for_item(att)   # the row's backend, as export reads it
+        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(att))   # the row's backend, as export reads it
         for workload in ("email", "mailbox", "group-mailbox"):
             container = azure_storage_manager.get_container_name(tenant_id, workload)
             try:

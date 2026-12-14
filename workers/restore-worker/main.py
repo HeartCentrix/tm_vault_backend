@@ -21,7 +21,7 @@ from collections import Counter
 from typing import Dict, List, Any, Optional, Tuple, NamedTuple
 from pathlib import Path
 from time import monotonic
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import aio_pika
 from aio_pika import Message, IncomingMessage
 import httpx
@@ -48,7 +48,7 @@ from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, fai
                                    job_resumed, report_progress, restore_day, restore_key, resumed_since, with_restore_key)
 from shared.power_bi_client import PowerBIClient
 from shared.power_platform_client import PowerPlatformClient
-from shared.azure_storage import azure_storage_manager
+from shared.azure_storage import azure_storage_manager, with_item_resource
 from mail_restore import MailRestoreEngine, MODE_OVERWRITE, MODE_SEPARATE
 from entra_restore import EntraRestoreEngine
 from contact_restore import (
@@ -1311,6 +1311,16 @@ def _is_file_tombstone(item) -> bool:
     return bool(getattr(item, "is_deleted", False)) and getattr(item, "item_type", None) in _FILE_TOMBSTONE_TYPES
 
 
+class TerminalStatePersistFailed(Exception):
+    """A restore whose terminal status (either outcome) could not be written. consume_queue
+    acks every other outcome; this one is redelivered (resume path) so the
+    job cannot sit RUNNING forever -- nothing else reaps RESTORE jobs."""
+
+
+# Pause before the requeue so a DB outage is not a hot redelivery loop.
+_PERSIST_FAILED_REQUEUE_DELAY_S = 30
+
+
 class RestoreWorker:
     """Main restore worker that processes restore jobs from RabbitMQ queues"""
 
@@ -1424,18 +1434,22 @@ class RestoreWorker:
 
         # Each delivery runs in its own task so a small restore/download is
         # not stuck behind a long one; the semaphore (== prefetch) means we
-        # only take a message we can start. Errors are logged and the message
-        # is still acked, as before.
+        # only take a message we can start. A lost terminal write needs redelivery.
         handler_sem = asyncio.Semaphore(max(1, prefetch_count))
         in_flight: "set[asyncio.Task]" = set()
 
         async def _handle_one(message) -> None:
             try:
-                async with message.process():
+                async with message.process(ignore_processed=True, requeue=True):
                     try:
                         body = json.loads(message.body.decode())
                         with graph_priority(queue_priority):
                             await self.process_restore_message(body)
+                    except TerminalStatePersistFailed as e:
+                        print(f"[{self.worker_id}] {e}; requeueing in "
+                              f"{_PERSIST_FAILED_REQUEUE_DELAY_S}s", flush=True)
+                        await asyncio.sleep(_PERSIST_FAILED_REQUEUE_DELAY_S)
+                        await message.nack(requeue=True)
                     except Exception as e:
                         print(f"[{self.worker_id}] Error processing restore message: {e}", flush=True)
                         import traceback
@@ -1487,9 +1501,13 @@ class RestoreWorker:
                             if hasattr(_existing.status, "name")
                             else str(_existing.status)
                         )
-                        if _status_name in {"CANCELLED", "CANCELLING"}:
+                        # Finished jobs too: a worker that saved COMPLETED/PARTIAL/FAILED and died
+                        # before the ack gets the message redelivered; running it again as a fresh
+                        # (not resumed) job would create every item a second time.
+                        if _status_name in {"CANCELLED", "CANCELLING", "COMPLETED", "PARTIAL", "FAILED"}:
                             print(
-                                f"[{self.worker_id}] Skipping CANCELLED restore job {job_id}",
+                                f"[{self.worker_id}] Skipping {_status_name} restore job {job_id} "
+                                f"(redelivered after it finished)",
                                 flush=True,
                             )
                             return
@@ -1632,11 +1650,20 @@ class RestoreWorker:
                     outcome = decision.audit_outcome
                     action = decision.audit_action
 
-                    await self.update_job_status(
-                        session, job_id, terminal_status, result,
-                        error_message=decision.error_message,
-                    )
-                    await session.commit()
+                    try:
+                        await self.update_job_status(
+                            session, job_id, terminal_status, result,
+                            error_message=decision.error_message,
+                        )
+                        await session.commit()
+                    except Exception as persist_exc:
+                        # The work is done: recording it FAILED would be false. Redeliver
+                        # (resume path skips what this run created) to land the real outcome.
+                        with suppress(Exception):
+                            await session.rollback()
+                        raise TerminalStatePersistFailed(
+                            f"restore job {job_id} finished {terminal_status.value} but its status "
+                            f"was not saved: {persist_exc}") from persist_exc
 
                     await self.log_audit_event(
                         job_id, message, result, action=action, outcome=outcome,
@@ -1652,10 +1679,13 @@ class RestoreWorker:
                 except CatalogueExportCancelled:
                     await session.rollback()
                     return
+                except TerminalStatePersistFailed:
+                    raise
                 except Exception as e:
                     from shared.chat_catalogue import ChatCatalogueIntegrityError
-                    await session.rollback()
+                    persist_failed = False
                     try:
+                        await session.rollback()
                         fenced = catalogue_operation or isinstance(e, ChatCatalogueIntegrityError)
                         if fenced:
                             persisted = await self.handle_restore_failure(session, job_id, e, catalogue_fenced=True)
@@ -1670,6 +1700,7 @@ class RestoreWorker:
                         # RUNNING/progress=5 forever.
                         await session.commit()
                     except Exception as persist_exc:
+                        persist_failed = True
                         print(
                             f"[{self.worker_id}] could not persist FAILED "
                             f"status for job {job_id}: {persist_exc}",
@@ -1682,6 +1713,9 @@ class RestoreWorker:
                         action="RESTORE_FAILED", outcome="FAILURE",
                     )
                     print(f"[{self.worker_id}] Restore job {job_id} failed: {e}")
+                    if persist_failed:
+                        raise TerminalStatePersistFailed(
+                            f"restore job {job_id} failed but its FAILED status was not saved") from e
                     raise
 
     async def fetch_snapshot_items(
@@ -4307,6 +4341,8 @@ class RestoreWorker:
         from mail_restore import MailRestoreEngine
 
         # Raises MailRawUnavailable for a body-in-blob row whose blob is gone: never POST an empty body.
+        if raw_in_blob(item):
+            await with_item_resource(item, factory=async_session_factory)
         _body_tenant = str(getattr(item, "tenant_id", None) or getattr(resource, "tenant_id", None))
         raw_data = await load_mail_raw(item, email_blob_reader(
             lambda: azure_storage_manager.get_shard_for_item(item), _body_tenant))
@@ -4350,7 +4386,7 @@ class RestoreWorker:
                 continue
             try:
                 tenant_id = str(resource.tenant_id)
-                shard = azure_storage_manager.get_shard_for_item(att)   # the row's backend, as export reads it
+                shard = azure_storage_manager.get_shard_for_item(await with_item_resource(att))   # the row's backend, as export reads it
                 container = azure_storage_manager.get_container_name(tenant_id, "email")
                 blob_client = shard.get_blob_client(container, att.blob_path)
                 stream = await blob_client.download_blob()
@@ -4543,7 +4579,7 @@ class RestoreWorker:
         if not blob_path:
             return None
         tenant_id = str(item.tenant_id)
-        shard = azure_storage_manager.get_shard_for_item(item)
+        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
         for workload in ("files", "sharepoint"):
             container = azure_storage_manager.get_container_name(tenant_id, workload)
             try:
@@ -4578,7 +4614,7 @@ class RestoreWorker:
         if not blob_path:
             return None
         tenant_id = str(item.tenant_id)
-        shard = azure_storage_manager.get_shard_for_item(item)
+        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
         probe = getattr(shard, "head_blob", None) or shard.get_blob_properties
         probe_errors: List[str] = []
         for workload in ("files", "sharepoint"):
@@ -4609,7 +4645,7 @@ class RestoreWorker:
         """Async-iterate a SharePoint item's captured bytes in bounded
         chunks, feeding the streaming uploadSession so a multi-GB file
         never materialises in worker RAM (ITO-10282)."""
-        shard = azure_storage_manager.get_shard_for_item(item)
+        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
         async for chunk in shard.download_blob_stream(
             container, item.blob_path, chunk_size=chunk_size,
         ):
@@ -5587,18 +5623,8 @@ class RestoreWorker:
             return None
         try:
             from shared.azure_storage import azure_storage_manager
-            # SnapshotItem has no resource_id column. Use the original shard even
-            # after a backend switch or a retention merge into a newer snapshot.
-            if isinstance(item, SnapshotItem) and getattr(item, "resource_id", None) is None:
-                resource_id = (item.extra_data or {}).get("source_resource_id")
-                if not resource_id:
-                    async with async_session_factory() as db:
-                        resource_id = await db.scalar(select(Snapshot.resource_id).where(
-                            Snapshot.id == item.snapshot_id, Snapshot.tenant_id == item.tenant_id))
-                if not resource_id:
-                    raise ValueError("source resource for shard routing is missing")
-                item.resource_id = resource_id
-            shard = azure_storage_manager.get_shard_for_item(item)
+            shard = azure_storage_manager.get_shard_for_item(
+                await with_item_resource(item, factory=async_session_factory))
             # Containers the backup worker writes these rows to: FILE_VERSION -> "files";
             # EVENT_ATTACHMENT -> "mailbox" (USER_CALENDAR) or "entra" (ENTRA_USER calendar).
             workloads = ("mailbox", "entra") if item.item_type == "EVENT_ATTACHMENT" else ("files",)
@@ -5696,7 +5722,7 @@ class RestoreWorker:
         try:
             from shared.azure_storage import azure_storage_manager
             container = azure_storage_manager.get_container_name(str(item.tenant_id), "archive")
-            shard = azure_storage_manager.get_shard_for_item(item)
+            shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
             return await shard.download_blob(container, item.blob_path)
         except Exception as e:
             print(f"[{self.worker_id}] [ARCHIVE_DOWNLOAD] failed for {item.blob_path}: {type(e).__name__}: {e}")
@@ -6764,7 +6790,7 @@ class RestoreWorker:
         if raw_in_blob(item):
             # Body-in-blob EMAIL row: the email container only; a miss raises (item counts as failed).
             return await load_mail_raw(item, email_blob_reader(
-                azure_storage_manager.get_shard_for_item(item), item.tenant_id))
+                azure_storage_manager.get_shard_for_item(await with_item_resource(item)), item.tenant_id))
         if metadata.get("raw"):
             return metadata["raw"]
 
@@ -6772,7 +6798,7 @@ class RestoreWorker:
             return {}
 
         container_name = azure_storage_manager.get_container_name(str(item.tenant_id), resource_type)
-        shard = azure_storage_manager.get_shard_for_item(item)
+        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
         payload_bytes = await shard.download_blob(container_name, item.blob_path)
         if payload_bytes is None:
             raise RuntimeError(
@@ -6788,7 +6814,7 @@ class RestoreWorker:
         if not item.blob_path:
             return None
         container_name = azure_storage_manager.get_container_name(str(item.tenant_id), workload)
-        shard = azure_storage_manager.get_shard_for_item(item)
+        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
         return await shard.download_blob(container_name, item.blob_path)
 
     def get_power_platform_client(self, tenant: Tenant) -> PowerPlatformClient:
