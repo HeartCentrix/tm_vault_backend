@@ -14,19 +14,21 @@ delivery, object transfer, or restore to a mailbox.
 
 | Worker run | Source IDs | Stored in this snapshot | Job, snapshot and work | Elapsed |
 | --- | ---: | ---: | --- | ---: |
-| Full | 5 | 5 | Completed | 1.24 s |
-| Unchanged incremental | 5 | 0 | Completed | 0.99 s |
+| Full | 5 | 5 | Completed | 1.15 s |
+| Unchanged incremental | 5 | 0 | Completed | 0.84 s |
+| Incremental after an addition | 6 | 1 | Completed | 1.08 s |
 
-Both runs retained two contact cursors and cleared pending state. The incremental
-depends on the earlier restore point. Elapsed time starts at message intake. These
+All three runs retained two contact cursors and cleared pending state. The five
+baseline IDs and one new ID matched the independent six-ID listing without duplicates.
+The incremental depends on the earlier restore point. Elapsed time starts at message intake. These
 are individual observations.
 
 ```mermaid
 xychart-beta
     title "Contact worker wall time in milliseconds"
-    x-axis ["Full", "Unchanged incremental"]
+    x-axis ["Full", "No changes", "One addition"]
     y-axis "Milliseconds" 0 --> 1400
-    bar [1240, 990]
+    bar [1150, 840, 1080]
 ```
 
 A separate fault harness used the same live reader and a controlled provider callback.
@@ -34,6 +36,15 @@ It interrupted a run after committing the first item, expired the test claim, an
 replayed all five IDs. A query of the stored keys found five unique records, zero
 missing keys, and zero duplicates. This tests restart behavior separately from the
 normal worker measurements.
+
+In a separate worker check we injected the Graph reader's repeated-page exception
+after a healthy full backup. The incremental closed as partial in 3.00 seconds
+with the cursor map unchanged and no pending settlement. The next healthy
+incremental completed in 0.80 seconds. The exception was injected locally.
+The live service did not generate a cursor loop. The [repeatable worker
+test](../tests/integration/test_contact_worker_recovery_postgres.py) substitutes
+a synthetic reader and checks that a new item can still be captured after
+the failure.
 
 ## Database scale check
 
@@ -83,6 +94,7 @@ python -m pytest -q -ra \
   tests/shared/test_graph_page_sink.py \
   tests/integration/test_provider_{durable_progress,turn_watchdog}_postgres.py \
   tests/integration/test_batch_{finalizer_sla,completion_scale}_postgres.py \
+  tests/integration/test_contact_worker_recovery_postgres.py \
   tests/integration/test_job_status_partial_postgres.py \
   tests/integration/test_partition_fanout_families_postgres.py
 ```

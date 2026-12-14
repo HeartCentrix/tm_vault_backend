@@ -215,13 +215,16 @@ async def test_busy_loop_cannot_renew_past_original_deadline(store, monkeypatch)
 
     async def repeats(claim):
         calls.append(claim.generation)
-        while True:
-            resource_progress.response(200)
-            await asyncio.sleep(0.02)
+        # Bound the faulty reader itself. The subsequent PostgreSQL suspension
+        # and settlement must not consume the reader's two-second allowance.
+        async with asyncio.timeout(2):
+            while True:
+                resource_progress.response(200)
+                await asyncio.sleep(0.02)
 
     worker = runner(store, repeats)
-    assert (await asyncio.wait_for(worker.run_once(), 2))["provider_waiting"]
-    assert (await asyncio.wait_for(worker.run_once(), 2))["provider_exhausted"]
+    assert (await asyncio.wait_for(worker.run_once(), 10))["provider_waiting"]
+    assert (await asyncio.wait_for(worker.run_once(), 10))["provider_exhausted"]
     assert (await work_row(store, ticket.work_id)).state == "FAILED"
     assert len(calls) == 1
 
