@@ -579,7 +579,6 @@ async def backup_user_with_discovery(
         ext_tenant_id = tenant_external_id or settings.MICROSOFT_TENANT_ID or settings.AZURE_AD_TENANT_ID or "common"
         graph = GraphClient(client_id, client_secret, ext_tenant_id)
 
-        child_ids: List[str] = []
         async with async_session_factory() as bg_db:
             user = await bg_db.get(Resource, user_id)
             if user is None:
@@ -601,10 +600,14 @@ async def backup_user_with_discovery(
             # Don't fan out backup to INACCESSIBLE children (license-missing
             # workloads). They stay visible in the UI with a "No license"
             # badge but the bulk trigger excludes them.
-            child_ids = [
-                str(c.id) for c in children
-                if c.status != ResourceStatus.INACCESSIBLE
-            ]
+            eligible = [c for c in children if c.status != ResourceStatus.INACCESSIBLE]
+            child_ids = [str(c.id) for c in eligible]
+            # This UI route has no mode selector. Request a full walk for a
+            # fresh user. A batch has one mode, so a newly added workload
+            # must never force the user's existing workloads to start over.
+            first_backup = user.last_backup_at is None and all(
+                c.last_backup_at is None for c in eligible
+            )
 
         # Hand the bulk backup to the job-service. Direct HTTP call so we
         # reuse all of trigger-bulk's validation, audit logging, and queue
@@ -618,7 +621,7 @@ async def backup_user_with_discovery(
                     headers=internal_audit_headers(),  # Check 17: authenticate service-to-service call
                     json={
                         "resourceIds": backup_targets,
-                        "fullBackup": False,
+                        "fullBackup": first_backup,
                         "priority": 1,
                         "batchId": batch_id,
                     },
