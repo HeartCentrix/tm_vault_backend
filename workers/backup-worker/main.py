@@ -774,6 +774,17 @@ _HOSTED_CONTENT_URL_RE = re.compile(
 )
 
 
+def _raise_chat_control_signal(error):
+    """Never turn cancellation, lost ownership or a provider pause into a content gap."""
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import ProviderBudgetExhausted
+    if not isinstance(error, Exception) or isinstance(error, (
+        JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned,
+        SnapshotVanishedError, ProviderDeferred, ProviderBudgetExhausted,
+    )):
+        raise error
+
+
 def _msg_likely_has_hosted_content(m: Dict[str, Any]) -> bool:
     """Strict pre-check for whether a Graph chat message has inline
     hostedContents worth fetching.
@@ -5921,7 +5932,7 @@ class BackupWorker:
         # window, and new messages arriving during a run are handled on the next run.
         # delta_link is captured so callers can persist it per-resource for the
         # next backup run to use as an incremental anchor.
-        self._chat_export_cache: Dict[str, Tuple[float, List[Dict], Optional[str]]] = {}
+        self._chat_export_cache: Dict[Tuple[str, str], Tuple[float, Optional[str], List[Dict], Optional[str]]] = {}
         self._chat_export_cache_ttl = 300.0  # seconds
         # Concurrency controls
         self.backup_semaphore = asyncio.Semaphore(8)  # 8 concurrent file streams per worker NIC
@@ -15054,6 +15065,10 @@ class BackupWorker:
                                         f"{type(_fetch_err).__name__}: "
                                         f"{_fetch_err}"
                                     )
+                                    _raise_chat_control_signal(_fetch_err)
+                                    reason = "chat hosted content listing failed: " + type(_fetch_err).__name__
+                                    if await bw_self._stamp_snapshot_degraded(snapshot.id, reason) is False:
+                                        raise RuntimeError("could not record failed hosted content listing") from _fetch_err
                                     return 0, 0
                             if not hc_values:
                                 return 0, 0
@@ -15075,8 +15090,8 @@ class BackupWorker:
                             *[_one_msg(m) for m in msgs_with_hc], return_exceptions=True,
                         )
                         for r in hc_results:
-                            if isinstance(r, (SnapshotVanishedError, ChatCatalogueWorkLeaseMoved)):
-                                raise r
+                            if isinstance(r, BaseException):
+                                _raise_chat_control_signal(r)
                         for r in hc_results:
                             if isinstance(r, Exception):
                                 await self._stamp_snapshot_degraded(snapshot.id,
@@ -16291,6 +16306,9 @@ class BackupWorker:
                                         f"msg {msg_id} task raised: "
                                         f"{type(_mr).__name__}: {_mr}"
                                     )
+                                    reason = f"inline mail part not captured: {type(_mr).__name__}"
+                                    if await self._stamp_snapshot_degraded(snapshot.id, reason) is False:
+                                        raise RuntimeError("could not record missing inline mail part") from _mr
                                     continue
                                 _mitem, _msize, _mres = _mr
                                 if _mitem is None:
@@ -16874,6 +16892,8 @@ class BackupWorker:
             url_cache[url] = result
             return result
 
+        missing_parts = 0
+
         async def _one_attachment(
             msg_id: str, chat_id: Optional[str], folder_path: Optional[str],
             att: Dict[str, Any],
@@ -17044,9 +17064,10 @@ class BackupWorker:
             return item, bytes_added
 
         async def _one_message(msg: Dict[str, Any]) -> Tuple[List[SnapshotItem], int]:
+            nonlocal missing_parts
             msg_id = msg.get("id")
             if not msg_id:
-                return [], 0
+                raise ValueError("chat message with attachments is missing its id")
             attachments = msg.get("attachments") or []
             if not isinstance(attachments, list) or not attachments:
                 return [], 0
@@ -17067,16 +17088,9 @@ class BackupWorker:
                     item, b = r
                     local_items.append(item)
                     local_bytes += b
-                elif isinstance(r, Exception):
-                    # Per-attachment exception is defensive — individual
-                    # fetch_shared_url_content swallows HTTP errors, but
-                    # upload errors can still bubble. Log and drop the
-                    # item rather than failing the whole message.
-                    print(
-                        f"[{self.worker_id}] [CHAT-ATT] message "
-                        f"{msg_id[:8]} attachment raised "
-                        f"{type(r).__name__}: {r}"
-                    )
+                elif isinstance(r, BaseException):
+                    _raise_chat_control_signal(r)
+                    missing_parts += 1
             return local_items, local_bytes
 
         # ── Pre-warm url_cache from persisted tenant cache ───────
@@ -17240,6 +17254,14 @@ class BackupWorker:
                 items, b = r
                 raw_items.extend(items)
                 total_bytes += b
+            elif isinstance(r, BaseException):
+                _raise_chat_control_signal(r)
+                missing_parts += 1
+        if missing_parts:
+            # One write for this group, even if a whole batch failed at once.
+            reason = f"{missing_parts} chat attachment tasks failed"
+            if await self._stamp_snapshot_degraded(snapshot.id, reason) is False:
+                raise RuntimeError("could not record failed chat attachment tasks")
 
         # Dedup on external_id. The phase's unique constraint is
         # (snapshot_id, external_id, item_type); all items here share
@@ -27888,15 +27910,19 @@ class BackupWorker:
         the 8-month delta window, or malformed) we fall back to a full export.
         """
         now = time.monotonic()
-        cached = self._chat_export_cache.get(user_id)
-        if cached and (now - cached[0]) < self._chat_export_cache_ttl:
-            return cached[1], cached[2]
+        # One cached page set per tenant and participant. Different chats can
+        # have different checkpoints after a failed upload or a first backup.
+        key = (graph_client.tenant_id, user_id)
+        cached = self._chat_export_cache.get(key)
+        if cached and cached[1] == delta_token and (now - cached[0]) < self._chat_export_cache_ttl:
+            return cached[2], cached[3]
 
         try:
             payload = await graph_client.get_all_chat_messages_for_user_delta(
                 user_id, delta_token=delta_token
             )
         except Exception as e:
+            _raise_chat_control_signal(e)
             # Delta tokens expire after 8 months or can be invalidated by
             # Graph; a full reseed is the documented recovery path.
             if delta_token:
@@ -27912,7 +27938,8 @@ class BackupWorker:
         new_delta_link = (
             payload.get("@odata.deltaLink") if isinstance(payload, dict) else None
         )
-        self._chat_export_cache[user_id] = (now, msgs, new_delta_link)
+        if new_delta_link:
+            self._chat_export_cache[key] = (now, delta_token, msgs, new_delta_link)
         return msgs, new_delta_link
 
     async def _backup_single_chat(self, resource: Resource, tenant: Tenant, snapshot: Snapshot,
@@ -27937,7 +27964,8 @@ class BackupWorker:
         # Resolve a participant user to export on behalf of
         user_id = await self._get_chat_participant_user_id(resource, graph_client)
         if not user_id:
-            print(f"[{self.worker_id}]   [CHAT_MSG] {chat_topic} — no resolvable participant user; skipping")
+            if await self._stamp_snapshot_degraded(snapshot.id, "no resolvable chat participant") is False:
+                raise RuntimeError("could not record missing chat participant")
             return 0, 0
 
         # Per-user delta anchor stored on the resource. First run is a full
@@ -27989,22 +28017,25 @@ class BackupWorker:
                     content_checksum=content_hash,
                 ))
                 bytes_added += len(content_bytes)
-            elif not isinstance(result, Exception):
-                print(f"[{self.worker_id}]   [CHAT_MSG] Upload FAILED for {msg_id}: {result.get('error', 'unknown')}")
+            elif isinstance(result, BaseException):
+                _raise_chat_control_signal(result)
 
         if db_items:
             async with async_session_factory() as session:
                 session.add_all(db_items)
                 await session.commit()
 
-        # Persist the per-user deltaLink so the next run can do an incremental
-        # fetch. Only write when Graph returned one — a missing deltaLink means
-        # the sync is incomplete and we must retry a full export next time.
-        if new_delta_link:
-            resource.extra_data = resource.extra_data or {}
-            tokens = dict(resource.extra_data.get("chat_delta_tokens") or {})
+        # A missing write or missing terminal cursor leaves the old checkpoint intact.
+        lost = len(item_metas) - len(db_items)
+        if lost or not new_delta_link:
+            reason = (f"{lost} of {len(item_metas)} chat message uploads failed"
+                      if lost else "chat export returned no terminal delta link")
+            if await self._stamp_snapshot_degraded(snapshot.id, reason) is False:
+                raise RuntimeError("could not record incomplete chat export")
+        else:
+            tokens = dict(existing_tokens)
             tokens[user_id] = new_delta_link
-            resource.extra_data["chat_delta_tokens"] = tokens
+            resource.extra_data = {**(resource.extra_data or {}), "chat_delta_tokens": tokens}
             async with async_session_factory() as session:
                 await session.merge(resource)
                 await session.commit()

@@ -214,3 +214,14 @@ async def test_ordinary_hosted_network_failure_keeps_one_source_retry(pipeline):
     await pipeline.funcs['_hc_drain_finalizer']()
     assert calls == ['message', 'message']
     assert pipeline.observed['writes'][0]['hc_drain_status'] == 'COMPLETE'
+
+
+async def test_phase2_missing_hosted_listing_is_recorded(pipeline):
+    msg = raw_message()
+    msg.pop("hostedContents")
+    msg["body"] = {"contentType": "html", "content": '<img src="/messages/m/hostedContents/h/$value">'}
+    set_phase2_messages(pipeline, [msg])
+    pipeline.env["graph_client"]._get.side_effect = ConnectionError("listing unavailable")
+    await pipeline.funcs["phase2"]()
+    pipeline.bw._stamp_snapshot_degraded.assert_awaited_once()
+    assert "hosted" in pipeline.bw._stamp_snapshot_degraded.await_args.args[1]
