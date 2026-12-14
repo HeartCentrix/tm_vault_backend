@@ -1082,3 +1082,24 @@ async def test_relisted_recoverable_tier_does_not_compact_a_one_message_overlay(
     await t.run(add=[(f"rec{n:03d}", "Recoverable Items/Deletions", n % 2, "recoverable") for n in range(120)])
     await t.run(add=[("one", "Inbox", 1)])
     assert (await t.overlay.shape())[0] is not None
+
+
+async def test_unlinked_expanded_mail_attachment_survives_pause_and_prior_lookup(db):
+    from shared.mail_turn_resume import messages_awaiting_attachments
+    from shared.mail_raw import marker_meta
+    from shared.mail_snapshot_reuse import _gap_messages
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid)
+    hint = {"ids": ["seen"], "minimum": 1}
+    for mid in ("stored", "external", "plain"):
+        raw = dict(id=mid, hasAttachments=False, parentFolderId="f", body={"content": "<p>no links</p>"})
+        if mid != "plain":
+            raw["_tmvAttachmentHint"] = hint
+        meta = marker_meta({"raw":raw}) if mid=="external" else {"raw":raw}
+        await db.item(sid, mid, folder="Inbox",metadata=meta)
+    async with db.factory() as session:
+        pending = await messages_awaiting_attachments(session, sid, ["Inbox"])
+        prior = await _gap_messages(session,sid,folder_ids=["f"])
+    for rows in (pending,prior):
+        assert sorted(r["id"] for r in rows) == ["external","stored"]
+        assert all(r["_tmvAttachmentHint"]==hint and r["hasAttachments"] is False for r in rows)

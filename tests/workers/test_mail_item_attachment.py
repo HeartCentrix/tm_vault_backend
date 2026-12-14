@@ -317,3 +317,29 @@ async def test_eml_legacy_attachment_path_unreadable_fails_the_message(monkeypat
     task.shard = _DeadShard()
     with pytest.raises(mail_fetch.AttachmentUnavailable):
         await task._build_eml_for_item(item)
+
+
+ATTACHED_MIME = (b"From: nia@inner.com\r\nTo: bob@y.com\r\nSubject: MIME-NESTED-7\r\n"
+                 b"Content-Type: text/plain\r\n\r\ninner body\r\n")
+
+
+async def test_eml_attached_email_captured_as_mime_embeds_rfc822(monkeypatch):
+    """The backup now stores an attached e-mail as its MIME, an .eml fileAttachment (F-M4)."""
+    _patch_common(monkeypatch, ATTACHED_MIME)
+    att = _Att("#microsoft.graph.fileAttachment", blob_path="nested/blob", name="Fwd.eml",
+               content_type="message/rfc822")
+    item = _Item([att])
+    _msg, eml_bytes = await _folder_task(item)._build_eml_for_item(item)
+    parsed = email.message_from_bytes(eml_bytes)
+    nested = [p for p in parsed.walk() if p.get_content_type() == "message/rfc822"]
+    assert nested and b"MIME-NESTED-7" in eml_bytes
+
+
+async def test_pst_attached_email_captured_as_mime_is_attached(monkeypatch):
+    from pst_writers.mail import MailPstWriter
+    _patch_common(monkeypatch, ATTACHED_MIME)
+    att = _Att("#microsoft.graph.fileAttachment", blob_path="nested/blob", name="Fwd.eml",
+               content_type="message/rfc822")
+    msg_json = await MailPstWriter()._collect_graph_item(_Item([att]), _FakeShard(), "src-c")
+    [a] = msg_json["attachments"]
+    assert a["contentType"] == "message/rfc822" and base64.b64decode(a["contentBytes"]) == ATTACHED_MIME

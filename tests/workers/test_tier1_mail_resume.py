@@ -121,7 +121,7 @@ def test_each_messages_attachments_are_saved_before_the_phase_ends(monkeypatch):
         if msg_id == "m2":
             await asyncio.sleep(0.05)              # m1 finishes first
             seen_when_m2_listed.extend(saved)
-        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
+        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.referenceAttachment", "size": 1}]
 
     graph = SimpleNamespace(list_message_attachments=list_message_attachments)
     asyncio.run(_bw.BackupWorker._backup_message_attachments(
@@ -248,7 +248,7 @@ def test_a_pause_during_the_attachment_step_ends_the_turn_and_fails_nothing(monk
         if msg_id == "m2":
             await asyncio.sleep(0.01)
             raise ProviderTurnDeferred(SimpleNamespace(next_eligible_at=None, stage="app_pace_wait"))
-        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.itemAttachment", "size": 1}]
+        return [{"id": "a", "name": "a", "@odata.type": "#microsoft.graph.referenceAttachment", "size": 1}]
 
     graph = SimpleNamespace(list_message_attachments=list_message_attachments)
     failed = set()
@@ -445,3 +445,62 @@ def test_a_message_whose_attachment_list_is_empty_is_skipped_not_requeued(monkey
         SimpleNamespace(worker_id="t"), graph, SimpleNamespace(external_id="mbx"), SimpleNamespace(id="s"),
         SimpleNamespace(id="t"), "container", None, [{"id": "gone", "hasAttachments": True}, {"id": "kept"}]))
     assert marked == {"gone": "attachment_list_empty"}
+
+
+# ── F-M4: Tier-1 attached e-mails / events are stored, not metadata only ──
+
+def _tier1_attachments(monkeypatch, value):
+    rows, uploads = [], {}
+
+    async def upsert(session, batch):
+        rows.extend(batch)
+
+    async def upload(container, path, data, shard, max_retries=3):
+        uploads[path] = data
+        return {"success": True}
+
+    @asynccontextmanager
+    async def session_factory():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
+    monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
+    monkeypatch.setattr(_bw, "async_session_factory", session_factory)
+    monkeypatch.setattr(_bw.azure_storage_manager, "build_blob_path", lambda *parts: "/".join(map(str, parts)))
+    monkeypatch.setenv("MAILBOX_ATTACHMENT_STREAMS", "1")
+
+    async def listing(mailbox, msg_id):
+        return [{"id": "fwd", "name": "Fwd: hello", "@odata.type": "#microsoft.graph.itemAttachment", "size": 900}]
+
+    async def batch(requests):
+        return {}
+
+    graph = SimpleNamespace(list_message_attachments=listing, get_message_attachment_content=value, batch=batch)
+    w = SimpleNamespace(worker_id="tier1-test")
+    failed = set()
+    asyncio.run(_bw.BackupWorker._backup_message_attachments(
+        w, graph, SimpleNamespace(external_id="mbx", id="r", display_name="Room"), SimpleNamespace(id="s"),
+        SimpleNamespace(id="t"), "email", None, [{"id": "m1"}], failed_out=failed))
+    return w, rows, uploads, failed
+
+
+def test_tier1_attached_email_is_stored_as_mime(monkeypatch):
+    mime = b"From: a@example.com\r\nSubject: hello\r\n\r\ninner"
+
+    async def value(mailbox, msg_id, att_id):
+        return mime
+
+    _, rows, uploads, failed = _tier1_attachments(monkeypatch, value)
+    assert failed == set() and len(rows) == 1
+    assert rows[0]["blob_path"] and uploads[rows[0]["blob_path"]] == mime
+    assert rows[0]["name"] == "Fwd: hello.eml"
+    assert rows[0]["extra_data"]["content_type"] == "message/rfc822"
+    assert rows[0]["extra_data"]["attachment_kind"] == "#microsoft.graph.fileAttachment"
+
+
+def test_tier1_attached_email_read_failure_fails_the_message(monkeypatch):
+    async def value(mailbox, msg_id, att_id):
+        raise RuntimeError("unavailable")
+
+    _, rows, _, failed = _tier1_attachments(monkeypatch, value)
+    assert failed == {"m1"} and rows == []

@@ -182,3 +182,57 @@ async def test_zero_delay_retry_can_still_recover_bytes(monkeypatch, status):
     async with http:
         assert await g.get_event_attachment_content("u", "e", "a") == b"full-attachment"
     assert waits == [1]
+
+
+_GRAPH_FAILURE = (b'{"error":{"code":"InternalServerError","message":"Stream interrupted",'
+                  b'"innerError":{"date":"2026-12-14","request-id":"bad-stream",'
+                  b'"client-request-id":"check"}}}')
+
+
+@pytest.mark.parametrize("first", [
+    (200, b"first chunk" + _GRAPH_FAILURE),
+    (206, b"short"),
+])
+@pytest.mark.asyncio
+async def test_binary_read_retries_partial_success(monkeypatch, first):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(first[0], content=first[1]) if len(calls) == 1 else httpx.Response(200, content=b"whole")
+
+    async def no_wait(_):
+        pass
+
+    graph, client = _client(monkeypatch, respond)
+    monkeypatch.setattr("shared.graph_client.asyncio.sleep", no_wait)
+    async with client:
+        assert await graph.get_message_attachment_content("u", "m", "a") == b"whole"
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_broken_stream_never_becomes_a_completed_attachment(monkeypatch):
+    attempts = []
+
+    def respond(request):
+        attempts.append(request)
+        return httpx.Response(200, content=b"data" + _GRAPH_FAILURE)
+
+    async def no_wait(_):
+        pass
+
+    graph, client = _client(monkeypatch, respond)
+    monkeypatch.setattr("shared.graph_client.asyncio.sleep", no_wait)
+    async with client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await graph.get_message_attachment_content("u", "m", "a")
+    assert len(attempts) == 5
+
+
+@pytest.mark.asyncio
+async def test_arbitrary_file_can_contain_error_text(monkeypatch):
+    body = b'prefix{"error":{"code":"InternalServerError","message":"example"}}'
+    graph, client = _client(monkeypatch, lambda r: httpx.Response(200, content=body))
+    async with client:
+        assert await graph.get_message_attachment_content("u", "m", "a") == body

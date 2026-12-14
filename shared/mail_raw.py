@@ -24,6 +24,47 @@ MAIL_BODY_WORKLOAD = "email"
 MARKER = "raw_in_blob"
 
 
+def note_expanded_attachments(message):
+    """Keep the ID evidence from a message page when the body is externalized.
+
+    Graph can return an embedded item with hasAttachments=false and no cid.
+    A continuation, a malformed entry or a positive count also needs a list.
+    """
+    entries = message.pop("attachments", None)
+    message.pop("attachments@odata.context", None)
+    more = bool(message.pop("attachments@odata.nextLink", None))
+    count = message.pop("attachments@odata.count", None)
+    if not entries and not more and not count:
+        # Old opaque delta and continuation links may not request expansion.
+        # A missing list needs a lookup. An explicit empty list does not.
+        if not isinstance(entries, list) and message.get("hasAttachments") is False:
+            message.setdefault("_tmvAttachmentHint", {"ids": [], "minimum": 0})
+        return
+    rows = entries if isinstance(entries, list) else []
+    ids = list(dict.fromkeys(
+        a["id"] for a in rows if isinstance(a, dict)
+        and isinstance(a.get("id"), str) and a["id"].strip()
+    ))
+    message["_tmvAttachmentHint"] = {
+        "ids": ids,
+        "minimum": max(1, len(rows) + int(more), count if type(count) is int else 0),
+    }
+
+
+def matches_expanded_attachments(message, attachments):
+    """A re-list must include every identity already seen on the message page."""
+    hint = message.get("_tmvAttachmentHint")
+    if not hint:
+        return True
+    if not isinstance(attachments, list):
+        return False
+    ids = {a["id"] for a in attachments if isinstance(a, dict)
+           and isinstance(a.get("id"), str) and a["id"].strip()}
+    if len(ids) != len(attachments):
+        return False
+    return len(ids) >= hint["minimum"] and ids.issuperset(hint["ids"])
+
+
 def attachment_parent(item, *, selected=None):
     """Resolve an attachment parent across the three catalog formats. Never guess on conflict."""
     meta = (getattr(item, "extra_data", None) or {}).get("parent_item_id")

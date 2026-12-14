@@ -3881,7 +3881,9 @@ def mail_delta_initial_params(select_fields: Optional[str]) -> Dict[str, str]:
     in the ``Prefer: odata.maxpagesize`` header instead — see
     ``mail_delta_request_headers``.
     """
-    params: Dict[str, str] = {}
+    # The service can set hasAttachments=false on an embedded message.
+    # Read IDs only. Binary data is fetched by the attachment worker.
+    params = {"$expand": "attachments($select=id)"}
     if select_fields:
         params["$select"] = select_fields
     return params
@@ -5755,10 +5757,10 @@ def _mail_needs_attachments(raw) -> bool:
     attachment helper too, or recovery renders broken images."""
     if not isinstance(raw, dict):
         return False
-    if raw.get("hasAttachments"):
+    if raw.get("hasAttachments") or raw.get("_tmvAttachmentHint"):
         return True
     body = (raw.get("body") or {}).get("content") or ""
-    return "cid:" in body or "CID:" in body
+    return "cid:" in body.lower()
 
 
 def _mail_attachment_candidates(rows):
@@ -9294,7 +9296,7 @@ class BackupWorker:
                                     full = await graph_client._get(
                                         f"{graph_client.GRAPH_URL}/users/{user_id}"
                                         f"/messages/{mid}",
-                                        params={"$select": mail_select},
+                                        params=mail_delta_initial_params(mail_select),
                                     )
                                     ok = isinstance(full, dict) and full.get("id") and not _is_bare_mail_delta(full)
                                     if not ok:
@@ -9401,6 +9403,7 @@ class BackupWorker:
 
                         async def _accept_mail_page(values, *, skip_seen=False, replace_existing=False):
                             page_raw_msgs: List[Dict[str, Any]] = []
+                            from shared.mail_raw import note_expanded_attachments
                             _page_values = await _rehydrate_bare_mail(values)
                             for m in _page_values:
                                 # Drop deletions before BOTH the tuple and
@@ -9416,6 +9419,7 @@ class BackupWorker:
                                 if skip_seen and mid in _seen_mail_ids:
                                     continue
                                 _seen_mail_ids.add(mid)
+                                note_expanded_attachments(m)
                                 path = (
                                     folder_tree.get(m.get("parentFolderId"))
                                     or (folder_tree.get(fid) if fid else None)
@@ -9508,7 +9512,7 @@ class BackupWorker:
                             def _bucket_params(start, end):
                                 return {
                                     "$top": "999",  # plain /messages, never /delta
-                                    "$select": mail_select,
+                                    **mail_delta_initial_params(mail_select),
                                     "$filter": (
                                         f"receivedDateTime ge {start.strftime('%Y-%m-%dT%H:%M:%SZ')} "
                                         f"and receivedDateTime lt {end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
@@ -15945,6 +15949,9 @@ class BackupWorker:
                             f"required mail attachment listing failed: {type(e).__name__}"
                         ) from None
                 att_lists_cache[msg_id] = attachments
+            from shared.mail_raw import matches_expanded_attachments
+            if not matches_expanded_attachments(msg, attachments):
+                raise EnumerationFailed("mail attachment list omitted a known attachment")
             if only_att_ids is not None:
                 attachments = [a for a in attachments if a.get("id") in only_att_ids]
 
@@ -15977,6 +15984,14 @@ class BackupWorker:
                 permanent = False   # Microsoft refused the bytes for good: later runs do not ask again
                 hit = reuse_map.get((msg_id, att_id))
 
+                # An attached e-mail / event: the listing carries no nested item, so its $value (MIME) is
+                # stored as an .eml file, which every restore / export path attaches (Graph cannot
+                # create an itemAttachment from MIME).
+                item_att = att_kind.endswith("itemAttachment")
+                if item_att:
+                    hit = None  # Prior builds could store an empty JSON object for this ID.
+                    att_kind, content_type = "#microsoft.graph.fileAttachment", "message/rfc822"
+                    att_name = att_name if att_name.lower().endswith(".eml") else f"{att_name}.eml"
                 if hit is not None:
                     pass  # bytes already stored from another mailbox's copy
                 elif att_kind.endswith("fileAttachment"):
@@ -15987,7 +16002,7 @@ class BackupWorker:
                             content_bytes = _b64.b64decode(raw_b64)
                         except Exception:
                             content_bytes = None
-                    if content_bytes is None and declared_size <= small_max:
+                    if content_bytes is None and declared_size <= small_max and not item_att:
                         content_bytes = await read_small(msg_id, att_id, declared_size)
                     if content_bytes is None:
                         try:
@@ -16002,17 +16017,6 @@ class BackupWorker:
                             content_bytes = None
                             permanent = (isinstance(e, httpx.HTTPStatusError) and e.response is not None
                                          and e.response.status_code in (400, 404, 410))
-                elif att_kind.endswith("itemAttachment"):
-                    # Nested Outlook item — serialize to JSON so it's
-                    # downloadable as a .json file and restorable later.
-                    nested = att.get("item") or {}
-                    try:
-                        content_bytes = json.dumps(nested, default=str).encode("utf-8")
-                    except Exception:
-                        content_bytes = None
-                    if not att_name.lower().endswith(".json"):
-                        att_name = f"{att_name}.json"
-                    content_type = content_type or "application/json"
                 elif att_kind.endswith("referenceAttachment"):
                     # Try to resolve the sharing URL into actual bytes.
                     source_url = att.get("sourceUrl")
@@ -16100,6 +16104,7 @@ class BackupWorker:
                             # blob_path stays None for inline rows.
                             "inline_b64": inline_b64,
                             **({"permanent": True} if permanent and not resolved else {}),
+                            **({"item_attachment": True} if item_att else {}),
                         },
                     ),
                     bytes_added,
@@ -26575,8 +26580,10 @@ class BackupWorker:
                         persist_ok = not folder_msgs
 
                         if folder_msgs:
+                            from shared.mail_raw import note_expanded_attachments
                             for _m in folder_msgs:
-                                if _m.get("hasAttachments"):
+                                note_expanded_attachments(_m)
+                                if _mail_needs_attachments(_m):
                                     att_msgs_global.append(_m)
                             try:
                                 n, b = await _stream_persist(folder_msgs, folder_path)
@@ -30526,6 +30533,8 @@ class BackupWorker:
                         if is_delta_tombstone(m):
                             tomb.add(str(m.get("id") or ""))
                             continue
+                        from shared.mail_raw import note_expanded_attachments
+                        note_expanded_attachments(m)
                         page_msgs.append(m)
                     count += len(page_msgs)
                     if on_page is not None:
@@ -30598,7 +30607,9 @@ class BackupWorker:
                 print(f"[{self.worker_id}]   [{source.upper()}] folder {sfid[:8]} list failed: {type(exc).__name__}: {exc}")
                 failed.append(f"__{source}_folder__:{sfid}")
                 continue
+            from shared.mail_raw import note_expanded_attachments
             for m in folder_msgs:
+                note_expanded_attachments(m)
                 m["_source_mailbox"] = source
                 m["_source_folder_id"] = sfid
                 m["_full_folder_path"] = path
@@ -30616,7 +30627,9 @@ class BackupWorker:
         async def _one(stub):
             async with sem:
                 try:
-                    m = await graph_client._get(f"{graph_client.GRAPH_URL}/users/{user_id}/messages/{stub['id']}")
+                    m = await graph_client._get(
+                        f"{graph_client.GRAPH_URL}/users/{user_id}/messages/{stub['id']}",
+                        params={"$expand": "attachments($select=id)"})
                     return dict(m, id=stub["id"]) if isinstance(m, dict) else None
                 except Exception as exc:
                     if not (getattr(getattr(exc, "response", None), "status_code", None) == 404
@@ -30644,7 +30657,9 @@ class BackupWorker:
             else:
                 full = [m for m in await asyncio.gather(*[_one(s) for s in group]) if m]
             stub_of = {str(s["id"]): s for s in group}
+            from shared.mail_raw import note_expanded_attachments
             for m in full:
+                note_expanded_attachments(m)
                 m.update({k: stub_of[str(m["id"])].get(k) for k in tags})
             out.extend(full)
         return out
@@ -30781,7 +30796,7 @@ class BackupWorker:
             # cid: test needs the body, so it is decided here (inline images, as USER_MAIL does).
             att_candidates.extend(
                 {k: m.get(k) for k in ("id", "parentFolderName", "_source_mailbox", "_source_folder_id",
-                                       "_full_folder_path")}
+                                       "_full_folder_path", "_tmvAttachmentHint")}
                 for m in msgs if _mail_needs_attachments(m))
             n, b, failed_fids = await self._persist_tier1_mail_items(
                 graph_client, resource, snapshot, tenant, msgs, held_out=held_fids, store_attachments=False)
@@ -31264,7 +31279,9 @@ class BackupWorker:
         collected = 0
         for fid, path in tree.items():
             folder_msgs = await graph_client.list_messages_in_folder(user_id, fid)
+            from shared.mail_raw import note_expanded_attachments
             for m in folder_msgs:
+                note_expanded_attachments(m)
                 m["_source_mailbox"] = source
                 m["_full_folder_path"] = path
             items.extend(folder_msgs)
@@ -31510,6 +31527,12 @@ class BackupWorker:
 
             local_items: List[dict] = []
             local_bytes = 0
+            from shared.mail_raw import matches_expanded_attachments
+            if not matches_expanded_attachments(msg, attachments):
+                if failed_out is None:
+                    raise EnumerationFailed("mail attachment list omitted a known attachment")
+                failed_out.add(str(msg_id))
+                return [], 0
             if not attachments:
                 skipped[str(msg_id)] = "attachment_list_empty"
             for att in attachments:
@@ -31522,6 +31545,11 @@ class BackupWorker:
                 content_bytes: Optional[bytes] = None
                 blob_path: Optional[str] = None
                 content_hash: Optional[str] = None
+                # An attached e-mail / event: stored as its $value (MIME), an .eml file (as USER_MAIL).
+                item_att = att_kind.endswith("itemAttachment")
+                if item_att:
+                    att_kind, att_name = "#microsoft.graph.fileAttachment", (
+                        att_name if att_name.lower().endswith(".eml") else f"{att_name}.eml")
 
                 if att_kind.endswith("fileAttachment"):
                     # Inline contentBytes is included for small attachments;
@@ -31533,7 +31561,7 @@ class BackupWorker:
                             content_bytes = _b64.b64decode(raw_b64)
                         except Exception:
                             content_bytes = None
-                    if content_bytes is None and att_size <= small_max:
+                    if content_bytes is None and att_size <= small_max and not item_att:
                         content_bytes = await read_small(msg_id, att_id, att_size)
                     if content_bytes is None:
                         try:
@@ -31570,11 +31598,7 @@ class BackupWorker:
                             failed_out.add(str(msg_id))
                         continue
                     local_bytes += len(content_bytes)
-                # itemAttachment / referenceAttachment: record metadata only.
-                # The nested item content (for itemAttachment) would require a
-                # separate $expand round-trip; reference attachments have no
-                # content at all (just a URL). afi flags both as restorable
-                # references — we do the same.
+                # referenceAttachment: metadata only (a link, no content).
 
                 local_items.append({
                     "snapshot_id": snapshot.id,
@@ -31598,10 +31622,11 @@ class BackupWorker:
                     "extra_data": {
                         "parent_item_id": msg_id,
                         "attachment_kind": att_kind,
-                        "content_type": att.get("contentType"),
+                        "content_type": "message/rfc822" if item_att else att.get("contentType"),
                         "is_inline": att.get("isInline", False),
                         "content_id": att.get("contentId") or att.get("contentID"),
                         "source_url": att.get("sourceUrl"),  # referenceAttachment
+                        **({"item_attachment": True} if item_att else {}),
                     },
                 })
             return local_items, local_bytes

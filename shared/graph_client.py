@@ -342,6 +342,26 @@ async def _read_event_files(graph, url):
     raise ProviderReadError("missing_event_attachment_page")
 
 
+def _graph_error_trailer(body: bytes) -> bool:
+    """A Graph stream can end in a provider error after HTTP 200 and some file bytes.
+
+    Inspect a bounded suffix only. A JSON file or text mentioning an error is
+    insufficient evidence. Require the Graph error envelope and request metadata.
+    """
+    start = body.rfind(b'{"error"', max(0, len(body) - 16384))
+    if start < 0:
+        return False
+    try:
+        envelope = json.loads(body[start:])
+    except (ValueError, RecursionError):
+        return False
+    error = envelope.get("error")
+    if not isinstance(error, dict) or not error.get("code") or "message" not in error:
+        return False
+    inner = error.get("innerError") or error.get("innererror")
+    return isinstance(inner, dict) and bool(inner.get("request-id") and inner.get("date"))
+
+
 class GraphClient:
     """Client for Microsoft Graph API calls with multi-app support"""
 
@@ -5044,6 +5064,11 @@ class GraphClient:
                         token = await self._get_token()
                         continue
                     resp.raise_for_status()
+                    # This reader never asks for a range. A 206 or a stream ending
+                    # in a Graph error must spend a bounded transport retry before
+                    # the caller hashes or stores any bytes.
+                    if resp.status_code == 206 or _graph_error_trailer(resp.content):
+                        raise httpx.RemoteProtocolError("incomplete Graph binary response")
                     try:
                         from shared.multi_app_manager import multi_app_manager
                         _lat_ms = (
@@ -7647,6 +7672,10 @@ class GraphClient:
         params = {"$top": str(top)}
         if select:
             params["$select"] = select
+        else:
+            # Full secondary message reads need attachment identities, even
+            # for embedded items whose parent has a false attachment flag.
+            params["$expand"] = "attachments($select=id)"
         try:
             result = await self._get(url, params=params)
         except httpx.HTTPStatusError as e:

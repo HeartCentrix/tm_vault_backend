@@ -765,3 +765,39 @@ async def test_a_failed_mime_part_marks_the_mail_snapshot_partial(capture):
                                               [{"id": "m", "body": {"content": "<img src='cid:inline'>"}}])
     worker._stamp_snapshot_degraded.assert_awaited_once()
     assert worker._stamp_snapshot_degraded.await_args.args[0] == snapshot.id
+
+
+ATTACHED_MIME = b"From: a@example.com\r\nSubject: hello\r\nContent-Type: text/plain\r\n\r\ninner body"
+
+
+async def test_an_attached_email_is_stored_as_its_mime_not_an_empty_json(capture):
+    """F-M4: the listing carries no nested item, so an itemAttachment was stored as b"{}" and marked
+    resolved. Its $value (MIME) is stored as an .eml file every restore / export path attaches."""
+    import base64
+    fwd = {"id": "fwd", "@odata.type": "#microsoft.graph.itemAttachment", "name": "Fwd: hello", "size": 900}
+    graph = Graph([{"m": response("m", [fwd])}])
+
+    async def value(user_id, msg_id, att_id):
+        assert (msg_id, att_id) == ("m", "fwd")
+        return ATTACHED_MIME
+
+    graph.get_message_attachment_content = value
+    items, size = await run_capture(capture, graph, ["m"])
+    ed = items[0].extra_data
+    assert ed["resolved"] is True and size == len(ATTACHED_MIME)
+    assert base64.b64decode(ed["inline_b64"]) == ATTACHED_MIME
+    assert items[0].name == "Fwd: hello.eml" and ed["content_type"] == "message/rfc822"
+    assert ed["attachment_kind"] == "#microsoft.graph.fileAttachment" and ed["item_attachment"] is True
+
+
+async def test_an_attached_email_that_cannot_be_read_is_a_gap(capture):
+    fwd = {"id": "fwd", "@odata.type": "#microsoft.graph.itemAttachment", "name": "Fwd", "size": 900}
+    graph = Graph([{"m": response("m", [fwd])}])
+
+    async def fail(*args, **kwargs):
+        raise _http_error(503)
+
+    graph.get_message_attachment_content = fail
+    items, _ = await run_capture(capture, graph, ["m"])
+    assert items[0].extra_data["resolved"] is False
+    assert capture[-1]["_mail_attachment_gap"](items) == 1
