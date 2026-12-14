@@ -182,9 +182,12 @@ async def test_a_stored_series_master_without_cancellations_is_not_reported_unch
     for ext, raw in (("legacy", {"type": "seriesMaster"}),
                      ("captured", {"type": "seriesMaster", "cancelledOccurrences": []}),
                      ("solo", {"type": "singleInstance"})):
-        await db.item(old, ext, "CALENDAR_EVENT", folder="Calendar/Calendar", metadata=_ev(ext, changeKey="v1", **raw))
+        await db.item(old, ext, "CALENDAR_EVENT", folder="Calendar/Calendar",
+                      metadata={**_ev(ext, changeKey="v1", **raw), "event_attachments_checked": True})
+    await db.item(old, "unproven", "CALENDAR_EVENT", folder="Calendar/Calendar",
+                  metadata=_ev("unproven", type="singleInstance", changeKey="v1", hasAttachments=False))
     cur, _ = await db.snapshot(rid)
-    assert await bw._stored_calendar_change_keys(rid, cur, ["legacy", "captured", "solo"]) == \
+    assert await bw._stored_calendar_change_keys(rid, cur, ["legacy", "captured", "solo", "unproven"]) == \
         {"captured": "v1", "solo": "v1"}
 
 

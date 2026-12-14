@@ -54,7 +54,7 @@ def test_backup_adds_series_masters_and_events_outside_the_window_once():
     assert rows[0][0] == "CALENDAR_EVENT" and rows[0][4] == "Calendar/Calendar"
     assert rows[0][3]["type"] == "seriesMaster" and rows[0][3]["raw"]["recurrence"]
     # No date window: the plain events list returns every master and single event.
-    assert graph.urls == ["https://graph.microsoft.com/v1.0/users/user-1/calendars/cal-1/events?$top=500"]
+    assert graph.urls == ["https://graph.microsoft.com/v1.0/users/user-1/calendars/cal-1/events?$top=500&$expand=attachments($select=id,isInline,size)"]
     assert {"M1", "OLD"} <= seen
 
 
@@ -330,3 +330,26 @@ def test_ics_malformed_recurrence_zone_does_not_abort_export():
     }
     series_members(_ics_rows(master), lambda it: it.extra_data["raw"])
     assert "SUMMARY:(no subject)" in event_to_ics(master)
+
+
+def test_calendar_unsupported_expansion_falls_back_before_first_page_only():
+    import httpx
+    import pytest
+
+    class Unsupported(Graph):
+        async def _iter_pages(self, url, params=None):
+            self.urls.append(url)
+            if "$expand" in url:
+                if self.events:
+                    yield {"value": self.events}
+                request = httpx.Request("GET", url)
+                raise httpx.HTTPStatusError("bad request", request=request, response=httpx.Response(400, request=request))
+            yield {"value": [{"id": "event"}]}
+
+    graph = Unsupported([])
+    assert [r[2] for r in asyncio.run(rows_for(graph, "u", "default", "work", set()))] == ["event"]
+    assert len(graph.urls) == 2 and "$expand" not in graph.urls[1]
+    graph = Unsupported([{"id": "first"}])
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rows_for(graph, "u", "default", "work", set()))
+    assert len(graph.urls) == 1

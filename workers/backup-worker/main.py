@@ -343,6 +343,7 @@ async def _insert_snapshot_items(
             raise
         total += len(chunk)
         # Rows actually inserted: a re-sent chunk (conflicts) is not progress. Logging never fails a write.
+        inserted = None
         try:
             inserted = result.all()
             point = chunk[0].get("snapshot_id")
@@ -351,6 +352,11 @@ async def _insert_snapshot_items(
         except Exception:
             # A missing RETURNING result cannot prove that any row was inserted.
             logger.debug("snapshot insert progress unavailable", exc_info=True)
+        # Only a replay needs a read. Never certify new event metadata against
+        # conflicting file bytes already committed by an interrupted turn.
+        if not isinstance(inserted, list) or len(inserted) != len(chunk):
+            from shared.calendar_attachments import verify_replayed_files
+            await verify_replayed_files(session, chunk)
     return total
 
 
@@ -4139,6 +4145,40 @@ def _resource_has_incremental_cursor(extra_data: dict) -> bool:
     return any(extra_data.get(k) for k in INCREMENTAL_CURSOR_KEYS)
 
 
+async def _calendar_needs_sweep(graph_client, user_id, cal_id, resource_id, snapshot_id, view_rows):
+    """Check masters and singles outside calendarView without transferring every event body.
+
+    Graph can send @removed for a live event outside the window. An ID that still
+    appears in /events must be hydrated before deciding whether it disappeared.
+    A projected list is evidence of change only and is never stored as a body.
+    """
+    from contextlib import aclosing
+
+    path = "events" if cal_id == "default" else f"calendars/{cal_id}/events"
+    url = f"{graph_client.GRAPH_URL}/users/{user_id}/{path}?$select=id,changeKey&$top=500"
+    live = {r[2]: (r[3].get("raw") or {}).get("changeKey") for r in view_rows if not r[3].get("is_deleted")}
+    removed = {r[2] for r in view_rows if r[3].get("is_deleted")}
+    async with aclosing(graph_client._iter_pages(url, params=None)) as pages:
+        async for page in pages:
+            if not isinstance(page.get("value"), list):
+                raise ValueError("calendar identity listing omitted value")
+            keys = {}
+            for event in page["value"]:
+                eid, ck = event.get("id"), event.get("changeKey")
+                if not eid or not ck or eid in removed:
+                    return True
+                if eid in live:
+                    if live[eid] != ck:
+                        return True
+                else:
+                    keys[eid] = ck
+            if keys:
+                prior = await _stored_calendar_change_keys(resource_id, snapshot_id, list(keys))
+                if any(prior.get(eid) != ck for eid, ck in keys.items()):
+                    return True
+    return False
+
+
 async def _calendar_series_and_single_rows(graph_client, user_id, cal_id, cal_name, seen_ids):
     """CALENDAR_EVENT rows for every series master and single event of a calendar that the
     windowed calendarView did not return. calendarView only expands occurrences inside its window,
@@ -4146,11 +4186,16 @@ async def _calendar_series_and_single_rows(graph_client, user_id, cal_id, cal_na
     referenced, 60 masters stored) and events older than 2 years or over 1 year ahead were never
     backed up. The plain events list has no window and returns masters and single events only."""
     path = "events" if cal_id == "default" else f"calendars/{cal_id}/events"
+    from shared.calendar_attachments import event_pages
     rows = []
-    async for page in graph_client._iter_pages(f"{graph_client.GRAPH_URL}/users/{user_id}/{path}?$top=500", params=None):
+    async for page in event_pages(graph_client, f"{graph_client.GRAPH_URL}/users/{user_id}/{path}?$top=500"):
+        if not isinstance(page.get("value"), list):
+            raise ValueError("calendar listing omitted value")
         for e in page.get("value", []) or []:
             eid = e.get("id")
-            if not eid or eid in seen_ids:
+            if not eid:
+                raise ValueError("calendar event without identity")
+            if eid in seen_ids:
                 continue
             seen_ids.add(eid)
             rows.append((
@@ -4172,7 +4217,10 @@ async def _stored_calendar_change_keys(resource_id, current_snapshot_id, ids) ->
     async with async_session_factory() as session:
         rows = await session.execute(text("""
             SELECT DISTINCT ON (si.external_id) si.external_id,
-                   CASE WHEN si.metadata->'raw'->>'type' = 'seriesMaster'
+                   CASE WHEN si.is_deleted THEN NULL
+                        WHEN si.metadata->'raw'->>'type' IS DISTINCT FROM 'occurrence'
+                             AND si.metadata->>'event_attachments_checked' IS DISTINCT FROM 'true' THEN NULL
+                        WHEN si.metadata->'raw'->>'type' = 'seriesMaster'
                              AND si.metadata->'raw'->'cancelledOccurrences' IS NULL THEN NULL
                         ELSE si.metadata->'raw'->>'changeKey' END
             FROM snapshot_items si JOIN snapshots s ON s.id = si.snapshot_id
@@ -4254,6 +4302,41 @@ def _forget_calendar_refresh(extra_data, calendar_ids) -> dict:
         if key in ed:
             ed[key] = {k: v for k, v in (ed[key] or {}).items() if k not in calendar_ids}
     return ed
+
+
+async def _stage_calendar_state(resource_id, snapshot_id, active, expired, *,
+                                retry_calendars, incomplete, deltas, sub_fetched, swept):
+    """Stage cursors only after file capture. Settlement promotes them on success."""
+    async with async_session_factory() as session:
+        resource = await session.get(Resource, resource_id, with_for_update=True)
+        if resource is None:
+            raise RuntimeError("calendar resource vanished before checkpoint")
+        ed = _forget_calendar_refresh(resource.extra_data, retry_calendars)
+        if expired:
+            # An expired cursor should trigger a new baseline, but a concurrent
+            # run may have already replaced it with a healthy cursor.
+            tokens = dict(ed.get(CALENDAR_DELTA_TOKENS_KEY) or {})
+            for calendar in expired:
+                if tokens.get(calendar) == active.get(calendar):
+                    tokens.pop(calendar, None)
+            ed[CALENDAR_DELTA_TOKENS_KEY] = tokens
+
+        if incomplete:
+            owner = pending_cursor_owner_key(CALENDAR_DELTA_TOKENS_PENDING_KEY)
+            if ed.get(owner) == str(snapshot_id):
+                ed.pop(owner, None)
+                ed.pop(CALENDAR_DELTA_TOKENS_PENDING_KEY, None)
+        else:
+            ed = stash_pending_cursor_map(
+                ed, pending_key=CALENDAR_DELTA_TOKENS_PENDING_KEY,
+                values=deltas, snapshot_id=snapshot_id,
+            )
+            for key, stamps in (("calendar_subcalendar_fetched_at", sub_fetched),
+                                ("calendar_events_swept_at", swept)):
+                if stamps:
+                    ed[key] = {**(ed.get(key) or {}), **stamps}
+        resource.extra_data = ed
+        await session.commit()
 
 
 _RECORD_DELETIONS_FLAG = {"CALENDAR_EVENT": "CALENDAR_RECORD_DELETIONS", "USER_CONTACT": "CONTACTS_RECORD_DELETIONS"}
@@ -10588,7 +10671,11 @@ class BackupWorker:
                     win_end   = (now_utc + _td(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
                     # Current delta-token map (per calendar).
-                    cal_delta_map: Dict[str, str] = dict((resource.extra_data or {}).get("calendar_delta_tokens") or {})
+                    from shared.graph_client import _http_status
+                    full_calendar = is_force_full_backup_message(message)
+                    calendar_state = {} if full_calendar else (resource.extra_data or {})
+                    _cal_failed = []
+                    cal_delta_map: Dict[str, str] = dict(calendar_state.get("calendar_delta_tokens") or {})
                     new_delta_map: Dict[str, str] = {}
                     # Calendars whose saved deltaLink Graph rejected with
                     # 410 resyncRequired. The persist step below merges
@@ -10597,31 +10684,20 @@ class BackupWorker:
                     # resuming the dead cursor forever.
                     _expired_delta_cal_ids: Set[str] = set()
 
-                    # Sub-calendar throttle map (per calendar id → last
-                    # fetched_at ISO). Secondary calendars (Birthdays,
-                    # US Holidays, shared, group) have no delta endpoint
-                    # so each backup run was re-pulling identical events
-                    # — Amit's "Calendar/United States holidays" was
-                    # writing the same 74 events / 195 KiB every run.
-                    # Throttle: skip a sub-calendar's fetch if its last
-                    # successful fetch was within CALENDAR_SUBCALENDAR_REFRESH_HOURS
-                    # (default 24h, configurable via env). Default
-                    # calendar is unaffected — its delta is cheap.
+                    # Refresh secondary views each run unless explicitly deferred.
+                    # A recent weekly sweep still requires an ID and revision check.
                     sub_fetched_map: Dict[str, str] = dict(
-                        (resource.extra_data or {}).get("calendar_subcalendar_fetched_at") or {}
+                        calendar_state.get("calendar_subcalendar_fetched_at") or {}
                     )
                     new_sub_fetched_map: Dict[str, str] = {}
                     SUB_REFRESH_HOURS = float(os.environ.get(
-                        "CALENDAR_SUBCALENDAR_REFRESH_HOURS", "24",
+                        "CALENDAR_SUBCALENDAR_REFRESH_HOURS", "0",
                     ))
-                    # Full events sweep (masters + events outside the window): at most once per
-                    # SWEEP_HOURS per calendar (weekly). It only adds masters and out-of-window
-                    # events — deletions come from the delta's @removed, which still runs every run.
                     SWEEP_HOURS = float(os.environ.get(
                         "CALENDAR_EVENTS_SWEEP_HOURS", "168",
                     ))
                     swept_map: Dict[str, str] = dict(
-                        (resource.extra_data or {}).get("calendar_events_swept_at") or {}
+                        calendar_state.get("calendar_events_swept_at") or {}
                     )
                     new_swept_map: Dict[str, str] = {}
 
@@ -10631,12 +10707,17 @@ class BackupWorker:
                             f"{graph_client.GRAPH_URL}/users/{user_id}/calendars",
                             params={"$top": "100", "$select": "id,name,color,owner,canEdit,isDefaultCalendar"},
                         )
-                        calendars = (cal_page or {}).get("value", []) or []
+                        calendars = cal_page.get("value")
+                        if not isinstance(calendars, list) or not calendars or any(
+                            not isinstance(c, dict) or not c.get("id") for c in calendars
+                        ):
+                            raise ValueError("calendar list missing or malformed")
                     except Exception as _e:
                         if await self._note_no_mailbox(graph_client, user_id, snapshot, "USER_CALENDAR", exc=_e):
                             return []
                         # Fallback: at least hit the default calendar so we
                         # don't return zero events on a permissions blip.
+                        _cal_failed.append("calendar list")
                         logger.warning("[%s] Calendars enumeration failed for %s: %s", self.worker_id, user_id, _e)
                         calendars = [{"id": "default", "name": "Calendar", "isDefaultCalendar": True}]
 
@@ -10714,11 +10795,13 @@ class BackupWorker:
                         cal_first_row = len(out_rows)
                         try:
                             async for page in graph_client._iter_pages(stream_url, params=stream_params):
+                                if not isinstance(page.get("value"), list) or "error" in page:
+                                    raise ValueError("invalid event page")
                                 if "@odata.deltaLink" in page:
                                     cal_delta_link = page["@odata.deltaLink"]
                                 for e in page.get("value", []) or []:
                                     if not e.get("id"):
-                                        continue
+                                        raise ValueError("event without identity")
                                     # calendarView/delta emits `@removed`
                                     # blobs when an event is deleted from
                                     # the window. Dropping them left the
@@ -10764,10 +10847,13 @@ class BackupWorker:
                                         # can show "Calendar / <name>".
                                         f"Calendar/{cal_name}",
                                     ))
+                            if is_default and not cal_delta_link:
+                                raise ValueError("default calendar walk has no terminal cursor")
                         except Exception as _e:
                             cal_stream_failed = True
+                            _cal_failed.append("calendar view")
                             _emsg = str(_e)
-                            if "410" in _emsg or "resyncrequired" in _emsg.lower():
+                            if _http_status(_e) == 410 or "resyncrequired" in _emsg.lower():
                                 # Graph expired our saved deltaLink. Keeping
                                 # the dead token meant every future run
                                 # resumed it, failed on page 1, and completed
@@ -10811,7 +10897,7 @@ class BackupWorker:
                         # Default calendar uses delta — no need to
                         # stamp; its absence keeps the existing
                         # "always run on default" behaviour intact.
-                        if not is_default:
+                        if not is_default and not cal_stream_failed:
                             new_sub_fetched_map[cal_id] = now_utc.replace(
                                 tzinfo=timezone.utc,
                             ).isoformat()
@@ -10819,88 +10905,45 @@ class BackupWorker:
                         # Every series master and single event, also outside the view window:
                         # restore rebuilds a recurring series from its master, and events older
                         # than 2 years or over 1 year ahead never appear in calendarView.
-                        # ponytail: re-reads the whole events list once per refresh window per
-                        # calendar; move to a cursor if very large calendars make it costly.
-                        if cal_stream_failed:
-                            pass
-                        elif _should_skip_subcalendar(
-                            last_fetched_iso=swept_map.get(cal_id),
-                            now_dt=now_utc,
-                            refresh_hours=SWEEP_HOURS,
-                        ):
-                            new_swept_map[cal_id] = swept_map[cal_id]
-                        else:
+                        if not cal_stream_failed:
                             try:
-                                _swept = await _calendar_series_and_single_rows(
-                                    graph_client, user_id, cal_id, cal_name,
-                                    {r[2] for r in out_rows},
+                                recent = _should_skip_subcalendar(
+                                    last_fetched_iso=swept_map.get(cal_id),
+                                    now_dt=now_utc,
+                                    refresh_hours=SWEEP_HOURS,
                                 )
+                                current = out_rows[cal_first_row:]
+                                if recent and not await _calendar_needs_sweep(
+                                    graph_client, user_id, cal_id, resource.id,
+                                    getattr(snapshot, "id", None), current,
+                                ):
+                                    new_swept_map[cal_id] = swept_map[cal_id]
+                                    continue
+                                # The unbounded listing is authoritative for single events
+                                # and masters. Retain expanded occurrences from the view.
+                                _swept = await _calendar_series_and_single_rows(
+                                    graph_client, user_id, cal_id, cal_name, set(),
+                                )
+                                live_ids = {r[2] for r in _swept}
+                                out_rows[cal_first_row:] = [r for r in current if r[2] not in live_ids]
                                 out_rows.extend(_swept)
                                 new_swept_map[cal_id] = now_utc.isoformat()
                                 print(f"[{self.worker_id}]   [USER_CALENDAR] {cal_name}: "
                                       f"{len(_swept)} series master(s)/event(s) outside the view listed")
                             except Exception as _se:
+                                _cal_failed.append("event inventory")
                                 print(f"[{self.worker_id}]   [USER_CALENDAR] events sweep failed for "
                                       f"{cal_name}: {type(_se).__name__}: {_se}")
 
-                    # STASH the per-calendar delta tokens and persist the
-                    # sub-calendar fetched_at stamps for next run. The
-                    # fetched_at map is only a throttle clock (a skipped
-                    # sub-calendar keeps its prior stamp and re-fetches in
-                    # full later), so it writes through — but the delta
-                    # tokens go to the PENDING slot and are merged forward
-                    # only when this snapshot COMPLETES. _fetch_for runs
-                    # before the persist step, so advancing the active map
-                    # here would strand every event this run enumerated if
-                    # the run then failed.
-                    #
-                    # 410-expired tokens are the one exception: they are
-                    # evicted from the ACTIVE map immediately (below).
-                    if new_delta_map or new_sub_fetched_map or new_swept_map or _expired_delta_cal_ids:
-                        try:
-                            async with async_session_factory() as _s:
-                                r = await _s.get(Resource, resource.id)
-                                if r is not None:
-                                    ed = stash_pending_cursor_map(
-                                        r.extra_data,
-                                        pending_key=(
-                                            CALENDAR_DELTA_TOKENS_PENDING_KEY
-                                        ),
-                                        values=new_delta_map,
-                                        snapshot_id=(
-                                            snapshot.id if snapshot else None
-                                        ),
-                                    )
-                                    if _expired_delta_cal_ids:
-                                        merged_deltas = dict(ed.get("calendar_delta_tokens") or {})
-                                        # Evict 410-rejected tokens from the
-                                        # ACTIVE map now — otherwise the old
-                                        # value survives promotion (which only
-                                        # merges this run's tokens forward) and
-                                        # the next run resumes the same dead
-                                        # cursor. The expired ids are never in
-                                        # new_delta_map, so eviction and
-                                        # promotion can't fight each other.
-                                        for _dead in _expired_delta_cal_ids:
-                                            merged_deltas.pop(_dead, None)
-                                        ed["calendar_delta_tokens"] = merged_deltas
-                                    if new_sub_fetched_map:
-                                        merged_sub = dict(ed.get("calendar_subcalendar_fetched_at") or {})
-                                        merged_sub.update(new_sub_fetched_map)
-                                        ed["calendar_subcalendar_fetched_at"] = merged_sub
-                                    if new_swept_map:
-                                        merged_swept = dict(ed.get("calendar_events_swept_at") or {})
-                                        merged_swept.update(new_swept_map)
-                                        ed["calendar_events_swept_at"] = merged_swept
-                                    r.extra_data = ed
-                                    await _s.commit()
-                        except Exception as _e:
-                            print(f"[{self.worker_id}]   [USER_CALENDAR] delta persist failed: {_e}")
+                    if _cal_failed and snapshot is not None:
+                        reason = "Calendar data incomplete (" + ", ".join(sorted(set(_cal_failed))) + ")"
+                        if await self._stamp_snapshot_degraded(snapshot.id, reason) is False:
+                            raise RuntimeError("cannot persist incomplete calendar state")
 
                     # Unchanged events already stored need no new row (sub-calendar re-pulls,
                     # events sweep). A failed lookup stores everything, as before.
                     _keyed = [r[2] for r in out_rows if ((r[3] or {}).get("raw") or {}).get("changeKey")]
-                    if _keyed:
+                    if _keyed and not full_calendar:
                         try:
                             _before = len(out_rows)
                             out_rows = _drop_unchanged_calendar_rows(out_rows, await _stored_calendar_change_keys(
@@ -10919,14 +10962,53 @@ class BackupWorker:
                         await self._stamp_snapshot_degraded(
                             snapshot.id, f"series cancellations of {len(_cal_retry)} calendar(s) throttled; "
                                          "re-read next run")
-                        try:
-                            async with async_session_factory() as _s:
-                                r = await _s.get(Resource, resource.id)
-                                if r is not None:
-                                    r.extra_data = _forget_calendar_refresh(r.extra_data, _cal_retry)
-                                    await _s.commit()
-                        except Exception as _fe:
-                            print(f"[{self.worker_id}]   [USER_CALENDAR] refresh stamps not cleared: {_fe}")
+
+                    # Event attachments, for the events this run stores. Occurrences share their
+                    # master's attachments, so only singles, masters and exceptions are read.
+                    from shared.calendar_attachments import needs_attachment_read
+                    _attachment_rows = [
+                        r for r in out_rows
+                        if r[0] == "CALENDAR_EVENT" and not r[3].get("is_deleted")
+                        and r[3]["raw"].get("type") != "occurrence"
+                    ]
+                    _att_events = [
+                        dict(r[3]["raw"], _calendar_id=r[3].get("calendarId")) for r in _attachment_rows
+                        if needs_attachment_read(r[3]["raw"])
+                    ]
+                    _att_failed: Set[str] = set()
+                    _file_ids: Dict[str, List[str]] = {}
+                    if _att_events and snapshot is not None:
+                        _att_n, _att_b = await self._backup_event_attachments(
+                            graph_client, resource, snapshot, tenant,
+                            azure_storage_manager.get_container_name(str(tenant.id), "mailbox"),
+                            azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id)),
+                            _att_events, user_id=user_id, failed_event_ids=_att_failed, file_ids=_file_ids,
+                        )
+                        print(f"[{self.worker_id}]   [USER_CALENDAR] {_att_n} event attachment(s), {_att_b} bytes")
+                        if _att_failed:
+                            # Left out (the run is PARTIAL): stored without its attachments, an
+                            # event's changeKey would read as unchanged and they would never be retried.
+                            out_rows = [r for r in out_rows if r[2] not in _att_failed]
+                    if snapshot is not None:
+                        for _, _, _eid, _meta, _ in _attachment_rows:
+                            if _eid not in _att_failed:
+                                # Old change keys alone cannot prove a negative attachment flag.
+                                _meta["event_attachments_checked"] = True
+                                _meta["event_attachment_ids"] = _file_ids.get(_eid, [])
+                                _meta["raw"].pop("attachments", None)
+
+                    if snapshot is not None:
+                        retry_calendars = set(_cal_retry)
+                        retry_calendars.update(
+                            meta.get("calendarId") for _, _, eid, meta, _ in _attachment_rows
+                            if eid in _att_failed
+                        )
+                        await _stage_calendar_state(
+                            resource.id, snapshot.id, cal_delta_map, _expired_delta_cal_ids,
+                            retry_calendars=retry_calendars,
+                            incomplete=bool(_cal_failed or _att_failed or _cal_retry),
+                            deltas=new_delta_map, sub_fetched=new_sub_fetched_map, swept=new_swept_map,
+                        )
 
                     # ── Inherit subjects for recurring-event occurrences ──
                     # calendarView/delta returns occurrences as bare stubs with
@@ -27248,9 +27330,10 @@ class BackupWorker:
         # Calendar event attachments — for ENTRA_USER backups only. afi captures
         # event attachments the same way it captures email attachments.
         if resource_type == "ENTRA_USER" and backup_calendars:
+            from shared.calendar_attachments import needs_attachment_read
             event_items_with_atts = [
                 d for (t, d) in items_to_backup
-                if t == "CALENDAR_EVENT" and d.get("hasAttachments")
+                if t == "CALENDAR_EVENT" and d.get("type") != "occurrence" and needs_attachment_read(d)
             ]
             if event_items_with_atts:
                 att_count, att_bytes = await self._backup_event_attachments(
@@ -27281,88 +27364,130 @@ class BackupWorker:
         container: str,
         shard,
         events_with_attachments: List[Dict[str, Any]],
+        *,
+        user_id: Optional[str] = None,
+        failed_event_ids: Optional[Set[str]] = None,
+        file_ids: Optional[Dict[str, List[str]]] = None,
     ) -> Tuple[int, int]:
-        """Mirror of _backup_message_attachments for calendar events."""
+        """Persist each event's files together. An incomplete event holds the
+        cursor and cannot be reused as proof of the current revision."""
+        from shared.calendar_attachments import verify_attachment_index
+        from shared.graph_client import _http_status
+        mailbox = user_id or resource.external_id
         sem = asyncio.Semaphore(8)
         total_bytes = 0
+        failed: Set[str] = set()
+        refusals: Dict[int, int] = {}
+
+        def _miss(event_id, exc) -> None:
+            status = _http_status(exc)
+            if status in (403, 404):
+                refusals[status] = refusals.get(status, 0) + 1
+            failed.add(event_id)
 
         async def process_one_event(ev: Dict[str, Any]) -> Tuple[List[dict], int]:
             event_id = ev.get("id")
             if not event_id:
-                return [], 0
+                raise ValueError("event without identity")
             async with sem:
                 try:
-                    attachments = await graph_client.list_event_attachments(
-                        resource.external_id, event_id,
-                    )
+                    options = {"calendar_id": ev["_calendar_id"]} if ev.get("_calendar_id") else {}
+                    attachments = await graph_client.list_event_attachments(mailbox, event_id, **options)
+                    verify_attachment_index(ev, attachments)
+                    if file_ids is not None:
+                        file_ids[event_id] = [a["id"] for a in attachments]
                 except Exception as e:
-                    print(f"[{self.worker_id}]   [EVENT ATT LIST FAIL] event {event_id}: {type(e).__name__}: {e}")
+                    _miss(event_id, e)
                     return [], 0
 
             local_items: List[dict] = []
             local_bytes = 0
 
-            # Per-event-attachment processing (perf #4 2026-05-17):
-            # mirrors the mail-attachment fix — was a serial
-            # `for att in attachments: await get_event_attachment_content(...)`
-            # loop. Now runs in parallel under the same outer `sem` so
-            # Azure Blob uploads and Graph fetches overlap. Multi-
-            # attachment calendar events (large meeting decks) used to
-            # take N x ~300ms; now O(longest single att).
+            # File reads and uploads share the per-mailbox concurrency limit.
             async def _process_event_att(
                 att: Dict[str, Any],
             ) -> Tuple[Optional[Dict[str, Any]], int]:
                 att_id = att.get("id")
                 if not att_id:
+                    failed.add(event_id)
                     return None, 0
                 att_kind = att.get("@odata.type", "")
                 att_name = att.get("name") or att_id
-                att_size = att.get("size") or 0
                 content_bytes: Optional[bytes] = None
                 blob_path: Optional[str] = None
                 content_hash: Optional[str] = None
                 bytes_added_local = 0
 
-                if att_kind.endswith("fileAttachment"):
+                content_type = att.get("contentType")
+                if att_kind.endswith("referenceAttachment"):
+                    # Resolve the target through Graph, never fetch an arbitrary URL.
+                    if att.get("sourceUrl"):
+                        async with sem:
+                            content_bytes = await graph_client.fetch_shared_url_content(att["sourceUrl"])
+                elif att_kind.endswith(("fileAttachment", "itemAttachment")):
                     raw_b64 = att.get("contentBytes")
-                    if raw_b64:
+                    if raw_b64 is not None and att_kind.endswith("fileAttachment"):
                         import base64 as _b64
                         try:
-                            content_bytes = _b64.b64decode(raw_b64)
+                            content_bytes = _b64.b64decode(raw_b64, validate=True)
                         except Exception:
                             content_bytes = None
-                    if content_bytes is None:
+                    # Real event files can have a larger Exchange size than their
+                    # payload. If they differ, require the two byte routes to agree.
+                    listed_bytes = content_bytes
+                    if content_bytes is None or ("size" in att and len(content_bytes) != att["size"]):
                         try:
                             async with sem:
                                 content_bytes = await graph_client.get_event_attachment_content(
-                                    resource.external_id, event_id, att_id,
+                                    mailbox, event_id, att_id, **options,
                                 )
                         except Exception as e:
-                            print(f"[{self.worker_id}]   [EVENT ATT FAIL] {att_name} on event {event_id}: {type(e).__name__}: {e}")
+                            _miss(event_id, e)
                             return None, 0
 
-                    if content_bytes is None:
+                    if listed_bytes is not None and content_bytes != listed_bytes:
+                        failed.add(event_id)
                         return None, 0
+                    if att_kind.endswith("itemAttachment") and content_bytes:
+                        # Like mail, retain the complete $value for file export/replay.
+                        suffix, content_type = ".eml", "message/rfc822"
+                        if content_bytes.startswith(b"BEGIN:VCALENDAR"):
+                            suffix, content_type = ".ics", "text/calendar"
+                        elif content_bytes.startswith(b"BEGIN:VCARD"):
+                            suffix, content_type = ".vcf", "text/vcard"
+                        if not att_name.lower().endswith(suffix):
+                            att_name += suffix
+
+                if content_bytes is None:
+                    failed.add(event_id)
+                    return None, 0
+                else:
                     content_hash = hashlib.sha256(content_bytes).hexdigest()
                     blob_path = azure_storage_manager.build_blob_path(
                         str(tenant.id), str(resource.id), str(snapshot.id),
-                        f"evatt_{event_id}_{att_id}",
+                        # Exchange IDs together exceed the filer component limit.
+                        # Keep the full association in SQL for restore.
+                        f"evatt_{content_hash}",
                     )
-                    upload_result = await upload_blob_with_retry(
-                        container, blob_path, content_bytes, shard, max_retries=3,
-                    )
+                    async with sem:
+                        upload_result = await upload_blob_with_retry(
+                            container, blob_path, content_bytes, shard, max_retries=3,
+                        )
                     if not (isinstance(upload_result, dict) and upload_result.get("success")):
+                        failed.add(event_id)
                         return None, 0
                     bytes_added_local = len(content_bytes)
 
                 row = {
                     "snapshot_id": snapshot.id,
                     "tenant_id": tenant.id,
+                    "backend_id": getattr(snapshot, "backend_id", None),
                     "external_id": f"{event_id}::{att_id}",
+                    "parent_external_id": event_id,
                     "item_type": "EVENT_ATTACHMENT",
                     "name": att_name,
                     "content_hash": content_hash,
-                    "content_size": len(content_bytes) if content_bytes else att_size,
+                    "content_size": len(content_bytes),
                     "blob_path": blob_path,
                     "content_checksum": content_hash,
                     # Key on the MAPPED ATTRIBUTE name, not the DB column
@@ -27376,8 +27501,9 @@ class BackupWorker:
                     # "metadata"; every helper caller keys "extra_data".
                     "extra_data": {
                         "parent_item_id": event_id,
+                        "source_resource_id": str(resource.id),
                         "attachment_kind": att_kind,
-                        "content_type": att.get("contentType"),
+                        "content_type": content_type,
                         "is_inline": att.get("isInline", False),
                         "content_id": att.get("contentId") or att.get("contentID"),
                         "source_url": att.get("sourceUrl"),
@@ -27392,11 +27518,14 @@ class BackupWorker:
                     return_exceptions=True,
                 )
                 for _r in _ev_results:
+                    if isinstance(_r, BaseException) and not isinstance(_r, Exception):
+                        raise _r
                     if isinstance(_r, Exception):
                         print(
                             f"[{self.worker_id}] [EVENT-ATT-TASK] event "
                             f"{event_id} task raised: {type(_r).__name__}: {_r}"
                         )
+                        failed.add(event_id)
                         continue
                     _row, _b = _r
                     if _row is not None:
@@ -27416,6 +27545,8 @@ class BackupWorker:
             # one upsert at the end lost the whole step on a pause. _bulk_upsert_snapshot_items chunks
             # under Postgres' 32,767 bind-parameter cap (the 2026-08-05 ROOM_MAILBOX failure).
             rows, nbytes = await process_one_event(ev)
+            if ev["id"] in failed:
+                return [], 0
             if rows:
                 async with async_session_factory() as session:
                     await _bulk_upsert_snapshot_items(session, rows)
@@ -27428,14 +27559,25 @@ class BackupWorker:
         for r in results:
             if isinstance(r, BaseException) and not isinstance(r, Exception):
                 raise r   # a turn pause: rows already saved stay
-        all_rows: List[dict] = []
-        for r in results:
+        saved = 0
+        for ev, r in zip(events_with_attachments, results):
             if isinstance(r, tuple):
                 items, b = r
-                all_rows.extend(items)
+                saved += len(items)
                 total_bytes += b
+            else:
+                print(f"[{self.worker_id}] [EVENT-ATT] event {ev.get('id')} not saved: {type(r).__name__}: {r}")
+                failed.add(ev.get("id"))
+        if failed:
+            reason = f"attachments of {len(failed)} calendar event(s) not captured (read/upload failed)"
+            if refusals:
+                reason += " " + ", ".join(f"HTTP {code} x{n}" for code, n in sorted(refusals.items()))
+            if await self._stamp_snapshot_degraded(snapshot.id, reason) is False:
+                raise RuntimeError("cannot persist incomplete event attachment state")
+            if failed_event_ids is not None:
+                failed_event_ids |= failed
 
-        return len(all_rows), total_bytes
+        return saved, total_bytes
 
     async def _backup_teams_resource(self, resource: Resource, tenant: Tenant, snapshot: Snapshot,
                                      graph_client: GraphClient, job_id: uuid.UUID,

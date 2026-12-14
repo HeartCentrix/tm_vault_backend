@@ -94,3 +94,67 @@ def test_next_link_404_is_not_a_refused_resource(path, monkeypatch):
     assert caught.value.response.status_code == 404
     assert caught.value.graph_continuation is True
     assert client.calls == [first, second]
+
+
+@pytest.mark.parametrize("hardened", [True, False])
+@pytest.mark.parametrize("fault", ["none", "short", "duplicate", "error", "removed", "changed_parent"])
+def test_calendar_attachment_inventory_cannot_hide_a_gap(hardened, fault, monkeypatch):
+    from shared.config import settings
+    from shared.provider_read import ProviderReadError
+
+    monkeypatch.setattr(settings, "GRAPH_HARDENING_ENABLED", hardened)
+    url = "https://graph.microsoft.com/v1.0/users/u/events/e/attachments"
+    second = url + "?skip=1"
+    if fault == "changed_parent":
+        second = second.replace("/e/", "/f/")
+    page = {"value": [{"id": "first"}], "@odata.nextLink": second, "@odata.count": 3 if fault == "short" else 2}
+    last = {"value": [{"id": "first" if fault == "duplicate" else "second"}]}
+    if fault == "error":
+        last["error"] = {"code": "partial"}
+    if fault == "removed":
+        last["value"] = [{"@removed": {}, "id": "second"}]
+    graph, client, _ = _bare([_Resp(page), _Resp(last)], monkeypatch)
+    read = graph.list_event_attachments("u", "e")
+    if fault == "none":
+        assert _run(read) == [{"id": "first"}, {"id": "second"}]
+    else:
+        with pytest.raises(ProviderReadError):
+            _run(read)
+    assert client.calls == ([url] if fault == "changed_parent" else [url, second])
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_calendar_attachment_second_route_only_for_refused_parent(status, monkeypatch):
+    base = "https://graph.microsoft.com/v1.0/users/u/events/e/attachments"
+    fallback = base.replace("/events/", "/calendars/cal%2Bid/events/")
+    err = httpx.Response(status, request=httpx.Request("GET", base), json={"error": {"code": "denied"}})
+    graph, client, _ = _bare([err, _Resp({"value": [{"id": "inline"}]})], monkeypatch)
+    assert _run(graph.list_event_attachments("u", "e", calendar_id="cal+id")) == [{"id": "inline"}]
+    assert client.calls == [base, fallback]
+    second = base + "?token=second"
+    graph, client, _ = _bare([_Resp({"value": [], "@odata.nextLink": second}), err], monkeypatch)
+    with pytest.raises(httpx.HTTPStatusError):
+        _run(graph.list_event_attachments("u", "e", calendar_id="cal+id"))
+    assert client.calls == [base, second]
+
+
+@pytest.mark.parametrize("status", [403, 404, 503])
+def test_event_file_bytes_retry_only_a_scoped_parent_refusal(status):
+    from shared.graph_client import GraphClient
+    from unittest.mock import AsyncMock
+
+    base = "https://graph.microsoft.com/v1.0/users/u"
+    tail = "/events/e%2B/attachments/a%2B/$value"
+    error = httpx.HTTPStatusError("read", request=httpx.Request("GET", base), response=httpx.Response(status))
+    client = GraphClient.__new__(GraphClient)
+    client._get_bytes_retrying = AsyncMock(side_effect=[error, b"data"])
+    get_file = client.get_event_attachment_content("u", "e+", "a+", calendar_id="shared+")
+    if status == 503:
+        with pytest.raises(httpx.HTTPStatusError):
+            _run(get_file)
+        assert client._get_bytes_retrying.await_count == 1
+    else:
+        assert _run(get_file) == b"data"
+        assert [c.args[0] for c in client._get_bytes_retrying.await_args_list] == [
+            base + tail, base + "/calendars/shared%2B" + tail,
+        ]

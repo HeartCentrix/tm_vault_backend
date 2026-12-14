@@ -116,9 +116,9 @@ def _calendar(done_keys):
 
     async def list_keys(path):
         listed.append(path)
-        return {f"{JOB}:{items[i].id}" for i in done_keys}
+        return {f"{JOB}:{items[i].id}": f"event-{i}" for i in done_keys}
     graph = SimpleNamespace(GRAPH_URL="https://graph.microsoft.com/v1.0", create_calendar_event=create,
-                            list_restore_keys=list_keys)
+                            list_restore_key_ids=list_keys)
 
     async def gc(tenant):
         return graph
