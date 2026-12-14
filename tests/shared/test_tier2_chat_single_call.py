@@ -189,3 +189,43 @@ async def test_access_probe_closes_pager_before_discovery_returns(monkeypatch):
     row = await _chats_row(graph)
     assert closed == [True]
     assert row["metadata"]["chat_count"] is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_first_page_closes_probe_without_retry(monkeypatch):
+    graph = _graph(monkeypatch, [])
+    started = asyncio.Event()
+    closed = []
+
+    async def pages(url):
+        try:
+            started.set()
+            await asyncio.Event().wait()
+            yield {"value": []}
+        finally:
+            closed.append(url)
+
+    monkeypatch.setattr(graph, "_iter_pages", pages)
+    task = asyncio.create_task(_chats_row(graph))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert len(closed) == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupted_reader_without_first_page_cannot_certify_zero_chats(monkeypatch):
+    graph = _graph(monkeypatch, [])
+    attempts = []
+
+    async def pages(url):
+        attempts.append(url)
+        for page in []:
+            yield page
+
+    monkeypatch.setattr(graph, "_iter_pages", pages)
+    row = await _chats_row(graph)
+    assert len(attempts) == 3
+    assert row["metadata"]["discovery_pending"] is True
+    assert "chat_count" not in row["metadata"]
