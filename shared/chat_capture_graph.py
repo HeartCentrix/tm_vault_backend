@@ -37,14 +37,19 @@ UNTRUSTED_TARGET = "untrustedTarget"   # a chat link outside OneDrive/SharePoint
 MALWARE_DETECTED = "malwareDetected"   # SharePoint never serves a file it flagged
 
 
-def source_unavailable(status, code) -> bool:
+def source_unavailable(status, code, kind=None, graph_id=None) -> bool:
     """Microsoft named the item but cannot serve its bytes: 404/410 gone, 423 the owning site
     is locked by a tenant admin ("Access to this site has been blocked"), or a 500 that
     survived the request retries (Teams /views/video clips answer 500 every time). 401/403
     (our permissions), 429 and 502-504 (throttling/outage), transport and storage failures
     stay unresolved, so they keep the chat PARTIAL. A file held by another tenant is that
     tenant's content (like an external-tenant chat), not a gap in our permissions; a file
-    SharePoint flagged as malware and a link outside Microsoft storage are never served to us."""
+    SharePoint flagged as malware and a link outside Microsoft storage are never served to us.
+    A hosted image or audio item (``kind`` CHAT_HOSTED_CONTENT, view named by ``graph_id``) still
+    answering 500 is a failure, read again next run; only a hosted video's 500 is final (Microsoft
+    never serves /views/video). Capture and the PARTIAL reason both decide with this one rule."""
+    if status == 500 and kind == "CHAT_HOSTED_CONTENT" and _hosted_view(graph_id) != "video":
+        return False
     return status in (404, 410, 423, 500) or code in (EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET) or (
         status == 403 and code == MALWARE_DETECTED)
 

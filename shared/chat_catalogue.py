@@ -540,14 +540,14 @@ _GENERIC_INCOMPLETE = "source coverage, reconciliation or durable content is inc
 _CHILD_PHASES = {"CHAT_ATTACHMENT": "attachments", "CHAT_HOSTED_CONTENT": "hosted contents", "hosted_list": "hosted contents"}
 
 
-def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0) -> str:
+def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0, source_hash=None) -> str:
     """Why a capture is not COMPLETE, from its evidence and recorded capture errors (TM finding 06), e.g.
     "attachments unresolved: 2 (403 accessDenied ×2); changed during capture (1 conflicts)". Each part's
     label (text before ':' or '(') is what ``incomplete_summary`` counts."""
     from collections import Counter
     from shared.chat_capture_graph import source_unavailable
     if evidence is None:
-        return _GENERIC_INCOMPLETE
+        return "capture evidence missing"
     errors = {}
     for entry in history or []:
         for error in (entry.get("capture_errors") or []) if isinstance(entry, dict) else []:
@@ -562,11 +562,13 @@ def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0) -> s
     if not (evidence.enumeration_complete and evidence.reconciliation_complete):
         listing = [e for (phase, _, _), e in errors.items() if phase == "message_enumeration"]
         parts.append("message enumeration incomplete" + (f" ({why(listing)})" if listing else ""))
-    elif evidence.conflicting_observations or evidence.membership_sha256 != evidence.reconciliation_sha256:
+    elif evidence.conflicting_observations or (evidence.membership_sha256 != evidence.reconciliation_sha256
+                                               and not evidence.unresolved_required_count):
+        # An unresolved child is missing from one pass's fingerprint, so the passes differ without any change.
         parts.append(f"changed during capture ({evidence.conflicting_observations} conflicts)")
     for name in dict.fromkeys(_CHILD_PHASES.values()):
-        found = [e for (phase, _, _), e in errors.items() if _CHILD_PHASES.get(phase) == name
-                 and not source_unavailable(e.get("status_code"), e.get("provider_code"))]
+        found = [e for (phase, graph_id, _), e in errors.items() if _CHILD_PHASES.get(phase) == name
+                 and not source_unavailable(e.get("status_code"), e.get("provider_code"), phase, graph_id)]
         if found:
             parts.append(f"{name} unresolved: {len(found)} ({why(found)})")
     if not parts:
@@ -577,6 +579,15 @@ def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0) -> s
             parts.append(f"validation gaps: {len(gaps)}")
         if required != durable:
             parts.append(f"content not stored: {required - durable} of {required}")
+    if not parts:
+        # TM finding 05: the capture's own counts were clean, so what it read and what was stored disagree.
+        read, kept = evidence.required_content_count, evidence.durable_content_count
+        if read != kept:
+            parts.append(f"content not stored: {read - kept} of {read}")
+        elif source_hash is not None and evidence.membership_sha256 != source_hash:
+            parts.append("stored rows differ from the capture")
+        elif (read, kept) != (required, durable):
+            parts.append(f"stored content differs from the capture ({read} read, {durable} stored)")
     return "; ".join(parts) or _GENERIC_INCOMPLETE
 
 
@@ -894,7 +905,7 @@ async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None)
     started = evidence.started_at if evidence else attempt.created_at
     finished = evidence.finished_at if evidence else now
     reason = None if complete else attempt.failure_reason or incomplete_reason(
-        evidence, attempt.evidence_history, gaps=gaps, required=required, durable=durable)
+        evidence, attempt.evidence_history, gaps=gaps, required=required, durable=durable, source_hash=source_hash)
     # Logged once decided: a refused chat's FAILED publish read like a save (Azure rehearsal 2026-12-04).
     logger.info("chat_publish_validated attempt_id=%s chat=%s items=%s seconds=%.1f outcome=%s reason=%s",
                 attempt.id, scope.chat_id, staged.item_count, time.monotonic() - clock,

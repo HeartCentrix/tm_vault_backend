@@ -33,13 +33,17 @@ from test_graph_admission_redis import redis_client
 pytestmark = pytest.mark.integration
 
 
-def message(body="original", *, attached=False, hosted=False):
+# A Teams call recording's hosted id: base64 of a media URL naming /views/video (Microsoft answers 500 every time).
+VIDEO = "aWQ9eC0wLHR5cGU9MSx1cmw9aHR0cHM6Ly91cy1hcGkuYXNtLnNreXBlLmNvbS92MS9vYmplY3RzLzAtY3VzLWQxLWFiY2Qvdmlld3MvdmlkZW8"
+
+
+def message(body="original", *, attached=False, hosted=False, hosted_id="image"):
     value = {"id": "message", "body": {"content": body}, "attachments": []}
     if attached:
         value["attachments"] = [{"id": "attachment", "name": "file.pdf", "contentType": "reference", "contentUrl": "https://tenant.sharepoint.com/file.pdf"}]
     if hosted:
-        value["_hosted"] = [{"id": "image", "contentType": "image/png"}]
-        value["body"] = {"contentType": "html", "content": body + '<img src="https://graph.microsoft.com/v1.0/chats/chat/messages/message/hostedContents/image/$value">'}
+        value["_hosted"] = [{"id": hosted_id, "contentType": "image/png"}]
+        value["body"] = {"contentType": "html", "content": body + f'<img src="https://graph.microsoft.com/v1.0/chats/chat/messages/message/hostedContents/{hosted_id}/$value">'}
     return value
 
 
@@ -1397,11 +1401,26 @@ async def test_second_pass_does_not_retry_content_the_first_pass_found_unavailab
     re-observes membership; content pass 1 already found unavailable is not fetched again."""
     from shared.chat_capture_graph import ChatGraphError
     from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
-    adapters.source.messages = [message(hosted=True)]
+    adapters.source.messages = [message(hosted=True, hosted_id=VIDEO)]
     adapters.source.hosted_error = ChatGraphError("Graph capture hosted_content failed with HTTP 500", status_code=500)
     _, result = await run_capture(store, adapters)
     assert result.outcome == "complete" and result.item_count == 2
     assert adapters.source.hosted_downloads == 1
+
+
+async def test_an_image_still_answering_500_is_a_failure_read_again_next_run(store, adapters):
+    """F-P1-3: only a hosted video's 500 is Microsoft's final answer. An image or audio item that still
+    answers 5xx after the retries is not memoised unavailable: the chat is PARTIAL and the next read
+    fetches it again."""
+    from shared.chat_capture_graph import ChatGraphError
+    adapters.source.messages = [message(hosted=True)]
+    adapters.source.hosted_error = ChatGraphError("Graph capture hosted_content failed with HTTP 500", status_code=500)
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "partial"
+    fetched = adapters.source.hosted_downloads
+    adapters.source.hosted_error = None
+    _, again = await run_capture(store, adapters)
+    assert again.outcome == "complete" and adapters.source.hosted_downloads > fetched
 
 
 async def test_daily_schedule_reuses_an_unchanged_chat_and_reconciles_weekly(store, adapters, monkeypatch):
@@ -1721,7 +1740,7 @@ async def test_unavailable_content_does_not_make_a_chat_changed(store, adapters,
     reusable by both incremental paths (own unchanged capture and the delta bulk link)."""
     from shared.chat_capture_graph import ChatGraphError
     monkeypatch.setenv("CHAT_INCREMENTAL_REUSE", "true")
-    adapters.source.messages = [message(hosted=True)]
+    adapters.source.messages = [message(hosted=True, hosted_id=VIDEO)]
     adapters.source.hosted_error = ChatGraphError("Graph capture hosted_content failed with HTTP 500", status_code=500)
     first_scope, first = await run_capture(store, adapters)
     assert first.outcome == "complete"
@@ -1743,7 +1762,7 @@ async def test_rereading_a_chat_does_not_retry_hosted_content_recorded_unavailab
     recorded unavailable stays so; a new hosted item in the chat is still fetched."""
     from shared.chat_capture_graph import ChatGraphError
     from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
-    adapters.source.messages = [message(hosted=True), dict(message("other"), id="other")]
+    adapters.source.messages = [message(hosted=True, hosted_id=VIDEO), dict(message("other"), id="other")]
     adapters.source.hosted_error = ChatGraphError("Graph capture hosted_content failed with HTTP 500", status_code=500)
     await run_capture(store, adapters)
     assert adapters.source.hosted_downloads == 1
@@ -1758,6 +1777,20 @@ async def test_rereading_a_chat_does_not_retry_hosted_content_recorded_unavailab
     adapters.source.messages.append(hosted_message(1))                    # a new image is captured normally
     _, grown = await run_capture(store, adapters)
     assert grown.outcome == "complete" and grown.item_count == 5 and adapters.source.hosted_downloads > 1
+
+
+async def test_an_image_recorded_unavailable_by_an_older_build_is_fetched_again(store, adapters):
+    """Upgrade of F-P1-3: older builds recorded an image's 500 unavailable exactly like a 404, so a
+    re-read skips only hosted videos it recorded unavailable; any other recorded item is asked again."""
+    from shared.chat_capture_graph import ChatGraphError
+    adapters.source.messages = [message(hosted=True), dict(message("other"), id="other")]
+    adapters.source.hosted_error = ChatGraphError("Graph capture hosted_content failed with HTTP 404", status_code=404)
+    _, first = await run_capture(store, adapters)
+    assert first.outcome == "complete" and adapters.source.hosted_downloads == 1
+    adapters.source.hosted_error = None
+    adapters.source.messages[1]["body"] = {"content": "edited"}            # a genuine change: the chat is re-read
+    _, again = await run_capture(store, adapters)
+    assert again.outcome == "complete" and adapters.source.hosted_downloads > 1
 
 
 async def _attachment_links(store, *scopes):
