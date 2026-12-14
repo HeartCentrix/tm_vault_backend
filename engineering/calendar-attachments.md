@@ -86,7 +86,7 @@ sequenceDiagram
 
 ## Live evidence
 
-These checks used two synthetic accounts, Microsoft Graph, isolated PostgreSQL 18,
+The first two checks used two synthetic accounts, Microsoft Graph, isolated PostgreSQL 18,
 and a local, temporary SeaweedFS 4.57 server with three buckets. One resource
 routes to one bucket. They drove worker message intake, provider claims,
 settlement and restore code with an injected authenticated client. Broker
@@ -148,6 +148,43 @@ runtime with production settings. The live write used one small inline file.
 Large file routing and failure accounting were exercised using fixtures.
 The earlier revision discrepancy on a separate development build has no
 confirmed root cause from these tests.
+
+## Six-account verification
+
+A repeat after the restore checked all six synthetic users. Each full run was
+followed by an unchanged incremental. These checks made no tenant writes.
+The source count includes the single restored event. All 12 worker runs
+completed with no pending cursor or parent settlement. All six unchanged
+increments wrote zero new rows.
+
+| Account | Calendars | Events | Files | Inline | Full seconds | Unchanged seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 1 | 8 | 6 | 4 | 2.11 | 0.83 |
+| B | 1 | 10 | 6 | 4 | 3.81 | 0.82 |
+| C | 1 | 8 | 6 | 4 | 2.70 | 1.09 |
+| D | 1 | 7 | 6 | 4 | 1.88 | 0.76 |
+| E | 2 | 12 | 7 | 5 | 3.33 | 1.46 |
+| F | 1 | 10 | 7 | 5 | 2.82 | 0.94 |
+
+
+```mermaid
+flowchart LR
+    Accounts[6 synthetic accounts] --> Calendars[7 calendars]
+    Calendars --> Events[55 matching event IDs and revisions]
+    Events --> Files[38 file records]
+    Files --> Inline[26 inline]
+    Files --> Ordinary[12 other files]
+    Files --> Hash[Compare independent Graph and S3 hashes]
+    Hash --> Keys[37 distinct object keys]
+```
+
+The worker built object names using the content hash within the snapshot
+and timestamp. Two records on the restore account referenced one key with
+identical bytes. The check enumerated the three buckets, matched their
+object keys to the database, downloaded each distinct object directly and
+compared every attachment's hash against its own Graph download. Both
+records had separate IDs. The object count can vary across runs if the two
+uploads occur at different times.
 
 ## Rollout and recovery
 
