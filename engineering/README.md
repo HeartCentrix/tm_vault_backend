@@ -11,3 +11,4 @@
 | Can a failed discovery or export cancellation strand a backup? | [Discovery retries and cancellation](discovery-retries.md) |
 | What happens after a restore loses its final write or needs a different bucket? | [Restore redelivery and storage routing](restore-integrity.md) |
 | Can a selected message lose attachments during restore? | [Mail attachment selection and byte verification](mail-attachment-recovery.md) |
+| Can a zero-second throttle keep retrying forever? | [Binary download retry limits and replay results](binary-download-retries.md) |
