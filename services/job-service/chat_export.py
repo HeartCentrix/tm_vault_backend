@@ -609,15 +609,26 @@ async def cancel(
     if not job:
         raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
     await _ensure_job_access(sess, user, job)
-    # Only flip transient states. Terminal jobs (COMPLETED/FAILED/CANCELLED)
-    # are left alone so we don't overwrite a legit final state.
-    if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
-        return {"status": job.status.value if hasattr(job.status, "value") else str(job.status)}
-    await sess.execute(
+    # Only the chat-export worker settles CANCELLING -> CANCELLED; any other
+    # job (backup, restore-pipeline export) flipped here sat CANCELLING forever.
+    if job.type != JobType.EXPORT or (job.spec or {}).get("kind") != KIND:
+        raise HTTPException(409, detail={"error": "NOT_A_CHAT_EXPORT"})
+    terminal = (JobStatus.COMPLETED, JobStatus.PARTIAL, JobStatus.FAILED, JobStatus.CANCELLED)
+    if job.status in terminal:
+        return {"status": job.status.value}
+    # The worker can finish between authorization and this update.
+    changed = await sess.execute(
         update(Job)
-        .where(Job.id == jid)
+        .where(Job.id == jid, Job.type == JobType.EXPORT, Job.spec.op("->>")("kind") == KIND,
+               Job.status.notin_(terminal))
         .values(status=JobStatus.CANCELLING, updated_at=datetime.now(timezone.utc).replace(tzinfo=None))
+        .execution_options(synchronize_session=False)
     )
+    if changed.rowcount == 0:
+        current = await sess.scalar(select(Job.status).where(Job.id == jid))
+        if current in terminal:
+            return {"status": current.value}
+        raise HTTPException(409, detail={"error": "JOB_CHANGED"})
     await sess.commit()
     return {"status": "CANCELLING"}
 
@@ -643,6 +654,8 @@ async def force_delete(
     # Admin rights are not global: this queues the export blob for deletion,
     # so the job must also live in a tenant this admin is entitled to.
     await _ensure_job_access(sess, user, job)
+    if job.type != JobType.EXPORT or (job.spec or {}).get("kind") != KIND:
+        raise HTTPException(409, detail={"error": "NOT_A_CHAT_EXPORT"})
     new_result = {
         **(job.result or {}),
         "force_deleted": True,
