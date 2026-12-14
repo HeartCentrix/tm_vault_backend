@@ -16,6 +16,14 @@ from shared.graph_client import GraphClient
 from shared import archive_graph
 
 
+@pytest.fixture(autouse=True)
+def _chat_probe(monkeypatch):
+    async def pages(self, url):
+        yield await self._get(url)
+
+    monkeypatch.setattr(GraphClient, "_iter_pages", pages)
+
+
 def _fake_get(archive_id):
     """A stub _get: settings/exchange carries the archive id; every category
     probe (mail/onedrive/contacts/calendar/chats) gets a benign empty body."""

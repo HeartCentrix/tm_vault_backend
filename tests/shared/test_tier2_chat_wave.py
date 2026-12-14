@@ -43,6 +43,10 @@ def _graph(monkeypatch, chat_gate: asyncio.Event, chat_calls: list):
             return {"id": "drive", "quota": {}}
         return {"value": []}
 
+    async def pages(url):
+        yield await get(url)
+
+    monkeypatch.setattr(graph, "_iter_pages", pages)
     monkeypatch.setattr(graph, "_get", get)
     return graph
 

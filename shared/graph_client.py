@@ -7,7 +7,7 @@ import os
 import re
 import httpx
 from shared.graph_ratelimit import parse_retry_after, resend_on_429, retry_wait
-from contextlib import contextmanager, asynccontextmanager
+from contextlib import contextmanager, asynccontextmanager, aclosing
 from contextvars import ContextVar
 from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, List, Optional, Dict, Any, Set, Tuple, Union
 from datetime import date, datetime, timedelta, timezone
@@ -3129,10 +3129,13 @@ class GraphClient:
         # chat_count is exact when one page holds everything, else None
         # (unknown); no code reads it.
         async def _chats():
-            chats = await self._get(
+            # _get follows all nextLinks even when $top is set. Discovery
+            # needs an access probe only. The backup owns the complete walk.
+            async with aclosing(self._iter_pages(
                 f"{self.GRAPH_URL}/users/{user_external_id}/chats"
                 "?$top=50&$select=id,chatType,topic,lastUpdatedDateTime"
-            )
+            )) as pages:
+                chats = await anext(pages)
             chat_list: List[Dict[str, Any]] = chats.get("value", []) or []
             return {
                 "external_id": f"{user_external_id}:chats",
