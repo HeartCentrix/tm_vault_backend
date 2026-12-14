@@ -29,22 +29,28 @@ def _worker():
     return worker
 
 
-async def test_restore_read_uses_the_shard_of_the_items_resource(store, monkeypatch):
+@pytest.mark.parametrize("resource_type,item_type,reader", [
+    (models.ResourceType.USER_CALENDAR, "EVENT_ATTACHMENT", "_download_blob_content"),
+    (models.ResourceType.USER_ARCHIVE, "ARCHIVE_ITEM", "_download_archive_blob"),
+])
+async def test_restore_read_uses_the_shard_of_the_items_resource(
+    store, monkeypatch, resource_type, item_type, reader,
+):
     import shared.database
     from shared.storage.router import router
 
     first, owner = uuid4(), uuid4()
     async with store.factory.begin() as db:
         for rid, name in ((first, "first"), (owner, "owner")):
-            db.add(models.Resource(id=rid, tenant_id=store.tenant, type=models.ResourceType.USER_CALENDAR,
-                                   external_id=f"{name}:calendar", display_name=name))
+            db.add(models.Resource(id=rid, tenant_id=store.tenant, type=resource_type,
+                                   external_id=f"{name}:{resource_type.value}", display_name=name))
         await db.flush()
         snap = models.Snapshot(id=uuid4(), resource_id=owner, backend_id=store.backend,
                                status=models.SnapshotStatus.COMPLETED)
         db.add(snap)
         await db.flush()
         item = models.SnapshotItem(id=uuid4(), snapshot_id=snap.id, tenant_id=store.tenant, external_id="e::a",
-                                   item_type="EVENT_ATTACHMENT", name="a.txt", blob_path="p/a",
+                                   item_type=item_type, name="a.txt", blob_path="p/a",
                                    backend_id=store.backend)
         db.add(item)
 
@@ -54,6 +60,8 @@ async def test_restore_read_uses_the_shard_of_the_items_resource(store, monkeypa
             self.resource = resource
 
         async def download(self, container, path):
+            if item_type == "ARCHIVE_ITEM":
+                assert container == "backup-archive-" + store.tenant.hex[:8]
             return b"owner-bytes" if self.resource == str(owner) else None
 
     class Store:
@@ -64,7 +72,7 @@ async def test_restore_read_uses_the_shard_of_the_items_resource(store, monkeypa
     monkeypatch.setattr(shared.database, "async_session_factory", store.factory)
     async with store.factory() as db:
         loaded = await db.get(models.SnapshotItem, item.id)
-    assert await _worker()._download_blob_content(loaded) == b"owner-bytes"
+    assert await getattr(_worker(), reader)(loaded) == b"owner-bytes"
 
 
 async def test_missing_or_cross_tenant_snapshot_cannot_fall_back_to_default(store):
