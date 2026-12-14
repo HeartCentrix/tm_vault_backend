@@ -4604,6 +4604,8 @@ def contacts_enumeration_degraded_reason(
     if not errs:
         return None
     # 300 chars matches _stamp_snapshot_degraded's truncation.
+    if errs[0].startswith("contact delta"):
+        return f"Incomplete Contacts backup: {errs[0]}"[:300]
     return (
         "contact folder enumeration failed — contacts in custom folders "
         f"were not walked ({errs[0]})"
@@ -4833,10 +4835,7 @@ async def _backup_contacts_for_user(
             except Exception as exc:
                 from shared import resource_progress
                 resource_progress.error(f"contact delta fetch failed: {type(exc).__name__}")
-                logger.warning(
-                    "Contact delta fetch failed on %s: %s %s",
-                    next_url[:120], exc, resource_progress.label(),
-                )
+                logger.warning("Contact delta fetch failed: %s %s", type(exc).__name__, resource_progress.label())
                 # On error we deliberately DO NOT update new_deltas[key]
                 # — the caller will fall back to prior_deltas (or full
                 # fetch on next run if there was none), which is the
@@ -4848,14 +4847,19 @@ async def _backup_contacts_for_user(
                 # the run "succeeds" with 0 contacts, forever. Signal an
                 # eviction so the caller drops the token and the next run
                 # does a full fetch (the OneDrive handler does the same).
-                _cmsg = str(exc)
-                if "410" in _cmsg or "resyncrequired" in _cmsg.lower():
+                # A request ID or cursor containing the digits 410 is not a status.
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
+                if status is None:
+                    status = _extract_http_status(str(exc))
+                code = str(getattr(exc, "code", "") or "").lower()
+                if prior and (status == 410 or code == "resyncrequired" or "resyncrequired" in str(exc).lower()):
                     expired_delta_keys.add(source_key)
                     logger.warning(
                         "Contact deltaLink expired (410) for %s — evicting token, "
                         "next run does a full fetch", source_key,
                     )
-                if require_complete and enumeration_errors is not None:
+                if enumeration_errors is not None:
                     enumeration_errors.append(f"contact delta walk failed ({type(exc).__name__})")
                 return all_rows
             all_rows.extend(page_data.get("value", []) or [])
@@ -4881,7 +4885,7 @@ async def _backup_contacts_for_user(
                 "run re-walks in full",
                 CONTACTS_DELTA_MAX_PAGES, source_key, len(all_rows),
             )
-        if require_complete and enumeration_errors is not None and source_key not in new_deltas:
+        if enumeration_errors is not None and source_key not in new_deltas:
             enumeration_errors.append("contact delta walk returned no final cursor")
         return all_rows
 
@@ -10498,30 +10502,13 @@ class BackupWorker:
                     if _full_contacts and not _contact_enum_errors and snapshot is not None:
                         out_rows += await _unseen_contact_tombstones(snapshot, {r[2] for r in out_rows})
                     folder_names = sorted({r[4] for r in out_rows})
-                    # STASH the new delta links as PENDING — only the ones
-                    # the helper successfully captured a deltaLink for.
-                    # Folders that hit pagination errors retain their prior
-                    # cursor (or stay unset, forcing the next run to do a
-                    # fresh delta walk for that folder only).
-                    #
-                    # The active map may not move here: _fetch_for runs
-                    # BEFORE _backup_one's persist step and before any
-                    # finalize. Writing it here is the OneDrive
-                    # lost-baseline bug — a first run that enumerates
-                    # everything and then dies strands it all behind a
-                    # cursor that says "already captured".
-                    #
-                    # EXCEPTION — a 410-expired cursor leaves the ACTIVE
-                    # map right now, outside the pending/promote gate.
-                    # Graph has already destroyed that stream, so keeping
-                    # the token meant every later run resumed it, failed on
-                    # page 1, and reported 0 contacts for that folder —
-                    # silently, forever. Dropping a cursor is fail-safe
-                    # (worst case the next run re-walks in full); only
-                    # ADVANCING one can lose data, so only eviction is
-                    # allowed to bypass the gate.
-                    _contacts_incomplete = _full_contacts and bool(_contact_enum_errors)
-                    if (_new_contact_deltas or _expired_contact_deltas) and not _contacts_incomplete:
+                    # Stage new links only after a complete walk. Finalization
+                    # promotes them after the corresponding items are durable.
+                    # Drop only a confirmed expired link immediately so the
+                    # next run starts that folder again from the beginning.
+                    if _contact_enum_errors:
+                        _new_contact_deltas = {}
+                    if _new_contact_deltas or _expired_contact_deltas:
                         try:
                             async with async_session_factory() as _cs:
                                 _res = await _cs.get(Resource, resource.id)
@@ -10543,21 +10530,19 @@ class BackupWorker:
                                             ) or {}
                                         )
                                         for _dead_key in _expired_contact_deltas:
-                                            _active_contacts.pop(_dead_key, None)
+                                            if _active_contacts.get(_dead_key) == _prior_contact_deltas.get(_dead_key):
+                                                _active_contacts.pop(_dead_key, None)
                                         _ed_contacts[CONTACTS_DELTAS_KEY] = (
                                             _active_contacts
                                         )
                                     _res.extra_data = _ed_contacts
                                     await _cs.commit()
                         except Exception as _ed_err:
-                            print(
-                                f"[{self.worker_id}] [USER_CONTACTS] "
-                                f"stash deltas failed: "
-                                f"{type(_ed_err).__name__}: {_ed_err}"
-                            )
+                            _contact_enum_errors.append(f"contact delta save failed ({type(_ed_err).__name__})")
+                            logger.warning("Contact delta save failed: %s", type(_ed_err).__name__)
                     _contacts_reason = (
                         f"Incomplete Contacts full backup: {_contact_enum_errors[0]}"[:300]
-                        if _contacts_incomplete else contacts_enumeration_degraded_reason(_contact_enum_errors)
+                        if _full_contacts and _contact_enum_errors else contacts_enumeration_degraded_reason(_contact_enum_errors)
                     )
                     if _contacts_reason and snapshot is not None:
                         print(

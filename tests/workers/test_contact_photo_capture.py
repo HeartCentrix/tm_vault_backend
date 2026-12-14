@@ -184,6 +184,11 @@ def test_user_contacts_handler_passes_a_photo_store():
     (False, None, ["c2"]),
     (True, "photo", ["c2", "c4"]),
     (True, "delta", ["c1", "c2"]),
+    (False, "delta", ["c2"]),
+    (False, "cycle", ["c2"]),
+    (False, "missing_cursor", ["c2"]),
+    (False, "expired", ["c2"]),
+    (False, "transient", ["c2"]),
 ])
 async def test_contacts_backup_preserves_active_cursors(monkeypatch, full, failure, expected):
     from copy import deepcopy
@@ -207,8 +212,18 @@ async def test_contacts_backup_preserves_active_cursors(monkeypatch, full, failu
 
     class Graph(_FakeGraph):
         async def _get(self, url, params=None):
-            if failure == "delta" and "/contactFolders/f1/contacts/delta" in url:
-                raise RuntimeError("incomplete enumeration")
+            if "/contactFolders/f1/contacts/delta" in url:
+                from shared.provider_read import ProviderReadError
+                if failure == "delta":
+                    raise RuntimeError("incomplete enumeration")
+                if failure == "cycle":
+                    raise ProviderReadError("page_cursor_cycle")
+                if failure == "missing_cursor":
+                    return {"value": []}
+                if failure == "expired":
+                    raise _http_error(410)
+                if failure == "transient":
+                    raise RuntimeError("503 upstream failure, request ID contains 410")
             if "/mailFolders(" in url:
                 return {"value": []}
             return await super()._get(url, params)
@@ -246,11 +261,13 @@ async def test_contacts_backup_preserves_active_cursors(monkeypatch, full, failu
                                   {"type": "FULL" if full else "INCREMENTAL"})
 
     assert sorted(row[2] for row in rows if "photo" in row[3]) == expected
+    if failure == "expired":
+        prior.pop("f1")
     assert resource.extra_data["contacts_deltas"] == prior
     # Only a complete full walk may read "absent" as "deleted".
     assert ("gone" in {row[2] for row in rows}) == (full and not failure) == bool(tombstoned)
     if failure:
-        assert degraded and failure in degraded[0]
+        assert degraded and (failure if full else "delta") in degraded[0]
         assert "contacts_deltas_pending" not in resource.extra_data
     else:
         assert not degraded
