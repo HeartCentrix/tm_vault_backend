@@ -105,3 +105,21 @@ snapshot, work receipt and no pending settlement. Repeat from the committed
 cursor with no changes, then with one known synthetic addition. Resolve the
 latest IDs across the restore chain and compare with a fresh source listing.
 Keep credentials and raw contact records outside the repository.
+
+## First backup from the user row
+
+A click on **Protection → Users → Backup now** has no mode selector. The tenant service now requests a full walk when the user and every accessible child have no previous backup. Each batch carries a single request mode. Existing and mixed histories retain the previous behavior so a newly provisioned child cannot force a second full read of the whole account.
+
+```mermaid
+flowchart LR
+    A[First click on a fresh user] --> B[Discover eligible workloads]
+    B --> C[Before, always send fullBackup false]
+    B --> D{Any eligible resource with history?}
+    D -- No --> E[Request a full walk]
+    D -- Yes --> F[Keep ordinary incremental dispatch]
+    E --> G[Workers check the captured inventory]
+    F --> G
+    G --> H[Each handler independently decides whether it has a standalone recovery point]
+```
+
+On the isolated Azure dev service, a fresh user triggered two jobs with the full flag off on the original build. A second fresh user triggered two jobs with the flag on after the change. Both used the Chrome UI, one manual policy per user and SeaweedFS. The first-run label in Activity, the dispatch flag and the stored snapshot type have different meanings. No snapshot was relabeled. The tests in `tests/services/test_backup_now_discovery_failure.py` cover all four parent and child history combinations, ineligible children and discovery failure. They passed along with the batch scope and explicit full request tests. The dispatch check alone cannot certify content completeness.
