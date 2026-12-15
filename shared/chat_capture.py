@@ -31,7 +31,10 @@ from shared.chat_catalogue_identity import (
     _digest, _payload, authentication_context_fingerprint, canonical_version_fingerprint, metadata_only_attachment,
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
-from shared.chat_capture_graph import EXTERNAL_TENANT_FILE, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged, ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source
+from shared.chat_capture_graph import (
+    EXTERNAL_LINK, EXTERNAL_TENANT_FILE, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged,
+    ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source,
+)
 from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
     same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
@@ -63,6 +66,7 @@ class ChatObservationLedger:
     def __init__(self, scope, observation_hash_version=1):
         self.observation_hash_version = validate_observation_hash_version(observation_hash_version)
         self.scope = scope
+        self.external_references = 0
         handle = tempfile.NamedTemporaryFile(prefix="chat-observation-", suffix=".sqlite", delete=False)
         self.path = handle.name
         handle.close()
@@ -83,6 +87,8 @@ class ChatObservationLedger:
     def __exit__(self, *exc):
         self.db.close()
         os.unlink(self.path)
+        if self.external_references:
+            logger.info("chat_external_references count=%d %s", self.external_references, resource_progress.label())
 
     def expect(self, observation, item_type, graph_id, parent_graph_id, *, required):
         key = qualified_chat_item_key(self.scope.chat_id, item_type, graph_id, parent_graph_id)
@@ -185,6 +191,11 @@ class ChatObservationLedger:
         return self.db.execute("SELECT COUNT(*) FROM observed WHERE pass=? AND binary=1", (observation,)).fetchone()[0]
 
     def failure(self, observation, phase, error, graph_id=None, parent_id=None):
+        # External cards retain their metadata and unavailable marker. Counting
+        # every card as an error can bury genuine failures in a large chat.
+        if phase == "CHAT_ATTACHMENT" and getattr(error, "code", None) == EXTERNAL_LINK:
+            self.external_references += 1
+            return
         # Exception text can contain signed URLs. Retain only typed diagnostics.
         status = getattr(error, "status_code", None)
         if type(status) is not int:
@@ -446,28 +457,30 @@ def _hosted_marker(message):
                                                         separators=(",", ":")).encode()).hexdigest()
 
 
-async def _known_file(factory, scope, graph_id):
+async def _known_file(factory, scope, graph_id, parent_id):
     """(drive id, item id) an earlier capture of this attachment downloaded, or None."""
     async def find(session):
         return (await session.execute(select(ChatItemVersion.content).where(
             ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
             ChatItemVersion.item_type == "CHAT_ATTACHMENT", func.md5(ChatItemVersion.graph_id) == hashlib.md5(graph_id.encode()).hexdigest(),
-            ChatItemVersion.graph_id == graph_id, ChatItemVersion.object_id.is_not(None))
+            ChatItemVersion.graph_id == graph_id, ChatItemVersion.parent_graph_id == parent_id,
+            ChatItemVersion.object_id.is_not(None))
             .order_by(ChatItemVersion.created_at.desc()).limit(1))).scalar()
     content = await run_catalogue_transaction(factory, find)
     known = (content.get("source_drive_id"), content.get("source_item_id")) if isinstance(content, dict) else (None,)
     return known if all(isinstance(part, str) and part for part in known) else None
 
 
-async def _resolve_attachment(factory, scope, source_client, graph_id, payload):
-    """A file link Microsoft refuses (403) or no longer finds (404): a renamed or moved file keeps its
+async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload):
+    """A link Graph cannot resolve (400, 403 or 404): a renamed or moved file keeps its
     driveItem id, so the id an earlier capture stored still opens it (dev tenant 2026-12-07). By id,
     404 means deleted (recorded unavailable) and 403 a drive we cannot read (stays unresolved)."""
     try:
         return await source_client.resolve_file(payload.get("contentUrl"))
     except ChatGraphError as exc:
-        if (getattr(exc, "status_code", None) not in (403, 404) or getattr(exc, "code", None) == EXTERNAL_TENANT_FILE
-                or (known := await _known_file(factory, scope, graph_id)) is None):
+        if (getattr(exc, "status_code", None) not in (400, 403, 404)
+                or getattr(exc, "code", None) == EXTERNAL_TENANT_FILE
+                or (known := await _known_file(factory, scope, graph_id, parent_id)) is None):
             raise
     return await source_client.refresh_file(*known)
 
@@ -476,7 +489,7 @@ async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
                   graph_id, parent_id, payload, stage, file_versions=None, hosted_marker=None, file_inflight=None,
                   deferred=None):
     file = item_type == "CHAT_ATTACHMENT"
-    raw = await _resolve_attachment(factory, scope, source_client, graph_id, payload) if file else None
+    raw = await _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload) if file else None
     payload = dict(payload)
     if file and isinstance(raw.get("file"), dict) and isinstance(raw["file"].get("mimeType"), str):
         payload["captured_content_type"] = raw["file"]["mimeType"]
@@ -1954,7 +1967,7 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
     (_shared_latest_changes). ``whole_snapshot``: ``scopes`` are every chat of this backup; when all of
     them link and match the source backup exactly, the backup points at it instead (_point_at_source).
     ``changed_since(since, until)``: one per-user sweep naming the chats with a message modified since the
-    earliest reading of these chats; only those take the per-chat check (any sweep error: all of them do)."""
+    earliest reading of these chats. Positive hints are checked first. Silence never proves coverage."""
     if not scopes:
         return set()
     from shared.snapshot_reuse import items_snapshot_id
@@ -1993,10 +2006,9 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
     to_check = [attempt.chat_id for attempt, *_ in eligible]
     swept = await _sweep_changed_chats(changed_since, any_scope.principal_id, now, overlap,
                                        [observed for _, _, observed, _ in eligible]) if eligible else None
-    if swept is not None:
-        to_check = [cid for cid in to_check if cid in swept]
-    latest = {cid: None for cid in (attempt.chat_id for attempt, *_ in eligible)}
-    latest.update(await _shared_latest_changes(run_key, any_scope.tenant_id, to_check, latest_change))
+    if swept:
+        to_check.sort(key=lambda cid: cid not in swept)
+    latest = await _shared_latest_changes(run_key, any_scope.tenant_id, to_check, latest_change)
     already_read = await _changes_already_read(session_factory, {
         attempt.chat_id: (inventory.id, latest[attempt.chat_id]) for attempt, inventory, observed, _ in eligible
         if latest[attempt.chat_id] and observed - overlap < latest[attempt.chat_id] <= observed})
@@ -2348,9 +2360,11 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                     return await run_catalogue_transaction(session_factory, finish)
             except ProviderTurnDeferred as deferred:
                 execution = current_execution()
+                due = deferred.next_eligible_at
+
                 async def suspend(session):
                     await catalogue.suspend_capture(session, lease=keeper.lease, claim=execution.claim,
-                        unit_key=unit.key, next_eligible_at=deferred.next_eligible_at)
+                        unit_key=unit.key, next_eligible_at=due)
                 await run_catalogue_transaction(session_factory, suspend)
                 raise
             except asyncio.CancelledError:

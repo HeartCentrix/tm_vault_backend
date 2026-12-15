@@ -123,6 +123,86 @@ def validate_cursor(url, base, phase, folder_id):
     return url
 
 
+async def reconcile_archive_root(graph, scope, page, progress):
+    """Repair a short single-page root before publishing its work and completion receipt."""
+    from urllib.parse import quote
+    import httpx
+    from shared.provider_read import ProviderReadError
+
+    if (scope['phase'] != 'root' or scope['page_ordinal'] or not isinstance(page, dict)
+            or page.get('@odata.nextLink') is not None or not isinstance(page.get('value'), list)
+            or not page['value'] or len(page['value']) > 10000):
+        return page
+    rows = page['value']
+    base = page_base(page, scope['base_url'])
+    parent = rows[0].get('parentFolderId') if isinstance(rows[0], dict) else None
+    # A parent count cannot describe a page combining different locations or parents.
+    if (not isinstance(parent, str) or not parent or any(
+            not isinstance(f, dict) or f.get('parentFolderId') != parent or folder_base(f, base) != base
+            for f in rows)):
+        return page
+    if parent in ('.', '..'):
+        raise ArchivePageError('invalid archive root parent')
+    if not all(isinstance(f.get('id'), str) and f['id'] for f in rows):
+        raise ArchivePageError('archive root identity missing')
+    original = {f['id'] for f in rows}
+    if len(original) != len(rows):
+        raise ArchivePageError('archive root identity duplicated')
+    try:
+        info = await graph._get(base + '/' + quote(parent, safe=''), on_activity=progress)
+        if not isinstance(info, dict) or info.get('id') != parent:
+            raise ArchivePageError('archive parent identity mismatch')
+        declared = info.get('childFolderCount')
+        if type(declared) is not int or declared < 0:
+            raise ArchivePageError('archive parent count missing')
+        if declared == len(original):
+            return page
+        if declared < len(original) or declared > 10000:
+            raise ArchivePageError('archive root count outside page bounds')
+
+        # A second childFolders call may omit the same folder. Only add siblings
+        # proved by the final state of a fresh, same-mailbox folder delta.
+        delta = base + '/delta'
+        siblings, seen = {}, set()
+        complete = False
+
+        async def collect(data, url):
+            nonlocal complete
+            if (complete or url in seen or len(seen) >= 10000 or not isinstance(data, dict)
+                    or not isinstance(data.get('value'), list)):
+                raise ArchivePageError('incomplete archive root delta')
+            validate_cursor(url, delta, 'root', '')
+            seen.add(url)
+            final = '@odata.deltaLink' in data
+            link = data.get('@odata.deltaLink' if final else '@odata.nextLink')
+            if final == ('@odata.nextLink' in data) or not isinstance(link, str) or not link:
+                raise ArchivePageError('ambiguous archive root delta')
+            validate_cursor(link, delta, 'root', '')
+            if not final and link in seen:
+                raise ArchivePageError('repeated archive root delta')
+            for f in data['value']:
+                if not isinstance(f, dict) or not isinstance(f.get('id'), str) or not f['id']:
+                    raise ArchivePageError('missing archive delta folder identity')
+                siblings.pop(f['id'], None)
+                if '@removed' not in f and f.get('parentFolderId') == parent and folder_base(f, base) == base:
+                    siblings[f['id']] = f
+            if len(siblings) > 10000:
+                raise ArchivePageError('archive root descriptor limit exceeded')
+            complete = final
+
+        await graph._get(delta, {'includeHiddenFolders': 'true'}, on_activity=progress, on_page=collect)
+    except (httpx.HTTPError, ProviderReadError) as exc:
+        # Only a denial on the original read may become a refused root.
+        # Preserve admission cooldowns and transient provider retry semantics.
+        status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
+        if status not in (403, 404, 410, 423):
+            raise
+        raise ArchivePageError('archive root cross-check unavailable') from exc
+    if not complete or len(siblings) != declared or not original.issubset(siblings):
+        raise ArchivePageError('archive parent and folder delta disagree')
+    return {**page, 'value': rows + [siblings[k] for k in sorted(siblings.keys() - original)]}
+
+
 @dataclass(frozen=True)
 class ArchiveFence:
     snapshot_id: UUID
@@ -431,6 +511,7 @@ class ArchiveCapture:
                 return
             proof[key] = proof.get(key, 0) + 1
             proof.setdefault('original_count', row.declared_count)
+            proof.setdefault('original_observed', row.observed_count)
             row.evidence = {**(row.evidence or {}), 'count_reconciliation': proof}
             request = row.base_url + '/' + row.folder_id
         try:
@@ -460,6 +541,8 @@ class ArchiveCapture:
                 row = await self._scope(db, scope)
                 proof = dict(row.evidence['count_reconciliation'])
                 proof['metadata_unavailable'] = True
+                proof['metadata_status'] = status if isinstance(status, int) else None
+                proof['metadata_phase'] = 'after' if after else 'before'
                 proof[done] = True
                 row.evidence = {**row.evidence, 'count_reconciliation': proof}
                 row.state, row.gap_kind = 'unresolved', 'count_metadata_unavailable'
@@ -514,70 +597,38 @@ class ArchiveCapture:
                 else:
                     await self._refresh_count(scope, read_folder, after=True)
 
-    async def _explain_hidden_children(self, read_folder):
-        """A short childFolders listing is no loss when Graph's hidden system folders make up the
-        difference (Contacts declares 7, lists 0, includeHiddenFolders=true returns all 7) or when
-        it is Conversation History's one child Graph never lists (v1.0 and beta, live 2026-11-06).
-        Hidden folders are counted, not backed up; any other shortfall stays a gap."""
-        async with self.factory() as db:
-            rows = list((await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
-                Folder.capture_generation == self.generation, Folder.state == 'unresolved',
-                Folder.phase == 'children', Folder.gap_kind == 'count_shortfall').limit(100))).all())
-            # A shortfall already through count reconciliation stays its gap (its proof is not stable).
-            scopes = [{c.name: getattr(r, c.key) for c in Folder.__table__.columns} for r in rows
-                      if 'count_reconciliation' not in (r.evidence or {})]
-        for scope in scopes:
-            url, ids = f"{scope['base_url']}/{scope['folder_id']}/childFolders?includeHiddenFolders=true&$top=200", set()
-            try:
-                for _ in range(50):
-                    page = await read_folder(url)
-                    ids.update(c['id'] for c in page.get('value', []) if isinstance(c, dict) and c.get('id'))
-                    url = page.get('@odata.nextLink')
-                    if not url:
-                        break
-            except Exception:
-                continue  # unexplained: the normal repair path still re-reads it
-            declared, observed = scope['declared_count'] or 0, scope['observed_count'] or 0
-            # ponytail: matches the English folder name; a localized Conversation History stays a gap.
-            unlisted = 1 if (declared - max(len(ids), observed) == 1
-                             and (scope['display_path'] or '').rsplit('/', 1)[-1] == 'Conversation History') else 0
-            if len(ids) + unlisted < declared:
-                continue
-            async with self.factory.begin() as db:
-                await self.lock(db)
-                row = await self._scope(db, scope)
-                if (row.state, row.gap_kind) != ('unresolved', 'count_shortfall'):
-                    continue
-                row.state, row.gap_kind = 'complete', None
-                extra = {'unlisted_system_children': unlisted} if unlisted else {'hidden_children': len(ids) - observed}
-                row.evidence = {**(row.evidence or {}), **extra}
-
     async def repair(self, read_folder=None):
         """One finite repair turn, respecting persisted provider cooldowns."""
-        if read_folder:
-            await self._explain_hidden_children(read_folder)
-        async with self.factory.begin() as db:
-            await self.lock(db)
-            rows = list((await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
-                Folder.capture_generation == self.generation, Folder.state == 'unresolved',
-                Folder.phase.in_(('root', 'items', 'children')), Folder.logical_attempts < 2,
-                Folder.gap_kind != 'location_cap',
-                (Folder.not_before.is_(None) | (Folder.not_before <= func.now()))).limit(100))).all())
-            restart = []
-            refresh = []
-            for scope in rows:
-                if scope.next_url:
-                    scope.state = 'pending'
-                elif scope.restart_count < 1:
-                    descriptor = {c.name: getattr(scope, c.key) for c in Folder.__table__.columns}
-                    restart.append(descriptor)
-                    if read_folder and scope.phase != 'root' and scope.gap_kind == 'count_shortfall':
-                        refresh.append(descriptor)
-        for scope in refresh:
-            await self._refresh_count(scope, read_folder)
-        for scope in restart:
-            await self.restart(scope)
-        return len(rows)
+        # Hidden folders need their own item work. A matching count alone cannot certify them.
+        # Visit each eligible scope at most once, even if the repair itself fails.
+        # LIMIT alone previously left every scope after the first batch untouched.
+        after, total = '', 0
+        while True:
+            async with self.factory.begin() as db:
+                await self.lock(db)
+                rows = list((await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
+                    Folder.capture_generation == self.generation, Folder.state == 'unresolved',
+                    Folder.phase.in_(('root', 'items', 'children')), Folder.logical_attempts < 2,
+                    Folder.scope_key > after, Folder.gap_kind != 'location_cap',
+                    (Folder.not_before.is_(None) | (Folder.not_before <= func.now()))).order_by(Folder.scope_key).limit(100))).all())
+                restart = []
+                refresh = []
+                for scope in rows:
+                    if scope.next_url:
+                        scope.state = 'pending'
+                    elif scope.restart_count < 1:
+                        descriptor = {c.name: getattr(scope, c.key) for c in Folder.__table__.columns}
+                        restart.append(descriptor)
+                        if read_folder and scope.phase != 'root' and scope.gap_kind == 'count_shortfall':
+                            refresh.append(descriptor)
+            for scope in refresh:
+                await self._refresh_count(scope, read_folder)
+            for scope in restart:
+                await self.restart(scope)
+            total += len(rows)
+            if len(rows) < 100:
+                return total
+            after = rows[-1].scope_key
 
     async def manifest_batch(self, *, after='', limit=128, state=None):
         clause = ' AND i.state=:state' if state else ''
@@ -636,31 +687,43 @@ class ArchiveCapture:
     async def classify(self, prior_id, *, force_full=False, copy_collection=None):
         await self._analyze()
         after = ''
-        while batch := await self.manifest_batch(after=after):
-            after = batch[-1]['external_id']
-            ids = [r['external_id'] for r in batch]
+        while True:
             async with self.factory.begin() as db:
                 await _bounded(db)
                 await self.lock(db)
-                # An auto-expanding archive serves one item under several mailbox locations / folder
-                # facets; only a changed changeKey (NULL included) is a different identity.
-                await db.execute(text('''WITH current AS (
+                # Page only unclassified identities. Re-read every non-excluded facet in
+                # that page for conflicting observations, including already processed ones.
+                # Pick and transition the page under one fence. A restart need only scan
+                # for the remaining discovered rows, without transferring descriptors.
+                after, advanced = (await db.execute(text('''WITH page AS (
+                    SELECT DISTINCT i.external_id
+                    FROM archive_item_work i JOIN archive_folder_work f
+                      ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
+                     AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
+                    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded'
+                      AND i.external_id > :after AND i.state='discovered'
+                    ORDER BY i.external_id LIMIT 1024
+                ), current AS (
                     SELECT i.external_id, count(DISTINCT jsonb_build_array(i.change_key)) AS proofs,
                         bool_or(i.gap_kind IS NOT NULL) AS failed
                     FROM archive_item_work i JOIN archive_folder_work f
                       ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
-                    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' AND i.external_id=ANY(:ids)
-                    GROUP BY i.external_id)
-                    UPDATE archive_item_work i SET state=CASE WHEN c.proofs>1 OR c.failed THEN 'failed'
-                        WHEN NOT :full AND i.change_key IS NOT NULL AND EXISTS (
+                    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' AND i.external_id IN (SELECT external_id FROM page)
+                    GROUP BY i.external_id),
+                changed AS (UPDATE archive_item_work i SET state=CASE WHEN c.proofs>1 OR c.failed THEN 'failed'
+                        WHEN NOT :full AND i.change_key ~ '[^[:space:]]' AND EXISTS (
                           SELECT 1 FROM snapshot_items_effective(CAST(:prior AS uuid)) p WHERE p.item_type='ARCHIVE_ITEM'
                           AND p.external_id=i.external_id AND COALESCE(p.metadata->>'changeKey',p.metadata->>'change_key')=i.change_key
                           AND p.blob_path IS NOT NULL AND p.content_hash IS NOT NULL AND NOT COALESCE(p.is_deleted,false))
                           THEN 'copy_pending' ELSE 'export_pending' END,
                         gap_kind=CASE WHEN c.proofs>1 OR c.failed THEN 'identity_conflict' ELSE NULL END
                     FROM current c WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=c.external_id
-                    AND i.state='discovered' '''), self.params(ids=ids, prior=prior_id, full=force_full))
-            self.on_progress(advance=len(ids))
+                    AND i.state='discovered')
+                SELECT max(external_id), count(*) FROM page'''),
+                    self.params(after=after, prior=prior_id, full=force_full))).one()
+            if not advanced:
+                break
+            self.on_progress(advance=advanced)
         if not prior_id or (not force_full and await self._point_at_prior(prior_id)) or await self._overlay(prior_id):
             return
         self.on_progress('archive carry', done=0)
@@ -682,7 +745,7 @@ class ArchiveCapture:
         import os
         if os.getenv('ARCHIVE_UNCHANGED_REUSE_ENABLED', 'true').strip().lower() in ('0', 'false', 'no', 'off'):
             return False
-        census = await self.summary()
+        census = await self.summary(census_only=True)
         if census['scopes_pending'] or not census['items_enumerated']:
             return False
         self.on_progress('archive reuse')
@@ -912,10 +975,12 @@ class ArchiveCapture:
                     WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=p.external_id AND f.state<>'excluded')
                  ) candidates ORDER BY ordinal, folder_path, external_id LIMIT :limit'''), self.params(prior=prior, limit=min(limit, 60)))).all())
 
-    async def summary(self, db=None):
+    async def summary(self, db=None, *, census_only=False):
+        """Pre-export callers need counts only. Publication always verifies the complete inventory."""
         if db is None:
             async with self.factory() as session:
-                return await self.summary(session)
+                await _bounded(session)
+                return await self.summary(session, census_only=census_only)
         folder = (await db.execute(text('''SELECT count(*) FILTER (WHERE phase='root' AND logical_attempts>0) AS locations_walked,
             count(*) FILTER (WHERE phase='root') AS locations_planned,
             count(*) FILTER (WHERE state='complete' AND terminal_page AND
@@ -930,24 +995,14 @@ class ArchiveCapture:
                     COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true')) AS folders_failed,
             count(*) AS scopes_planned FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen
             AND phase NOT IN ('receipt','membership') AND state<>'excluded' '''), self.params())).mappings().one()
-        counts = (await db.execute(text('''WITH current AS (
-            SELECT i.external_id, bool_and(i.state='stored' AND s.id IS NOT NULL
-              AND s.content_hash=i.receipt->>'hash' AND s.blob_path=i.receipt->>'blob_path'
-              AND s.content_size=(i.receipt->>'size')::bigint AND s.backend_id::text=i.receipt->>'backend_id'
-              AND s.encryption_key_id IS NOT DISTINCT FROM i.receipt->>'encryption_key_id'
-              AND s.backup_version IS NOT DISTINCT FROM (i.receipt->>'backup_version')::integer
-              AND COALESCE(s.metadata->>'changeKey',s.metadata->>'change_key') IS NOT DISTINCT FROM i.change_key) AS stored
-            FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
-              AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
-            LEFT JOIN snapshot_items_effective(CAST(:sid AS uuid)) s ON s.id=i.receipt_item_id AND s.external_id=i.external_id AND s.item_type='ARCHIVE_ITEM'
-            WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' GROUP BY i.external_id)
-            SELECT count(*) AS items_enumerated,count(*) FILTER (WHERE stored) AS files_succeeded,
-              count(*) FILTER (WHERE NOT COALESCE(stored,false)) AS items_failed FROM current'''), self.params())).mappings().one()
-        samples = (await db.execute(text('''SELECT phase, COALESCE(gap_kind,'count_reconciliation_pending') AS kind, folder_id, display_path AS path, observed_count, declared_count
+        samples = (await db.execute(text('''SELECT phase, COALESCE(gap_kind,'count_reconciliation_pending') AS kind, folder_id, display_path AS path, observed_count, declared_count,
+            evidence->'count_reconciliation'->>'metadata_status' AS metadata_status,
+            evidence->'count_reconciliation'->>'metadata_phase' AS metadata_phase,
+            evidence->'count_reconciliation'->>'original_observed' AS first_observed
             FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen AND phase NOT IN ('receipt','membership')
             AND (state NOT IN ('complete','excluded') OR (state='complete' AND evidence->'count_reconciliation' IS NOT NULL
                 AND COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true')) ORDER BY scope_key LIMIT 20'''), self.params())).mappings()
-        result = {**dict(folder), **dict(counts), 'folder_failures': [dict(r) for r in samples]}
+        result = {**dict(folder), 'folder_failures': [dict(r) for r in samples]}
         # Shared child work can have observations from multiple parent lists.
         # A restarted parent must not silently erase another list's required child.
         missing_members = await db.scalar(text('''SELECT count(DISTINCT required.key)
@@ -964,6 +1019,33 @@ class ArchiveCapture:
             result['folders_failed'] += missing_members
             result['folder_failures'].append({'phase': 'membership', 'kind': 'required_folder_not_covered',
                 'count': missing_members})
+        if census_only:
+            result['items_enumerated'] = await db.scalar(text('''SELECT count(DISTINCT i.external_id)
+                FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id
+                  AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key
+                  AND f.scope_generation=i.scope_generation
+                WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' '''), self.params())
+            return result
+        # A new archive may be estimated at one row. A nested loop can then
+        # read the entire effective inventory once per item. Constrain just
+        # this whole-snapshot join, restoring the caller's setting afterwards.
+        previous = await db.scalar(text('SHOW enable_nestloop'))
+        await db.execute(text('SET LOCAL enable_nestloop = off'))
+        counts = (await db.execute(text('''WITH current AS (
+            SELECT i.external_id, bool_and(COALESCE(i.state='stored' AND s.id IS NOT NULL
+              AND s.content_hash=i.receipt->>'hash' AND s.blob_path=i.receipt->>'blob_path'
+              AND s.content_size=(i.receipt->>'size')::bigint AND s.backend_id::text=i.receipt->>'backend_id'
+              AND s.encryption_key_id IS NOT DISTINCT FROM i.receipt->>'encryption_key_id'
+              AND s.backup_version IS NOT DISTINCT FROM (i.receipt->>'backup_version')::integer
+              AND COALESCE(s.metadata->>'changeKey',s.metadata->>'change_key') IS NOT DISTINCT FROM i.change_key,false)) AS stored
+            FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
+              AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
+            LEFT JOIN snapshot_items_effective(CAST(:sid AS uuid)) s ON s.id=i.receipt_item_id AND s.external_id=i.external_id AND s.item_type='ARCHIVE_ITEM'
+            WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' GROUP BY i.external_id)
+            SELECT count(*) AS items_enumerated,count(*) FILTER (WHERE stored) AS files_succeeded,
+              count(*) FILTER (WHERE NOT COALESCE(stored,false)) AS items_failed FROM current'''), self.params())).mappings().one()
+        await db.execute(text("SELECT set_config('enable_nestloop', :old, true)"), {'old': previous})
+        result.update(counts)
         totals = (await db.execute(text('''SELECT COALESCE(sum(content_size),0) FROM snapshot_items_effective(CAST(:sid AS uuid))'''),
             {'sid': self.fence.snapshot_id})).scalar()
         exported = (await db.execute(text('''SELECT count(*),COALESCE(sum(size),0) FROM (
@@ -1066,24 +1148,24 @@ class ArchiveCapture:
 
     async def resolve_copies(self, db, *, ids=None):
         """A queued intent is not a receipt; validate completed tasks and bytes."""
-        after = ''
-        while True:
-            query = select(Item).outerjoin(CopyWorkTask, CopyWorkTask.id == Item.copy_task_id).where(
-                Item.snapshot_id == self.fence.snapshot_id, Item.capture_generation == self.generation,
-                Item.state.in_(('copy_pending', 'stored')), Item.receipt['kind'].as_string() == 'copy',
-                Item.external_id > after,
-                (Item.copy_task_id.is_(None) | (CopyWorkTask.state == 'COMPLETED')))
-            if ids is not None:
-                query = query.where(Item.external_id.in_(ids))
-            ready = (await db.scalars(query.order_by(Item.external_id, Item.scope_key).limit(128))).all()
-            if not ready:
-                break
-            after = ready[-1].external_id
-            actual = await self._attachment_receipts(db, self.fence.snapshot_id, [item.external_id for item in ready])
-            for item in ready:
-                if (item.receipt or {}).get('attachments') != actual[item.external_id]:
-                    item.state, item.gap_kind = 'failed', 'attachment_receipt_conflict'
-            await db.flush()
+        # Stream the candidates once. Paging by external_id alone skipped
+        # equal IDs straddling batches and repeatedly rescanned the ledger.
+        query = select(Item).outerjoin(CopyWorkTask, CopyWorkTask.id == Item.copy_task_id).where(
+            Item.snapshot_id == self.fence.snapshot_id, Item.capture_generation == self.generation,
+            Item.state.in_(('copy_pending', 'stored')), Item.receipt['kind'].as_string() == 'copy',
+            (Item.copy_task_id.is_(None) | (CopyWorkTask.state == 'COMPLETED')))
+        if ids is not None:
+            query = query.where(Item.external_id.in_(ids))
+        candidates = await db.stream_scalars(query.execution_options(yield_per=1024))
+        try:
+            async for ready in candidates.partitions(1024):
+                actual = await self._attachment_receipts(db, self.fence.snapshot_id, [item.external_id for item in ready])
+                for item in ready:
+                    if (item.receipt or {}).get('attachments') != actual[item.external_id]:
+                        item.state, item.gap_kind = 'failed', 'attachment_receipt_conflict'
+                await db.flush()
+        finally:
+            await candidates.close()
         await db.execute(text('''UPDATE archive_item_work i SET state='stored',receipt_item_id=s.id
             FROM snapshot_items s WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.state='copy_pending'
             AND (i.copy_task_id IS NULL OR EXISTS (SELECT 1 FROM copy_work_tasks t WHERE t.id=i.copy_task_id AND t.state='COMPLETED'))

@@ -315,6 +315,7 @@ class Settings:
         ]
         self.ARCHIVE_GRAPH_VERSION = os.getenv("ARCHIVE_GRAPH_VERSION", "beta")
         self.ARCHIVE_IMPORT_TIMEOUT_S = int(os.getenv("ARCHIVE_IMPORT_TIMEOUT_S", "120"))
+        self.ARCHIVE_VERIFY_ROOT_COUNT = os.getenv("ARCHIVE_VERIFY_ROOT_COUNT", "true").lower() in ("true", "1", "yes")
         self.ARCHIVE_FOLDER_CONCURRENCY = int(os.getenv("ARCHIVE_FOLDER_CONCURRENCY", "8"))
         self.ARCHIVE_EXPORT_CONCURRENCY = int(os.getenv("ARCHIVE_EXPORT_CONCURRENCY", "8"))
         # Seconds without ANY forward progress (a folder enumerated, an
@@ -721,13 +722,10 @@ class Settings:
         # chat, missing/deltalink cursor, no prior snapshot, or error → full
         # drain). DEFAULT OFF — needs a no-missed-message validation run
         # (add a chat message → incremental → confirm captured) before enabling.
-        # One getAllMessages sweep per user (lastModifiedDateTime window) names the chats changed since
-        # the source backup; the per-chat change check then runs only for those, not for every chat the
-        # delta feed shows unchanged (TM: 3,500 users -> 100k+ per-chat requests per run). On by default
-        # (Railway 2026-11-07: same changed-chat set as per-chat checks, 0 fallbacks); any sweep error
-        # falls back to the per-chat checks.
+        # An optional getAllMessages sweep orders the probes. Direct probes are
+        # still required because a silent export can omit ordinary messages.
         self.CHAT_ALLMESSAGES_CHANGE_SWEEP = os.getenv(
-            "CHAT_ALLMESSAGES_CHANGE_SWEEP", "true",
+            "CHAT_ALLMESSAGES_CHANGE_SWEEP", "false",
         ).lower() in ("true", "1", "yes")
         self.CHAT_USER_LEVEL_SKIP_ENABLED = os.getenv(
             "CHAT_USER_LEVEL_SKIP_ENABLED", "false",

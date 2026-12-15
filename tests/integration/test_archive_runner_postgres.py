@@ -54,6 +54,8 @@ class Source:
         self.calls += 1
         try:
             await asyncio.sleep(0)
+            if url.endswith(('/folders', '/childFolders')):
+                assert params["includeHiddenFolders"] == "true"
             if url.endswith('/folders'):
                 values = [{'id': f'f{x}', 'displayName': 'Duplicate name', 'childFolderCount': 1 if self.gaps else 0}
                     for x in range(self.gaps or 1)]
@@ -336,3 +338,61 @@ async def test_probe_deadline_rechecks_recent_progress_and_allows_a_clean_finish
     monkeypatch.setenv("ARCHIVE_APP_LEASE", "false")
     result, _, _ = await asyncio.wait_for(run(store, monkeypatch, Source(count=5)), 4)
     assert ended.is_set() and result['files_succeeded'] == 5 and result['files_failed'] == 0
+
+
+class ShortArchiveRoot(Source):
+    """Root and childFolders can both omit a child despite includeHiddenFolders."""
+    def __init__(self):
+        super().__init__(count=1)
+        self.folders = []
+
+    async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+        if url.endswith('/folders'):
+            assert params['includeHiddenFolders'] == 'true'
+            return await on_page({'value': [
+                dict(id='visible', parentFolderId='root', childFolderCount=0, totalItemCount=1)
+            ]}, url)
+        if url.endswith('/folders/root'):
+            return {'id': 'root', 'childFolderCount': 2}
+        if url.endswith('/folders/delta'):
+            assert params['includeHiddenFolders'] == 'true'
+            return await on_page({'value': [
+                dict(id='visible', parentFolderId='root', childFolderCount=0, totalItemCount=1),
+                dict(id='omitted', parentFolderId='root', childFolderCount=0, totalItemCount=1,
+                     displayName='Files', isHidden=True),
+            ], '@odata.deltaLink': url + '?token=done'}, url)
+        assert url.endswith('/items')
+        self.folders.append(url.split('/')[-2])
+        return await super()._get(url, params, on_activity, on_page=on_page)
+
+
+async def test_short_archive_root_includes_delta_only_folder_in_export(store, monkeypatch):
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    source = ShortArchiveRoot()
+    result, snapshot, stats = await run(store, monkeypatch, source)
+    assert sorted(source.folders) == ['omitted', 'visible']
+    assert result['item_count'] == 2 and result['files_failed'] == 0
+    assert sum(stats['batches']) == 2
+    async with store.factory() as db:
+        rows = (await db.scalars(select(models.ArchiveFolderWork).filter_by(
+            snapshot_id=snapshot.id, phase='items', folder_id='omitted'))).all()
+        assert len(rows) == 1 and rows[0].state == 'complete'
+        assert rows[0].display_path.endswith('/Files')
+        assert rows[0].observed_count == 1
+
+
+async def test_multi_page_archive_root_never_compares_just_the_last_page_to_parent(store, monkeypatch):
+    class Paged(Source):
+        async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+            if url.endswith('/folders'):
+                next_url = url + '?page=2'
+                first = dict(id='visible', parentFolderId='root', childFolderCount=0)
+                await on_page({'value': [first], '@odata.nextLink': next_url}, url)
+                return await on_page({'value': [{**first, 'id': 'other'}]}, next_url)
+            assert url.endswith('/items'), 'ordinary pagination must not make a partial parent comparison'
+            return await super()._get(url, params, on_activity, on_page=on_page)
+
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    result, snapshot, stats = await run(store, monkeypatch, Paged(count=1))
+    assert result['item_count'] == 2 and result['files_failed'] == 0
+    assert sum(stats['batches']) == 2

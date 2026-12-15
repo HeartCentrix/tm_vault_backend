@@ -76,6 +76,7 @@ def big_chat(source_adapter):
     latest = {"at": T0 + timedelta(minutes=119)}
 
     async def latest_message_change(chat_id):
+        latest["calls"] = latest.get("calls", 0) + 1
         return latest["at"]
     source.latest_message_change = latest_message_change
     return source, feed, latest
@@ -104,12 +105,14 @@ async def test_edit_new_and_deleted_message_read_only_from_the_feed(store, sourc
     messages.insert(0, added)
     feed.queue.append([edited, added, deleted])
     latest["at"] = now + timedelta(seconds=2)
+    latest["calls"] = 0
     reads, hosted = len(source.message_calls), len(source.hosted_calls)
 
     caplog.set_level("INFO")
     second = await store.new_scope()
     result = await source_adapter.run(second)
     assert result["outcome"] == "complete", result["failure_reason"]
+    assert latest["calls"] == 1
     assert source.message_calls[reads:] == []                       # no page of the chat was read
     assert source.hosted_calls[hosted:] == [("chat-alpha", "m40")]  # only the edited message's images
     assert "chat_changed_only_capture chat=chat-alpha changed=2 deleted=1 reused=" in caplog.text

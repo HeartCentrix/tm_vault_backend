@@ -76,7 +76,7 @@ async def get_primary_mailbox_id(gc, user_id: str, *, version: Optional[str] = N
 
 async def list_archive_folders(gc, mailbox_id: str, *, version: Optional[str] = None) -> List[Dict[str, Any]]:
     """All folders in the archive mailbox (paged via @odata.nextLink)."""
-    url = f"{_base(version)}/admin/exchange/mailboxes/{mailbox_id}/folders?$top=100"
+    url = f"{_base(version)}/admin/exchange/mailboxes/{mailbox_id}/folders?$top=100&includeHiddenFolders=true"
     out: List[Dict[str, Any]] = []
     while url:
         j = await gc._get(url)

@@ -841,7 +841,7 @@ class ProviderWorkRunner:
                         work.finish_work(session, claim, handler_returned=True))
                 renewer.cancel()
                 await asyncio.gather(renewer, return_exceptions=True)
-                await self.settle_once(claim.work_id)
+                await self._settle_after_turn(claim.work_id)
                 return result
             except (ProviderDeferred, ProviderTurnDeferred) as deferred:
                 error = deferred.error if isinstance(deferred, ProviderTurnDeferred) else deferred
@@ -855,7 +855,7 @@ class ProviderWorkRunner:
                         work.fail_exhausted_work(session, claim))
                 renewer.cancel()
                 await asyncio.gather(renewer, return_exceptions=True)
-                await self.settle_once(claim.work_id)
+                await self._settle_after_turn(claim.work_id)
                 return {'provider_exhausted': True, 'provider_work_id': str(claim.work_id)}
             except asyncio.CancelledError as cancelled:
                 if (cancelled.args == (_DRAIN_EXPIRED,) and execution.congestion is not None
@@ -968,6 +968,15 @@ class ProviderWorkRunner:
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), self.poll_s)
             self._wake.clear()
+
+    async def _settle_after_turn(self, work_id):
+        """After the leaf commits, only the durable settlement receipt is retryable."""
+        try:
+            await self.settle_once(work_id)
+        except TimeoutError:
+            # settle_once releases the claim with a delay. Never report the
+            # completed handler as failed or run its side effects a second time.
+            logger.warning("provider_settlement_deferred work_id=%s error_type=TimeoutError", work_id)
 
     async def settle_once(self, work_id=None):
         async with self.budget.permit(control=True):

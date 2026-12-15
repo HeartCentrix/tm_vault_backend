@@ -54,3 +54,29 @@ def test_someone_who_left_the_chat_never_captures_it_for_members():
     for left in ("n1", "n2", "n3", "n4"):  # whatever the tie hash would say
         assert _capture_owner(chat, left, {"r"}) == "r" == _capture_owner(chat, "R", {left})
     assert _capture_owner(chat, "N1", set()) == "n1"  # no member in this run: capture it yourself
+
+
+def test_owner_selection_reads_only_actual_members():
+    from shared.chat_catalogue_entry import _capture_owner
+
+    class PeerMap(dict):
+        def __iter__(self):
+            raise AssertionError("per-chat enumeration of the tenant")
+
+        def keys(self):
+            raise AssertionError("per-chat tenant copy")
+
+    class Members(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    peers = PeerMap({str(i): i for i in range(6000)})
+    chat = group(("Me", "2026-03-01T00:00:00Z"), ("5", "2026-01-01T00:00:00Z"),
+                 ("outside", None), ("Me", "0001-01-01T00:00:00Z"))
+    chat["members"] = Members(chat["members"])
+    assert _capture_owner(chat, "me", peers) == "5"
+    assert chat["members"].scans == 1
+    assert _capture_owner(group(("outside", None)), "Me", peers) == "me"

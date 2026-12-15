@@ -762,7 +762,7 @@ async def test_incremental_links_every_chat_the_delta_feed_shows_unchanged_at_on
     feed.append({"chat-beta"})
     third = await store.new_scope()
     assert (await source_adapter.run(third))["outcome"] == "complete"
-    assert rounds[-1] == "link-2" and sorted(checks[2:]) == ["chat-alpha", "chat-beta"]
+    assert rounds[-1] == "link-2" and checks[2:] == ["chat-alpha"]
     assert set(source.message_calls[len(reads):]) == {"chat-beta"}
     assert len((await chat_state(store, third.snapshot_id))[0]) == 2
 
@@ -824,10 +824,8 @@ async def test_delta_feed_silence_never_links_a_chat_whose_message_was_edited(st
     assert await chat_state(store, first.snapshot_id) == before
 
 
-async def test_allmessages_sweep_replaces_the_per_chat_checks_of_unchanged_chats(store, source_adapter, monkeypatch, caplog):
-    """3,500 users x ~100 chats per-chat checks take hours at Teams' per-chat limit. With
-    CHAT_ALLMESSAGES_CHANGE_SWEEP one getAllMessages sweep per user names the chats changed since the
-    source backup read them: only those are checked, every other chat links with no request."""
+async def test_allmessages_hint_cannot_bypass_direct_checks(store, source_adapter, monkeypatch, caplog):
+    """Both silent feeds and positive hints require direct evidence before reusing a chat."""
     import logging
     from shared.config import settings
     monkeypatch.setattr(settings, "CHAT_ALLMESSAGES_CHANGE_SWEEP", True, raising=False)
@@ -852,7 +850,8 @@ async def test_allmessages_sweep_replaces_the_per_chat_checks_of_unchanged_chats
     second = await store.new_scope()
     with caplog.at_level(logging.INFO, logger="shared.chat_capture"):
         assert (await source_adapter.run(second))["outcome"] == "complete"
-    assert checks[checked:] == [] and source.message_calls[reads:] == [] and len(sweeps) == 1
+    assert set(checks[checked:]) == {"chat-alpha", "chat-beta"}
+    assert source.message_calls[reads:] == [] and len(sweeps) == 1
     assert await chat_state(store, second.snapshot_id) == before
     since, until = sweeps[0]
     assert since < until and until - since < timedelta(hours=1)   # the source backup ran just now, minus margins
@@ -869,7 +868,8 @@ async def test_allmessages_sweep_replaces_the_per_chat_checks_of_unchanged_chats
     feed.append(set())
     third = await store.new_scope()
     assert (await source_adapter.run(third))["outcome"] == "complete"
-    assert set(checks[checked:]) == {"chat-beta"} and set(source.message_calls[reads:]) == {"chat-beta"}
+    assert set(checks[checked:]) == {"chat-alpha", "chat-beta"}
+    assert set(source.message_calls[reads:]) == {"chat-beta"}
     assert (await chat_state(store, third.snapshot_id))[1] != before[1]
 
 
@@ -979,7 +979,7 @@ async def test_a_run_that_is_not_complete_does_not_advance_the_delta_cursor(stor
     source.iter_message_pages = denied
     feed.append(set())
     assert (await source_adapter.run(await store.new_scope()))["outcome"] == "partial"
-    assert await delta_cursor(store, first.resource_id) is None
+    assert (await delta_cursor(store, first.resource_id))["link"] == "link-1"
 
 
 async def test_delta_run_skips_known_hosted_elsewhere_chats_and_already_linked_chats(store, source_adapter, monkeypatch):
@@ -1023,9 +1023,8 @@ async def test_delta_run_skips_known_hosted_elsewhere_chats_and_already_linked_c
     assert walked == [] and checks.count("external-meeting") == 1
 
 
-async def test_partial_run_keeps_the_delta_cursor_with_promote_on_partial(store, source_adapter, monkeypatch):
-    """CHAT_DELTA_PROMOTE_ON_PARTIAL: after a PARTIAL run the next run still links from it. The chat that
-    failed has no COMPLETE publication there, so it is not linked: it is read again and its message kept."""
+async def test_partial_run_preserves_last_verified_delta_cursor_even_with_old_flag(store, source_adapter, monkeypatch):
+    """Refusals never authorize a new checkpoint. Retry from the first clean baseline."""
     from shared.chat_capture_graph import ChatGraphError
     monkeypatch.setenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "true")
     source = source_adapter.source
@@ -1045,25 +1044,25 @@ async def test_partial_run_keeps_the_delta_cursor_with_promote_on_partial(store,
     feed.append(set())
     second = await store.new_scope()
     assert (await source_adapter.run(second))["outcome"] == "partial"
-    assert await delta_cursor(store, first.resource_id) == {"link": "link-2", "snapshot_id": str(second.snapshot_id),
+    assert await delta_cursor(store, first.resource_id) == {"link": "link-1", "snapshot_id": str(first.snapshot_id),
         "principal": source.principal_id, "scope": source.permission_scope_hash}
 
     source.iter_message_pages = original
     feed.append(set())
     third = await store.new_scope()
     assert (await source_adapter.run(third))["outcome"] == "complete"
-    assert rounds[-1] == "link-2"
+    assert rounds[-1] == "link-1"
     async with store.factory() as session:
         history = dict((await session.execute(select(models.ChatCaptureAttempt.chat_id, models.ChatCaptureAttempt.evidence_history)
             .where(models.ChatCaptureAttempt.snapshot_id == third.snapshot_id,
                    models.ChatCaptureAttempt.state == "PUBLISHED"))).all())
-    assert {h.get("delta_unchanged_since_snapshot") for h in history["chat-alpha"]} >= {str(second.snapshot_id)}
+    assert {h.get("delta_unchanged_since_snapshot") for h in history["chat-alpha"]} >= {str(first.snapshot_id)}
     assert "delta_unchanged_since_snapshot" not in str(history["chat-denied"])
     links, rows = await chat_state(store, third.snapshot_id)
     assert {chat for chat, _ in links} == {"chat-alpha", "chat-denied"} and len(rows) == 2
 
 
-async def test_failed_run_drops_the_delta_cursor_even_with_promote_on_partial(store, source_adapter, monkeypatch):
+async def test_failed_run_keeps_the_last_verified_delta_cursor_even_with_promote_on_partial(store, source_adapter, monkeypatch):
     from shared.chat_capture_graph import ChatGraphError
     monkeypatch.setenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "true")
     source = source_adapter.source
@@ -1077,7 +1076,7 @@ async def test_failed_run_drops_the_delta_cursor_even_with_promote_on_partial(st
     source.iter_message_pages = denied
     feed.append(set())
     assert (await source_adapter.run(await store.new_scope()))["outcome"] == "failed"
-    assert await delta_cursor(store, first.resource_id) is None
+    assert (await delta_cursor(store, first.resource_id))["link"] == "link-1"
 
 
 async def test_partial_snapshot_summarises_which_chats_are_incomplete_and_why(store, source_adapter):
@@ -1101,3 +1100,122 @@ async def test_partial_snapshot_summarises_which_chats_are_incomplete_and_why(st
     assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)"}]
     assert record["incomplete_chat_count"] == 1 and record["failure_reason"] == result["failure_reason"]
     assert record["chat_names"] == {"broken": "Broken"}  # the Activity drilldown names the chat
+
+
+async def test_first_partial_bulk_rechecks_healthy_chats_and_retries_unresolved_files(store, source_adapter):
+    """A tenant may have no clean baseline. A failed file can never be linked as healthy."""
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks, latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    source.chats.append({"id": "retry", "topic": "Retry"})
+    source.messages["retry"] = [{"id": "doc", "body": {"content": "Document"}, "attachments": [
+        {"id": "ref", "contentType": "reference", "contentUrl": "https://example.sharepoint.com/sites/x/file"}]}]
+
+    async def refused(url):
+        raise ChatGraphError("refused", status_code=403)
+
+    source.resolve_file = refused
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "partial"
+    assert await delta_cursor(store, first.resource_id) is None
+    async with store.factory.begin() as session:
+        (await session.get(models.Snapshot, first.snapshot_id)).status = models.SnapshotStatus.PARTIAL
+    source.message_calls.clear()
+    second = await store.new_scope()
+    feed.append(set())
+    result = await source_adapter.run(second)
+    assert result["outcome"] == "partial" and "attachments unresolved" in result["failure_reason"]
+    assert set(source.message_calls) == {"retry"} and checks.count("chat-alpha") == 1
+    assert await delta_cursor(store, first.resource_id) is None
+    async with store.factory() as session:
+        history = dict((await session.execute(select(models.ChatCaptureAttempt.chat_id,
+            models.ChatCaptureAttempt.evidence_history).where(
+            models.ChatCaptureAttempt.snapshot_id == second.snapshot_id))).all())
+    assert "delta_unchanged_since_snapshot" in str(history["chat-alpha"])
+    assert "delta_unchanged_since_snapshot" not in str(history["retry"])
+
+
+async def test_silent_delta_retries_last_partial_even_if_an_older_clean_version_exists(store, source_adapter):
+    """An unchanged timestamp cannot heal a failed file or a missing direct read."""
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+    source.chats.append({"id": "other", "topic": "Healthy"})
+    source.messages["other"] = [{"id": "x", "body": {"content": "other"}, "attachments": []}]
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks, latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    async with store.factory.begin() as db:
+        (await db.get(models.Snapshot, first.snapshot_id)).status = models.SnapshotStatus.COMPLETED
+    source.messages["chat-alpha"][0]["attachments"] = [
+        {"id": "doc", "contentType": "reference", "contentUrl": "https://example.sharepoint.com/sites/a/file"}]
+
+    async def refused(url):
+        raise ChatGraphError("denied", status_code=403)
+
+    source.resolve_file = refused
+    for full in (True, False):
+        source.message_calls.clear()
+        feed.append(set())
+        point = await store.new_scope()
+        result = await source_adapter.run(point, full_backup=full)
+        assert result["outcome"] == "partial"
+        assert "chat-alpha" in source.message_calls
+        assert (await delta_cursor(store, point.resource_id))["snapshot_id"] == str(first.snapshot_id)
+        async with store.factory.begin() as db:
+            (await db.get(models.Snapshot, point.snapshot_id)).status = models.SnapshotStatus.PARTIAL
+
+
+async def test_positive_delta_id_outweighs_an_unchanged_head_after_resume(store, source_adapter):
+    source = source_adapter.source
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks, latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    second = await store.new_scope()
+    async with store.factory.begin() as session:
+        resource = await session.get(models.Resource, first.resource_id)
+        resource.extra_data = {**resource.extra_data, "chat_delta_pending": {
+            "snapshot_id": str(second.snapshot_id), "link": "next", "since_snapshot": str(first.snapshot_id),
+            "changed": ["chat-alpha"], "principal": first.principal_id, "scope": source.permission_scope_hash}}
+    source.messages["chat-alpha"][0]["body"]["content"] = "older message edited"
+    source.message_calls.clear()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert "chat-alpha" in source.message_calls
+    assert await chat_state(store, second.snapshot_id) != await chat_state(store, first.snapshot_id)
+
+
+async def test_pending_round_scope_must_match_on_resume(store, source_adapter):
+    source = source_adapter.source
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks)
+    scope = await legacy_scope(store)
+    async with store.factory.begin() as session:
+        resource = await session.get(models.Resource, scope.resource_id)
+        resource.extra_data = {**(resource.extra_data or {}), "chat_delta_pending": {
+            "snapshot_id": str(scope.snapshot_id), "link": "unverified", "changed": [],
+            "principal": scope.principal_id, "scope": "different-scope"}}
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    assert rounds == [None]
+    assert (await delta_cursor(store, scope.resource_id))["link"] == "link-1"
+
+
+async def test_pending_replaced_during_settlement_preserves_new_round(store, source_adapter, monkeypatch):
+    from shared import chat_catalogue_entry as entry
+    source = source_adapter.source
+    delta_source(source, [], [], [])
+    scope = await legacy_scope(store)
+    replacement = {"snapshot_id": "another-snapshot", "link": "another-link"}
+    merge = entry._merge_resource_metadata
+
+    async def replace_on_finish(session, resource_id, add, drop=(), **kwargs):
+        if "chat_delta_pending" in drop:
+            await merge(session, resource_id, {"chat_delta_pending": replacement})
+        await merge(session, resource_id, add, drop=drop, **kwargs)
+
+    monkeypatch.setattr(entry, "_merge_resource_metadata", replace_on_finish)
+    assert (await source_adapter.run(scope))["outcome"] == "complete"
+    async with store.factory() as session:
+        meta = (await session.get(models.Resource, scope.resource_id)).extra_data
+        assert meta.get("chat_delta_pending") == replacement and "chat_delta_cursor" not in meta

@@ -181,9 +181,17 @@ async def box(monkeypatch):
     await engine.dispose()
 
 
+async def test_missing_expansion_requires_a_lookup_even_when_has_attachments_is_false(box):
+    # An embedded Outlook item can have hasAttachments=false. Only an explicit
+    # empty expansion certifies the parent without a second lookup.
+    box.graph.folders["RF-del"] = [msg("opaque", "1"), dict(msg("empty", "1"), attachments=[])]
+    first = await box.run()
+    assert first.cands == ["opaque"] and not first.degraded
+
+
 async def test_recoverable_items_are_backed_up_once_and_copied_forward_while_unchanged(box):
-    box.graph.folders["RF-del"] = [msg("R1", "1", att=True), msg("R2", "1")]
-    box.graph.folders["RF-log"] = [msg("L1", "1", folder="RF-log")]
+    box.graph.folders["RF-del"] = [msg("R1", "1", att=True), dict(msg("R2", "1"), attachments=[])]
+    box.graph.folders["RF-log"] = [dict(msg("L1", "1", folder="RF-log"), attachments=[])]
     first = await box.run()
     assert first.rows["R1"][0] == "/Recoverable Items/Deletions" and first.rows["L1"][2] == "recoverable"
     assert set(first.rows) == {"R1", "R2", "L1"} and first.uploads == ["L1", "R1", "R2"]

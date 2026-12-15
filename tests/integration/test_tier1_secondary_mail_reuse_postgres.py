@@ -75,7 +75,7 @@ async def db(monkeypatch):
     monkeypatch.setattr(worker_module, "upload_blob_with_retry", upload)
     monkeypatch.setattr(worker_module, "azure_storage_manager", SimpleNamespace(
         get_shard_for_resource=lambda *a: None, get_container_name=lambda *a: "email",
-        build_blob_path=lambda *parts: "/".join(map(str, parts))))
+        build_blob_path=lambda *parts, timestamp=None: "/".join(map(str, parts))))
 
     class Graph:
         async def list_message_attachments(self, user, msg_id):

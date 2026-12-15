@@ -329,3 +329,38 @@ async def test_live_shard_prevents_repeated_parent_claims_but_expiry_reopens_the
         child.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
     async with store.factory.begin() as db:
         assert (await work.claim_parent_settlement(db, **options)).work_id == coordinator.work_id
+
+
+async def test_immediate_parent_callback_timeout_defers_only_settlement(store, caplog):
+    receipt = await enqueue(store)
+    turns = []
+
+    async def resume(owner):
+        turns.append(owner)
+        async with store.factory.begin() as db:
+            (await db.get(models.Snapshot, receipt.snapshot_id)).status = models.SnapshotStatus.COMPLETED
+        return {"handled": True}
+
+    async def delayed(work_id):
+        raise TimeoutError("private callback details")
+
+    runner = ProviderWorkRunner(store.factory, resume, delayed)
+    assert await runner.run_once() == {"handled": True}
+    async with store.factory.begin() as db:
+        row = await db.get(models.ProviderWork, receipt.work_id)
+        assert row.state == "COMPLETED" and row.parent_settle_pending and row.lease_owner_id is None
+        assert row.next_eligible_at > datetime.now(timezone.utc)
+        row.next_eligible_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        (await db.get(models.Snapshot, receipt.snapshot_id)).status = models.SnapshotStatus.COMPLETED
+        (await db.get(models.Job, receipt.job_id)).status = models.JobStatus.COMPLETED
+    assert "provider_settlement_deferred" in caplog.text
+    assert "provider_turn_error" not in caplog.text and "private callback details" not in caplog.text
+
+    async def recovered(work_id):
+        async with store.factory.begin() as db:
+            await work.finish_parent_settlement(db, work_id)
+
+    runner.settle_callback = recovered
+    assert await runner.settle_once(receipt.work_id)
+    assert not await runner.settle_once(receipt.work_id)
+    assert len(turns) == 1

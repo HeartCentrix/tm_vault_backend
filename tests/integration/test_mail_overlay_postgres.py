@@ -1103,3 +1103,16 @@ async def test_unlinked_expanded_mail_attachment_survives_pause_and_prior_lookup
     for rows in (pending,prior):
         assert sorted(r["id"] for r in rows) == ["external","stored"]
         assert all(r["_tmvAttachmentHint"]==hint and r["hasAttachments"] is False for r in rows)
+
+
+async def test_skip_receipt_requires_a_durable_parent_for_every_message(db):
+    from shared.mail_turn_resume import messages_attachments_skipped, skip_message_attachments
+    rid = await db.resource()
+    sid, _ = await db.snapshot(rid)
+    await db.item(sid, "stored", metadata={"raw": {"id": "stored", "hasAttachments": True}})
+    with pytest.raises(RuntimeError, match="receipt"):
+        async with db.factory.begin() as session:
+            await skip_message_attachments(session, sid, {"stored": "attachment_list_empty",
+                                                         "missing": "attachment_list_empty"})
+    async with db.factory() as session:
+        assert not await messages_attachments_skipped(session, sid, ["stored", "missing"])

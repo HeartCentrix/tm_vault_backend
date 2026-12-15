@@ -363,7 +363,7 @@ def _graph(hidden_children):
     return read_folder, calls
 
 
-async def test_hidden_system_child_folders_are_not_a_coverage_loss(store):
+async def test_hidden_system_folder_counts_alone_cannot_prove_content_coverage(store):
     # Live 2026-11-06: Contacts declares 7 child folders, plain childFolders returns 0,
     # includeHiddenFolders=true returns all 7 (Recipient Cache, GAL Contacts, ...).
     ledger = await _short_children(store, 'Contacts', 7, 0)
@@ -371,18 +371,29 @@ async def test_hidden_system_child_folders_are_not_a_coverage_loss(store):
     read_folder, calls = _graph(7)
     await ledger.repair(read_folder=read_folder)
     row = await _children_row(store)
-    assert (row.state, row.gap_kind, row.evidence['hidden_children']) == ('complete', None, 7)
-    assert any('includeHiddenFolders=true' in c for c in calls)
-    assert (await ledger.summary())['items_enumerated'] == 0  # hidden folders are counted, not backed up
+    assert row.state != "complete"
+    # Feed the repair through the normal durable walker. Every visible child
+    # needs its own item scope, even if it was hidden in the first listing.
+    scope = await ledger.claim_scope()
+    assert scope["phase"] == "children"
+    children = [{"id": f"h{i}", "childFolderCount": 0, "isHidden": True} for i in range(7)]
+    await ledger.page(scope, {"value": children}, scope["next_url"])
+    observed = set()
+    for _ in range(7):
+        item_scope = await ledger.claim_scope()
+        assert item_scope["phase"] == "items"
+        observed.add(item_scope["folder_id"])
+        await ledger.page(item_scope, {"value": []}, item_scope["next_url"])
+    assert observed == {c["id"] for c in children}
 
 
-async def test_conversation_history_child_graph_never_lists_is_not_a_loss(store):
+async def test_conversation_history_name_alone_never_waives_a_missing_child(store):
     # Live 2026-11-06: Conversation History declares 1 child; v1.0 and beta, with or without
     # includeHiddenFolders, return none (Teams' system folder).
     ledger = await _short_children(store, 'Conversation History', 1, 0)
     await ledger.repair(read_folder=_graph(0)[0])
     row = await _children_row(store)
-    assert (row.state, row.gap_kind, row.evidence['unlisted_system_children']) == ('complete', None, 1)
+    assert row.state != "complete" and "unlisted_system_children" not in (row.evidence or {})
 
 
 async def test_child_folders_missing_even_with_hidden_ones_stay_a_gap(store):
@@ -732,3 +743,153 @@ async def test_failed_folder_keeps_the_error_message_and_logs_it(store, caplog):
     assert row.gap_kind == 'enumeration_failed'
     assert row.evidence['error']['message'] == 'archive continuation changed scope'
     assert 'archive continuation changed scope' in caplog.text
+
+
+async def test_copy_check_cannot_skip_sightings_across_page_boundary(store):
+    """A duplicate external ID can cross the old 128-row keyset boundary."""
+    ledger = await capture(store)
+    await observed_item(ledger)
+    await ledger.classify(None)
+    await ledger.commit_rows([content_row(store, ledger)])
+    async with store.factory.begin() as db:
+        await db.execute(text("""
+            INSERT INTO archive_item_work(snapshot_id,capture_generation,scope_key,
+                scope_generation,external_id,location,folder_id,display_path,page_ordinal,
+                state,receipt_item_id,receipt)
+            SELECT snapshot_id,capture_generation,'s'||g,scope_generation,external_id,
+                location,folder_id,display_path,page_ordinal,'stored',receipt_item_id,
+                json_build_object('kind','copy','attachments',json_build_object('count',1))
+            FROM archive_item_work CROSS JOIN generate_series(1,129) g
+            WHERE snapshot_id=:sid AND external_id='i'
+        """), ledger.params())
+        await ledger.resolve_copies(db)
+        assert await db.scalar(text("""
+            SELECT count(*) FROM archive_item_work WHERE snapshot_id=:sid
+            AND gap_kind='attachment_receipt_conflict'
+        """), ledger.params()) == 129
+
+
+async def test_pre_export_census_does_not_open_the_recovery_inventory(store):
+    from sqlalchemy import event
+    ledger = await capture(store)
+    await observed_item(ledger)
+    statements = []
+
+    def record(conn, cursor, sql, *args):
+        statements.append(sql)
+
+    event.listen(store.engine.sync_engine, "before_cursor_execute", record)
+    try:
+        before = await ledger.summary(census_only=True)
+    finally:
+        event.remove(store.engine.sync_engine, "before_cursor_execute", record)
+    assert before['items_enumerated'] == 1 and before['folders_failed'] == 0
+    assert 'files_succeeded' not in before and 'files_failed' not in before
+    assert not any('snapshot_items_effective' in sql for sql in statements)
+    async with store.factory.begin() as db:
+        for mode in ('on', 'off'):
+            await db.execute(text(f"SET LOCAL enable_nestloop={mode}"))
+            assert (await ledger.summary(db))['files_failed'] == 1
+            assert await db.scalar(text('SHOW enable_nestloop')) == mode
+
+
+async def test_one_missing_hash_cannot_be_hidden_by_another_sighting(store):
+    """SQL bool_and ignores NULL unless each sighting explicitly fails closed."""
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': [{'id': name, 'childFolderCount': 0} for name in ('a', 'b')]}, BASE)
+    while (scope := await ledger.claim_scope()):
+        await ledger.page(scope, {'value': [{'id': 'i', 'changeKey': 'a'}]}, scope['next_url'])
+    await ledger.classify(None)
+    await ledger.commit_rows([content_row(store, ledger)])
+    assert (await ledger.summary())['files_succeeded'] == 1
+    async with store.factory.begin() as db:
+        changed = await db.execute(text("""
+            UPDATE archive_item_work SET receipt=(receipt::jsonb - 'hash')::json
+            WHERE snapshot_id=:sid AND capture_generation=:gen AND folder_id='b'
+        """), ledger.params())
+        assert changed.rowcount == 1
+        counts = await ledger.summary(db)
+        assert counts['items_enumerated'] == counts['items_failed'] == 1
+        assert counts['files_succeeded'] == 0
+
+
+@pytest.mark.parametrize("key", ["", "  ", "\t"])
+async def test_blank_change_key_never_proves_unchanged(store, key):
+    prior = await _completed_prior(store, ck=key)
+    current = await capture(store)
+    await observed_item(current, ck=key)
+    await current.classify(prior.fence.snapshot_id)
+    async with store.factory() as db:
+        snap = await db.get(models.Snapshot, current.fence.snapshot_id)
+        assert snap.reuse_of_snapshot_id is None
+        assert await db.scalar(text(
+            "SELECT state FROM archive_item_work WHERE snapshot_id=:sid AND external_id='i'"
+        ), {"sid": snap.id}) == 'export_pending'
+
+
+async def test_classify_large_changed_archive_retains_exactly_new_and_changed_ids(store):
+    """Exercise real prior lookup across page boundaries, including a restart."""
+    import os
+    import time
+    from sqlalchemy import event
+
+    count = int(os.environ.get('ARCHIVE_CLASSIFY_ROWS', '2051'))
+    assert count > 2048
+    prior = await _completed_prior(store)
+    async with store.factory.begin() as db:
+        await db.execute(text("""
+            INSERT INTO snapshot_items (id, snapshot_id, tenant_id, external_id, parent_external_id,
+                item_type, name, content_hash, content_checksum, content_size, blob_path, metadata,
+                backend_id, is_deleted, created_at)
+            SELECT gen_random_uuid(), :prior, :tenant, 'i-' || lpad(n::text, 9, '0'), 'f',
+                'ARCHIVE_ITEM', 'Mail', 'hash', 'hash', 3, 'opaque',
+                json_build_object('changeKey', 'stable'), :backend, false, now()
+              FROM generate_series(0, :last) n
+        """), dict(prior=prior.fence.snapshot_id, tenant=store.tenant,
+                    backend=store.backend, last=count-2))
+    current = await capture(store)
+    scope = await current.claim_scope()
+    await current.page(scope, {'value': [{'id': 'f', 'childFolderCount': 0}]}, BASE)
+    scope = await current.claim_scope()
+    changed = {0, 127, 128, 1023, 1024, 2048}
+    for start in range(0, count, 1000):
+        request = scope['next_url'] if not start else scope['next_url'] + f'?page={start}'
+        page = {'value': [{'id': f'i-{i:09}', 'changeKey': 'updated' if i in changed else 'stable'}
+                          for i in range(start, min(start+1000, count))]}
+        if start+1000 < count:
+            page['@odata.nextLink'] = scope['next_url'] + f'?page={start+1000}'
+        await current.page(scope, page, request)
+
+    calls = 0
+    engine = store.factory.kw['bind'].sync_engine
+
+    def count_calls(*args):
+        nonlocal calls
+        calls += 1
+
+    class AtExport(Exception):
+        pass
+
+    async def before_copy(prior_id):
+        raise AtExport()
+
+    current._point_at_prior = before_copy
+    for run in ('first', 'resume'):
+        calls = 0
+        started = time.monotonic()
+        event.listen(engine, 'before_cursor_execute', count_calls)
+        try:
+            with pytest.raises(AtExport):
+                await current.classify(prior.fence.snapshot_id)
+        finally:
+            event.remove(engine, 'before_cursor_execute', count_calls)
+        print(dict(rows=count, run=run, calls=calls, seconds=round(time.monotonic()-started, 3)))
+        if run == 'resume':
+            assert calls < 20, 'resume must not reclassify settled identities'
+        async with store.factory() as db:
+            states = (await db.execute(text("""
+                SELECT external_id, state FROM archive_item_work WHERE snapshot_id=:sid
+                  AND state <> 'copy_pending'
+            """), {'sid': current.fence.snapshot_id})).all()
+        assert sorted(states) == [(f'i-{i:09}', 'export_pending') for i in sorted(changed | {count-1})]

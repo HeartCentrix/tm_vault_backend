@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 from datetime import datetime
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import pytest
 import importlib.util
 from pathlib import Path
@@ -66,7 +66,7 @@ async def test_stale_archive_result_cannot_promote_terminal_snapshot(monkeypatch
         status=worker_module.SnapshotStatus.PARTIAL, extra_data={'archive_capture': {'version': 1}})
     job = SimpleNamespace(lease_token=2, status=worker_module.JobStatus.RUNNING)
     async def get(model, id, **kwargs): return job if model is worker_module.Job else snap
-    session = SimpleNamespace(get=get, scalar=AsyncMock(return_value=snap.extra_data))
+    session = SimpleNamespace(get=get, scalar=AsyncMock(return_value=snap.extra_data), execute=AsyncMock(), begin_nested=nullcontext)
     @asynccontextmanager
     async def factory():
         yield session
