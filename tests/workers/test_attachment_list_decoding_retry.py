@@ -12,6 +12,8 @@ import re
 import sys
 from types import SimpleNamespace
 
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 
@@ -47,9 +49,13 @@ def _run(errors):
     return calls, failed, held
 
 
-def test_corrupt_response_is_retried_once_and_then_captured():
+def test_corrupt_response_is_retried_once_and_then_captured(monkeypatch):
+    receipt = AsyncMock()
+    monkeypatch.setattr(_bw, "_mark_mail_attachments_skipped", receipt)
     calls, failed, held = _run([httpx.DecodingError("Error -3 while decompressing data")])
     assert calls == ["m1", "m1"] and not failed and not held
+    receipt.assert_awaited_once()
+    assert receipt.await_args.args[-1] == {"m1": "attachment_list_empty"}
 
 
 def test_corrupt_response_twice_holds_the_cursor_without_failing():

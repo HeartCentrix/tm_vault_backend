@@ -393,3 +393,54 @@ async def test_archive_finalize_runs_under_the_statement_bound(store, monkeypatc
                 await worker.complete_snapshot(caller, snapshot, result)
     async with store.factory() as db:
         assert (await db.get(models.Snapshot, snapshot.id)).status == models.SnapshotStatus.IN_PROGRESS
+
+
+async def test_archive_parent_lock_wait_is_bounded_before_the_first_receipt_query(store, monkeypatch, worker_module):
+    """The timeout must already apply when a busy parent prevents entry to the gate."""
+    ledger = await capture(store)
+    async with store.factory() as db:
+        snapshot = await db.get(models.Snapshot, ledger.fence.snapshot_id)
+    monkeypatch.setattr(worker_module, "async_session_factory", store.factory)
+    monkeypatch.setenv("ARCHIVE_STATEMENT_TIMEOUT_S", "0.2")
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = "archive-lock"
+    result = {"archive_snapshot_token": 0, "archive_job_token": 0,
+              "archive_capture_generation": str(ledger.generation)}
+    async with store.factory.begin() as blocker:
+        await blocker.get(models.Snapshot, snapshot.id, with_for_update=True)
+        async with asyncio.timeout(3):
+            with pytest.raises(worker_module.EnumerationFailed, match="archive finalize exceeded"):
+                await worker._complete_archive_snapshot(snapshot, result)
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, snapshot.id)).status == models.SnapshotStatus.IN_PROGRESS
+
+
+async def test_archive_copy_resume_budgets_both_transactions(store, monkeypatch, worker_module):
+    from types import SimpleNamespace
+    from sqlalchemy import text
+    from shared import copy_workflow
+    ledger = await capture(store)
+    workflow = SimpleNamespace(continuation={"resume_kind": "archive"}, target_snapshot_id=ledger.fence.snapshot_id,
+        job_id=ledger.fence.job_id, resource_id=store.resource, tenant_id=store.tenant, partition_id=None)
+    monkeypatch.setattr(worker_module, "async_session_factory", store.factory)
+    monkeypatch.setattr(copy_workflow, "begin_resume", AsyncMock(return_value=workflow))
+    from contextlib import nullcontext
+    monkeypatch.setattr(copy_workflow, "resuming_copy_workflow", lambda _: nullcontext())
+    monkeypatch.setenv("ARCHIVE_STATEMENT_TIMEOUT_S", "0.25")
+    observed = []
+
+    class Checked(Exception):
+        pass
+
+    async def verify(db):
+        observed.append(await db.scalar(text("SHOW statement_timeout")))
+        if len(observed) == 2:
+            raise Checked
+        return True
+
+    monkeypatch.setattr(copy_workflow, "verify_copy_resume", verify)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = "archive-resume"
+    with pytest.raises(Checked):
+        await worker.resume_copy_workflow(uuid4())
+    assert observed == ["250ms", "250ms"]

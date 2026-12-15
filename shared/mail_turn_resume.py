@@ -115,6 +115,10 @@ async def skip_message_attachments(session, snapshot_id, reasons) -> dict:
         "FROM unnest(CAST(:ids AS TEXT[]), CAST(:why AS TEXT[])) AS s(id, why) "
         "WHERE e.snapshot_id = CAST(:sid AS uuid) AND e.item_type = 'EMAIL' AND e.external_id = s.id "
         f"AND ({m}->>'attachments_skipped') IS NULL RETURNING s.why"), p)).all()
+    # An idempotent retry can update zero rows. Distinguish an already
+    # recorded skip from a missing parent before committing this batch.
+    if len(marked) != len(ids) and await messages_attachments_skipped(session, snapshot_id, ids) != set(ids):
+        raise RuntimeError("mail attachment skip receipt missing")
     counts: dict = {}
     for why in marked:
         counts[why] = counts.get(why, 0) + 1

@@ -194,8 +194,9 @@ _SETTLED = """
           FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
          WHERE sci.snapshot_id = CAST(:t AS uuid))
     SELECT (SELECT COALESCE(sum(items), 0) FROM a), (SELECT COALESCE(sum(logical_bytes), 0) FROM a),
-           ARRAY(SELECT a.inventory_id FROM a LEFT JOIN snapshot_chat_inventories p
-                     ON p.snapshot_id = CAST(:pt AS uuid) AND p.chat_id = a.chat_id
+           ARRAY(SELECT a.inventory_id FROM a LEFT JOIN LATERAL
+                    (SELECT inventory_id FROM snapshot_chat_inventories
+                      WHERE snapshot_id = CAST(:pt AS uuid) AND chat_id = a.chat_id OFFSET 0) p ON TRUE
                   WHERE p.inventory_id IS DISTINCT FROM a.inventory_id), stray.*
       FROM (SELECT """ + _PROBE_SUMS.format(inventories="""ARRAY(SELECT staged_inventory_id FROM chat_capture_attempts
                   WHERE snapshot_id = CAST(:t AS uuid) AND (state = ANY(CAST(:active AS text[]))
@@ -277,7 +278,10 @@ async def refresh_catalogue_progress(session, scope, sweep=False):
         "SELECT c.chat_id, c.inventory_id, COALESCE((ci.evidence ->> 'primary_item_count')::bigint, 0), ci.logical_bytes, "
         "       p.inventory_id IS NOT DISTINCT FROM c.inventory_id "
         "  FROM snapshot_chat_inventories c JOIN chat_inventories ci ON ci.id = c.inventory_id "
-        "  LEFT JOIN snapshot_chat_inventories p ON p.snapshot_id = CAST(:pt AS uuid) AND p.chat_id = c.chat_id "
+        # As in final settlement, use the full (snapshot_id, chat_id) key even on
+        # a just-written prior with no statistics. Never rescan it for each chat.
+        "  LEFT JOIN LATERAL (SELECT inventory_id FROM snapshot_chat_inventories "
+        "    WHERE snapshot_id = CAST(:pt AS uuid) AND chat_id = c.chat_id OFFSET 0) p ON TRUE "
         " WHERE c.snapshot_id = :s AND c.live_new_items IS NULL" + ("" if sweep else " AND c.chat_id = :chat")),
         {"s": scope.snapshot_id, "pt": prior_rows, "chat": scope.chat_id})).all()
     if not pending:
@@ -368,6 +372,11 @@ def _graph_time(value):
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def _member_history_start(member):
+    value = member.get("visibleHistoryStartDateTime")
+    return None if not isinstance(value, str) or value.startswith("0001-") else _graph_time(value)
+
+
 def visible_history_start(chat, principal_id):
     """The principal's membership visibleHistoryStartDateTime, or None for full history.
 
@@ -377,10 +386,7 @@ def visible_history_start(chat, principal_id):
     me = (principal_id or "").lower()
     for member in chat.get("members") or []:
         if isinstance(member, dict) and str(member.get("userId") or "").lower() == me:
-            value = member.get("visibleHistoryStartDateTime")
-            if not isinstance(value, str) or value.startswith("0001-"):
-                return None
-            return _graph_time(value)
+            return _member_history_start(member)
     return None
 
 
@@ -527,9 +533,22 @@ def _capture_owner(chat, principal, peers):
     # Only current members: a donor must be a member to be copied from, and someone who left still
     # lists the chat but is invisible to the members' workers.
     me = (principal or "").lower()
-    candidates = _chat_members(chat) & (set(peers) | {me}) or {me}
+    # Look up members in the run index. Preserve the first membership record,
+    # exactly as visible_history_start does for repeated user IDs.
+    candidates = {}
+    for record in chat.get("members") or ():
+        if not isinstance(record, dict):
+            continue
+        key = str(record.get("userId") or "").lower()
+        if (key == me or key in peers) and key not in candidates:
+            candidates[key] = record
+    if not candidates:
+        return me
+    if len(candidates) == 1:
+        return next(iter(candidates))
+
     def rank(member):
-        start = visible_history_start(chat, member)
+        start = _member_history_start(candidates[member])
         return (start is not None, start or datetime.min.replace(tzinfo=timezone.utc),
                 hashlib.sha256((str(chat.get("id")) + "\x00" + member).encode()).digest())
     return min(candidates, key=rank)
@@ -620,11 +639,14 @@ def _delta_enabled() -> bool:
     return os.getenv("CHAT_DELTA_BULK_LINK", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
-async def _merge_resource_metadata(session, resource_id, add: dict, drop=()):
+async def _merge_resource_metadata(session, resource_id, add: dict, drop=(), *, expected_pending=None):
     """Merge keys into a resource's metadata in the database (other writers keep theirs)."""
     await session.execute(text("""UPDATE resources SET metadata = ((COALESCE(metadata::jsonb, '{}'::jsonb)
-        - CAST(:drop AS text[])) || CAST(:add AS jsonb))::json WHERE id = :resource"""),
-        {"resource": resource_id, "drop": list(drop), "add": json.dumps(add)})
+        - CAST(:drop AS text[])) || CAST(:add AS jsonb))::json WHERE id = :resource
+        AND (CAST(:expected AS jsonb) IS NULL OR
+             COALESCE(metadata::jsonb->'chat_delta_pending', '{}'::jsonb) = CAST(:expected AS jsonb))"""),
+        {"resource": resource_id, "drop": list(drop), "add": json.dumps(add),
+         "expected": json.dumps(expected_pending) if expected_pending is not None else None})
 
 
 async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id, principal, since):
@@ -637,7 +659,8 @@ async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id
     async with session_factory() as session:
         metadata = (await session.get(Resource, resource_id)).extra_data or {}
     pending, saved = metadata.get("chat_delta_pending") or {}, metadata.get("chat_delta_cursor") or {}
-    if pending.get("snapshot_id") == str(snapshot_id):
+    if (pending.get("snapshot_id") == str(snapshot_id) and pending.get("principal") == principal
+            and pending.get("scope") == source.permission_scope_hash):
         changed = pending.get("changed")
         return (None if changed is None else set(changed)), pending.get("since_snapshot")
     changed = link = None
@@ -655,12 +678,14 @@ async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id
             logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s %s",
                                                 resource_id, type(exc).__name__, str(exc)[:200])
     since_snapshot = saved.get("snapshot_id") if changed is not None else None
+    old_pending = pending
     pending = {"snapshot_id": str(snapshot_id), "link": link, "since_snapshot": since_snapshot,
                "changed": sorted(changed) if changed is not None else None,
                "principal": principal, "scope": source.permission_scope_hash}
 
     async def record(session):
-        await _merge_resource_metadata(session, resource_id, {"chat_delta_pending": pending})
+        await _merge_resource_metadata(session, resource_id, {"chat_delta_pending": pending},
+                                       expected_pending=old_pending)
     await run_catalogue_transaction(session_factory, record)
     return changed, since_snapshot
 
@@ -750,10 +775,12 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             planned |= set((await session.scalars(select(Snapshot.resource_id).where(Snapshot.job_id == job_id))).all())
             planned.discard(resource.id)
             if planned:
-                peers = {str((extra or {}).get("user_id") or external).lower(): rid
-                         for rid, external, extra in (await session.execute(select(Resource.id, Resource.external_id,
-                             Resource.extra_data).where(Resource.id == any_(bindparam(None, list(planned), type_=ARRAY(PGUUID(as_uuid=True)))),
-                             Resource.type == ResourceType.USER_CHATS))).all()}
+                peer_ids = any_(bindparam(None, list(planned), type_=ARRAY(PGUUID(as_uuid=True))))
+                members = select(Resource.id, Resource.external_id, Resource.extra_data["user_id"].as_string()).where(
+                    Resource.id == peer_ids, Resource.id != resource.id, Resource.tenant_id == tenant_id,
+                    Resource.type == ResourceType.USER_CHATS)
+                peers = {str(user or external).lower(): rid
+                         for rid, external, user in (await session.execute(members)).all()}
         published = set((await session.scalars(select(SnapshotChatInventory.chat_id)
             .where(SnapshotChatInventory.snapshot_id == snapshot_id))).all())
         allowed = None
@@ -800,7 +827,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             shared_capture = os.getenv("CHAT_SHARED_CAPTURE", "true").lower() not in ("0", "false", "no", "off")
             me = principal.lower()
             owners = {cid: _capture_owner(chats[cid], principal, peers) for cid in selected} if shared_capture else {}
-            mine_for_others = {cid for cid, owner in owners.items() if owner == me and _chat_members(chats[cid]) & set(peers)}
+            mine_for_others = {cid for cid, owner in owners.items()
+                               if owner == me and any(uid in peers for uid in _chat_members(chats[cid]))}
             keys = _capture_order(selected, principal, mine_for_others) if shared_capture else sorted(selected)
             # Each user's backup holds the history Teams shares with that user; a former member's, only the
             # periods they were a member (windows read when the chat is captured; none read hides everything).
@@ -876,7 +904,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 if previous is None and latest is not None and _refused_in_this_run(*latest, interrupted):
                     now = datetime.now(timezone.utc)
                     previous = CaptureResult("failed", None, False, 0, 0, 0, now, now, latest.failure_reason)
-                fast = not full_backup and not resuming
+                fast = not full_backup and not resuming and cid not in retry_chats
                 if previous is None:
                     previous = await _refused_elsewhere(source, chats[cid], getattr(source, "home_tenant_id", None))
                 if previous is None and cid in departed:
@@ -909,8 +937,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     busy = previous is SHARED_CAPTURE_BUSY
                     if busy:
                         previous = None
-                if previous is None and fast:
-                    # This member's own unchanged capture costs one request and no waiting.
+                if previous is None and fast and cid not in changed_chats:
+                    # Changed-only capture checks for missed edits itself. Never discard a positive feed.
                     previous = await reuse_unchanged_chat(scope=scope, graph_client=source,
                         session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                         exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
@@ -959,7 +987,21 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                                           extend=done)
                     return result
             changed_chats, feed_records, since_snapshot = set(), {}, None
+            retry_chats = set()
             if partition_id is None and allowed is None:
+                link_source = None
+                if not full_backup:
+                    async with session_factory() as session:
+                        prior = await _prior_snapshot_id(session, snapshot)
+                        if prior is not None and await session.scalar(select(Snapshot.status).where(
+                                Snapshot.id == prior)) == SnapshotStatus.PARTIAL:
+                            # An old, clean inventory must never hide a newer failed capture.
+                            # This also covers failed chats without any inventory association.
+                            link_source = prior
+                            healthy = await session.scalars(select(SnapshotChatInventory.chat_id).where(
+                                SnapshotChatInventory.snapshot_id == prior,
+                                SnapshotChatInventory.coverage_status == "COMPLETE"))
+                            retry_chats = set(keys).difference(healthy)
                 delta = await _chat_delta_round(session_factory, source, resource_id=resource_id,
                     snapshot_id=snapshot_id, principal=principal, since=started)
                 changed, since_snapshot = delta if delta is not None else (None, None)
@@ -983,25 +1025,30 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     if export_fallback:
                         known_external &= set(known.get("export_fallback_empty") or [])
                     home = getattr(source, "home_tenant_id", None)
-                    still_external = {cid for cid in (known_external & set(keys)) - changed_chats if _listed_elsewhere(chats[cid], home)}
+                    still_external = {cid for cid in (known_external & set(keys)) - changed_chats - retry_chats if _listed_elsewhere(chats[cid], home)}
                     done_before = (linked_before & set(keys)) | still_external
                     completed += len(done_before)
                     external.extend(sorted(still_external))
                     export_empty.extend(still_external if export_fallback else ())
                     keys = [cid for cid in keys if cid not in done_before]
                 lap("delta")
-                unchanged = [cid for cid in keys if changed is not None and cid not in changed and cid not in published]
-                if unchanged and since_snapshot and not full_backup:
+                # A first backup with gaps may never have had a clean cursor.
+                # Batch the same direct checks as the individual path for its COMPLETE
+                # chats only. This source cannot serve as a delta or whole-backup anchor.
+                link_source = since_snapshot or (link_source if delta is not None else None)
+                unchanged = [cid for cid in keys if cid not in changed_chats
+                             and cid not in published and cid not in retry_chats]
+                if unchanged and link_source and not full_backup:
                     from shared.chat_capture import link_unchanged_chats
                     from shared.config import settings
                     # First turn, every chat unchanged: the backup may point at its source (exact match only).
                     linked = await link_unchanged_chats(scopes={cid: chat_scope(cid) for cid in unchanged},
                         folders={cid: chat_folder(chats[cid], principal) for cid in unchanged},
                         filter_hashes={cid: filters[cid][1] for cid in unchanged},
-                        session_factory=session_factory, source_snapshot_id=since_snapshot,
+                        session_factory=session_factory, source_snapshot_id=link_source,
                         latest_change=source.latest_message_change,
                         changed_since=source.changed_chats_since if settings.CHAT_ALLMESSAGES_CHANGE_SWEEP else None,
-                        whole_snapshot=not published and len(unchanged) == len(keys), external_chats=set(external))
+                        whole_snapshot=bool(since_snapshot) and not published and len(unchanged) == len(keys), external_chats=set(external))
                     if linked:
                         completed += len(linked)
                         keys = [cid for cid in keys if cid not in linked]
@@ -1219,16 +1266,16 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         complete = not errors and not incomplete and completed == planned
         if partition_id is None and allowed is None and _delta_enabled():
             pending = ((await session.get(Resource, resource_id)).extra_data or {}).get("chat_delta_pending") or {}
-            # CHAT_DELTA_PROMOTE_ON_PARTIAL (off by default): a PARTIAL run keeps the cursor too. Its readers (bulk
-            # link, changed-only) use only chats with a COMPLETE publication in it; a chat that failed takes the
-            # per-chat path, as every chat does today after a PARTIAL run. A FAILED run (nothing published) drops it.
-            promote = complete or (known > 0 and os.getenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "false").strip().lower()
-                                   in ("1", "true", "yes", "on"))
-            cursor = ({"link": pending["link"], "snapshot_id": str(snapshot_id), "principal": pending["principal"],
-                       "scope": pending["scope"]} if promote and pending.get("snapshot_id") == str(snapshot_id)
-                      and pending.get("link") else None)
-            await _merge_resource_metadata(session, resource_id, {"chat_delta_cursor": cursor} if cursor else {},
-                                           drop=("chat_delta_pending", "chat_delta_cursor"))
+            if pending.get("snapshot_id") == str(snapshot_id):
+                # A partial attempt cannot authorize a new delta checkpoint. Keep the
+                # verified cursor even on failure, and never clear another turn's pending round.
+                update = {}
+                if complete and pending.get("link"):
+                    update["chat_delta_cursor"] = {
+                        "link": pending["link"], "snapshot_id": str(snapshot_id),
+                        "principal": pending["principal"], "scope": pending["scope"]}
+                await _merge_resource_metadata(session, resource_id, update, drop=("chat_delta_pending",),
+                                               expected_pending=pending)
         outcome = "complete" if complete else ("partial" if known or result["item_count"] else "failed")
         # extra_data.failure_reason (UI/API): which chats are incomplete and why, then resource-level problems.
         summary = [incomplete_summary(incomplete, planned)] if incomplete else []

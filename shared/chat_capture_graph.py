@@ -33,14 +33,14 @@ _RESOURCE_BUCKETS: WeakValueDictionary[tuple[str, str, str], AsyncTokenBucket] =
 from shared.provider_read import ProviderReadError
 
 EXTERNAL_TENANT_FILE = "externalTenantFile"
-UNTRUSTED_TARGET = "untrustedTarget"   # a chat link outside OneDrive/SharePoint: never fetched
+UNTRUSTED_TARGET = "untrustedTarget"   # invalid or unsupported storage reference
+EXTERNAL_LINK = "externalLink"         # a web link outside Microsoft storage, metadata only
 MALWARE_DETECTED = "malwareDetected"   # SharePoint never serves a file it flagged
 
 
 def source_unavailable(status, code, kind=None, graph_id=None) -> bool:
-    """Microsoft named the item but cannot serve its bytes: 404/410 gone, 423 the owning site
-    is locked by a tenant admin ("Access to this site has been blocked"), or a 500 that
-    survived the request retries (Teams /views/video clips answer 500 every time). 401/403
+    """Classify an inaccessible source separately from incomplete backup work.
+    Files locked by an admin or returning a 500 remain eligible for retry. 401/403
     (our permissions), 429 and 502-504 (throttling/outage), transport and storage failures
     stay unresolved, so they keep the chat PARTIAL. A file held by another tenant is that
     tenant's content (like an external-tenant chat), not a gap in our permissions; a file
@@ -48,9 +48,12 @@ def source_unavailable(status, code, kind=None, graph_id=None) -> bool:
     A hosted image or audio item (``kind`` CHAT_HOSTED_CONTENT, view named by ``graph_id``) still
     answering 500 is a failure, read again next run; only a hosted video's 500 is final (Microsoft
     never serves /views/video). Capture and the PARTIAL reason both decide with this one rule."""
+    # A local validation failure or temporary lock/server failure is not proof of deletion.
+    if code == UNTRUSTED_TARGET or (kind == "CHAT_ATTACHMENT" and status in (423, 500)):
+        return False
     if status == 500 and kind == "CHAT_HOSTED_CONTENT" and _hosted_view(graph_id) != "video":
         return False
-    return status in (404, 410, 423, 500) or code in (EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET) or (
+    return status in (404, 410, 423, 500) or code in (EXTERNAL_TENANT_FILE, EXTERNAL_LINK) or (
         status == 403 and code == MALWARE_DETECTED)
 
 
@@ -103,7 +106,9 @@ def _target(url: str, *, graph: bool) -> None:
         parsed = urlsplit(url)
         host = (parsed.hostname or "").lower()
         valid = parsed.scheme == "https" and parsed.port in (None, 443)
-        valid = valid and not parsed.username and not parsed.password and not parsed.fragment
+        valid = valid and parsed.username is None and parsed.password is None and not parsed.fragment
+        valid = valid and "\\" not in url and not any(ord(ch) < 32 for ch in url)
+        valid = valid and bool(re.fullmatch(r"[a-z0-9.-]+", host))
         if graph:
             valid = valid and host == "graph.microsoft.com" and parsed.path.startswith("/v1.0/")
         else:
@@ -580,19 +585,34 @@ class StrictChatGraphSource:
         return drive, item_id
 
     async def resolve_file(self, source_url: str) -> dict:
+        # A document anchor is client-side. Never loosen download/redirect validation.
+        source_url = source_url.partition("#")[0] if isinstance(source_url, str) else ""
         try:
             _target(source_url, graph=False)
         except ChatGraphError as exc:
             exc.code = UNTRUSTED_TARGET
+            try:
+                ref = urlsplit(source_url)
+                host = ref.hostname or ""
+                if (ref.scheme == "https" and ref.port in (None, 443) and ref.username is None
+                        and "\\" not in source_url and not any(ord(ch) < 32 for ch in source_url)
+                        and re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", host)
+                        and not any(label in host for label in ("microsoft", "sharepoint", "onedrive", "1drv"))):
+                    exc.code = EXTERNAL_LINK
+            except ValueError:
+                pass
             raise
         share = "u!" + base64.urlsafe_b64encode(source_url.encode()).decode().rstrip("=")
         try:
             item = await self._json(f"{self._client.GRAPH_URL}/shares/{share}/driveItem")
         except ChatGraphError as exc:
             # 400 invalidRequest: Graph could not decode the share (TM 2026-12); the path lookup may still find it.
-            if exc.status_code not in (400, 403):
+            if exc.status_code not in (400, 403, 404):
                 raise
-            if await self._foreign_host(urlsplit(source_url).hostname):
+            parsed = urlsplit(source_url)
+            if exc.status_code == 404 and not self._library_segments(parsed.path):
+                raise
+            if await self._foreign_host(parsed.hostname):
                 external = ChatGraphError("Graph file is held by another tenant", status_code=403)
                 external.code = EXTERNAL_TENANT_FILE
                 raise external from None
@@ -614,6 +634,17 @@ class StrictChatGraphSource:
                 self._foreign_hosts[host] = True
         return self._foreign_hosts[host]
 
+    @staticmethod
+    def _library_segments(path: str) -> list[str]:
+        segments = [unquote(part) for part in path.split("/") if part]
+        # SharePoint's /:w:/r/... and /:x:/r/... carry the library path.
+        if len(segments) > 2 and re.fullmatch(r":[a-zA-Z]:", segments[0]) and segments[1] == "r":
+            segments = segments[2:]
+        if (len(segments) < 4 or segments[0].lower() not in ("personal", "sites", "teams")
+                or any(part in (".", "..") or "/" in part or "\\" in part for part in segments)):
+            return []
+        return segments
+
     async def _resolve_by_path(self, source_url: str, denied: ChatGraphError) -> dict:
         """Graph answers a revoked or expired sharing link, and one to a deleted or renamed file, with
         403 accessDenied even when the library is readable (dev tenant 2026-12-07). Look the file up by
@@ -621,34 +652,41 @@ class StrictChatGraphSource:
         (or its whole site, e.g. a deleted user's OneDrive) is gone; site or library list refuses us ->
         the 403 stands as a permission problem. Each site and its libraries are read once per source."""
         parsed = urlsplit(source_url)
-        segments = [unquote(part) for part in parsed.path.split("/") if part]
-        if len(segments) < 4 or segments[0] not in ("personal", "sites"):
+        segments = self._library_segments(parsed.path)
+        if not segments:
             raise denied
         key = (parsed.hostname, *segments[:2])
         if key not in self._site_drives:
             site_path = "/".join(quote(part, safe="") for part in segments[:2])
             try:
                 site = await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
-                # ponytail: first page only (200 libraries); follow nextLink if a site ever holds more.
-                listed = await self._json(f"{self._client.GRAPH_URL}/sites/{_component(site.get('id'))}/drives",
-                                          params={"$select": "id,webUrl"})
+                libraries = {}
+                async for page in self._pages(f"/sites/{_component(site.get('id'))}/drives",
+                                              params={"$select": "id,webUrl"}):
+                    for drive in page:
+                        location = urlsplit(drive.get("webUrl") or "")
+                        if location.hostname == parsed.hostname:
+                            path = tuple(unquote(part).lower() for part in location.path.split("/") if part)
+                            libraries[path] = drive["id"]
             except ChatGraphError as exc:
                 if exc.status_code not in (403, 404):
-                    raise denied from None   # throttling/outage: not cached, the next link asks again
+                    raise  # Preserve throttling/outage instead of reporting a missing share.
                 self._site_drives[key] = exc.status_code
             else:
-                self._site_drives[key] = {
-                    tuple(unquote(part).lower() for part in urlsplit(drive.get("webUrl") or "").path.split("/") if part):
-                    drive.get("id") for drive in listed.get("value") or [] if isinstance(drive, dict)}
+                self._site_drives[key] = libraries
         drives = self._site_drives[key]
         if drives == 404:
             raise ChatGraphError("Graph capture metadata failed with HTTP 404", status_code=404)
+        if drives == 403 and denied.status_code == 404:
+            raise ChatGraphError("Graph site or library listing denied", status_code=403)
         if isinstance(drives, dict):
             for size in range(len(segments) - 1, 2, -1):
                 drive = drives.get(tuple(part.lower() for part in segments[:size]))   # SharePoint paths ignore case
                 if isinstance(drive, str) and drive:
                     relative = "/".join(quote(part, safe="") for part in segments[size:])
                     return await self._json(f"{self._client.GRAPH_URL}/drives/{_component(drive)}/root:/{relative}")
+        if denied.status_code == 404:
+            raise ChatGraphError("Graph file library could not be verified")
         raise denied
 
     async def refresh_file(self, drive_id: str, item_id: str) -> dict:

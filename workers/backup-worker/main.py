@@ -393,9 +393,11 @@ async def _mark_mail_attachments_skipped(snapshot_id, label, skipped) -> None:
             counts = await skip_message_attachments(session, snapshot_id, skipped)
             await session.commit()
     except Exception as exc:
-        print(f"[MAIL-ATT-SKIP] WARNING {label}: could not mark {len(skipped)} message(s) skipped: "
-              f"{type(exc).__name__}: {exc}")
-        return
+        # Without a durable marker, a resumed turn can retry the same message
+        # forever. Surface the write failure through the normal bounded retry.
+        raise EnumerationFailed(
+            f"mail attachment skip receipt failed for {len(skipped)} message(s): {type(exc).__name__}"
+        ) from None
     if counts:
         print(f"[MAIL-ATT-SKIP] WARNING {label}: {sum(counts.values())} message(s) skipped, their attachments / "
               f"inline images are not backed up (message bodies are; not retried this snapshot): {counts}")
@@ -6753,6 +6755,9 @@ class BackupWorker:
         continuation = dict(workflow.continuation or {})
         with resuming_copy_workflow(workflow_id):
             async with async_session_factory() as session:
+                if continuation.get("resume_kind") == "archive":
+                    from shared.archive_capture import _bounded
+                    await _bounded(session)
                 if not await verify_copy_resume(session):
                     raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before continuation")
                 snapshot = await session.get(Snapshot, workflow.target_snapshot_id)
@@ -6784,6 +6789,7 @@ class BackupWorker:
             if continuation.get("resume_kind") == "archive":
                 from shared.archive_capture import archive_final_gate
                 async with async_session_factory.begin() as archive_session:
+                    await _bounded(archive_session)
                     if not await verify_copy_resume(archive_session):
                         raise ChatCatalogueWorkLeaseMoved("archive copy resume ownership moved")
                     current_archive = await archive_session.get(Snapshot, snapshot.id)
@@ -33456,8 +33462,20 @@ class BackupWorker:
         expected_job = result.get('archive_job_token')
         generation = result.get('archive_capture_generation')
         timed_out = object()
+
         async def publish():
+            try:
+                return await publish_once()
+            except Exception as exc:
+                if first_db_sqlstate(exc) != '57014':
+                    raise
+                # End this turn, including a timeout acquiring either parent lock.
+                # Generic database retry would repeat the full wait eight times.
+                return timed_out
+
+        async def publish_once():
             async with async_session_factory() as db:
+                await _bounded(db)
                 hint = await db.get(Snapshot, snapshot_id)
                 if hint is None:
                     return None
@@ -33478,13 +33496,7 @@ class BackupWorker:
                     return live
                 if not await verify_copy_resume(db) or await has_pending_copy(db, snapshot_id=snapshot_id):
                     return None
-                await _bounded(db)      # the gate reads the whole inventory (1.1 M items)
-                try:
-                    summary = await archive_final_gate(db, live, generation=generation)
-                except Exception as exc:
-                    if first_db_sqlstate(exc) != '57014':
-                        raise
-                    return timed_out    # run_with_db_retry would repeat a timed-out gate 8 times
+                summary = await archive_final_gate(db, live, generation=generation)
                 if (live.extra_data or {}).get('partitioned'):
                     return None
                 live.item_count = int(summary['files_succeeded'])

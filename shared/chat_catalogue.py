@@ -1142,18 +1142,20 @@ async def _overlay_unchanged(session, params, expected) -> bool:
     await session.execute(text("UPDATE snapshots SET overlay_base_id = :base WHERE id = :snapshot"), p)
     # A linked chat whose base association has the same inventory and folder is inherited whole, without
     # touching its rows (the base holds exactly them; _point_at_source relies on the same rule).
-    whole = dict((await session.execute(text(
-        "SELECT c.chat_id, ci.item_count FROM unnest(CAST(:chats AS text[]), CAST(:inventories AS uuid[]), "
+    whole_rows = (await session.execute(text(
+        "SELECT c.chat_id, c.inventory_id, ci.item_count FROM unnest(CAST(:chats AS text[]), CAST(:inventories AS uuid[]), "
         "CAST(:folders AS text[])) AS c(chat_id, inventory_id, folder) "
         "JOIN snapshot_chat_inventories b ON b.snapshot_id = :base AND b.chat_id = c.chat_id AND b.inventory_id = c.inventory_id "
         "JOIN chat_capture_attempts a ON a.id = b.capture_attempt_id AND a.folder_path = c.folder "
-        "JOIN chat_inventories ci ON ci.id = c.inventory_id"), p)).all())
+        "JOIN chat_inventories ci ON ci.id = c.inventory_id"), p)).all()
+    whole = {chat: count for chat, _, count in whole_rows}
     # Any other linked chat (changed since the base, renamed folder) is matched per entry: an entry the base
     # holds (same key, version, folder) is inherited, any other is copied. Whole-chat copying re-wrote every
     # message of a chat changed once since the base on every later run (Railway 2026-11-06: 4,084 identical
     # rows + 4,084 removals on a no-change run).
     rest = [i for i, chat in enumerate(p["chats"]) if chat not in whole]
-    q = dict(p, whole=list(whole), **{key: [p[key][i] for i in rest] for key in ("chats", "inventories", "folders")})
+    q = dict(p, whole=[chat for chat, _, _ in whole_rows], whole_ids=[iid for _, iid, _ in whole_rows],
+             **{key: [p[key][i] for i in rest] for key in ("chats", "inventories", "folders")})
     inherited = await session.scalar(text("SELECT count(*) " + _LINKED + "WHERE EXISTS " + _INHERITED), q)
     copied = (await session.execute(text(_COPY_LINKED + _SOURCE_ROW + "WHERE NOT EXISTS " + _INHERITED), q)).rowcount
     if sum(whole.values()) + inherited + copied != expected:
@@ -1165,11 +1167,12 @@ async def _overlay_unchanged(session, params, expected) -> bool:
     # superseded capture's deleted rows can never uncover the base's.
     removed = (await session.execute(text(
         "INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) "
-        # OFFSET 0 fences: base associations are filtered before their entries are read (whole chats: none),
-        # and each entry is one (snapshot_id, external_id) probe of the base, never a scan of its rows.
+        # Subtract the exact inherited associations in one set operation. With stale
+        # statistics a correlated anti-join rescanned thousands of IDs per base chat.
+        # Only the remaining associations can touch individual items.
         "SELECT :snapshot, b.item_type, b.external_id FROM (SELECT ba.chat_id, ba.inventory_id "
-        "  FROM snapshot_chat_inventories ba WHERE ba.snapshot_id = :base AND NOT EXISTS (SELECT 1 "
-        "  FROM unnest(CAST(:whole AS text[])) w(chat_id) WHERE w.chat_id = ba.chat_id) OFFSET 0) ba "
+        "  FROM snapshot_chat_inventories ba WHERE ba.snapshot_id = :base "
+        "  EXCEPT SELECT * FROM unnest(CAST(:whole AS text[]), CAST(:whole_ids AS uuid[]))) ba "
         "JOIN chat_inventory_items bi ON bi.inventory_id = ba.inventory_id "
         "JOIN LATERAL (SELECT b.item_type, b.external_id, b.chat_version_id, b.folder_path FROM snapshot_items b "
         "  WHERE b.snapshot_id = :base AND b.external_id = bi.logical_key OFFSET 0) b ON b.chat_version_id = bi.version_id "

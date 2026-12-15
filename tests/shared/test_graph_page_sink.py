@@ -158,3 +158,135 @@ def test_event_file_bytes_retry_only_a_scoped_parent_refusal(status):
         assert [c.args[0] for c in client._get_bytes_retrying.await_args_list] == [
             base + tail, base + "/calendars/shared%2B" + tail,
         ]
+
+
+def _missing(url, status=404):
+    return httpx.HTTPStatusError("missing", request=httpx.Request("GET", url), response=httpx.Response(status))
+
+
+@pytest.mark.parametrize("fault", ["none", "wrong_parent", "page", "removed", "empty", "error", "short"])
+def test_double_missing_event_collection_can_recover_only_a_verified_expansion(monkeypatch, fault):
+    from unittest.mock import AsyncMock
+    from shared.graph_client import GraphClient
+    from shared.provider_read import ProviderReadError
+
+    event = {"id": "e+", "attachments": [{"id": "i"}]}
+    if fault == "wrong_parent":
+        event["id"] = "other"
+    if fault == "page":
+        event["attachments@odata.nextLink"] = "https://invalid"
+    if fault == "removed":
+        event["attachments"][0]["@removed"] = {}
+    if fault == "empty":
+        event["attachments"] = []
+    if fault == "error":
+        event["error"] = {"code": "unavailable"}
+    if fault == "short":
+        event["attachments@odata.count"] = 2
+    base = "https://graph.microsoft.com/v1.0/users/u"
+    client = GraphClient.__new__(GraphClient)
+    monkeypatch.setattr("shared.graph_client._read_event_files", AsyncMock(side_effect=_missing(base)))
+    client._get = AsyncMock(return_value=event)
+    read = client.list_event_attachments("u", "e+", calendar_id="cal+")
+    if fault == "none":
+        assert _run(read) == [{"id": "i"}]
+        assert client._get.await_args.args[0] == base + "/calendars/cal%2B/events/e%2B"
+    else:
+        with pytest.raises((httpx.HTTPStatusError, ProviderReadError)):
+            _run(read)
+
+
+@pytest.mark.parametrize("fault", ["none", "wrong", "invalid", "embedded"])
+def test_scoped_missing_event_value_uses_identical_file_metadata_only(fault):
+    from unittest.mock import AsyncMock
+    from shared.graph_client import GraphClient
+    from shared.provider_read import ProviderReadError
+
+    file = {"id": "i", "@odata.type": "#microsoft.graph.fileAttachment", "contentBytes": "YWJj", "size": 3}
+    if fault == "wrong":
+        file["id"] = "elsewhere"
+    if fault == "invalid":
+        file["contentBytes"] = "!!!"
+    if fault == "embedded":
+        file["@odata.type"] = "#microsoft.graph.itemAttachment"
+    client = GraphClient.__new__(GraphClient)
+    client._get_bytes_retrying = AsyncMock(side_effect=_missing("https://graph.microsoft.com/"))
+    client._get = AsyncMock(return_value=file)
+    read = client.get_event_attachment_content("u", "e", "i", calendar_id="cal")
+    if fault == "none":
+        assert _run(read) == b"abc"
+    else:
+        with pytest.raises((httpx.HTTPStatusError, ProviderReadError)):
+            _run(read)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_mail_attachment_listing_rechecks_parent_before_skipping(status):
+    from unittest.mock import AsyncMock
+    from shared.graph_client import GraphClient
+
+    client = GraphClient("app", "unused", "tenant")
+    missing = _missing("https://graph.microsoft.com/", status)
+    client._get = AsyncMock(side_effect=[missing, {"id": "m+", "attachments": [{"id": "kept"}]}])
+    assert _run(client.list_message_attachments("u", "m+")) == [{"id": "kept"}]
+    assert client._get.await_args.args[0].endswith("/users/u/messages/m%2B")
+    client._get = AsyncMock(side_effect=missing)
+    if status == 403:
+        with pytest.raises(httpx.HTTPStatusError):
+            _run(client.list_message_attachments("u", "m+"))
+    else:
+        assert _run(client.list_message_attachments("u", "m+")) == []
+
+
+def test_mail_attachments_lost_in_page_two_cannot_look_like_a_deleted_message():
+    from unittest.mock import AsyncMock
+    from shared.graph_client import GraphClient
+
+    client = GraphClient("app", "unused", "tenant")
+    missing = _missing("https://graph.microsoft.com/")
+    missing.graph_continuation = True
+    client._get = AsyncMock(side_effect=missing)
+    with pytest.raises(httpx.HTTPStatusError):
+        _run(client.list_message_attachments("u", "m"))
+    assert client._get.await_count == 1
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_exchange_overhead_requires_two_matching_file_routes_when_raw_is_missing(same):
+    from unittest.mock import AsyncMock
+    from shared.graph_client import GraphClient
+    from shared.provider_read import ProviderReadError
+
+    file = {"id": "i", "@odata.type": "#microsoft.graph.fileAttachment", "contentBytes": "YWJj", "size": 30}
+    expanded = dict(file, contentBytes="YWJj" if same else "YWJk")
+    client = GraphClient.__new__(GraphClient)
+    client._get_bytes_retrying = AsyncMock(side_effect=_missing("https://graph.microsoft.com/"))
+    client._get = AsyncMock(side_effect=[file, {"id": "e", "attachments": [expanded]}])
+    read = client.get_event_attachment_content("u", "e", "i", calendar_id="cal")
+    if same:
+        assert _run(read) == b"abc"
+    else:
+        with pytest.raises(ProviderReadError):
+            _run(read)
+
+
+@pytest.mark.parametrize("page", [
+    {"value": [{"id": "file"}], "@odata.count": 2},
+    {"value": [{"id": "file"}, {"id": "file"}]},
+    {"value": [{"id": "file", "@removed": {}}]},
+    {"value": [{"id": "file", "error": {}}]},
+    {"value": [{}]},
+    {"value": [], "@odata.nextLink": "https://graph.microsoft.com/v1.0/other"},
+    {"value": [], "@odata.deltaLink": "unexpected"},
+    {"value": [], "odata.error": {}},
+])
+def test_mail_attachment_incomplete_listing_never_becomes_a_skip_receipt(page):
+    from unittest.mock import AsyncMock
+    from shared.graph_client import GraphClient
+    from shared.provider_read import ProviderReadError
+
+    client = GraphClient("app", "unused", "tenant")
+    client._get = AsyncMock(side_effect=[page, {"value": []}])
+    with pytest.raises(ProviderReadError):
+        _run(client.list_message_attachments("u", "m"))
+    assert client._get.await_count == 1

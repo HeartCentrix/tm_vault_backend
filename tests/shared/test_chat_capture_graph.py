@@ -1526,3 +1526,69 @@ async def test_reconcile_slice_lists_the_rows_the_created_listing_jumps_over(sou
     async with make(handler) as source:
         found, ended = await source.message_slice("chat", None, max_pages=100)
     assert ended and "999" in {m["id"] for m in found} and len(found) == 59
+
+
+async def test_share_target_validation_keeps_a_document_anchor_out_of_the_http_target(source_factory):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(200, json={"id": "item", "parentReference": {"driveId": "d"}})) as source:
+        assert (await source.resolve_file(LIBRARY_LINK + "#page=3"))["id"] == "item"
+    requests = [r for r in requests if r.method == "GET"]
+    assert len(requests) == 1 and requests[0].url.host == "graph.microsoft.com"
+    assert requests[0].url.path.startswith("/v1.0/shares/") and not requests[0].url.fragment
+
+
+@pytest.mark.parametrize("link", [None, "https://u:p@tenant.sharepoint.com/x", "https://tenant.sharepoint.com:81/x",
+                                   "https://tenant.sharepoint.com\\@other.invalid/path", "http://tenant.sharepoint.com/x"])
+async def test_malformed_reference_is_a_local_gap_without_any_outbound_request(source_factory, link):
+    from shared.chat_capture_graph import ChatGraphError, UNTRUSTED_TARGET
+    from shared.chat_capture import _source_unavailable
+    make, requests, *_ = source_factory
+    async with make(lambda req: pytest.fail("invalid link was fetched")) as source:
+        with pytest.raises(ChatGraphError) as error:
+            await source.resolve_file(link)
+    assert all(r.url.host == "login.microsoftonline.com" for r in requests) and error.value.code == UNTRUSTED_TARGET
+    assert not _source_unavailable(error.value, "CHAT_ATTACHMENT")
+    assert "tenant" not in str(error.value)
+
+
+@pytest.mark.parametrize("status", [400, 403, 404])
+async def test_sharing_route_and_paginated_library_recover_file_via_graph_only(source_factory, status):
+    make, requests, *_ = source_factory
+    handler, _ = _library_handler()
+
+    def responses(request):
+        path = request.url.path
+        if path.startswith("/v1.0/shares/"):
+            return httpx.Response(status, json={"error": {"code": "notAllowed"}})
+        if path.endswith("/drives") and "page" not in request.url.params:
+            return httpx.Response(200, json={"value": [], "@odata.nextLink": str(request.url.copy_with(query=b"page=2"))})
+        return handler(request)
+
+    async with make(responses) as source:
+        item = await source.resolve_file(LIBRARY_LINK.replace("/sites/", "/:w:/r/sites/"))
+    assert item["id"] == "item"
+    assert all(r.url.host == "graph.microsoft.com" for r in requests if r.method == "GET")
+    assert len([r for r in requests if r.url.path.endswith("/drives")]) == 2
+
+
+def test_transient_file_read_is_not_an_unavailable_file():
+    from shared.chat_capture_graph import source_unavailable
+    assert not source_unavailable(500, None, "CHAT_ATTACHMENT", "id")
+    assert not source_unavailable(423, None, "CHAT_ATTACHMENT", "id")
+
+
+@pytest.mark.parametrize("site_status", [403, 503])
+async def test_inconclusive_file_path_cannot_confirm_missing_share(source_factory, site_status, monkeypatch):
+    from shared.chat_capture_graph import ChatGraphError, StrictChatGraphSource, source_unavailable
+
+    async def no_wait(*args):
+        pass
+
+    monkeypatch.setattr(StrictChatGraphSource, "_pause", no_wait)
+    make, *_ = source_factory
+    handler, _ = _dead_link_handler(share_status=404, site_status=site_status)
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as raised:
+            await source.resolve_file(DEAD_LINK)
+    assert raised.value.status_code == site_status
+    assert not source_unavailable(site_status, getattr(raised.value, "code", None), "CHAT_ATTACHMENT")

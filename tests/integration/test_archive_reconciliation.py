@@ -379,3 +379,57 @@ async def test_export_receipt_without_change_key_is_not_reported_as_a_source_cha
     assert await persist([(item, {'itemId': 'i1', 'data': 'YWJj'})]) == []
     assert await persist([(item, {'itemId': 'i1', 'changeKey': 'ck2', 'data': 'YWJj'})]) == []
     assert failed == [(('i1',), 'export_change_key_missing'), (('i1',), 'source_changed')]
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_different_page_size_recovers_short_archive_without_certifying_a_404(store, blocked):
+    from shared.provider_read import ProviderReadError
+    ledger = await capture(store)
+    reads = []
+
+    class Graph:
+        async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+            if url == BASE:
+                page = {"value": [{"id": "p", "totalItemCount": 2, "childFolderCount": 0}]}
+            elif url == BASE + "/p":
+                if blocked:
+                    raise ProviderReadError("metadata_missing", status=404)
+                return {"id": "p", "totalItemCount": 2}
+            else:
+                assert url == BASE + "/p/items"
+                reads.append(int(params["$top"]))
+                page = {"value": [{"id": "one", "changeKey": "k"}]}
+                if reads[-1] < reads[0] and not blocked:
+                    page["value"].append({"id": "two", "changeKey": "b"})
+            await on_page(page, url)
+
+    graph = Graph()
+    walker = archive._DurableArchiveWalker(graph, ledger, settings(), lambda: None)
+    await walker.run()
+    await ledger.repair(read_folder=graph._get)
+    await walker.run()
+    await ledger.verify_repair_counts(graph._get)
+    summary = await ledger.summary()
+    assert len(reads) == 2 and 0 < reads[1] < reads[0]
+    if blocked:
+        assert summary["folders_failed"] == summary["items_enumerated"] == 1
+        assert summary["folder_failures"][0]["kind"] == "count_metadata_unavailable"
+        assert summary["folder_failures"][0]["metadata_status"] == "404"
+    else:
+        assert summary["folders_failed"] == 0
+        assert {r["external_id"] for r in await ledger.manifest_batch()} == {"one", "two"}
+    assert not await ledger.repair(read_folder=graph._get)
+
+
+async def test_single_repair_pass_includes_scope_101_and_stops(store):
+    from sqlalchemy import update
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {"value": [{"id": str(i), "childFolderCount": 0} for i in range(101)]}, BASE)
+    async with store.factory.begin() as db:
+        folder = models.ArchiveFolderWork
+        await db.execute(update(folder).where(folder.snapshot_id == ledger.fence.snapshot_id, folder.phase == "items")
+                         .values(state="unresolved", gap_kind="transient", logical_attempts=1))
+    assert await ledger.repair() == 101
+    assert not await ledger.repair()
+    assert (await ledger.summary(census_only=True))["scopes_pending"] == 101

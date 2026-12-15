@@ -183,6 +183,11 @@ def test_attachment_requests_stay_within_exchanges_per_mailbox_limit(monkeypatch
     async def upsert(session, rows):
         pass
 
+    async def mark_empty(snapshot_id, label, skipped):
+        assert len(skipped) == 20 and set(skipped.values()) == {"attachment_list_empty"}
+
+    monkeypatch.setattr(_bw, "_mark_mail_attachments_skipped", mark_empty)
+
     monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
     graph = SimpleNamespace(list_message_attachments=list_message_attachments)
 
@@ -213,6 +218,11 @@ def test_attachment_step_spreads_over_independently_paced_streams(monkeypatch):
 
     async def upsert(session, rows):
         pass
+
+    async def mark_empty(snapshot_id, label, skipped):
+        assert len(skipped) == 6 and set(skipped.values()) == {"attachment_list_empty"}
+
+    monkeypatch.setattr(_bw, "_mark_mail_attachments_skipped", mark_empty)
 
     monkeypatch.setattr(_bw, "_bulk_upsert_snapshot_items", upsert)
 
@@ -578,3 +588,30 @@ def test_provider_pause_is_not_converted_to_an_attachment_failure():
             _bw._settle_mail_attachment_results([{"id": "m"}], [reason], failed)
         assert caught.value is reason
         assert not failed
+
+
+def test_failed_skip_marker_commit_is_not_acknowledged(monkeypatch, capsys):
+    from shared import mail_turn_resume
+
+    async def stage(session, snapshot_id, skipped):
+        return {"cid_not_in_mime": 1}
+
+    async def fail():
+        raise RuntimeError("private database detail")
+
+    @asynccontextmanager
+    async def factory():
+        yield SimpleNamespace(commit=fail)
+
+    monkeypatch.setattr(_bw, "async_session_factory", factory)
+    monkeypatch.setattr(mail_turn_resume, "skip_message_attachments", stage)
+    with pytest.raises(_bw.EnumerationFailed, match="attachment.*receipt"):
+        asyncio.run(_bw._mark_mail_attachments_skipped("s", "mailbox", {"m": "cid_not_in_mime"}))
+    assert "private database detail" not in capsys.readouterr().out
+
+
+def test_missing_mail_confirmation_cannot_hide_a_known_file():
+    from shared.mail_raw import require_attachment_list
+    with pytest.raises(ValueError):
+        require_attachment_list({"hasAttachments": True, "_tmvAttachmentHint": {"ids": ["a"], "minimum": 1}},
+                                [], ValueError)

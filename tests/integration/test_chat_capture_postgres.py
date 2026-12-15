@@ -2469,3 +2469,52 @@ async def test_partial_chat_names_source_movement(store, adapters):
     adapters.source.movement = lambda n: [message(str(n))]
     _, result = await run_capture(store, adapters)
     assert result.outcome == "partial" and result.failure_reason == "changed during capture (1 conflicts)"
+
+
+@pytest.mark.parametrize("status", [400, 404])
+async def test_dead_references_use_only_the_exact_parent_message_identity(store, adapters, status):
+    adapters.source.messages = [message(attached=True)]
+    first_scope, first = await run_capture(store, adapters)
+    assert first.outcome == "complete"
+    original = adapters.source.resolve_file
+    asked = []
+
+    async def broken(url):
+        raise _graph_error(status)
+
+    async def by_id(drive_id, item_id):
+        asked.append((drive_id, item_id))
+        return await original("unused")
+
+    adapters.source.resolve_file = broken
+    adapters.source.refresh_file = by_id
+    _, retry = await run_capture(store, adapters, chat_id=first_scope.chat_id)
+    assert retry.outcome == "complete" and asked and set(asked) == {("drive", "file")}
+    asked.clear()
+    adapters.source.messages[0]["id"] = "different-parent"
+    _, other = await run_capture(store, adapters, chat_id=first_scope.chat_id)
+    assert not asked and other.inventory_id != first.inventory_id
+    assert other.outcome == ("partial" if status == 400 else "complete")
+
+
+async def test_external_reference_summary_does_not_flood_real_failure_logs(store, adapters, caplog):
+    import logging
+    from shared.chat_capture_graph import StrictChatGraphSource
+
+    async def resolve(url):
+        return await StrictChatGraphSource.resolve_file(None, url)
+
+    card = message(attached=True)
+    card["attachments"] = [dict(card["attachments"][0], id=str(i),
+                                contentUrl=f"https://files.example.com/private-{i}") for i in range(100)]
+    adapters.source.messages = [card]
+    adapters.source.resolve_file = resolve
+    with caplog.at_level(logging.INFO, logger="shared.chat_capture"):
+        scope, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and not adapters.source.downloads
+    async with store.factory() as session:
+        payloads = (await session.scalars(select(ChatItemVersion.payload).where(
+            ChatItemVersion.item_type == "CHAT_ATTACHMENT", ChatItemVersion.chat_id == scope.chat_id))).all()
+    assert len(payloads) == 100 and all(p["chat_catalogue_source_unavailable"] for p in payloads)
+    assert "chat_capture_failure" not in caplog.text and "files.example.com" not in caplog.text
+    assert caplog.text.count("chat_external_references count=100") == 1

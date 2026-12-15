@@ -311,6 +311,24 @@ def _http_status(exc: BaseException):
 
 
 
+async def _expanded_files(graph, url, parent_id, *, mail=False):
+    """Read an independent parent route. An empty or truncated fallback cannot clear a refusal."""
+    from shared.calendar_attachments import valid_attachment_list
+
+    expand = f"attachments($select={ATTACHMENT_METADATA_SELECT})" if mail else "attachments"
+    parent = await graph._get(url, params={"$select": "id,hasAttachments", "$expand": expand})
+    files = parent.get("attachments") if isinstance(parent, dict) else None
+    if (not files or not valid_attachment_list(files) or parent.get("id") != parent_id
+            or any(k in parent for k in ("error", "odata.error", "@removed", "attachments@odata.nextLink",
+                                          "@odata.nextLink", "attachments@odata.deltaLink"))
+            or any("@removed" in item or "error" in item for item in files)):
+        raise ProviderReadError("attachment_expansion_incomplete")
+    count = parent.get("attachments@odata.count", len(files))
+    if type(count) is not int or count != len(files):
+        raise ProviderReadError("attachment_expansion_short")
+    return files
+
+
 async def _read_event_files(graph, url):
     """Reject incomplete pages and a continuation for another parent before requesting it."""
     from contextlib import aclosing
@@ -4949,24 +4967,34 @@ class GraphClient:
     # afi.ai captures fileAttachments inline as separate blobs; we mirror that.
 
     async def list_message_attachments(self, user_id: str, message_id: str) -> List[Dict[str, Any]]:
-        """List attachments on a single mailbox message. Returns the raw list
-        (no $value blobs) — caller fetches binary content separately for
-        fileAttachments. Empty list on 404 (message gone) or 403 (no access)."""
-        url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}/attachments"
+        """A failed continuation or permission error never means the parent was deleted."""
+        parent = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/messages/{quote(message_id, safe='')}"
+        url = parent + "/attachments"
         slot = _mailbox_slot(self.client_id, user_id)
-        try:
-            async with slot:
+        async with slot:
+            try:
                 result = await self._get(url, params={"$top": "100", "$select": ATTACHMENT_METADATA_SELECT})
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 404):
-                return []
-            raise
-        items = result.get("value", []) or []
-        # Some tenants paginate even for /attachments — follow nextLink defensively.
-        while "@odata.nextLink" in result:
-            async with slot:
-                result = await self._get(result["@odata.nextLink"])
-            items.extend(result.get("value", []))
+            except httpx.HTTPStatusError as exc:
+                if getattr(exc, "graph_continuation", False) or exc.response.status_code not in (403, 404):
+                    raise
+                try:
+                    return await _expanded_files(self, parent, message_id, mail=True)
+                except httpx.HTTPStatusError as alternate:
+                    if (exc.response.status_code == alternate.response.status_code == 404
+                            and not getattr(alternate, "graph_continuation", False)):
+                        return []
+                    raise
+        # _get consumes all pages. A remaining continuation or short count
+        # means we cannot certify an empty list or persist a skip marker.
+        from shared.calendar_attachments import valid_attachment_list
+        items = result.get("value") if isinstance(result, dict) else None
+        if (not valid_attachment_list(items)
+                or any(key in result for key in ("error", "odata.error", "@odata.nextLink", "@odata.deltaLink"))
+                or any("@removed" in item or "error" in item for item in items)):
+            raise ProviderReadError("invalid_mail_attachment_page")
+        count = result.get("@odata.count", len(items))
+        if type(count) is not int or count != len(items):
+            raise ProviderReadError("mail_attachment_listing_short")
         return items
 
     async def get_message_attachment_content(
@@ -5867,7 +5895,12 @@ class GraphClient:
                     or exc.response.status_code not in (403, 404)):
                 raise
             calendar = "/calendar" if calendar_id == "default" else "/calendars/" + quote(calendar_id, safe="")
-            return await _read_event_files(self, root + calendar + path)
+            try:
+                return await _read_event_files(self, root + calendar + path)
+            except httpx.HTTPStatusError as scoped:
+                if scoped.response.status_code != 404 or getattr(scoped, "graph_continuation", False):
+                    raise
+                return await _expanded_files(self, root + calendar + path.rsplit("/", 1)[0], event_id)
 
     async def get_event_attachment_content(
         self, user_id: str, event_id: str, attachment_id: str, *, calendar_id=None,
@@ -5881,7 +5914,33 @@ class GraphClient:
             if not calendar_id or exc.response.status_code not in (403, 404):
                 raise
             calendar = "/calendar" if calendar_id == "default" else "/calendars/" + quote(calendar_id, safe="")
-            return await self._get_bytes_retrying(root + calendar + path, "graph_event_attachment", mailbox=user_id)
+            try:
+                return await self._get_bytes_retrying(root + calendar + path, "graph_event_attachment", mailbox=user_id)
+            except httpx.HTTPStatusError as scoped:
+                if scoped.response.status_code != 404:
+                    raise
+                # A file may still be readable in JSON. An embedded item needs its full MIME.
+                import base64
+                item = await self._get(root + calendar + path.rsplit("/", 1)[0])
+                if (not isinstance(item, dict) or item.get("id") != attachment_id
+                        or item.get("@odata.type") != "#microsoft.graph.fileAttachment"
+                        or "error" in item or "@removed" in item or not isinstance(item.get("contentBytes"), str)):
+                    raise
+                try:
+                    raw = base64.b64decode(item["contentBytes"], validate=True)
+                except ValueError:
+                    raise ProviderReadError("invalid_event_file_bytes") from None
+                if type(item.get("size")) is not int or len(raw) > item["size"]:
+                    raise ProviderReadError("event_file_size_mismatch")
+                if len(raw) != item["size"]:
+                    # Exchange can count overhead. Require independent event expansion
+                    # to agree byte-for-byte before accepting a shorter payload.
+                    files = await _expanded_files(self, root + calendar + path.rsplit("/", 3)[0], event_id)
+                    match = next((f for f in files if f["id"] == attachment_id), None)
+                    if (not raw or match is None or match.get("@odata.type") != item["@odata.type"]
+                            or match.get("contentBytes") != item["contentBytes"]):
+                        raise ProviderReadError("event_file_size_mismatch")
+                return raw
 
     # ── File version endpoints ──────────────────────────────────────────────
     # OneDrive/SharePoint files retain a version history when versioning is

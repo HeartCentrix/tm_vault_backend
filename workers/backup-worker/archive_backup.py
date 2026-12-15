@@ -490,7 +490,7 @@ class _ArchiveWalker:
         # Explicit $top: the endpoint's default page is 10 and its
         # pagination is the broken part — $top=100 returned 5 top-level
         # folders the default page never surfaced (live 2026-08-18).
-        return {"$top": str(self.folder_page_size)}
+        return {"$top": str(self.folder_page_size), "includeHiddenFolders": "true"}
 
     def _params_items(self) -> Dict[str, str]:
         return {"$select": "id,changeKey,size,type",
@@ -1729,6 +1729,11 @@ class _DurableArchiveWalker:
                     continue
                 try:
                     async def sink(page, request_url):
+                        # scope describes the original claim across every callback in the walk.
+                        if (scope['phase'] == 'root' and request_url == scope.get('base_url')
+                                and getattr(self.settings, 'ARCHIVE_VERIFY_ROOT_COUNT', True)):
+                            from shared.archive_capture import reconcile_archive_root
+                            page = await reconcile_archive_root(self.g, scope, page, self.on_progress)
                         accepted = await self.ledger.page(scope, page, request_url)
                         if accepted is False:
                             from shared.archive_capture import ArchiveLocationCap
@@ -1742,8 +1747,14 @@ class _DurableArchiveWalker:
                     if scope['page_ordinal'] == 0:
                         params = {'$top': str(getattr(self.settings, 'ARCHIVE_ITEM_PAGE_SIZE', 1000)
                             if scope['phase'] == 'items' else getattr(self.settings, 'ARCHIVE_FOLDER_PAGE_SIZE', 200))}
+                        # Change the page boundary on a short terminal listing. Continue
+                        # strictly from Graph's nextLink and retain the original count proof.
+                        if scope.get('restart_count') and (scope.get('evidence') or {}).get('count_reconciliation'):
+                            params['$top'] = str(max(1, min(100, int(params['$top']) // 2)))
                         if scope['phase'] == 'items':
                             params['$select'] = 'id,changeKey,size,type'
+                        else:
+                            params['includeHiddenFolders'] = 'true'
                     await self.g._get(scope['next_url'], params, on_activity=self.on_progress, on_page=sink)
                 except ArchiveConflict:
                     raise
@@ -1946,7 +1957,8 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         await ledger.repair(read_folder=graph_client._get)
         await walker.run()
         await ledger.verify_repair_counts(graph_client._get)
-        summary = await ledger.summary()
+        mark_progress('archive census verification')
+        summary = await ledger.summary(census_only=True)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
         coverage = 100 * summary['items_enumerated'] / baseline if baseline else None
         if baseline and floor > 0 and coverage < floor:
@@ -2045,7 +2057,9 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         if guard_error:
             raise guard_error[0]
         mark_progress('archive finalize')
+        from shared.archive_capture import _bounded
         async with factory.begin() as db:
+            await _bounded(db)
             current = await ledger.lock(db)
             summary = await archive_final_gate(db, current, generation=ledger.generation)
             if guard_error:
