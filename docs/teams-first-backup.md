@@ -44,7 +44,23 @@ The fixture contained a Word document and an Excel workbook in each of OneDrive 
 
 The resolver verified **16 of 16 link variants** against independent Graph content hashes. These were four issued URLs, four constructed legacy equivalents, four Graph-encoded URLs and four alternate SharePoint and OneDrive paths. Each group referenced the same four files. Two constructed personal links returned 403 on the share route. SharePoint identified both documents and Graph authorized the separate file reads. A different filename was rejected. A tenant mismatch was simulated locally. No cross-tenant read was attempted.
 
-## Backup and restore results
+## Live Teams test before merge
+
+The backup worker at `d1c28eb5` started with an empty PostgreSQL catalogue and isolated SeaweedFS storage. Two real group chats contained only three approved synthetic users. The harness restricted chat enumeration to these two chats and used the original Graph message pages and delta responses. No messages or changes were injected into the worker.
+
+Teams initially rejected extensionless attachment URLs during application import. Adding the actual Office filename in the `file` query parameter allowed import. The test read each reference back from Teams and compared its exact message ID, attachment ID, URL and filename. After the full backup, the test imported eight more messages into those same chats with four different source documents. It revoked the temporary sharing grants before each backup while retaining the app's existing file access.
+
+| Pass | Worker time | Graph delta records | Visible messages | Restored references | Unique files | New messages |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fresh full | 8.6 s | 12 | 12 | 8/8 | 4 | 12 |
+| Incremental with additions | 9.7 s | 9 | 20 | 16/16 | 8 | 8 |
+| Unchanged incremental | 6.8 s | 4 | 20 | 16/16 | 8 | 0 |
+
+The first eight sharing requests returned 404. The new links returned six 404s and two 403s. The worker recovered all 16 references through verified SharePoint identities and Graph reads. Graph returned four more delta records on the unchanged pass, although no new messages had been added.
+
+All three snapshots completed with zero exclusions and advanced their checkpoints. Restored attachments matched the expected tenant fixture's drive, item and parent message. The test compared SeaweedFS and restored ZIP content against independent Graph SHA-256 hashes. The unchanged pass added zero bytes. Times exclude data setup and restore checks. This verifies the two-chat worker path with real Microsoft 365 data. It does not establish tenant-wide performance or test interactive Teams client uploads.
+
+## Earlier test with staged message responses
 
 The harness read an existing synthetic Teams chat, made live calls for discovery, message listing and delta state, then staged the test references and additions in the message responses. It did not post the new links in Teams. The catalogue resolver, credential exchange, site and file lookups, downloads, backup and restore workers, PostgreSQL and SeaweedFS were real. Both runs began with an empty chat version table. The resolver received no fixture manifest or supplied file IDs.
 
@@ -68,7 +84,7 @@ Each run checked the effective snapshot, advanced cursor, stored object hashes, 
 
 ## Verification
 
-A broader regression run passed 1,100 tests, including isolated PostgreSQL integration tests. After more test cases were added, the overlapping focused suite below passed 401 tests. All four temporary grants were confirmed absent and all five test files were recycled after verifying their identities, current hashes and ETags.
+A broader regression run passed 1,100 tests, including isolated PostgreSQL integration tests. After more test cases were added, the overlapping focused suite below passed 401 tests. In the later live test, the two synthetic chats and eight documents were retained in the dev tenant with all temporary sharing grants revoked. For the earlier staged test, all four temporary grants were confirmed absent and all five test files were recycled after verifying their identities, current hashes and ETags.
 
 Run the targeted tests from the backend root with the repository test dependencies installed.
 
