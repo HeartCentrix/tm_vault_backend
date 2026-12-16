@@ -1703,6 +1703,18 @@ class _DurableArchiveWalker:
     def __init__(self, graph, ledger, settings, on_progress):
         self.g, self.ledger, self.settings, self.on_progress = graph, ledger, settings, on_progress
 
+    async def _retry_listings(self):
+        await self.ledger.repair(read_folder=self.g._get)
+        await self.run()
+        await self.ledger.verify_repair_counts(self.g._get)
+
+    async def repair(self):
+        await self._retry_listings()
+        if await self.ledger.reconcile_short_folders(self.g):
+            # Newly proved children get an ordinary walk and retry, without recursive delta scans.
+            await self.run()
+            await self._retry_listings()
+
     async def run(self):
         from shared.archive_capture import ArchiveConflict, ArchivePageError
         from shared.provider_read import ProviderReadError
@@ -1954,9 +1966,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                     pass
             await walker.run()
         mark_progress('archive repair')
-        await ledger.repair(read_folder=graph_client._get)
-        await walker.run()
-        await ledger.verify_repair_counts(graph_client._get)
+        await walker.repair()
         mark_progress('archive census verification')
         summary = await ledger.summary(census_only=True)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
