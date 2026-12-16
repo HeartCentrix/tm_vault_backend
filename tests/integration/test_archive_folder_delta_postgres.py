@@ -252,3 +252,15 @@ async def test_throttle_does_not_publish_or_retry_inside_the_same_turn(store):
     assert len(await ledger.manifest_batch()) == 2
     assert graph.probes['f'] == 2
     assert (await ledger.summary())['folders_failed'] == 0
+
+
+async def test_repeated_descriptor_cannot_clear_an_earlier_version_conflict(store):
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': [{'id': 'f', 'childFolderCount': 0, 'totalItemCount': 1}]}, BASE)
+    scope = await ledger.claim_scope()
+    rows = [{'id': 'i', 'changeKey': version, 'size': 3} for version in ['a', 'b', 'b']]
+    await ledger.page(scope, {'value': rows}, scope['next_url'])
+    item, = await ledger.manifest_batch()
+    assert item['state'] == 'failed'
+    assert item['gap_kind'] == 'source_changed'

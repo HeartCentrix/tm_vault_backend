@@ -98,8 +98,9 @@ of one message. Either feed can be insufficient alone.
 | --- | --- |
 | Synthetic distribution of 42 count gaps, one calendar gap and two illustrative imported-folder 404s | Base `a9d89983` left 45 unresolved. The changed worker produced 90 synthetic item receipts and zero unresolved scopes when the alternate evidence was complete. |
 | Persistent partial through worker finalization and the Activity service | All 42 comparisons returned with distinct fingerprints for identical names. |
-| Large synthetic folder, PostgreSQL 18, one item omitted twice | 521,582 identities reconciled in 4.33 seconds for the alternate phase using simulated Graph pages. The whole test took 153.38 seconds. Content still required separate receipts. |
+| Large synthetic folder, PostgreSQL 18, one item omitted twice | 521,582 identities reconciled in an initial 4.33 seconds for the alternate phase using simulated Graph pages. The whole test took 153.38 seconds. Content still required separate receipts. |
 | Two scoped dev archives, one item removed from each ordinary response twice, metadata also withheld on one | Full and unchanged incremental runs recovered the gap. Readback of 1 and 19 objects matched separate Graph exports byte for byte. Incrementals reused verified content with zero new bytes. |
+| Repeated version conflict | With versions A, B, B of one item on one page, the last observation used to clear a source conflict. The worker now keeps the conflict and publishes a partial snapshot with only the independently valid item. |
 | Additional live checks | One unaffected folder, two root listings and three child listings. Direct child sets matched at 5, 10 and 10. A real incomplete alternate feed was rejected. |
 
 ## Live recovery across three snapshots
@@ -118,7 +119,7 @@ The Activity handler returned one failed check with declared count 1, observed c
 and outcome reason `incomplete_delta`. The next run recovered the missing message.
 The original partial snapshot retained its history.
 
-The archive, restore, worker and Activity suites passed 412 tests on PostgreSQL 18.
+The archive, restore, worker and Activity suites passed 413 tests on PostgreSQL 18.
 Nine live checks used synthetic Microsoft 365 accounts, isolated PostgreSQL and local SeaweedFS.
 These checks cannot identify the historical missing folders or establish a customer outcome.
 
