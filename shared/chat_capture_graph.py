@@ -23,6 +23,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from shared import chat_trace
 from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget
 from shared.graph_file_reference import (
@@ -215,6 +216,7 @@ def _target(url: str, *, stage: str, redirect_from=None) -> str:
             "url_fingerprint": hashlib.sha256(original.encode("utf-8", "surrogatepass")).hexdigest()
             if isinstance(original, str) and original else None,
         }
+        chat_trace.rejected(error)
         raise error from None
 
     url, parsed, host = _parse_target(url, stage, redirect_from, reject)
@@ -462,6 +464,7 @@ class StrictChatGraphSource:
         _component(principal_id)
         self._client = client
         self.principal_id = principal_id
+        self.snapshot_id = None
         self._initial_app = client.client_id
         self._initial_tenant = client.tenant_id
         self.home_tenant_id = client.tenant_id
@@ -495,8 +498,8 @@ class StrictChatGraphSource:
         finally:
             waited = time.monotonic() - started
             if waited >= 1:
-                logging.getLogger(__name__).info("chat_pace_wait ms=%d service=%s", waited * 1000,
-                    "graph" if urlsplit(url).hostname == _GRAPH_HOST else "storage")
+                logging.getLogger(__name__).info("chat_pace_wait ms=%d service=%s snapshot=%s", waited * 1000,
+                    "graph" if urlsplit(url).hostname == _GRAPH_HOST else "storage", self.snapshot_id)
 
     async def _pace_inner(self, url: str):
         from shared.graph_rate_limiter import graph_rate_limiter
@@ -534,10 +537,9 @@ class StrictChatGraphSource:
         endpoint = "-"
         if response is not None:
             endpoint = "graph" if response.request.url.host == _GRAPH_HOST else "storage"
-        logging.getLogger(__name__).warning("chat_graph_retry status=%s endpoint=%s attempt=%s retry_after=%s wait_s=%s",
+        logging.getLogger(__name__).warning("chat_graph_retry status=%s endpoint=%s attempt=%s retry_after=%s wait_s=%s snapshot=%s",
                        response.status_code if response is not None else "transport",
-                       endpoint,
-                       attempt, delay, wait)
+                       endpoint, attempt, delay, wait, getattr(self, "snapshot_id", None))
         await asyncio.sleep(wait)
 
     async def _expired_token_retry(self):
@@ -569,6 +571,7 @@ class StrictChatGraphSource:
                     raise ChatGraphError("Graph capture transport retries exhausted") from None
                 await self._pause(None, attempt)
                 continue
+            chat_trace.response(response, "metadata", snapshot=self.snapshot_id)
             await self._context()
             if auth_retries < _auth_retry_budget(response):
                 auth_retries += 1
@@ -1025,6 +1028,7 @@ class StrictChatGraphSource:
             try:
                 await self._pace(url)
                 async with self._downloads, client.stream("GET", url, headers=headers, follow_redirects=False) as response:
+                    chat_trace.response(response, "content" if graph else "download")
                     await self._context()
                     if response.status_code in (301, 302, 303, 307, 308):
                         url = _content_target(url, graph=graph, response=response, redirects=redirects)
@@ -1078,6 +1082,7 @@ class StrictChatGraphSource:
                                             current = await resumed.enter_async_context(client.stream("GET", final_url,
                                                 headers={**headers, "Range": f"bytes={total}-", "If-Range": etag},
                                                 follow_redirects=False))
+                                            chat_trace.response(current, "resume")
                                             if (current.status_code != 206 or current.headers.get("Content-Range")
                                                     != f"bytes {total}-{expected - 1}/{expected}"
                                                     or current.headers.get("Content-Encoding", "identity").lower() != "identity"):

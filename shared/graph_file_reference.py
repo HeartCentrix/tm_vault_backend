@@ -114,20 +114,33 @@ def embedded_share_url(path: str) -> str | None:
         return None
 
 
-def _viewer_target(prefix, query, selector):
+def _viewer_target(prefix, query, selector, *, download_host=None):
     # parse_qsl decodes the selector once. A literal "%23" in a file name
     # must survive until the path is encoded for Graph.
-    values = [value for name, value in parse_qsl(query, keep_blank_values=True, errors="strict")
-              if name.lower() == selector]
+    keys = {"sourceurl", "uniqueid"} if download_host else {selector}
+    values = [(name.lower(), value) for name, value in parse_qsl(query, keep_blank_values=True, errors="strict")
+              if name.lower() in keys]
     if len(values) != 1:
         raise ValueError("ambiguous file selector")
-    value = values[0]
-    if selector == "sourcedoc" and (guid := _guid(value)):
+    selector, value = values[0]
+    if selector in ("sourcedoc", "uniqueid") and (guid := _guid(value)):
         if len(prefix) == 2:
             return prefix, guid
         raise ValueError("document site missing")
-    parts = value.split("/")[1:]
-    if (not value.startswith("/") or len(parts) < 4 or len(parts) <= len(prefix)
+    if selector == "uniqueid":
+        raise ValueError("invalid document ID")
+    if selector == "sourceurl" and value.lower().startswith("https://"):
+        # A nested absolute URL has a separate level of path encoding. Never follow it.
+        nested = urlsplit(value)
+        if (nested.netloc.lower() not in (download_host, download_host + ":443")
+                or nested.query or nested.fragment or re.search(r"[\x00-\x1f\x7f\\]", value)):
+            raise ValueError("ambiguous download URL")
+        parts = [unquote(part, errors="strict") for part in nested.path.split("/")[1:]]
+    elif value.startswith("/"):
+        parts = value.split("/")[1:]
+    else:
+        raise ValueError("unsupported viewer path")
+    if (len(parts) < 4 or len(parts) <= len(prefix)
             or [part.lower() for part in parts[:len(prefix)]] != [part.lower() for part in prefix]):
         raise ValueError("file outside viewer scope")
     return parts, None
@@ -144,6 +157,8 @@ def library_target(parsed) -> tuple[list[str], str | None]:
         parts, guid = _viewer_target(parts[:-2], parsed.query, "id")
     elif path[-3:] == ["_layouts", "15", "doc.aspx"]:
         parts, guid = _viewer_target(parts[:-3], parsed.query, "sourcedoc")
+    elif path[-3:] == ["_layouts", "15", "download.aspx"]:
+        parts, guid = _viewer_target(parts[:-3], parsed.query, None, download_host=parsed.hostname)
     elif path == ["my"] or path[-3:] == ["_layouts", "15", "onedrive.aspx"]:
         parts, guid = _viewer_target(parts[:-3], parsed.query, "id")
     elif len(parts) < 4:

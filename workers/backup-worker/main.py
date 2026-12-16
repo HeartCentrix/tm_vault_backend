@@ -16590,6 +16590,8 @@ class BackupWorker:
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "teams")
 
+        from shared import chat_trace
+
         REFERENCE_TYPES = {"reference", "fileAttachment"}
         POINTER_TYPES = {"messageReference", "forwardedMessageReference", "meetingReference"}
 
@@ -16990,22 +16992,23 @@ class BackupWorker:
 
             fetched: Optional[_CachedAttachmentResult] = None
 
-            if ct in REFERENCE_TYPES and content_url:
-                fetched = await _fetch_url_deduped(
-                    content_url, f"{name} on {msg_id}",
-                )
-            elif ct in POINTER_TYPES or ct.startswith("application/vnd.microsoft.card"):
-                # Metadata-only: UI pointer or card. `content` is JSON
-                # describing the target; preserve it so the UI can
-                # render the citation / card without Graph.
-                fetched = None
-            else:
-                # Unknown contentType — try the URL if provided, else
-                # leave as metadata.
-                if content_url:
+            with chat_trace.reference(snapshot.id, chat_id, msg_id, att_id, content_url, end="fetch_finished"):
+                if ct in REFERENCE_TYPES and content_url:
                     fetched = await _fetch_url_deduped(
                         content_url, f"{name} on {msg_id}",
                     )
+                elif ct in POINTER_TYPES or ct.startswith("application/vnd.microsoft.card"):
+                    # Metadata-only: UI pointer or card. `content` is JSON
+                    # describing the target; preserve it so the UI can
+                    # render the citation / card without Graph.
+                    fetched = None
+                else:
+                    # Unknown contentType — try the URL if provided, else
+                    # leave as metadata.
+                    if content_url:
+                        fetched = await _fetch_url_deduped(
+                            content_url, f"{name} on {msg_id}",
+                        )
 
             blob_path: Optional[str] = None
             content_hash: Optional[str] = None
@@ -17276,7 +17279,7 @@ class BackupWorker:
         # falls through to the Layer-3 single-URL path inside ``_go``.
         try:
             _bulk_urls: List[str] = []
-            _seen: set = set()
+            _references = {}
             for _m in messages_with_attachments:
                 for _a in (_m.get("attachments") or []):
                     if not isinstance(_a, dict):
@@ -17288,15 +17291,14 @@ class BackupWorker:
                     ):
                         continue
                     _u = _a.get("contentUrl")
-                    if not _u or _u in _seen or _u in url_cache:
+                    if not _u or _u in _references or _u in url_cache:
                         continue
-                    _seen.add(_u)
+                    _references[_u] = (snapshot.id, _m.get("chatId"), _m.get("id"), _a.get("id"))
                     _bulk_urls.append(_u)
             if _bulk_urls:
                 _t0 = time.monotonic()
-                pre_resolved_di = await graph_client.resolve_shares_batch(
-                    _bulk_urls,
-                )
+                with chat_trace.batch(_references):
+                    pre_resolved_di = await graph_client.resolve_shares_batch(_bulk_urls)
                 _hits = sum(1 for v in pre_resolved_di.values() if isinstance(v, dict))
                 _misses = sum(1 for v in pre_resolved_di.values() if v is None)
                 _absent = len(_bulk_urls) - len(pre_resolved_di)

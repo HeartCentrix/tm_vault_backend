@@ -235,7 +235,9 @@ async def test_graph_list_item_guid_requires_matching_sharepoint_identity(client
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("status", [400, 404])
 @pytest.mark.parametrize("wait", [False, True])
-async def test_failed_share_uses_library_once_without_negative_caching(client, monkeypatch, batch, status, wait):
+async def test_failed_share_uses_library_once_without_negative_caching(client, monkeypatch, batch, status, wait, caplog):
+    import json
+    from shared import chat_trace
     import httpx
     from shared.chat_capture_graph import StrictChatGraphSource
 
@@ -269,7 +271,15 @@ async def test_failed_share_uses_library_once_without_negative_caching(client, m
 
     monkeypatch.setattr(StrictChatGraphSource, "_json", read)
     client._get, client.batch = one, many
-    result = (await client.resolve_shares_batch([url, url]))[url] if batch else await client.resolve_share_to_drive_item(url)
+    context = ("5844620c-68d5-4d26-b1e8-9cb365edf36f", "chat", "parent", "att")
+    with chat_trace.batch({url: context}) if batch else chat_trace.reference(*context, url):
+        result = (await client.resolve_shares_batch([url, url]))[url] if batch else await client.resolve_share_to_drive_item(url)
+    rows = [json.loads(r.getMessage().split(chat_trace.MARKER)[1]) for r in caplog.records
+            if r.getMessage().startswith(chat_trace.MARKER)]
+    assert rows[0]["path"].endswith("/shares/[redacted]/driveItem")
+    assert rows[0]["status"] == status and rows[0]["source_url"] == url
+    assert rows[0]["stage"] == ("batch" if batch else "legacy_single")
+    assert "u!" not in json.dumps(rows)
     assert len(requests) == 1 and "/shares/u!" in requests[0]
     assert result == (None if wait else file)
     assert len(paths) == (0 if wait else 4)
