@@ -1367,9 +1367,8 @@ class ChatUrlCache(Base):
     SharePoint CDN download — caller reuses the existing `blob_path` (or
     `inline_b64` for tiny payloads).
 
-    `unreachable=True` is set when the resolve / download returns a permanent
-    4xx, so subsequent backups don't keep re-trying broken URLs. Complements
-    GraphClient._unreachable_urls (which is worker-process-lifetime only).
+    Older workers also persisted misses. Ignore those rows until a verified
+    capture replaces them. Reusing a negative result could hide a repaired link.
     """
     __tablename__ = "chat_url_cache"
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True)

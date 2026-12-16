@@ -6,6 +6,7 @@ import math
 import os
 import re
 import httpx
+from shared.graph_file_reference import file_reference_path, matches_file_reference
 from shared.graph_ratelimit import parse_retry_after, resend_on_429, retry_wait
 from contextlib import contextmanager, asynccontextmanager, aclosing
 from contextvars import ContextVar
@@ -401,6 +402,7 @@ class GraphClient:
         self.client_id = client_id
         self.client_secret = client_secret
         self.tenant_id = tenant_id
+        self._unreachable_urls: Dict[Tuple[str, bytes], float] = {}
         self.power_bi_refresh_token = power_bi_refresh_token
         self._access_token: Optional[str] = None
         self._token_expiry: Optional[datetime] = None
@@ -5472,65 +5474,35 @@ class GraphClient:
             raise last_err
         raise RuntimeError("get_hosted_content: exhausted retries")
 
-    # Worker-lifetime cache of source URLs that resolved to a permanent
-    # 4xx (400/401/403/404/410/423). Backed by a plain dict so subsequent
-    # references to the same URL — same chat, different chat, different
-    # user, different resource type — short-circuit at O(1) instead of
-    # burning a Graph round-trip + a Retry-After to "discover" it's
-    # still unreachable. Bounded so the dict can't grow unbounded on a
-    # tenant with thousands of broken references; evicts oldest on
-    # insert past _UNREACHABLE_URL_CACHE_MAX. Set at the CLASS level
-    # rather than self.* so it spans every GraphClient instance the
-    # worker creates (one per tenant).
-    _unreachable_urls: Dict[str, float] = {}
-    _UNREACHABLE_URL_CACHE_MAX = 50_000
-
-    @classmethod
-    def _mark_url_unreachable(cls, url: str) -> None:
-        if not url:
+    def _mark_url_unreachable(self, url: str, status: int) -> None:
+        # Briefly coalesce repeated denials for this client and app only. A malformed
+        # request, expired credential or lock must never suppress the next lookup.
+        if status not in (403, 404, 410):
             return
-        # Eviction: when cache is full, drop the oldest 5% in one pass.
-        if len(cls._unreachable_urls) >= cls._UNREACHABLE_URL_CACHE_MAX:
-            cutoff = sorted(cls._unreachable_urls.values())[
-                len(cls._unreachable_urls) // 20
-            ]
-            cls._unreachable_urls = {
-                u: t for u, t in cls._unreachable_urls.items() if t > cutoff
-            }
-        cls._unreachable_urls[url] = time.time()
+        if len(self._unreachable_urls) >= 50_000:
+            self._unreachable_urls.clear()
+        self._unreachable_urls[(self.client_id, hashlib.sha256(url.encode()).digest())] = time.monotonic() + 60
 
-    @classmethod
-    def _is_url_unreachable(cls, url: str) -> bool:
-        return bool(url) and url in cls._unreachable_urls
+    def _is_url_unreachable(self, url: str) -> bool:
+        key = self.client_id, hashlib.sha256(url.encode("utf-8", "surrogatepass")).digest()
+        return self._unreachable_urls.get(key, 0) > time.monotonic()
 
     async def resolve_share_to_drive_item(self, source_url: str) -> Optional[Dict[str, Any]]:
-        """Convert a OneDrive / SharePoint share URL into a driveItem dict.
+        """Resolve a web share or Graph file endpoint separately from downloading its bytes."""
+        from shared.provider_admission import ProviderDeferred
+        from shared.provider_runtime import ProviderBudgetExhausted
 
-        Split out from fetch_shared_url_content so callers can put the
-        share-resolve (Graph-rate-limited) and the byte-download
-        (SharePoint-CDN, different rate limits) under SEPARATE
-        semaphores — letting the two phases overlap instead of
-        sharing one bottleneck.
-
-        Returns the driveItem dict on success, None on permanent 4xx.
-        Marks the URL as unreachable on permanent 4xx so subsequent
-        references short-circuit without burning a Graph round-trip."""
-        if not source_url:
-            return None
-        if self._is_url_unreachable(source_url):
-            return None
-        import base64 as _b64
-        try:
-            share_id = "u!" + _b64.urlsafe_b64encode(source_url.encode("utf-8")).decode("ascii").rstrip("=")
-        except Exception:
+        if not isinstance(source_url, str) or not source_url or self._is_url_unreachable(source_url):
             return None
         try:
-            return await self._get(
-                f"{self.GRAPH_URL}/shares/{share_id}/driveItem",
-            )
+            path = file_reference_path(source_url)
+            item = await self._get(self.GRAPH_URL + path)
+            return item if isinstance(item, dict) and matches_file_reference(path, item) else None
+        except (ProviderDeferred, ProviderBudgetExhausted):
+            raise
         except httpx.HTTPStatusError as e:
             if e.response.status_code in (400, 401, 403, 404, 410, 423):
-                self._mark_url_unreachable(source_url)
+                self._mark_url_unreachable(source_url, e.response.status_code)
                 return None
             raise
         except Exception:
@@ -5551,58 +5523,31 @@ class GraphClient:
 
         Returns a map ``{source_url: driveItem|None}``.
           * ``dict``  — driveItem resolved (caller should download bytes)
-          * ``None``  — permanent 4xx (400/401/403/404/410/423) OR the
-                       URL was already in the unreachable cache; caller
-                       should treat as a known-broken reference.
+          * ``None`` — unresolved for this attempt. Never persist a negative result.
 
-        URLs absent from the returned map indicate a transient batch
-        failure (network, 5xx after retries). Callers should fall back
-        to the single-URL ``resolve_share_to_drive_item`` path for
-        anything missing — that path's own retry budget will absorb
-        the transient, and per-URL failures don't leak into the bulk
-        unreachable cache (only true permanent 4xx do).
+        Absent URLs indicate an inconclusive batch response. The caller can retry
+        them on the single-URL path.
         """
         from shared.graph_batch import BatchReadError, BatchRequest
         from shared.provider_admission import ProviderDeferred
         from shared.provider_runtime import ProviderBudgetExhausted
-        import base64 as _b64
         out: Dict[str, Optional[Dict[str, Any]]] = {}
-        if not source_urls:
-            return out
-
-        # Pre-filter URLs already known-broken — those are deterministic
-        # Nones and don't deserve a batch slot.
-        url_by_id: Dict[str, str] = {}
+        by_id: Dict[str, Tuple[str, str]] = {}
         reqs: List[BatchRequest] = []
-        for u in source_urls:
-            if not u:
+        for u in dict.fromkeys(source_urls):
+            if not isinstance(u, str) or not u:
                 continue
             if self._is_url_unreachable(u):
                 out[u] = None
                 continue
             try:
-                share_id = (
-                    "u!"
-                    + _b64.urlsafe_b64encode(u.encode("utf-8"))
-                    .decode("ascii")
-                    .rstrip("=")
-                )
-            except Exception:
+                path = file_reference_path(u)
+            except ValueError:
                 out[u] = None
                 continue
-            # Batch sub-request id must be unique within the batch and
-            # short. Hash the URL to keep it bounded — collision chance
-            # at 20-per-batch with sha256[:16] is astronomical.
             req_id = hashlib.sha256(u.encode("utf-8")).hexdigest()[:16]
-            url_by_id[req_id] = u
-            reqs.append(
-                BatchRequest(
-                    id=req_id,
-                    method="GET",
-                    # $batch sub-request URLs are root-relative (no host).
-                    url=f"/shares/{share_id}/driveItem",
-                )
-            )
+            by_id[req_id] = (u, path)
+            reqs.append(BatchRequest(id=req_id, method="GET", url=path))
 
         if not reqs:
             return out
@@ -5626,17 +5571,16 @@ class GraphClient:
             return out
 
         for req_id, resp in responses.items():
-            u = url_by_id.get(req_id)
-            if not u:
+            if req_id not in by_id:
                 continue
+            u, path = by_id[req_id]
             status = getattr(resp, "status", 0)
             body = getattr(resp, "body", None) or {}
             if status == 200 and isinstance(body, dict) and body.get("id"):
-                out[u] = body
+                if matches_file_reference(path, body):
+                    out[u] = body
             elif status in (400, 401, 403, 404, 410, 423):
-                # Same permanent-4xx contract as the single-URL path —
-                # cache the failure so future runs short-circuit.
-                self._mark_url_unreachable(u)
+                self._mark_url_unreachable(u, status)
                 out[u] = None
             else:
                 # 429/503 after graph_batch's own retry budget, network
@@ -5716,7 +5660,7 @@ class GraphClient:
         )
         url_refreshes = 0
         refresh_pending = False
-        label = (source_url_for_cache or download_url)[:60]
+        label = hashlib.sha256((source_url_for_cache or download_url).encode()).hexdigest()[:16]
         buf = bytearray()
         resume_attempt = 0
         try:

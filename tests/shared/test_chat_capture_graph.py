@@ -2067,3 +2067,95 @@ async def test_content_denied_cannot_hide_an_unproven_result(source_factory, cas
         with pytest.raises(ChatGraphError) as caught:
             await _read_share_bytes(source, item)
     assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
+
+
+@pytest.mark.parametrize("ref,expected", [
+    ("drives/drive/items/item", "drives/drive/items/item"),
+    ("drives/drive/items/item/content?download=1#page=4", "drives/drive/items/item"),
+    ("users/a%40example.org/drive/items/item/content", "users/a@example.org/drive/items/item"),
+    ("sites/site,web/drive/items/item", "sites/site,web/drive/items/item"),
+    ("groups/group/drive/items/item", "groups/group/drive/items/item"),
+    ("drives/drive/root:/a%20b/Plan%23x%25.docx:/content", "drives/drive/root:/a b/Plan#x%.docx"),
+    ("users/user/drive/root:/a%20b/Plan.pdf", "users/user/drive/root:/a b/Plan.pdf"),
+    ("shares/u%21YWJj", "shares/u!YWJj/driveItem"),
+    ("shares/u!YWJj/driveItem", "shares/u!YWJj/driveItem"),
+    ("shares/s!a_Z-9/driveItem/content", "shares/s!a_Z-9/driveItem"),
+])
+async def test_graph_file_reference_is_metadata_not_a_nested_sharing_url(source_factory, ref, expected):
+    make, requests, *_ = source_factory
+    item = dict(FILE, name=expected.rsplit("/", 1)[-1], file={})
+    async with make(lambda req: httpx.Response(200, json=item)) as source:
+        assert await source.resolve_file("https://GRAPH.microsoft.com:443/v1.0/" + ref) == item
+    calls = [r for r in requests if r.url.host != "login.microsoftonline.com"]
+    assert [(r.url.host, r.url.path, r.url.query) for r in calls] == [
+        ("graph.microsoft.com", "/v1.0/" + expected, b"")]
+
+
+@pytest.mark.parametrize("ref", [
+    "https://graph.microsoft.com.other.example/v1.0/drives/drive/items/item",
+    "https://graph.microsoft.com:81/v1.0/drives/drive/items/item",
+    "https://graph.microsoft.com/v1.0/drives/%2e%2e/items/item",
+    "https://graph.microsoft.com/v1.0/drives/drive/items/i%2Fcontent",
+    "https://graph.microsoft.com/v1.0/drives/drive/root:/x/%2E%2E/file",
+    "https://graph.microsoft.com/v1.0/users/a/messages",
+    "https://graph.microsoft.com/v1.0/shares/u!YWJj/driveItem/permissions",
+])
+async def test_non_file_routes_cannot_select_an_authenticated_graph_operation(source_factory, ref):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(403, json={"error": {"code": "accessDenied"}})) as source:
+        with pytest.raises(ChatGraphError):
+            await source.resolve_file(ref)
+    for req in requests:
+        if req.url.host != "login.microsoftonline.com":
+            assert req.url.host == "graph.microsoft.com" and req.url.path.startswith("/v1.0/shares/u!")
+            assert req.url.path.endswith("/driveItem") and req.url.path.count("/") == 4
+
+
+async def test_graph_file_reference_rejects_mismatched_identity(source_factory):
+    make, *_ = source_factory
+    async with make(lambda req: httpx.Response(200, json=FILE)) as source:
+        with pytest.raises(ChatGraphError, match="identity"):
+            await source.resolve_file("https://graph.microsoft.com/v1.0/drives/drive/items/other/content")
+
+
+async def test_share_content_recovers_web_url_anchor_without_relaxing_download_checks(source_factory):
+    import base64
+    make, *_ = source_factory
+    redirect = httpx.Response(302, headers={"Location": "https://tenant.sharepoint.com/download"})
+    item, handler, calls = _denied_content_case(redirect)
+    link = item["webUrl"] + "?web=1&x=%2B"
+    item["webUrl"] = link + "#page=4"
+    async with make(handler) as source:
+        assert await _read_share_bytes(source, item) == b"pdf"
+    token = base64.urlsafe_b64encode(link.encode()).decode().rstrip("=")
+    assert calls.count(f"/v1.0/shares/u!{token}/driveItem") == 2
+
+
+async def test_graph_encoded_share_denial_can_still_use_library_path(source_factory):
+    import base64
+    make, *_ = source_factory
+    handler, requests = _dead_link_handler()
+    encoded = base64.urlsafe_b64encode(DEAD_LINK.encode()).decode().rstrip("=")
+    async with make(handler) as source:
+        assert (await source.resolve_file(f"https://graph.microsoft.com/v1.0/shares/u!{encoded}/driveItem"))["id"] == "item"
+    assert requests[0] == f"/v1.0/shares/u!{encoded}/driveItem"
+    assert requests[-1].endswith("/Budget 2026#v2.xlsx")
+
+
+@pytest.mark.parametrize("ref", ["https://tenant.sharepoint.com/file#page=2",
+                                 "https://graph.microsoft.com/v1.0/shares/s!abc/driveItem"])
+async def test_refused_drive_redirect_tries_version_pinned_share_without_contacting_bad_host(source_factory, ref):
+    make, requests, *_ = source_factory
+    redirect = httpx.Response(302, headers={"Location": "https://tenant.sharepoint.com/download"})
+    item, handler, calls = _denied_content_case(redirect)
+    item.update(webUrl=ref, **{"@microsoft.graph.downloadUrl": "https://files.example.com/bad"})
+
+    def serve(request):
+        if request.url.path == "/v1.0/drives/d/items/i/content":
+            return httpx.Response(302, headers={"Location": "https://files.example.com/still-bad"})
+        return handler(request)
+
+    async with make(serve) as source:
+        assert await _read_share_bytes(source, item) == b"pdf"
+    assert sum(path.endswith("/driveItem") for path in calls) == 2
+    assert all(req.url.host != "files.example.com" for req in requests)
