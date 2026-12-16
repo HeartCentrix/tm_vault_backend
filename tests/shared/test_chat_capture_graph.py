@@ -1654,8 +1654,9 @@ async def test_unsafe_attachment_id_is_correlatable_without_injecting_a_url_into
 async def test_rejection_rule_validates_download_before_any_file_request(source_factory, link, rule):
     make, requests, *_ = source_factory
     async with make(lambda req: pytest.fail("rejected download requested")) as source:
+        opening = source.open_file({"size": 1, "@microsoft.graph.downloadUrl": link})
         with pytest.raises(ChatGraphError) as caught:
-            async with source.open_file({"size": 1, "@microsoft.graph.downloadUrl": link}):
+            async with opening:
                 pytest.fail("rejected download opened")
     assert caught.value.target_diagnostics["target_stage"] == "download"
     assert caught.value.target_diagnostics["rejection_rule"] == rule

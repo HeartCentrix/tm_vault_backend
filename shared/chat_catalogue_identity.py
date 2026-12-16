@@ -8,7 +8,7 @@ from __future__ import annotations
 import base64
 import binascii
 from collections.abc import Iterable, Mapping
-from dataclasses import InitVar, asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass, field
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -99,18 +99,22 @@ def _without_url_credentials(value: str, *, from_source: bool) -> str | None:
     return urlunsplit(parsed._replace(netloc=netloc, query=query, fragment=fragment))
 
 
-def _json_value(value: Any, *, root: bool = False, from_source: bool = False) -> Any:
+def _json_mapping(value: Mapping, *, root: bool, from_source: bool) -> dict[str, Any]:
+    result = {}
+    for key, child in value.items():
+        if not isinstance(key, str):
+            raise TypeError("JSON object keys must be strings")
+        if key in _DOWNLOAD_FIELDS or (root and key in _WORKER_FIELDS):
+            continue
+        if key in _URL_FIELDS and isinstance(child, str):
+            child = _without_url_credentials(child, from_source=from_source)
+        result[key] = _json_value(child, from_source=from_source)
+    return result
+
+
+def _json_value(value: Any, *, from_source: bool = False) -> Any:
     if isinstance(value, Mapping):
-        result = {}
-        for key, child in value.items():
-            if not isinstance(key, str):
-                raise TypeError("JSON object keys must be strings")
-            if key in _DOWNLOAD_FIELDS or (root and key in _WORKER_FIELDS):
-                continue
-            if key in _URL_FIELDS and isinstance(child, str):
-                child = _without_url_credentials(child, from_source=from_source)
-            result[key] = _json_value(child, from_source=from_source)
-        return result
+        return _json_mapping(value, root=False, from_source=from_source)
     if isinstance(value, (list, tuple)):
         return [_json_value(child, from_source=from_source) for child in value]
     if value is None or isinstance(value, (str, bool, int, float)):
@@ -121,7 +125,7 @@ def _json_value(value: Any, *, root: bool = False, from_source: bool = False) ->
 def _payload(payload: Mapping[str, Any], *, from_source: bool = False) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise TypeError("payload must be a JSON object")
-    value = _json_value(payload, root=True, from_source=from_source)
+    value = _json_mapping(payload, root=True, from_source=from_source)
     # Reject NaN/Infinity as well as non-JSON objects before capturing them.
     json.dumps(value, allow_nan=False)
     return value
@@ -343,7 +347,7 @@ class CapturedChatItem:
     parent_graph_id: str | None
     payload: Mapping[str, Any]
     content: ChatContentDescriptor | None
-    from_source: InitVar[bool] = False
+    from_source: InitVar[bool] = field(default=False)
 
     def __post_init__(self, from_source: bool) -> None:
         qualified_chat_item_key("validation", self.item_type, self.graph_id, self.parent_graph_id)

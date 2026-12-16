@@ -2541,7 +2541,8 @@ async def test_rejected_reference_preserves_safe_metadata_and_diagnostics(store,
     adapters.source.messages = [card]
     adapters.source.resolve_file = resolve
     scope, result = await run_capture(store, adapters)
-    assert result.outcome == "partial" and not adapters.source.downloads
+    assert result.outcome == "partial"
+    assert not adapters.source.downloads
     assert "untrustedTarget" in result.failure_reason
     async with store.factory() as db:
         parent = await db.scalar(select(ChatItemVersion.payload).where(
@@ -2554,13 +2555,19 @@ async def test_rejected_reference_preserves_safe_metadata_and_diagnostics(store,
     warnings = [r.getMessage() for r in caplog.records if "chat_capture_failure" in r.getMessage()]
     assert len(errors) == len(warnings) == 2
     for error in errors:
-        assert error["rejection_rule"] == rule and error["url_fingerprint"] == fingerprint
-        assert error["target_stage"] == "reference" and error["graph_id"] == "attachment"
-        assert error["parent_graph_id"] == "message" and error["status_code"] is None
+        assert error["rejection_rule"] == rule
+        assert error["url_fingerprint"] == fingerprint
+        assert error["target_stage"] == "reference"
+        assert error["graph_id"] == "attachment"
+        assert error["parent_graph_id"] == "message"
+        assert error["status_code"] is None
     for line in warnings:
-        assert "attachment_id=attachment" in line and f"rejection_rule={rule}" in line
-        assert f"url_fingerprint={fingerprint}" in line and "target_stage=reference" in line
+        assert "attachment_id=attachment" in line
+        assert f"rejection_rule={rule}" in line
+        assert f"url_fingerprint={fingerprint}" in line
+        assert "target_stage=reference" in line
         assert f"rejected_hostname={errors[0]['rejected_hostname']}" in line
     for secret in ("privateSignature", "privatePassword", "privateToken"):
         assert secret not in str(parent) + str(history) + caplog.text
-    assert "plan.pdf" not in str(history) + caplog.text and "https://" not in caplog.text
+    assert "plan.pdf" not in str(history) + caplog.text
+    assert "https://" not in caplog.text
