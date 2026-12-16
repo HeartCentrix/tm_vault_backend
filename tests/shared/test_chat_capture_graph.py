@@ -1429,17 +1429,17 @@ def test_malware_flagged_file_is_unavailable_but_access_denied_stays_unresolved(
     assert _source_unavailable(flagged) and not _source_unavailable(denied)
 
 
-async def test_link_outside_microsoft_storage_is_never_fetched_and_is_unavailable(source_factory):
-    """TM finding 08: a file card pointing outside OneDrive/SharePoint is never requested (allowlist), and is
-    recorded unavailable (its link kept as metadata) instead of leaving the chat PARTIAL."""
+@pytest.mark.parametrize("status,code", [(400, "invalidRequest"), (403, "accessDenied"), (404, "itemNotFound")])
+async def test_external_web_reference_requires_a_graph_verdict(source_factory, status, code):
     from shared.chat_capture import _source_unavailable
-    from shared.chat_capture_graph import ChatGraphError
     make, requests, *_ = source_factory
-    async with make(lambda request: httpx.Response(418)) as source:
+    async with make(lambda request: httpx.Response(status, json={"error": {"code": code}})) as source:
         with pytest.raises(ChatGraphError) as raised:
             await source.resolve_file("https://files.example.com/report.pdf")
     assert _source_unavailable(raised.value)
-    assert not any(r.url.host in ("files.example.com", "graph.microsoft.com") for r in requests)
+    assert raised.value.status_code == status
+    assert raised.value.inner_code == code
+    assert [r.url.host for r in requests if r.url.host != "login.microsoftonline.com"] == ["graph.microsoft.com"]
 
 
 async def test_untrusted_download_redirect_stays_unresolved(source_factory):
@@ -1541,8 +1541,8 @@ async def test_share_target_validation_keeps_a_document_anchor_out_of_the_http_t
     assert requests[0].url.path.startswith("/v1.0/shares/") and not requests[0].url.fragment
 
 
-@pytest.mark.parametrize("link", [None, "https://u:p@tenant.sharepoint.com/x", "https://tenant.sharepoint.com:81/x",
-                                   "https://tenant.sharepoint.com\\@other.invalid/path", "http://tenant.sharepoint.com/x"])
+@pytest.mark.parametrize("link", [None, "https:///missing-host", "https://tenant.sharepoint.com:invalid/x",
+                                   "https://tenant.sharepoint.com\\@other.invalid/path", "http://tenant.sharepoint.com:bad/x"])
 async def test_malformed_reference_is_a_local_gap_without_any_outbound_request(source_factory, link):
     from shared.chat_capture_graph import ChatGraphError, UNTRUSTED_TARGET
     from shared.chat_capture import _source_unavailable
@@ -1612,31 +1612,28 @@ async def test_inconclusive_file_path_cannot_confirm_missing_share(source_factor
     ("https://tenant.sharepoint.com\\@other.invalid/file", "backslash", None),
     ("https://tenant.sharepoint.invalid/path", "host_not_allowed", "tenant.sharepoint.invalid"),
 ])
-async def test_reference_rejection_rule_and_sanitized_host(source_factory, link, rule, host):
+def test_reference_rejection_rule_and_sanitized_host(link, rule, host):
     import hashlib
-    from shared.chat_capture_graph import UNTRUSTED_TARGET
+    from shared.chat_capture_graph import UNTRUSTED_TARGET, _target
 
-    make, requests, *_ = source_factory
-    async with make(lambda req: pytest.fail("rejected reference requested")) as source:
-        with pytest.raises(ChatGraphError) as caught:
-            await source.resolve_file(link)
+    with pytest.raises(ChatGraphError) as caught:
+        _target(link, stage="reference")
     assert caught.value.code == UNTRUSTED_TARGET
     assert caught.value.target_diagnostics == {
         "target_stage": "reference", "rejection_rule": rule, "rejected_hostname": host,
         "url_fingerprint": hashlib.sha256(link.encode()).hexdigest() if link else None}
     assert "secret" not in str(vars(caught.value))
-    assert all(r.url.host == "login.microsoftonline.com" for r in requests)
 
 
 async def test_unsafe_attachment_id_is_correlatable_without_injecting_a_url_into_logs(caplog):
     import hashlib
     from shared.chat_capture import ChatObservationLedger
-    from shared.chat_capture_graph import StrictChatGraphSource
+    from shared.chat_capture_graph import _target
 
     identifier = "https://files.example.com/privatePath?token=privateToken\ninjected=true"
     digest = hashlib.sha256(identifier.encode()).hexdigest()
     with pytest.raises(ChatGraphError) as caught:
-        await StrictChatGraphSource.resolve_file(None, "https://tenant.sharepoint.invalid/a")
+        _target("https://tenant.sharepoint.invalid/a", stage="reference")
     with ChatObservationLedger(SimpleNamespace()) as ledger:
         ledger.failure(0, "CHAT_ATTACHMENT", caught.value, identifier, "message")
         errors = ledger.failure_details()
@@ -1661,3 +1658,124 @@ async def test_rejection_rule_validates_download_before_any_file_request(source_
     assert caught.value.target_diagnostics["target_stage"] == "download"
     assert caught.value.target_diagnostics["rejection_rule"] == rule
     assert all(r.url.host == "login.microsoftonline.com" for r in requests)
+
+
+@pytest.mark.parametrize("link", [
+    "https://files.example.com/asset#page=2",
+    "https://files.sharepoint.invalid/report",
+    "https://tenant.sharepoint.com:81/file",
+    "http://tenant.sharepoint.com/file",
+])
+async def test_nonstandard_reference_goes_only_to_graph(source_factory, link):
+    import base64
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(200, json=FILE)) as source:
+        assert await source.resolve_file(link) == FILE
+    calls = [r for r in requests if r.url.host != "login.microsoftonline.com"]
+    encoded = base64.urlsafe_b64encode(link.partition("#")[0].encode()).decode().rstrip("=")
+    assert [str(r.url) for r in calls] == [f"https://graph.microsoft.com/v1.0/shares/u!{encoded}/driveItem"]
+
+
+async def test_nonstandard_share_denial_preserves_graph_and_validation_evidence(source_factory):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(403, json={"error": {"code": "accessDenied"}})) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file("https://org.sharepoint.invalid/doc?sig=private")
+    assert caught.value.status_code == 403
+    assert caught.value.code == "accessDenied"
+    assert caught.value.target_diagnostics["rejection_rule"] == "host_not_allowed"
+    assert "private" not in str(vars(caught.value))
+    assert all(r.url.host in {"graph.microsoft.com", "login.microsoftonline.com"} for r in requests)
+
+
+@pytest.mark.parametrize("problem", ["rejected", "expired", "missing", "redirect"])
+async def test_graph_content_recovers_an_unusable_download_without_forwarding_auth(source_factory, problem):
+    make, requests, *_ = source_factory
+    item = dict(FILE)
+    if problem == "missing":
+        del item["@microsoft.graph.downloadUrl"]
+    if problem == "rejected":
+        item["@microsoft.graph.downloadUrl"] = "https://files.example.com/never"
+
+    def serve(request):
+        if request.url.path == "/download":
+            if problem == "expired":
+                return httpx.Response(403)
+            return httpx.Response(302, headers={"Location": "https://files.example.com/never"})
+        if request.url.host == "graph.microsoft.com":
+            assert request.url.path == "/v1.0/drives/drive/items/item/content"
+            assert request.headers["Authorization"].startswith("Bearer ")
+            return httpx.Response(302, headers={"Location": "https://tenant.sharepoint.com/fresh"})
+        assert request.url.path == "/fresh"
+        return httpx.Response(200, content=b"abcdef")
+
+    async with make(serve) as source:
+        async with source.open_file(item) as (chunks, size, _):
+            assert b"".join([chunk async for chunk in chunks]) == b"abcdef"
+            assert size == 6
+    assert sum(r.url.host == "graph.microsoft.com" for r in requests) == 1
+    assert all(r.url.host != "files.example.com" for r in requests)
+    assert all("authorization" not in r.headers for r in requests if r.url.host == "tenant.sharepoint.com")
+
+
+async def test_graph_content_never_follows_a_second_rejected_download(source_factory):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(302, headers={"Location": "https://files.example.com/x"})) as source:
+        opening = source.open_file(FILE)
+        with pytest.raises(ChatGraphError) as caught:
+            async with opening:
+                pytest.fail("unverified download opened")
+    assert caught.value.code == "untrustedTarget"
+    assert sum(r.url.host == "graph.microsoft.com" for r in requests) == 1
+    assert all(r.url.host != "files.example.com" for r in requests)
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+async def test_graph_only_share_strips_credentials_and_signatures(source_factory, scheme):
+    import base64
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(200, json=FILE)) as source:
+        await source.resolve_file(f"{scheme}://user:secret@tenant.sharepoint.com/a?sig=private&item=2#page=3")
+    calls = [r for r in requests if r.url.host != "login.microsoftonline.com"]
+    assert len(calls) == 1
+    assert calls[0].url.host == "graph.microsoft.com"
+    token = calls[0].url.path.split("/shares/u!")[1].split("/")[0]
+    assert base64.urlsafe_b64decode(token + "==").decode() == f"{scheme}://tenant.sharepoint.com/a?item=2"
+
+
+async def test_rejected_download_keeps_denial_and_safe_diagnostics(source_factory):
+    make, requests, *_ = source_factory
+    item = {**FILE, "@microsoft.graph.downloadUrl": "https://files.example.com/never?sig=private"}
+    async with make(lambda req: httpx.Response(403, json={"error": {"code": "accessDenied"}})) as source:
+        opening = source.open_file(item)
+        with pytest.raises(ChatGraphError) as caught:
+            async with opening:
+                pytest.fail("denied file opened")
+    assert caught.value.status_code == 403
+    assert caught.value.code == "accessDenied"
+    assert caught.value.target_diagnostics["target_stage"] == "download"
+    assert "private" not in str(vars(caught.value))
+    assert all(r.url.host in {"graph.microsoft.com", "login.microsoftonline.com"} for r in requests)
+
+
+async def test_content_fallback_does_not_repeat_consumer_failure(source_factory):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(200, content=b"abcdef")) as source:
+        downstream = ChatGraphError("consumer failed", status_code=403)
+        opening = source.open_file(FILE)
+        with pytest.raises(ChatGraphError) as caught:
+            async with opening:
+                raise downstream
+    assert caught.value is downstream
+    assert all(r.url.host != "graph.microsoft.com" for r in requests)
+
+
+@pytest.mark.parametrize("status,code", [(403, "insufficientPrivileges"), (400, "badToken"), (423, "notAllowed")])
+async def test_external_reference_unsettled_errors_remain_visible(source_factory, status, code):
+    from shared.chat_capture_graph import source_unavailable
+    make, *_ = source_factory
+    async with make(lambda req: httpx.Response(status, json={"error": {"code": code}})) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file("https://files.example.com/attachment.pdf")
+    assert caught.value.code == code
+    assert not source_unavailable(caught.value.status_code, code, "CHAT_ATTACHMENT")

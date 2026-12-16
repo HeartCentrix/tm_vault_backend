@@ -2402,18 +2402,33 @@ async def test_chat_whose_only_gap_is_a_deleted_file_link_settles_and_is_reused(
     assert reused is not None and reused.outcome == "complete" and reused.inventory_id == first.inventory_id
 
 
+def _denied_share_resolver():
+    from shared.chat_capture_graph import StrictChatGraphSource
+    from shared.graph_client import GraphClient
+
+    source = StrictChatGraphSource(GraphClient("app", "secret", "tenant"), principal_id="user")
+
+    async def graph_only(url):
+        if url.startswith("https://graph.microsoft.com/v1.0/sites/"):
+            return {"id": "root"}
+        assert url.startswith("https://graph.microsoft.com/v1.0/shares/")
+        denied = _graph_error(403)
+        denied.code = "accessDenied"
+        raise denied
+
+    source._json = graph_only
+    return source.resolve_file
+
+
 async def test_link_outside_microsoft_storage_is_kept_as_metadata_not_partial(store, adapters):
     """TM finding 08: a file card linking outside OneDrive/SharePoint is never fetched (allowlist). It is
     recorded unavailable with its link kept, and the chat is COMPLETE instead of PARTIAL."""
-    from shared.chat_capture_graph import StrictChatGraphSource
     link = "https://files.example.com/report.pdf"
     attached = message(attached=True)
     attached["attachments"][0]["contentUrl"] = link
     adapters.source.messages = [attached]
 
-    async def resolve(url):
-        return await StrictChatGraphSource.resolve_file(None, url)   # the allowlist check runs before any request
-    adapters.source.resolve_file = resolve
+    adapters.source.resolve_file = _denied_share_resolver()
     scope, result = await run_capture(store, adapters)
     assert result.outcome == "complete" and adapters.source.downloads == 0
     async with store.factory() as session:
@@ -2499,16 +2514,12 @@ async def test_dead_references_use_only_the_exact_parent_message_identity(store,
 
 async def test_external_reference_summary_does_not_flood_real_failure_logs(store, adapters, caplog):
     import logging
-    from shared.chat_capture_graph import StrictChatGraphSource
-
-    async def resolve(url):
-        return await StrictChatGraphSource.resolve_file(None, url)
 
     card = message(attached=True)
     card["attachments"] = [dict(card["attachments"][0], id=str(i),
                                 contentUrl=f"https://files.example.com/private-{i}") for i in range(100)]
     adapters.source.messages = [card]
-    adapters.source.resolve_file = resolve
+    adapters.source.resolve_file = _denied_share_resolver()
     with caplog.at_level(logging.INFO, logger="shared.chat_capture"):
         scope, result = await run_capture(store, adapters)
     assert result.outcome == "complete" and not adapters.source.downloads
@@ -2531,19 +2542,17 @@ async def test_external_reference_summary_does_not_flood_real_failure_logs(store
 ])
 async def test_rejected_reference_preserves_safe_metadata_and_diagnostics(store, adapters, caplog, url, rule, expected_link):
     import hashlib
-    from shared.chat_capture_graph import StrictChatGraphSource
-
-    async def resolve(value):
-        return await StrictChatGraphSource.resolve_file(None, value)
 
     card = message(attached=True)
     card["attachments"][0]["contentUrl"] = url
     adapters.source.messages = [card]
-    adapters.source.resolve_file = resolve
+    adapters.source.resolve_file = _denied_share_resolver()
     scope, result = await run_capture(store, adapters)
     assert result.outcome == "partial"
     assert not adapters.source.downloads
-    assert "untrustedTarget" in result.failure_reason
+    sent_to_graph = rule in {"port_not_allowed", "host_not_allowed", "embedded_credentials"}
+    reason = "403 accessDenied" if sent_to_graph else "untrustedTarget"
+    assert reason in result.failure_reason
     async with store.factory() as db:
         parent = await db.scalar(select(ChatItemVersion.payload).where(
             ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.item_type == "TEAMS_CHAT_MESSAGE"))
@@ -2560,7 +2569,7 @@ async def test_rejected_reference_preserves_safe_metadata_and_diagnostics(store,
         assert error["target_stage"] == "reference"
         assert error["graph_id"] == "attachment"
         assert error["parent_graph_id"] == "message"
-        assert error["status_code"] is None
+        assert error["status_code"] == (403 if sent_to_graph else None)
     for line in warnings:
         assert "attachment_id=attachment" in line
         assert f"rejection_rule={rule}" in line
@@ -2571,3 +2580,42 @@ async def test_rejected_reference_preserves_safe_metadata_and_diagnostics(store,
         assert secret not in str(parent) + str(history) + caplog.text
     assert "plan.pdf" not in str(history) + caplog.text
     assert "https://" not in caplog.text
+
+
+async def test_rejected_link_uses_only_same_parent_file_id_and_preserves_metadata(store, adapters):
+    from shared.chat_capture_graph import StrictChatGraphSource
+
+    card = message(attached=True)
+    adapters.source.messages = [card]
+    scope, first = await run_capture(store, adapters)
+    assert first.outcome == "complete"
+    original = adapters.source.resolve_file
+    asked = []
+
+    async def malformed(link):
+        return await StrictChatGraphSource.resolve_file(None, link)
+
+    async def by_id(drive_id, item_id):
+        asked.append((drive_id, item_id))
+        return await original("unused")
+
+    card["attachments"][0]["contentUrl"] = "https://tenant.sharepoint.com:bad/file.pdf?sig=private"
+    adapters.source.resolve_file = malformed
+    adapters.source.refresh_file = by_id
+    adapters.source.data = b"new version"
+    adapters.source.etag = "etag-v2"
+    adapters.source.ctag = "ctag-v2"
+    _, retry = await run_capture(store, adapters, chat_id=scope.chat_id)
+    assert retry.outcome == "complete"
+    assert retry.uploaded_bytes == len(adapters.source.data)
+    assert set(asked) == {("drive", "file")}
+    asked.clear()
+    card["id"] = "different-parent"
+    _, other = await run_capture(store, adapters, chat_id=scope.chat_id)
+    assert not asked
+    assert other.outcome == "partial"
+    assert "untrustedTarget" in other.failure_reason
+    async with store.factory() as db:
+        rows = (await db.scalars(select(ChatItemVersion.payload).where(
+            ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.graph_id == "different-parent"))).all()
+    assert rows[0]["attachments"][0]["contentUrl"] == "https://tenant.sharepoint.com:bad/file.pdf"
