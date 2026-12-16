@@ -232,16 +232,19 @@ def _retry_by_content(error: ChatGraphError, drive_item: dict) -> bool:
     return code == UNTRUSTED_TARGET or (code != MALWARE_DETECTED and error.status_code in (401, 403, 404, 410))
 
 
-def _content_target(url: str, *, graph: bool, response=None, redirects: int = 0, drive_content=False) -> str:
+def _content_target(url: str, *, graph: bool, response=None, redirects: int = 0) -> str:
     if response is None:
         return _target(url, stage="graph" if graph else "download")
     location = response.headers.get("Location")
-    if graph and not (drive_content and response.status_code == 302):
-        raise ChatGraphError("capture content redirect refused")
     if not location or redirects >= 5:
         raise ChatGraphError("capture content redirect refused")
-    # An authenticated /content redirect must name an absolute storage URL.
-    return _target(location, stage="redirect", redirect_from=None if graph else url)
+    if graph:
+        # Derive redirect authority from the validated endpoint. Hosted content
+        # cannot grant a redirect, even to an otherwise approved storage host.
+        if response.status_code != 302 or not re.fullmatch(r"/v1.0/drives/[^/]+/items/[^/]+/content", urlsplit(url).path):
+            raise ChatGraphError("capture content redirect refused")
+        return _target(location, stage="redirect")
+    return _target(location, stage="redirect", redirect_from=url)
 
 
 def _component(value: str) -> str:
@@ -813,8 +816,7 @@ class StrictChatGraphSource:
         return item
 
     @asynccontextmanager
-    async def _stream(self, url: str, *, graph: bool, expected_size: int | None = None,
-                      server_retries: int = _RETRIES, drive_content: bool = False):
+    async def _stream(self, url: str, *, graph: bool, expected_size: int | None = None, server_retries: int = _RETRIES):
         from shared.provider_runtime import ProviderTurnDeferred, wait_held_deferral
         token = await self._context()
         client = await self._client._get_shared_http()
@@ -834,8 +836,7 @@ class StrictChatGraphSource:
                 async with self._downloads, client.stream("GET", url, headers=headers, follow_redirects=False) as response:
                     await self._context()
                     if response.status_code in (301, 302, 303, 307, 308):
-                        url = _content_target(url, graph=graph, response=response, redirects=redirects,
-                                              drive_content=drive_content)
+                        url = _content_target(url, graph=graph, response=response, redirects=redirects)
                         # Graph credentials must never accompany a storage request or resume.
                         graph, headers = False, {"Accept-Encoding": "identity"}
                         redirects += 1
@@ -954,7 +955,7 @@ class StrictChatGraphSource:
         path = f"/drives/{_component(drive_id)}/items/{_component(item_id)}/content"
         try:
             return await stack.enter_async_context(self._stream(
-                self._client.GRAPH_URL + path, graph=True, drive_content=True, expected_size=size))
+                self._client.GRAPH_URL + path, graph=True, expected_size=size))
         except ChatGraphError as failure:
             if rejected and not getattr(failure, "target_diagnostics", None):
                 failure.target_diagnostics = rejected

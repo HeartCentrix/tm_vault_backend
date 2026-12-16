@@ -1779,3 +1779,27 @@ async def test_external_reference_unsettled_errors_remain_visible(source_factory
             await source.resolve_file("https://files.example.com/attachment.pdf")
     assert caught.value.code == code
     assert not source_unavailable(caught.value.status_code, code, "CHAT_ATTACHMENT")
+
+
+@pytest.mark.parametrize("route,status", [("hosted", 302), ("drive", 301), ("drive", 307)])
+async def test_only_drive_content_can_redirect_on_a_graph_302(source_factory, route, status):
+    make, requests, *_ = source_factory
+    headers = {"Location": "https://tenant.sharepoint.com/storage"}
+    async with make(lambda req: httpx.Response(status, headers=headers)) as source:
+        drive_item = {"id": "item", "parentReference": {"driveId": "drive"}}
+        opening = source.open_file(drive_item) if route == "drive" else source.open_hosted("c", "m", "h")
+        with pytest.raises(ChatGraphError, match="capture content redirect refused"):
+            async with opening:
+                pytest.fail("unexpected redirect")
+    assert [r.url.host for r in requests if r.url.host != "login.microsoftonline.com"] == ["graph.microsoft.com"]
+
+
+async def test_content_fallback_also_handles_a_direct_graph_body(source_factory):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(200, content=b"abcdef")) as source:
+        item = {"id": "item", "size": 6, "parentReference": {"driveId": "drive"}}
+        async with source.open_file(item) as (chunks, size, _):
+            assert b"".join([chunk async for chunk in chunks]) == b"abcdef"
+            assert size == 6
+    assert [r.url.path for r in requests if r.url.host != "login.microsoftonline.com"] == [
+        "/v1.0/drives/drive/items/item/content"]
