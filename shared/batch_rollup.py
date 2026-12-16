@@ -360,24 +360,28 @@ SNAPSHOT_ISSUE_SQL = (
 ISSUE_LIST_CAP = 50
 
 
+def _append_chat_scope(scope, lists):
+    names = scope.get("names") if isinstance(scope.get("names"), dict) else {}
+    entries = {
+        "incomplete": scope.get("incomplete") or [],
+        "inaccessible": scope.get("inaccessible") or [],
+        # Plain chat ids: these chats were captured from the Teams export, not refused.
+        "exportFallback": [{"chat_id": c} for c in scope.get("fallback") or [] if isinstance(c, str)],
+    }
+    for key, rows in entries.items():
+        lists[key] += [{"chatId": r.get("chat_id"), "name": names.get(r.get("chat_id")), "reason": r.get("reason")}
+                       for r in rows if isinstance(r, dict)]
+    count = scope.get("incomplete_count")
+    return count if isinstance(count, int) else len(entries["incomplete"])
+
+
 def _chat_gaps(issue, out):
     lists: Dict[str, list] = {"incomplete": [], "inaccessible": [], "exportFallback": []}
     incomplete_count = 0
     for scope in issue.get("chats") or ():
         if not isinstance(scope, dict):
             continue
-        names = scope.get("names") if isinstance(scope.get("names"), dict) else {}
-        entries = {
-            "incomplete": scope.get("incomplete") or [],
-            "inaccessible": scope.get("inaccessible") or [],
-            # Plain chat ids: these chats were captured from the Teams export, not refused.
-            "exportFallback": [{"chat_id": c} for c in scope.get("fallback") or [] if isinstance(c, str)],
-        }
-        for key, rows in entries.items():
-            lists[key] += [{"chatId": r.get("chat_id"), "name": names.get(r.get("chat_id")), "reason": r.get("reason")}
-                           for r in rows if isinstance(r, dict)]
-        count = scope.get("incomplete_count")
-        incomplete_count += count if isinstance(count, int) else len(entries["incomplete"])
+        incomplete_count += _append_chat_scope(scope, lists)
     if incomplete_count or any(lists.values()):
         chat_gaps: Dict[str, Any] = {"incompleteCount": incomplete_count}
         for key, rows in lists.items():

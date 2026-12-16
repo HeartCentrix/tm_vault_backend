@@ -278,6 +278,17 @@ def _retry_by_content(error: ChatGraphError, drive_item: dict) -> bool:
 _GRAPH_CONTENT = re.compile(r"/v1\.0/(?:drives/[^/]+/items/[^/]+|shares/u![A-Za-z0-9_-]+/driveItem)/content")
 
 
+def _collection_continuation(data, collection_path):
+    next_url = data.get("@odata.nextLink")
+    if "@odata.nextLink" in data and (not isinstance(next_url, str) or not next_url):
+        raise ChatGraphError("malformed Graph page cursor")
+    if next_url is not None:
+        _target(next_url, stage="graph")
+        if _path_scope(urlsplit(next_url).path) != collection_path:
+            raise ChatGraphError("Graph page cursor changed collection scope")
+    return next_url
+
+
 def _collection_values(data):
     values = data.get("value")
     if "error" in data or not isinstance(values, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in values):
@@ -572,13 +583,7 @@ class StrictChatGraphSource:
             seen.add(fingerprint)
             data = await self._json(url, params=params)
             values = _collection_values(data)
-            next_url = data.get("@odata.nextLink")
-            if "@odata.nextLink" in data and (not isinstance(next_url, str) or not next_url):
-                raise ChatGraphError("malformed Graph page cursor")
-            if next_url is not None:
-                _target(next_url, stage="graph")
-                if _path_scope(urlsplit(next_url).path) != collection_path:
-                    raise ChatGraphError("Graph page cursor changed collection scope")
+            next_url = _collection_continuation(data, collection_path)
             yield values
             if next_url is None:
                 return
