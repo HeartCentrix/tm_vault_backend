@@ -88,3 +88,26 @@ async def test_cancelled_and_timed_out_waiters_never_wedge_the_bucket():
     assert not bucket._cond.locked() and not bucket._waiting
     async with asyncio.timeout(1):
         await bucket._acquire(1.0, 0)
+
+
+def test_task_dump_shows_nested_wait_site_without_local_variables():
+    from shared.asyncio_handlers import dump_task_stacks
+
+    async def pending_publication(argument):
+        await asyncio.Event().wait()
+
+    async def chat_turn():
+        await pending_publication('never-export-probe-value')
+
+    async def main():
+        task = asyncio.create_task(chat_turn(), name='backup-turn')
+        try:
+            await asyncio.sleep(0)
+            return dump_task_stacks()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    output = asyncio.run(main())
+    assert 'in pending_publication\n' in output
+    assert 'never-export-probe-value' not in output

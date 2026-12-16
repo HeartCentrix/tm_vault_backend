@@ -28,7 +28,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Text, and_, any_, bindparam, case, cast, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PGUUID, insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from shared.chat_catalogue_identity import (
     SOURCE_UNAVAILABLE_FIELD,
@@ -54,6 +54,42 @@ class ChatCatalogueConflict(RuntimeError):
 
 class ChatCatalogueWorkLeaseMoved(ChatCatalogueConflict):
     """Caller lost ownership; it must not settle a replacement worker's run."""
+
+
+class ChatPublicationBusy(ChatCatalogueWorkLeaseMoved):
+    """The provider must yield its turn without settling this unpublished snapshot."""
+
+
+async def run_chat_publication(session_factory, operation, phase):
+    """Bound lock waits in bulk publication, not the time allowed to copy a large history."""
+    from shared import resource_progress
+    from shared.db_retry import first_db_sqlstate, run_catalogue_transaction
+    from shared.provider_work import current_claim
+
+    claim = current_claim()
+    if claim is None:
+        return await run_catalogue_transaction(session_factory, operation)
+
+    async def publish(session):
+        # Transaction-local, preserving a stricter operator setting. Never apply to Graph I/O.
+        await session.execute(text("""
+            SELECT set_config('lock_timeout', '5s', true)
+             WHERE current_setting('lock_timeout')::interval NOT BETWEEN
+                   interval '1 millisecond' AND interval '5 seconds'
+        """))
+        return await operation(session)
+
+    started = time.monotonic()
+    resource_progress.progress(step=phase)
+    try:
+        return await run_catalogue_transaction(session_factory, publish)
+    except SQLAlchemyError as exc:
+        if first_db_sqlstate(exc) != "55P03":
+            raise
+        # Transaction has rolled back. Never log bound values, URLs or the driver exception.
+        logger.warning("chat_db_busy snapshot=%s phase=%s sqlstate=55P03 elapsed_ms=%d",
+                       claim.snapshot_id, phase, (time.monotonic() - started) * 1000)
+        raise ChatPublicationBusy(f"{phase} lock unavailable (55P03)") from exc
 
 
 class ChatCatalogueIntegrityError(RuntimeError):

@@ -2132,7 +2132,7 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
         async def point(session):
             return await _point_at_source(session, scopes=scopes, links=links, folders=folders,
                                           source_snapshot_id=source_snapshot_id, external_chats=external_chats or set())
-        if await run_catalogue_transaction(session_factory, point):
+        if await catalogue.run_chat_publication(session_factory, point, "chat_link_source"):
             logger.info("chat_unchanged_backup_reused snapshot=%s source=%s chats=%s",
                         next(iter(scopes.values())).snapshot_id, source_snapshot_id, len(scopes))
             return set(scopes)
@@ -2141,7 +2141,9 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
         return await catalogue.publish_unchanged_inventories(session, scopes=scopes, links=links, folders=folders,
                                                              source_snapshot_id=source_snapshot_id)
     try:
-        linked = await run_catalogue_transaction(session_factory, publish) if links else set()
+        linked = await catalogue.run_chat_publication(session_factory, publish, "chat_link_inventories") if links else set()
+    except catalogue.ChatCatalogueWorkLeaseMoved:
+        raise
     except (catalogue.ChatCatalogueIntegrityError, catalogue.ChatCatalogueConflict) as exc:
         logger.warning("chat_delta_bulk_link_rejected chats=%s reason=%s", len(links), exc)
         linked = set()

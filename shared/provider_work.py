@@ -252,13 +252,25 @@ async def ensure_work(session, *, snapshot_id, snapshot_token, job_token, partit
     return _receipt(row)
 
 
+async def _lock_budget(session, *, suspension=False):
+    # Keep a stricter PostgreSQL limit. A suspension has stopped renewing and
+    # must still be able to roll back before its claim expires.
+    ms = max(0, int(float(os.getenv('PROVIDER_OWNED_LOCK_TIMEOUT_S') or 120) * 1000))
+    if suspension:
+        ms = min(ms or 5000, 5000)
+    return await session.scalar(text("""
+        SELECT current_setting('lock_timeout'), set_config('lock_timeout', CASE
+            WHEN current_setting('lock_timeout')::interval > interval '0'
+             AND (:ms = 0 OR current_setting('lock_timeout')::interval < :ms * interval '1 millisecond')
+            THEN current_setting('lock_timeout') ELSE CAST(:ms AS text) END, true)
+        """), {'ms': ms})
+
+
 async def _owned(session, claim, *, allow_terminal=False, share_job=True):
     # A row lock held by a stuck transaction fails this call instead of parking the turn.
     # Default = the provider lease: a longer wait always ends in ProviderWorkConflict anyway,
     # so a slow holder (archive classify holds the snapshot FOR UPDATE) costs no more than today.
-    prior_lock_timeout = await session.scalar(text("SELECT current_setting('lock_timeout'), "
-        "set_config('lock_timeout', :ms, true)"),
-        {'ms': f"{max(0, int(float(os.getenv('PROVIDER_OWNED_LOCK_TIMEOUT_S') or 120) * 1000))}ms"})
+    prior_lock_timeout = await _lock_budget(session)
     job, snapshot, partition = await _parents(session, claim.snapshot_id, claim.partition_id, share_job=share_job)
     row = await session.scalar(select(ProviderWork).where(ProviderWork.id == claim.work_id).with_for_update()
         .execution_options(populate_existing=True))
@@ -572,17 +584,27 @@ async def suspend_current_work(session, claim, *, next_eligible_at, reason, cont
     hint = await session.get(ProviderWork, claim.work_id)
     if hint and hint.state == 'WAITING' and hint.suspension_generation == claim.generation:
         return _receipt(hint)
-    row, job, snapshot, partition = await _owned(session, claim, share_job=False)
+    prior = await _lock_budget(session, suspension=True)
+    row, parent, snapshot, partition = await _owned(session, claim)
     leaf = partition or snapshot
-    job.result = {**(job.result or {}), 'provider_phase': 'WAITING', 'provider_next_eligible_at': next_eligible_at.isoformat()}
-    snapshot.extra_data = {**(snapshot.extra_data or {}), 'provider_phase': 'WAITING', 'provider_next_eligible_at': next_eligible_at.isoformat()}
+    # One shared job can have thousands of in-flight resources. Its UI hint
+    # is best effort. Never wait for, or overwrite, a sibling's result.
+    job = await session.scalar(select(Job).options(defer(Job.spec)).where(Job.id == parent.id)
+        .with_for_update(key_share=True, skip_locked=True).execution_options(populate_existing=True))
     now = await session.scalar(select(func.clock_timestamp()))
-    if progressed or stalled or error is not None:
-        _count_turn(row, now, progressed=progressed, stalled=stalled, error=error)
     await session.execute(update(ProviderWorkUnit).where(ProviderWorkUnit.work_id == row.id,
         ProviderWorkUnit.state.in_(('PENDING', 'RUNNING'))).values(
             state='PENDING', next_eligible_at=next_eligible_at,
             waited_s=ProviderWorkUnit.waited_s + max(0, (next_eligible_at - now).total_seconds())))
+    # Dirty the parents and work only after the unit UPDATE. Otherwise its ORM
+    # autoflush writes the strike first. A second UPDATE of the same row in
+    # this transaction rechecks unchanged foreign keys and can park the
+    # watchdog behind the very resource lock it just cancelled.
+    if job is not None:
+        job.result = {**(job.result or {}), 'provider_phase': 'WAITING', 'provider_next_eligible_at': next_eligible_at.isoformat()}
+    snapshot.extra_data = {**(snapshot.extra_data or {}), 'provider_phase': 'WAITING', 'provider_next_eligible_at': next_eligible_at.isoformat()}
+    if progressed or stalled or error is not None:
+        _count_turn(row, now, progressed=progressed, stalled=stalled, error=error)
     row.state, row.next_eligible_at = 'WAITING', next_eligible_at
     row.suspension_generation = claim.generation
     row.last_reason = str(reason)[:80]
@@ -597,6 +619,7 @@ async def suspend_current_work(session, claim, *, next_eligible_at, reason, cont
     row.lease_owner_id = leaf.lease_owner_id = None
     row.lease_expires_at = leaf.lease_expires_at = None
     await session.flush()
+    await session.execute(text("SELECT set_config('lock_timeout', :prior, true)"), {'prior': prior})
     return _receipt(row)
 
 
@@ -646,7 +669,7 @@ async def _copy_owns_leaf(session, row):
 async def fail_exhausted_work(session, claim, *, reason=None):
     """Settle a spent original budget once, retaining already durable content. ``reason``: why the work
     stops (shown as the snapshot's degraded reason); default the spent planning budget."""
-    from shared.models import CopyWorkflow, SnapshotItem, SnapshotStatus
+    from shared.models import CopyWorkflow, SnapshotStatus
     # Copy cancellation below also writes Job.result; do not upgrade a shared lock.
     row, _, snapshot, partition = await _owned(session, claim, allow_terminal=True, share_job=False)
     await session.execute(update(ProviderWorkUnit).where(ProviderWorkUnit.work_id == row.id,
@@ -670,10 +693,8 @@ async def fail_exhausted_work(session, claim, *, reason=None):
         partition.failure_state = {**(partition.failure_state or {}), 'reason': 'provider_budget_exhausted'}
         partition.completed_at = now.replace(tzinfo=None)
     elif snapshot.status.value == 'IN_PROGRESS':
-        # Through snapshot_items_effective: an overlay's inherited rows count too.
-        effective = func.snapshot_items_effective(snapshot.id).table_valued("content_size")
-        count, size = (await session.execute(select(func.count(), func.coalesce(func.sum(effective.c.content_size), 0))
-            .select_from(effective))).one()
+        from shared.database import RECOVERY_INVENTORY_TOTALS
+        count, size = (await session.execute(text(RECOVERY_INVENTORY_TOTALS), {'sid': snapshot.id})).one()
         snapshot.item_count, snapshot.bytes_total = count, size
         snapshot.status = SnapshotStatus.PARTIAL if count else SnapshotStatus.FAILED
         # The run never reached its carry-forward/seal: its rows are a delta, never a prior

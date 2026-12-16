@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
 from shared.chat_catalogue import (_ACTIVE, RESUMABLE, incomplete_summary, ChatCatalogueConflict, ChatCatalogueIntegrityError,
     ChatCatalogueWorkLeaseMoved, _overlay_unchanged, chat_overlay_diff_rule, chat_overlay_enabled,
-    compact_chat_overlay, drop_unresumed_captures, resume_enabled)
+    compact_chat_overlay, drop_unresumed_captures, resume_enabled, run_chat_publication)
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
@@ -1084,7 +1084,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     if prior is not None:
                         await _overlay_unchanged(session, {"snapshot": snapshot_id, "chats": [], "inventories": [],
                             "folders": [], "source": await items_snapshot_id(session, prior)}, 0)
-                await run_catalogue_transaction(session_factory, overlay_nothing_linked)
+                await run_chat_publication(session_factory, overlay_nothing_linked, "chat_link_overlay")
             lap("link")
             settled, left = set(), published & set(keys)
             if left:

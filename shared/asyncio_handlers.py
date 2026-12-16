@@ -121,10 +121,28 @@ def dump_task_stacks() -> str:
     """Every asyncio task with the stack it is parked on: `kill -USR1 <pid>` reads a silent
     hang without py-spy (fresh-1: an archive turn sat 56 min in a pacing queue, no log)."""
     import io
+    from os.path import basename
+    from types import AsyncGeneratorType, CoroutineType, GeneratorType
     out = io.StringIO()
     tasks = asyncio.all_tasks()
     out.write(f"asyncio task dump: {len(tasks)} tasks\n")
     for task in tasks:
         out.write(f"--- {task.get_name()} {task.get_coro()!r}\n")
-        task.print_stack(limit=40, file=out)
+        # print_stack stops at the outer await of a suspended task (e.g. _backup_one).
+        # Follow nested awaits, keeping the collector's frame format without
+        # source lines, SQL parameters, coroutine arguments or frame locals.
+        out.write(f"Stack for {task!r} (most recent call last):\n")
+        current = task.get_coro()
+        for _ in range(40):
+            if isinstance(current, CoroutineType):
+                frame, current = current.cr_frame, current.cr_await
+            elif isinstance(current, GeneratorType):
+                frame, current = current.gi_frame, current.gi_yieldfrom
+            elif isinstance(current, AsyncGeneratorType):
+                frame, current = current.ag_frame, current.ag_await
+            else:
+                break
+            if frame is not None:
+                code = frame.f_code
+                out.write(f'  File "{basename(code.co_filename)}", line {frame.f_lineno}, in {code.co_name}\n')
     return out.getvalue()

@@ -890,13 +890,14 @@ class ProviderWorkRunner:
                     return {'provider_lease_lost': True}
                 raise
             except Exception as error:
-                from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
+                from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved, ChatPublicationBusy
                 if isinstance(error, ChatCatalogueWorkLeaseMoved) and not execution.lease_lost and not self._closing:
                     # Another owner or a chat-level fence holds the work for now: a counted retry after a short
                     # backoff (L10 settles it after its count and age), never a failed snapshot at once. If the
                     # provider lease itself moved, the fenced suspension raises ProviderWorkConflict and writes nothing.
+                    stage = 'chat_db_busy' if isinstance(error, ChatPublicationBusy) else 'ownership_moved'
                     return await self._commit_deferral(execution, ProviderDeferred(None, OWNERSHIP_RETRY_S,
-                        stage='ownership_moved'), renewer, failure=_failure_text(error))
+                        stage=stage), renewer, failure=_failure_text(error))
                 from shared.provider_observability import workflow_error_details
                 reason, locations = workflow_error_details(error)
                 resource_progress.error(f'{type(error).__name__}: {reason}')
