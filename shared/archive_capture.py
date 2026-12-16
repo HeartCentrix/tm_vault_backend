@@ -564,11 +564,14 @@ class ArchiveCapture:
             old = unique.get(key)
             # Once two observations disagree, a third occurrence cannot erase that conflict.
             conflict = old is not None and (old['gap_kind'] is not None or old['change_key'] != item.get('changeKey'))
-            unique[key] = dict(snapshot_id=self.fence.snapshot_id, capture_generation=self.generation,
-                scope_key=row.scope_key, scope_generation=row.scope_generation, external_id=key,
-                location=base, folder_id=row.folder_id, change_key=item.get('changeKey'), item_type=item.get('type'),
-                size=item.get('size'), display_path=row.display_path, page_ordinal=ordinal, receipt={},
-                state='failed' if conflict else 'discovered', gap_kind='source_changed' if conflict else None)
+            unique[key] = {
+                'snapshot_id': self.fence.snapshot_id, 'capture_generation': self.generation,
+                'scope_key': row.scope_key, 'scope_generation': row.scope_generation, 'external_id': key,
+                'location': base, 'folder_id': row.folder_id, 'change_key': item.get('changeKey'),
+                'item_type': item.get('type'), 'size': item.get('size'), 'display_path': row.display_path,
+                'page_ordinal': ordinal, 'receipt': {}, 'state': 'failed' if conflict else 'discovered',
+                'gap_kind': 'source_changed' if conflict else None,
+            }
         return list(unique.values())
 
     async def _insert_items(self, db, row, base, ordinal, entries):
