@@ -21,6 +21,7 @@ from shared.copy_work import ACTIVE_WORKFLOWS, TERMINAL_TASKS, CopyRequest, Copy
 _COPY_GUARDS_ACTIVE = False
 _COLLECTION = ContextVar('required_copy_collection', default=None)
 _RESUMING = ContextVar('resuming_copy_workflow', default=None)
+_DISPATCH = ContextVar('copy_dispatch', default=None)
 _RESUME_CLAIM = ContextVar('copy_resume_claim', default=None)
 _PROTOCOL_MODE = ContextVar('copy_database_protocol', default=None)
 _PARENT_SETTLEMENT = ContextVar('copy_parent_settlement', default=False)
@@ -440,6 +441,15 @@ async def seal_current_copy(continuation):
     return result
 
 
+@contextmanager
+def dispatching(workflow_id, owner_id, generation):
+    token = _DISPATCH.set((workflow_id, owner_id, generation))
+    try:
+        yield
+    finally:
+        _DISPATCH.reset(token)
+
+
 async def begin_resume(factory, workflow_id, owner_id):
     async with factory.begin() as session:
         workflow=await session.get(CopyWorkflow,_uuid(workflow_id))
@@ -449,8 +459,14 @@ async def begin_resume(factory, workflow_id, owner_id):
         workflow=await session.scalar(select(CopyWorkflow).where(CopyWorkflow.id==workflow.id)
             .with_for_update().execution_options(populate_existing=True))
         now=await session.scalar(select(func.clock_timestamp()))
+        dispatch = _DISPATCH.get()
+        if dispatch is not None:
+            if (dispatch != (workflow.id, workflow.lease_owner_id, workflow.generation)
+                    or not workflow.lease_expires_at or workflow.lease_expires_at <= now):
+                raise CopyWorkConflict('copy dispatch ownership moved')
+        elif workflow.lease_expires_at and workflow.lease_expires_at > now:
+            return None
         if workflow.state not in ('WAITING','RESUMING'): return None
-        if workflow.state=='RESUMING' and workflow.lease_expires_at and workflow.lease_expires_at>now: return None
         pending=await session.scalar(select(exists(select(CopyWorkTask.id).where(
             CopyWorkTask.workflow_id==workflow.id,CopyWorkTask.capture_attempt==workflow.capture_attempt,CopyWorkTask.state.notin_(TERMINAL_TASKS)))))
         if pending: return None
@@ -522,8 +538,15 @@ async def finish_resume(factory, workflow_id, owner_id, failed=False):
         workflow=await session.get(CopyWorkflow,_uuid(workflow_id))
         if workflow is None: return False
         job,snapshot,partition=await _lock_parents(session,workflow)
-        workflow=await session.scalar(select(CopyWorkflow).where(CopyWorkflow.id==workflow.id).with_for_update())
+        workflow=await session.scalar(select(CopyWorkflow).where(CopyWorkflow.id==workflow.id)
+            .with_for_update().execution_options(populate_existing=True))
         if workflow.state!='RESUMING' or workflow.lease_owner_id!=_uuid(owner_id): return False
+        # The worker UUID survives retries. Only the exact continuation that
+        # claimed this generation may finish it, even inside one process.
+        claim = _RESUMING.get() or _RESUME_CLAIM.get()
+        if (claim is None or claim.workflow_id != workflow.id or claim.generation != workflow.generation
+                or claim.owner_id != workflow.lease_owner_id or claim.parent_lease_token != workflow.parent_lease_token):
+            return False
         leaf=partition or snapshot
         terminal=partition.status in ('COMPLETED','FAILED') if partition else snapshot.status.value in ('COMPLETED','PARTIAL','FAILED','SKIPPED')
         if not terminal: raise CopyWorkConflict('copy continuation did not settle its leaf')
@@ -531,7 +554,15 @@ async def finish_resume(factory, workflow_id, owner_id, failed=False):
         workflow.state='PARTIAL' if failed or gaps else 'COMPLETED'
         workflow.completed_at=await session.scalar(select(func.clock_timestamp()))
         workflow.parent_settle_pending=True
-        workflow.lease_owner_id=None;workflow.lease_expires_at=None
+        dispatch = _DISPATCH.get()
+        if dispatch is None:
+            workflow.lease_owner_id = workflow.lease_expires_at = None
+        else:
+            # Keep the claim across the immediate parent write. A replacement
+            # can take it after expiry, invalidating this callback's ticket.
+            workflow.lease_owner_id = dispatch[1]
+            workflow.lease_expires_at = workflow.completed_at + timedelta(seconds=90)
+            _DISPATCH.set((workflow.id, dispatch[1], workflow.generation))
         return True
 
 
@@ -544,15 +575,24 @@ async def finish_parent_settlement(factory, workflow_id):
         workflow=await session.scalar(select(CopyWorkflow).where(CopyWorkflow.id==workflow.id)
             .with_for_update().execution_options(populate_existing=True))
         if not workflow.parent_settle_pending: return True
+        dispatch = _DISPATCH.get()
+        if dispatch is not None and dispatch != (workflow.id, workflow.lease_owner_id, workflow.generation):
+            return False
         if workflow.state in ACTIVE_WORKFLOWS: return False
         if snapshot is None or job is None: return False
         if snapshot.status.value not in ('COMPLETED','PARTIAL','FAILED','SKIPPED') or job.status.value not in ('COMPLETED','PARTIAL','FAILED','CANCELLED'):
             return False
         workflow.parent_settle_pending=False
-        task_ids=select(CopyWorkTask.id).where(CopyWorkTask.workflow_id==workflow.id)
-        await session.execute(delete(CopyWorkItem).where(CopyWorkItem.task_id.in_(task_ids)))
-        await session.execute(delete(CopyWorkInput).where(CopyWorkInput.task_id.in_(task_ids)))
+        workflow.lease_owner_id = workflow.lease_expires_at = None
+        await release_copy_inputs(session, workflow.id)
         return True
+
+
+async def release_copy_inputs(session, workflow_id):
+    """Pins are released only after snapshot and job outcomes are durable."""
+    task_ids = select(CopyWorkTask.id).where(CopyWorkTask.workflow_id == workflow_id)
+    await session.execute(delete(CopyWorkItem).where(CopyWorkItem.task_id.in_(task_ids)))
+    await session.execute(delete(CopyWorkInput).where(CopyWorkInput.task_id.in_(task_ids)))
 
 
 async def prune_settled_copies(factory, *, days, batch=5000):

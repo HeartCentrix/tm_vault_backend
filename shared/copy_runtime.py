@@ -6,6 +6,7 @@ The resume callback must perform only the persisted database continuation.
 """
 import asyncio
 import logging
+from datetime import timedelta
 import math
 from uuid import uuid4
 
@@ -128,16 +129,58 @@ class CopyWorkRunner:
         except Exception as exc:
             logger.warning('copy_shutdown_release_failed task_id=%s error_type=%s', claim.task_id, type(exc).__name__)
 
+    async def _reserve_callback(self, workflow_id):
+        """Serialize recovery across workers, including the time before begin_resume."""
+        from shared.backup_settlement import reserve_attempt
+        async with self.factory.begin() as db:
+            await self._short_settings(db)
+            row = await db.scalar(select(CopyWorkflow).where(CopyWorkflow.id == workflow_id)
+                                  .with_for_update(skip_locked=True))
+            now = await db.scalar(select(func.clock_timestamp()))
+            if (not row or (row.lease_expires_at and row.lease_expires_at > now)
+                    or (not row.parent_settle_pending and row.state not in ('WAITING', 'RESUMING'))):
+                return None
+            if await db.scalar(select(exists(select(CopyWorkTask.id).where(
+                    CopyWorkTask.workflow_id == workflow_id, CopyWorkTask.capture_attempt == row.capture_attempt,
+                    CopyWorkTask.state.notin_(copy_work.TERMINAL_TASKS))))):
+                return None
+            row.lease_owner_id, row.lease_expires_at = self.owner_id, now + timedelta(seconds=90)
+            row.generation += 1
+            attempt = await reserve_attempt(db, row, 'parent' if row.parent_settle_pending else 'resume')
+            # A large archive gate already has its own SQL timeout. Do not
+            # introduce a shorter deadline than that statement can legitimately use.
+            budget = 80
+            if not row.parent_settle_pending and (row.continuation or {}).get('resume_kind') == 'archive':
+                from shared.archive_capture import statement_limit_s
+                budget = max(budget, statement_limit_s() + 60)
+            return row.generation, attempt, budget
+
     async def _resume(self, workflow_id):
         if self._closing or workflow_id in self._resuming:
             return False
         self._resuming.add(workflow_id)
+        cancellations = asyncio.current_task().cancelling()
         try:
             async with self._resume_slots:
                 if self._closing:
                     return False
-                await self.resume_callback(workflow_id)
+                from shared import backup_settlement
+                ticket = await self._reserve_callback(workflow_id)
+                if not ticket:
+                    return False
+                generation, attempt, budget = ticket
+                if attempt > backup_settlement.CALLBACK_LIMIT:
+                    async with asyncio.timeout(80), self.factory.begin() as db:
+                        return await backup_settlement.recover(
+                            db, CopyWorkflow, workflow_id, self.owner_id, generation)
+                with copy_workflow.dispatching(workflow_id, self.owner_id, generation):
+                    await backup_settlement.run_callback(self.resume_callback, workflow_id, budget)
                 return True
+        except asyncio.CancelledError:
+            if self._closing or asyncio.current_task().cancelling() != cancellations:
+                raise
+            logger.warning('copy_resume_child_cancelled workflow_id=%s', workflow_id)
+            return False
         except Exception as exc:
             from shared.provider_observability import workflow_error_details
             reason, locations = workflow_error_details(exc)
@@ -151,12 +194,9 @@ class CopyWorkRunner:
         async with self.factory() as session:
             await self._short_settings(session)
             now = await session.scalar(select(func.clock_timestamp()))
-            eligible = ((CopyWorkflow.state == 'WAITING') |
-                ((CopyWorkflow.state == 'RESUMING') &
-                 ((CopyWorkflow.lease_expires_at.is_(None)) | (CopyWorkflow.lease_expires_at <= now))) |
-                CopyWorkflow.parent_settle_pending)
+            eligible = CopyWorkflow.state.in_(('WAITING', 'RESUMING')) | CopyWorkflow.parent_settle_pending
             query = select(CopyWorkflow.id, CopyWorkflow.created_at).where(
-                eligible,
+                eligible, (CopyWorkflow.lease_expires_at.is_(None) | (CopyWorkflow.lease_expires_at <= now)),
                 ~exists(select(CopyWorkTask.id).where(CopyWorkTask.workflow_id == CopyWorkflow.id,
                     CopyWorkTask.capture_attempt == CopyWorkflow.capture_attempt,
                     CopyWorkTask.state.notin_(copy_work.TERMINAL_TASKS))))

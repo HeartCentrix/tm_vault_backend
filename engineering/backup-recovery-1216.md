@@ -6,6 +6,8 @@ without progress, partial Teams inventories and attachment errors. The collectio
 original execution plans and complete historical logs. Test results below describe the
 development tenant and isolated reproductions. Customer completion times remain open.
 
+The [settlement follow-up](backup-settlement-1216.md) covers persistent timeouts after a child commits. It supersedes the parent retry behavior shown below for sections 7 and 8.
+
 ## What changes
 
 | Report | Earlier behavior | Behavior in this change | Verification |

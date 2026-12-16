@@ -2,7 +2,7 @@
 from uuid import uuid4
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -15,6 +15,7 @@ async def test_copy_resume_logs_conflict_reason_and_location(caplog):
         raise CopyWorkConflict('copy resume leaf generation moved')
 
     runner = CopyWorkRunner(None, resume)
+    runner._reserve_callback = AsyncMock(return_value=(1, 1, 80))
     key = uuid4()
     with caplog.at_level('WARNING', logger='shared.copy_runtime'):
         assert not await runner._resume(key)
@@ -64,6 +65,7 @@ async def test_unexpected_resume_error_does_not_log_sensitive_exception_text(cap
         raise RuntimeError('https://private.invalid?access_token=secret-example')
 
     runner = CopyWorkRunner(None, resume)
+    runner._reserve_callback = AsyncMock(return_value=(1, 1, 80))
     with caplog.at_level('WARNING', logger='shared.copy_runtime'):
         assert not await runner._resume(uuid4())
     assert 'RuntimeError' in caplog.text
