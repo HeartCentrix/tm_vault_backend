@@ -64,6 +64,8 @@ class ShortFolders(Source):
             return await on_page({'value': [first, second], '@odata.nextLink': BASE + '/other/items/delta?p=1'}, url)
         nxt = url + '?p=2'
         await on_page({'value': [first], '@odata.nextLink': nxt}, url)
+        if mode == 'truncated':
+            return  # Adapter returned early after a valid next link.
         if mode == 'crash':
             raise asyncio.CancelledError
         if mode == 'loop':
@@ -92,13 +94,17 @@ async def test_reported_distribution_and_imported_404s_get_real_receipts(store, 
 
 async def test_inconclusive_delta_never_overrides_a_gap_or_leaks_work(store, monkeypatch):
     modes = ['changed', 'replaced', 'moved', 'deleted', 'no_end', 'denied', 'foreign',
-             'loop', 'first_lost', 'short', '403', 'mixed_failure']
+             'loop', 'first_lost', 'short', 'truncated', '403', 'mixed_failure']
     source = ShortFolders({key: key for key in modes})
     result, snapshot, stats = await run(store, monkeypatch, source)
     assert result['files_failed'] == len(modes)
     assert result['item_count'] == sum(stats['batches']) == len(modes) - 2
     assert source.probes == Counter(modes[:-2])
     assert snapshot.delta_tokens_json['folders_failed'] == len(modes)
+    async with store.factory() as db:
+        row = await db.scalar(select(Folder).where(Folder.snapshot_id == snapshot.id,
+            Folder.folder_id == 'truncated', Folder.phase == 'items'))
+    assert row.evidence['delta_repair']['reason'] == 'missing_terminal_page'
 
 
 async def test_interrupted_delta_is_atomic_and_has_a_finite_resume_budget(store):
@@ -115,7 +121,8 @@ async def test_interrupted_delta_is_atomic_and_has_a_finite_resume_budget(store)
         await ledger.recover()
         assert len(await ledger.manifest_batch()) == 1
     assert not await ledger.reconcile_short_folders(graph)
-    assert graph.probes['f'] == 2 and (await ledger.summary())['folders_failed'] == 1
+    assert graph.probes['f'] == 2
+    assert (await ledger.summary())['folders_failed'] == 1
 
 
 @pytest.mark.parametrize('mode', ['hidden', 'changed', 'moved', 'blocked_child'])
@@ -168,10 +175,14 @@ async def test_next_partial_has_folder_level_evidence_for_the_whole_report(store
     assert not checks['folder_checks_truncated']
     assert len({row['scope'] for row in checks['folder_checks']}) == 42
     for row in checks['folder_checks']:
-        assert row['phase'] == 'items' and row['path'] == 'Duplicate'
-        assert row['declared'] == 2 and row['observed'] == row['first_observed'] == 1
-        assert row['delta_outcome'] == 'unconfirmed' and row['delta_reason'] == 'incomplete_delta'
-        assert 'folder_id' not in row and 'url' not in row
+        assert row['phase'] == 'items'
+        assert row['path'] == 'Duplicate'
+        assert row['declared'] == 2
+        assert row['observed'] == row['first_observed'] == 1
+        assert row['delta_outcome'] == 'unconfirmed'
+        assert row['delta_reason'] == 'incomplete_delta'
+        assert 'folder_id' not in row
+        assert 'url' not in row
 
 
 async def test_large_folder_with_one_hole_only_adds_the_missing_item(store):
@@ -216,7 +227,8 @@ async def test_large_folder_with_one_hole_only_adds_the_missing_item(store):
     await ledger.reconcile_short_folders(graph)
     summary = await ledger.summary()
     print({'folder_rows': total, 'missing': 1, 'repair_seconds': round(elapsed, 2)})
-    assert summary['folders_failed'] == 0 and summary['items_enumerated'] == total
+    assert summary['folders_failed'] == 0
+    assert summary['items_enumerated'] == total
     assert summary['files_failed'] == total  # Discovery never replaces storage receipts.
     assert graph_calls == {'ordinary': 2, 'delta': 1}
 
@@ -231,10 +243,12 @@ async def test_throttle_does_not_publish_or_retry_inside_the_same_turn(store):
     await ledger.verify_repair_counts(graph._get)
     with pytest.raises(ProviderReadError) as throttle:
         await ledger.reconcile_short_folders(graph)
-    assert throttle.value.retry_after == 30 and graph.probes['f'] == 1
+    assert throttle.value.retry_after == 30
+    assert graph.probes['f'] == 1
     assert len(await ledger.manifest_batch()) == 1
     graph.modes['f'] = 'shortfall'
     await ledger.recover()
     await ledger.reconcile_short_folders(graph)
-    assert len(await ledger.manifest_batch()) == 2 and graph.probes['f'] == 2
+    assert len(await ledger.manifest_batch()) == 2
+    assert graph.probes['f'] == 2
     assert (await ledger.summary())['folders_failed'] == 0

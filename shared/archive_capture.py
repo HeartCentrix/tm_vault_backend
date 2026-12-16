@@ -97,6 +97,8 @@ def folder_base(folder, fallback):
     return canonical_base(explicit.rstrip('/') + '/folders', expected=fallback)
 
 
+_NEXT_LINK = '@odata.nextLink'
+_DELTA_LINK = '@odata.deltaLink'
 _ROUTE_WORDS = {'admin', 'exchange', 'mailboxes', 'folders', 'items', 'childfolders'}
 
 
@@ -132,7 +134,7 @@ async def reconcile_archive_root(graph, scope, page, progress):
     from shared.provider_read import ProviderReadError
 
     if (scope['phase'] != 'root' or scope['page_ordinal'] or not isinstance(page, dict)
-            or page.get('@odata.nextLink') is not None or not isinstance(page.get('value'), list)
+            or page.get(_NEXT_LINK) is not None or not isinstance(page.get('value'), list)
             or not page['value'] or len(page['value']) > 10000):
         return page
     rows = page['value']
@@ -175,9 +177,9 @@ async def reconcile_archive_root(graph, scope, page, progress):
                 raise ArchivePageError('incomplete archive root delta')
             validate_cursor(url, delta, 'root', '')
             seen.add(url)
-            final = '@odata.deltaLink' in data
-            link = data.get('@odata.deltaLink' if final else '@odata.nextLink')
-            if final == ('@odata.nextLink' in data) or not isinstance(link, str) or not link:
+            final = _DELTA_LINK in data
+            link = data.get(_DELTA_LINK if final else _NEXT_LINK)
+            if final == (_NEXT_LINK in data) or not isinstance(link, str) or not link:
                 raise ArchivePageError('ambiguous archive root delta')
             validate_cursor(link, delta, 'root', '')
             if not final and link in seen:
@@ -233,77 +235,103 @@ def _can_check_delta(row):
             and proof.get('before_done') and proof.get('after_done'))
 
 
+class _FolderDelta:
+    """Bounded proof of one fresh collection, never a reusable sync token."""
+
+    def __init__(self, scope, request, known):
+        self.base = scope['base_url']
+        self.parent = scope['folder_id']
+        self.phase = scope['phase']
+        self.missing = scope['declared_count'] - scope['observed_count']
+        self.known = known
+        self.expected = request
+        self.seen = set()
+        self.child_parents = {}
+        self.additions = {}
+        self.remaining = 16 * 1024 * 1024
+
+    def _advance(self, page, url):
+        if (url != self.expected or digest(url) in self.seen or len(self.seen) >= 8192
+                or not isinstance(page, dict) or not isinstance(page.get('value'), list)
+                or page_base(page, self.base) != self.base):
+            raise ArchivePageError('invalid_page')
+        self.seen.add(digest(url))
+        final = _DELTA_LINK in page
+        link = page.get(_DELTA_LINK if final else _NEXT_LINK)
+        if (final == (_NEXT_LINK in page) or not isinstance(link, str) or not link
+                or digest(link) in self.seen):
+            raise ArchivePageError('invalid_cursor')
+        validate_cursor(link, self.base, self.phase, self.parent, delta=True)
+        self.expected = None if final else link
+
+    def _version(self, key, entry):
+        if self.phase == 'items':
+            if (entry.get('parentFolderId', self.parent) != self.parent or not isinstance(entry.get('changeKey'), str)
+                    or not entry['changeKey'] or type(entry.get('size')) is not int
+                    or not 0 <= entry['size'] < 2**63):
+                raise ArchivePageError('invalid_item')
+            return entry['changeKey']
+        # childFolders/delta also returns descendants. A move during the read invalidates the proof.
+        if not isinstance(entry.get('parentFolderId'), str) or not entry['parentFolderId']:
+            raise ArchivePageError('missing_parent')
+        direct = entry['parentFolderId'] == self.parent
+        previous = self.child_parents.setdefault(_observation(key, None), direct)
+        if previous != direct or len(self.child_parents) > _MAX_DELTA_IDENTITIES:
+            raise ArchivePageError('inconsistent_tree')
+        if not direct:
+            return None
+        counts = [entry.get('totalItemCount'), entry.get('childFolderCount')]
+        if (key == self.parent or any(c in key for c in '/?#')
+                or any(type(n) is not int or not 0 <= n < 2**63 for n in counts)):
+            raise ArchivePageError('invalid_child')
+        return counts
+
+    def _observe(self, entry):
+        key = entry.get('id') if isinstance(entry, dict) else None
+        if (not isinstance(key, str) or not key or '@removed' in entry or folder_base(entry, self.base) != self.base
+                or key in ('.', '..') or '\x00' in key):
+            raise ArchivePageError('invalid_identity')
+        version = self._version(key, entry)
+        # A match seen only on the first listing must also be added to the live generation.
+        if version is None or self.known.pop(_observation(key, version), False):
+            return
+        if key in self.additions and entry != self.additions[key]:
+            raise ArchivePageError('conflicting_identity')
+        self.remaining -= len(json.dumps(entry))
+        self.additions[key] = entry
+        if len(self.additions) > self.missing or self.remaining < 0:
+            raise ArchivePageError('delta_overflow')
+
+    async def collect(self, page, url):
+        import asyncio
+        self._advance(page, url)
+        for index, entry in enumerate(page['value'], 1):
+            self._observe(entry)
+            if index % 512 == 0:
+                await asyncio.sleep(0)  # Allow cancellation and lease renewal during a large page.
+
+    def verified_additions(self):
+        if self.expected is not None:
+            raise ArchivePageError('missing_terminal_page')
+        if self.known:
+            raise ArchivePageError('observation_missing_or_changed')
+        if len(self.additions) != self.missing:
+            raise ArchivePageError('incomplete_delta')
+        return list(self.additions.values())
+
+
 async def _read_folder_delta(graph, scope, progress, known):
-    """Independently list one folder. Do not write or reuse a sync token."""
     from urllib.parse import quote
     base, parent = scope['base_url'], scope['folder_id']
-    items = scope['phase'] == 'items'
     if parent in ('.', '..') or not parent:
         raise ArchivePageError('invalid_parent')
+    items = scope['phase'] == 'items'
     tail = 'items' if items else 'childFolders'
     request = f"{base}/{quote(parent, safe='')}/{tail}/delta"
     params = {'$select': 'id,changeKey,size,type', '$top': '200'} if items else {'includeHiddenFolders': 'true'}
-    additions, seen, child_parents = {}, set(), {}
-    missing = scope['declared_count'] - scope['observed_count']
-    expected, remaining = request, 16 * 1024 * 1024
-
-    async def collect(page, url):
-        nonlocal expected, remaining
-        if (url != expected or digest(url) in seen or len(seen) >= 8192 or not isinstance(page, dict)
-                or not isinstance(page.get('value'), list) or page_base(page, base) != base):
-            raise ArchivePageError('invalid_page')
-        seen.add(digest(url))
-        final = '@odata.deltaLink' in page
-        link = page.get('@odata.deltaLink' if final else '@odata.nextLink')
-        if (final == ('@odata.nextLink' in page) or not isinstance(link, str) or not link or digest(link) in seen):
-            raise ArchivePageError('invalid_cursor')
-        validate_cursor(link, base, scope['phase'], parent, delta=True)
-        expected = None if final else link
-        for entry in page['value']:
-            key = entry.get('id') if isinstance(entry, dict) else None
-            if (not isinstance(key, str) or not key or '@removed' in entry or folder_base(entry, base) != base
-                    or key in ('.', '..') or '\x00' in key):
-                raise ArchivePageError('invalid_identity')
-            if items:
-                if (entry.get('parentFolderId', parent) != parent or not isinstance(entry.get('changeKey'), str)
-                        or not entry['changeKey'] or type(entry.get('size')) is not int
-                        or not 0 <= entry['size'] < 2**63):
-                    raise ArchivePageError('invalid_item')
-            else:
-                # childFolders/delta can also return the grandchildren.
-                if not isinstance(entry.get('parentFolderId'), str) or not entry['parentFolderId']:
-                    raise ArchivePageError('missing_parent')
-                direct = entry['parentFolderId'] == parent
-                previous = child_parents.setdefault(_observation(key, None), direct)
-                if previous != direct or len(child_parents) > _MAX_DELTA_IDENTITIES:
-                    raise ArchivePageError('inconsistent_tree')
-                if not direct:
-                    continue
-                if (key == parent or any(c in key for c in '/?#') or any(
-                        type(entry.get(field)) is not int or not 0 <= entry[field] < 2**63
-                        for field in ('totalItemCount', 'childFolderCount'))):
-                    raise ArchivePageError('invalid_child')
-            # Pop every prior observation exactly once. A match seen only on the first
-            # listing must also be added to the live generation. An equal count alone
-            # cannot hide an item that moved, vanished or changed its version.
-            version = entry['changeKey'] if items else [entry['totalItemCount'], entry['childFolderCount']]
-            if known.pop(_observation(key, version), False):
-                continue
-            if key in additions and entry != additions[key]:
-                raise ArchivePageError('conflicting_identity')
-            remaining -= len(json.dumps(entry))
-            additions[key] = entry
-            if len(additions) > missing or remaining < 0:
-                raise ArchivePageError('delta_overflow')
-
-    await graph._get(request, params, on_activity=progress, on_page=collect)
-    if expected is not None:
-        raise ArchivePageError('missing_terminal_page')
-    if known:
-        raise ArchivePageError('observation_missing_or_changed')
-    if len(additions) != missing:
-        raise ArchivePageError('incomplete_delta')
-    return request, list(additions.values())
+    proof = _FolderDelta(scope, request, known)
+    await graph._get(request, params, on_activity=progress, on_page=proof.collect)
+    return request, proof.verified_additions()
 
 
 @dataclass(frozen=True)
@@ -448,11 +476,10 @@ class ArchiveCapture:
             await _bounded(db)
             rows = await db.stream(query.execution_options(yield_per=1024))
             async for batch in rows.partitions():
-                for record in batch:
-                    key, route, generation = record[:3]
+                for key, route, generation, version in batch:
                     if route != scope['base_url']:
                         raise ArchivePageError('observation_route_changed')
-                    stamp = _observation(key, record.change_key if scope['phase'] == 'items' else record.child_counts)
+                    stamp = _observation(key, version)
                     active = generation == scope['scope_generation']
                     current += int(active)
                     known[stamp] = active or known.get(stamp, False)
@@ -470,7 +497,7 @@ class ArchiveCapture:
             raise ArchivePageError('archive page descriptor limit exceeded')
         base = page_base(page, scope['base_url'])
         # Redirect context proves the route of this response; no display-name alias.
-        nxt = page.get('@odata.nextLink')
+        nxt = page.get(_NEXT_LINK)
         if nxt is not None:
             validate_cursor(nxt, base, scope['phase'], scope['folder_id'])
         fingerprint = digest(page)
@@ -483,13 +510,7 @@ class ArchiveCapture:
                 if receipt.evidence.get('digest') != fingerprint:
                     raise ArchiveConflict('archive page replay changed evidence')
                 return
-            if delta:
-                if (not _can_check_delta(row) or row.evidence != scope['evidence']
-                        or row.declared_count != scope['declared_count'] or row.observed_count != scope['observed_count']
-                        or len(page['value']) != row.declared_count - row.observed_count):
-                    raise ArchiveConflict('archive repair scope changed')
-            elif row.state != 'reading' or row.next_url != request_url:
-                raise ArchiveConflict('archive page cursor moved')
+            self._validate_page_cursor(row, scope, page, request_url, delta)
             if nxt:
                 cycle = await db.get(Folder, (self.fence.snapshot_id, self.generation,
                     digest('page', scope['scope_key'], scope['scope_generation'], nxt)))
@@ -580,19 +601,33 @@ class ArchiveCapture:
             row.next_url = nxt
             row.terminal_page = not nxt
             await db.flush()
-            row.observed_count += inserted_count
-            if not nxt:
-                row.state = 'complete'
-                if row.declared_count is not None and row.observed_count < row.declared_count:
-                    row.state, row.gap_kind = 'unresolved', 'count_shortfall'
-            row.evidence = {**(row.evidence or {}), 'response_base': base}
-            if delta:
-                if row.observed_count != row.declared_count or not row.terminal_page:
-                    raise ArchivePageError('delta_commit_mismatch')
-                row.gap_kind = None
-                row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'],
-                    'outcome': 'verified', 'added': inserted_count}, 'count_reconciliation': {
-                    **row.evidence.get('count_reconciliation', {}), 'stable': True, 'basis': 'verified_delta'}}
+            self._settle_page(row, base, nxt, inserted_count, delta)
+
+    @staticmethod
+    def _validate_page_cursor(row, scope, page, request_url, delta):
+        if delta:
+            if (not _can_check_delta(row) or row.evidence != scope['evidence']
+                    or row.declared_count != scope['declared_count'] or row.observed_count != scope['observed_count']
+                    or len(page['value']) != row.declared_count - row.observed_count):
+                raise ArchiveConflict('archive repair scope changed')
+        elif row.state != 'reading' or row.next_url != request_url:
+            raise ArchiveConflict('archive page cursor moved')
+
+    @staticmethod
+    def _settle_page(row, base, nxt, inserted_count, delta):
+        row.observed_count += inserted_count
+        if not nxt:
+            row.state = 'complete'
+            if row.declared_count is not None and row.observed_count < row.declared_count:
+                row.state, row.gap_kind = 'unresolved', 'count_shortfall'
+        row.evidence = {**(row.evidence or {}), 'response_base': base}
+        if delta:
+            if row.observed_count != row.declared_count or not row.terminal_page:
+                raise ArchivePageError('delta_commit_mismatch')
+            row.gap_kind = None
+            row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'],
+                'outcome': 'verified', 'added': inserted_count}, 'count_reconciliation': {
+                **row.evidence.get('count_reconciliation', {}), 'stable': True, 'basis': 'verified_delta'}}
 
     async def gateway_deferral(self, scope):
         """Count one turn this folder's own read was deferred by a gateway 502/504."""
@@ -781,9 +816,6 @@ class ArchiveCapture:
 
     async def reconcile_short_folders(self, graph):
         """Try a fresh alternate listing once per remaining gap. Resume one interrupted read."""
-        import httpx
-        from shared.provider_read import ProviderReadError
-
         after, discovered_children = '', False
         while True:
             async with self.factory() as db:
@@ -797,36 +829,47 @@ class ArchiveCapture:
             if not keys:
                 return discovered_children
             for key in keys:
-                async with self.factory.begin() as db:
-                    await self.lock(db)
-                    row = await db.get(Folder, (self.fence.snapshot_id, self.generation, key), with_for_update=True)
-                    if not _can_check_delta(row):
-                        continue
-                    previous = row.evidence.get('delta_repair', {})
-                    attempts = previous.get('attempts', 0) + 1
-                    if attempts > 2:
-                        row.evidence = {**row.evidence, 'delta_repair': {**previous,
-                            'outcome': 'unconfirmed', 'reason': 'interrupted'}}
-                        continue
-                    row.evidence = {**row.evidence, 'delta_repair': {'attempts': attempts, 'outcome': 'reading',
-                        'original_gap': row.gap_kind, 'observed': row.observed_count}}
-                    scope = {c.name: getattr(row, c.key) for c in Folder.__table__.columns}
-                try:
-                    url, entries = await _read_folder_delta(graph, scope, self.on_progress,
-                        await self._folder_observations(scope))
-                    await self.page(scope, {'value': entries}, url, delta=True)
-                    discovered_children |= scope['phase'] == 'children'
-                except (ArchivePageError, ProviderReadError, httpx.HTTPError, TimeoutError) as exc:
-                    status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
-                    if status in (401, 429) or getattr(exc, 'retry_after', None) is not None:
-                        raise
-                    async with self.factory.begin() as db:
-                        await self.lock(db)
-                        row = await self._scope(db, scope)
-                        row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'],
-                            'outcome': 'unconfirmed', 'status': status,
-                            'reason': str(exc) if isinstance(exc, ArchivePageError) else type(exc).__name__}}
+                scope = await self._reserve_delta_read(key)
+                if scope:
+                    discovered_children |= await self._repair_from_delta(graph, scope)
             after = keys[-1]
+
+    async def _reserve_delta_read(self, key):
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            row = await db.get(Folder, (self.fence.snapshot_id, self.generation, key), with_for_update=True)
+            if not _can_check_delta(row):
+                return None
+            previous = row.evidence.get('delta_repair', {})
+            attempts = previous.get('attempts', 0) + 1
+            if attempts > 2:
+                row.evidence = {**row.evidence, 'delta_repair': {**previous,
+                    'outcome': 'unconfirmed', 'reason': 'interrupted'}}
+                return None
+            row.evidence = {**row.evidence, 'delta_repair': {'attempts': attempts, 'outcome': 'reading',
+                'original_gap': row.gap_kind, 'observed': row.observed_count}}
+            return {c.name: getattr(row, c.key) for c in Folder.__table__.columns}
+
+    async def _repair_from_delta(self, graph, scope):
+        import httpx
+        from shared.provider_read import ProviderReadError
+
+        try:
+            url, entries = await _read_folder_delta(graph, scope, self.on_progress,
+                await self._folder_observations(scope))
+            await self.page(scope, {'value': entries}, url, delta=True)
+            return scope['phase'] == 'children'
+        except (ArchivePageError, ProviderReadError, httpx.HTTPError, TimeoutError) as exc:
+            status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
+            if status in (401, 429) or getattr(exc, 'retry_after', None) is not None:
+                raise
+            async with self.factory.begin() as db:
+                await self.lock(db)
+                row = await self._scope(db, scope)
+                row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'],
+                    'outcome': 'unconfirmed', 'status': status,
+                    'reason': str(exc) if isinstance(exc, ArchivePageError) else type(exc).__name__}}
+            return False
 
     async def manifest_batch(self, *, after='', limit=128, state=None):
         clause = ' AND i.state=:state' if state else ''
