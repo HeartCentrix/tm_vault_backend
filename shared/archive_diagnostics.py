@@ -58,19 +58,37 @@ def folder_gap(row, stage):
     error = evidence.get("error") or {}
     delta = evidence.get("delta_repair") or {}
     path = _path_label(row)
-    info = dict(snapshot_id=str(row.snapshot_id), generation=str(row.capture_generation), stage=stage,
-                scope=row.scope_key, parent_scope=row.parent_scope_key, phase=row.phase,
-                folder_id_hash=_fingerprint(row.folder_id), folder_id_length=len(row.folder_id or ""),
-                path=path[:384], path_truncated=len(path) > 384, state=row.state,
-                gap=_label(row.gap_kind) or "count_reconciliation_pending",
-                mailbox_route_hash=_fingerprint(row.base_url), explicit_route=evidence.get("explicit_route"),
-                response_route_hash=_fingerprint(evidence.get("response_base")),
-                declared=row.declared_count, observed=row.observed_count, terminal=row.terminal_page,
-                pages=row.page_ordinal, restarts=row.restart_count, attempts=row.logical_attempts,
-                missing_reads=evidence.get("missing_reads", 0), http_status=error.get("status"),
-                code=_label(error.get("code")), request_id=_label(error.get("request_id")),
-                delta_status=delta.get("status"), delta_attempts=delta.get("attempts"),
-                delta_outcome=_label(delta.get("outcome")), delta_reason=_label(delta.get("reason")))
+    info = {
+        "snapshot_id": str(row.snapshot_id),
+        "generation": str(row.capture_generation),
+        "stage": stage,
+        "scope": row.scope_key,
+        "parent_scope": row.parent_scope_key,
+        "phase": row.phase,
+        "folder_id_hash": _fingerprint(row.folder_id),
+        "folder_id_length": len(row.folder_id or ""),
+        "path": path[:384],
+        "path_truncated": len(path) > 384,
+        "state": row.state,
+        "gap": _label(row.gap_kind) or "count_reconciliation_pending",
+        "mailbox_route_hash": _fingerprint(row.base_url),
+        "explicit_route": evidence.get("explicit_route"),
+        "response_route_hash": _fingerprint(evidence.get("response_base")),
+        "declared": row.declared_count,
+        "observed": row.observed_count,
+        "terminal": row.terminal_page,
+        "pages": row.page_ordinal,
+        "restarts": row.restart_count,
+        "attempts": row.logical_attempts,
+        "missing_reads": evidence.get("missing_reads", 0),
+        "http_status": error.get("status"),
+        "code": _label(error.get("code")),
+        "request_id": _label(error.get("request_id")),
+        "delta_status": delta.get("status"),
+        "delta_attempts": delta.get("attempts"),
+        "delta_outcome": _label(delta.get("outcome")),
+        "delta_reason": _label(delta.get("reason")),
+    }
     info.update({name: counts.get(name) for name in (
         "original_observed", "original_count", "refreshed_count", "final_count",
         "metadata_status", "metadata_phase", "metadata_code", "metadata_request_id", "stable")})
@@ -90,7 +108,7 @@ def _template(context):
     # Use the compiled template BEFORE parameter expansion, even for bulk writes.
     # Never fall back to driver SQL, exception strings or repr(parameters).
     raw = getattr(getattr(context, "compiled", None), "string", None)
-    if not raw or re.search(r"\$[A-Za-z_0-9]*\$|/\*|--|\\", raw):
+    if not raw or re.search(r"\$\w*\$|/\*|--|\\", raw):
         return "<template unavailable>"
     masked = re.sub(r"""(?:'[^']*'|"[^"]*")""", "?", raw)
     if "'" in masked or '"' in masked:

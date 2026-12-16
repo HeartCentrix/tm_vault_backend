@@ -28,11 +28,12 @@ async def test_archive_sql_running_blocked_then_cancelled(store, monkeypatch, ca
     async with store.factory.begin() as holder:
         blocker = await holder.scalar(text("SELECT pg_backend_pid()"))
         await holder.execute(text("SELECT id FROM snapshots WHERE id=:id FOR UPDATE"), {"id": sid})
-        with pytest.raises(DBAPIError) as failure:
-            async with store.factory.begin() as waiting:
-                await _bounded(waiting, sid, "publish")
-                await waiting.execute(text("SELECT id, 'hidden-literal', CAST(:secret AS text) FROM snapshots "
-                                           "WHERE id=:id FOR UPDATE"), {"id": sid, "secret": "hidden-bind"})
+        statement = text("SELECT id, 'hidden-literal', CAST(:secret AS text) FROM snapshots "
+                         "WHERE id=:id FOR UPDATE")
+        async with store.factory() as waiting:
+            await _bounded(waiting, sid, "publish")
+            with pytest.raises(DBAPIError) as failure:
+                await waiting.execute(statement, {"id": sid, "secret": "hidden-bind"})
     assert failure.value.orig.sqlstate == "57014"
     messages = _events(caplog, "archive_sql")
     assert len(messages) == 2
@@ -72,10 +73,12 @@ async def test_archive_sql_timeout_before_slow_threshold_and_opt_out(store, monk
     for threshold in ("30", "0"):
         caplog.clear()
         monkeypatch.setenv("ARCHIVE_SQL_WARN_S", threshold)
-        with pytest.raises(DBAPIError):
-            async with store.factory.begin() as db:
-                await _bounded(db, store.resource, "copy_gate")
-                await db.execute(text("SELECT pg_sleep(1)"))
+        async with store.factory() as db:
+            await _bounded(db, store.resource, "copy_gate")
+            statement = text("SELECT pg_sleep(1)")
+            with pytest.raises(DBAPIError) as failure:
+                await db.execute(statement)
+            assert failure.value.orig.sqlstate == "57014"
         assert len(_events(caplog, "archive_sql_template")) == int(threshold != "0")
         assert len(_events(caplog, "archive_sql")) == int(threshold != "0")
 
@@ -128,8 +131,9 @@ async def test_archive_gap_logging_precedes_failure_cap_and_records_metadata_ref
     settings = runner.settings()
     settings.ARCHIVE_MAX_FOLDER_FAILURES = 1
     monkeypatch.setattr(runner, "settings", lambda: settings)
+    source = Missing({"a": "short", "b": "short"})
     with pytest.raises(runner.archive.EnumerationFailed, match="failure cap"):
-        await run(store, monkeypatch, Missing({"a": "short", "b": "short"}))
+        await run(store, monkeypatch, source)
     events = [json.loads(m.partition(" ")[2]) for m in _events(caplog, "archive_folder_gap")]
     rows = [r for r in events if r["stage"] == "post_repair"]
     assert len(rows) == 2
@@ -142,8 +146,10 @@ async def test_archive_gap_logging_precedes_failure_cap_and_records_metadata_ref
 
 async def test_archive_gap_diagnostics_failure_does_not_change_capture_state(store, caplog):
     ledger = await capture(store)
+
     def unavailable():
         raise RuntimeError("private error")
+
     ledger.factory = unavailable
     await ledger.log_folder_gaps({"folders_failed": 1})
     assert "archive_folder_diagnostics_incomplete" in caplog.text
