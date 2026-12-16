@@ -360,22 +360,7 @@ SNAPSHOT_ISSUE_SQL = (
 ISSUE_LIST_CAP = 50
 
 
-def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, Any]:
-    """Drilldown fields from SNAPSHOT_ISSUE_SQL, including completed chats with exclusions.
-
-    archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
-    10 folder groups). chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when
-    the run recorded them. chatSourceExclusions counts published metadata without file bytes.
-    attachmentsSkipped counts missing mail attachments by reason for any status.
-    """
-    out: Dict[str, Any] = {}
-    issue = issue if isinstance(issue, dict) else {}
-    excluded = issue.get("source_exclusions")
-    if type(excluded) is int and excluded > 0:
-        out["chatSourceExclusions"] = {"metadataOnlyItems": excluded, "fileBytesCaptured": False}
-    archive = issue.get("archive")
-    if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
-        out["archiveGaps"] = archive
+def _chat_gaps(issue, out):
     lists: Dict[str, list] = {"incomplete": [], "inaccessible": [], "exportFallback": []}
     incomplete_count = 0
     for scope in issue.get("chats") or ():
@@ -399,6 +384,25 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, An
             chat_gaps[key + "Total"] = len(rows)
             chat_gaps[key] = rows[:ISSUE_LIST_CAP]
         out["chatGaps"] = chat_gaps
+
+
+def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, Any]:
+    """Drilldown fields from SNAPSHOT_ISSUE_SQL, including completed chats with exclusions.
+
+    archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
+    10 folder groups). chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when
+    the run recorded them. chatSourceExclusions counts published metadata without file bytes.
+    attachmentsSkipped counts missing mail attachments by reason for any status.
+    """
+    out: Dict[str, Any] = {}
+    issue = issue if isinstance(issue, dict) else {}
+    excluded = issue.get("source_exclusions")
+    if type(excluded) is int and excluded > 0:
+        out["chatSourceExclusions"] = {"metadataOnlyItems": excluded, "fileBytesCaptured": False}
+    archive = issue.get("archive")
+    if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
+        out["archiveGaps"] = archive
+    _chat_gaps(issue, out)
     if isinstance(attachments_skipped, dict):
         skipped = {k: v for k, v in attachments_skipped.items() if isinstance(v, int) and v > 0}
         if skipped:

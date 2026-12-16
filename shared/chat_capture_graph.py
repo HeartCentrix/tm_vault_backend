@@ -33,6 +33,7 @@ _RESOURCE_BUCKETS: WeakValueDictionary[tuple[str, str, str], AsyncTokenBucket] =
 
 from shared.provider_read import ProviderReadError
 
+_GRAPH_HOST = "graph.microsoft.com"
 EXTERNAL_TENANT_FILE = "externalTenantFile"
 UNTRUSTED_TARGET = "untrustedTarget"   # invalid or unsupported storage reference
 EXTERNAL_LINK = "externalLink"         # a web link outside Microsoft storage, metadata only
@@ -203,7 +204,7 @@ def _target(url: str, *, stage: str, redirect_from=None) -> str:
     url, parsed, host = _parse_target(url, stage, redirect_from, reject)
     _validate_authority(parsed, reject)
     if stage == "graph":
-        if host != "graph.microsoft.com":
+        if host != _GRAPH_HOST:
             reject("host_not_allowed")
         if not parsed.path.startswith("/v1.0/"):
             reject("graph_path_not_allowed")
@@ -275,6 +276,18 @@ def _retry_by_content(error: ChatGraphError, drive_item: dict) -> bool:
 
 
 _GRAPH_CONTENT = re.compile(r"/v1\.0/(?:drives/[^/]+/items/[^/]+|shares/u![A-Za-z0-9_-]+/driveItem)/content")
+
+
+def _collection_values(data):
+    values = data.get("value")
+    if "error" in data or not isinstance(values, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in values):
+        raise ChatGraphError("malformed Graph collection page")
+    if "@odata.count" in data:
+        count = data["@odata.count"]
+        if type(count) is not int or count < 0:
+            raise ChatGraphError("malformed Graph page count")
+        # Teams may emit per-page counts; completion follows nextLink exhaustion.
+    return values
 
 
 def _share_path(url):
@@ -451,13 +464,13 @@ class StrictChatGraphSource:
             waited = time.monotonic() - started
             if waited >= 1:
                 logging.getLogger(__name__).info("chat_pace_wait ms=%d service=%s", waited * 1000,
-                    "graph" if urlsplit(url).hostname == "graph.microsoft.com" else "storage")
+                    "graph" if urlsplit(url).hostname == _GRAPH_HOST else "storage")
 
     async def _pace_inner(self, url: str):
         from shared.graph_rate_limiter import graph_rate_limiter
         await graph_rate_limiter.acquire(reason="chat_catalogue_capture")
         parsed = urlsplit(url)
-        route = _chat_route(_path_scope(parsed.path)) if parsed.hostname == "graph.microsoft.com" else None
+        route = _chat_route(_path_scope(parsed.path)) if parsed.hostname == _GRAPH_HOST else None
         if route is None:
             # Shares, sites, drive items and downloads are SharePoint traffic: the global
             # bucket (and scoped admission) pace them, never the Teams chat budget.
@@ -486,9 +499,12 @@ class StrictChatGraphSource:
     async def _pause(self, response: httpx.Response | None, attempt: int):
         delay = parse_retry_after(response.headers.get("Retry-After")) if response is not None else None
         wait = min(120, max(0, retry_wait(response.status_code if response is not None else None, delay, attempt)))
+        endpoint = "-"
+        if response is not None:
+            endpoint = "graph" if response.request.url.host == _GRAPH_HOST else "storage"
         logging.getLogger(__name__).warning("chat_graph_retry status=%s endpoint=%s attempt=%s retry_after=%s wait_s=%s",
                        response.status_code if response is not None else "transport",
-                       ("graph" if response.request.url.host == "graph.microsoft.com" else "storage") if response is not None else "-",
+                       endpoint,
                        attempt, delay, wait)
         await asyncio.sleep(wait)
 
@@ -555,14 +571,7 @@ class StrictChatGraphSource:
                 raise ChatGraphError("Graph capture cursor cycle")
             seen.add(fingerprint)
             data = await self._json(url, params=params)
-            values = data.get("value")
-            if "error" in data or not isinstance(values, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in values):
-                raise ChatGraphError("malformed Graph collection page")
-            if "@odata.count" in data:
-                count = data["@odata.count"]
-                if type(count) is not int or count < 0:
-                    raise ChatGraphError("malformed Graph page count")
-                # Teams may emit per-page counts; completion follows nextLink exhaustion.
+            values = _collection_values(data)
             next_url = data.get("@odata.nextLink")
             if "@odata.nextLink" in data and (not isinstance(next_url, str) or not next_url):
                 raise ChatGraphError("malformed Graph page cursor")
@@ -1098,8 +1107,15 @@ class StrictChatGraphSource:
                         and (rejected is None or _reference_denied(rejected))):
                     raise GraphContentDenied(failure) from None
                 raise
-            yield opened
-        await self._verify_share_version(endpoint, item)
+            # Validate only after a successful read. An interrupted stream or
+            # cancellation must propagate without another network call.
+            finished = False
+            try:
+                yield opened
+                finished = True
+            finally:
+                if finished:
+                    await self._verify_share_version(endpoint, item)
 
     @asynccontextmanager
     async def open_hosted(self, chat_id: str, message_id: str, hcid: str):

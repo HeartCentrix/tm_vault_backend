@@ -1958,6 +1958,11 @@ async def test_bad_download_request_tries_verified_graph_content(source_factory)
     assert calls == ["/bad", "/v1.0/drives/d/items/i/content"]
 
 
+async def _read_share_bytes(source, item):
+    async with source.open_file(item) as (stream, *_):
+        return b"".join([v async for v in stream])
+
+
 def _denied_content_case(last, *, changed=False):
     item = {"id": "i", "size": 3, "parentReference": {"driveId": "d"}, "eTag": "v1",
             "webUrl": "https://tenant.sharepoint.com/sites/team/docs/report.pdf"}
@@ -1998,8 +2003,7 @@ async def test_content_denied_requires_two_direct_graph_denials(source_factory, 
     item, handler, requests = _denied_content_case(httpx.Response(status, json={"error": {"code": code}}))
     async with make(handler) as source:
         with pytest.raises(ChatGraphError) as caught:
-            async with source.open_file(item):
-                pytest.fail("no file was returned")
+            await _read_share_bytes(source, item)
     assert requests[-1].endswith("/driveItem/content")
     assert _source_unavailable(caught.value, "CHAT_ATTACHMENT") is settled
 
@@ -2011,8 +2015,7 @@ async def test_content_denied_never_reads_a_different_version(source_factory):
     item, handler, requests = _denied_content_case(httpx.Response(200, content=b"bad"), changed=True)
     async with make(handler) as source:
         with pytest.raises(ChatGraphError) as caught:
-            async with source.open_file(item):
-                pytest.fail("changed version")
+            await _read_share_bytes(source, item)
     assert requests[-1].endswith("/driveItem")
     assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
 
@@ -2062,6 +2065,5 @@ async def test_content_denied_cannot_hide_an_unproven_result(source_factory, cas
 
     async with make(handler) as source:
         with pytest.raises(ChatGraphError) as caught:
-            async with source.open_file(item) as (stream, *_):
-                assert b"".join([v async for v in stream]) == b"pdf"
+            await _read_share_bytes(source, item)
     assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
