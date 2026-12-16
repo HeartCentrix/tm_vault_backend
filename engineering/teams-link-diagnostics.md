@@ -2,29 +2,60 @@
 
 [December 15 report, section 4](backup-recovery-1216.md) · [Teams partial results](teams-partial-reasons.md)
 
-Search backup worker warnings for `chat_capture_failure` with `code=untrustedTarget`.
-TM Vault rejected the target locally. A Graph request may have supplied the reference
-or returned a redirect, but the worker did not request the rejected destination.
-One attachment can generate a warning on each observation pass.
+Search worker warnings for `chat_capture_failure`, including `rejection_rule` and the final
+provider status. A link can fail a local destination check while still identifying
+a file in Graph. A local rejection on its own says nothing about Microsoft's access
+decision. A single attachment can appear on multiple observation passes.
 
 ## What changed
 
 ```mermaid
-flowchart LR
-  subgraph Previous["Previous behavior"]
-    A["Invalid reference"] --> B["Generic untrustedTarget"]
-    C["Unparseable URL in message"] --> D["Message capture could fail before validation"]
+flowchart TD
+  subgraph Previous["Before Graph recovery"]
+    A["Rejected reference or file destination"] --> B["Stop that file and report a gap"]
   end
-  subgraph Current["Implemented behavior"]
-    E["Teams message"] --> F["Store sanitized link in message metadata"]
-    E --> G["Check original attachment URL"]
-    G -->|Approved| H["Resolve via Graph and validate each download or redirect"]
-    G -->|Ordinary external card| I["Keep metadata and count external references"]
-    G -->|Rejected| J["Log rejection details and record unresolved attachment"]
-    H -->|Rejected destination| J
-    J --> K["Preserve readable message and report the gap"]
+  subgraph Current["Implemented recovery"]
+    M["Teams message"] --> L["Keep sanitized reference when possible"]
+    L --> Q{"Usable web reference?"}
+    Q -->|Yes| G["Encode the reference for Graph shares"]
+    G -->|Supported path after share failure| P["Graph site and library path"]
+    Q -->|No| ID{"Previously captured ID for this exact attachment?"}
+    G -->|Unresolved share| ID
+    P -->|Unresolved path| ID
+    ID -->|Yes| R["Read current drive item by ID"]
+    G -->|File| F["Verify drive and item identity"]
+    P -->|File| F
+    R -->|File| F
+    F --> D["Open approved storage stream"]
+    D -->|Missing, rejected or expired URL| C["One alternate Graph content route by ID"]
+    D -->|Opened| V["Check bytes and version, persist and reconcile"]
+    C -->|Validated stream| V
+    C -->|Unavailable| E{"Final evidence"}
+    ID -->|No| E
+    R -->|Unavailable| E
+    E -->|Confirmed unavailable or external web card| U["Keep metadata and unavailable marker"]
+    E -->|Unresolved required file| H["Preserve message, report gap and retry later"]
   end
 ```
+
+A nonstandard HTTP or HTTPS reference is data for the [Graph sharing API](https://learn.microsoft.com/en-us/graph/api/shares-get?view=graph-rest-1.0).
+The worker removes user information and recognized authentication parameters from
+nonstandard references. It never opens an arbitrary reference directly. An invalid
+port, missing host or unparseable reference can still use an earlier drive and item
+ID. That lookup requires the same tenant, chat, parent message and attachment.
+
+For a missing or rejected download destination, or a storage response of 401, 403,
+404 or 410, the worker can request [drive item content](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0)
+before handing any bytes to the consumer. Malware refusals remain terminal. The
+authenticated request can take a 302 to an approved storage URL. It drops the
+Graph authorization header before following that redirect. Redirect limits,
+throttling, size checks, version checks and verified range resume still apply.
+
+An ordinary external web card requires a Graph response of 400 `invalidRequest`,
+403 `accessDenied` or 404 before metadata-only settlement. This exception does
+not apply to a denied Microsoft storage file. Local failure without a usable
+reference or known ID remains unresolved. Unknown permissions, temporary provider
+failures and unfinished writes cannot certify complete file capture.
 
 ## Reading one warning
 
@@ -40,12 +71,12 @@ phase=CHAT_ATTACHMENT status=None code=untrustedTarget target_stage=reference re
 | `rejection_rule` | The first failed check. Use the table below to distinguish a formatting problem from an unsupported destination. |
 | `rejected_hostname` | Only the lowercase DNS name, such as `org.sharepoint.com`. The value is absent or `None` if the check failed before a valid name could be extracted. No port, user information, path or query is included. |
 | `attachment_id` | The file attachment ID when it fits the safe identifier format. Other IDs are represented by a `sha256:` digest. |
-| `url_fingerprint` | SHA-256 of the exact supplied string before removing a document anchor or resolving a relative redirect. A changed signature changes this value. A missing URL has no fingerprint. |
+| `url_fingerprint` | SHA-256 of the validation input before removing a document anchor or resolving a relative redirect. A changed signature changes this value. A missing URL has no fingerprint. |
 
 | Rule | Check |
 | --- | --- |
 | `missing_url`, `missing_host`, `malformed_url` | Empty or non-string reference, no host or parser failure. |
-| `leading_space`, `control_character`, `backslash` | Leading space, ASCII control characters including DEL, or a backslash. Check before the URL parser can normalize the input. |
+| `leading_space`, `control_character`, `backslash` | References trim leading spaces. Direct targets reject them. Control characters and backslashes are rejected before URL parsing. |
 | `invalid_hostname` | Empty, overlong or malformed DNS label, or host over 253 characters. |
 | `https_required`, `embedded_credentials` | Require HTTPS and reject user information in the authority. |
 | `invalid_port`, `port_not_allowed` | An empty, malformed or out-of-range port, or an explicit port other than 443. |
@@ -92,3 +123,19 @@ synthetic metadata records created with `a9d89983`. These included rotating sign
 embedded user information and anchor variants. The same exercise compares payload and
 version hashes. The scoped checks do not establish which hosts were present in older
 customer warnings.
+
+## Graph recovery checks
+
+On the scoped dev tenant, the standard share resolved. Changing its port produced
+a real Graph 403. The library path recovered the same file. With an injected
+blocked storage URL, the worker followed Graph's content redirect and wrote
+379,768 bytes. SeaweedFS readback and the SHA-256 digest matched an independent
+Graph download. An injected malformed port recovered through the same message's
+saved ID. A repeat wrote zero additional bytes.
+
+A separate external web reference received a Graph 403. The exact snapshot
+contained the sanitized reference and the unavailable marker, with no file
+object. The worker contacted only Graph for that reference. These checks used
+a synthetic message, real dev file reads and disposable PostgreSQL and SeaweedFS.
+No customer backups were modified or verified. The extra cost depends on how
+many links require a Graph lookup or an alternate download.

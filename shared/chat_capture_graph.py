@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
@@ -184,12 +185,65 @@ def _target(url: str, *, stage: str, redirect_from=None) -> str:
     return url
 
 
+def _external_reference_refused(error: ChatGraphError) -> bool:
+    """Only definitive responses for a plain external web reference qualify."""
+    code = getattr(error, "code", None)
+    return (error.status_code == 404 or (error.status_code == 400 and code == "invalidRequest")
+            or (error.status_code == 403 and code == "accessDenied"))
+
+
+def _fallback_reference(url: str, error: ChatGraphError) -> str | None:
+    rule = getattr(error, "target_diagnostics", {}).get("rejection_rule")
+    usable = {"port_not_allowed", "host_not_allowed", "https_required", "embedded_credentials"}
+    if error.code != EXTERNAL_LINK and rule not in usable:
+        return None
+    # A scheme check can fail before credential and port checks. Remove userinfo
+    # and sensitive parameters before encoding a nonstandard link for Graph.
+    cleaned = _without_url_credentials(url, from_source=True)
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or parsed.netloc.endswith(":"):
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    return cleaned.partition("#")[0]
+
+
+def _graph_reference(url: str) -> tuple[str, ChatGraphError | None]:
+    """A web reference can be data for /shares without being a trusted network destination."""
+    if isinstance(url, str):
+        url = url.lstrip(" ")
+    try:
+        return _target(url, stage="reference"), None
+    except ChatGraphError as exc:
+        candidate = _fallback_reference(url, exc)
+        if not candidate:
+            raise
+        return candidate, exc
+
+
+def _retry_by_content(error: ChatGraphError, drive_item: dict) -> bool:
+    if not drive_item.get("id") or not drive_item.get("parentReference"):
+        return False
+    code = getattr(error, "code", None)
+    return code == UNTRUSTED_TARGET or (code != MALWARE_DETECTED and error.status_code in (401, 403, 404, 410))
+
+
 def _content_target(url: str, *, graph: bool, response=None, redirects: int = 0) -> str:
     if response is None:
         return _target(url, stage="graph" if graph else "download")
     location = response.headers.get("Location")
-    if graph or not location or redirects >= 5:
+    if not location or redirects >= 5:
         raise ChatGraphError("capture content redirect refused")
+    if graph:
+        # Derive redirect authority from the validated endpoint. Hosted content
+        # cannot grant a redirect, even to an otherwise approved storage host.
+        if response.status_code != 302 or not re.fullmatch(r"/v1.0/drives/[^/]+/items/[^/]+/content", urlsplit(url).path):
+            raise ChatGraphError("capture content redirect refused")
+        return _target(location, stage="redirect")
     return _target(location, stage="redirect", redirect_from=url)
 
 
@@ -655,24 +709,36 @@ class StrictChatGraphSource:
         return drive, item_id
 
     async def resolve_file(self, source_url: str) -> dict:
-        source_url = _target(source_url, stage="reference")
+        source_url, rejection = _graph_reference(source_url)
         share = "u!" + base64.urlsafe_b64encode(source_url.encode()).decode().rstrip("=")
         try:
             item = await self._json(f"{self._client.GRAPH_URL}/shares/{share}/driveItem")
         except ChatGraphError as exc:
-            # 400 invalidRequest: Graph could not decode the share (TM 2026-12); the path lookup may still find it.
-            if exc.status_code not in (400, 403, 404):
-                raise
-            parsed = urlsplit(source_url)
-            if exc.status_code == 404 and not self._library_segments(parsed.path):
-                raise
-            if await self._foreign_host(parsed.hostname):
-                external = ChatGraphError("Graph file is held by another tenant", status_code=403)
-                external.code = EXTERNAL_TENANT_FILE
-                raise external from None
-            item = await self._resolve_by_path(source_url, exc)
+            if rejection is not None:
+                exc.target_diagnostics = getattr(rejection, "target_diagnostics", None)
+            item = await self._recover_share(source_url, exc, rejection)
         self._file_identity(item)
         return item
+
+    async def _recover_share(self, source_url, error, rejection):
+        if error.status_code not in (400, 403, 404):
+            raise error
+        parsed = urlsplit(source_url)
+        if rejection is not None:
+            # Only classify an ordinary web card after Graph cannot resolve a file.
+            if rejection.code == EXTERNAL_LINK and _external_reference_refused(error):
+                rejection.status_code = error.status_code
+                rejection.inner_code = getattr(error, "code", None)
+                raise rejection from None
+            if parsed.hostname not in _STORAGE_HOSTS and not parsed.hostname.endswith(_STORAGE_SUFFIXES):
+                raise error
+        if error.status_code == 404 and not self._library_segments(parsed.path):
+            raise error
+        if await self._foreign_host(parsed.hostname):
+            external = ChatGraphError("Graph file is held by another tenant", status_code=403)
+            external.code = EXTERNAL_TENANT_FILE
+            raise external from None
+        return await self._resolve_by_path(source_url, error)
 
     async def _foreign_host(self, host) -> bool:
         """Graph answers /sites/{host} with 400 invalidRequest for any host outside the app's
@@ -771,6 +837,8 @@ class StrictChatGraphSource:
                     await self._context()
                     if response.status_code in (301, 302, 303, 307, 308):
                         url = _content_target(url, graph=graph, response=response, redirects=redirects)
+                        # Graph credentials must never accompany a storage request or resume.
+                        graph, headers = False, {"Accept-Encoding": "identity"}
                         redirects += 1
                         continue
                     expired = False
@@ -865,14 +933,33 @@ class StrictChatGraphSource:
 
     @asynccontextmanager
     async def open_file(self, drive_item: dict):
-        url = drive_item.get("@microsoft.graph.downloadUrl")
-        if not isinstance(url, str) or not url:
-            raise ChatGraphError("Graph file download target unavailable")
         size = drive_item.get("size")
         if size is not None and (type(size) is not int or size < 0):
             raise ChatGraphError("invalid Graph file content length")
-        async with self._stream(url, graph=False, expected_size=size) as opened:
+        async with AsyncExitStack() as stack:
+            opened = await self._open_file_stream(stack, drive_item, size)
+            # Never retry a downstream failure or append fresh bytes to a partial stream.
             yield opened
+
+    async def _open_file_stream(self, stack, drive_item, size):
+        rejected = None
+        url = drive_item.get("@microsoft.graph.downloadUrl")
+        if isinstance(url, str) and url:
+            try:
+                return await stack.enter_async_context(self._stream(url, graph=False, expected_size=size))
+            except ChatGraphError as exc:
+                if not _retry_by_content(exc, drive_item):
+                    raise
+                rejected = getattr(exc, "target_diagnostics", None)
+        drive_id, item_id = self._file_identity(drive_item)
+        path = f"/drives/{_component(drive_id)}/items/{_component(item_id)}/content"
+        try:
+            return await stack.enter_async_context(self._stream(
+                self._client.GRAPH_URL + path, graph=True, expected_size=size))
+        except ChatGraphError as failure:
+            if rejected and not getattr(failure, "target_diagnostics", None):
+                failure.target_diagnostics = rejected
+            raise
 
     @asynccontextmanager
     async def open_hosted(self, chat_id: str, message_id: str, hcid: str):

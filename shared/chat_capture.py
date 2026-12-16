@@ -32,7 +32,7 @@ from shared.chat_catalogue_identity import (
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
 from shared.chat_capture_graph import (
-    EXTERNAL_LINK, EXTERNAL_TENANT_FILE, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged,
+    EXTERNAL_LINK, EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged,
     ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source,
 )
 from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
@@ -481,17 +481,23 @@ async def _known_file(factory, scope, graph_id, parent_id):
 
 
 async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload):
-    """A link Graph cannot resolve (400, 403 or 404): a renamed or moved file keeps its
-    driveItem id, so the id an earlier capture stored still opens it (dev tenant 2026-12-07). By id,
-    404 means deleted (recorded unavailable) and 403 a drive we cannot read (stays unresolved)."""
+    """Resolve the current reference first. A rejected or stale link can still have
+    a verified drive/item ID for this exact tenant, chat, message and attachment."""
     try:
         return await source_client.resolve_file(payload.get("contentUrl"))
     except ChatGraphError as exc:
-        if (getattr(exc, "status_code", None) not in (400, 403, 404)
-                or getattr(exc, "code", None) == EXTERNAL_TENANT_FILE
-                or (known := await _known_file(factory, scope, graph_id, parent_id)) is None):
+        code = getattr(exc, "code", None)
+        if code == EXTERNAL_TENANT_FILE or (code != UNTRUSTED_TARGET and exc.status_code not in (400, 403, 404)):
             raise
-    return await source_client.refresh_file(*known)
+        known = await _known_file(factory, scope, graph_id, parent_id)
+        if known is None:
+            raise
+        try:
+            return await source_client.refresh_file(*known)
+        except ChatGraphError as failure:
+            if getattr(exc, "target_diagnostics", None) and not getattr(failure, "target_diagnostics", None):
+                failure.target_diagnostics = exc.target_diagnostics
+            raise
 
 
 async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
