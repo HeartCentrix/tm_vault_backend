@@ -129,50 +129,54 @@ The final browser replay of the user handler finished both five-workload full re
 
 ## Automatic repair of skipped user mail attachments
 
-An earlier backup could store the message and mark its attachments as skipped. If the mailbox did not change, the incremental worker could reuse the previous snapshot without checking those attachments. This happened in the upgrade test from `5ae626e` to `34dc97c8`.
+A message can remain unchanged while its attachments become readable again. The backup may have saved the message without receiving an attachment ID. A delta query can then return no changes, even though a direct request for the attachments now works.
 
-Upgrade all backup workers, then let the next ordinary user mail incremental run. Keep the existing database, storage and cursors. No schema migration, new full backup or reset is required. The repair creates a new recovery point. Older snapshots stay unchanged.
+Upgrade the backup workers and let the next ordinary user mail incremental run. Keep the existing database, storage and cursors. Each new incremental checks the outstanding messages once. Earlier recovery points stay unchanged. No schema migration, cursor reset or new full backup is required.
 
 ```mermaid
 flowchart TD
-    A[Prior snapshot has a recorded attachment skip] --> B[Previous behavior]
-    B --> C[Folder fingerprint unchanged]
-    C --> D[Reuse snapshot with missing bytes]
-    A --> E[Updated worker selects the same source as mail carry]
-    E --> F[Resolve affected folders before comparing fingerprints]
-    F --> G[Keep other folders on normal delta processing]
-    F --> H[Read affected folders from the beginning]
-    H --> I{Result}
-    I -->|Available| J[Persist message and attachment bytes]
-    I -->|Same revision still unavailable| K[Keep skip warning and end this retry]
-    I -->|Interrupted before folder checkpoint| L[Resume from durable progress]
-    L --> M[Unfinished folders in a partial point stay eligible]
-    J --> N[Resume ordinary incremental behavior]
-    K --> N
+    A[Prior recovery point has a skipped attachment] --> B[Earlier behavior at 4f93cd5f]
+    B --> C[Read the entire affected folder once]
+    C -->|Still unavailable| D[Stop retrying this revision]
+    D --> E[Later incrementals can reuse the gap]
+    A --> F[Current worker selects outstanding message IDs]
+    F --> G[Run ordinary folder delta checks]
+    G --> H{Parent still needs repair?}
+    H -->|Deleted or superseded| I[Honor the delta]
+    H -->|Unchanged| J[Copy only the affected parent before carry]
+    J --> K[Read its attachments through the normal Graph path]
+    K -->|Available| L[Persist attachment bytes and catalog entries]
+    K -->|Still skipped| M[Log warning and save next run's pending ID]
+    L --> N[Close this attempt]
+    M --> N
+    M -. Only on a later incremental .-> F
 ```
 
-- `shared/mail_snapshot_reuse.py` checks historical skip counts before reading legacy message markers in the effective snapshot. It considers only live folders for this resource. Upgraded snapshots carry the pending folders directly.
-- `workers/backup-worker/main.py` records the selection once under the snapshot lease. Affected folders bypass the usual fingerprint shortcut without clearing shared cursors. Look for `[USER_MAIL] attachment_recheck` with a snapshot ID and folder count.
-- `shared/mail_turn_resume.py` saves pending folders together with new skip receipts. An unchanged message that fails again keeps its `attachments_skipped` reason and the snapshot's `mail_attachments_skipped` count. A changed reason alone cannot schedule another automatic read. A new message or revision can qualify again.
+- `shared/mail_snapshot_reuse.py` selects the same inventory as mail carry. For old backups it checks the effective inventory for recorded skips, including skips previously considered finished by `4f93cd5f`. New workers use a list of pending message IDs and their folders.
+- `workers/backup-worker/main.py` keeps the saved folder cursors and assigns the retry to the responsible shard. For an unchanged message with no saved attachment rows, the worker reads that message's attachment list. This is necessary when the original listing provided no file ID. It uses the existing download, inline MIME, storage and integrity checks.
+- `shared/mail_turn_resume.py` records each new skip in the same transaction as the message marker. Only a future incremental can consume that new entry. Redelivery after a saved skip or child receipt leaves that message alone. A crash before the durable result can replay an unfinished request. Graph pagination and throttling rules still apply.
 
-A successful job alone does not prove all files were recovered. Check the attachment inventory and `[MAIL-ATT-SKIP]` warnings. If the source stays unavailable through the recheck, a later recovery requires a fresh read, for example after a message change. This repair covers recorded skips on user mail. It cannot infer unrecorded losses or reconstruct content Microsoft no longer returns. Reading a large affected folder adds Graph work proportional to that folder.
+Look for `[USER_MAIL] attachment_recheck` with a snapshot ID and message count, and `[MAIL-ATT-SKIP]` for unavailable files. A job can finish with an outstanding skip. The persistent list does not mean the job is stuck. A permanently unavailable message incurs one logical check per incremental while still in scope. The worker follows the existing separate repair path for individual attachment rows already marked unresolved.
 
-### Upgrade checks on 16 December 2026
+### Upgrade checks on 16 December 2026 UTC
 
-The harness read a live dev mailbox with 22 folders, 145 messages and 44 attachments. It injected one failure into a full backup, then ran two ordinary incrementals against the same PostgreSQL database and SeaweedFS objects. The recovery checks used independent Graph enumeration, restore reads and SHA-256 comparisons. These tests did not modify the mailbox.
+The original failure reproduced on `5ae626e` followed by `4f93cd5f`. After an empty attachment listing on both the full and the first incremental, the test removed the simulated failure. Graph returned the missing 4,630 bytes. Two ordinary incrementals and a forced folder delta check still held 43 of 44 attachments. A fresh full recovered all 44.
 
-| Full build | Injected failure | Full files | First incremental | Next unchanged incremental |
-| --- | --- | ---: | ---: | ---: |
-| `5ae626e` | Empty listing | 43/44 | 44/44 in 1.94 s | 44/44 in 0.32 s |
-| `5ae626e` | Listing returned 404 | 43/44 | 44/44 in 2.27 s | 44/44 in 0.38 s |
-| `5ae626e` | Missing inline content IDs | 42/44 | 44/44 in 1.95 s | 44/44 in 0.31 s |
-| `5ae626e` | Empty listing on both full and recheck | 43/44 | 43/44 in 2.09 s | 43/44 in 0.34 s |
-| Updated | Empty listing | 43/44 | 44/44 in 2.19 s | 44/44 in 0.36 s |
+Each new upgrade test used a full backup from `5ae626e`, isolated PostgreSQL and SeaweedFS storage and a live dev mailbox with 22 folders, 145 messages and 44 attachments. The harness simulated a missing attachment list on the full backup and on one or three incrementals. Before the recovery run it removed the fault and independently downloaded the 4,630 bytes from Graph. The original message's Graph change key was unchanged.
 
-In all five tests the first incremental selected one folder and the second scheduled zero rechecks and wrote zero items. Both read back 145 distinct messages. In the persistent control, the worker received a second simulated empty response. It emitted one warning on recheck. Independent Graph reads still found the missing file, confirming that the test detected the gap. Timings cover worker execution on this sample and exclude the independent validation.
+| Simulated misses after upgrade | Listing requests per incremental, in order | Files per incremental, in order | Recovery run |
+| --- | --- | --- | ---: |
+| One | 1, 1, 0, 0 | 43, 44, 44, 44 | 0.77 s |
+| Three | 1, 1, 1, 1, 0, 0 | 43, 43, 43, 44, 44, 44 | 0.77 s |
 
-For the database regression suite run `python -m pytest -q tests/integration/test_mail_attachment_recheck_postgres.py` against an isolated test database using `TMVAULT_TEST_DATABASE_URL`. It covers old copies, overlay deletion, prior reuse, restart, partial checkpoint progress, resource isolation, rollback and concurrent folder receipts.
+The one-miss run stored message bodies in PostgreSQL. In the three-miss run the reader recovered all 145 bodies from SeaweedFS on every incremental. Only the affected message received a listing request. The repair wrote its parent and one attachment row. The next two incrementals wrote no items. Checks compared all restored message IDs, attachment IDs and attachment SHA-256 hashes against independent Graph reads. The timings cover the worker runs on this sample, excluding the independent comparison.
 
-A separate local PostgreSQL planning check used 150,000 synthetic messages in 64 folders, with 150 skips in eight folders. Two legacy lookups took 255 and 225 ms. Two pending-folder lookups took 0.61 and 0.48 ms. Empty plans took 0.47 and 0.46 ms. These figures exclude Graph and storage work.
+The same upgrade also recovered a skipped 404 listing from 43 to 44 files, and an inline-content-ID gap from 42 to 44. A fresh full on the new worker with all 145 message bodies in SeaweedFS recorded a simulated empty listing and recovered the file on the first incremental. The next unchanged incremental wrote zero items in each case.
 
-To roll back, revert the worker change as a unit. Earlier workers ignore the extra snapshot fields and may again reuse recorded skips without automatic repair. Keep the recovery points.
+### Database checks
+
+Run `python -m pytest -q tests/integration/test_mail_attachment_recheck_postgres.py` with `TMVAULT_TEST_DATABASE_URL` set to a disposable PostgreSQL database. Coverage includes legacy markers and one-shot retry histories, copies, overlay removals, partial progress, redelivery, lease and resource isolation, concurrent skip receipts, rollback, escaped NUL in message bodies and preservation of blob pointers.
+
+In a separate PostgreSQL test with 150,000 synthetic messages, 74,850 attachment rows and 150 skips across eight of 64 folders, staging 150 retries initially took 4.43–5.00 seconds. Binding the source snapshot ID directly removed repeated scans of its attachments. With the final JSON handling and ownership checks, staging took 65–67 ms. Planning took 157–233 ms for legacy history and under 1 ms for recorded pending IDs. These measurements exclude Graph and storage.
+
+To roll back, revert the worker change as a unit. Older workers can stop retrying an unavailable file, so retain recovery points and check affected messages before relying on those workers for repair.

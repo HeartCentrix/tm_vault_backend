@@ -9100,9 +9100,10 @@ class BackupWorker:
                     mail_existing_tokens: Dict[str, str] = {
                         **_legacy_tokens, **_new_table_tokens,
                     }
+                    _mail_recheck = {}
                     mail_existing_tokens = await self._record_mail_bootstrap_origin(
                         snapshot, mail_existing_tokens, folder_tree.keys(),
-                        cursor_read_ok=_mail_cursor_read.get("ok") is True,
+                        cursor_read_ok=_mail_cursor_read.get("ok") is True, recheck=_mail_recheck,
                     )
                     mail_new_tokens: Dict[str, str] = {}
                     # Folders whose drain finished cleanly AND whose pages
@@ -9277,6 +9278,10 @@ class BackupWorker:
                         if self._should_partition_mail(
                             _drain_fids, folder_tree_full,
                         ):
+                            # Assign unchanged retry folders to exactly one shard. They
+                            # still pass through the normal delta fingerprint gate there.
+                            _drain_fids.extend(sorted(set(_mail_recheck.get("messages", {}).values())
+                                                      .difference(_drain_fids)))
                             await self._fanout_mail_partitions(
                                 snapshot=snapshot,
                                 resource=resource,
@@ -10152,6 +10157,20 @@ class BackupWorker:
                         folder_tree=folder_tree,
                         drained_ok_fids=_mail_folders_drained_ok,
                     )
+                    # Stage only the affected parents before carry can reuse the old
+                    # inventory. Fresh folder reads and new delta rows own their work.
+                    _retry_mail = []
+                    if _mail_recheck.get("messages"):
+                        from shared.mail_snapshot_reuse import stage_attachment_rechecks
+                        _eligible = set(mail_existing_tokens) - _mail_folders_token_evicted
+                        if _running_as_mail_shard:
+                            _eligible.intersection_update(_shard_folder_ids)
+                        async with async_session_factory() as _retry_db:
+                            _retry_mail = await stage_attachment_rechecks(
+                                _retry_db, snapshot, _mail_recheck, _eligible, mail_tombstoned_ids)
+                            await _retry_db.commit()
+                        print(f"[{self.worker_id}] [USER_MAIL] attachment_recheck snapshot={snapshot.id} "
+                              f"messages={len(_retry_mail)}")
                     _mail_carry_failed = False
                     if _running_as_mail_shard:
                         # Partition shards see only THEIR folders' tombstones
@@ -10208,7 +10227,7 @@ class BackupWorker:
                         # missing or evicted, no delete, no message, no row):
                         # point at the prior snapshot instead of copying it.
                         _mail_unchanged = (
-                            not _cf_excluded and not mail_tombstoned_ids and not out
+                            not _cf_excluded and not mail_tombstoned_ids and not out and not _retry_mail
                             and not _mail_persisted_total and not _mail_folders_missing
                             and not _mail_folders_token_evicted
                         )
@@ -10462,6 +10481,17 @@ class BackupWorker:
                             f"{_mail_persisted_bytes} bytes committed"
                         )
                         _cands = _mail_attachment_candidates(out) + _mail_recoverable_cands
+                        if _retry_mail:
+                            from shared.azure_storage import with_item_resource
+                            for _parent in _retry_mail:
+                                if _mail_raw.raw_in_blob(_parent):
+                                    await with_item_resource(_parent, factory=async_session_factory)
+                                _raw = await _mail_raw.load_mail_raw(_parent, _mail_raw.email_blob_reader(
+                                    lambda row=_parent: azure_storage_manager.get_shard_for_item(row), tenant.id))
+                                if _raw.get("id") != _parent.external_id or not _mail_needs_attachments(_raw):
+                                    raise EnumerationFailed("skipped mail attachment parent is inconsistent")
+                                _cands.append(("EMAIL", _parent.name, _parent.external_id,
+                                               {"raw": _raw}, _parent.folder_path))
                         if _mail_resumed_paths:
                             try:
                                 async with async_session_factory() as _ps:
@@ -19904,7 +19934,7 @@ class BackupWorker:
         return "COMPLETED"
 
     async def _record_mail_bootstrap_origin(
-        self, snapshot, existing_tokens, folder_ids, *, cursor_read_ok=False,
+        self, snapshot, existing_tokens, folder_ids, *, cursor_read_ok=False, recheck=None,
     ):
         """Retain the baseline; a bootstrap resumes only this snapshot's cursors."""
         if snapshot is None:
@@ -19916,7 +19946,7 @@ class BackupWorker:
             if not await verify_copy_resume(session):
                 raise ChatCatalogueWorkLeaseMoved("copy ownership moved before mail baseline")
             from shared.mail_snapshot_reuse import attachment_recheck_plan
-            plan = {}
+            plan = {"messages": {}}
             if existing_tokens and 'mail_bootstrap_origin' not in (snapshot.extra_data or {}):
                 plan = await attachment_recheck_plan(session, snapshot, origin['folder_ids'])
             await session.execute(text("""
@@ -19942,13 +19972,8 @@ class BackupWorker:
             # Global cursors may belong to a different job that finished after
             # fanout; untouched folders must still bootstrap into this snapshot.
             return dict(extra.get("copy_mail_checkpoint_tokens") or {})
-        recheck = (extra.get("mail_attachment_recheck") or {}).get("folders")
-        if recheck:
-            print(f"[{self.worker_id}] [USER_MAIL] attachment_recheck snapshot={snapshot.id} "
-                  f"folders={len(recheck)}")
-            # Never erase shared cursors. A redelivery keeps its own durable page receipts.
-            retry = set(recheck)
-            return {fid: token for fid, token in existing_tokens.items() if fid not in retry}
+        if recheck is not None:
+            recheck.update(extra.get("mail_attachment_recheck") or {})
         return existing_tokens
 
     async def _record_shard_carry_inputs(
