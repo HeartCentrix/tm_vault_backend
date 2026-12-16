@@ -46,49 +46,97 @@ MAIL_PRIOR_SNAPSHOT_SQL = newest_first(
 
 
 async def attachment_recheck_plan(session, snapshot, folder_ids):
-    """Choose folders before fingerprint skipping. Reuse the same inventory as mail carry."""
+    """Target only missing attachments in the inventory selected for this mail carry."""
     args = {"rid": str(snapshot.resource_id), "tsid": str(snapshot.id),
             "jid": str(snapshot.job_id) if snapshot.job_id else None}
     prior = (await session.execute(text(
         "SELECT p.id, p.status::text AS status, p.extra_data->'mail_attachment_recheck' AS plan "
         f"FROM snapshots p WHERE p.id = {MAIL_PRIOR_SNAPSHOT_SQL}"), args)).first()
     if prior is None:
-        return {}
-    if prior.plan is not None:
-        # New workers queue only fresh skip receipts. No inventory scan on normal runs.
-        affected = set(prior.plan.get("due") or {})
-        if prior.status == "PARTIAL" and prior.plan.get("folders"):
-            # A failed walk can carry the old skip into the partial point. Only
-            # durable folder receipts prove that its fresh read actually ran.
-            completed = await session.scalars(text("""
-                SELECT f.id FROM snapshots s,
-                    unnest(CAST(:folders AS text[])) AS f(id)
-                WHERE s.id = :sid AND (
-                    s.extra_data->'copy_mail_checkpoint_tokens'->>f.id IS NOT NULL
-                    OR (s.extra_data->'mail_drained_folders'->f.id->>'fresh' = 'true'
-                        AND s.extra_data->'mail_drained_folders'->f.id->>'token' IS NOT NULL))
-            """), {"sid": prior.id, "folders": prior.plan["folders"]})
-            affected.update(set(prior.plan["folders"]).difference(completed))
+        return {"messages": {}}
+    if "messages" in (prior.plan or {}):
+        # The immutable input and the next run's receipts are separate. A failed read
+        # can never extend this job's work list. A partial may have stopped mid-batch.
+        pending = dict(prior.plan.get("due") or {})
+        if prior.status == "PARTIAL":
+            pending = {**prior.plan["messages"], **pending}
     else:
-        # Old carries copied the message marker without the snapshot counter. A reuse
-        # pointer has no rows of its own. A successful upgraded reuse has
-        # already checked the same immutable inventory.
+        # Legacy copies can inherit a skip without a counter. Also revisit the first
+        # one-shot implementation, even when a later reuse pointer declared no work.
         history = await session.scalar(text(
             "SELECT EXISTS (SELECT 1 FROM snapshots h WHERE h.resource_id = :rid "
             "AND h.status IN ('COMPLETED','PARTIAL') AND h.extra_data->'mail_attachments_skipped' IS NOT NULL) "
             "AND NOT EXISTS (SELECT 1 FROM snapshots r WHERE r.resource_id = :rid AND r.status='COMPLETED' "
-            "AND r.reuse_of_snapshot_id=:sid AND r.extra_data->'mail_attachment_recheck' IS NOT NULL)"),
+            "AND r.reuse_of_snapshot_id=:sid AND r.extra_data->'mail_attachment_recheck'->'messages' IS NOT NULL)"),
             {"rid": args["rid"], "sid": prior.id})
         if not history:
-            return {}
+            return {"messages": {}}
         m = nul_safe_metadata("e")
-        affected = await session.scalars(text(
-            f"SELECT DISTINCT {m}->'raw'->>'parentFolderId' "
+        pending = dict((await session.execute(text(
+            f"SELECT e.external_id, {m}->'raw'->>'parentFolderId' "
             "FROM snapshot_items_effective(CAST(:sid AS uuid)) e "
             f"WHERE e.item_type='EMAIL' AND {m}->>'attachments_skipped' IS NOT NULL"),
-            {"sid": prior.id})
-    folders = sorted(set(folder_ids).intersection(affected))
-    return {"source": str(prior.id), "folders": folders} if folders else {}
+            {"sid": prior.id})).all())
+    live = set(folder_ids)
+    return {"source": str(prior.id), "messages": {k: f for k, f in pending.items() if f in live}}
+
+
+async def stage_attachment_rechecks(session, snapshot, plan, folders, removed):
+    """Own the skipped parent before carry. A delta, a deletion or a durable result wins."""
+    from sqlalchemy import select
+    from sqlalchemy.dialects.postgresql import insert
+    from shared.copy_workflow import verify_copy_resume
+    from shared.models import SnapshotItem
+    from shared.snapshot_item_writes import snapshot_item_rows
+
+    wanted = sorted(mid for mid, fid in plan.get("messages", {}).items()
+                    if fid in folders and mid not in removed)
+    if not wanted:
+        return []
+    args = {"target": str(snapshot.id), "source": plan["source"], "ids": wanted,
+            "rid": str(snapshot.resource_id), "lease": snapshot.lease_token}
+    if not await verify_copy_resume(session) or not await session.scalar(text("""
+        SELECT t.id FROM snapshots t JOIN snapshots p ON p.id=CAST(:source AS uuid)
+        WHERE t.id=CAST(:target AS uuid) AND t.resource_id=CAST(:rid AS uuid)
+          AND t.status='IN_PROGRESS' AND t.lease_token=:lease AND t.extra_data->>'cancelled_at' IS NULL
+          AND p.resource_id=t.resource_id AND p.status IN ('COMPLETED','PARTIAL')
+          AND p.created_at<t.created_at AND p.job_id IS DISTINCT FROM t.job_id
+        FOR NO KEY UPDATE OF t FOR KEY SHARE OF p
+    """), args):
+        raise RuntimeError("mail attachment retry lost its snapshot or source")
+    m = nul_safe_metadata("e")
+    # Bind the source once. Correlating the effective inventory with each parent
+    # repeated the attachment scan for every skipped message.
+    prior = await session.stream_scalars(select(SnapshotItem).from_statement(text(f"""
+        SELECT e.* FROM snapshot_items_effective(CAST(:source AS uuid)) e
+        WHERE e.item_type='EMAIL' AND e.external_id=ANY(CAST(:ids AS text[]))
+          AND ({m}->>'attachments_skipped' IS NOT NULL OR
+               {m}->>'attachment_recheck_snapshot'=CAST(:source AS text))
+          AND NOT EXISTS (SELECT 1 FROM snapshot_items_effective(CAST(:source AS uuid)) a
+                          WHERE a.item_type='EMAIL_ATTACHMENT' AND {_parent('a')}=e.external_id)
+        ORDER BY e.external_id
+    """)), args)
+    # PostgreSQL json_each rejects escaped NUL in mail bodies. Preserve the original
+    # JSON values, content hashes and blob pointers. A newer delta wins on conflict.
+    async for batch in prior.partitions(64):
+        rows = snapshot_item_rows(batch)
+        for row in rows:
+            del row["id"], row["created_at"]
+            row["snapshot_id"] = snapshot.id
+            meta = dict(row["extra_data"])
+            meta.pop("attachments_skipped", None)
+            meta["attachment_recheck_snapshot"] = str(snapshot.id)
+            row["extra_data"] = meta
+        await session.execute(insert(SnapshotItem).values(rows).on_conflict_do_nothing(
+            index_elements=["snapshot_id", "external_id", "item_type"]))
+    return list(await session.scalars(select(SnapshotItem).from_statement(text(f"""
+        SELECT e.* FROM snapshot_items e WHERE e.snapshot_id=CAST(:target AS uuid)
+          AND e.item_type='EMAIL' AND e.external_id=ANY(CAST(:ids AS text[]))
+          AND {m}->>'attachment_recheck_snapshot'=CAST(:target AS text)
+          AND {m}->>'attachments_skipped' IS NULL
+          AND NOT EXISTS (SELECT 1 FROM snapshot_items a WHERE a.snapshot_id=e.snapshot_id
+                          AND a.item_type='EMAIL_ATTACHMENT' AND {_parent('a')}=e.external_id)
+    """)), args))
 
 
 async def reuse_unchanged_mail_snapshot(session, *, resource_id, target_snapshot_id, current_job_id,
