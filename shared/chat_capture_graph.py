@@ -24,6 +24,9 @@ import httpx
 
 from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget
+from shared.graph_file_reference import (
+    embedded_share_url, file_reference_path, graph_file_path, matches_file_reference, share_path as _share_path,
+)
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
 
@@ -209,6 +212,8 @@ def _target(url: str, *, stage: str, redirect_from=None) -> str:
             reject("host_not_allowed")
         if not parsed.path.startswith("/v1.0/"):
             reject("graph_path_not_allowed")
+    elif stage == "reference" and host == _GRAPH_HOST and graph_file_path(url):
+        return url
     elif host not in _STORAGE_HOSTS and not host.endswith(_STORAGE_SUFFIXES):
         # Only ordinary web references are metadata-only. Never trust an external redirect.
         if (stage == "reference" and re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", host)
@@ -255,7 +260,7 @@ def _fallback_reference(url: str, error: ChatGraphError) -> str | None:
 def _graph_reference(url: str) -> tuple[str, ChatGraphError | None]:
     """A web reference can be data for /shares without being a trusted network destination."""
     if isinstance(url, str):
-        url = url.lstrip(" ")
+        url = url.strip(" ")
     try:
         return _target(url, stage="reference"), None
     except ChatGraphError as exc:
@@ -276,7 +281,7 @@ def _retry_by_content(error: ChatGraphError, drive_item: dict) -> bool:
     return code == UNTRUSTED_TARGET or error.can_check_locked_file or error.status_code in (401, 403, 404, 410)
 
 
-_GRAPH_CONTENT = re.compile(r"/v1\.0/(?:drives/[^/]+/items/[^/]+|shares/u![A-Za-z0-9_-]+/driveItem)/content")
+_GRAPH_CONTENT = re.compile(r"/v1\.0/(?:drives/[^/]+/items/[^/]+|shares/[us]![A-Za-z0-9_-]+/driveItem)/content")
 
 
 def _collection_continuation(data, collection_path):
@@ -300,10 +305,6 @@ def _collection_values(data):
             raise ChatGraphError("malformed Graph page count")
         # Teams may emit per-page counts; completion follows nextLink exhaustion.
     return values
-
-
-def _share_path(url):
-    return "/shares/u!" + base64.urlsafe_b64encode(url.encode()).decode().rstrip("=") + "/driveItem"
 
 
 def _graph_denial(error):
@@ -782,12 +783,27 @@ class StrictChatGraphSource:
 
     async def resolve_file(self, source_url: str) -> dict:
         source_url, rejection = _graph_reference(source_url)
+        direct = graph_file_path(source_url) if rejection is None else None
+        path = direct or _share_path(source_url)
         try:
-            item = await self._json(self._client.GRAPH_URL + _share_path(source_url))
+            item = await self._json(self._client.GRAPH_URL + path)
         except ChatGraphError as exc:
+            if direct:
+                # A Graph endpoint is not itself a SharePoint site or library.
+                web = embedded_share_url(path)
+                if not web:
+                    raise
+                try:
+                    source_url = _target(web, stage="reference")
+                except ChatGraphError:
+                    raise exc from None
+                if urlsplit(source_url).hostname == _GRAPH_HOST:
+                    raise
             if rejection is not None:
                 exc.target_diagnostics = getattr(rejection, "target_diagnostics", None)
             item = await self._recover_share(source_url, exc, rejection)
+        if not matches_file_reference(path, item):
+            raise ChatGraphError("Graph file identity changed")
         self._file_identity(item)
         return item
 
@@ -1073,7 +1089,8 @@ class StrictChatGraphSource:
                 self._client.GRAPH_URL + path, graph=True, expected_size=size))
         except ChatGraphError as failure:
             # Only a known file version can safely use a share as an alternate byte source.
-            if not (_reference_denied(failure) and drive_item.get("webUrl")
+            recoverable = _reference_denied(failure) or getattr(failure, "code", None) == UNTRUSTED_TARGET
+            if not (recoverable and drive_item.get("webUrl")
                     and isinstance(drive_item.get("eTag"), str) and drive_item["eTag"] and size is not None):
                 raise failure.after_alternate(rejected) from None
             primary = failure
@@ -1100,8 +1117,12 @@ class StrictChatGraphSource:
         """Read the documented share content route only for a pinned file. Check it again at EOF."""
         # This is an alternate for a real file. A non-storage webUrl cannot
         # change that file into an ordinary external web card.
-        link = _target(item["webUrl"], stage="download")
-        endpoint = self._client.GRAPH_URL + _share_path(link)
+        link, rejection = _graph_reference(item["webUrl"])
+        path = file_reference_path(link) if rejection is None else _share_path(link)
+        if not path.startswith("/shares/"):
+            # Repeating the same drive request cannot establish two independent denials.
+            raise primary
+        endpoint = self._client.GRAPH_URL + path
         await self._verify_share_version(endpoint, item)
         async with AsyncExitStack() as stream:
             try:

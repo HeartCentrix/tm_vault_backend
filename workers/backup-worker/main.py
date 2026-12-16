@@ -4539,11 +4539,10 @@ class _CachedAttachmentResult:
         SnapshotItem with the cached descriptor — saving the Graph
         ``/shares`` resolve, the CDN download, and the storage write.
 
-    ``unreachable=True`` mirrors a permanent 4xx from a prior backup so
-    later backups don't re-try the broken URL.
+    A miss is shared only within the current snapshot. Persist verified successes only.
     """
     __slots__ = ("bytes_", "content_hash", "blob_path", "inline_b64",
-                 "content_size", "unreachable")
+                 "content_size")
 
     def __init__(
         self,
@@ -4552,14 +4551,12 @@ class _CachedAttachmentResult:
         blob_path: Optional[str] = None,
         inline_b64: Optional[str] = None,
         content_size: int = 0,
-        unreachable: bool = False,
     ) -> None:
         self.bytes_ = bytes_
         self.content_hash = content_hash
         self.blob_path = blob_path
         self.inline_b64 = inline_b64
         self.content_size = content_size
-        self.unreachable = unreachable
 
     @property
     def is_cache_hit(self) -> bool:
@@ -4609,10 +4606,9 @@ class _ChatAttDedup:
         }
         # Counters for the persisted chat_url_cache layer:
         #   hits             — cached URL re-used (skipped resolve + download)
-        #   unreachable_skip — cached URL was known-broken; skipped silently
         #   miss_writes      — fresh fetch that wrote a new cache row
         self.tenant_url_cache_stats: Dict[str, int] = {
-            "hits": 0, "unreachable_skip": 0, "miss_writes": 0,
+            "hits": 0, "miss_writes": 0,
         }
 
 
@@ -16568,11 +16564,7 @@ class BackupWorker:
             completes in 1× RTT, not 10×.
           * URL-level dedup: identical contentUrls shared across
             messages (e.g. same screenshot linked in multiple chats)
-            resolve once. Failed URLs are cached so retries don't
-            re-burn rate-limit budget.
-          * 423/410/401 now fast-fail in fetch_shared_url_content
-            (shared/graph_client.py) — permanent errors are returned
-            as None without going through the retry walker.
+            resolve once. Failed URLs are retried on a later snapshot.
         Result on Amit's tenant: attachment phase drops from ~10 min
         to ~30 s."""
         att_concurrency = int(os.getenv("USER_CHATS_ATTACHMENT_CONCURRENCY", "16"))
@@ -16612,10 +16604,7 @@ class BackupWorker:
         # — popular shared files now resolve / download / hash exactly
         # once per snapshot instead of once per chat.
         #
-        # Note: the GraphClient also keeps a worker-lifetime cache of
-        # URLs that resolved to permanent 4xx (see _unreachable_urls)
-        # — that one survives across phases AND across resources AND
-        # across snapshots in the same worker process.
+        # Persist only successful captures. An old miss may be a repaired request.
         if att_dedup is None:
             att_dedup = _ChatAttDedup()
         url_cache = att_dedup.url_cache
@@ -16633,9 +16622,7 @@ class BackupWorker:
         #   missing key    — not pre-resolved (e.g. arrived after the
         #                    batch fired); fall through to single-URL
         #                    resolve_share_to_drive_item
-        #   value == None  — pre-resolved and confirmed unreachable
-        #                    (permanent 4xx); treat as known-broken
-        #                    without re-hitting Graph
+        #   value == None  — unresolved on this attempt
         #   value == dict  — driveItem ready to download
         pre_resolved_di: Dict[str, Optional[Dict[str, Any]]] = {}
 
@@ -16772,8 +16759,7 @@ class BackupWorker:
         async def _lookup_tenant_url_cache(
             url_sha: str,
         ) -> Optional["_CachedAttachmentResult"]:
-            """Read-side: returns a cache hit, the special unreachable
-            sentinel, or None if the row is missing / expired.
+            """Return only successful cache hits. Old misses cannot suppress re-resolution.
 
             Single ``UPDATE … RETURNING`` so the lookup + last_used_at
             bump are one roundtrip. Errors against the cache table
@@ -16787,17 +16773,16 @@ class BackupWorker:
                             "UPDATE chat_url_cache "
                             "   SET last_used_at = NOW() "
                             " WHERE tenant_id = :t AND url_sha256 = :u "
+                            "   AND NOT unreachable "
                             "   AND last_used_at > NOW() - (:d || ' days')::interval "
                             "RETURNING drive_item_id, content_hash, blob_path, "
-                            "          content_size, inline_b64, unreachable"
+                            "          content_size, inline_b64"
                         ),
                         {"t": tenant_id_str, "u": url_sha, "d": str(url_cache_ttl_days)},
                     )).first()
                     await s.commit()
                     if row is None:
                         return None
-                    if row.unreachable:
-                        return _CachedAttachmentResult(unreachable=True)
                     if not row.content_hash or (not row.blob_path and not row.inline_b64):
                         # Partial / corrupt row — treat as miss.
                         return None
@@ -16822,7 +16807,6 @@ class BackupWorker:
             blob_path: Optional[str],
             content_size: int,
             inline_b64: Optional[str],
-            unreachable: bool,
         ) -> None:
             try:
                 async with async_session_factory() as s:
@@ -16832,7 +16816,7 @@ class BackupWorker:
                             "(tenant_id, url_sha256, drive_item_id, content_hash, "
                             " blob_path, content_size, inline_b64, unreachable, "
                             " first_seen_at, last_used_at) "
-                            "VALUES (:t, :u, :di, :ch, :bp, :sz, :ib, :un, "
+                            "VALUES (:t, :u, :di, :ch, :bp, :sz, :ib, FALSE, "
                             "        NOW(), NOW()) "
                             "ON CONFLICT (tenant_id, url_sha256) DO UPDATE SET "
                             "  drive_item_id = COALESCE(EXCLUDED.drive_item_id, "
@@ -16852,7 +16836,7 @@ class BackupWorker:
                             "t": tenant_id_str, "u": url_sha,
                             "di": drive_item_id, "ch": content_hash,
                             "bp": blob_path, "sz": content_size,
-                            "ib": inline_b64, "un": unreachable,
+                            "ib": inline_b64,
                         },
                     )
                     await s.commit()
@@ -16892,10 +16876,7 @@ class BackupWorker:
                     # Layer 2: persisted tenant cache.
                     cached = await _lookup_tenant_url_cache(u_sha)
                     if cached is not None:
-                        if cached.unreachable:
-                            tenant_cache_stats["unreachable_skip"] += 1
-                        else:
-                            tenant_cache_stats["hits"] += 1
+                        tenant_cache_stats["hits"] += 1
                         return cached
 
                     # Layer 2.5: bulk-pre-resolved driveItem map from
@@ -16903,22 +16884,8 @@ class BackupWorker:
                     # phase. When present, this path skips both the
                     # resolve_sem and the Graph round-trip — the
                     # batch already paid that cost amortized 20:1.
-                    # Sentinel handling matches the existing tenant
-                    # cache: None == known-broken, dict == ready.
                     if u in pre_resolved_di:
-                        _pre = pre_resolved_di[u]
-                        if _pre is None:
-                            # Same contract as Layer 3's permanent-4xx
-                            # path below: stamp the tenant cache so
-                            # future runs skip without a fresh batch.
-                            await _write_tenant_url_cache(
-                                u_sha, drive_item_id=None,
-                                content_hash=None, blob_path=None,
-                                content_size=0, inline_b64=None,
-                                unreachable=True,
-                            )
-                            return _CachedAttachmentResult(unreachable=True)
-                        drive_item = _pre
+                        drive_item = pre_resolved_di[u]
                     else:
                         # Layer 3: live Graph resolve (fallback path
                         # for URLs that arrived after the bulk batch
@@ -16936,15 +16903,7 @@ class BackupWorker:
                             )
                             return _CachedAttachmentResult()
                     if drive_item is None:
-                        # Permanent: resolve_share_to_drive_item only
-                        # returns None for "known-broken" (403/404/410).
-                        # Stamp the cache so future backups skip it.
-                        await _write_tenant_url_cache(
-                            u_sha, drive_item_id=None, content_hash=None,
-                            blob_path=None, content_size=0, inline_b64=None,
-                            unreachable=True,
-                        )
-                        return _CachedAttachmentResult(unreachable=True)
+                        return _CachedAttachmentResult()
                     if not drive_item.get("@microsoft.graph.downloadUrl"):
                         return _CachedAttachmentResult()
                     di_id = drive_item.get("id")
@@ -17145,7 +17104,6 @@ class BackupWorker:
                         blob_path=blob_path,
                         content_size=size,
                         inline_b64=inline_b64,
-                        unreachable=False,
                     )
 
             item = SnapshotItem(
@@ -17253,9 +17211,10 @@ class BackupWorker:
                             "   SET last_used_at = NOW() "
                             " WHERE tenant_id = :t "
                             "   AND url_sha256 = ANY(:shas) "
+                            "   AND NOT unreachable "
                             "   AND last_used_at > NOW() - (:d || ' days')::interval "
                             "RETURNING url_sha256, drive_item_id, content_hash, "
-                            "          blob_path, content_size, inline_b64, unreachable"
+                            "          blob_path, content_size, inline_b64"
                         ),
                         {
                             "t": tenant_id_str,
@@ -17265,17 +17224,11 @@ class BackupWorker:
                     )).all()
                     await s.commit()
                 _bulk_hits = 0
-                _bulk_unreachable = 0
                 for _row in _rows:
                     _hit_url = _url_by_sha.get(_row.url_sha256)
                     if not _hit_url:
                         continue
-                    if _row.unreachable:
-                        url_cache[_hit_url] = _CachedAttachmentResult(
-                            unreachable=True,
-                        )
-                        _bulk_unreachable += 1
-                    elif _row.content_hash and (
+                    if _row.content_hash and (
                         _row.blob_path or _row.inline_b64
                     ):
                         url_cache[_hit_url] = _CachedAttachmentResult(
@@ -17286,12 +17239,10 @@ class BackupWorker:
                         )
                         _bulk_hits += 1
                 tenant_cache_stats["hits"] += _bulk_hits
-                tenant_cache_stats["unreachable_skip"] += _bulk_unreachable
                 print(
                     f"[{self.worker_id}] [CHAT-ATT] tenant-cache "
                     f"bulk pre-warm: {_bulk_hits} hits, "
-                    f"{_bulk_unreachable} unreachable, "
-                    f"{len(_cand_urls) - _bulk_hits - _bulk_unreachable} "
+                    f"{len(_cand_urls) - _bulk_hits} "
                     f"misses (will resolve) in "
                     f"{time.monotonic() - _t0:.2f}s"
                 )
@@ -17433,7 +17384,6 @@ class BackupWorker:
                 f"in_phase_dedup≈{new_phase_hits}, "
                 f"di_dedup≈{new_di_hits}, "
                 f"tenant_url_cache_hits≈{tenant_cache_stats['hits']}, "
-                f"tenant_url_cache_unreach_skip≈{tenant_cache_stats['unreachable_skip']}, "
                 f"tenant_url_cache_writes≈{tenant_cache_stats['miss_writes']}] "
                 f"shared-cache: {len(url_cache)} urls, "
                 f"{len(driveitem_tasks)} driveItems, "

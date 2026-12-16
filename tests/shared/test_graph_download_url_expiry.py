@@ -97,8 +97,7 @@ def _bare_client(by_url):
     g.client_id = "app-1"
     fake = _FakeDownloadClient(by_url)
     g._http_session = lambda: _FakeSession(fake)
-    # Class-level cache spans instances — isolate each test.
-    GraphClient._unreachable_urls = {}
+    g._unreachable_urls = {}
     return g, fake
 
 
@@ -130,7 +129,7 @@ def test_cdn_403_reresolves_and_does_not_poison_source_url():
     assert out == PAYLOAD, "expired signature must be recovered by re-resolve"
     assert resolves["n"] == 1
     assert fake.urls == [STALE_URL, FRESH_URL]
-    assert not GraphClient._is_url_unreachable(SOURCE_URL), (
+    assert not g._is_url_unreachable(SOURCE_URL), (
         "a CDN-side 403 must NOT mark the source share URL unreachable — "
         "that silently skips these bytes on every future backup"
     )
@@ -153,7 +152,7 @@ def test_cdn_401_reresolves_and_does_not_poison_source_url():
     ))
 
     assert out == PAYLOAD
-    assert not GraphClient._is_url_unreachable(SOURCE_URL)
+    assert not g._is_url_unreachable(SOURCE_URL)
 
 
 def test_cdn_403_refresh_is_bounded_and_still_never_poisons():
@@ -178,7 +177,7 @@ def test_cdn_403_refresh_is_bounded_and_still_never_poisons():
 
     assert out is None
     assert 1 <= resolves["n"] <= 4, f"re-resolve must be bounded, got {resolves['n']}"
-    assert not GraphClient._is_url_unreachable(SOURCE_URL)
+    assert not g._is_url_unreachable(SOURCE_URL)
 
 
 def test_cdn_404_does_not_poison_source_url():
@@ -196,7 +195,7 @@ def test_cdn_404_does_not_poison_source_url():
     ))
 
     assert out is None
-    assert not GraphClient._is_url_unreachable(SOURCE_URL)
+    assert not g._is_url_unreachable(SOURCE_URL)
 
 
 def test_reresolve_that_finds_no_download_url_gives_up_without_poisoning():
@@ -214,7 +213,7 @@ def test_reresolve_that_finds_no_download_url_gives_up_without_poisoning():
     assert out is None
     # _stream_download_url itself must not add the entry; whether the share
     # is broken is resolve_share_to_drive_item's call (see test below).
-    assert not GraphClient._is_url_unreachable(SOURCE_URL)
+    assert not g._is_url_unreachable(SOURCE_URL)
 
 
 def test_cdn_403_without_source_url_still_returns_none():
@@ -225,7 +224,7 @@ def test_cdn_403_without_source_url_still_returns_none():
     out = _run(g._stream_download_url(STALE_URL, 0))
 
     assert out is None
-    assert GraphClient._unreachable_urls == {}
+    assert g._unreachable_urls == {}
 
 
 def test_graph_side_resolve_403_still_marks_unreachable(monkeypatch):
@@ -245,4 +244,4 @@ def test_graph_side_resolve_403_still_marks_unreachable(monkeypatch):
     out = _run(g.resolve_share_to_drive_item(SOURCE_URL))
 
     assert out is None
-    assert GraphClient._is_url_unreachable(SOURCE_URL)
+    assert g._is_url_unreachable(SOURCE_URL)

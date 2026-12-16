@@ -16,9 +16,8 @@ from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferre
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setattr(GraphClient, "_unreachable_urls", {})
-    return GraphClient.__new__(GraphClient)
+def client():
+    return GraphClient("app", "secret", "tenant")
 
 
 async def test_share_resolution_reuses_partial_reads_without_negative_caching_missing_urls(client):
@@ -123,3 +122,87 @@ async def test_version_coordinator_refetches_only_unresolved_items(client):
 
     assert fetched == ["missing"]
     assert [future.result() for future in futures] == [healthy_versions, fallback_versions, []]
+
+
+async def test_single_and_batch_preserve_file_endpoints_and_encode_web_links_once(client):
+    import base64
+    from urllib.parse import unquote
+    web = "https://tenant.sharepoint.com/:x:/r/sites/Dept/猫%20%23%25.xlsx?web=1&v=a%2Bb"
+    token = base64.b64encode(web.encode()).decode().rstrip("=").replace("+", "-").replace("/", "_")
+    item = {"id": "i", "parentReference": {"driveId": "b!drive"}}
+    cases = {
+        " " + web + "#page=2": f"/shares/u!{token}/driveItem",
+        f"{client.GRAPH_URL}/shares/u!{token}/driveItem/content": f"/shares/u!{token}/driveItem",
+        f"{client.GRAPH_URL}/drives/b%21drive/items/i?select=id": "/drives/b!drive/items/i",
+        f"{client.GRAPH_URL}/users/user/drive/items/i/content": "/users/user/drive/items/i",
+    }
+    calls = []
+
+    async def batch(requests):
+        calls.extend(unquote(r.url) for r in requests)
+        return {r.id: BatchResponse(r.id, 200, {}, item) for r in requests}
+
+    async def get(url):
+        assert url.startswith(client.GRAPH_URL + "/")
+        calls.append(unquote(url[len(client.GRAPH_URL):]))
+        return item
+
+    client.batch, client._get = batch, get
+    assert await client.resolve_shares_batch(list(cases)) == dict.fromkeys(cases, item)
+    for url in cases:
+        assert await client.resolve_share_to_drive_item(url) == item
+    assert calls == list(cases.values()) * 2
+
+
+@pytest.mark.parametrize("status", [400, 401, 423])
+async def test_repairable_share_errors_do_not_suppress_next_read(client, status):
+    url = "https://tenant.sharepoint.com/plan.pdf"
+
+    async def batch(requests):
+        return {r.id: BatchResponse(r.id, status, {}, {}) for r in requests}
+
+    async def get(url):
+        return {"id": "item"}
+
+    client.batch, client._get = batch, get
+    assert await client.resolve_shares_batch([url]) == {url: None}
+    assert await client.resolve_share_to_drive_item(url) == {"id": "item"}
+
+
+def test_share_denial_expires_and_cannot_cross_client_or_app(client, monkeypatch):
+    from types import SimpleNamespace
+    from shared import graph_client
+
+    url = "https://tenant.sharepoint.com/file"
+    clock = [100]
+    monkeypatch.setattr(graph_client, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    client._mark_url_unreachable(url, 403)
+    assert client._is_url_unreachable(url)
+    assert not GraphClient("app", "secret", "other")._is_url_unreachable(url)
+    client.client_id = "other-app"
+    assert not client._is_url_unreachable(url)
+    client.client_id = "app"
+    clock[0] += 61
+    assert not client._is_url_unreachable(url)
+
+
+async def test_drive_path_keeps_literal_bang_and_discards_wrong_http_200(client):
+    url = client.GRAPH_URL + "/drives/b%21drive/root:/Docs/Plan%23A.pdf:/content"
+    parent = {"driveId": "b!drive"}
+    wanted = {"id": "i", "name": "Plan#A.pdf", "file": {}, "parentReference": parent}
+    replies = [
+        {"id": "root", "folder": {}, "root": {}, "parentReference": parent},
+        dict(wanted, name="Different.pdf"), wanted,
+    ]
+    paths = []
+
+    async def batch(requests):
+        request, = requests
+        paths.append(request.url)
+        return {request.id: BatchResponse(request.id, 200, {}, replies.pop(0))}
+
+    client.batch = batch
+    assert await client.resolve_shares_batch([url]) == {}
+    assert await client.resolve_shares_batch([url]) == {}
+    assert await client.resolve_shares_batch([url]) == {url: wanted}
+    assert paths == ["/drives/b!drive/root:/Docs/Plan%23A.pdf"] * 3

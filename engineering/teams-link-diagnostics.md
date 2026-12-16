@@ -7,6 +7,99 @@ provider status. A link can fail a local destination check while still identifyi
 a file in Graph. A local rejection on its own says nothing about Microsoft's access
 decision. A single attachment can appear on multiple observation passes.
 
+## Graph endpoints in Teams messages
+
+A reference can already identify a Graph file. On `f5379222`, the catalogue, single and batch
+readers all prefixed ordinary web links correctly with `u!`. They also encoded an entire Graph
+file endpoint as if it were a web link. In a dev chat, two such requests returned HTTP 403
+`accessDenied` and the catalogue attached `host_not_allowed` to the failures. The same app
+could read both files by their original Graph paths.
+
+```mermaid
+flowchart TB
+  subgraph B["Before · f5379222"]
+    A["Graph file URL in contentUrl"] --> S["Encode entire endpoint as another share"]
+    S --> D["403 and a host rejection diagnostic"]
+    D --> C["Legacy worker could persist a miss across backups"]
+    L["Document anchor on alternate webUrl"] --> R["Local fragment rejection"]
+  end
+  subgraph F["Implemented"]
+    M["Teams attachment reference"] --> K{"Recognized Graph v1.0 file route?"}
+    K -->|Yes| P["Rebuild the file metadata path on the fixed Graph host"]
+    K -->|No| W["Check web reference and encode once without the document anchor"]
+    W --> I["Check returned identity"]
+    P --> I
+    I -->|Match| V["Download and verify before publishing"]
+    I -->|Mismatch| U["Keep gap and allow another attempt"]
+    V -->|Rejected destination| T["Check alternate Graph content for the same version"]
+    T -->|Verified| H["Persist bytes and reconcile"]
+    V -->|Verified| H
+    C -. "On upgrade" .-> M
+  end
+```
+
+[Graph sharing IDs](https://learn.microsoft.com/en-us/graph/api/shares-get?view=graph-rest-1.0)
+encode the original UTF-8 URL with unpadded base64url. Preserve percent escapes and the web
+query. An HTTPS Graph v1.0 [drive item](https://learn.microsoft.com/en-us/graph/api/driveitem-get?view=graph-rest-1.0)
+or share endpoint uses its own metadata route. Rebuild only recognized segments, discard
+caller-supplied Graph query options and never execute an arbitrary message URL. Drive, user,
+group and site routes support item IDs and root-relative paths. An encoded URL share can
+also supply the existing library recovery path. A failed alternate cannot establish a second
+denial by repeating the same drive request.
+
+A web reference is distinct from a network destination. Keep the strict download checks and
+drop the bearer token on approved storage redirects. A refused drive redirect can try a
+version-checked [share download](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0).
+The original file identity, eTag and size must still match. An unresolved file stays visible.
+
+The legacy worker ignores old negative `chat_url_cache` rows on both lookup paths. Successful
+reads replace those rows without a schema change. Failed references deduplicate within a
+snapshot. The separate Graph client remembers only 403, 404 and 410 for up to 60 seconds
+per client and app. A 400, 401 or 423 cannot poison the next lookup. Existing restore
+points stay immutable. Use a fresh full chat observation to recheck previously published
+exclusions that an unchanged incremental could inherit.
+
+### December 16 verification
+
+A scoped dev run used one synthetic group chat, live app-only Graph reads, the backup
+worker, disposable PostgreSQL and SeaweedFS. Two distinct files were each attached twice,
+once by SharePoint URL and once by Graph path. The Teams message API returned the four
+original URLs unchanged. On the same four references the previous resolver retrieved
+two and the updated resolver retrieved four. Both copies of each file matched the
+independent source SHA-256, including the restore worker's ZIP entries.
+
+| Worker phase | Elapsed | Visible messages | File references restored | Missing bytes or exclusions |
+| --- | ---: | ---: | ---: | ---: |
+| Full | 6.9 s | 4 | 2 of 2 | 0 |
+| Changed incremental | 5.8 s | 6 | 4 of 4 | 0 |
+| Unchanged incremental | 2.0 s | 6 | 4 of 4 | 0 |
+
+All three snapshots completed and advanced the cursor. The final repeat added zero bytes.
+The test restricted chat discovery to this synthetic group. These times measure correctness
+on a small fixture and cannot establish customer throughput.
+
+- In a controlled read of one file, each of the three resolvers went from 6 of 11 forms to
+  11 of 11. All 17 forms in the expanded matrix resolved on the updated build. The catalogue
+  verified the file hash for each form. The single and batch readers checked drive and item IDs.
+- In Graph batch tests, escaping the `!` in a drive ID as `%21` on a root-relative path returned
+  HTTP 200 with the root folder. Keeping the literal `!` returned the requested file.
+  A folder or a different filename cannot pass the path check.
+- A controlled alternate download with a `#page=4` web reference previously stopped with
+  `untrustedTarget`. The corrected route recovered 379,768 bytes. Teams app-only import
+  refused this form and the extensionless `/content` form, so those checks used constructed
+  references against live files.
+- A separate replay used eight references per profile across six dev profiles. All 48
+  referenced the expected stored objects. Six source files totaled 1,304,566 bytes.
+  Independent SeaweedFS reads matched and the repeats uploaded zero bytes.
+- A PostgreSQL upgrade test reproduced a historical miss suppressing every Graph call.
+  After the change, a failed retry followed by a successful capture populated the cache
+  and a third snapshot reused the recovered bytes.
+
+Removing `u!` deliberately produced a 400 control. The three production encoders on the
+comparison build already supplied it. The old customer logs omit the rejected host, rule,
+request stage and URL fingerprint. The dev reproduction cannot attribute a particular
+historical 400, 403 or local rejection to this defect.
+
 ## What changed
 
 ```mermaid
@@ -16,8 +109,8 @@ flowchart TD
   end
   subgraph Current["Implemented recovery"]
     M["Teams message"] --> L["Keep sanitized reference when possible"]
-    L --> Q{"Usable web reference?"}
-    Q -->|Yes| G["Encode the reference for Graph shares"]
+    L --> Q{"Usable file reference?"}
+    Q -->|Yes| G["Resolve a Graph file path or encode a web share"]
     G -->|Supported path after share failure| P["Graph site and library path"]
     Q -->|No| ID{"Previously captured ID for this exact attachment?"}
     G -->|Unresolved share| ID
