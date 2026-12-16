@@ -57,6 +57,47 @@ not apply to a denied Microsoft storage file. Local failure without a usable
 reference or known ID remains unresolved. Unknown permissions, temporary provider
 failures and unfinished writes cannot certify complete file capture.
 
+## When Microsoft returns 423 Locked
+
+[Microsoft Graph's 423 response](https://learn.microsoft.com/en-us/graph/errors)
+identifies a lock on the requested resource. It does not identify the owner,
+duration or scope of that lock. Repeated warnings can concern one file.
+
+```mermaid
+flowchart TD
+    A["Earlier behavior"] --> B["First 423 ended the file attempt"]
+    C["Current Teams file capture"] --> D{"423 with Retry-After?"}
+    D -->|Yes| E["Keep gap and suppress the same request during the wait in this capture"]
+    D -->|No| F{"Which request returned 423?"}
+    F -->|Share| G["Check the known library path through Graph when available"]
+    G -->|Still blocked| H["Check an earlier ID scoped to this tenant, chat, message and attachment"]
+    F -->|Library path| H
+    F -->|Temporary file download| I["Request Graph content once using verified IDs"]
+    G -->|Readable| J["Validate current version and bytes before publication"]
+    H -->|Readable| J
+    I -->|Readable| J
+    H -->|Still unavailable| K["Preserve the safe link and report a partial capture"]
+    I -->|Still unavailable| K
+    E --> K
+    K --> L["Recheck on a later capture"]
+```
+
+Only existing application access is used. No locks, site settings or permissions
+are changed. Alternate routes use the same app. A 404 or 410 from an alternate
+lookup after a 423 cannot establish that a locked file was deleted. A persistent
+lock remains an unresolved required attachment. The in-capture wait is keyed by
+parent message and attachment. It needs no tenant database schema change.
+
+All six dev drive roots returned 200 with app-only access. A scoped test injected
+423 on the share and the temporary download. Live Graph path and content reads
+recovered a file whose 379,768 bytes and SHA-256 matched independent readback
+from SeaweedFS. With the path also blocked, a live Graph lookup by previous ID
+verified the existing file. When all routes were blocked, the result remained
+partial with the reference retained. With Retry-After, the test saw one locked
+share request and zero additional requests for that attachment. Clearing the
+injected fault allowed the next capture to complete. This test did not change
+a site lock or establish whether any historical customer file is readable.
+
 ## Reading one warning
 
 The following excerpt uses synthetic values and a shortened fingerprint.

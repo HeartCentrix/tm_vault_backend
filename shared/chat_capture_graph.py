@@ -65,6 +65,21 @@ class ChatGraphError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
 
+    @property
+    def can_check_locked_file(self) -> bool:
+        """A lock on one route is inconclusive. Respect an explicit provider wait."""
+        return self.status_code == 423 and not getattr(self, "retry_after", None)
+
+    def after_alternate(self, previous: ChatGraphError | None) -> ChatGraphError:
+        """Absence on an alternate route cannot prove deletion after a lock."""
+        if previous is None:
+            return self
+        if previous.status_code == 423 and self.status_code in (404, 410):
+            return previous
+        if getattr(previous, "target_diagnostics", None) and not getattr(self, "target_diagnostics", None):
+            self.target_diagnostics = previous.target_diagnostics
+        return self
+
     @classmethod
     def from_response(cls, response, *, stage):
         safe = ProviderReadError.from_response(response, stage)
@@ -229,7 +244,9 @@ def _retry_by_content(error: ChatGraphError, drive_item: dict) -> bool:
     if not drive_item.get("id") or not drive_item.get("parentReference"):
         return False
     code = getattr(error, "code", None)
-    return code == UNTRUSTED_TARGET or (code != MALWARE_DETECTED and error.status_code in (401, 403, 404, 410))
+    if code == MALWARE_DETECTED:
+        return False
+    return code == UNTRUSTED_TARGET or error.can_check_locked_file or error.status_code in (401, 403, 404, 410)
 
 
 def _content_target(url: str, *, graph: bool, response=None, redirects: int = 0) -> str:
@@ -721,7 +738,7 @@ class StrictChatGraphSource:
         return item
 
     async def _recover_share(self, source_url, error, rejection):
-        if error.status_code not in (400, 403, 404):
+        if error.status_code not in (400, 403, 404) and not error.can_check_locked_file:
             raise error
         parsed = urlsplit(source_url)
         if rejection is not None:
@@ -734,11 +751,16 @@ class StrictChatGraphSource:
                 raise error
         if error.status_code == 404 and not self._library_segments(parsed.path):
             raise error
-        if await self._foreign_host(parsed.hostname):
+        # A 423 already establishes a lock. Do not infer a foreign tenant
+        # from an additional host probe or convert this lock to a missing file.
+        if error.status_code != 423 and await self._foreign_host(parsed.hostname):
             external = ChatGraphError("Graph file is held by another tenant", status_code=403)
             external.code = EXTERNAL_TENANT_FILE
             raise external from None
-        return await self._resolve_by_path(source_url, error)
+        try:
+            return await self._resolve_by_path(source_url, error)
+        except ChatGraphError as failure:
+            raise failure.after_alternate(error) from None
 
     async def _foreign_host(self, host) -> bool:
         """Graph answers /sites/{host} with 400 invalidRequest for any host outside the app's
@@ -950,16 +972,14 @@ class StrictChatGraphSource:
             except ChatGraphError as exc:
                 if not _retry_by_content(exc, drive_item):
                     raise
-                rejected = getattr(exc, "target_diagnostics", None)
+                rejected = exc
         drive_id, item_id = self._file_identity(drive_item)
         path = f"/drives/{_component(drive_id)}/items/{_component(item_id)}/content"
         try:
             return await stack.enter_async_context(self._stream(
                 self._client.GRAPH_URL + path, graph=True, expected_size=size))
         except ChatGraphError as failure:
-            if rejected and not getattr(failure, "target_diagnostics", None):
-                failure.target_diagnostics = rejected
-            raise
+            raise failure.after_alternate(rejected) from None
 
     @asynccontextmanager
     async def open_hosted(self, chat_id: str, message_id: str, hcid: str):

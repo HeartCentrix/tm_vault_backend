@@ -2619,3 +2619,44 @@ async def test_rejected_link_uses_only_same_parent_file_id_and_preserves_metadat
         rows = (await db.scalars(select(ChatItemVersion.payload).where(
             ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.graph_id == "different-parent"))).all()
     assert rows[0]["attachments"][0]["contentUrl"] == "https://tenant.sharepoint.com:bad/file.pdf"
+
+
+@pytest.mark.parametrize("by_id,retry_after", [(200, None), (423, None), (404, None), (200, 900)])
+async def test_locked_reference_uses_prior_graph_identity_without_certifying_a_missing_file(
+        store, adapters, by_id, retry_after):
+    adapters.source.messages = [message(attached=True)]
+    scope, first = await run_capture(store, adapters)
+    assert first.outcome == "complete"
+    original = adapters.source.resolve_file
+    asked = []
+    links = []
+
+    async def locked(url):
+        links.append(url)
+        error = _graph_error(423)
+        error.code = "notAllowed"
+        error.retry_after = retry_after
+        raise error
+
+    async def by_identity(drive_id, item_id):
+        asked.append((drive_id, item_id))
+        if by_id != 200:
+            raise _graph_error(by_id)
+        return await original("unused")
+
+    adapters.source.resolve_file = locked
+    adapters.source.refresh_file = by_identity
+    adapters.source.data = b"changed while the link was locked"
+    adapters.source.etag = adapters.source.ctag = "v2"
+    _, result = await run_capture(store, adapters, chat_id=scope.chat_id)
+    assert set(asked) == (set() if retry_after else {("drive", "file")})
+    assert len(asked) <= 3
+    if retry_after:
+        assert len(links) == 1
+    if by_id == 200 and retry_after is None:
+        assert result.outcome == "complete"
+        assert result.uploaded_bytes == len(adapters.source.data)
+    else:
+        assert result.outcome == "partial"
+        assert "423" in result.failure_reason
+        assert result.uploaded_bytes == 0
