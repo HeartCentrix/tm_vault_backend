@@ -319,6 +319,18 @@ async def refresh_catalogue_progress(session, scope, sweep=False):
     await session.flush()
 
 
+def _record_source_exclusions(metadata, snapshot_id, unavailable, outcome):
+    # This count covers the whole snapshot, including reused inventories.
+    # Adding per-partition values would count the same attachment repeatedly.
+    if unavailable:
+        metadata["chat_source_exclusions"] = unavailable
+        logging.getLogger(__name__).info(
+            "chat_source_exclusions snapshot=%s metadata_only_items=%d bytes_saved=false scope_outcome=%s",
+            snapshot_id, unavailable, outcome)
+    else:
+        metadata.pop("chat_source_exclusions", None)
+
+
 async def source_unavailable_items(session, snapshot_id):
     """Source-unavailable children of the backup's published chats: one counter per inventory (publish_inventory
     writes it). An inventory published before the counter existed is counted from its versions' payloads
@@ -1304,6 +1316,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         key = str(partition_id) if partition_id is not None else "resource"
         metadata = dict(snapshot.extra_data or {})
         metadata["chat_catalogue_scopes"] = {**metadata.get("chat_catalogue_scopes", {}), key: record}
+        _record_source_exclusions(metadata, snapshot_id, unavailable, outcome)
         metadata["catalogue_uploaded_bytes"] = result["uploaded_bytes"]
         snapshot.extra_data = metadata
         await session.flush()

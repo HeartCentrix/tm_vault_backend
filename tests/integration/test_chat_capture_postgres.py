@@ -2529,6 +2529,9 @@ async def test_external_reference_summary_does_not_flood_real_failure_logs(store
     assert len(payloads) == 100 and all(p["chat_catalogue_source_unavailable"] for p in payloads)
     assert "chat_capture_failure" not in caplog.text and "files.example.com" not in caplog.text
     assert caplog.text.count("chat_external_references count=100") == 1
+    assert payloads[0]["chat_catalogue_source_exclusion"] == {
+        "reason": "external_reference", "http_status": 403, "code": "accessDenied"}
+    assert "bytes_saved=false" in caplog.text
 
 
 @pytest.mark.parametrize("url,rule,expected_link", [
@@ -2660,3 +2663,64 @@ async def test_locked_reference_uses_prior_graph_identity_without_certifying_a_m
         assert result.outcome == "partial"
         assert "423" in result.failure_reason
         assert result.uploaded_bytes == 0
+
+
+@pytest.mark.parametrize("status", [400, 403])
+async def test_source_exclusion_requires_proof_persists_through_resume_and_recovers(store, adapters, status, caplog):
+    from shared import chat_capture
+    from shared.chat_capture_graph import GraphContentDenied, GraphFileNotListed
+    from shared.chat_catalogue_identity import SOURCE_EXCLUSION_FIELD, source_unavailable_note
+    source = adapters.source
+    original = source.resolve_file
+    card = message(attached=True)
+    link = "https://tenant.sharepoint.com/sites/demo/docs/plan.pdf"
+    card["attachments"][0].update(contentUrl=link + "?sig=private", chat_catalogue_source_exclusion={"reason": "fake"})
+    source.messages = [card]
+    failure = _graph_error(status)
+    failure.code = "invalidRequest" if status == 400 else "accessDenied"
+
+    async def rejected(url):
+        if status == 400:
+            raise GraphFileNotListed(failure, failure)
+        raise GraphContentDenied(failure)
+
+    source.resolve_file = rejected
+    scope, result = await run_capture(store, adapters)
+    assert result.outcome == "complete"
+    assert result.uploaded_bytes == 0
+    async with store.factory() as db:
+        version = (await db.scalars(select(ChatItemVersion).where(
+            ChatItemVersion.item_type == "CHAT_ATTACHMENT", ChatItemVersion.chat_id == scope.chat_id))).one()
+        assert version.object_id is None
+        payload = version.payload
+    evidence = payload[SOURCE_EXCLUSION_FIELD]
+    assert evidence["reason"] == ("not_listed" if status == 400 else "app_content_denied")
+    assert link in source_unavailable_note(payload)
+    assert "private" not in str(payload) + caplog.text
+    with chat_capture.ChatObservationLedger(scope) as rebuilt:
+        await chat_capture._rebuild_first_pass(store.factory, rebuilt, result.inventory_id)
+        assert rebuilt.first_pass_evidence("CHAT_ATTACHMENT", "attachment", "message") == evidence
+    with chat_capture.ChatObservationLedger(scope) as resumed:
+        await chat_capture._first_pass_unavailable(store.factory, resumed, scope, result.inventory_id,
+            [("message", card["attachments"], [], None)])
+        assert resumed.first_pass_evidence("CHAT_ATTACHMENT", "attachment", "message") == evidence
+    source.resolve_file = original
+    _, recovered = await run_capture(store, adapters, chat_id=scope.chat_id)
+    assert recovered.outcome == "complete"
+    assert recovered.uploaded_bytes == len(source.data)
+    assert recovered.inventory_id != result.inventory_id
+
+
+async def test_source_exclusion_needs_a_recoverable_link(store, adapters):
+    from shared.chat_capture_graph import GraphContentDenied
+
+    async def denied(url):
+        raise GraphContentDenied(_graph_error(403))
+
+    card = message(attached=True)
+    card["attachments"][0].pop("contentUrl")
+    adapters.source.messages = [card]
+    adapters.source.resolve_file = denied
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "partial"
+    assert result.uploaded_bytes == 0

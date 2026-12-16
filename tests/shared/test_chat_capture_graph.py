@@ -1876,3 +1876,194 @@ async def test_host_lock_with_retry_after_prevents_immediate_library_request(sou
     calls = [r.url.path for r in requests if r.url.host == "graph.microsoft.com"]
     assert len(calls) == 2
     assert calls[1] == "/v1.0/sites/tenant-my.sharepoint.com"
+
+
+def _parent_listing(status, final):
+    first, requested = _library_handler()
+    folder = "/v1.0/drives/tmv/root:/Plans:/children"
+    denial = {400: "invalidRequest", 403: "accessDenied"}
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/Plan v2.docx") or path.startswith("/v1.0/shares/"):
+            return httpx.Response(status, json={"error": {"code": denial[status]}})
+        if path == folder:
+            requested.append(path)
+            if request.url.params.get("cursor"):
+                return final
+            return httpx.Response(200, json={"value": [{"id": "other", "name": "other.docx"}],
+                "@odata.nextLink": f"https://graph.microsoft.com{folder}?cursor=2"})
+        return first(request)
+
+    return handler, requested
+
+
+@pytest.mark.parametrize("status", [400, 403])
+async def test_rejected_reference_parent_listing_recovers_exact_file(source_factory, status):
+    make, *_ = source_factory
+    file = {"id": "recovered", "name": "Plan v2.docx", "file": {}, "parentReference": {"driveId": "tmv"}}
+    handler, requested = _parent_listing(status, httpx.Response(200, json={"value": [file]}))
+    async with make(handler) as source:
+        assert await source.resolve_file(LIBRARY_LINK) == file
+    assert len([p for p in requested if p.endswith("/children")]) == 2
+
+
+@pytest.mark.parametrize("status", [400, 403])
+async def test_rejected_reference_requires_complete_parent_evidence(source_factory, status):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    handler, _ = _parent_listing(status, httpx.Response(200, json={"value": []}))
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(LIBRARY_LINK)
+    assert _source_unavailable(caught.value, "CHAT_ATTACHMENT")
+    assert caught.value.status_code == status
+    assert not _source_unavailable(ChatGraphError("unconfirmed", status_code=status), "CHAT_ATTACHMENT")
+
+
+@pytest.mark.parametrize("last", [
+    httpx.Response(403, json={"error": {"code": "accessDenied"}}),
+    httpx.Response(404, json={"error": {"code": "itemNotFound"}}),
+    httpx.Response(200, json={"value": [{"id": "malformed"}]}),
+    httpx.Response(200, json={"value": [{"id": "wrong", "name": "Plan v2.docx", "file": {},
+                                         "parentReference": {"driveId": "elsewhere"}}]}),
+])
+async def test_inconclusive_parent_does_not_settle_file(source_factory, last):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    handler, _ = _parent_listing(403, last)
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(LIBRARY_LINK)
+    assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
+
+
+async def test_bad_download_request_tries_verified_graph_content(source_factory):
+    make, *_ = source_factory
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.host == "graph.microsoft.com":
+            return httpx.Response(200, content=b"yes")
+        return httpx.Response(400, json={"error": {"code": "invalidRequest"}})
+
+    item = {"id": "i", "size": 3, "parentReference": {"driveId": "d"},
+            "@microsoft.graph.downloadUrl": "https://tenant.sharepoint.com/bad"}
+    async with make(handler) as source:
+        async with source.open_file(item) as (chunks, *_):
+            assert b"".join([v async for v in chunks]) == b"yes"
+    assert calls == ["/bad", "/v1.0/drives/d/items/i/content"]
+
+
+async def _read_share_bytes(source, item):
+    async with source.open_file(item) as (stream, *_):
+        return b"".join([v async for v in stream])
+
+
+def _denied_content_case(last, *, changed=False):
+    item = {"id": "i", "size": 3, "parentReference": {"driveId": "d"}, "eTag": "v1",
+            "webUrl": "https://tenant.sharepoint.com/sites/team/docs/report.pdf"}
+    requests = []
+
+    def handler(request):
+        url = request.url
+        requests.append(url.path)
+        if url.path == "/v1.0/drives/d/items/i/content":
+            return httpx.Response(403, json={"error": {"code": "accessDenied"}})
+        if url.path.endswith("/driveItem"):
+            return httpx.Response(200, json={**item, "eTag": "v2" if changed else "v1"})
+        if url.path.endswith("/driveItem/content"):
+            return last
+        if url.host == "tenant.sharepoint.com" and url.path == "/download":
+            assert "authorization" not in request.headers
+            return httpx.Response(200, content=b"pdf")
+        return httpx.Response(418)
+    return item, handler, requests
+
+
+async def test_content_denied_retries_share_for_matching_file_version(source_factory):
+    make, *_ = source_factory
+    redirect = httpx.Response(302, headers={"Location": "https://tenant.sharepoint.com/download"})
+    item, handler, requests = _denied_content_case(redirect)
+    async with make(handler) as source:
+        async with source.open_file(item) as (chunks, *_):
+            assert b"".join([v async for v in chunks]) == b"pdf"
+    assert len([path for path in requests if path.endswith("/driveItem")]) == 2
+
+
+@pytest.mark.parametrize("status,code,settled", [(403, "accessDenied", True), (400, "invalidRequest", False),
+                                                   (403, "insufficient_claims", False), (404, "itemNotFound", False)])
+async def test_content_denied_requires_two_direct_graph_denials(source_factory, status, code, settled):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    item, handler, requests = _denied_content_case(httpx.Response(status, json={"error": {"code": code}}))
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await _read_share_bytes(source, item)
+    assert requests[-1].endswith("/driveItem/content")
+    assert _source_unavailable(caught.value, "CHAT_ATTACHMENT") is settled
+
+
+async def test_content_denied_never_reads_a_different_version(source_factory):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    item, handler, requests = _denied_content_case(httpx.Response(200, content=b"bad"), changed=True)
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await _read_share_bytes(source, item)
+    assert requests[-1].endswith("/driveItem")
+    assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
+
+
+@pytest.mark.parametrize("continued", [True, False])
+async def test_rejected_reference_page_limit_is_never_proof_of_absence(source_factory, continued):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    first, _ = _parent_listing(403, None)
+    pages = []
+
+    def handler(request):
+        if not request.url.path.endswith("/children"):
+            return first(request)
+        pages.append(request.url)
+        data = {"value": [{"name": "other", "id": str(len(pages))}]}
+        if continued or len(pages) < 5:
+            data["@odata.nextLink"] = f"https://graph.microsoft.com{request.url.path}?cursor={len(pages)}"
+        return httpx.Response(200, json=data)
+
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(LIBRARY_LINK)
+    assert len(pages) == 5
+    assert _source_unavailable(caught.value, "CHAT_ATTACHMENT") is not continued
+
+
+@pytest.mark.parametrize("case", ["external", "wait", "redirect", "later_removed"])
+async def test_content_denied_cannot_hide_an_unproven_result(source_factory, case):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    denied = httpx.Response(403, json={"error": {"code": "accessDenied"}}, headers={"Retry-After": "30"})
+    redirect = httpx.Response(302, headers={"Location": "https://tenant.sharepoint.com/denied"})
+    last = {"wait": denied, "redirect": redirect}.get(case, httpx.Response(200, content=b"pdf"))
+    item, first, requests = _denied_content_case(last)
+    if case == "external":
+        item["webUrl"] = "https://unrelated.example/report.pdf"
+
+    def handler(request):
+        if request.url.path == "/denied":
+            return httpx.Response(403, json={"error": {"code": "accessDenied"}})
+        if request.url.path.endswith("/driveItem") and request.url.path in requests:
+            return httpx.Response(404, json={"error": {"code": "itemNotFound"}})
+        return first(request)
+
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await _read_share_bytes(source, item)
+    assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")

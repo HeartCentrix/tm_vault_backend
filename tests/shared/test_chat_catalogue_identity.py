@@ -400,3 +400,20 @@ def test_existing_source_link_hash_still_verifies_while_new_capture_excludes_tok
         "697b9def38013e04a2d6a05e2c10149302b3c850982ae7fc520cac0239199591")
     fresh = api().CapturedChatItem("TEAMS_CHAT_MESSAGE", "m", None, raw, None, from_source=True)
     assert fresh.payload["attachments"][0]["contentUrl"] == "https://tenant.sharepoint.com/file#page=2"
+
+
+def test_evidence_note_redacts_historical_credentials_and_distinguishes_unavailable_from_lost():
+    from shared.chat_catalogue_identity import source_unavailable_note
+    meta = {"chat_catalogue_source_unavailable": True, "name": "plan.pdf",
+            "content_url": "https://user:pwd@tenant.sharepoint.com/plan.pdf?web=1&sig=abc&code=def#token=ghi",
+            "downloadUrl": "https://ignored.example/secret",
+            "chat_catalogue_source_exclusion": {"reason": "not_listed", "http_status": 403, "code": "accessDenied"}}
+    note = source_unavailable_note(meta)
+    assert "https://tenant.sharepoint.com/plan.pdf?web=1" in note
+    assert "HTTP 403 accessDenied" in note
+    assert "no file bytes" in note
+    for private in ("user", "pwd", "abc", "def", "ghi", "secret"):
+        assert private not in note
+    assert source_unavailable_note({**meta, "resolved": True}) is None
+    for bad in ("javascript:bad", "https://[bad", "https://host:bad", "https://host/\r\n", "https://a\\b"):
+        assert "Source link" not in source_unavailable_note({**meta, "content_url": bad})

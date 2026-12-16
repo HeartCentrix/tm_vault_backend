@@ -347,51 +347,66 @@ SNAPSHOT_REASON_SQL = ("COALESCE(ps.extra_data->>'failure_reason', ps.extra_data
 # Only the needed keys of each chat scope leave the database, not its chat id lists of every kind.
 SNAPSHOT_ISSUE_SQL = (
     "CASE WHEN ps.status::text IN ('PARTIAL','FAILED') THEN jsonb_build_object("
+    "'source_exclusions', ps.extra_data->'chat_source_exclusions', "
     "'archive', ps.extra_data::jsonb->'archive_failure_breakdown', "
     "'chats', (SELECT jsonb_agg(jsonb_build_object('incomplete', v->'incomplete_chats', "
     "'incomplete_count', v->'incomplete_chat_count', 'inaccessible', v->'inaccessible_chats', "
     "'fallback', v->'export_fallback_chats', 'names', v->'chat_names')) "
     "FROM jsonb_each(CASE WHEN jsonb_typeof(ps.extra_data::jsonb->'chat_catalogue_scopes') = 'object' "
-    "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) END")
+    "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) "
+    "WHEN ps.status::text = 'COMPLETED' AND ps.extra_data->'chat_source_exclusions' IS NOT NULL "
+    "THEN jsonb_build_object('source_exclusions', ps.extra_data->'chat_source_exclusions') END")
 
 ISSUE_LIST_CAP = 50
 
 
-def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, Any]:
-    """Drilldown fields behind a PARTIAL/FAILED snapshot, from SNAPSHOT_ISSUE_SQL's row.
+def _append_chat_scope(scope, lists):
+    names = scope.get("names") if isinstance(scope.get("names"), dict) else {}
+    entries = {
+        "incomplete": scope.get("incomplete") or [],
+        "inaccessible": scope.get("inaccessible") or [],
+        # Plain chat ids: these chats were captured from the Teams export, not refused.
+        "exportFallback": [{"chat_id": c} for c in scope.get("fallback") or [] if isinstance(c, str)],
+    }
+    for key, rows in entries.items():
+        lists[key] += [{"chatId": r.get("chat_id"), "name": names.get(r.get("chat_id")), "reason": r.get("reason")}
+                       for r in rows if isinstance(r, dict)]
+    count = scope.get("incomplete_count")
+    return count if isinstance(count, int) else len(entries["incomplete"])
 
-    archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
-    10 folder groups). chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when
-    the run recorded them. attachmentsSkipped: mail attachments given up on ({why: n}), any status.
-    """
-    out: Dict[str, Any] = {}
-    issue = issue if isinstance(issue, dict) else {}
-    archive = issue.get("archive")
-    if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
-        out["archiveGaps"] = archive
+
+def _chat_gaps(issue, out):
     lists: Dict[str, list] = {"incomplete": [], "inaccessible": [], "exportFallback": []}
     incomplete_count = 0
     for scope in issue.get("chats") or ():
         if not isinstance(scope, dict):
             continue
-        names = scope.get("names") if isinstance(scope.get("names"), dict) else {}
-        entries = {
-            "incomplete": scope.get("incomplete") or [],
-            "inaccessible": scope.get("inaccessible") or [],
-            # Plain chat ids: these chats were captured from the Teams export, not refused.
-            "exportFallback": [{"chat_id": c} for c in scope.get("fallback") or [] if isinstance(c, str)],
-        }
-        for key, rows in entries.items():
-            lists[key] += [{"chatId": r.get("chat_id"), "name": names.get(r.get("chat_id")), "reason": r.get("reason")}
-                           for r in rows if isinstance(r, dict)]
-        count = scope.get("incomplete_count")
-        incomplete_count += count if isinstance(count, int) else len(entries["incomplete"])
+        incomplete_count += _append_chat_scope(scope, lists)
     if incomplete_count or any(lists.values()):
         chat_gaps: Dict[str, Any] = {"incompleteCount": incomplete_count}
         for key, rows in lists.items():
             chat_gaps[key + "Total"] = len(rows)
             chat_gaps[key] = rows[:ISSUE_LIST_CAP]
         out["chatGaps"] = chat_gaps
+
+
+def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, Any]:
+    """Drilldown fields from SNAPSHOT_ISSUE_SQL, including completed chats with exclusions.
+
+    archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
+    10 folder groups). chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when
+    the run recorded them. chatSourceExclusions counts published metadata without file bytes.
+    attachmentsSkipped counts missing mail attachments by reason for any status.
+    """
+    out: Dict[str, Any] = {}
+    issue = issue if isinstance(issue, dict) else {}
+    excluded = issue.get("source_exclusions")
+    if type(excluded) is int and excluded > 0:
+        out["chatSourceExclusions"] = {"metadataOnlyItems": excluded, "fileBytesCaptured": False}
+    archive = issue.get("archive")
+    if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
+        out["archiveGaps"] = archive
+    _chat_gaps(issue, out)
     if isinstance(attachments_skipped, dict):
         skipped = {k: v for k, v in attachments_skipped.items() if isinstance(v, int) and v > 0}
         if skipped:

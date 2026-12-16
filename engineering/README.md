@@ -3,6 +3,7 @@
 | Question | Evidence |
 | --- | --- |
 | How are repeated archive count gaps checked and reported? | [Folder recovery and Activity evidence](archive-folder-reconciliation.md) |
+| What was saved when a chat completed without file bytes? | [Source exclusions, recovery routes and links](teams-link-diagnostics.md#when-a-chat-completes-with-source-exclusions) |
 | Why did TM Vault reject a Teams attachment link? | [URL checks, safe metadata and worker logs](teams-link-diagnostics.md) |
 | How can a finished backup still be running after repeated timeouts? | [Parent retries, copy ownership and independent recovery](backup-settlement-1216.md) |
 | What changed for the December 15 archive and Teams incidents? | [Sections 2–8, measurements and recovery checks](backup-recovery-1216.md) |
