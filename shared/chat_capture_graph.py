@@ -771,6 +771,8 @@ class StrictChatGraphSource:
                 await self._json(f"{self._client.GRAPH_URL}/sites/{_component(host)}")
                 self._foreign_hosts[host] = False
             except ChatGraphError as exc:
+                if exc.status_code == 423 and not exc.can_check_locked_file:
+                    raise
                 if exc.status_code != 400:
                     return False
                 self._foreign_hosts[host] = True

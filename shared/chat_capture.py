@@ -241,6 +241,19 @@ class ChatObservationLedger:
                        _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason,
                        frames, details, resource_progress.label())
 
+    def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending):
+        """Only a settled source absence may replace a required binary with metadata."""
+        graph_id = child["id"]
+        self.failure(observation, kind, error, graph_id, parent_id)
+        if not _source_unavailable(error, kind, graph_id):
+            stats.unresolved += 1
+            return
+        self.unavailable(observation, kind, graph_id, parent_id)
+        captured = CapturedChatItem(kind, graph_id, parent_id,
+                                    {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
+        if self.record(observation, captured) and observation == 0:
+            pending.append(captured)
+
     def unavailable(self, observation, item_type, graph_id, parent_graph_id):
         """Microsoft could not serve this listed child's bytes: not a required binary."""
         key = qualified_chat_item_key(self.scope.chat_id, item_type, graph_id, parent_graph_id)
@@ -783,15 +796,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
         except _STOPS_CAPTURE:
             raise
         except Exception as exc:
-            ledger.failure(observation, kind, exc, child["id"], identifier)
-            if _source_unavailable(exc, kind, child["id"]):
-                ledger.unavailable(observation, kind, child["id"], identifier)
-                captured = CapturedChatItem(kind, child["id"], identifier,
-                                            {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
-                if ledger.record(observation, captured) and observation == 0:
-                    pending.append(captured)
-            else:
-                stats.unresolved += 1
+            ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending)
 
     try:
         await _observe_pages(scope=scope, keeper=keeper, factory=factory, source=source, ledger=ledger,

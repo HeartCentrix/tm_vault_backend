@@ -1858,3 +1858,21 @@ async def test_locked_download_has_one_bounded_fallback_and_keeps_lock(source_fa
                 pytest.fail("locked file was opened")
     assert raised.value.status_code == 423
     assert sum(r.url.host == "graph.microsoft.com" for r in requests) == (0 if retry_after else 1)
+
+
+async def test_host_lock_with_retry_after_prevents_immediate_library_request(source_factory):
+    make, requests, *_ = source_factory
+
+    def reply(request):
+        if request.url.path.startswith("/v1.0/shares/"):
+            return httpx.Response(403)
+        return httpx.Response(423, headers={"Retry-After": "120"})
+
+    async with make(reply) as source:
+        with pytest.raises(ChatGraphError) as failure:
+            await source.resolve_file(DEAD_LINK)
+    assert failure.value.status_code == 423
+    assert failure.value.retry_after == 120
+    calls = [r.url.path for r in requests if r.url.host == "graph.microsoft.com"]
+    assert len(calls) == 2
+    assert calls[1] == "/v1.0/sites/tenant-my.sharepoint.com"
