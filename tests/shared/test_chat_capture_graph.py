@@ -726,14 +726,34 @@ async def test_inconclusive_host_check_never_marks_external(source_factory, host
         assert (await source.resolve_file(DEAD_LINK))["id"] == "item"
 
 
-async def test_locked_site_is_not_retried_by_path(source_factory):
-    from shared.chat_capture_graph import ChatGraphError
+async def test_locked_share_can_still_resolve_a_readable_drive_path(source_factory):
     make, *_ = source_factory
     handler, requested = _dead_link_handler(share_status=423)
     async with make(handler) as source:
+        assert (await source.resolve_file(DEAD_LINK))["id"] == "item"
+    assert len(requested) == 4
+    assert requested[-1].startswith("/v1.0/drives/docs/root:/")
+
+
+@pytest.mark.parametrize("site_status,item_status", [(423, 200), (404, 200), (200, 404), (200, 410)])
+async def test_locked_share_is_not_lost_or_reported_deleted(source_factory, site_status, item_status):
+    make, *_ = source_factory
+    handler, requested = _dead_link_handler(share_status=423, site_status=site_status, item_status=item_status)
+    async with make(handler) as source:
         with pytest.raises(ChatGraphError) as raised:
             await source.resolve_file(DEAD_LINK)
-    assert raised.value.status_code == 423 and len(requested) == 1
+    assert raised.value.status_code == 423
+    assert len(requested) == (4 if site_status == 200 else 2)
+
+
+async def test_locked_share_respects_retry_after_before_an_alternate_request(source_factory):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(423, headers={"Retry-After": "600"})) as source:
+        with pytest.raises(ChatGraphError) as raised:
+            await source.resolve_file(DEAD_LINK)
+    assert raised.value.status_code == 423
+    assert raised.value.retry_after == 600
+    assert sum(r.url.host == "graph.microsoft.com" for r in requests) == 1
 
 
 async def test_documented_onedrive_short_share_url_is_resolved(source_factory):
@@ -1803,3 +1823,56 @@ async def test_content_fallback_also_handles_a_direct_graph_body(source_factory)
             assert size == 6
     assert [r.url.path for r in requests if r.url.host != "login.microsoftonline.com"] == [
         "/v1.0/drives/drive/items/item/content"]
+
+
+async def test_locked_download_can_still_be_read_through_graph_content(source_factory):
+    make, requests, *_ = source_factory
+
+    def respond(request):
+        if request.url.host == "graph.microsoft.com":
+            assert request.url.path == "/v1.0/drives/drive/items/item/content"
+            return httpx.Response(200, content=b"abcdef")
+        return httpx.Response(423, json={"error": {"code": "notAllowed"}})
+
+    async with make(respond) as source:
+        async with source.open_file(FILE) as (chunks, _, _):
+            assert b"".join([chunk async for chunk in chunks]) == b"abcdef"
+    assert [r.url.host for r in requests if r.url.host != "login.microsoftonline.com"] == [
+        "tenant.sharepoint.com", "graph.microsoft.com"]
+
+
+@pytest.mark.parametrize("next_status,retry_after", [(423, None), (404, None), (410, None), (200, "600")])
+async def test_locked_download_has_one_bounded_fallback_and_keeps_lock(source_factory, next_status, retry_after):
+    make, requests, *_ = source_factory
+
+    def respond(request):
+        if request.url.host == "graph.microsoft.com":
+            return httpx.Response(next_status)
+        headers = {"Retry-After": retry_after} if retry_after else {}
+        return httpx.Response(423, headers=headers, json={"error": {"code": "notAllowed"}})
+
+    async with make(respond) as source:
+        opening = source.open_file(FILE)
+        with pytest.raises(ChatGraphError) as raised:
+            async with opening:
+                pytest.fail("locked file was opened")
+    assert raised.value.status_code == 423
+    assert sum(r.url.host == "graph.microsoft.com" for r in requests) == (0 if retry_after else 1)
+
+
+async def test_host_lock_with_retry_after_prevents_immediate_library_request(source_factory):
+    make, requests, *_ = source_factory
+
+    def reply(request):
+        if request.url.path.startswith("/v1.0/shares/"):
+            return httpx.Response(403)
+        return httpx.Response(423, headers={"Retry-After": "120"})
+
+    async with make(reply) as source:
+        with pytest.raises(ChatGraphError) as failure:
+            await source.resolve_file(DEAD_LINK)
+    assert failure.value.status_code == 423
+    assert failure.value.retry_after == 120
+    calls = [r.url.path for r in requests if r.url.host == "graph.microsoft.com"]
+    assert len(calls) == 2
+    assert calls[1] == "/v1.0/sites/tenant-my.sharepoint.com"

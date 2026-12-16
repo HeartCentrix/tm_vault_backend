@@ -67,6 +67,7 @@ class ChatObservationLedger:
         self.observation_hash_version = validate_observation_hash_version(observation_hash_version)
         self.scope = scope
         self.external_references = 0
+        self._has_file_locks = False
         handle = tempfile.NamedTemporaryFile(prefix="chat-observation-", suffix=".sqlite", delete=False)
         self.path = handle.name
         handle.close()
@@ -190,6 +191,21 @@ class ChatObservationLedger:
     def durable_count(self, observation):
         return self.db.execute("SELECT COUNT(*) FROM observed WHERE pass=? AND binary=1", (observation,)).fetchone()[0]
 
+    def _retain_lock(self, error, graph_id, parent_id):
+        wait = getattr(error, "retry_after", None)
+        if not wait or wait <= 0:
+            return
+        if not self._has_file_locks:
+            self.db.execute("CREATE TABLE locks (parent TEXT, child TEXT, until REAL, PRIMARY KEY(parent, child))")
+            self._has_file_locks = True
+        self.db.execute("INSERT OR REPLACE INTO locks VALUES (?,?,?)", (parent_id, graph_id, time.monotonic() + wait))
+
+    def lock_active(self, graph_id, parent_id):
+        """Do not repeat the first pass's locked request while Retry-After is active."""
+        return self._has_file_locks and self.db.execute(
+            "SELECT 1 FROM locks WHERE parent=? AND child=? AND until>?",
+            (parent_id, graph_id, time.monotonic())).fetchone() is not None
+
     def failure(self, observation, phase, error, graph_id=None, parent_id=None):
         # External cards retain their metadata and unavailable marker. Counting
         # every card as an error can bury genuine failures in a large chat.
@@ -200,6 +216,8 @@ class ChatObservationLedger:
         status = getattr(error, "status_code", None)
         if type(status) is not int:
             status = None
+        if phase == "CHAT_ATTACHMENT" and status == 423:
+            self._retain_lock(error, graph_id, parent_id)
         target = getattr(error, "target_diagnostics", None) if isinstance(error, ChatGraphError) else None
         details = ""
         if target:
@@ -222,6 +240,19 @@ class ChatObservationLedger:
                        observation, phase, type(error).__name__, status,
                        _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason,
                        frames, details, resource_progress.label())
+
+    def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending):
+        """Only a settled source absence may replace a required binary with metadata."""
+        graph_id = child["id"]
+        self.failure(observation, kind, error, graph_id, parent_id)
+        if not _source_unavailable(error, kind, graph_id):
+            stats.unresolved += 1
+            return
+        self.unavailable(observation, kind, graph_id, parent_id)
+        captured = CapturedChatItem(kind, graph_id, parent_id,
+                                    {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
+        if self.record(observation, captured) and observation == 0:
+            pending.append(captured)
 
     def unavailable(self, observation, item_type, graph_id, parent_graph_id):
         """Microsoft could not serve this listed child's bytes: not a required binary."""
@@ -487,7 +518,8 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
         return await source_client.resolve_file(payload.get("contentUrl"))
     except ChatGraphError as exc:
         code = getattr(exc, "code", None)
-        if code == EXTERNAL_TENANT_FILE or (code != UNTRUSTED_TARGET and exc.status_code not in (400, 403, 404)):
+        can_lookup = code == UNTRUSTED_TARGET or exc.can_check_locked_file or exc.status_code in (400, 403, 404)
+        if code == EXTERNAL_TENANT_FILE or not can_lookup:
             raise
         known = await _known_file(factory, scope, graph_id, parent_id)
         if known is None:
@@ -495,9 +527,7 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
         try:
             return await source_client.refresh_file(*known)
         except ChatGraphError as failure:
-            if getattr(exc, "target_diagnostics", None) and not getattr(failure, "target_diagnostics", None):
-                failure.target_diagnostics = exc.target_diagnostics
-            raise
+            raise failure.after_alternate(exc) from None
 
 
 async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
@@ -752,6 +782,9 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             await _stage(factory, keeper, batch)
 
     async def capture_binary(kind, child, identifier, marker):
+        if kind == "CHAT_ATTACHMENT" and ledger.lock_active(child["id"], identifier):
+            stats.unresolved += 1
+            return
         try:
             captured = await _binary(scope=scope, keeper=keeper, factory=factory, storage=storage,
                 source_client=source, item_type=kind, graph_id=child["id"], parent_id=identifier,
@@ -763,15 +796,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
         except _STOPS_CAPTURE:
             raise
         except Exception as exc:
-            ledger.failure(observation, kind, exc, child["id"], identifier)
-            if _source_unavailable(exc, kind, child["id"]):
-                ledger.unavailable(observation, kind, child["id"], identifier)
-                captured = CapturedChatItem(kind, child["id"], identifier,
-                                            {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
-                if ledger.record(observation, captured) and observation == 0:
-                    pending.append(captured)
-            else:
-                stats.unresolved += 1
+            ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending)
 
     try:
         await _observe_pages(scope=scope, keeper=keeper, factory=factory, source=source, ledger=ledger,
