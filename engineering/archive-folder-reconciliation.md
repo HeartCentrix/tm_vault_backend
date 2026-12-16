@@ -102,7 +102,24 @@ of one message. Either feed can be insufficient alone.
 | Two scoped dev archives, one item removed from each ordinary response twice, metadata also withheld on one | Full and unchanged incremental runs recovered the gap. Readback of 1 and 19 objects matched separate Graph exports byte for byte. Incrementals reused verified content with zero new bytes. |
 | Additional live checks | One unaffected folder, two root listings and three child listings. Direct child sets matched at 5, 10 and 10. A real incomplete alternate feed was rejected. |
 
-Dev checks used synthetic Microsoft 365 accounts, isolated PostgreSQL and local SeaweedFS.
+## Live recovery across three snapshots
+
+The scoped test used two actual dev messages. A test adapter withheld one from the first
+snapshot's ordinary reads. The live delta feed independently omitted the same message.
+The adapter passed through the unmodified responses on the next two incrementals.
+
+| Run | Published state | New bytes | Independent Graph exports matched on readback |
+| --- | --- | ---: | ---: |
+| Full with the injected omission | Partial | 125,390 | 1 of 2 |
+| Incremental with ordinary responses restored | Completed | 3,988 | 2 of 2 |
+| Unchanged incremental | Completed | 0 | 2 of 2 |
+
+The Activity handler returned one failed check with declared count 1, observed count 0
+and outcome reason `incomplete_delta`. The next run recovered the missing message.
+The original partial snapshot retained its history.
+
+The archive, restore, worker and Activity suites passed 412 tests on PostgreSQL 18.
+Nine live checks used synthetic Microsoft 365 accounts, isolated PostgreSQL and local SeaweedFS.
 These checks cannot identify the historical missing folders or establish a customer outcome.
 
 Run the regression tests with the repository's disposable PostgreSQL fixture.
