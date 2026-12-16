@@ -2667,7 +2667,9 @@ async def test_locked_reference_uses_prior_graph_identity_without_certifying_a_m
 
 @pytest.mark.parametrize("status", [400, 403])
 async def test_source_exclusion_requires_proof_persists_through_resume_and_recovers(store, adapters, status, caplog):
-    from shared import chat_capture
+    import httpx
+    import json
+    from shared import chat_capture, chat_trace
     from shared.chat_capture_graph import GraphContentDenied, GraphFileNotListed
     from shared.chat_catalogue_identity import SOURCE_EXCLUSION_FIELD, source_unavailable_note
     source = adapters.source
@@ -2680,6 +2682,8 @@ async def test_source_exclusion_requires_proof_persists_through_resume_and_recov
     failure.code = "invalidRequest" if status == 400 else "accessDenied"
 
     async def rejected(url):
+        request = httpx.Request("GET", "https://graph.microsoft.com/v1.0/shares/u!private/driveItem")
+        chat_trace.response(httpx.Response(status, request=request), "metadata")
         if status == 400:
             raise GraphFileNotListed(failure, failure)
         raise GraphContentDenied(failure)
@@ -2688,6 +2692,10 @@ async def test_source_exclusion_requires_proof_persists_through_resume_and_recov
     scope, result = await run_capture(store, adapters)
     assert result.outcome == "complete"
     assert result.uploaded_bytes == 0
+    rows = [json.loads(r.getMessage()[len(chat_trace.MARKER):]) for r in caplog.records
+            if r.getMessage().startswith(chat_trace.MARKER)]
+    assert rows and {r["stage"] for r in rows} == {"metadata", "metadata_only"}
+    assert all(r["snapshot"] == str(scope.snapshot_id) and r["source_url"] == link for r in rows)
     async with store.factory() as db:
         version = (await db.scalars(select(ChatItemVersion).where(
             ChatItemVersion.item_type == "CHAT_ATTACHMENT", ChatItemVersion.chat_id == scope.chat_id))).one()

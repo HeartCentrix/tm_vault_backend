@@ -2175,6 +2175,7 @@ async def test_refused_drive_redirect_tries_version_pinned_share_without_contact
 @pytest.mark.parametrize("viewer", [
     "/sites/Team/TMV%20Docs/Forms/AllItems.aspx",
     "/sites/Team/_layouts/15/onedrive.aspx",
+    "/sites/Team/_layouts/15/download.aspx",
     "/_layouts/15/onedrive.aspx",
     "/my",
 ])
@@ -2184,7 +2185,8 @@ async def test_viewer_uses_file_selector_instead_of_looking_up_the_page(source_f
     base, _ = _library_handler()
     filename = "A+B #2026 %23 日本語.txt"
     selector = quote("/sites/Team/TMV Docs/Plans/" + filename, safe="")
-    link = "https://tenant.sharepoint.com" + viewer + "?id=" + selector + "&viewid=ignored"
+    key = "SourceUrl" if viewer.endswith("download.aspx") else "id"
+    link = "https://tenant.sharepoint.com" + viewer + "?" + key + "=" + selector + "&viewid=ignored"
     wanted = {"id": "i", "name": filename, "file": {}, "parentReference": {"driveId": "tmv"}}
 
     def serve(request):
@@ -2223,10 +2225,11 @@ _DOC_GUID = "f0b1017d-0a72-4b35-9b61-f2fd53615edd"
 @pytest.mark.parametrize("status", [400, 404])
 @pytest.mark.parametrize("wrong", [False, True])
 @pytest.mark.parametrize("other", [403, 404])
-async def test_office_viewer_recovers_by_verified_document_guid_across_site_libraries(source_factory, status, wrong, other):
+@pytest.mark.parametrize("page", ["Doc.aspx?sourcedoc", "download.aspx?UniqueId"])
+async def test_office_viewer_recovers_by_verified_document_guid_across_site_libraries(source_factory, status, wrong, other, page):
     make, *_ = source_factory
     handler, _ = _library_handler()
-    url = ("https://tenant.sharepoint.com/:w:/r/sites/Team/_layouts/15/Doc.aspx?sourcedoc=%7B"
+    url = ("https://tenant.sharepoint.com/:w:/r/sites/Team/_layouts/15/" + page + "=%7B"
            + _DOC_GUID.upper() + "%7D&file=stale-name.docx")
     target = {"id": "canonical", "name": "renamed.docx", "file": {}, "parentReference": {"driveId": "tmv"},
               "listItem": {"sharepointIds": {"listItemUniqueId": "wrong" if wrong else _DOC_GUID}}}
@@ -2342,3 +2345,104 @@ async def test_inconclusive_404_still_tries_saved_id_and_does_not_settle(source_
         monkeypatch.setattr(chat_capture, "_known_file", known)
         item = await chat_capture._resolve_attachment(None, None, source, "attachment", "message", {"contentUrl": link})
         assert item["id"] == "known"
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 423])
+async def test_trace_retains_original_and_actual_recovery_paths_without_share_credentials(
+        status, source_factory, caplog):
+    from shared import chat_trace
+    make, *_ = source_factory
+    base, _ = _library_handler()
+    selector = "%2Fsites%2FTeam%2FTMV%20Docs%2FPlans%2FPlan%20v2.docx"
+    link = "https://tenant.sharepoint.com/sites/Team/TMV%20Docs/Forms/AllItems.aspx?id=" + selector
+    original = link + "&sig=HIDDEN&authkey=HIDDEN#HIDDEN"
+
+    def handler(request):
+        if request.url.path.startswith("/v1.0/shares/"):
+            return httpx.Response(status, headers={"request-id": "12345678-1234-1234-1234-123456789001"},
+                                  json={"error": {"code": "invalidRequest", "message": "HIDDEN"}})
+        return base(request)
+
+    async with make(handler) as source:
+        with chat_trace.reference("12345678-1234-1234-1234-123456789000", "chat", "parent", "att", original):
+            assert (await source.resolve_file(original))["id"] == "item"
+    events = _trace_rows(caplog)
+    assert events[0]["source_url"] == link
+    assert events[0]["path"] == "/v1.0/shares/[redacted]/driveItem"
+    assert events[0]["status"] == status and events[0]["share_input"] == link
+    assert events[0]["request_id"].endswith("9001")
+    assert events[-2]["path"] == "/v1.0/drives/tmv/root:/Plans/Plan%20v2.docx"
+    assert events[-1]["stage"] == "resolved"
+    assert len({r["trace_id"] for r in events}) == 1
+    assert all(r["attachment_id"] == "att" for r in events)
+
+
+def _trace_rows(caplog):
+    import json
+    rows = [r.getMessage() for r in caplog.records if r.getMessage().startswith("chat_reference_trace ")]
+    assert rows and not any("HIDDEN" in r or "/u!" in r for r in rows)
+    return [json.loads(r.split(" ", 1)[1]) for r in rows]
+
+@pytest.mark.parametrize("query", [
+    "SourceUrl=https://other.sharepoint.com/sites/Team/Docs/f.txt",
+    "SourceUrl=https://tenant.sharepoint.com/sites/Other/Docs/f.txt",
+    "SourceUrl=https://tenant.sharepoint.com/sites/Team/Docs/a%252Fb.txt",
+    "SourceUrl=https://tenant.sharepoint.com/sites/Team/Docs/%252e%252e/f.txt",
+    "SourceUrl=https://name@tenant.sharepoint.com/sites/Team/Docs/f.txt",
+    "SourceUrl=https://tenant.sharepoint.com:99/sites/Team/Docs/f.txt",
+    "SourceUrl=https://tenant.sharepoint.com/sites/Team/Docs/a%3Fsig%3Dsecret",
+    "SourceUrl=/sites/Team/Docs/f.txt&UniqueID=" + _DOC_GUID,
+    "SourceUrl=/sites/Team/Docs/f.txt&sourceurl=/sites/Team/Docs/g.txt",
+    "UniqueId=/sites/Team/Docs/f.txt", "UniqueId=invalid", "token=ignored",
+])
+def test_download_page_requires_one_unambiguous_same_site_file(query):
+    from shared.graph_file_reference import library_target
+    from urllib.parse import urlsplit
+
+    with pytest.raises(ValueError):
+        library_target(urlsplit("https://tenant.sharepoint.com/sites/Team/_layouts/15/download.aspx?" + query))
+
+
+def test_download_page_absolute_url_preserves_literal_escapes():
+    from shared.graph_file_reference import library_target
+    from urllib.parse import quote, urlsplit
+
+    prefix = "https://tenant.sharepoint.com/sites/Team/"
+    nested = prefix + "Docs/A%23%20%2B%2523.docx"
+    link = prefix + "_layouts/15/download.aspx?SourceUrl=" + quote(nested, safe="")
+    assert library_target(urlsplit(link)) == (["sites", "Team", "Docs", "A# +%23.docx"], None)
+
+@pytest.mark.parametrize("link", [
+    "https://1drv.ms/u/s!HIDDEN?e=HIDDEN",
+    "https://tenant.sharepoint.com/:w:/s/Team/HIDDEN?e=HIDDEN",
+    "https://tenant.sharepoint.com/:x:/g/personal/user/HIDDEN?e=HIDDEN",
+    "https://tenant.sharepoint.com/sites/T/_layouts/15/guestaccess.aspx?docid=HIDDEN&authkey=HIDDEN",
+])
+@pytest.mark.parametrize("status", [200, 400, 404])
+async def test_share_only_references_round_trip_once_through_graph(source_factory, link, status, caplog):
+    from shared import chat_trace
+    from shared.graph_file_reference import embedded_share_url
+    make, requests, *_ = source_factory
+
+    def serve(request):
+        assert request.url.host == "graph.microsoft.com"
+        if request.url.path.startswith("/v1.0/sites/"):
+            return httpx.Response(200, json={"id": "site"})
+        path = request.url.path.removeprefix("/v1.0")
+        assert embedded_share_url(path) == link
+        if status == 200:
+            return httpx.Response(200, json={"id": "item", "parentReference": {"driveId": "drive"}})
+        return httpx.Response(status, json={"error": {"code": "itemNotFound" if status == 404 else "invalidRequest"}})
+
+    async with make(serve) as source:
+        if status == 200:
+            assert (await source.resolve_file(link))["id"] == "item"
+        else:
+            with pytest.raises(ChatGraphError), chat_trace.reference(
+                    "12345678-1234-1234-1234-123456789000", "chat", "parent", "att", link):
+                await source.resolve_file(link)
+            events = _trace_rows(caplog)
+            assert events[0]["status"] == status
+            assert events[0]["source_sha256"] == events[0]["share_input_sha256"]
+            assert events[-1]["stage"] == "failed"
+    assert sum("/shares/" in r.url.path for r in requests) == 1

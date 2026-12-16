@@ -5,6 +5,7 @@
 | Which folder or SQL statement is holding up an archive? | [Archive worker diagnostics](archive-diagnostics.md) |
 | How are repeated archive count gaps checked and reported? | [Folder recovery and Activity evidence](archive-folder-reconciliation.md) |
 | What was saved when a chat completed without file bytes? | [Source exclusions, recovery routes and links](teams-link-diagnostics.md#when-a-chat-completes-with-source-exclusions) |
+| Which URL did Teams supply and which path did the worker try? | [Trace a request and check file recovery](teams-link-diagnostics.md#tracing-an-attachment-request) |
 | Can an attachment 400 or 404 be caused by the requested path? | [Viewer URLs, identity checks and recovery tests](teams-link-diagnostics.md#attachment-failures-with-http-400-or-404) |
 | Can a valid Teams file link fail in our resolver? | [Graph URL handling and restore verification](teams-link-diagnostics.md#graph-endpoints-in-teams-messages) |
 | Why did TM Vault reject a Teams attachment link? | [URL checks, safe metadata and worker logs](teams-link-diagnostics.md) |

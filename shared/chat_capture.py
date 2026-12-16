@@ -24,7 +24,7 @@ from sqlalchemy import Text, and_, any_, bindparam, delete, exists, func, or_, s
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
-from shared import chat_catalogue as catalogue, resource_progress
+from shared import chat_catalogue as catalogue, chat_trace, resource_progress
 from shared.chat_catalogue_identity import (
     SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD, source_reference_url,
     CaptureEvidence, CaptureResult, CapturedChatItem, ChatContentDescriptor,
@@ -104,6 +104,12 @@ class ChatObservationLedger:
     def __enter__(self):
         return self
 
+    def _label(self):
+        snapshot_id = getattr(self.scope, "snapshot_id", None)
+        if snapshot_id is None:
+            return resource_progress.label()
+        return f"{resource_progress.label(snapshot=False)} snapshot={snapshot_id}"
+
     def __exit__(self, *exc):
         self.db.close()
         os.unlink(self.path)
@@ -112,7 +118,7 @@ class ChatObservationLedger:
 
         for (reason, status, code), count in self.exclusions.items():
             logger.info("chat_source_exclusion source=microsoft_365 reason=%s http_status=%s code=%s observations=%d bytes_saved=false %s",
-                        reason, status, code, count, resource_progress.label())
+                        reason, status, code, count, self._label())
 
     def expect(self, observation, item_type, graph_id, parent_graph_id, *, required):
         key = qualified_chat_item_key(self.scope.chat_id, item_type, graph_id, parent_graph_id)
@@ -257,7 +263,7 @@ class ChatObservationLedger:
         logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s frames=%s%s %s",
                        observation, phase, type(error).__name__, status,
                        _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason,
-                       frames, details, resource_progress.label())
+                       frames, details, self._label())
 
     def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending):
         """Only a settled source absence may replace a required binary with metadata."""
@@ -278,11 +284,12 @@ class ChatObservationLedger:
             self.failure(observation, kind, error, graph_id, parent_id)
         if not settled:
             stats.unresolved += 1
-            return
+            return False
         self.unavailable(observation, kind, graph_id, parent_id, evidence)
         captured = _unavailable_child(kind, child, parent_id, evidence)
         if self.record(observation, captured) and observation == 0:
             pending.append(captured)
+        return True
 
     def unavailable(self, observation, item_type, graph_id, parent_graph_id, evidence=None):
         """Microsoft could not serve this listed child's bytes: not a required binary."""
@@ -834,18 +841,20 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
         if kind == "CHAT_ATTACHMENT" and ledger.lock_active(child["id"], identifier):
             stats.unresolved += 1
             return
-        try:
-            captured = await _binary(scope=scope, keeper=keeper, factory=factory, storage=storage,
-                source_client=source, item_type=kind, graph_id=child["id"], parent_id=identifier,
-                payload=child, stage=observation == 0, file_versions=file_versions,
-                hosted_marker=marker if kind == "CHAT_HOSTED_CONTENT" else None, file_inflight=file_inflight,
-                deferred=pending)
-            if ledger.record(observation, captured):
-                stats.verified_binary += 1
-        except _STOPS_CAPTURE:
-            raise
-        except Exception as exc:
-            ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending)
+        with chat_trace.reference(scope.snapshot_id, scope.chat_id, identifier, child["id"], child.get("contentUrl")) as trace:
+            try:
+                captured = await _binary(scope=scope, keeper=keeper, factory=factory, storage=storage,
+                    source_client=source, item_type=kind, graph_id=child["id"], parent_id=identifier,
+                    payload=child, stage=observation == 0, file_versions=file_versions,
+                    hosted_marker=marker if kind == "CHAT_HOSTED_CONTENT" else None, file_inflight=file_inflight,
+                    deferred=pending)
+                if ledger.record(observation, captured):
+                    stats.verified_binary += 1
+            except _STOPS_CAPTURE:
+                raise
+            except Exception as exc:
+                settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending)
+                trace["end"] = "metadata_only" if settled else "unresolved"
 
     try:
         await _observe_pages(scope=scope, keeper=keeper, factory=factory, source=source, ledger=ledger,
@@ -2223,8 +2232,9 @@ async def _refetch_changed_files(*, scope, keeper, factory, storage, source, led
     try:
         for key, graph_id, parent_id, payload, seen in changed:
             await _remove_staged_item(factory, keeper, scope, key)
-            captured = await _binary(scope=scope, keeper=keeper, factory=factory, storage=storage, source_client=source,
-                item_type="CHAT_ATTACHMENT", graph_id=graph_id, parent_id=parent_id, payload=payload, stage=True)
+            with chat_trace.reference(scope.snapshot_id, scope.chat_id, parent_id, graph_id, payload.get("contentUrl")):
+                captured = await _binary(scope=scope, keeper=keeper, factory=factory, storage=storage, source_client=source,
+                    item_type="CHAT_ATTACHMENT", graph_id=graph_id, parent_id=parent_id, payload=payload, stage=True)
             semantic = observation_semantic(captured, observation_hash_version)
             if semantic != seen:
                 return False
@@ -2424,8 +2434,8 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                         movement, first.conflicts, movement_reason = True, 1, str(exc)
                     if movement:
                         mismatch = {**ledger.difference_details(), "movement_reason": movement_reason}
-                        logger.warning("chat_source_movement attempt_id=%s chat=%s retry=%s reason=%s only_first=%s only_second=%s changed=%s",
-                                       lease.attempt_id, scope.chat_id, retry, movement_reason,
+                        logger.warning("chat_source_movement snapshot=%s attempt_id=%s chat=%s retry=%s reason=%s only_first=%s only_second=%s changed=%s",
+                                       scope.snapshot_id, lease.attempt_id, scope.chat_id, retry, movement_reason,
                                        mismatch.get("only_first"), mismatch.get("only_second"), mismatch.get("changed"))
                         async def save_mismatch(session, mismatch=mismatch):
                             attempt, _ = await catalogue._attempt(session, keeper.lease)

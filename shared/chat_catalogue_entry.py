@@ -680,15 +680,15 @@ async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id
         try:
             changed, link = await source.message_delta(saved["link"])
         except Exception as exc:
-            logging.getLogger(__name__).warning("chat_delta_resume_failed resource=%s error=%s %s",
-                                                resource_id, type(exc).__name__, str(exc)[:200])
+            logging.getLogger(__name__).warning("chat_delta_resume_failed resource=%s error=%s status=%s snapshot=%s",
+                                                resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
             changed = None
     if link is None:
         try:
             _, link = await source.message_delta(None, since=since - timedelta(minutes=5))
         except Exception as exc:
-            logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s %s",
-                                                resource_id, type(exc).__name__, str(exc)[:200])
+            logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s status=%s snapshot=%s",
+                                                resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
     since_snapshot = saved.get("snapshot_id") if changed is not None else None
     old_pending = pending
     pending = {"snapshot_id": str(snapshot_id), "link": link, "since_snapshot": since_snapshot,
@@ -823,6 +823,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         laps[name], lap_at[0] = laps.get(name, 0) + now - lap_at[0], now
     try:
         async with pinned_chat_source(graph_client, principal_id=principal) as source:
+            source.snapshot_id = snapshot_id
             chats = await _chat_list(source)
             lap("list")
             await stamp_chat_list_done(session_factory, snapshot_id)
@@ -1213,8 +1214,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     raise
                 except Exception as exc:
                     # Best effort: the refused chats keep today's outcome (hosted elsewhere, or failed).
-                    logging.getLogger(__name__).warning("chat_export_fallback_sweep_failed error=%s status=%s",
-                        type(exc).__name__, getattr(exc, "status_code", None))
+                    logging.getLogger(__name__).warning("chat_export_fallback_sweep_failed error=%s status=%s snapshot=%s",
+                        type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
                     fallen, swept_empty = {}, set()
                 for cid, failed in sorted(refused.items()):
                     result = fallen.get(cid, failed)

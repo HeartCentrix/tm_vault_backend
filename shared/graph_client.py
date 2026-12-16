@@ -6,6 +6,7 @@ import math
 import os
 import re
 import httpx
+from shared import chat_trace
 from shared.graph_file_reference import failed_library_link, file_reference_path, matches_file_reference
 from shared.graph_ratelimit import parse_retry_after, resend_on_429, retry_wait
 from contextlib import contextmanager, asynccontextmanager, aclosing
@@ -5507,6 +5508,7 @@ class GraphClient:
         except (ProviderDeferred, ProviderBudgetExhausted):
             raise
         except httpx.HTTPStatusError as e:
+            chat_trace.response(e.response, "legacy_single")
             if web := failed_library_link(path, e.response.status_code):
                 return await self._library_reader().recover_library_share(web, e.response)
             if e.response.status_code in (400, 401, 403, 404, 410, 423):
@@ -5589,8 +5591,12 @@ class GraphClient:
                 if matches_file_reference(path, body):
                     out[u] = body
             elif web := failed_library_link(path, status):
-                recoveries.append((u, web, resp))
+                recoveries.append((u, web, path, resp))
             elif status in (400, 401, 403, 404, 410, 423):
+                with chat_trace.batch_item(u) as trace:
+                    if trace is not None:
+                        chat_trace.response(httpx.Response(status, headers=resp.headers,
+                            json=body if isinstance(body, dict) else {}), "batch", path=path)
                 self._mark_url_unreachable(u, status)
                 out[u] = None
             else:
@@ -5603,10 +5609,14 @@ class GraphClient:
         if recoveries:
             reader = self._library_reader()
 
-            async def recover(url, link, result):
+            async def recover(url, link, route, result):
                 response = httpx.Response(result.status, headers=result.headers,
                                           json=result.body if isinstance(result.body, dict) else {})
-                out[url] = await reader.recover_library_share(link, response)
+                with chat_trace.batch_item(url) as trace:
+                    chat_trace.response(response, "batch", path=route)
+                    out[url] = await reader.recover_library_share(link, response)
+                    if trace is not None and out[url] is not None:
+                        trace["end"] = "metadata_resolved"
 
             # Bound additional requests independently of the number of failed links.
             for start in range(0, len(recoveries), 4):
@@ -5716,6 +5726,7 @@ class GraphClient:
                         headers["Range"] = f"bytes={len(buf)}-"
                     try:
                         async with client.stream("GET", download_url, headers=headers) as resp:
+                            chat_trace.response(resp, "legacy_download")
                             # Bug #172 fix: SharePoint CDN can 429/503
                             # under partition-shard concurrency. Honor
                             # `Retry-After` header AND the JSON body's
@@ -5766,12 +5777,7 @@ class GraphClient:
                                 continue
                             if not buf:
                                 if resp.status_code not in (200, 206):
-                                    body = await resp.aread()
-                                    print(
-                                        f"[GraphClient] shared URL download HTTP "
-                                        f"{resp.status_code} ({label}…): "
-                                        f"{body[:160]!r}"
-                                    )
+                                    print(f"[GraphClient] shared URL download HTTP {resp.status_code} ({label}…)")
                                     # 401/403 = the ~1h pre-signed
                                     # @microsoft.graph.downloadUrl expired
                                     # before this queued download reached the

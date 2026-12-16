@@ -211,6 +211,99 @@ None of the 84 counted as a downloaded file. The fixture sets the number of
 readable files. These results cannot establish a customer recovery percentage
 or a tenant-wide throughput rate.
 
+## Tracing an attachment request
+
+The worker now records the original sanitized attachment reference and the request
+that reached the HTTP client. Search for `chat_reference_trace`. Group by
+`snapshot` and `trace_id`, then sort by `seq`. Repeated observations can have the
+same attachment ID. A batch can collapse multiple messages that share a single URL.
+The recorded attachment is the first caller for that request.
+
+```mermaid
+flowchart TD
+  subgraph Before["Before this change"]
+    A[Share fails] --> B[Fallback may look for download.aspx as a document]
+    B --> C[Final error lacks the link and the request sequence]
+  end
+  subgraph Current["Implemented in the backup worker"]
+    D[Teams file reference] --> E[Request Graph metadata]
+    E -->|First attempt succeeds| F[Normal file checks]
+    E -->|HTTP failure| G[Record sanitized source, actual path and request ID]
+    G --> H{Available recovery route?}
+    H -->|UniqueId| I[Check document GUID across the site's libraries]
+    H -->|SourceUrl| J[Resolve the same site's file path through Graph]
+    H -->|Other| K[Apply existing identity and retry checks]
+    I --> L[Log follow-up responses and check file identity]
+    J --> L
+    K --> L
+    L -->|Match| F
+    L -->|No match| M[Record proven exclusion or unresolved gap]
+    F --> N[Persist and reconcile the snapshot]
+    M --> N
+    G -.-> O[Worker logs]
+    L -.-> O
+    M -.-> O
+    O --> P[Read-only pilot collector]
+    P --> Q[teams_worker.json]
+  end
+```
+
+| Field | How to use it |
+| --- | --- |
+| `source_url`, `source_sha256` | Compare the original reference before rewriting with the request. The fingerprint covers the original string. A local rejection without a response keeps the fingerprint and rule alone. |
+| `host`, `path`, `path_sha256` | Inspect the actual HTTP path without the query, or the relative Graph batch subrequest. The fingerprint covers the path before redaction. |
+| `share_input`, `share_input_sha256` | Compare the decoded input to an encoded URL share with the original. A changed hash can reflect removal of an anchor. |
+| `status`, `code`, `request_id`, `retry_after` | Locate provider replies. Some responses lack these fields. Streaming errors can have a status before the error code is available. |
+| `stage` | Distinguish rejection, metadata, download, resume and legacy prefetch. A resolved observation still needs successful publication. A metadata-only outcome retains no file bytes. |
+
+The trace starts at the first error or rejection. Normal successes produce no trace.
+A cached result has no new request. A failure outside an attachment, such as chat
+enumeration, can have a snapshot and path without a source URL. The worker also ties
+retry waits, pacing, change detection failures, source movement and publication results
+to the snapshot. These events never advance a cursor or reclassify a backup.
+
+Keep worker logs and ZIPs confidential. Site, user, folder and file names can be visible.
+The trace hides opaque share codes, credentials, signatures, URL fragments and arbitrary query
+data. It can retain file selectors such as `id`, `sourcedoc`, `UniqueId` and `SourceUrl`.
+Unrecognized, malformed or oversized values can be omitted, redacted or truncated.
+No step opens a web URL found in the chat. A nested download selector must identify a
+path on the same host within the viewer scope. The GUID route verifies the returned
+file in the site's own libraries. Ambiguous or conflicting identifiers are rejected.
+
+Download the [pilot diagnostic ZIP](https://github.com/HeartCentrix/tm_vault_backend/raw/refs/heads/feature/tmvault-diagnostics/TMvault-collect-4-8.zip)
+again and check for `TM-1216-TEAMS` at startup. Use the existing PostgreSQL login and
+Kubernetes context from the TM Vault admin terminal.
+
+```sh
+python3 -I TMvault-collect-4-8.zip
+```
+
+Check `teams_worker.json` for `requests`, `events`, `scope`, `refresh` and `flags`.
+The collector uses exact verified pilot snapshots, including the latest 128 per
+matched resource since December 13. It masks paths when `--mask-hosts` or
+`--mask-folder-paths` is supplied. A 32 MiB Teams event budget, unavailable logs,
+retention or a running request can leave gaps. Collect soon after a new run on
+updated workers. A ZIP cannot recreate paths that old workers never recorded.
+
+### December 16 trace and recovery checks
+
+| Check | Observation |
+| --- | --- |
+| Existing sharing links returned by Graph on six seeded dev files | Two `/:t:/r/`, two `/:b:/r/`, one `/:u:/r/` and one `/:i:/r/` matched their independent SHA-256 values. |
+| Three constructed `download.aspx` forms for one seeded file | All three worked normally. After a controlled initial 400 or 404, recovery went from 0/6 to 6/6. Each verified download contained 379,768 bytes. |
+| Legacy single and batch lookups for the three download forms | Each reader recovered all three forms after both injected statuses. All 12 hashes matched. |
+| Deliberately absent file in the seeded folder | Unmodified live Graph returned 403 on the share and 404 on the library item. Both paths and both request IDs were recorded. |
+| Worker with two controlled first replies per observation | Four traces contained two 400s, two 404s, ten subsequent real 200s and four resolved outcomes. The full and two unchanged incrementals took 7.1, 1.9 and 2.0 seconds. Four restored attachments matched the source in each snapshot. |
+| Collector replay of the reported status counts | With duplicate inputs, 915 simulated traces produced 5,490 distinct records. All 328 synthetic 400s and 587 synthetic 404s were retained. |
+| Collector under PostgreSQL lock contention | A restricted test login, simulated Kubernetes logs for 20 workers plus a previous container and denied Loki access produced 24/24 correlated request records. The collector paused nonessential SQL, reported pressure and retained worker evidence. |
+| Remaining live gaps | Short `1drv.ms` links, opaque `/:w:/s/` and `/:x:/g/` links, legacy `guestaccess.aspx` and cross-tenant references have controlled coverage only. |
+
+The download cases used `UniqueId` and relative and absolute `SourceUrl` values.
+The worker test used six messages in one synthetic chat, a disposable PostgreSQL
+database, SeaweedFS and the restore ZIP. Only the initial share errors were injected
+for the fallback checks. The missing-file probe used a separate real Graph request.
+None of these tests identifies the original TM references or measures a tenant-wide rate.
+
 ## What changed
 
 ```mermaid
@@ -440,7 +533,7 @@ pinned in the regression suite to protect reads and disaster recovery.
 Run with a disposable PostgreSQL instance and the repository test environment.
 
 ```sh
-python -m pytest -q tests/shared/test_chat_capture_graph.py \
+python -m pytest -q tests/shared/test_chat_trace.py tests/shared/test_chat_capture_graph.py \
   tests/shared/test_chat_catalogue_identity.py tests/integration/test_chat_capture_postgres.py \
   tests/services/test_chat_catalogue_dr.py
 ```

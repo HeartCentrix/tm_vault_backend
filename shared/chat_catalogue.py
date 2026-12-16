@@ -907,8 +907,8 @@ async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None)
     reason = None if complete else attempt.failure_reason or incomplete_reason(
         evidence, attempt.evidence_history, gaps=gaps, required=required, durable=durable, source_hash=source_hash)
     # Logged once decided: a refused chat's FAILED publish read like a save (Azure rehearsal 2026-12-04).
-    logger.info("chat_publish_validated attempt_id=%s chat=%s items=%s seconds=%.1f outcome=%s reason=%s",
-                attempt.id, scope.chat_id, staged.item_count, time.monotonic() - clock,
+    logger.info("chat_publish_validated snapshot=%s attempt_id=%s chat=%s items=%s seconds=%.1f outcome=%s reason=%s",
+                scope.snapshot_id, attempt.id, scope.chat_id, staged.item_count, time.monotonic() - clock,
                 "published" if complete else "partial" if staged.item_count else "failed", reason)
     if not complete and not staged.item_count:
         attempt.state, attempt.failure_reason = "FAILED", reason
