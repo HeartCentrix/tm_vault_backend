@@ -1969,6 +1969,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         await walker.repair()
         mark_progress('archive census verification')
         summary = await ledger.summary(census_only=True)
+        await ledger.log_folder_gaps(summary)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
         coverage = 100 * summary['items_enumerated'] / baseline if baseline else None
         if baseline and floor > 0 and coverage < floor:
@@ -2069,7 +2070,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         mark_progress('archive finalize')
         from shared.archive_capture import _bounded
         async with factory.begin() as db:
-            await _bounded(db)
+            await _bounded(db, snapshot.id, 'receipt_gate')
             current = await ledger.lock(db)
             summary = await archive_final_gate(db, current, generation=ledger.generation)
             if guard_error:

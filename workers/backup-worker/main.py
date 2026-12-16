@@ -6757,7 +6757,7 @@ class BackupWorker:
             async with async_session_factory() as session:
                 if continuation.get("resume_kind") == "archive":
                     from shared.archive_capture import _bounded
-                    await _bounded(session)
+                    await _bounded(session, workflow.target_snapshot_id, 'copy_resume')
                 if not await verify_copy_resume(session):
                     raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before continuation")
                 snapshot = await session.get(Snapshot, workflow.target_snapshot_id)
@@ -6789,7 +6789,7 @@ class BackupWorker:
             if continuation.get("resume_kind") == "archive":
                 from shared.archive_capture import archive_final_gate
                 async with async_session_factory.begin() as archive_session:
-                    await _bounded(archive_session)
+                    await _bounded(archive_session, snapshot.id, 'copy_gate')
                     if not await verify_copy_resume(archive_session):
                         raise ChatCatalogueWorkLeaseMoved("archive copy resume ownership moved")
                     current_archive = await archive_session.get(Snapshot, snapshot.id)
@@ -33475,7 +33475,7 @@ class BackupWorker:
 
         async def publish_once():
             async with async_session_factory() as db:
-                await _bounded(db)
+                await _bounded(db, snapshot_id, 'publish')
                 hint = await db.get(Snapshot, snapshot_id)
                 if hint is None:
                     return None

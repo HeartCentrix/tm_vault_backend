@@ -395,7 +395,7 @@ async def test_archive_finalize_runs_under_the_statement_bound(store, monkeypatc
         assert (await db.get(models.Snapshot, snapshot.id)).status == models.SnapshotStatus.IN_PROGRESS
 
 
-async def test_archive_parent_lock_wait_is_bounded_before_the_first_receipt_query(store, monkeypatch, worker_module):
+async def test_archive_parent_lock_wait_is_bounded_before_the_first_receipt_query(store, monkeypatch, worker_module, caplog):
     """The timeout must already apply when a busy parent prevents entry to the gate."""
     ledger = await capture(store)
     async with store.factory() as db:
@@ -411,6 +411,11 @@ async def test_archive_parent_lock_wait_is_bounded_before_the_first_receipt_quer
         async with asyncio.timeout(3):
             with pytest.raises(worker_module.EnumerationFailed, match="archive finalize exceeded"):
                 await worker._complete_archive_snapshot(snapshot, result)
+    template = next(m for m in caplog.messages if m.startswith("[ARCHIVE] archive_sql_template"))
+    assert "phase=publish" in template
+    assert "FROM snapshots" in template
+    assert "FOR NO KEY UPDATE" in template
+    assert "sqlstate=57014" in caplog.text
     async with store.factory() as db:
         assert (await db.get(models.Snapshot, snapshot.id)).status == models.SnapshotStatus.IN_PROGRESS
 
