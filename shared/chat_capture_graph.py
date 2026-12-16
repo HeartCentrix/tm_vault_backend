@@ -34,6 +34,7 @@ _RESOURCE_BUCKETS: WeakValueDictionary[tuple[str, str, str], AsyncTokenBucket] =
 from shared.provider_read import ProviderReadError
 
 _GRAPH_HOST = "graph.microsoft.com"
+_NEXT_LINK = "@odata.nextLink"
 EXTERNAL_TENANT_FILE = "externalTenantFile"
 UNTRUSTED_TARGET = "untrustedTarget"   # invalid or unsupported storage reference
 EXTERNAL_LINK = "externalLink"         # a web link outside Microsoft storage, metadata only
@@ -279,8 +280,8 @@ _GRAPH_CONTENT = re.compile(r"/v1\.0/(?:drives/[^/]+/items/[^/]+|shares/u![A-Za-
 
 
 def _collection_continuation(data, collection_path):
-    next_url = data.get("@odata.nextLink")
-    if "@odata.nextLink" in data and (not isinstance(next_url, str) or not next_url):
+    next_url = data.get(_NEXT_LINK)
+    if _NEXT_LINK in data and (not isinstance(next_url, str) or not next_url):
         raise ChatGraphError("malformed Graph page cursor")
     if next_url is not None:
         _target(next_url, stage="graph")
@@ -693,7 +694,7 @@ class StrictChatGraphSource:
                 changed.setdefault(chat_id, []).append(row)
             if isinstance(data.get("@odata.deltaLink"), str):
                 return changed, data["@odata.deltaLink"]
-            url = data.get("@odata.nextLink")
+            url = data.get(_NEXT_LINK)
             if not isinstance(url, str):
                 raise ChatGraphError("delta round ended without a cursor")
         raise ChatGraphError("delta round did not finish")
