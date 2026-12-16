@@ -973,10 +973,10 @@ class ProviderWorkRunner:
         """After the leaf commits, only the durable settlement receipt is retryable."""
         try:
             await self.settle_once(work_id)
-        except TimeoutError:
+        except Exception as exc:
             # settle_once releases the claim with a delay. Never report the
             # completed handler as failed or run its side effects a second time.
-            logger.warning("provider_settlement_deferred work_id=%s error_type=TimeoutError", work_id)
+            logger.warning("provider_settlement_deferred work_id=%s error_type=%s", work_id, type(exc).__name__)
 
     async def settle_once(self, work_id=None):
         async with self.budget.permit(control=True):
@@ -984,11 +984,21 @@ class ProviderWorkRunner:
                 work.claim_parent_settlement(session, owner_id=self.owner_id, work_id=work_id))
             if claim is None:
                 return False
+            cancellations = asyncio.current_task().cancelling()
             try:
                 with work.settling_parent(claim):
                     # Leave recovery time inside the 120-second claim if a callback stalls.
-                    async with asyncio.timeout(60):
-                        await self.settle_callback(claim.work_id)
+                    from shared import backup_settlement
+                    if claim.settlement_attempt > backup_settlement.CALLBACK_LIMIT:
+                        async with asyncio.timeout(60):
+                            await run_db_transaction(self.factory, lambda db: backup_settlement.recover(
+                                db, ProviderWork, claim.work_id, claim.owner_id, claim.generation))
+                    else:
+                        await backup_settlement.run_callback(self.settle_callback, claim.work_id, 60)
+            except asyncio.CancelledError:
+                if self._closing or asyncio.current_task().cancelling() != cancellations:
+                    raise
+                logger.warning('provider_settlement_child_cancelled work_id=%s', claim.work_id)
             finally:
                 await run_db_transaction(self.factory, lambda session:
                     work.release_parent_settlement(session, claim))

@@ -38,6 +38,7 @@ class ProviderClaim:
     snapshot_token: int
     job_token: int
     weight: int = 1
+    settlement_attempt: int = 0
 
 
 def enabled():
@@ -153,10 +154,10 @@ async def record_turn(session, claim, *, progressed=False, stalled=False, error=
     await session.flush()
 
 
-def _receipt(row):
+def _receipt(row, *, settlement_attempt=0):
     return ProviderClaim(row.id, row.snapshot_id, row.partition_id, row.job_id,
         row.lease_owner_id, row.generation, row.parent_lease_token,
-        row.snapshot_lease_token, row.job_lease_token, row.weight)
+        row.snapshot_lease_token, row.job_lease_token, row.weight, settlement_attempt)
 
 
 async def _parents(session, snapshot_id, partition_id=None, *, skip_locked=False, share_job=False):
@@ -709,8 +710,10 @@ async def claim_parent_settlement(session, *, owner_id, work_id=None, lease_seco
     row.generation += 1
     row.lease_owner_id = _uuid(owner_id)
     row.lease_expires_at = await session.scalar(select(func.clock_timestamp())) + timedelta(seconds=lease_seconds)
+    from shared.backup_settlement import reserve_attempt
+    attempt = await reserve_attempt(session, row, 'parent')
     await session.flush()
-    return _receipt(row)
+    return _receipt(row, settlement_attempt=attempt)
 
 
 def _claim_matches(claim):
@@ -723,11 +726,15 @@ async def release_parent_settlement(session, claim, *, retry_seconds=30):
     """Only the current settler can release its lease and defer an unfinished receipt."""
     if retry_seconds < 0:
         raise ValueError('provider settlement retry must be nonnegative')
-    result = await session.execute(update(ProviderWork).where(*_claim_matches(claim),
+    # Cancellation/replacement may already own this receipt. Do not park the
+    # settlement runner in its finally block. An unreturned lease will expire.
+    owned = select(ProviderWork.id).where(*_claim_matches(claim),
         ProviderWork.state.in_(('COMPLETED', 'PARTIAL', 'FAILED')),
-        ProviderWork.lease_expires_at > func.clock_timestamp())
+        ProviderWork.lease_expires_at > func.clock_timestamp()).with_for_update(skip_locked=True)
+    result = await session.execute(update(ProviderWork).where(ProviderWork.id == owned.scalar_subquery())
         .values(lease_owner_id=None, lease_expires_at=None,
-            next_eligible_at=func.clock_timestamp() + timedelta(seconds=retry_seconds)))
+            next_eligible_at=func.clock_timestamp() + timedelta(seconds=retry_seconds))
+        .execution_options(synchronize_session=False))
     return result.rowcount == 1
 
 
