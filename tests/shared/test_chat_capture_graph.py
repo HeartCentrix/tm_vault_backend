@@ -2446,3 +2446,137 @@ async def test_share_only_references_round_trip_once_through_graph(source_factor
             assert events[0]["source_sha256"] == events[0]["share_input_sha256"]
             assert events[-1]["stage"] == "failed"
     assert sum("/shares/" in r.url.path for r in requests) == 1
+
+
+@pytest.mark.parametrize("link,site", [
+    ("https://tenant.sharepoint.com/:w:/s/Team/OPAQUE?e=HIDDEN", "sites/Team"),
+    ("https://tenant.sharepoint.com/:x:/g/personal/owner/OPAQUE", "personal/owner"),
+    ("https://tenant.sharepoint.com/:x:/p/owner/OPAQUE", "personal/owner"),
+    ("https://tenant.sharepoint.com/:w:/g/sites/Team/OPAQUE", "sites/Team"),
+    ("https://tenant.sharepoint.com/personal/owner/_layouts/15/guestaccess.aspx?share=OPAQUE", "personal/owner"),
+])
+@pytest.mark.parametrize("status", [400, 403, 404])
+@pytest.mark.parametrize("encoded", [False, True])
+async def test_first_share_recovery_uses_provider_file_id(
+        source_factory, monkeypatch, link, site, status, encoded, caplog):
+    from shared import chat_capture, chat_trace
+    from unittest.mock import AsyncMock
+    from shared.graph_file_reference import share_path
+    message_url = "https://graph.microsoft.com/v1.0" + share_path(link) if encoded else link
+    make, requests, *_ = source_factory
+    origin = "https://tenant.sharepoint.com/"
+    ids = {"siteId": "s", "webId": "w", "tenantId": "tenant", "siteUrl": origin + site}
+    name = "readme.docx"
+    link_reads = []
+
+    def serve(request):
+        path = request.url.path
+        if path.startswith("/v1.0/shares/"):
+            code = {400: "invalidRequest", 403: "accessDenied", 404: "itemNotFound"}[status]
+            return httpx.Response(status, json={"error": {"code": code}})
+        if path == "/v1.0/sites/tenant.sharepoint.com":
+            return httpx.Response(200, json={"id": "root"})
+        if path == "/v1.0/sites/tenant.sharepoint.com:/" + site:
+            return httpx.Response(200, json={"id": "site", "webUrl": origin + site, "sharepointIds": ids})
+        if path == "/v1.0/sites/site/drives":
+            return httpx.Response(200, json={"value": [{"id": "drive", "webUrl": origin + site + "/Docs"}]})
+        if request.url.host == "tenant.sharepoint.com":
+            assert path == "/" + site + "/_api/web/GetSharingLinkData(@url)"
+            assert request.headers["Authorization"] == "Bearer sp-token"
+            assert request.url.params["@url"] == "'" + link + "'"
+            link_reads.append(1)
+            return httpx.Response(200, json={"IsSharingLink": True, "ObjectType": 1, "ObjectUniqueId": _DOC_GUID})
+        assert path == "/v1.0/drives/drive/items/" + _DOC_GUID
+        assert request.headers["Authorization"] == "Bearer opaque-access-token"
+        return httpx.Response(200, json={
+            "id": "real", "name": name, "file": {}, "eTag": "v1", "parentReference": {"driveId": "drive"},
+            "listItem": {"sharepointIds": dict(ids, listId="l", listItemUniqueId=_DOC_GUID)}})
+
+    monkeypatch.setattr(chat_capture, "_known_file", AsyncMock(return_value=None))
+    monkeypatch.setenv("SHAREPOINT_CLIENT_ID", "app")
+    async with make(serve) as source:
+        monkeypatch.setattr(source._client, "_load_sharepoint_cert", lambda: (b"key", b"thumb"))
+        monkeypatch.setattr(source._client, "_get_sharepoint_token", AsyncMock(return_value="sp-token"))
+        with chat_trace.reference("test", "chat", "parent", "new-attachment", message_url):
+            item = await chat_capture._resolve_attachment(None, None, source, "new-attachment", "parent",
+                                                          {"contentUrl": message_url, "name": name})
+        assert item["id"] == "real"
+        assert link_reads == [1]
+        assert "OPAQUE" not in caplog.text and "HIDDEN" not in caplog.text
+        assert any(e["stage"] == "sharing_link" and e["status"] == 200 for e in _trace_rows(caplog))
+        assert sum("/shares/" in r.url.path for r in requests) == 1
+
+
+@pytest.mark.parametrize("condition", [
+    "wrong_app", "no_cert", "foreign", "wrong_origin", "not_share", "not_file", "invalid_guid",
+    "name", "tenant", "site", "web", "link_refused", "throttle", "denied", "lock",
+    "retry_after", "unrelated", "duplicate", "unknown_host", "traversal", "file_refused", "policy",
+])
+async def test_first_share_ambiguity_never_publishes_a_file(
+        source_factory, monkeypatch, condition, caplog):
+    from shared import chat_trace
+    from shared.chat_capture_graph import ChatFileLookupIncomplete
+    from unittest.mock import AsyncMock
+
+    make, requests, *_ = source_factory
+    root = "https://tenant.sharepoint.com/sites/T"
+    link = {
+        "duplicate": root + "/_layouts/15/guestaccess.aspx?share=OPAQUE&Share=other",
+        "unknown_host": "https://one.tenant.sharepoint.com/:w:/s/T/OPAQUE",
+        "traversal": "https://tenant.sharepoint.com/:x:/s/../OPAQUE",
+    }.get(condition, "https://tenant.sharepoint.com/:x:/s/T/OPAQUE")
+    ids = {"tenantId": "tenant", "siteId": "s", "webId": "w"}
+    original = ChatGraphError("initial", status_code={"denied": 403, "lock": 423}.get(condition, 404))
+    original.code = {"unrelated": "other", "denied": "accessDenied"}.get(condition, "itemNotFound")
+    if condition == "policy":
+        original.status_code, original.code, original.inner_code = 403, "accessDenied", "blockedByPolicy"
+        original.share_lookup = True
+    if condition == "retry_after":
+        original.retry_after = 60
+
+    def serve(request):
+        if request.url.path == "/v1.0/sites/tenant.sharepoint.com:/sites/T":
+            site = root + "/other" if condition == "wrong_origin" else root
+            return httpx.Response(200, json={"id": "site", "webUrl": site, "sharepointIds":
+                dict(ids, tenantId="foreign") if condition == "foreign" else ids})
+        if request.url.host == "tenant.sharepoint.com":
+            if condition == "link_refused":
+                return httpx.Response(403, json={"error": {"code": "accessDenied"}})
+            if condition == "throttle":
+                return httpx.Response(429, headers={"Retry-After": "180"})
+            return httpx.Response(200, json={
+                "IsSharingLink": condition != "not_share", "ObjectType": 2 if condition == "not_file" else 1,
+                "ObjectUniqueId": "other" if condition == "invalid_guid" else _DOC_GUID})
+        if request.url.path == "/v1.0/sites/site/drives":
+            return httpx.Response(200, json={"value": [{"id": "drive", "webUrl": root + "/Docs"}]})
+        assert request.url.path == "/v1.0/drives/drive/items/" + _DOC_GUID
+        if condition == "file_refused":
+            return httpx.Response(403, json={"error": {"code": "accessDenied"}})
+        actual = dict(ids, listId="list", listItemUniqueId=_DOC_GUID)
+        if condition in ("tenant", "site", "web"):
+            actual[condition + "Id"] = "wrong"
+        return httpx.Response(200, json={
+            "id": "real", "name": "other" if condition == "name" else "file", "file": {}, "eTag": "v1",
+            "parentReference": {"driveId": "drive"}, "listItem": {"sharepointIds": actual}})
+
+    monkeypatch.setenv("SHAREPOINT_CLIENT_ID", "different" if condition == "wrong_app" else "app")
+    async with make(serve) as source:
+        monkeypatch.setattr(source._client, "_load_sharepoint_cert", lambda: None if condition == "no_cert" else (b"a", b"b"))
+        sp = AsyncMock(return_value="sp-token")
+        monkeypatch.setattr(source._client, "_get_sharepoint_token", sp)
+        with pytest.raises(ChatGraphError) as err, chat_trace.reference("snap", "chat", "p", "a", link):
+            await source.recover_first_share(link, "file", original)
+    if condition == "file_refused":
+        assert err.value.status_code == 403 and err.value.code == "accessDenied"
+    elif condition in {"denied", "lock", "retry_after", "unrelated", "duplicate", "unknown_host", "traversal", "policy"}:
+        assert err.value is original
+    else:
+        assert isinstance(err.value, ChatFileLookupIncomplete)
+    if condition in {"foreign", "wrong_origin", "wrong_app", "no_cert"} or err.value is original:
+        sp.assert_not_awaited()
+    else:
+        sp.assert_awaited_once()
+    if condition == "throttle":
+        assert err.value.retry_after >= 180
+    assert "OPAQUE" not in caplog.text and "sp-token" not in caplog.text
+    assert all(not r.url.path.endswith("/content") for r in requests)

@@ -448,3 +448,24 @@ async def test_rest_list_schema_and_taxonomy_term_are_metadata_only(client_facto
     assert seen[1] == ("GET", "/sites/a/child/_api/site/rootweb/lists/getbytitle('TaxonomyHiddenList')/items", {
         "$select": "IdForTerm,Term", "$filter": f"IdForTerm eq '{term_guid}'", "$top": "10",
     })
+
+
+def test_sharepoint_assertion_uses_epoch_time_in_non_utc_workers(monkeypatch):
+    import time
+    import jwt
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("requires process timezone selection")
+    client = GraphClient("app", "secret", "tenant")
+    monkeypatch.setattr(client, "_load_sharepoint_cert", lambda: (b"key", b"thumb"))
+    monkeypatch.setattr(jwt, "encode", lambda payload, *a, **kw: payload)
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("TZ", "IST-5:30")
+            time.tzset()
+            start = int(time.time())
+            claims = client._build_sharepoint_client_assertion("https://login.microsoftonline.com/token")
+            assert start <= claims["nbf"] <= int(time.time())
+            assert claims["exp"] - claims["nbf"] == 600
+    finally:
+        time.tzset()

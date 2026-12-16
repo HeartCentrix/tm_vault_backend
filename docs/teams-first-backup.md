@@ -1,0 +1,79 @@
+# Recovering a Teams file on its first backup
+
+**Dev verification on 16 December 2026** · Normal chat catalogue worker · One test tenant
+
+A revoked sharing grant can leave a readable document behind. The initial implementation at `069cf897` could recover a stale URL through an earlier successful capture or an explicit file path or viewer GUID. With no previous capture, four revoked Office links produced metadata-only entries and four legacy-form references remained unresolved. No file bytes were stored for any of the eight references. The four documents were still readable by the backup application.
+
+## How the new lookup works
+
+```mermaid
+flowchart TD
+    A[Teams file reference] --> B[Graph share, path or viewer lookup]
+    B -->|Resolved| C[Normal file capture]
+    B -->|Failed| D{Previously captured for this tenant, chat, message and attachment?}
+    D -->|Yes| E[Refresh saved drive and item with Graph]
+    E --> C
+    D -->|No, previous behavior| F[Missing bytes or unresolved reference]
+    D -->|No, eligible sharing URL| G[Graph verifies site and tenant]
+    G --> H[SharePoint GetSharingLinkData returns ObjectUniqueId]
+    H --> I[Graph checks file in that site's libraries]
+    I -->|Identity and file name agree| C
+    I -->|Refused or ambiguous| J[Report unresolved and preserve diagnostics]
+    C --> K[Storage and catalogue publication]
+    K --> L[Restore and compare SHA-256]
+```
+
+The lookup starts only after an eligible share failure and a miss in the prior capture catalogue. It requires a SharePoint certificate for the pinned application. The worker checks the tenant, site and web through Graph before requesting link metadata. It never creates or redeems a permission. The normal Graph file read must succeed independently. A candidate must be a local file with a matching document GUID, tenant, site, web, drive and filename plus a list ID and ETag. A name alone never selects a file.
+
+The worker uses Microsoft's [GetSharingLinkData guidance](https://learn.microsoft.com/en-us/sharepoint/dev/spfx/shorter-share-link-format) and checks the result against [Graph SharePoint IDs](https://learn.microsoft.com/en-us/graph/api/resources/sharepointids?view=graph-rest-1.0). The implementation leaves the opaque share token intact. It extracts no undocumented ID from the token. The standard Graph sharing calls could not identify the eight revoked references in this experiment. The additional metadata call uses SharePoint REST with the application's existing certificate.
+
+## What the real APIs returned
+
+| Source or method | Dev result | What it establishes |
+| --- | --- | --- |
+| Five imported Teams references | One attachment ID matched the document GUID. Four matched neither the file GUID nor the drive item ID. | Import chose these IDs. The [Teams attachment ID](https://learn.microsoft.com/en-us/graph/api/resources/chatmessageattachment?view=graph-rest-1.0) identifies the attachment. This sample cannot establish a frequency for normal Teams posts. |
+| Message detail in v1.0 and beta | Same four populated fields on the compared reference, including the URL, name, attachment ID and type. The attachments collection returned 404, the individual attachment route 400 and hosted contents were empty. | No additional drive identity on this reference. |
+| [Graph share lookup](https://learn.microsoft.com/en-us/graph/api/shares-get?view=graph-rest-1.0) | Eight of eight worked while active. All eight returned 404 after revocation. The shared item, list item and root probes each returned eight 404s. | A share lookup alone could not establish deletion. |
+| Drive search and [Microsoft Search](https://learn.microsoft.com/en-us/graph/search-concept-searchall) | Drive search found two of four initially and four of four later. Tenant search by filename returned two different documents for one name. Search by GUID later returned four correct files. | Name search is ambiguous and depends on indexing. The worker avoids tenant-wide scans. |
+| Graph control reads using known identity | Four of four matching hashes for each of drive GUID, site default drive GUID, list item GUID, numeric list item, exact path and drive item ID. User drive GUID worked for both OneDrive files. | These controls verify readability. They supplied identifiers for verification only. |
+| SharePoint REST | GetFileByUrl returned eight 403s. GetSharingLinkData returned the exact ObjectUniqueId eight times. | That ID allowed an independently authorized Graph read on the first backup. |
+
+## Test boundaries
+
+The fixture contained a Word document and an Excel workbook in each of OneDrive and SharePoint, plus a fifth control with the same name and relative path as the OneDrive document but different bytes in SharePoint. Four time-limited organization-only view links came from Graph. Four legacy equivalents used the same real grants. After verifying the active links, the harness revoked the four grants and verified their absence.
+
+The resolver verified **16 of 16 link variants** against independent Graph content hashes. These were four issued URLs, four constructed legacy equivalents, four Graph-encoded URLs and four alternate SharePoint and OneDrive paths. Each group referenced the same four files. Two constructed personal links returned 403 on the share route. SharePoint identified both documents and Graph authorized the separate file reads. A different filename was rejected. A tenant mismatch was simulated locally. No cross-tenant read was attempted.
+
+## Backup and restore results
+
+The harness read an existing synthetic Teams chat, made live calls for discovery, message listing and delta state, then staged the test references and additions in the message responses. It did not post the new links in Teams. The catalogue resolver, credential exchange, site and file lookups, downloads, backup and restore workers, PostgreSQL and SeaweedFS were real. Both runs began with an empty chat version table. The resolver received no fixture manifest or supplied file IDs.
+
+| Test | Backup worker elapsed | Restored references | Exclusions |
+| --- | ---: | ---: | ---: |
+| Full with all eight references from the start | 34.2 s | 8/8 | 0 |
+| Unchanged incremental after that full | 5.0 s | 8/8 | 0 |
+| Separate full with four references | 7.9 s | 4/4 | 0 |
+| Incremental with four added references | 11.4 s | 8/8 | 0 |
+| Unchanged incremental after the additions | 2.0 s | 8/8 | 0 |
+
+Each run checked the effective snapshot, advanced cursor, stored object hashes, exported ZIP entries and SHA-256 of the restored bytes against independent Graph downloads. Both unchanged incrementals added zero items and zero bytes. The samples are small correctness checks. They do not measure sustained throughput or the eight-hour incremental objective.
+
+## Operational limits
+
+- Scope is the normal Teams chat catalogue writer. Previously excluded files need re-evaluation. This change does not rewrite old snapshots or trigger a tenant rescan.
+- Eligible failures include a missing item, invalid share request or denied share grant. A file access refusal, lock, policy restriction or active Retry-After still matters. The new lookup never selects by attachment ID or filename alone.
+- SharePoint certificate authentication must be available for the pinned application. A different pooled application cannot borrow that identity. A missing certificate, mismatched name, ambiguous identity or inconclusive lookup leaves the reference unresolved. The worker records the lookup stage in diagnostic evidence.
+- The dev certificate request failed under IST with AADSTS700024. The host interpreted naive UTC time as local time, shifting the assertion by 19,800 seconds. The worker now uses epoch time. Both live worker runs passed under IST.
+- Genuine short links, external tenants, renamed documents, other policies and original customer references still need corresponding evidence. The historical 400 and 404 totals cannot be attributed to this cause from these tests.
+
+## Verification
+
+A broader regression run passed 1,100 tests, including isolated PostgreSQL integration tests. After more test cases were added, the overlapping focused suite below passed 401 tests. All four temporary grants were confirmed absent and all five test files were recycled after verifying their identities, current hashes and ETags.
+
+Run the targeted tests from the backend root with the repository test dependencies installed.
+
+```sh
+python -m pytest -q tests/shared/test_chat_capture_graph.py tests/shared/test_sharepoint_rest_reliability.py tests/shared/test_chat_trace.py
+```
+
+For a live repeat, use isolated same-tenant synthetic documents and temporary organization-only view links. Verify each file by drive and item ID, revoke only the test grants, confirm a failed share lookup, start from an empty catalogue and compare every restored hash. Include a second file with the same name and different contents, an incremental with additions and an unchanged repeat. Keep raw links, credentials, drive identifiers and file contents outside the repository.

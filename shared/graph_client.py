@@ -3987,7 +3987,7 @@ class GraphClient:
         import uuid as _uuid
         import jwt as _jwt
 
-        now = int(datetime.utcnow().timestamp())
+        now = int(time.time())  # UTC epoch, independent of the worker process timezone
         app_id = self._sharepoint_app_id()
         payload = {
             "aud": token_url,
@@ -4304,6 +4304,8 @@ class GraphClient:
                         else:   # ValidateUpdateListItem: idempotent, so the retries below are safe
                             response = await client.post(url, params=params, json=json_body, headers={
                                 **headers, "Content-Type": "application/json;odata=nometadata"})
+                if stage == "sharing_link":
+                    chat_trace.response(response, stage)  # Never log the OData query containing the link.
                 if response.status_code >= 400:
                     error = ProviderReadError.from_response(response, stage, attempts=budget.attempts)
                     if response.status_code not in (429, 500, 502, 503, 504):

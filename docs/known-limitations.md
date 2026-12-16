@@ -27,6 +27,8 @@ switch. Normal chat backups use the catalogue writer.
 Because of that, these scale limits of the old writer were left as they are.
 They matter only while the switch is on.
 
+For the catalogue writer, see [first-backup file recovery and its limits](teams-first-backup.md).
+
 | Item | What happens at scale | Where |
 |---|---|---|
 | E[0] | CHAT_PRESENTATION prepare runs one statement over all message rows under a 60 s limit. On big chats it times out; the snapshot ends PARTIAL. | `shared/chat_presentation_work.py`; limit `COPY_WORK_STATEMENT_TIMEOUT_MS` |
