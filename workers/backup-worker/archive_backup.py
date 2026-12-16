@@ -1957,6 +1957,13 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         await ledger.repair(read_folder=graph_client._get)
         await walker.run()
         await ledger.verify_repair_counts(graph_client._get)
+        if await ledger.reconcile_short_folders(graph_client):
+            # Newly proved children get their own ordinary walk and bounded retry.
+            # Do not recursively start fresh delta scans of the children.
+            await walker.run()
+            await ledger.repair(read_folder=graph_client._get)
+            await walker.run()
+            await ledger.verify_repair_counts(graph_client._get)
         mark_progress('archive census verification')
         summary = await ledger.summary(census_only=True)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
