@@ -206,3 +206,71 @@ async def test_drive_path_keeps_literal_bang_and_discards_wrong_http_200(client)
     assert await client.resolve_shares_batch([url]) == {}
     assert await client.resolve_shares_batch([url]) == {url: wanted}
     assert paths == ["/drives/b!drive/root:/Docs/Plan%23A.pdf"] * 3
+
+
+@pytest.mark.parametrize("matched", [True, False])
+async def test_graph_list_item_guid_requires_matching_sharepoint_identity(client, matched):
+    guid = "5103502a-b734-42ca-9aaf-012ed908bef6"
+    url = client.GRAPH_URL + "/drives/b!drive/items/" + guid + "/content"
+    path = "/drives/b!drive/items/" + guid + "?$expand=listItem($select=sharepointIds)"
+    result = {"id": "canonical", "file": {}, "parentReference": {"driveId": "b!drive"},
+              "listItem": {"sharepointIds": {"listItemUniqueId": guid.upper() if matched else "wrong"}}}
+    calls = []
+
+    async def get(link):
+        calls.append(link)
+        return result
+
+    async def batch(requests):
+        req, = requests
+        calls.append(req.url)
+        return {req.id: BatchResponse(req.id, 200, {}, result)}
+
+    client.batch, client._get = batch, get
+    assert await client.resolve_share_to_drive_item(url) == (result if matched else None)
+    assert await client.resolve_shares_batch([url]) == ({url: result} if matched else {})
+    assert calls == [client.GRAPH_URL + path, path]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize("wait", [False, True])
+async def test_failed_share_uses_library_once_without_negative_caching(client, monkeypatch, batch, status, wait):
+    import httpx
+    from shared.chat_capture_graph import StrictChatGraphSource
+
+    url = ("https://tenant.sharepoint.com/sites/Team/Docs/Forms/AllItems.aspx"
+           "?id=%2Fsites%2FTeam%2FDocs%2FA%2BB%20%23.txt")
+    file = {"id": "key", "name": "A+B #.txt", "file": {}, "parentReference": {"driveId": "b!docs"}}
+    headers = {"Retry-After": "60"} if wait else {}
+    error = {"error": {"code": "invalidRequest" if status == 400 else "itemNotFound"}}
+    requests = []
+    paths = []
+
+    async def one(endpoint):
+        requests.append(endpoint)
+        response = httpx.Response(status, headers=headers, json=error, request=httpx.Request("GET", endpoint))
+        response.raise_for_status()
+
+    async def many(items):
+        requests.extend(i.url for i in items)
+        return {i.id: BatchResponse(i.id, status, headers, error) for i in items}
+
+    async def read(self, endpoint, **kw):
+        assert self._client is client
+        path = endpoint.removeprefix(client.GRAPH_URL)
+        paths.append(path)
+        return {
+            "/sites/tenant.sharepoint.com": {"id": "host"},
+            "/sites/tenant.sharepoint.com:/sites/Team": {"id": "site"},
+            "/sites/site/drives": {"value": [{"id": "b!docs", "webUrl": "https://tenant.sharepoint.com/sites/Team/Docs"}]},
+            "/drives/b!docs/root:/A%2BB%20%23.txt": file,
+        }[path]
+
+    monkeypatch.setattr(StrictChatGraphSource, "_json", read)
+    client._get, client.batch = one, many
+    result = (await client.resolve_shares_batch([url, url]))[url] if batch else await client.resolve_share_to_drive_item(url)
+    assert len(requests) == 1 and "/shares/u!" in requests[0]
+    assert result == (None if wait else file)
+    assert len(paths) == (0 if wait else 4)
+    assert not client._is_url_unreachable(url)

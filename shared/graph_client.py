@@ -6,7 +6,7 @@ import math
 import os
 import re
 import httpx
-from shared.graph_file_reference import file_reference_path, matches_file_reference
+from shared.graph_file_reference import failed_library_link, file_reference_path, matches_file_reference
 from shared.graph_ratelimit import parse_retry_after, resend_on_429, retry_wait
 from contextlib import contextmanager, asynccontextmanager, aclosing
 from contextvars import ContextVar
@@ -5487,6 +5487,12 @@ class GraphClient:
         key = self.client_id, hashlib.sha256(url.encode("utf-8", "surrogatepass")).digest()
         return self._unreachable_urls.get(key, 0) > time.monotonic()
 
+    def _library_reader(self):
+        # Share metadata belongs to the app principal. Reuse its existing pool and
+        # credential guard for this call only. No user catalogue or cursor is opened.
+        from shared.chat_capture_graph import StrictChatGraphSource
+        return StrictChatGraphSource(self, principal_id=self.client_id)
+
     async def resolve_share_to_drive_item(self, source_url: str) -> Optional[Dict[str, Any]]:
         """Resolve a web share or Graph file endpoint separately from downloading its bytes."""
         from shared.provider_admission import ProviderDeferred
@@ -5501,6 +5507,8 @@ class GraphClient:
         except (ProviderDeferred, ProviderBudgetExhausted):
             raise
         except httpx.HTTPStatusError as e:
+            if web := failed_library_link(path, e.response.status_code):
+                return await self._library_reader().recover_library_share(web, e.response)
             if e.response.status_code in (400, 401, 403, 404, 410, 423):
                 self._mark_url_unreachable(source_url, e.response.status_code)
                 return None
@@ -5570,6 +5578,7 @@ class GraphClient:
             )
             return out
 
+        recoveries = []
         for req_id, resp in responses.items():
             if req_id not in by_id:
                 continue
@@ -5579,6 +5588,8 @@ class GraphClient:
             if status == 200 and isinstance(body, dict) and body.get("id"):
                 if matches_file_reference(path, body):
                     out[u] = body
+            elif web := failed_library_link(path, status):
+                recoveries.append((u, web, resp))
             elif status in (400, 401, 403, 404, 410, 423):
                 self._mark_url_unreachable(u, status)
                 out[u] = None
@@ -5588,6 +5599,18 @@ class GraphClient:
                 # caller falls back to the single-URL path with its own
                 # retry policy.
                 continue
+
+        if recoveries:
+            reader = self._library_reader()
+
+            async def recover(url, link, result):
+                response = httpx.Response(result.status, headers=result.headers,
+                                          json=result.body if isinstance(result.body, dict) else {})
+                out[url] = await reader.recover_library_share(link, response)
+
+            # Bound additional requests independently of the number of failed links.
+            for start in range(0, len(recoveries), 4):
+                await asyncio.gather(*(recover(*row) for row in recoveries[start:start + 4]))
 
         return out
 
