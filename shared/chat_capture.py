@@ -567,6 +567,8 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
             raise
         known = await _known_file(factory, scope, graph_id, parent_id)
         if known is None:
+            if isinstance(source_client, StrictChatGraphSource):
+                return await source_client.recover_first_share(payload.get("contentUrl"), payload.get("name"), exc)
             raise
         try:
             return await source_client.refresh_file(*known)

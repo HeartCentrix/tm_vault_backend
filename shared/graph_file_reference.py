@@ -170,6 +170,37 @@ def library_target(parsed) -> tuple[list[str], str | None]:
     return parts, guid
 
 
+def sharing_site(parsed) -> list[str] | None:
+    """Candidate site only. Never derive document identity from an opaque sharing token."""
+    if not re.fullmatch(r"[a-z0-9-]+[.]sharepoint[.](?:com|us)", parsed.hostname or ""):
+        return None
+    parts = parsed.path.split("/")[1:]
+    shares = [v for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() == "share"]
+    if len(parts) == 5 and parts[2:] == ["_layouts", "15", "guestaccess.aspx"] and len(shares) == 1:
+        area, site = parts[:2]
+        token = shares[0]
+    elif parts and re.fullmatch(r":[a-z]:", parts[0]) and not shares:
+        if len(parts) == 4 and parts[1] in ("s", "p", "t"):
+            area = {"s": "sites", "p": "personal", "t": "teams"}[parts[1]]
+            site, token = parts[2:]
+        elif len(parts) == 5 and parts[1] == "g":
+            area, site, token = parts[2:]
+        else:
+            return None
+    else:
+        return None
+    if (area in {"personal", "sites", "teams"} and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,190}", site)
+            and re.fullmatch(r"[a-zA-Z0-9_-]{1,2048}", token)):
+        return [area, site]
+    return None
+
+
+def sharing_guid(data: dict) -> str | None:
+    if data.get("IsSharingLink") is True and type(data.get("ObjectType")) is int and data["ObjectType"] == 1:
+        return _guid(data.get("ObjectUniqueId"))
+    return None
+
+
 def failed_library_link(path: str, status: int) -> str | None:
     """Only URL shares with an independently addressable library have a path fallback."""
     if status not in (400, 403, 404, 423):

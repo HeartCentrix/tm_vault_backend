@@ -25,10 +25,10 @@ import httpx
 
 from shared import chat_trace
 from shared.chat_catalogue_identity import _without_url_credentials
-from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget
+from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget, _sharepoint_quick_budget
 from shared.graph_file_reference import (
     embedded_share_url, file_reference_path, graph_file_path, item_metadata_path, library_target,
-    matches_file_reference, share_path as _share_path,
+    matches_file_reference, share_path as _share_path, sharing_guid, sharing_site,
 )
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
@@ -475,6 +475,7 @@ class StrictChatGraphSource:
         self._pacing_policy = client._policy
         self._resource_buckets: dict[tuple[str, str, str], AsyncTokenBucket] = {}
         self._foreign_hosts: dict[str, bool] = {}
+        self._share_sites: dict[str, dict] = {}
         self._site_drives: dict[tuple, dict | ChatGraphError] = {}
         self._downloads = asyncio.Semaphore(_DOWNLOAD_SLOTS)
 
@@ -810,6 +811,8 @@ class StrictChatGraphSource:
         try:
             item = await self._json(self._client.GRAPH_URL + path)
         except ChatGraphError as exc:
+            # A rejected sharing grant and a refusal on the file itself are different outcomes.
+            exc.share_lookup = path.startswith("/shares/")
             if direct:
                 # A Graph endpoint is not itself a SharePoint site or library.
                 web = embedded_share_url(path)
@@ -826,6 +829,84 @@ class StrictChatGraphSource:
             item = await self._recover_share(source_url, exc, rejection)
         if not matches_file_reference(path, item):
             raise ChatGraphError("Graph file identity changed")
+        self._file_identity(item)
+        return item
+
+    async def _verified_share_site(self, host, path, error):
+        """Only Graph can authorize a SharePoint destination for the pinned tenant."""
+        origin = "https://" + host + path
+        if origin not in self._share_sites:
+            try:
+                site = await self._json(f"{self._client.GRAPH_URL}/sites/{host}:{path}",
+                                        params={"$select": "id,webUrl,sharepointIds"})
+            except ChatGraphError as exc:
+                if exc.status_code == 404 and not getattr(exc, "retry_after", None):
+                    raise ChatFileLookupIncomplete("sharing_site", exc) from None
+                raise
+            ids = site.get("sharepointIds")
+            if (not isinstance(ids, dict) or not site.get("id") or not ids.get("siteId") or not ids.get("webId")
+                    or str(ids.get("tenantId")).lower() != str(self._initial_tenant).lower()
+                    or str(site.get("webUrl")).rstrip("/").lower() != origin.lower()):
+                raise ChatFileLookupIncomplete("sharing_site", error)
+            self._share_sites[origin] = site
+        return self._share_sites[origin]
+
+    async def recover_first_share(self, link, name, error: ChatGraphError) -> dict:
+        """No saved file ID. Ask the verified home site for a file GUID, then read through Graph."""
+        details = getattr(error, "target_diagnostics", None) or {}
+        status = error.status_code
+        if isinstance(error, ChatFileLookupIncomplete) and details.get("lookup_stage") == "library_match":
+            status = details.get("lookup_status")
+        rejected_share = getattr(error, "share_lookup", False) and _reference_denied(error)
+        missing = status == 404 and getattr(error, "code", None) in ("itemNotFound", "notFound")
+        if (not (rejected_share or missing) or getattr(error, "retry_after", None)
+                or not isinstance(link, str) or len(link) > 4096):
+            raise error
+        link = _target(link.strip(" "), stage="reference")
+        nested = embedded_share_url(graph_file_path(link) or "")
+        if nested:
+            link = _target(nested, stage="reference")
+        parsed = urlsplit(link)
+        segments = sharing_site(parsed)
+        if not segments:
+            raise error
+        if not isinstance(name, str) or not name:
+            raise ChatFileLookupIncomplete("sharing_name", error)
+        await self._context()
+        client = self._client
+        if client._sharepoint_app_id() != self._initial_app or not client._load_sharepoint_cert():
+            raise ChatFileLookupIncomplete("sharing_certificate", error)
+        host = parsed.hostname
+        site = await self._verified_share_site(host, "/" + "/".join(segments), error)
+        origin = site["webUrl"].rstrip("/")
+        try:
+            result = await client._sharepoint_rest_json(
+                host, origin + "/_api/web/GetSharingLinkData(@url)",
+                params={"@url": "'" + link.replace("'", "''") + "'"}, stage="sharing_link",
+                budget=_sharepoint_quick_budget, timeout=20)
+        except ProviderReadError as exc:
+            failure = ChatFileLookupIncomplete("sharing_link", exc)
+            failure.retry_after = exc.retry_after
+            raise failure from None
+        except httpx.HTTPError:
+            raise ChatFileLookupIncomplete("sharing_auth", error) from None
+        await self._context()
+        guid = sharing_guid(result)
+        if not guid:
+            raise ChatFileLookupIncomplete("sharing_identity", error)
+        try:
+            item = await self._resolve_by_path(parsed, segments, guid, error, verified_site=site)
+        except ChatGraphError as exc:
+            if exc.status_code == 404 and not getattr(exc, "retry_after", None):
+                raise ChatFileLookupIncomplete("sharing_document", exc) from None
+            raise
+        listed = item.get("listItem")
+        ids = listed.get("sharepointIds") if isinstance(listed, dict) else None
+        if (not isinstance(ids, dict) or not ids.get("listId") or not item.get("eTag") or item.get("name") != name
+                or item.get("remoteItem") is not None or not isinstance(item.get("file"), dict)
+                or str(ids.get("listItemUniqueId")).lower() != guid
+                or any(ids.get(k) != site["sharepointIds"][k] for k in ("tenantId", "siteId", "webId"))):
+            raise ChatFileLookupIncomplete("sharing_identity", error)
         self._file_identity(item)
         return item
 
@@ -892,7 +973,7 @@ class StrictChatGraphSource:
                 self._foreign_hosts[host] = True
         return self._foreign_hosts[host]
 
-    async def _resolve_by_path(self, parsed, segments, guid, denied: ChatGraphError) -> dict:
+    async def _resolve_by_path(self, parsed, segments, guid, denied: ChatGraphError, *, verified_site=None) -> dict:
         """Resolve a failed share through the verified libraries of its owning site."""
         if not segments:
             raise denied
@@ -901,7 +982,7 @@ class StrictChatGraphSource:
             site_path = "/".join(quote(part, safe="") for part in segments[:2])
             site = None
             try:
-                site = await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
+                site = verified_site or await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
                 libraries = {}
                 async for page in self._pages(f"/sites/{_component(site.get('id'))}/drives",
                                               params={"$select": "id,webUrl"}):
