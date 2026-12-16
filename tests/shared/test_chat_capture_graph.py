@@ -577,8 +577,11 @@ def _dead_link_handler(*, site_status=200, item_status=200, share_status=403, ho
         if path == "/v1.0/sites/host,site-guid,web-guid/drives":
             return httpx.Response(200, json={"value": [
                 {"id": "docs", "webUrl": "https://tenant-my.sharepoint.com/personal/harsh_tenant_com/Documents"}]})
+        if path == "/v1.0/drives/docs/root:/Microsoft Teams Chat Files:/children":
+            return httpx.Response(200, json={"value": []})
         if path == "/v1.0/drives/docs/root:/Microsoft Teams Chat Files/Budget 2026#v2.xlsx":
-            return httpx.Response(item_status, json={"id": "item", "parentReference": {"driveId": "drive"}}
+            return httpx.Response(item_status, json={"id": "item", "name": "Budget 2026#v2.xlsx", "file": {},
+                                                   "parentReference": {"driveId": "docs"}}
                                   if item_status == 200 else {"error": {"code": "itemNotFound"}})
         return httpx.Response(418)
     return handler, requested
@@ -597,11 +600,12 @@ async def test_dead_sharing_link_falls_back_to_the_file_path(source_factory):
 async def test_dead_sharing_link_to_a_deleted_file_is_404(source_factory):
     from shared.chat_capture_graph import ChatGraphError
     make, *_ = source_factory
-    handler, _ = _dead_link_handler(item_status=404)
+    handler, requested = _dead_link_handler(item_status=404)
     async with make(handler) as source:
         with pytest.raises(ChatGraphError) as raised:
             await source.resolve_file(DEAD_LINK)
     assert raised.value.status_code == 404
+    assert requested[-1] == "/v1.0/drives/docs/root:/Microsoft Teams Chat Files:/children"
 
 
 LIBRARY_LINK = "https://tenant.sharepoint.com/sites/Team/tmv%20docs/Plans/Plan%20v2.docx"   # SharePoint ignores case
@@ -625,8 +629,11 @@ def _library_handler(*, item_status=200, site_status=200, drives_status=200):
                 {"id": "shared", "webUrl": "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"},
                 {"id": "tmv", "webUrl": "https://tenant.sharepoint.com/sites/Team/TMV%20Docs"}]}
                 if drives_status == 200 else {"error": {"code": "accessDenied"}})
+        if path == "/v1.0/drives/tmv/root:/Plans:/children":
+            return httpx.Response(200, json={"value": []})
         if path == "/v1.0/drives/tmv/root:/Plans/Plan v2.docx":
-            return httpx.Response(item_status, json={"id": "item", "parentReference": {"driveId": "tmv"}}
+            return httpx.Response(item_status, json={"id": "item", "name": "Plan v2.docx", "file": {},
+                                                   "parentReference": {"driveId": "tmv"}}
                                   if item_status == 200 else {"error": {"code": "itemNotFound"}})
         return httpx.Response(418)
     return handler, requested
@@ -649,11 +656,12 @@ async def test_deleted_file_in_a_named_library_is_unavailable(source_factory):
     from shared.chat_capture import _source_unavailable
     from shared.chat_capture_graph import ChatGraphError
     make, *_ = source_factory
-    handler, _ = _library_handler(item_status=404)
+    handler, requested = _library_handler(item_status=404)
     async with make(handler) as source:
         with pytest.raises(ChatGraphError) as raised:
             await source.resolve_file(LIBRARY_LINK)
     assert raised.value.status_code == 404 and _source_unavailable(raised.value)
+    assert requested[-1] == "/v1.0/drives/tmv/root:/Plans:/children"
 
 
 @pytest.mark.parametrize("site_status, drives_status", [(403, 200), (200, 403)])
@@ -1963,7 +1971,7 @@ async def _read_share_bytes(source, item):
         return b"".join([v async for v in stream])
 
 
-def _denied_content_case(last, *, changed=False):
+def _denied_content_case(last, *, changed=False, drive_status=403):
     item = {"id": "i", "size": 3, "parentReference": {"driveId": "d"}, "eTag": "v1",
             "webUrl": "https://tenant.sharepoint.com/sites/team/docs/report.pdf"}
     requests = []
@@ -1972,7 +1980,8 @@ def _denied_content_case(last, *, changed=False):
         url = request.url
         requests.append(url.path)
         if url.path == "/v1.0/drives/d/items/i/content":
-            return httpx.Response(403, json={"error": {"code": "accessDenied"}})
+            code = "itemNotFound" if drive_status == 404 else "accessDenied"
+            return httpx.Response(drive_status, json={"error": {"code": code}})
         if url.path.endswith("/driveItem"):
             return httpx.Response(200, json={**item, "eTag": "v2" if changed else "v1"})
         if url.path.endswith("/driveItem/content"):
@@ -1984,10 +1993,11 @@ def _denied_content_case(last, *, changed=False):
     return item, handler, requests
 
 
-async def test_content_denied_retries_share_for_matching_file_version(source_factory):
+@pytest.mark.parametrize("drive_status", [403, 404])
+async def test_content_denied_retries_share_for_matching_file_version(source_factory, drive_status):
     make, *_ = source_factory
     redirect = httpx.Response(302, headers={"Location": "https://tenant.sharepoint.com/download"})
-    item, handler, requests = _denied_content_case(redirect)
+    item, handler, requests = _denied_content_case(redirect, drive_status=drive_status)
     async with make(handler) as source:
         async with source.open_file(item) as (chunks, *_):
             assert b"".join([v async for v in chunks]) == b"pdf"
@@ -2159,3 +2169,176 @@ async def test_refused_drive_redirect_tries_version_pinned_share_without_contact
         assert await _read_share_bytes(source, item) == b"pdf"
     assert sum(path.endswith("/driveItem") for path in calls) == 2
     assert all(req.url.host != "files.example.com" for req in requests)
+
+
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize("viewer", [
+    "/sites/Team/TMV%20Docs/Forms/AllItems.aspx",
+    "/sites/Team/_layouts/15/onedrive.aspx",
+    "/_layouts/15/onedrive.aspx",
+    "/my",
+])
+async def test_viewer_uses_file_selector_instead_of_looking_up_the_page(source_factory, status, viewer):
+    from urllib.parse import quote
+    make, *_ = source_factory
+    base, _ = _library_handler()
+    filename = "A+B #2026 %23 日本語.txt"
+    selector = quote("/sites/Team/TMV Docs/Plans/" + filename, safe="")
+    link = "https://tenant.sharepoint.com" + viewer + "?id=" + selector + "&viewid=ignored"
+    wanted = {"id": "i", "name": filename, "file": {}, "parentReference": {"driveId": "tmv"}}
+
+    def serve(request):
+        assert request.url.host == "graph.microsoft.com"
+        if request.url.path.startswith("/v1.0/shares/"):
+            return httpx.Response(status, json={"error": {"code": "invalidRequest" if status == 400 else "itemNotFound"}})
+        assert ".aspx" not in request.url.path
+        if request.url.path.startswith("/v1.0/drives/"):
+            assert request.url.raw_path == ("/v1.0/drives/tmv/root:/Plans/" + quote(filename, safe="")).encode()
+            return httpx.Response(200, json=wanted)
+        return base(request)
+
+    async with make(serve) as source:
+        assert await source.resolve_file(link) == wanted
+
+
+@pytest.mark.parametrize("selector", [
+    "id=https://elsewhere.example/file.txt", "id=//elsewhere.example/file.txt",
+    "id=/sites/Other/TMV%20Docs/file.txt", "id=/sites/Team/Other/file.txt",
+    "id=/sites/Team/TMV%20Docs/../f", "id=/sites/Team/TMV%20Docs/%00f",
+    "id=/sites/Team/TMV%20Docs/f&id=/sites/Team/TMV%20Docs/g", "RootFolder=/sites/Team/TMV%20Docs",
+])
+async def test_ambiguous_viewer_never_fetches_a_page_or_out_of_scope_path(source_factory, selector):
+    make, requests, *_ = source_factory
+    url = "https://tenant.sharepoint.com/sites/Team/TMV%20Docs/Forms/AllItems.aspx?" + selector
+    async with make(lambda req: httpx.Response(400, json={"error": {"code": "invalidRequest"}})) as source:
+        with pytest.raises(ChatGraphError):
+            await source.resolve_file(url)
+    assert [r.url.host for r in requests if r.method == "GET"] == ["graph.microsoft.com"]
+    assert all(r.url.path.startswith("/v1.0/shares/") for r in requests if r.method == "GET")
+
+
+_DOC_GUID = "f0b1017d-0a72-4b35-9b61-f2fd53615edd"
+
+
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize("wrong", [False, True])
+@pytest.mark.parametrize("other", [403, 404])
+async def test_office_viewer_recovers_by_verified_document_guid_across_site_libraries(source_factory, status, wrong, other):
+    make, *_ = source_factory
+    handler, _ = _library_handler()
+    url = ("https://tenant.sharepoint.com/:w:/r/sites/Team/_layouts/15/Doc.aspx?sourcedoc=%7B"
+           + _DOC_GUID.upper() + "%7D&file=stale-name.docx")
+    target = {"id": "canonical", "name": "renamed.docx", "file": {}, "parentReference": {"driveId": "tmv"},
+              "listItem": {"sharepointIds": {"listItemUniqueId": "wrong" if wrong else _DOC_GUID}}}
+
+    def serve(request):
+        path = request.url.path
+        if path.startswith("/v1.0/shares/"):
+            return httpx.Response(status, json={"error": {"code": "invalidRequest" if status == 400 else "itemNotFound"}})
+        if path.startswith("/v1.0/drives/"):
+            assert request.url.params["$expand"] == "listItem($select=sharepointIds)"
+            assert path.endswith("/items/" + _DOC_GUID)
+            if path.startswith("/v1.0/drives/shared/"):
+                code = "accessDenied" if other == 403 else "itemNotFound"
+                return httpx.Response(other, json={"error": {"code": code}})
+            return httpx.Response(200, json=target)
+        return handler(request)
+
+    async with make(serve) as source:
+        if wrong:
+            with pytest.raises(ChatGraphError, match="identity"):
+                await source.resolve_file(url)
+        else:
+            assert await source.resolve_file(url) == target
+
+
+@pytest.mark.parametrize("status", [400, 404])
+async def test_library_path_404_still_checks_a_paginated_parent(source_factory, status):
+    make, *_ = source_factory
+    file = {"id": "present", "name": "Plan v2.docx", "file": {}, "parentReference": {"driveId": "tmv"}}
+    handler, hits = _parent_listing(400, httpx.Response(200, json={"value": [file]}))
+
+    def serve(request):
+        path = request.url.path
+        if path.endswith("/Plan v2.docx") or (status == 404 and "/shares/" in path):
+            return httpx.Response(404, json={"error": {"code": "itemNotFound"}})
+        return handler(request)
+
+    async with make(serve) as source:
+        assert await source.resolve_file(LIBRARY_LINK) == file
+    assert len([p for p in hits if p.endswith("/children")]) == 2
+
+
+@pytest.mark.parametrize("wrong", [
+    {"name": "another.docx"}, {"parentReference": {"driveId": "shared"}}, {"folder": {}}, {"remoteItem": {}},
+])
+async def test_library_path_must_return_the_expected_file(source_factory, wrong):
+    make, *_ = source_factory
+    handler, _ = _library_handler()
+
+    def serve(request):
+        response = handler(request)
+        if request.url.path.endswith("/Plan v2.docx"):
+            return httpx.Response(200, json={**response.json(), **wrong})
+        return response
+
+    async with make(serve) as source:
+        with pytest.raises(ChatGraphError, match="identity"):
+            await source.resolve_file(LIBRARY_LINK)
+
+
+async def test_short_link_denial_is_not_a_foreign_sharepoint_site(source_factory):
+    make, requests, *_ = source_factory
+    async with make(lambda req: httpx.Response(400, json={"error": {"code": "invalidRequest"}})) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file("https://1drv.ms/u/s!example")
+    assert caught.value.code == "invalidRequest"
+    assert all(r.url.path.startswith("/v1.0/shares/") for r in requests if r.method == "GET")
+
+
+async def test_cached_site_404_keeps_graph_code_and_request_id(source_factory):
+    make, *_ = source_factory
+    handler, _ = _library_handler()
+    probes = []
+
+    def serve(request):
+        if request.url.path.endswith(":/sites/Team"):
+            probes.append(1)
+            return httpx.Response(404, headers={"request-id": "safe-123"}, json={"error": {"code": "itemNotFound"}})
+        return handler(request)
+
+    async with make(serve) as source:
+        for _ in range(2):
+            with pytest.raises(ChatGraphError) as error:
+                await source.resolve_file(LIBRARY_LINK)
+            assert error.value.status_code == 404
+            assert error.value.code == "itemNotFound" and error.value.request_id == "safe-123"
+    assert len(probes) == 1
+
+
+@pytest.mark.parametrize("stage", ["library_list", "viewer_selector"])
+async def test_inconclusive_404_still_tries_saved_id_and_does_not_settle(source_factory, monkeypatch, stage):
+    from shared import chat_capture
+    make, *_ = source_factory
+    handler, _ = _library_handler()
+    link = LIBRARY_LINK if stage == "library_list" else LIBRARY_LINK + "/Forms/AllItems.aspx?id=bad"
+
+    def serve(request):
+        if "/shares/" in request.url.path or request.url.path.endswith("/drives"):
+            return httpx.Response(404, headers={"request-id": "safe-abc"}, json={"error": {"code": "itemNotFound"}})
+        if request.url.path.endswith("/drives/tmv/items/known"):
+            return httpx.Response(200, json={"id": "known", "parentReference": {"driveId": "tmv"}})
+        return handler(request)
+
+    async def known(*args):
+        return "tmv", "known"
+
+    async with make(serve) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(link)
+        assert not chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT")
+        assert caught.value.target_diagnostics == {"lookup_stage": stage, "lookup_status": 404}
+        assert caught.value.request_id == "safe-abc" and caught.value.code == "itemNotFound"
+        monkeypatch.setattr(chat_capture, "_known_file", known)
+        item = await chat_capture._resolve_attachment(None, None, source, "attachment", "message", {"contentUrl": link})
+        assert item["id"] == "known"

@@ -100,6 +100,117 @@ comparison build already supplied it. The old customer logs omit the rejected ho
 request stage and URL fingerprint. The dev reproduction cannot attribute a particular
 historical 400, 403 or local rejection to this defect.
 
+## Attachment failures with HTTP 400 or 404
+
+### What the December 15 evidence establishes
+
+| HTTP response | Reported observations | Overlapping worker observations in both collections |
+| --- | ---: | ---: |
+| 400 | 328 | 202 with `invalidRequest` |
+| 404 | 587 | 72 with `itemNotFound` and 62 without a provider code |
+
+Both collections contain the same counts per profile in `event_counts.json` under
+`pods_1.issues`. Filter for `phase=CHAT_ATTACHMENT` before grouping by status and code.
+Do not add the collections or interpret observations as unique files. A single link
+can be checked in more than one pass. Neither collection associates these counts
+with the original reference and outgoing request path. Replaying status counts
+can check classification but cannot establish which files were recoverable.
+
+### Reproduced behavior and correction
+
+On `549c224e`, a failed share lookup could lead to a request for
+`Forms/AllItems.aspx` as the file. Graph returned a real 404 for that request
+while the file was readable by ID. Other viewers lost their document selector.
+A direct Graph lookup by SharePoint GUID could return HTTP 200 and still fail
+the local comparison against the canonical drive item ID.
+
+```mermaid
+flowchart TD
+  subgraph Before["Before · 549c224e"]
+    A["Share fails"] --> B["Treat viewer path as a file or stop"]
+    B --> C["Wrong 404 or unresolved file"]
+    D["SharePoint GUID"] --> E["Compare against canonical drive item ID and reject"]
+    F["Site or drive list returns 404"] --> G["Cache status alone and lose provider details"]
+  end
+  subgraph After["Implemented"]
+    H["Share fails without a provider wait"] --> I{"Recognized library or viewer?"}
+    I -->|File path| J["Decode selector once and encode each path segment"]
+    I -->|Office document GUID| K["Look up the GUID in libraries of the same site"]
+    J --> L{"Does the file match?"}
+    J -->|Eligible failure| M["Check bounded parent listing"]
+    M --> L
+    K --> L
+    L -->|Yes| N["Read, verify and persist file bytes"]
+    I -->|Ambiguous selector| O["Try a previously verified ID scoped to this attachment"]
+    K -->|Drive listing failed| O
+    O -->|Verified| N
+    O -->|Still inconclusive| P["Keep gap visible"]
+  end
+```
+
+- The default catalogue and legacy readers reuse the failed share response.
+  Legacy batch recovery processes up to four references at a time. A successful
+  ordinary share lookup needs no additional request.
+- For `AllItems.aspx`, `onedrive.aspx` and `/my`, parse one server-relative
+  `id` under the original site or library where specified. Reject ambiguous
+  selectors and out-of-scope paths. Encode [path segments](https://learn.microsoft.com/en-us/graph/onedrive-addressing-driveitems)
+  once. Verify the owning drive, file facet and filename. Never download the page.
+- For `Doc.aspx?sourcedoc=…` and [drive item references by GUID](https://learn.microsoft.com/en-us/graph/api/driveitem-get?view=graph-rest-1.0),
+  request the linked list item's SharePoint identifiers. Compare the GUID
+  before using the canonical ID. The viewer's filename can be stale.
+- Preserve the original Graph error code and request ID across cached site
+  failures. An unreadable viewer selector or a failed drive listing cannot prove
+  file deletion. An unresolved lookup can log `lookup_stage` and `lookup_status`
+  without the URL. A short sharing host such as `1drv.ms` cannot establish
+  that a document belongs to another tenant.
+
+### December 16 path verification
+
+The test used a file read independently by ID in the dev tenant. The initial share
+failure was injected for the two fallback rows. Subsequent Graph lookups and file
+downloads were live. Success required the correct drive, item and matching SHA-256.
+
+| Controlled cases | Before | After |
+| --- | ---: | ---: |
+| Ten link forms, no injected failure | 9/10 | 10/10 |
+| Eight web or share forms after 400 | 3/8 | 8/8 |
+| Same eight after 404 | 3/8 | 8/8 |
+| Four Graph-returned OneDrive and SharePoint URLs, each normal and after 400 and 404 | 10/12 | 12/12 |
+
+The last row includes a real Office viewer link. Its normal share lookup succeeded
+on both builds. The two failures appeared when the first route was unavailable.
+A separate test of the legacy single and batch readers recovered four forms under
+each injected status in both readers, with all 16 file hashes matching.
+
+A separate read-only sample used 20 untouched Graph-returned links across six
+dev profiles. Sixteen OneDrive files and four SharePoint files totaled 16,661,355
+bytes. All matched independent reads by ID. Five optional sample-directory probes
+returned 404. Listing each parent independently by ID confirmed that the optional
+directory was absent. These probes are separate from the file counts.
+
+A worker check used six messages in one existing synthetic Teams chat. The harness
+supplied viewer forms for two of its four references and injected a share 400
+and 404. Graph served the source data. The full and two unchanged incremental
+snapshots each exposed all four attachments, advanced the cursor and had zero
+exclusions. Every SeaweedFS object and restore ZIP entry matched its source hash.
+The full took 7.0 s and the repeats took 2.4 s and 2.1 s. Both repeats added
+zero bytes.
+
+A second check used two synthetic message references per dev profile. The Office
+share returned a controlled 400. The library share and direct path returned
+controlled 404s. Real Graph GUID lookups and parent listings recovered all 12
+references across six profiles. Six distinct files totaled 1,304,566 bytes.
+All stored hashes matched and rechecking the same references wrote zero new bytes.
+
+A separate, fully mocked transport checked 915 synthetic references. It injected
+328 share 400s and 587 share 404s across five URL forms. The fixture removed
+every eleventh file starting at index zero. It verified the raw outgoing paths,
+decoded share tokens and returned bytes. All 831 readable files matched. Of the
+84 absent files, 78 had evidence of absence and six had inconclusive results.
+None of the 84 counted as a downloaded file. The fixture sets the number of
+readable files. These results cannot establish a customer recovery percentage
+or a tenant-wide throughput rate.
+
 ## What changed
 
 ```mermaid
@@ -171,13 +282,13 @@ flowchart TD
     Z["Unavailable attachment"] --> W["Generic placeholder without a link"]
   end
   subgraph Now["Implemented for new captures"]
-    A["Share and file path both returned invalidRequest or accessDenied"] --> B["Read the parent folder under the same drive"]
+    A["Eligible share and file path failures"] --> B["Read the parent folder under the same drive"]
     B -->|Matching file| C["Read the file and verify its version"]
     B -->|Absent from all pages| D["Try any scoped prior ID"]
     B -->|Incomplete listing| G["Attempt prior ID, otherwise keep gap"]
     D -->|Readable| C
     D -->|No prior ID| E["Record not_listed with a safe link"]
-    C -->|Drive content denied| F["Check share identity, size and version"]
+    C -->|Drive content refused or missing| F["Check share identity, size and version"]
     F -->|Match| H["Read share content and check again at EOF"]
     H -->|Verified bytes| I["Persist the file"]
     H -->|Both Graph downloads explicitly denied this app| J["Record app_content_denied with a safe link"]
@@ -189,9 +300,9 @@ flowchart TD
 
 | Observation | Decision |
 | --- | --- |
-| A share fails with 400 or 403 | Try the matching site and library path when available. A single rejection remains inconclusive. |
-| Both lookups return 400 `invalidRequest` or 403 `accessDenied` | A [folder listing](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0) can locate the file. Follow up to five pages, requesting 200 entries each. A missing name is evidence only after the last page. A continuation at the limit leaves an unresolved gap. |
-| Invalid or expired download URL | Try authenticated drive content. For an eligible 400 or 403 and a versioned file, also check the [share content endpoint](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0). Match drive, item, size and eTag before and after the stream. |
+| A share fails with 400, 403 or 404 | Try the matching site and library path when available. A single rejection remains inconclusive. |
+| Both lookups return eligible 400, 403 or 404 responses | A [folder listing](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0) can locate the file. Follow up to five pages, requesting 200 entries each. A missing name is evidence only after the last page. A continuation at the limit leaves an unresolved gap. A confirmed missing path keeps its 404. |
+| Invalid or expired download URL | Try authenticated drive content. For an eligible 400, 403 or 404 and a versioned file, also check the [share content endpoint](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0). Match drive, item, size and eTag before and after the stream. |
 | Two authenticated Graph content endpoints return 403 `accessDenied` for matching metadata | Record the app's denial at capture time. Another identity or a policy change might allow access. A denial at a redirected storage host is insufficient. |
 | A definitive 404 or 410 after recovery checks | Retain unavailable metadata. A missing alternate after a lock or a denied content request cannot establish deletion. |
 | Permission to read the site is unknown, the folder scan is incomplete, an app error occurred, or a lock remains | Preserve the gap when recovery fails. A link cannot settle these failures. Retry after the provider wait or investigate the app configuration. |

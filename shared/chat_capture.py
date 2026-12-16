@@ -33,7 +33,7 @@ from shared.chat_catalogue_identity import (
 )
 from shared.chat_capture_graph import (
     EXTERNAL_LINK, EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged,
-    ChatGraphError, GraphContentDenied, GraphFileNotListed, MALWARE_DETECTED, StrictChatGraphSource,
+    ChatFileLookupIncomplete, ChatGraphError, GraphContentDenied, GraphFileNotListed, MALWARE_DETECTED, StrictChatGraphSource,
     effective_capture_scope_hash, pinned_chat_source,
 )
 from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
@@ -554,7 +554,8 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
         return await source_client.resolve_file(payload.get("contentUrl"))
     except ChatGraphError as exc:
         code = getattr(exc, "code", None)
-        can_lookup = code == UNTRUSTED_TARGET or exc.can_check_locked_file or exc.status_code in (400, 403, 404)
+        can_lookup = (isinstance(exc, ChatFileLookupIncomplete) or code == UNTRUSTED_TARGET
+                      or exc.can_check_locked_file or exc.status_code in (400, 403, 404))
         if code == EXTERNAL_TENANT_FILE or not can_lookup or getattr(exc, "retry_after", None):
             raise
         known = await _known_file(factory, scope, graph_id, parent_id)

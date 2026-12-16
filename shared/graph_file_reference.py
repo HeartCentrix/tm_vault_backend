@@ -3,13 +3,33 @@ from __future__ import annotations
 
 import base64
 import re
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from uuid import UUID
 
 
 def share_path(url: str) -> str:
     # Encode the web URL once. Escaped path bytes and the sharing query are significant.
     token = base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
     return f"/shares/u!{token}/driveItem"
+
+
+def _guid(value: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        canonical = str(UUID(value))
+    except ValueError:
+        return None
+    return canonical if value.lower() in (canonical, "{" + canonical + "}") else None
+
+
+def item_metadata_path(drive: str, key: str) -> str:
+    # Graph accepts a SharePoint list item GUID but responds with the canonical
+    # drive item ID. Expand its independent identity without losing downloadUrl.
+    guid = _guid(key)
+    if guid:
+        return f"{drive}/items/{guid}?$expand=listItem($select=sharepointIds)"
+    return f"{drive}/items/{quote(key, safe='')}"
 
 
 def graph_file_path(url: str) -> str | None:
@@ -42,7 +62,7 @@ def graph_file_path(url: str) -> str | None:
     else:
         return None
     if len(tail) >= 2 and tail[0] == "items" and tail[2:] in ([], ["content"]):
-        return f"{drive}/items/{quote(tail[1], safe='')}"
+        return item_metadata_path(drive, tail[1])
     if len(tail) >= 2 and tail[0] == "root:":
         path = tail[1:]
         if len(path) >= 2 and path[-1] == "content" and path[-2].endswith(":"):
@@ -60,7 +80,7 @@ def file_reference_path(url: str) -> str:
 
 def matches_file_reference(path: str, item: dict) -> bool:
     """Check any drive and item IDs supplied by the reference before using the bytes."""
-    parts = path.split("/")
+    parts = path.partition("?")[0].split("/")
     if parts[1] == "shares":
         return True
     if parts[1] == "drives":
@@ -69,7 +89,15 @@ def matches_file_reference(path: str, item: dict) -> bool:
             return False
     offset = 3 if parts[1] == "drives" else 4
     if parts[offset] == "items":
-        return item.get("id") == unquote(parts[offset + 1])
+        expected = unquote(parts[offset + 1])
+        if item.get("id") == expected:
+            return True
+        guid = _guid(expected)
+        linked = item.get("listItem")
+        ids = linked.get("sharepointIds") if isinstance(linked, dict) else None
+        return (guid is not None and isinstance(ids, dict)
+                and _guid(ids.get("listItemUniqueId")) == guid
+                and isinstance(item.get("file"), dict) and item.get("remoteItem") is None)
     name = item.get("name")
     return (isinstance(name, str) and name.casefold() == unquote(parts[-1]).casefold()
             and isinstance(item.get("file"), dict) and "folder" not in item and "root" not in item)
@@ -84,3 +112,60 @@ def embedded_share_url(path: str) -> str | None:
         return base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True).decode("utf-8")
     except ValueError:
         return None
+
+
+def _viewer_target(prefix, query, selector):
+    # parse_qsl decodes the selector once. A literal "%23" in a file name
+    # must survive until the path is encoded for Graph.
+    values = [value for name, value in parse_qsl(query, keep_blank_values=True, errors="strict")
+              if name.lower() == selector]
+    if len(values) != 1:
+        raise ValueError("ambiguous file selector")
+    value = values[0]
+    if selector == "sourcedoc" and (guid := _guid(value)):
+        if len(prefix) == 2:
+            return prefix, guid
+        raise ValueError("document site missing")
+    parts = value.split("/")[1:]
+    if (not value.startswith("/") or len(parts) < 4 or len(parts) <= len(prefix)
+            or [part.lower() for part in parts[:len(prefix)]] != [part.lower() for part in prefix]):
+        raise ValueError("file outside viewer scope")
+    return parts, None
+
+
+def library_target(parsed) -> tuple[list[str], str | None]:
+    """Resolve recognized SharePoint viewer references to a library path or a scoped GUID."""
+    parts = [unquote(part, errors="strict") for part in parsed.path.split("/") if part]
+    if len(parts) > 2 and re.fullmatch(r":[a-zA-Z]:", parts[0]) and parts[1].lower() == "r":
+        parts = parts[2:]
+    path = [part.lower() for part in parts]
+    guid = None
+    if path[-2:] == ["forms", "allitems.aspx"]:
+        parts, guid = _viewer_target(parts[:-2], parsed.query, "id")
+    elif path[-3:] == ["_layouts", "15", "doc.aspx"]:
+        parts, guid = _viewer_target(parts[:-3], parsed.query, "sourcedoc")
+    elif path == ["my"] or path[-3:] == ["_layouts", "15", "onedrive.aspx"]:
+        parts, guid = _viewer_target(parts[:-3], parsed.query, "id")
+    elif len(parts) < 4:
+        return [], None
+    if parts[0].lower() not in ("personal", "sites", "teams"):
+        return [], None
+    if any(part in ("", ".", "..") or re.search(r"[/\\\x00-\x1f\x7f]", part) for part in parts):
+        raise ValueError("invalid library path")
+    return parts, guid
+
+
+def failed_library_link(path: str, status: int) -> str | None:
+    """Only URL shares with an independently addressable library have a path fallback."""
+    if status not in (400, 403, 404, 423):
+        return None
+    web = embedded_share_url(path)
+    if not web:
+        return None
+    try:
+        parsed = urlsplit(web)
+        if (parsed.hostname or "").endswith((".sharepoint.com", ".sharepoint.us")) and library_target(parsed)[0]:
+            return web
+    except ValueError:
+        pass
+    return None

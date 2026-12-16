@@ -10,6 +10,7 @@ import asyncio
 import re
 import base64
 from contextlib import AsyncExitStack, asynccontextmanager
+from copy import copy
 from datetime import timezone
 import hashlib
 import json
@@ -25,7 +26,8 @@ import httpx
 from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget
 from shared.graph_file_reference import (
-    embedded_share_url, file_reference_path, graph_file_path, matches_file_reference, share_path as _share_path,
+    embedded_share_url, file_reference_path, graph_file_path, item_metadata_path, library_target,
+    matches_file_reference, share_path as _share_path,
 )
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
@@ -92,6 +94,16 @@ class ChatGraphError(RuntimeError):
         result.code, result.inner_code, result.request_id = safe.code, safe.inner_code, safe.request_id
         result.retry_after = safe.retry_after
         return result
+
+
+class ChatFileLookupIncomplete(ChatGraphError):
+    """An intermediate lookup failed. Its HTTP status is not a file verdict."""
+
+    def __init__(self, stage, error):
+        super().__init__("Graph file reference could not be verified")
+        self.code = getattr(error, "code", None)
+        self.request_id = getattr(error, "request_id", None)
+        self.target_diagnostics = {"lookup_stage": stage, "lookup_status": error.status_code}
 
 
 class GraphContentDenied(ChatGraphError):
@@ -230,6 +242,13 @@ def _reference_denied(error: ChatGraphError) -> bool:
         return False
     return (error.status_code, getattr(error, "code", None)) in {
         (400, "invalidRequest"), (403, "accessDenied")}
+
+
+def _reference_denied_or_missing(error: ChatGraphError) -> bool:
+    return _reference_denied(error) or (
+        error.status_code == 404 and not getattr(error, "retry_after", None)
+        and getattr(error, "code", None) in (None, "itemNotFound", "notFound")
+    )
 
 
 def _external_reference_refused(error: ChatGraphError) -> bool:
@@ -453,7 +472,7 @@ class StrictChatGraphSource:
         self._pacing_policy = client._policy
         self._resource_buckets: dict[tuple[str, str, str], AsyncTokenBucket] = {}
         self._foreign_hosts: dict[str, bool] = {}
-        self._site_drives: dict[tuple, dict | int] = {}
+        self._site_drives: dict[tuple, dict | ChatGraphError] = {}
         self._downloads = asyncio.Semaphore(_DOWNLOAD_SLOTS)
 
     async def _context(self) -> str:
@@ -807,6 +826,17 @@ class StrictChatGraphSource:
         self._file_identity(item)
         return item
 
+    async def recover_library_share(self, web: str, response: httpx.Response) -> dict | None:
+        """Reuse a failed single or batch response without issuing the same share GET again."""
+        try:
+            error = ChatGraphError.from_response(response, stage="metadata")
+            item = await self._recover_share(_target(web, stage="reference"), error, None)
+            self._file_identity(item)
+            return item
+        except ChatGraphError:
+            # The legacy API returns None for an unresolved item. Do not cache this miss.
+            return None
+
     async def _recover_share(self, source_url, error, rejection):
         if getattr(error, "retry_after", None):
             raise error
@@ -819,9 +849,18 @@ class StrictChatGraphSource:
                 rejection.status_code = error.status_code
                 rejection.inner_code = getattr(error, "code", None)
                 raise rejection from None
-            if parsed.hostname not in _STORAGE_HOSTS and not parsed.hostname.endswith(_STORAGE_SUFFIXES):
-                raise error
-        if error.status_code == 404 and not self._library_segments(parsed.path):
+        # A short URL host such as 1drv.ms is not a SharePoint site. Probing
+        # /sites/1drv.ms can itself produce a misleading 400 invalidRequest.
+        if not parsed.hostname.endswith((".sharepoint.com", ".sharepoint.us")):
+            raise error
+        try:
+            segments, guid = library_target(parsed)
+        except ValueError:
+            # An unreadable selector cannot establish that a file was deleted.
+            if error.status_code == 404:
+                raise ChatFileLookupIncomplete("viewer_selector", error) from None
+            raise error from None
+        if error.status_code == 404 and not segments:
             raise error
         # A 423 already establishes a lock. Do not infer a foreign tenant
         # from an additional host probe or convert this lock to a missing file.
@@ -830,7 +869,7 @@ class StrictChatGraphSource:
             external.code = EXTERNAL_TENANT_FILE
             raise external from None
         try:
-            return await self._resolve_by_path(source_url, error)
+            return await self._resolve_by_path(parsed, segments, guid, error)
         except ChatGraphError as failure:
             raise failure.after_alternate(error) from None
 
@@ -843,37 +882,21 @@ class StrictChatGraphSource:
                 await self._json(f"{self._client.GRAPH_URL}/sites/{_component(host)}")
                 self._foreign_hosts[host] = False
             except ChatGraphError as exc:
-                if exc.status_code == 423 and not exc.can_check_locked_file:
+                if getattr(exc, "retry_after", None):
                     raise
                 if exc.status_code != 400 or not _reference_denied(exc):
                     return False
                 self._foreign_hosts[host] = True
         return self._foreign_hosts[host]
 
-    @staticmethod
-    def _library_segments(path: str) -> list[str]:
-        segments = [unquote(part) for part in path.split("/") if part]
-        # SharePoint's /:w:/r/... and /:x:/r/... carry the library path.
-        if len(segments) > 2 and re.fullmatch(r":[a-zA-Z]:", segments[0]) and segments[1] == "r":
-            segments = segments[2:]
-        if (len(segments) < 4 or segments[0].lower() not in ("personal", "sites", "teams")
-                or any(part in (".", "..") or "/" in part or "\\" in part for part in segments)):
-            return []
-        return segments
-
-    async def _resolve_by_path(self, source_url: str, denied: ChatGraphError) -> dict:
-        """Graph answers a revoked or expired sharing link, and one to a deleted or renamed file, with
-        403 accessDenied even when the library is readable (dev tenant 2026-12-07). Look the file up by
-        path in whichever of the owning site's libraries holds it: found -> back it up; 404 -> the file
-        (or its whole site, e.g. a deleted user's OneDrive) is gone; site or library list refuses us ->
-        the 403 stands as a permission problem. Each site and its libraries are read once per source."""
-        parsed = urlsplit(source_url)
-        segments = self._library_segments(parsed.path)
+    async def _resolve_by_path(self, parsed, segments, guid, denied: ChatGraphError) -> dict:
+        """Resolve a failed share through the verified libraries of its owning site."""
         if not segments:
             raise denied
         key = (parsed.hostname, *segments[:2])
         if key not in self._site_drives:
             site_path = "/".join(quote(part, safe="") for part in segments[:2])
+            site = None
             try:
                 site = await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
                 libraries = {}
@@ -885,36 +908,73 @@ class StrictChatGraphSource:
                             path = tuple(unquote(part).lower() for part in location.path.split("/") if part)
                             libraries[path] = drive["id"]
             except ChatGraphError as exc:
-                if exc.status_code not in (403, 404):
+                if exc.status_code not in (403, 404) or getattr(exc, "retry_after", None):
                     raise  # Preserve throttling/outage instead of reporting a missing share.
-                self._site_drives[key] = exc.status_code
+                if site is not None and exc.status_code == 404:
+                    # The site exists. A failure listing its drives, even on a
+                    # later page, says nothing about the file or the other drives.
+                    raise ChatFileLookupIncomplete("library_list", exc) from None
+                # Keep safe provider fields without retaining a traceback, credentials
+                # or any attachment-specific diagnostics from a subsequent raise.
+                self._site_drives[key] = copy(exc)
             else:
                 self._site_drives[key] = libraries
         drives = self._site_drives[key]
-        if drives == 404:
-            raise ChatGraphError("Graph capture metadata failed with HTTP 404", status_code=404)
-        if drives == 403 and denied.status_code == 404:
-            raise ChatGraphError("Graph site or library listing denied", status_code=403)
-        if isinstance(drives, dict):
-            for size in range(len(segments) - 1, 2, -1):
-                drive = drives.get(tuple(part.lower() for part in segments[:size]))   # SharePoint paths ignore case
-                if isinstance(drive, str) and drive:
-                    return await self._library_file(drive, segments[size:], denied)
+        if isinstance(drives, ChatGraphError):
+            if drives.status_code == 404 or denied.status_code == 404:
+                raise copy(drives)
+            raise denied
+        if guid:
+            return await self._document_by_guid(drives, segments, guid, denied)
+        for size in range(len(segments) - 1, 2, -1):
+            drive = drives.get(tuple(part.lower() for part in segments[:size]))   # SharePoint paths ignore case
+            if isinstance(drive, str) and drive:
+                return await self._library_file(drive, segments[size:], denied)
         if denied.status_code == 404:
-            raise ChatGraphError("Graph file library could not be verified")
+            raise ChatFileLookupIncomplete("library_match", denied)
         raise denied
 
+    async def _document_by_guid(self, drives, site, guid, denied):
+        """Office viewers carry a GUID and site, but no reliable filename or library."""
+        prefix = tuple(part.lower() for part in site)
+        failure = None
+        for path, drive in drives.items():
+            if path[:2] != prefix or not isinstance(drive, str) or not drive:
+                continue
+            route = item_metadata_path("/drives/" + quote(drive, safe="!"), guid)
+            try:
+                item = await self._json(self._client.GRAPH_URL + route)
+            except ChatGraphError as exc:
+                if not _reference_denied_or_missing(exc):
+                    raise
+                # Another site library can still contain the document. Keep
+                # a refusal over a later miss if no library returns the file.
+                if failure is None or failure.status_code == 404:
+                    failure = exc
+                continue
+            if not matches_file_reference(route, item):
+                raise ChatGraphError("Graph document identity changed")
+            return item
+        if failure is None:
+            raise ChatFileLookupIncomplete("library_match", denied)
+        raise failure if failure.status_code != 404 else denied
+
     async def _library_file(self, drive, parts, share_error):
-        root = f"/drives/{_component(drive)}/root"
+        root = f"/drives/{quote(drive, safe='!')}/root"
         path = "/".join(quote(part, safe="") for part in parts)
+        route = f"{root}:/{path}"
         try:
-            return await self._json(f"{self._client.GRAPH_URL}{root}:/{path}")
+            item = await self._json(self._client.GRAPH_URL + route)
         except ChatGraphError as exc:
             # A denied share or path alone cannot distinguish a permission gap
             # from a stale link. Never turn a failed folder probe into a deletion.
-            if not (_reference_denied(share_error) and _reference_denied(exc)):
+            if not (_reference_denied_or_missing(share_error) and _reference_denied_or_missing(exc)):
                 raise
             path_error = exc
+        else:
+            if not matches_file_reference(route, item) or item.get("remoteItem") is not None:
+                raise ChatGraphError("Graph library file identity changed")
+            return item
         directory = root if len(parts) == 1 else f"{root}:/{path.rsplit('/', 1)[0]}:"
         try:
             async for row in self._folder_entries(directory):
@@ -924,9 +984,11 @@ class StrictChatGraphSource:
                         raise ChatGraphError("Graph folder entry does not identify an owned file")
                     return row
         except ChatGraphError as exc:
-            if exc.status_code in (404, 410):
+            if exc.status_code in (404, 410) and not getattr(exc, "retry_after", None):
                 raise path_error from None
             raise
+        if path_error.status_code == 404:
+            raise path_error
         raise GraphFileNotListed(share_error, path_error)
 
     async def _folder_entries(self, directory):
@@ -1089,7 +1151,7 @@ class StrictChatGraphSource:
                 self._client.GRAPH_URL + path, graph=True, expected_size=size))
         except ChatGraphError as failure:
             # Only a known file version can safely use a share as an alternate byte source.
-            recoverable = _reference_denied(failure) or getattr(failure, "code", None) == UNTRUSTED_TARGET
+            recoverable = _reference_denied_or_missing(failure) or getattr(failure, "code", None) == UNTRUSTED_TARGET
             if not (recoverable and drive_item.get("webUrl")
                     and isinstance(drive_item.get("eTag"), str) and drive_item["eTag"] and size is not None):
                 raise failure.after_alternate(rejected) from None
