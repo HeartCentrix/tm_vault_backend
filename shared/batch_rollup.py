@@ -347,25 +347,32 @@ SNAPSHOT_REASON_SQL = ("COALESCE(ps.extra_data->>'failure_reason', ps.extra_data
 # Only the needed keys of each chat scope leave the database, not its chat id lists of every kind.
 SNAPSHOT_ISSUE_SQL = (
     "CASE WHEN ps.status::text IN ('PARTIAL','FAILED') THEN jsonb_build_object("
+    "'source_exclusions', ps.extra_data->'chat_source_exclusions', "
     "'archive', ps.extra_data::jsonb->'archive_failure_breakdown', "
     "'chats', (SELECT jsonb_agg(jsonb_build_object('incomplete', v->'incomplete_chats', "
     "'incomplete_count', v->'incomplete_chat_count', 'inaccessible', v->'inaccessible_chats', "
     "'fallback', v->'export_fallback_chats', 'names', v->'chat_names')) "
     "FROM jsonb_each(CASE WHEN jsonb_typeof(ps.extra_data::jsonb->'chat_catalogue_scopes') = 'object' "
-    "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) END")
+    "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) "
+    "WHEN ps.status::text = 'COMPLETED' AND ps.extra_data->'chat_source_exclusions' IS NOT NULL "
+    "THEN jsonb_build_object('source_exclusions', ps.extra_data->'chat_source_exclusions') END")
 
 ISSUE_LIST_CAP = 50
 
 
 def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, Any]:
-    """Drilldown fields behind a PARTIAL/FAILED snapshot, from SNAPSHOT_ISSUE_SQL's row.
+    """Drilldown fields from SNAPSHOT_ISSUE_SQL, including completed chats with exclusions.
 
     archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
     10 folder groups). chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when
-    the run recorded them. attachmentsSkipped: mail attachments given up on ({why: n}), any status.
+    the run recorded them. chatSourceExclusions counts published metadata without file bytes.
+    attachmentsSkipped counts missing mail attachments by reason for any status.
     """
     out: Dict[str, Any] = {}
     issue = issue if isinstance(issue, dict) else {}
+    excluded = issue.get("source_exclusions")
+    if type(excluded) is int and excluded > 0:
+        out["chatSourceExclusions"] = {"metadataOnlyItems": excluded, "fileBytesCaptured": False}
     archive = issue.get("archive")
     if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
         out["archiveGaps"] = archive

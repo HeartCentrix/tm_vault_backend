@@ -21,16 +21,22 @@ flowchart TD
     G -->|Supported path after share failure| P["Graph site and library path"]
     Q -->|No| ID{"Previously captured ID for this exact attachment?"}
     G -->|Unresolved share| ID
-    P -->|Unresolved path| ID
+    P -->|Rejected share and path| B["Check parent listing when applicable"]
+    B -->|Found| F
+    B -->|Unresolved| ID
+    P -->|Other unresolved path| ID
     ID -->|Yes| R["Read current drive item by ID"]
     G -->|File| F["Verify drive and item identity"]
     P -->|File| F
     R -->|File| F
     F --> D["Open approved storage stream"]
-    D -->|Missing, rejected or expired URL| C["One alternate Graph content route by ID"]
+    D -->|Missing, rejected or expired URL| C["Request Graph content by ID"]
     D -->|Opened| V["Check bytes and version, persist and reconcile"]
     C -->|Validated stream| V
-    C -->|Unavailable| E{"Final evidence"}
+    C -->|Eligible rejection| A2["Verify share and request content"]
+    A2 -->|Verified| V
+    A2 -->|Unavailable| E{"Final evidence"}
+    C -->|Other failure| E
     ID -->|No| E
     R -->|Unavailable| E
     E -->|Confirmed unavailable or external web card| U["Keep metadata and unavailable marker"]
@@ -44,7 +50,7 @@ nonstandard references. It never opens an arbitrary reference directly. An inval
 port, missing host or unparseable reference can still use an earlier drive and item
 ID. That lookup requires the same tenant, chat, parent message and attachment.
 
-For a missing or rejected download destination, or a storage response of 401, 403,
+For a missing or rejected download destination, a 400 `invalidRequest`, or a storage response of 401, 403,
 404 or 410, the worker can request [drive item content](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0)
 before handing any bytes to the consumer. Malware refusals remain terminal. The
 authenticated request can take a 302 to an approved storage URL. It drops the
@@ -56,6 +62,87 @@ An ordinary external web card requires a Graph response of 400 `invalidRequest`,
 not apply to a denied Microsoft storage file. Local failure without a usable
 reference or known ID remains unresolved. Unknown permissions, temporary provider
 failures and unfinished writes cannot certify complete file capture.
+
+## When a chat completes with source exclusions
+
+The chat status describes whether TM Vault reconciled the messages and accounted for
+their children. An excluded attachment has a reference and a reason. Its file bytes
+are missing. The reference may expire or require different access. Neither a
+single [HTTP error](https://learn.microsoft.com/en-us/graph/errors) nor a failed
+local check establishes what the app registration can read.
+
+```mermaid
+flowchart TD
+  subgraph Before["Previous behavior"]
+    X["Share and library path refused"] --> Y["Try a saved ID or leave a gap"]
+    Z["Unavailable attachment"] --> W["Generic placeholder without a link"]
+  end
+  subgraph Now["Implemented for new captures"]
+    A["Share and file path both returned invalidRequest or accessDenied"] --> B["Read the parent folder under the same drive"]
+    B -->|Matching file| C["Read the file and verify its version"]
+    B -->|Absent from all pages| D["Try any scoped prior ID"]
+    B -->|Incomplete listing| G["Attempt prior ID, otherwise keep gap"]
+    D -->|Readable| C
+    D -->|No prior ID| E["Record not_listed with a safe link"]
+    C -->|Drive content denied| F["Check share identity, size and version"]
+    F -->|Match| H["Read share content and check again at EOF"]
+    H -->|Verified bytes| I["Persist the file"]
+    H -->|Both Graph downloads explicitly denied this app| J["Record app_content_denied with a safe link"]
+    E --> K["Publish metadata, count exclusion and render the link"]
+    J --> K
+    K --> L["Chat can complete after reconciliation"]
+  end
+```
+
+| Observation | Decision |
+| --- | --- |
+| A share fails with 400 or 403 | Try the matching site and library path when available. A single rejection remains inconclusive. |
+| Both lookups return 400 `invalidRequest` or 403 `accessDenied` | A [folder listing](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0) can locate the file. Follow up to five pages, requesting 200 entries each. A missing name is evidence only after the last page. A continuation at the limit leaves an unresolved gap. |
+| Invalid or expired download URL | Try authenticated drive content. For an eligible 400 or 403 and a versioned file, also check the [share content endpoint](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0). Match drive, item, size and eTag before and after the stream. |
+| Two authenticated Graph content endpoints return 403 `accessDenied` for matching metadata | Record the app's denial at capture time. Another identity or a policy change might allow access. A denial at a redirected storage host is insufficient. |
+| A definitive 404 or 410 after recovery checks | Retain unavailable metadata. A missing alternate after a lock or a denied content request cannot establish deletion. |
+| Permission to read the site is unknown, the folder scan is incomplete, an app error occurred, or a lock remains | Preserve the gap when recovery fails. A link cannot settle these failures. Retry after the provider wait or investigate the app configuration. |
+
+Activity returns `chatSourceExclusions.metadataOnlyItems` on completed and partial
+snapshots with exclusions. This is the snapshot-wide count of published attachment
+and hosted-content metadata without source bytes, including reused inventories.
+`fileBytesCaptured: false` applies only to those entries. The snapshot can still
+contain other files. Each excluded attachment has no stored file object. New
+attachment records carry `chat_catalogue_source_exclusion` with a reason and the
+available status and provider code. The worker logs aggregate observations as
+`chat_source_exclusion`. Use the published count to measure coverage. A repeated
+observation is not another file.
+
+HTML and JSON exports and the restore ZIP's `.UNAVAILABLE.txt` include a sanitized
+HTTPS reference when present. The HTML shows it as escaped, copyable text without
+contacting the source. Opening the link later requires access to the original
+file. A previously captured blob that fails verification remains an integrity error.
+Fresh captures retry file references. An unchanged incremental can reuse the earlier
+inventory until a new observation or scheduled reconciliation. Existing restore
+points are immutable.
+
+### Verification on December 16
+
+An app-only dev read recovered a 379,768-byte file via share content after simulated
+primary download failures. Its SHA-256 matched the independent original download
+and the isolated SeaweedFS readback. Simulated denial of both content routes saved
+only a reference. A subsequent capture recovered the file. Real Graph responses
+included a nonexistent path returning 404 and a web card returning 403. The checks
+used synthetic message fixtures and real file reads. HTML, JSON and restore ZIP
+readback confirmed the expected links and status codes for all three cases.
+
+A separate read across six dev profiles injected 400 or 403 at the share and
+library path lookups and refused the primary content request. All six files
+were found in their parent folders and retrieved through share content. Their
+957,566 bytes matched independent downloads by SHA-256.
+
+Two disposable PostgreSQL runs used 930 synthetic attachment references in six chats,
+matching the reported frequency of 328 HTTP 400, 15 HTTP 403 and 587 HTTP 404
+observations. With explicit evidence for each exclusion, 930 references were
+published with zero uploaded file bytes. Replacing two verified cases with bare
+errors produced 928 exclusions and two incomplete chats. These are controlled
+classification checks. Historical counts cannot establish how many unique files
+will be recoverable in the customer tenant.
 
 ## When Microsoft returns 423 Locked
 

@@ -453,8 +453,10 @@ async def test_never_captured_attachment_exports_chat_with_visible_placeholder_a
         note = zipped.read(placeholder).decode()
         assert "Attachment unavailable: not captured at backup time (" in note
         assert "gone.docx" in note and "4096" in note
+        assert "https://source.invalid/gone.docx" in note
         rendered = zipped.read("Chat." + fmt.lower()).decode()
         assert "Attachment unavailable: not captured at backup time" in rendered
+        assert "https://source.invalid/gone.docx" in rendered
 
 
 async def test_unresolved_attachment_not_recorded_unavailable_still_refuses_export(store, export_scope):
@@ -504,3 +506,4 @@ async def test_restore_zip_writes_placeholder_for_never_captured_attachment(stor
         [name] = archive.namelist()
         assert name.endswith(".UNAVAILABLE.txt")
         assert "Attachment unavailable: not captured at backup time (" in archive.read(name).decode()
+        assert "https://source.invalid/gone.docx" in archive.read(name).decode()

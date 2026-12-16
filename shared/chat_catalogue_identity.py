@@ -445,6 +445,54 @@ class StageResult:
 # persistent server error) although the listing named it. Coverage treats it as captured
 # metadata, not a missing required binary: PARTIAL is reserved for our own failures.
 SOURCE_UNAVAILABLE_FIELD = "chat_catalogue_source_unavailable"
+SOURCE_EXCLUSION_FIELD = "chat_catalogue_source_exclusion"
+
+_EXCLUSION_REASONS = {
+    "external_reference": "Microsoft Graph could not resolve this web reference as a file.",
+    "external_tenant": "The reference targets a site outside this app's accessible tenant.",
+    "malware": "Microsoft reported malware and blocked the download.",
+    "not_found": "Microsoft 365 returned no file at the requested location.",
+    "app_content_denied": "The app read the file metadata. Graph denied both the drive and share downloads for this app.",
+    "not_listed": "Graph refused the share and path. The app could read the folder but the file was not listed.",
+}
+
+
+def source_reference_url(payload):
+    """Text for an authorized export, never a download target. Also sanitize older stored metadata."""
+    raw = payload.get("contentUrl") or payload.get("content_url")
+    if not isinstance(raw, str):
+        return None
+    cleaned = _without_url_credentials(raw, from_source=True)
+    if not cleaned or not cleaned.isprintable():
+        return None
+    parsed = urlsplit(cleaned)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.netloc.endswith(":")
+            or not re.fullmatch(r"[a-z0-9.-]{1,253}", parsed.hostname)):
+        return None
+    try:
+        if parsed.port not in (None, 443):
+            return None
+    except ValueError:
+        return None
+    # Keep document selectors, never grants, redirects or fragments from untrusted links.
+    allowed = {"web", "view", "id", "sourcedoc", "rootfolder", "d", "file", "resid"}
+    fields = [(k, v) for k, v in parse_qsl(parsed.query) if k.lower() in allowed]
+    return urlunsplit(parsed._replace(query=urlencode(fields), fragment=""))
+
+
+def _exclusion_note(payload):
+    info = payload.get(SOURCE_EXCLUSION_FIELD)
+    if not isinstance(info, Mapping):
+        return ""
+    reason = info.get("reason")
+    if not isinstance(reason, str) or reason not in _EXCLUSION_REASONS:
+        return ""
+    status, code = info.get("http_status"), info.get("code")
+    detail = f" HTTP {status}" if type(status) is int and 400 <= status <= 599 else ""
+    if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", code):
+        detail += f" {code}"
+    return f"{_EXCLUSION_REASONS[reason]}{detail}\n"
+
 
 def source_unavailable_note(payload):
     """Placeholder text for a child the capture recorded as never captured (SOURCE_UNAVAILABLE_FIELD),
@@ -452,10 +500,13 @@ def source_unavailable_note(payload):
     if not isinstance(payload, Mapping) or payload.get(SOURCE_UNAVAILABLE_FIELD) is not True or payload.get("resolved"):
         return None
     size = payload.get("size")
-    return ("Attachment unavailable: not captured at backup time (source unavailable: Microsoft 365 could not "
-            "serve the file during backup, e.g. deleted, moved or its sharing link no longer works)\n"
-            f"name: {payload.get('name') or payload.get('id') or 'unknown'}\n"
-            f"size: {f'{size} bytes' if isinstance(size, int) and size > 0 else 'unknown'}\n")
+    link = source_reference_url(payload)
+    reference = f"Source link (requires access and may have expired): {link}\n" if link else ""
+    return ("Attachment unavailable: not captured at backup time (metadata only, no file bytes)\n"
+            f"{_exclusion_note(payload)}"
+            f"name: {payload.get('name') or 'unknown'}\n"
+            f"size: {f'{size} bytes' if isinstance(size, int) and size > 0 else 'unknown'}\n"
+            f"{reference}")
 
 
 # Reply/forward/meeting pointers and Teams tabs (Planner, OneNote, ...) carry no file bytes.

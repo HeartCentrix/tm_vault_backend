@@ -225,6 +225,15 @@ async def test_hosted_image_the_export_names_is_recorded_missing_not_a_failed_ch
     assert (await source_adapter.run(scope))["outcome"] == "complete"
     record = await scope_record(store, scope.snapshot_id)
     assert record["export_fallback_chats"] == ["x-tenant"] and record["source_unavailable_items"] == 1
+    from sqlalchemy import text
+    from shared.batch_rollup import SNAPSHOT_ISSUE_SQL, snapshot_issue_details
+    async with store.factory() as db:
+        issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM "
+            "(SELECT 'COMPLETED' AS status, extra_data FROM snapshots WHERE id=:s) ps"),
+            {"s": scope.snapshot_id})
+    details = snapshot_issue_details(issue, None)
+    assert details["chatSourceExclusions"] == {"metadataOnlyItems": 1, "fileBytesCaptured": False}
+    assert "chatGaps" not in details
 
 
 async def test_upgrade_tries_chats_an_older_backup_listed_hosted_elsewhere(store, source_adapter, monkeypatch):

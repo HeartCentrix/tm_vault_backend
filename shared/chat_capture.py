@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -26,14 +26,15 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from shared import chat_catalogue as catalogue, resource_progress
 from shared.chat_catalogue_identity import (
-    SOURCE_UNAVAILABLE_FIELD,
+    SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD, source_reference_url,
     CaptureEvidence, CaptureResult, CapturedChatItem, ChatContentDescriptor,
     _digest, _payload, authentication_context_fingerprint, canonical_version_fingerprint, metadata_only_attachment,
     qualified_chat_item_key, observation_semantic, validate_observation_hash_version,
 )
 from shared.chat_capture_graph import (
     EXTERNAL_LINK, EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged,
-    ChatGraphError, StrictChatGraphSource, effective_capture_scope_hash, pinned_chat_source,
+    ChatGraphError, GraphContentDenied, GraphFileNotListed, MALWARE_DETECTED, StrictChatGraphSource,
+    effective_capture_scope_hash, pinned_chat_source,
 )
 from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
     same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
@@ -60,6 +61,23 @@ def message_references_hosted_content(message) -> bool:
     return bool(_HOSTED_CONTENT_REFERENCE.search(json.dumps(message, default=str)))
 
 
+def _file_exclusion(error):
+    """Stable evidence for a saved reference. Never persist a response body or signed URL."""
+    code = getattr(error, "code", None)
+    reason = {EXTERNAL_LINK: "external_reference", EXTERNAL_TENANT_FILE: "external_tenant",
+              MALWARE_DETECTED: "malware"}.get(code, "not_found")
+    if code == EXTERNAL_LINK:
+        code = getattr(error, "inner_code", None)
+    elif code == EXTERNAL_TENANT_FILE:
+        return {"reason": reason}
+    evidence = {"reason": reason, "http_status": error.status_code, "code": _identifier(code)}
+    if isinstance(error, GraphContentDenied):
+        evidence.update(reason="app_content_denied", routes=["drive_item_content", "share_content"])
+    if isinstance(error, GraphFileNotListed):
+        evidence.update(reason="not_listed", share_status=error.share_status, share_code=error.share_code)
+    return evidence
+
+
 class ChatObservationLedger:
     """Disk-backed hash ordering; retain no whole-chat payload list in memory."""
 
@@ -67,6 +85,7 @@ class ChatObservationLedger:
         self.observation_hash_version = validate_observation_hash_version(observation_hash_version)
         self.scope = scope
         self.external_references = 0
+        self.exclusions = Counter()
         self._has_file_locks = False
         handle = tempfile.NamedTemporaryFile(prefix="chat-observation-", suffix=".sqlite", delete=False)
         self.path = handle.name
@@ -74,7 +93,7 @@ class ChatObservationLedger:
         self.db = sqlite3.connect(self.path)
         self.db.execute("CREATE TABLE observed (pass INTEGER, key TEXT, semantic TEXT, binary INTEGER, item_type TEXT, "
                         "graph_id TEXT, parent_graph_id TEXT, file_payload TEXT, PRIMARY KEY(pass,key))")
-        self.db.execute("CREATE TABLE expected (pass INTEGER, key TEXT, required INTEGER, PRIMARY KEY(pass,key))")
+        self.db.execute("CREATE TABLE expected (pass INTEGER, key TEXT, required INTEGER, evidence TEXT, PRIMARY KEY(pass,key))")
         self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT, target_diagnostics TEXT)")
         self.db.execute("CREATE TABLE source_messages (pass INTEGER, message_id TEXT, source_sha256 TEXT NOT NULL, created TEXT, "
                         "PRIMARY KEY(pass,message_id))")
@@ -91,9 +110,13 @@ class ChatObservationLedger:
         if self.external_references:
             logger.info("chat_external_references count=%d %s", self.external_references, resource_progress.label())
 
+        for (reason, status, code), count in self.exclusions.items():
+            logger.info("chat_source_exclusion source=microsoft_365 reason=%s http_status=%s code=%s observations=%d bytes_saved=false %s",
+                        reason, status, code, count, resource_progress.label())
+
     def expect(self, observation, item_type, graph_id, parent_graph_id, *, required):
         key = qualified_chat_item_key(self.scope.chat_id, item_type, graph_id, parent_graph_id)
-        self.db.execute("INSERT INTO expected VALUES (?,?,?) ON CONFLICT(pass,key) DO UPDATE SET required=MAX(required,excluded.required)",
+        self.db.execute("INSERT INTO expected VALUES (?,?,?,NULL) ON CONFLICT(pass,key) DO UPDATE SET required=MAX(required,excluded.required)",
                         (observation, key, int(required)))
 
     def observe_message(self, observation, message, created=None):
@@ -145,7 +168,7 @@ class ChatObservationLedger:
             self.db.execute(f"DELETE FROM {table} WHERE pass=?", (target,))
         self.db.execute("INSERT INTO observed SELECT ?, key, semantic, binary, item_type, graph_id, parent_graph_id, file_payload "
                         "FROM observed WHERE pass=?", (target, source))
-        self.db.execute("INSERT INTO expected SELECT ?, key, required FROM expected WHERE pass=?", (target, source))
+        self.db.execute("INSERT INTO expected SELECT ?, key, required, evidence FROM expected WHERE pass=?", (target, source))
 
     def reset(self, observation):
         for table in ("observed", "expected"):
@@ -207,11 +230,6 @@ class ChatObservationLedger:
             (parent_id, graph_id, time.monotonic())).fetchone() is not None
 
     def failure(self, observation, phase, error, graph_id=None, parent_id=None):
-        # External cards retain their metadata and unavailable marker. Counting
-        # every card as an error can bury genuine failures in a large chat.
-        if phase == "CHAT_ATTACHMENT" and getattr(error, "code", None) == EXTERNAL_LINK:
-            self.external_references += 1
-            return
         # Exception text can contain signed URLs. Retain only typed diagnostics.
         status = getattr(error, "status_code", None)
         if type(status) is not int:
@@ -244,20 +262,38 @@ class ChatObservationLedger:
     def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending):
         """Only a settled source absence may replace a required binary with metadata."""
         graph_id = child["id"]
-        self.failure(observation, kind, error, graph_id, parent_id)
-        if not _source_unavailable(error, kind, graph_id):
+        settled = _source_unavailable(error, kind, graph_id)
+        if isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child):
+            settled = False
+        evidence = None
+        if settled and kind == "CHAT_ATTACHMENT":
+            evidence = _file_exclusion(error)
+            code = evidence.get("code")
+            if code not in ("accessDenied", "invalidRequest", MALWARE_DETECTED, "itemNotFound", "notFound", None):
+                code = "other"
+            self.exclusions[evidence["reason"], evidence.get("http_status"), code] += 1
+            if evidence["reason"] == "external_reference":
+                self.external_references += 1
+        else:
+            self.failure(observation, kind, error, graph_id, parent_id)
+        if not settled:
             stats.unresolved += 1
             return
-        self.unavailable(observation, kind, graph_id, parent_id)
-        captured = CapturedChatItem(kind, graph_id, parent_id,
-                                    {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
+        self.unavailable(observation, kind, graph_id, parent_id, evidence)
+        captured = _unavailable_child(kind, child, parent_id, evidence)
         if self.record(observation, captured) and observation == 0:
             pending.append(captured)
 
-    def unavailable(self, observation, item_type, graph_id, parent_graph_id):
+    def unavailable(self, observation, item_type, graph_id, parent_graph_id, evidence=None):
         """Microsoft could not serve this listed child's bytes: not a required binary."""
         key = qualified_chat_item_key(self.scope.chat_id, item_type, graph_id, parent_graph_id)
-        self.db.execute("UPDATE expected SET required=0 WHERE pass=? AND key=?", (observation, key))
+        data = json.dumps(dict(evidence)) if evidence else None
+        self.db.execute("UPDATE expected SET required=0,evidence=? WHERE pass=? AND key=?", (data, observation, key))
+
+    def first_pass_evidence(self, kind, graph_id, parent_id):
+        key = qualified_chat_item_key(self.scope.chat_id, kind, graph_id, parent_id)
+        row = self.db.execute("SELECT evidence FROM expected WHERE pass=0 AND key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
 
     def unavailable_in_first_pass(self, item_type, graph_id, parent_graph_id):
         key = qualified_chat_item_key(self.scope.chat_id, item_type, graph_id, parent_graph_id)
@@ -519,7 +555,7 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
     except ChatGraphError as exc:
         code = getattr(exc, "code", None)
         can_lookup = code == UNTRUSTED_TARGET or exc.can_check_locked_file or exc.status_code in (400, 403, 404)
-        if code == EXTERNAL_TENANT_FILE or not can_lookup:
+        if code == EXTERNAL_TENANT_FILE or not can_lookup or getattr(exc, "retry_after", None):
             raise
         known = await _known_file(factory, scope, graph_id, parent_id)
         if known is None:
@@ -685,8 +721,20 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
             mark("stage")
         return report(item)
 
+def _unavailable_child(kind, child, parent_id, evidence):
+    payload = {**child, SOURCE_UNAVAILABLE_FIELD: True}
+    payload.pop(SOURCE_EXCLUSION_FIELD, None)
+    if evidence:
+        payload[SOURCE_EXCLUSION_FIELD] = evidence
+    return CapturedChatItem(kind, child["id"], parent_id, payload, None, from_source=True)
+
+
 def _source_unavailable(exc, kind=None, graph_id=None) -> bool:
     """See ``source_unavailable``: only Graph errors qualify."""
+    if isinstance(exc, (GraphFileNotListed, GraphContentDenied)):
+        return kind == "CHAT_ATTACHMENT"
+    if getattr(exc, "retry_after", None):
+        return False
     return isinstance(exc, ChatGraphError) and source_unavailable(
         getattr(exc, "status_code", None), getattr(exc, "code", None), kind, graph_id)
 
@@ -968,9 +1016,9 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                               or (kind == "CHAT_HOSTED_CONTENT" and (child["id"], identifier) in (gone or ()))):
                             # Pass 2 re-observes membership; bytes Microsoft could not serve in
                             # pass 1 (or in an earlier capture, for hosted content) are not fetched again.
-                            ledger.unavailable(observation, kind, child["id"], identifier)
-                            captured = CapturedChatItem(kind, child["id"], identifier,
-                                                        {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
+                            evidence = ledger.first_pass_evidence(kind, child["id"], identifier)
+                            ledger.unavailable(observation, kind, child["id"], identifier, evidence)
+                            captured = _unavailable_child(kind, child, identifier, evidence)
                             if ledger.record(observation, captured) and observation == 0:
                                 pending.append(captured)
                         else:
@@ -1055,7 +1103,8 @@ async def _rebuild_first_pass(factory, ledger, inventory_id):
                 for entry in (item.payload.get("chat_catalogue_expected_children") or {}).get("items") or ():
                     ledger.expect(0, entry["item_type"], entry["graph_id"], item.graph_id, required=entry["requires_content"])
             elif item.payload.get(SOURCE_UNAVAILABLE_FIELD) is True:
-                unavailable.append((item.item_type, item.graph_id, item.parent_graph_id))
+                unavailable.append((item.item_type, item.graph_id, item.parent_graph_id,
+                                    item.payload.get(SOURCE_EXCLUSION_FIELD)))
         for child in unavailable:
             ledger.unavailable(0, *child)
     await run_catalogue_transaction(factory, load)
@@ -1102,6 +1151,7 @@ async def _first_pass_unavailable(factory, ledger, scope, inventory_id, prepared
     for key, payload in await run_catalogue_transaction(factory, find):
         if isinstance(payload, dict) and payload.get(SOURCE_UNAVAILABLE_FIELD) is True:
             ledger.expect(0, *children[key], required=False)
+            ledger.unavailable(0, *children[key], payload.get(SOURCE_EXCLUSION_FIELD))
 
 
 async def _restart(factory, keeper, scope):

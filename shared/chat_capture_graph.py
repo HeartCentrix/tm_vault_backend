@@ -89,6 +89,24 @@ class ChatGraphError(RuntimeError):
         return result
 
 
+class GraphContentDenied(ChatGraphError):
+    """Matching metadata was readable. Both Graph content routes denied this app."""
+
+    def __init__(self, denial):
+        super().__init__("Graph denied both file content requests", status_code=403)
+        self.code = "accessDenied"
+        self.request_id = getattr(denial, "request_id", None)
+
+
+class GraphFileNotListed(ChatGraphError):
+    """The app could read the parent, but Graph did not list this file."""
+
+    def __init__(self, share, path):
+        super().__init__("File absent from readable Graph folder", status_code=path.status_code)
+        self.code, self.request_id = path.code, getattr(path, "request_id", None)
+        self.share_status, self.share_code = share.status_code, share.code
+
+
 class ChatContentInterrupted(ChatGraphError):
     """The connection dropped mid-body and could not resume: no verdict on the item, read it again."""
 
@@ -200,11 +218,16 @@ def _target(url: str, *, stage: str, redirect_from=None) -> str:
     return url
 
 
+def _reference_denied(error: ChatGraphError) -> bool:
+    if getattr(error, "retry_after", None) or getattr(error, "inner_code", None) not in (None, "accessDenied", "invalidRequest"):
+        return False
+    return (error.status_code, getattr(error, "code", None)) in {
+        (400, "invalidRequest"), (403, "accessDenied")}
+
+
 def _external_reference_refused(error: ChatGraphError) -> bool:
     """Only definitive responses for a plain external web reference qualify."""
-    code = getattr(error, "code", None)
-    return (error.status_code == 404 or (error.status_code == 400 and code == "invalidRequest")
-            or (error.status_code == 403 and code == "accessDenied"))
+    return error.status_code == 404 or _reference_denied(error)
 
 
 def _fallback_reference(url: str, error: ChatGraphError) -> str | None:
@@ -244,9 +267,23 @@ def _retry_by_content(error: ChatGraphError, drive_item: dict) -> bool:
     if not drive_item.get("id") or not drive_item.get("parentReference"):
         return False
     code = getattr(error, "code", None)
-    if code == MALWARE_DETECTED:
+    if code == MALWARE_DETECTED or getattr(error, "retry_after", None):
         return False
+    if error.status_code == 400:
+        return code == "invalidRequest"
     return code == UNTRUSTED_TARGET or error.can_check_locked_file or error.status_code in (401, 403, 404, 410)
+
+
+_GRAPH_CONTENT = re.compile(r"/v1\.0/(?:drives/[^/]+/items/[^/]+|shares/u![A-Za-z0-9_-]+/driveItem)/content")
+
+
+def _share_path(url):
+    return "/shares/u!" + base64.urlsafe_b64encode(url.encode()).decode().rstrip("=") + "/driveItem"
+
+
+def _graph_denial(error):
+    return (getattr(error, "graph_response", False) and _reference_denied(error)
+            and error.status_code == 403 and getattr(error, "inner_code", None) in (None, "accessDenied"))
 
 
 def _content_target(url: str, *, graph: bool, response=None, redirects: int = 0) -> str:
@@ -258,7 +295,7 @@ def _content_target(url: str, *, graph: bool, response=None, redirects: int = 0)
     if graph:
         # Derive redirect authority from the validated endpoint. Hosted content
         # cannot grant a redirect, even to an otherwise approved storage host.
-        if response.status_code != 302 or not re.fullmatch(r"/v1.0/drives/[^/]+/items/[^/]+/content", urlsplit(url).path):
+        if response.status_code != 302 or not _GRAPH_CONTENT.fullmatch(urlsplit(url).path):
             raise ChatGraphError("capture content redirect refused")
         return _target(location, stage="redirect")
     return _target(location, stage="redirect", redirect_from=url)
@@ -413,7 +450,8 @@ class StrictChatGraphSource:
         finally:
             waited = time.monotonic() - started
             if waited >= 1:
-                logging.getLogger(__name__).info("chat_pace_wait ms=%d path=%s", waited * 1000, urlsplit(url).path[:120])
+                logging.getLogger(__name__).info("chat_pace_wait ms=%d service=%s", waited * 1000,
+                    "graph" if urlsplit(url).hostname == "graph.microsoft.com" else "storage")
 
     async def _pace_inner(self, url: str):
         from shared.graph_rate_limiter import graph_rate_limiter
@@ -450,7 +488,7 @@ class StrictChatGraphSource:
         wait = min(120, max(0, retry_wait(response.status_code if response is not None else None, delay, attempt)))
         logging.getLogger(__name__).warning("chat_graph_retry status=%s endpoint=%s attempt=%s retry_after=%s wait_s=%s",
                        response.status_code if response is not None else "transport",
-                       response.request.url.path.rsplit("/", 1)[-1] if response is not None else "-",
+                       ("graph" if response.request.url.host == "graph.microsoft.com" else "storage") if response is not None else "-",
                        attempt, delay, wait)
         await asyncio.sleep(wait)
 
@@ -502,7 +540,7 @@ class StrictChatGraphSource:
             return data
         raise ChatGraphError("Graph capture retries exhausted")
 
-    async def _pages(self, path: str, *, params=None) -> AsyncIterator[list[dict]]:
+    async def _pages(self, path: str, *, params=None, max_pages=None) -> AsyncIterator[list[dict]]:
         url = self._client.GRAPH_URL + path
         collection_path = _path_scope(urlsplit(url).path)
         seen = set()
@@ -535,6 +573,8 @@ class StrictChatGraphSource:
             yield values
             if next_url is None:
                 return
+            if max_pages is not None and len(seen) >= max_pages:
+                raise ChatGraphError("Graph folder recovery page budget reached")
             url, params = next_url, None
 
     async def iter_chats(self) -> AsyncIterator[dict]:
@@ -727,9 +767,8 @@ class StrictChatGraphSource:
 
     async def resolve_file(self, source_url: str) -> dict:
         source_url, rejection = _graph_reference(source_url)
-        share = "u!" + base64.urlsafe_b64encode(source_url.encode()).decode().rstrip("=")
         try:
-            item = await self._json(f"{self._client.GRAPH_URL}/shares/{share}/driveItem")
+            item = await self._json(self._client.GRAPH_URL + _share_path(source_url))
         except ChatGraphError as exc:
             if rejection is not None:
                 exc.target_diagnostics = getattr(rejection, "target_diagnostics", None)
@@ -738,6 +777,8 @@ class StrictChatGraphSource:
         return item
 
     async def _recover_share(self, source_url, error, rejection):
+        if getattr(error, "retry_after", None):
+            raise error
         if error.status_code not in (400, 403, 404) and not error.can_check_locked_file:
             raise error
         parsed = urlsplit(source_url)
@@ -773,7 +814,7 @@ class StrictChatGraphSource:
             except ChatGraphError as exc:
                 if exc.status_code == 423 and not exc.can_check_locked_file:
                     raise
-                if exc.status_code != 400:
+                if exc.status_code != 400 or not _reference_denied(exc):
                     return False
                 self._foreign_hosts[host] = True
         return self._foreign_hosts[host]
@@ -827,11 +868,44 @@ class StrictChatGraphSource:
             for size in range(len(segments) - 1, 2, -1):
                 drive = drives.get(tuple(part.lower() for part in segments[:size]))   # SharePoint paths ignore case
                 if isinstance(drive, str) and drive:
-                    relative = "/".join(quote(part, safe="") for part in segments[size:])
-                    return await self._json(f"{self._client.GRAPH_URL}/drives/{_component(drive)}/root:/{relative}")
+                    return await self._library_file(drive, segments[size:], denied)
         if denied.status_code == 404:
             raise ChatGraphError("Graph file library could not be verified")
         raise denied
+
+    async def _library_file(self, drive, parts, share_error):
+        root = f"/drives/{_component(drive)}/root"
+        path = "/".join(quote(part, safe="") for part in parts)
+        try:
+            return await self._json(f"{self._client.GRAPH_URL}{root}:/{path}")
+        except ChatGraphError as exc:
+            # A denied share or path alone cannot distinguish a permission gap
+            # from a stale link. Never turn a failed folder probe into a deletion.
+            if not (_reference_denied(share_error) and _reference_denied(exc)):
+                raise
+            path_error = exc
+        directory = root if len(parts) == 1 else f"{root}:/{path.rsplit('/', 1)[0]}:"
+        try:
+            async for row in self._folder_entries(directory):
+                if row["name"].casefold() == parts[-1].casefold():
+                    if (self._file_identity(row)[0] != drive or not isinstance(row.get("file"), dict)
+                            or row.get("remoteItem") is not None):
+                        raise ChatGraphError("Graph folder entry does not identify an owned file")
+                    return row
+        except ChatGraphError as exc:
+            if exc.status_code in (404, 410):
+                raise path_error from None
+            raise
+        raise GraphFileNotListed(share_error, path_error)
+
+    async def _folder_entries(self, directory):
+        """Bound the additional work per broken reference. A cap cannot certify absence."""
+        params = {"$select": "id,name,file,parentReference,size,eTag,cTag,webUrl,remoteItem", "$top": "200"}
+        async for page in self._pages(f"{directory}/children", params=params, max_pages=5):
+            for row in page:
+                if not isinstance(row.get("name"), str) or not row["name"]:
+                    raise ChatGraphError("Graph folder entry has no name")
+                yield row
 
     async def refresh_file(self, drive_id: str, item_id: str) -> dict:
         item = await self._json(f"{self._client.GRAPH_URL}/drives/{_component(drive_id)}/items/{_component(item_id)}")
@@ -886,7 +960,9 @@ class StrictChatGraphSource:
                                     break
                             safe_response = httpx.Response(response.status_code,
                                 headers=response.headers, content=bytes(error_bytes))
-                            raise ChatGraphError.from_response(safe_response, stage="content")
+                            failure = ChatGraphError.from_response(safe_response, stage="content")
+                            failure.graph_response = graph
+                            raise failure
                         if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                             raise ChatGraphError("unexpected capture content encoding")
                         length = _content_length(response)
@@ -981,7 +1057,49 @@ class StrictChatGraphSource:
             return await stack.enter_async_context(self._stream(
                 self._client.GRAPH_URL + path, graph=True, expected_size=size))
         except ChatGraphError as failure:
+            # Only a known file version can safely use a share as an alternate byte source.
+            if not (_reference_denied(failure) and drive_item.get("webUrl")
+                    and isinstance(drive_item.get("eTag"), str) and drive_item["eTag"] and size is not None):
+                raise failure.after_alternate(rejected) from None
+            primary = failure
+        try:
+            return await stack.enter_async_context(self._share_stream(drive_item, size, primary, rejected))
+        except ChatGraphError as failure:
+            if failure.status_code in (404, 410):
+                raise primary.after_alternate(rejected) from None
             raise failure.after_alternate(rejected) from None
+
+    async def _verify_share_version(self, endpoint, expected):
+        try:
+            current = await self._json(endpoint)
+        except ChatGraphError as error:
+            if error.status_code in (404, 410):
+                raise ChatGraphError("Graph share version could not be verified") from None
+            raise
+        if (self._file_identity(current) != self._file_identity(expected)
+                or current.get("eTag") != expected["eTag"] or current.get("size") != expected.get("size")):
+            raise ChatGraphError("Graph share identifies a different file version")
+
+    @asynccontextmanager
+    async def _share_stream(self, item, size, primary, rejected):
+        """Read the documented share content route only for a pinned file. Check it again at EOF."""
+        # This is an alternate for a real file. A non-storage webUrl cannot
+        # change that file into an ordinary external web card.
+        link = _target(item["webUrl"], stage="download")
+        endpoint = self._client.GRAPH_URL + _share_path(link)
+        await self._verify_share_version(endpoint, item)
+        async with AsyncExitStack() as stream:
+            try:
+                opened = await stream.enter_async_context(self._stream(
+                    endpoint + "/content", graph=True, expected_size=size))
+            except ChatGraphError as failure:
+                # A storage redirect, local refusal, lock, challenge or single 403 is inconclusive.
+                if (_graph_denial(primary) and _graph_denial(failure)
+                        and (rejected is None or _reference_denied(rejected))):
+                    raise GraphContentDenied(failure) from None
+                raise
+            yield opened
+        await self._verify_share_version(endpoint, item)
 
     @asynccontextmanager
     async def open_hosted(self, chat_id: str, message_id: str, hcid: str):
