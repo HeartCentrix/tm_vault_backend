@@ -8,7 +8,7 @@ from __future__ import annotations
 import base64
 import binascii
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass, field
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -25,11 +25,11 @@ _WORKER_FIELDS = {"_chat_folder_path", "_full_folder_path", "_skip_content_fetch
                   "_capture_attempt_id", "_capture_generation"}
 _DOWNLOAD_FIELDS = {"@microsoft.graph.downloadUrl", "downloadUrl", "download_url"}
 _URL_FIELDS = {"contentUrl", "content_url", "thumbnailUrl", "thumbnail_url"}
-_AUTH_QUERY_FIELDS = {"sig", "signature", "access_token", "authkey", "tempauth",
-                      "se", "st", "sp", "sv", "sr", "si", "sip", "spr",
-                      "skoid", "sktid", "skt", "ske", "sks", "skv", "sdd"}
 _AUTH_QUERY_MARKERS = {"sig", "signature", "access_token", "authkey", "tempauth",
                        "x-amz-signature", "x-goog-signature"}
+_CAPTURE_QUERY_MARKERS = _AUTH_QUERY_MARKERS | {"token", "id_token", "refresh_token"}
+_AUTH_QUERY_FIELDS = {"se", "st", "sp", "sv", "sr", "si", "sip", "spr", "expires",
+                      "skoid", "sktid", "skt", "ske", "sks", "skv", "sdd"}
 
 
 def _text(value: str, name: str) -> None:
@@ -64,44 +64,68 @@ def _interval(started_at: datetime, finished_at: datetime) -> None:
         raise ValueError("finished_at precedes started_at")
 
 
-def _without_url_credentials(value: str) -> str:
-    parsed = urlsplit(value)
-    query = parse_qsl(parsed.query, keep_blank_values=True)
-
-    def credential(name: str) -> bool:
-        lowered = name.lower()
-        return lowered in _AUTH_QUERY_FIELDS or lowered.startswith(("x-amz-", "x-goog-"))
-
-    if not any(name.lower() in _AUTH_QUERY_MARKERS for name, _ in query):
+def _without_signed_parameters(value: str, markers) -> str:
+    if not value:
         return value
-    retained = [(name, val) for name, val in query
-                if not credential(name) and name.lower() != "expires"]
-    return urlunsplit(parsed._replace(query=urlencode(sorted(retained))))
+    query = parse_qsl(value, keep_blank_values=True)
+    if not any(name.lower() in markers for name, _ in query):
+        return value
+    retained = [(name, val) for name, val in query if name.lower() not in markers
+                and name.lower() not in _AUTH_QUERY_FIELDS and not name.lower().startswith(("x-amz-", "x-goog-"))]
+    return urlencode(sorted(retained))
 
 
-def _json_value(value: Any, *, root: bool = False) -> Any:
+def _without_url_credentials(value: str, *, from_source: bool) -> str | None:
+    # Stored versions must continue to hash exactly as written. Apply stronger
+    # filtering only to new Graph metadata, never during restore or verification.
+    if from_source and re.search(r"[\x00-\x1f\x7f\\]", value):
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        if from_source:
+            return None  # The original attachment still reaches the validator.
+        raise
+    netloc, fragment = parsed.netloc, parsed.fragment
+    query = _without_signed_parameters(parsed.query, _CAPTURE_QUERY_MARKERS if from_source else _AUTH_QUERY_MARKERS)
+    if from_source:
+        netloc = netloc.rsplit("@", 1)[-1]
+        route, sep, params = fragment.partition("?")
+        fragment = _without_signed_parameters(route, _CAPTURE_QUERY_MARKERS)
+        if sep and (params := _without_signed_parameters(params, _CAPTURE_QUERY_MARKERS)):
+            fragment += "?" + params
+    if (netloc, query, fragment) == (parsed.netloc, parsed.query, parsed.fragment):
+        return value
+    return urlunsplit(parsed._replace(netloc=netloc, query=query, fragment=fragment))
+
+
+def _json_mapping(value: Mapping, *, root: bool, from_source: bool) -> dict[str, Any]:
+    result = {}
+    for key, child in value.items():
+        if not isinstance(key, str):
+            raise TypeError("JSON object keys must be strings")
+        if key in _DOWNLOAD_FIELDS or (root and key in _WORKER_FIELDS):
+            continue
+        if key in _URL_FIELDS and isinstance(child, str):
+            child = _without_url_credentials(child, from_source=from_source)
+        result[key] = _json_value(child, from_source=from_source)
+    return result
+
+
+def _json_value(value: Any, *, from_source: bool = False) -> Any:
     if isinstance(value, Mapping):
-        result = {}
-        for key, child in value.items():
-            if not isinstance(key, str):
-                raise TypeError("JSON object keys must be strings")
-            if key in _DOWNLOAD_FIELDS or (root and key in _WORKER_FIELDS):
-                continue
-            if key in _URL_FIELDS and isinstance(child, str):
-                child = _without_url_credentials(child)
-            result[key] = _json_value(child)
-        return result
+        return _json_mapping(value, root=False, from_source=from_source)
     if isinstance(value, (list, tuple)):
-        return [_json_value(child) for child in value]
+        return [_json_value(child, from_source=from_source) for child in value]
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     raise TypeError("payload must contain JSON values")
 
 
-def _payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _payload(payload: Mapping[str, Any], *, from_source: bool = False) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise TypeError("payload must be a JSON object")
-    value = _json_value(payload, root=True)
+    value = _json_mapping(payload, root=True, from_source=from_source)
     # Reject NaN/Infinity as well as non-JSON objects before capturing them.
     json.dumps(value, allow_nan=False)
     return value
@@ -323,10 +347,11 @@ class CapturedChatItem:
     parent_graph_id: str | None
     payload: Mapping[str, Any]
     content: ChatContentDescriptor | None
+    from_source: InitVar[bool] = field(default=False)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, from_source: bool) -> None:
         qualified_chat_item_key("validation", self.item_type, self.graph_id, self.parent_graph_id)
-        object.__setattr__(self, "payload", _freeze_json(_payload(self.payload)))
+        object.__setattr__(self, "payload", _freeze_json(_payload(self.payload, from_source=from_source)))
         if self.content is not None and not isinstance(self.content, ChatContentDescriptor):
             raise TypeError("content must be a ChatContentDescriptor")
         requires_binary = self.item_type == "CHAT_HOSTED_CONTENT" or (

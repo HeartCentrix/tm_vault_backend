@@ -74,7 +74,7 @@ class ChatObservationLedger:
         self.db.execute("CREATE TABLE observed (pass INTEGER, key TEXT, semantic TEXT, binary INTEGER, item_type TEXT, "
                         "graph_id TEXT, parent_graph_id TEXT, file_payload TEXT, PRIMARY KEY(pass,key))")
         self.db.execute("CREATE TABLE expected (pass INTEGER, key TEXT, required INTEGER, PRIMARY KEY(pass,key))")
-        self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT)")
+        self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT, target_diagnostics TEXT)")
         self.db.execute("CREATE TABLE source_messages (pass INTEGER, message_id TEXT, source_sha256 TEXT NOT NULL, created TEXT, "
                         "PRIMARY KEY(pass,message_id))")
         # Pass-2 resume counts (count_from) walk one cursor step of messages, then their items.
@@ -200,20 +200,28 @@ class ChatObservationLedger:
         status = getattr(error, "status_code", None)
         if type(status) is not int:
             status = None
-        self.db.execute("INSERT INTO failures VALUES (?,?,?,?,?,?,?,?,?)",
+        target = getattr(error, "target_diagnostics", None) if isinstance(error, ChatGraphError) else None
+        details = ""
+        if target:
+            details = "".join(f" {field}={value}" for field, value in target.items())
+            if phase == "CHAT_ATTACHMENT" and graph_id:
+                # A source ID can itself be a URL. Never inject it into a log line.
+                graph_id = _identifier(graph_id) or "sha256:" + hashlib.sha256(graph_id.encode()).hexdigest()
+                details += f" attachment_id={graph_id}"
+        self.db.execute("INSERT INTO failures VALUES (?,?,?,?,?,?,?,?,?,?)",
             (observation, phase, type(error).__name__, status, graph_id, parent_id,
              _identifier(getattr(error, "code", None)), _identifier(getattr(error, "inner_code", None)),
-             _identifier(getattr(error, "request_id", None))))
+             _identifier(getattr(error, "request_id", None)), json.dumps(target) if target else None))
         # ChatGraphError messages are fixed adapter strings (no URLs); other exception text is not logged.
         reason = str(error)[:80] if isinstance(error, ChatGraphError) and status is None else None
         # An unexpected error's frames (file:line:function only, never its text) locate the bug.
         frames = None if isinstance(error, ChatGraphError) else " < ".join(
             f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}" for f in reversed(traceback.extract_tb(getattr(error, "__traceback__", None))[-8:]))
         resource_progress.error(f"chat {phase}: {type(error).__name__} status={status}")
-        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s frames=%s %s",
+        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s frames=%s%s %s",
                        observation, phase, type(error).__name__, status,
                        _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason,
-                       frames, resource_progress.label())
+                       frames, details, resource_progress.label())
 
     def unavailable(self, observation, item_type, graph_id, parent_graph_id):
         """Microsoft could not serve this listed child's bytes: not a required binary."""
@@ -227,7 +235,8 @@ class ChatObservationLedger:
     def failure_details(self):
         names = ("observation", "phase", "error_type", "status_code", "graph_id", "parent_graph_id",
                  "provider_code", "provider_inner_code", "provider_request_id")
-        return [dict(zip(names, row)) for row in self.db.execute("SELECT * FROM failures LIMIT 50")]
+        return [dict(zip(names, row)) | (json.loads(row[-1]) if row[-1] else {})
+                for row in self.db.execute("SELECT * FROM failures LIMIT 50")]
 
     def difference_details(self):
         queries = {
@@ -430,7 +439,7 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
         item_payload = dict(payload)
         if not item_payload.get("captured_content_type") and old_payload.get("captured_content_type"):
             item_payload["captured_content_type"] = old_payload["captured_content_type"]
-        item = CapturedChatItem(item_type, graph_id, parent_id, item_payload, content)
+        item = CapturedChatItem(item_type, graph_id, parent_id, item_payload, content, from_source=True)
         if stage:
             # This transaction acquires ownership before external storage probes.
             await catalogue.stage_versions(session, lease=keeper.lease, items=[item])
@@ -528,7 +537,7 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         await verify_catalogue_content(storage, content, factory)
         if content_type:
             payload.setdefault('captured_content_type', content_type)
-        captured = CapturedChatItem(item_type, graph_id, parent_id, payload, content)
+        captured = CapturedChatItem(item_type, graph_id, parent_id, payload, content, from_source=True)
         if defer:
             deferred.append(captured)
         elif stage:
@@ -582,7 +591,7 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         mark("onedrive_link")
         if content is None:
             return None
-        item = CapturedChatItem(item_type, graph_id, parent_id, payload, content)
+        item = CapturedChatItem(item_type, graph_id, parent_id, payload, content, from_source=True)
         await _stage(factory, keeper, [item])
         mark("stage")
         return report(item)
@@ -634,7 +643,7 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
             # persisted, uploaded or used for reads.
             content = ChatContentDescriptor(UUID(int=0), scope.backend_id, "observation", "observation",
                 spooled.sha256, spooled.size, None, 1, None, **source)
-        item = CapturedChatItem(item_type, graph_id, parent_id, payload, content)
+        item = CapturedChatItem(item_type, graph_id, parent_id, payload, content, from_source=True)
         if stage:
             await _stage(factory, keeper, [item])
             mark("stage")
@@ -752,7 +761,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             if _source_unavailable(exc, kind, child["id"]):
                 ledger.unavailable(observation, kind, child["id"], identifier)
                 captured = CapturedChatItem(kind, child["id"], identifier,
-                                            {**child, SOURCE_UNAVAILABLE_FIELD: True}, None)
+                                            {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
                 if ledger.record(observation, captured) and observation == 0:
                     pending.append(captured)
             else:
@@ -898,7 +907,7 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                             manifest.append({"item_type": kind, "graph_id": child["id"], "requires_content": required})
                             ledger.expect(observation, kind, child["id"], identifier, required=required)
                     parent["chat_catalogue_expected_children"] = {"complete": hosted_complete and valid, "items": manifest}
-                    parent_item = CapturedChatItem("TEAMS_CHAT_MESSAGE", identifier, None, parent, None)
+                    parent_item = CapturedChatItem("TEAMS_CHAT_MESSAGE", identifier, None, parent, None, from_source=True)
                     if ledger.record(observation, parent_item) and observation == 0:
                         parents.append(parent_item)
                     prepared.append((identifier, attachments, hosted, _hosted_marker(parent)))
@@ -921,7 +930,7 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                         if kind == "CHAT_HOSTED_CONTENT" and observation == 0 and gone is None:
                             gone = await _known_unavailable(factory, scope)
                         if kind == "CHAT_ATTACHMENT" and metadata_only_attachment(child):
-                            captured = CapturedChatItem(kind, child["id"], identifier, child, None)
+                            captured = CapturedChatItem(kind, child["id"], identifier, child, None, from_source=True)
                             if ledger.record(observation, captured) and observation == 0:
                                 pending.append(captured)
                         elif ((observation and ledger.unavailable_in_first_pass(kind, child["id"], identifier))
@@ -930,7 +939,7 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                             # pass 1 (or in an earlier capture, for hosted content) are not fetched again.
                             ledger.unavailable(observation, kind, child["id"], identifier)
                             captured = CapturedChatItem(kind, child["id"], identifier,
-                                                        {**child, SOURCE_UNAVAILABLE_FIELD: True}, None)
+                                                        {**child, SOURCE_UNAVAILABLE_FIELD: True}, None, from_source=True)
                             if ledger.record(observation, captured) and observation == 0:
                                 pending.append(captured)
                         else:

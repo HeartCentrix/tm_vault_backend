@@ -101,26 +101,96 @@ class _PinnedGraphClient(GraphClient):
         return self._admitted_http(self._http)
 
 
-def _target(url: str, *, graph: bool) -> None:
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_STORAGE_HOSTS = {"1drv.ms", "1drv.com", "onedrive.com", "onedrive.live.com", "storage.live.com"}
+_STORAGE_SUFFIXES = (".sharepoint.com", ".sharepoint.us", ".1drv.com", ".onedrive.com",
+                     ".onedrive.live.com", ".storage.live.com", ".livefilestore.com", ".sharepointonline.com")
+
+
+def _parse_target(url, stage, redirect_from, reject):
+    if not isinstance(url, str) or not url:
+        reject("missing_url")
+    if url.startswith(" "):
+        reject("leading_space")
+    if stage == "reference":
+        # Document anchors are client-side. Downloads and redirects still reject fragments.
+        url = url.partition("#")[0]
+    # Check before urlsplit/urljoin can silently discard control characters.
+    if re.search(r"[\x00-\x1f\x7f]", url):
+        reject("control_character")
+    if "\\" in url:
+        reject("backslash")
     try:
+        if redirect_from is not None:
+            url = urljoin(redirect_from, url)
         parsed = urlsplit(url)
-        host = (parsed.hostname or "").lower()
-        valid = parsed.scheme == "https" and parsed.port in (None, 443)
-        valid = valid and parsed.username is None and parsed.password is None and not parsed.fragment
-        valid = valid and "\\" not in url and not any(ord(ch) < 32 for ch in url)
-        valid = valid and bool(re.fullmatch(r"[a-z0-9.-]+", host))
-        if graph:
-            valid = valid and host == "graph.microsoft.com" and parsed.path.startswith("/v1.0/")
-        else:
-            valid = valid and (host in {"1drv.ms", "1drv.com", "onedrive.com", "onedrive.live.com", "storage.live.com"} or any(host.endswith(suffix) for suffix in (
-                ".sharepoint.com", ".sharepoint.us", ".1drv.com",
-                ".onedrive.com", ".onedrive.live.com", ".storage.live.com",
-                ".livefilestore.com", ".sharepointonline.com",
-            )))
+        name = parsed.hostname or ""
     except (TypeError, ValueError):
-        valid = False
-    if not valid:
-        raise ChatGraphError("untrusted HTTPS capture target")
+        reject("malformed_url")
+    if not name:
+        reject("missing_host")
+    if len(name) > 253 or not all(_HOST_LABEL.fullmatch(label) for label in name.split(".")):
+        reject("invalid_hostname")
+    return url, parsed, name
+
+
+def _validate_authority(parsed, reject):
+    if parsed.scheme != "https":
+        reject("https_required")
+    if parsed.username is not None or parsed.password is not None:
+        reject("embedded_credentials")
+    if parsed.netloc.endswith(":"):
+        reject("invalid_port")
+    try:
+        port = parsed.port
+    except ValueError:
+        reject("invalid_port")
+    if port not in (None, 443):
+        reject("port_not_allowed")
+    if parsed.fragment:
+        reject("fragment")
+
+
+def _target(url: str, *, stage: str, redirect_from=None) -> str:
+    """Validate the actual request target. Expose only bounded diagnostics on rejection."""
+    original = url
+    host = None
+
+    def reject(rule):
+        error = ChatGraphError("untrusted HTTPS capture target")
+        error.code = UNTRUSTED_TARGET
+        error.target_diagnostics = {
+            "target_stage": stage, "rejection_rule": rule, "rejected_hostname": host,
+            "url_fingerprint": hashlib.sha256(original.encode("utf-8", "surrogatepass")).hexdigest()
+            if isinstance(original, str) and original else None,
+        }
+        raise error from None
+
+    url, parsed, host = _parse_target(url, stage, redirect_from, reject)
+    _validate_authority(parsed, reject)
+    if stage == "graph":
+        if host != "graph.microsoft.com":
+            reject("host_not_allowed")
+        if not parsed.path.startswith("/v1.0/"):
+            reject("graph_path_not_allowed")
+    elif host not in _STORAGE_HOSTS and not host.endswith(_STORAGE_SUFFIXES):
+        # Only ordinary web references are metadata-only. Never trust an external redirect.
+        if (stage == "reference" and re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", host)
+                and not any(label in host for label in ("microsoft", "sharepoint", "onedrive", "1drv"))):
+            error = ChatGraphError("external web reference")
+            error.code = EXTERNAL_LINK
+            raise error
+        reject("host_not_allowed")
+    return url
+
+
+def _content_target(url: str, *, graph: bool, response=None, redirects: int = 0) -> str:
+    if response is None:
+        return _target(url, stage="graph" if graph else "download")
+    location = response.headers.get("Location")
+    if graph or not location or redirects >= 5:
+        raise ChatGraphError("capture content redirect refused")
+    return _target(location, stage="redirect", redirect_from=url)
 
 
 def _component(value: str) -> str:
@@ -329,7 +399,7 @@ class StrictChatGraphSource:
                 await wait_held_deferral(deferred)
 
     async def _json(self, url: str, *, params=None) -> dict:
-        _target(url, graph=True)
+        _target(url, stage="graph")
         auth_retries = 0
         for attempt in range(_THROTTLE_RETRIES + 1):
             token = await self._context()
@@ -388,7 +458,7 @@ class StrictChatGraphSource:
             if "@odata.nextLink" in data and (not isinstance(next_url, str) or not next_url):
                 raise ChatGraphError("malformed Graph page cursor")
             if next_url is not None:
-                _target(next_url, graph=True)
+                _target(next_url, stage="graph")
                 if _path_scope(urlsplit(next_url).path) != collection_path:
                     raise ChatGraphError("Graph page cursor changed collection scope")
             yield values
@@ -585,23 +655,7 @@ class StrictChatGraphSource:
         return drive, item_id
 
     async def resolve_file(self, source_url: str) -> dict:
-        # A document anchor is client-side. Never loosen download/redirect validation.
-        source_url = source_url.partition("#")[0] if isinstance(source_url, str) else ""
-        try:
-            _target(source_url, graph=False)
-        except ChatGraphError as exc:
-            exc.code = UNTRUSTED_TARGET
-            try:
-                ref = urlsplit(source_url)
-                host = ref.hostname or ""
-                if (ref.scheme == "https" and ref.port in (None, 443) and ref.username is None
-                        and "\\" not in source_url and not any(ord(ch) < 32 for ch in source_url)
-                        and re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", host)
-                        and not any(label in host for label in ("microsoft", "sharepoint", "onedrive", "1drv"))):
-                    exc.code = EXTERNAL_LINK
-            except ValueError:
-                pass
-            raise
+        source_url = _target(source_url, stage="reference")
         share = "u!" + base64.urlsafe_b64encode(source_url.encode()).decode().rstrip("=")
         try:
             item = await self._json(f"{self._client.GRAPH_URL}/shares/{share}/driveItem")
@@ -708,7 +762,7 @@ class StrictChatGraphSource:
         attempt = auth_retries = 0
         yielded = False
         while True:
-            _target(url, graph=graph)
+            _content_target(url, graph=graph)
             if graph:
                 headers["Authorization"] = f"Bearer {await self._context()}"
             try:
@@ -716,11 +770,7 @@ class StrictChatGraphSource:
                 async with self._downloads, client.stream("GET", url, headers=headers, follow_redirects=False) as response:
                     await self._context()
                     if response.status_code in (301, 302, 303, 307, 308):
-                        location = response.headers.get("Location")
-                        if graph or not location or redirects >= 5:
-                            raise ChatGraphError("capture content redirect refused")
-                        url = urljoin(url, location)
-                        _target(url, graph=False)
+                        url = _content_target(url, graph=graph, response=response, redirects=redirects)
                         redirects += 1
                         continue
                     expired = False
