@@ -95,6 +95,45 @@ and [blocking process lookup](https://www.postgresql.org/docs/current/functions-
 diagnostic hooks. The independent `ARCHIVE_STATEMENT_TIMEOUT_S` still defaults to
 1,800 seconds for bounded archive transactions. No schema changes are required.
 
+## Slow location checks on a fresh archive census
+
+Before classification, the worker compares the prior restore point against the
+current census. It samples up to 60 missing IDs across folders so Microsoft can
+redirect an export to another archive location. In the dev reproduction,
+PostgreSQL estimated one row for the new capture generation. Its nested loop
+discarded 876,946,260 row pairs for 41,880 items.
+
+```mermaid
+flowchart LR
+    A[New archive census] --> B{Location check}
+    B -->|Before| C[Repeated scans of the new generation]
+    B -->|Now| D[Bounded transaction discourages nested loops]
+    C --> E[Rank missing IDs across folders]
+    D --> E
+    E --> F[Check up to 3 batches of 20 IDs]
+    F --> G[Repair folders and verify coverage]
+    D -->|Timeout| H[Report failure and keep prior checkpoint]
+```
+
+Only the location query uses this new transaction-local setting. PostgreSQL
+chooses the alternative plan. The SQL, sampling order and coverage rules are
+unchanged. A timeout now uses `ARCHIVE_STATEMENT_TIMEOUT_S` and logs
+`phase=missing_samples`. The sample cannot certify that a missing item was deleted.
+
+| PostgreSQL 18 comparison | Before | After | Verified output |
+| --- | ---: | ---: | --- |
+| Same 41,880 observations in a fresh generation | 52.809 s | 0.122 s | Both returned zero missing IDs |
+| Same generation size with 80 IDs omitted from the local test copy | 55.020 s | 0.092 s | Identical 60 IDs in order across 25 folders |
+| Live Graph, no changes, worker time | 68.29 s | 24.34 s | 41,880 items, zero new bytes |
+| Live Graph, one new item per run, worker time | 70.58 s | 22.93 s | One new ID each time, no losses |
+
+The SQL comparisons ran in rolled-back transactions. The live rows are separate
+incrementals on one synthetic dev archive, using an isolated PostgreSQL instance
+and SeaweedFS. Worker times exclude independent readback. The unchanged
+probe fell from 47.699 s to 0.937 s. Graph latency and database load varied.
+This demonstrates one cause of slow progress in dev. It cannot identify a
+historical customer query without corresponding evidence.
+
 ## Verification boundaries
 
 * PostgreSQL 18 reproduced a real row lock. The worker reported the statement,

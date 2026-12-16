@@ -83,6 +83,20 @@ async def test_archive_sql_timeout_before_slow_threshold_and_opt_out(store, monk
         assert len(_events(caplog, "archive_sql")) == int(threshold != "0")
 
 
+async def test_missing_location_probe_honors_archive_timeout(store, monkeypatch, caplog):
+    prior = await capture(store)
+    current = await capture(store)
+    monkeypatch.setenv("ARCHIVE_STATEMENT_TIMEOUT_S", "0.25")
+    async with store.factory.begin() as holder:
+        await holder.execute(text("LOCK TABLE archive_item_work IN ACCESS EXCLUSIVE MODE"))
+        with pytest.raises(DBAPIError) as failure:
+            await asyncio.wait_for(current.missing_samples(prior.fence.snapshot_id), timeout=3)
+    assert failure.value.orig.sqlstate == "57014"
+    assert any("phase=missing_samples" in row and "sqlstate=57014" in row
+               for row in _events(caplog, "archive_sql"))
+    assert await current.missing_samples(prior.fence.snapshot_id) == []
+
+
 async def test_archive_unresolved_scopes_include_shape_and_distinct_evidence(store, monkeypatch, caplog):
     class Reported(ShortFolders):
         async def _get(self, url, params=None, on_activity=None, *, on_page=None):

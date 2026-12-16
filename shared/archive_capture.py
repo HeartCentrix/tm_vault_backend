@@ -1257,7 +1257,10 @@ class ArchiveCapture:
 
     async def missing_samples(self, prior, limit=60):
         async with self.factory() as db:
-            await trace_sql(db, self.fence.snapshot_id, 'missing_samples')
+            await _bounded(db, self.fence.snapshot_id, 'missing_samples')
+            # This new generation has no statistics yet. A nested loop can rescan the
+            # entire census for every prior ID. This session owns only the probe.
+            await db.execute(text('SET LOCAL enable_nestloop = off'))
             return list((await db.scalars(text('''SELECT external_id FROM (SELECT p.external_id, p.folder_path, row_number() OVER (PARTITION BY p.folder_path ORDER BY p.external_id) AS ordinal FROM snapshot_items_effective(CAST(:prior AS uuid)) p
                 WHERE p.item_type='ARCHIVE_ITEM' AND NOT EXISTS (
                     SELECT 1 FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
