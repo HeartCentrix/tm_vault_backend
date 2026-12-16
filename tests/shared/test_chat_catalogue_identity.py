@@ -376,3 +376,27 @@ def test_specified_dataclass_field_contract_is_exact():
     }
     for name, expected in contracts.items():
         assert [field.name for field in fields(getattr(api(), name))] == expected.split()
+
+
+@pytest.mark.parametrize("suffix,retained", [
+    ("?item=a%2Fb#page=2", "?item=a%2Fb#page=2"),
+    ("?item=x&access_token=secret#page=2", "?item=x#page=2"),
+    ("?item=x#access_token=secret&page=2", "?item=x#page=2"),
+    ("?item=x#/view?access_token=secret&page=2", "?item=x#/view?page=2"),
+    ("?item=x#?access_token=secret", "?item=x"),
+])
+def test_source_link_metadata_retains_safe_parameters_and_anchor(suffix, retained):
+    root = "https://tenant.sharepoint.com/sites/Docs/file%20name.pdf"
+    item = api().CapturedChatItem("TEAMS_CHAT_MESSAGE", "m", None,
+        {"attachments": [{"contentUrl": root + suffix, "@microsoft.graph.downloadUrl": "secret"}]}, None, from_source=True)
+    assert dict(item.payload["attachments"][0]) == {"contentUrl": root + retained}
+
+
+def test_existing_source_link_hash_still_verifies_while_new_capture_excludes_tokens():
+    raw = {"attachments": [{"contentUrl": "https://tenant.sharepoint.com/file?token=synthetic#page=2"}]}
+    prior = api().CapturedChatItem("TEAMS_CHAT_MESSAGE", "m", None, raw, None)
+    # Produced by the previous release (a9d89983). Catalogue reads and DR check this hash.
+    assert api().canonical_version_fingerprint(tenant_id=UUID(int=1), chat_id="chat", item=prior) == (
+        "697b9def38013e04a2d6a05e2c10149302b3c850982ae7fc520cac0239199591")
+    fresh = api().CapturedChatItem("TEAMS_CHAT_MESSAGE", "m", None, raw, None, from_source=True)
+    assert fresh.payload["attachments"][0]["contentUrl"] == "https://tenant.sharepoint.com/file#page=2"

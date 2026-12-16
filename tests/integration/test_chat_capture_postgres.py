@@ -2518,3 +2518,49 @@ async def test_external_reference_summary_does_not_flood_real_failure_logs(store
     assert len(payloads) == 100 and all(p["chat_catalogue_source_unavailable"] for p in payloads)
     assert "chat_capture_failure" not in caplog.text and "files.example.com" not in caplog.text
     assert caplog.text.count("chat_external_references count=100") == 1
+
+
+@pytest.mark.parametrize("url,rule,expected_link", [
+    ("https://Org.SharePoint.com:81/team/plan.pdf?item=2&sig=privateSignature#page=3",
+     "port_not_allowed", "https://Org.SharePoint.com:81/team/plan.pdf?item=2#page=3"),
+    ("https://user:privatePassword@org.sharepoint.com/plan.pdf?token=privateToken&item=2",
+     "embedded_credentials", "https://org.sharepoint.com/plan.pdf?item=2"),
+    ("https://[broken/plan.pdf?sig=privateSignature", "malformed_url", None),
+    ("https://org.sharepoint.invalid/plan.pdf?item=2#page=3",
+     "host_not_allowed", "https://org.sharepoint.invalid/plan.pdf?item=2#page=3"),
+])
+async def test_rejected_reference_preserves_safe_metadata_and_diagnostics(store, adapters, caplog, url, rule, expected_link):
+    import hashlib
+    from shared.chat_capture_graph import StrictChatGraphSource
+
+    async def resolve(value):
+        return await StrictChatGraphSource.resolve_file(None, value)
+
+    card = message(attached=True)
+    card["attachments"][0]["contentUrl"] = url
+    adapters.source.messages = [card]
+    adapters.source.resolve_file = resolve
+    scope, result = await run_capture(store, adapters)
+    assert result.outcome == "partial" and not adapters.source.downloads
+    assert "untrustedTarget" in result.failure_reason
+    async with store.factory() as db:
+        parent = await db.scalar(select(ChatItemVersion.payload).where(
+            ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.item_type == "TEAMS_CHAT_MESSAGE"))
+        history = await db.scalar(select(ChatCaptureAttempt.evidence_history).where(
+            ChatCaptureAttempt.snapshot_id == scope.snapshot_id))
+    assert parent["attachments"][0]["contentUrl"] == expected_link
+    errors = [err for event in history for err in event.get("capture_errors", [])]
+    fingerprint = hashlib.sha256(url.encode()).hexdigest()
+    warnings = [r.getMessage() for r in caplog.records if "chat_capture_failure" in r.getMessage()]
+    assert len(errors) == len(warnings) == 2
+    for error in errors:
+        assert error["rejection_rule"] == rule and error["url_fingerprint"] == fingerprint
+        assert error["target_stage"] == "reference" and error["graph_id"] == "attachment"
+        assert error["parent_graph_id"] == "message" and error["status_code"] is None
+    for line in warnings:
+        assert "attachment_id=attachment" in line and f"rejection_rule={rule}" in line
+        assert f"url_fingerprint={fingerprint}" in line and "target_stage=reference" in line
+        assert f"rejected_hostname={errors[0]['rejected_hostname']}" in line
+    for secret in ("privateSignature", "privatePassword", "privateToken"):
+        assert secret not in str(parent) + str(history) + caplog.text
+    assert "plan.pdf" not in str(history) + caplog.text and "https://" not in caplog.text

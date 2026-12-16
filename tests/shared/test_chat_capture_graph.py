@@ -775,6 +775,10 @@ async def test_untrusted_download_redirect_is_rejected_and_redacted(source_facto
             async with source.open_file({"size": 1, "@microsoft.graph.downloadUrl": "https://tenant.sharepoint.com/start?signature=secret"}):
                 pytest.fail("untrusted redirect was accepted")
         assert "secret" not in str(error.value)
+        assert error.value.target_diagnostics["target_stage"] == "redirect"
+        assert error.value.target_diagnostics["rejection_rule"] == "host_not_allowed"
+        assert error.value.target_diagnostics["rejected_hostname"] == "attacker.example"
+        assert "secret" not in str(error.value.target_diagnostics)
     assert not any(r.url.host == "attacker.example" for r in requests)
 
 
@@ -1592,3 +1596,67 @@ async def test_inconclusive_file_path_cannot_confirm_missing_share(source_factor
             await source.resolve_file(DEAD_LINK)
     assert raised.value.status_code == site_status
     assert not source_unavailable(site_status, getattr(raised.value, "code", None), "CHAT_ATTACHMENT")
+
+
+@pytest.mark.parametrize("link,rule,host", [
+    (None, "missing_url", None),
+    ("http://Tenant.SharePoint.com/path", "https_required", "tenant.sharepoint.com"),
+    ("https:///bad", "missing_host", None),
+    ("https://[broken/path", "malformed_url", None),
+    ("https://tenant..sharepoint.com/path", "invalid_hostname", None),
+    ("https://tenant.sharepoint.com:wrong/path", "invalid_port", "tenant.sharepoint.com"),
+    ("https://tenant.sharepoint.com:444/path", "port_not_allowed", "tenant.sharepoint.com"),
+    ("https://user:secret@tenant.sharepoint.com/path", "embedded_credentials", "tenant.sharepoint.com"),
+    ("https://tenant.sharepoint.com/abc\nxyz", "control_character", None),
+    ("https://tenant.sharepoint.com/abc\x7f", "control_character", None),
+    ("https://tenant.sharepoint.com\\@other.invalid/file", "backslash", None),
+    ("https://tenant.sharepoint.invalid/path", "host_not_allowed", "tenant.sharepoint.invalid"),
+])
+async def test_reference_rejection_rule_and_sanitized_host(source_factory, link, rule, host):
+    import hashlib
+    from shared.chat_capture_graph import UNTRUSTED_TARGET
+
+    make, requests, *_ = source_factory
+    async with make(lambda req: pytest.fail("rejected reference requested")) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(link)
+    assert caught.value.code == UNTRUSTED_TARGET
+    assert caught.value.target_diagnostics == {
+        "target_stage": "reference", "rejection_rule": rule, "rejected_hostname": host,
+        "url_fingerprint": hashlib.sha256(link.encode()).hexdigest() if link else None}
+    assert "secret" not in str(vars(caught.value))
+    assert all(r.url.host == "login.microsoftonline.com" for r in requests)
+
+
+async def test_unsafe_attachment_id_is_correlatable_without_injecting_a_url_into_logs(caplog):
+    import hashlib
+    from shared.chat_capture import ChatObservationLedger
+    from shared.chat_capture_graph import StrictChatGraphSource
+
+    identifier = "https://files.example.com/privatePath?token=privateToken\ninjected=true"
+    digest = hashlib.sha256(identifier.encode()).hexdigest()
+    with pytest.raises(ChatGraphError) as caught:
+        await StrictChatGraphSource.resolve_file(None, "https://tenant.sharepoint.invalid/a")
+    with ChatObservationLedger(SimpleNamespace()) as ledger:
+        ledger.failure(0, "CHAT_ATTACHMENT", caught.value, identifier, "message")
+        errors = ledger.failure_details()
+    assert f"attachment_id=sha256:{digest}" in caplog.text
+    assert errors[0]["graph_id"] == f"sha256:{digest}"
+    assert not any(value in caplog.text + str(errors) for value in ("privateToken", "privatePath", "injected=true"))
+
+
+@pytest.mark.parametrize("link,rule", [
+    ("https://tenant.sharepoint.com/start#fragment", "fragment"),
+    ("https://[broken/path", "malformed_url"),
+    ("https://tenant.sharepoint.com:/path", "invalid_port"),
+    (" https://tenant.sharepoint.com/path", "leading_space"),
+])
+async def test_rejection_rule_validates_download_before_any_file_request(source_factory, link, rule):
+    make, requests, *_ = source_factory
+    async with make(lambda req: pytest.fail("rejected download requested")) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            async with source.open_file({"size": 1, "@microsoft.graph.downloadUrl": link}):
+                pytest.fail("rejected download opened")
+    assert caught.value.target_diagnostics["target_stage"] == "download"
+    assert caught.value.target_diagnostics["rejection_rule"] == rule
+    assert all(r.url.host == "login.microsoftonline.com" for r in requests)
