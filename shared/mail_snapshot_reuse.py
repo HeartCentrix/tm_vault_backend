@@ -45,6 +45,52 @@ MAIL_PRIOR_SNAPSHOT_SQL = newest_first(
 )
 
 
+async def attachment_recheck_plan(session, snapshot, folder_ids):
+    """Choose folders before fingerprint skipping. Reuse the same inventory as mail carry."""
+    args = {"rid": str(snapshot.resource_id), "tsid": str(snapshot.id),
+            "jid": str(snapshot.job_id) if snapshot.job_id else None}
+    prior = (await session.execute(text(
+        "SELECT p.id, p.status::text AS status, p.extra_data->'mail_attachment_recheck' AS plan "
+        f"FROM snapshots p WHERE p.id = {MAIL_PRIOR_SNAPSHOT_SQL}"), args)).first()
+    if prior is None:
+        return {}
+    if prior.plan is not None:
+        # New workers queue only fresh skip receipts. No inventory scan on normal runs.
+        affected = set(prior.plan.get("due") or {})
+        if prior.status == "PARTIAL" and prior.plan.get("folders"):
+            # A failed walk can carry the old skip into the partial point. Only
+            # durable folder receipts prove that its fresh read actually ran.
+            completed = await session.scalars(text("""
+                SELECT f.id FROM snapshots s,
+                    unnest(CAST(:folders AS text[])) AS f(id)
+                WHERE s.id = :sid AND (
+                    s.extra_data->'copy_mail_checkpoint_tokens'->>f.id IS NOT NULL
+                    OR (s.extra_data->'mail_drained_folders'->f.id->>'fresh' = 'true'
+                        AND s.extra_data->'mail_drained_folders'->f.id->>'token' IS NOT NULL))
+            """), {"sid": prior.id, "folders": prior.plan["folders"]})
+            affected.update(set(prior.plan["folders"]).difference(completed))
+    else:
+        # Old carries copied the message marker without the snapshot counter. A reuse
+        # pointer has no rows of its own. A successful upgraded reuse has
+        # already checked the same immutable inventory.
+        history = await session.scalar(text(
+            "SELECT EXISTS (SELECT 1 FROM snapshots h WHERE h.resource_id = :rid "
+            "AND h.status IN ('COMPLETED','PARTIAL') AND h.extra_data->'mail_attachments_skipped' IS NOT NULL) "
+            "AND NOT EXISTS (SELECT 1 FROM snapshots r WHERE r.resource_id = :rid AND r.status='COMPLETED' "
+            "AND r.reuse_of_snapshot_id=:sid AND r.extra_data->'mail_attachment_recheck' IS NOT NULL)"),
+            {"rid": args["rid"], "sid": prior.id})
+        if not history:
+            return {}
+        m = nul_safe_metadata("e")
+        affected = await session.scalars(text(
+            f"SELECT DISTINCT {m}->'raw'->>'parentFolderId' "
+            "FROM snapshot_items_effective(CAST(:sid AS uuid)) e "
+            f"WHERE e.item_type='EMAIL' AND {m}->>'attachments_skipped' IS NOT NULL"),
+            {"sid": prior.id})
+    folders = sorted(set(folder_ids).intersection(affected))
+    return {"source": str(prior.id), "folders": folders} if folders else {}
+
+
 async def reuse_unchanged_mail_snapshot(session, *, resource_id, target_snapshot_id, current_job_id,
                                         keep_folder_ids=None):
     """Point ``target_snapshot_id`` (which wrote no rows) at the carry-forward's prior snapshot and copy

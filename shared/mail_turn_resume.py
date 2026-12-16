@@ -86,12 +86,52 @@ async def messages_awaiting_attachments(session, snapshot_id, paths) -> list:
     return [r for r in rows if isinstance(r, dict)]
 
 
+async def _queue_attachment_recheck(session, snapshot_id, ids):
+    """One follow-up per skipped message revision, even when the reason changes.
+
+    Compare just this batch against the planned source and its overlay base. The
+    per-folder queue and skip markers commit together, including across shards.
+    """
+    current, previous = nul_safe_metadata("e"), nul_safe_metadata("old")
+    await session.execute(text(f"""
+        WITH skipped AS (
+            SELECT DISTINCT {current}->'raw'->>'parentFolderId' AS fid
+            FROM snapshots s JOIN snapshot_items e ON e.snapshot_id = s.id
+            LEFT JOIN snapshots p ON p.resource_id = s.resource_id
+                AND p.id = CAST(s.extra_data->'mail_attachment_recheck'->>'source' AS uuid)
+            WHERE s.id = CAST(:sid AS uuid) AND s.status = 'IN_PROGRESS'
+              AND s.extra_data->'mail_attachment_recheck' IS NOT NULL
+              AND e.item_type = 'EMAIL' AND e.external_id = ANY(CAST(:ids AS text[]))
+              AND NOT EXISTS (
+                  SELECT 1 FROM snapshot_items old
+                  WHERE old.snapshot_id IN (p.id, p.overlay_base_id)
+                    AND old.item_type = 'EMAIL' AND old.external_id = e.external_id
+                    AND (old.snapshot_id = p.id OR (
+                        NOT EXISTS (SELECT 1 FROM snapshot_overlay_removals r
+                                    WHERE r.snapshot_id=p.id AND r.item_type='EMAIL' AND r.external_id=e.external_id)
+                        AND NOT EXISTS (SELECT 1 FROM snapshot_items own
+                                        WHERE own.snapshot_id=p.id AND own.item_type='EMAIL' AND own.external_id=e.external_id)))
+                    AND {previous}->>'attachments_skipped' IS NOT NULL
+                    AND {previous}->'raw'->>'parentFolderId' = {current}->'raw'->>'parentFolderId'
+                    AND {previous}->'raw'->>'changeKey' IS NOT DISTINCT FROM {current}->'raw'->>'changeKey'
+              )
+        ), pending AS (
+            SELECT jsonb_object_agg(fid, true) AS folders FROM skipped WHERE fid IS NOT NULL
+        )
+        UPDATE snapshots s SET extra_data = jsonb_set(s.extra_data::jsonb,
+            '{{mail_attachment_recheck,due}}',
+            COALESCE(s.extra_data::jsonb->'mail_attachment_recheck'->'due', '{{}}'::jsonb)
+                || pending.folders, true)::json
+        FROM pending WHERE s.id = CAST(:sid AS uuid) AND pending.folders IS NOT NULL
+    """), {"sid": str(snapshot_id), "ids": ids})
+
+
 async def skip_message_attachments(session, snapshot_id, reasons) -> dict:
     """``reasons``: {message id: why} for messages whose attachments cannot be fetched (deleted since
     they were listed, or their cid: images are in no MIME part). Their EMAIL row in this snapshot gets
-    ``attachments_skipped`` = why, so no later turn or run queues them again (Taylor Morrison 03: 69
-    deleted messages re-fetched every turn for two days), and the snapshot counts them under
-    ``mail_attachments_skipped``. The body is stored, so this is not a gap. Returns {why: newly marked}."""
+    ``attachments_skipped`` = why. A later turn skips these messages. The next USER_MAIL
+    backup rechecks affected folders once. The snapshot retains ``mail_attachments_skipped``
+    counts even if Microsoft still cannot supply the files. Returns {why: newly marked}."""
     from shared.mail_overlay import _COPY_COLUMNS
     ids = sorted(str(i) for i in reasons if i)
     if not ids:
@@ -119,6 +159,8 @@ async def skip_message_attachments(session, snapshot_id, reasons) -> dict:
     # recorded skip from a missing parent before committing this batch.
     if len(marked) != len(ids) and await messages_attachments_skipped(session, snapshot_id, ids) != set(ids):
         raise RuntimeError("mail attachment skip receipt missing")
+    if marked:
+        await _queue_attachment_recheck(session, snapshot_id, ids)
     counts: dict = {}
     for why in marked:
         counts[why] = counts.get(why, 0) + 1
