@@ -19915,9 +19915,14 @@ class BackupWorker:
             from shared.copy_workflow import verify_copy_resume
             if not await verify_copy_resume(session):
                 raise ChatCatalogueWorkLeaseMoved("copy ownership moved before mail baseline")
+            from shared.mail_snapshot_reuse import attachment_recheck_plan
+            plan = {}
+            if existing_tokens and 'mail_bootstrap_origin' not in (snapshot.extra_data or {}):
+                plan = await attachment_recheck_plan(session, snapshot, origin['folder_ids'])
             await session.execute(text("""
                 UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb)
-                    || jsonb_build_object('mail_bootstrap_origin', CAST(:origin AS jsonb)))::json
+                    || jsonb_build_object('mail_bootstrap_origin', CAST(:origin AS jsonb),
+                                          'mail_attachment_recheck', CAST(:plan AS jsonb)))::json
                 WHERE id = CAST(:sid AS uuid) AND resource_id = CAST(:rid AS uuid)
                   AND status = 'IN_PROGRESS' AND lease_token = :token
                   AND extra_data->>'cancelled_at' IS NULL
@@ -19929,7 +19934,7 @@ class BackupWorker:
                   AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = snapshots.job_id
                               AND j.status::text IN ('RUNNING', 'QUEUED', 'PENDING', 'RETRYING'))
             """), {"sid": str(snapshot.id), "rid": str(snapshot.resource_id),
-                    "token": snapshot.lease_token, "origin": json.dumps(origin)})
+                    "token": snapshot.lease_token, "origin": json.dumps(origin), "plan": json.dumps(plan)})
             extra = await session.scalar(select(Snapshot.extra_data).where(Snapshot.id == snapshot.id)) or {}
             await session.commit()
         recorded = extra.get("mail_bootstrap_origin") or {}
@@ -19937,6 +19942,13 @@ class BackupWorker:
             # Global cursors may belong to a different job that finished after
             # fanout; untouched folders must still bootstrap into this snapshot.
             return dict(extra.get("copy_mail_checkpoint_tokens") or {})
+        recheck = (extra.get("mail_attachment_recheck") or {}).get("folders")
+        if recheck:
+            print(f"[{self.worker_id}] [USER_MAIL] attachment_recheck snapshot={snapshot.id} "
+                  f"folders={len(recheck)}")
+            # Never erase shared cursors. A redelivery keeps its own durable page receipts.
+            retry = set(recheck)
+            return {fid: token for fid, token in existing_tokens.items() if fid not in retry}
         return existing_tokens
 
     async def _record_shard_carry_inputs(

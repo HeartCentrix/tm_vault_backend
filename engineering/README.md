@@ -19,5 +19,6 @@
 | Why did a Teams chat finish partial? | [Teams capture evidence and retry checks](teams-partial-reasons.md) |
 | Can a failed discovery or export cancellation strand a backup? | [Discovery retries and cancellation](discovery-retries.md) |
 | What happens after a restore loses its final write or needs a different bucket? | [Restore redelivery and storage routing](restore-integrity.md) |
+| Will an incremental retry previously skipped mail attachments? | [Automatic repair and upgrade checks](mail-attachment-recovery.md#automatic-repair-of-skipped-user-mail-attachments) |
 | Can a selected message lose attachments during restore? | [Mail attachment selection and byte verification](mail-attachment-recovery.md) |
 | Can a zero-second throttle keep retrying forever? | [Binary download retry limits and replay results](binary-download-retries.md) |
