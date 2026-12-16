@@ -22,6 +22,7 @@ from sqlalchemy.dialects.postgresql import insert
 from shared.models import ArchiveFolderWork as Folder, ArchiveItemWork as Item
 from shared.models import Job, Resource, Tenant, Snapshot, SnapshotItem, SnapshotPartition, CopyWorkTask
 from shared.copy_executor import nul_safe_metadata
+from shared.archive_diagnostics import folder_gap, folder_shape, trace_sql, provider_details
 
 
 def statement_limit_s():
@@ -35,10 +36,11 @@ def statement_limit_s():
         return 1800.0
 
 
-async def _bounded(db):
+async def _bounded(db, snapshot_id=None, phase="archive"):
     # SET LOCAL: this transaction only; worker sessions keep no global timeout.
-    await db.execute(text("SELECT set_config('statement_timeout', :ms, true)"),
-                     {'ms': str(int(statement_limit_s() * 1000))})
+    row = await db.execute(text("SELECT set_config('statement_timeout', :ms, true), pg_backend_pid()"),
+                           {'ms': str(int(statement_limit_s() * 1000))})
+    await trace_sql(db, snapshot_id, phase, settings_result=row)
     from shared.database import set_client_check
     await set_client_check(db)      # a killed worker's statement ends, not runs on holding the row
 
@@ -378,6 +380,7 @@ class ArchiveCapture:
 
     async def lock(self, db):
         f = self.fence
+        await trace_sql(db, f.snapshot_id, "archive_write")
         # The job row is only validated, never written here: KEY SHARE keeps sibling progress/lease
         # UPDATEs flowing (a FOR UPDATE held across _overlay's removals INSERT blocked 39 sessions for
         # 12 min live) while cancellation (FOR UPDATE) still waits, as in provider_work._parents.
@@ -416,7 +419,7 @@ class ArchiveCapture:
     async def begin(self, base, visibility):
         base = canonical_base(base)
         async with self.factory.begin() as db:
-            await _bounded(db)      # also bounds the wait for a row a stuck session holds
+            await _bounded(db, self.fence.snapshot_id, 'begin')      # also bounds the wait for a row a stuck session holds
             snap = await self.lock(db)
             context = (snap.extra_data or {}).get('archive_capture')
             source = {'base': base, 'visibility': str(visibility), 'tenant_id': str(self.fence.tenant_id), 'resource_id': str(self.fence.resource_id)}
@@ -433,7 +436,7 @@ class ArchiveCapture:
 
     async def recover(self):
         async with self.factory.begin() as db:
-            await _bounded(db)
+            await _bounded(db, self.fence.snapshot_id, 'recover')
             await self.lock(db)
             await db.execute(update(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                 Folder.capture_generation == self.generation, Folder.state == 'reading')
@@ -494,7 +497,7 @@ class ArchiveCapture:
                 Folder.parent_scope_key == scope['scope_key'], Folder.phase == 'membership')
         known, current = {}, 0
         async with self.factory() as db:
-            await _bounded(db)
+            await _bounded(db, self.fence.snapshot_id, 'folder_observations')
             rows = await db.stream(query.execution_options(yield_per=1024))
             async for batch in rows.partitions():
                 for key, route, generation, version in batch:
@@ -629,7 +632,8 @@ class ArchiveCapture:
                     parent_scope_key=row.scope_key, parent_generation=row.scope_generation,
                     display_path=path, declared_count=count,
                     next_url=url,
-                    evidence={'request_base': row.base_url, 'response_base': base, 'explicit_route': bool(child.get('parentMailboxUrl'))}))
+                    evidence={'request_base': row.base_url, 'response_base': base, 'explicit_route': bool(child.get('parentMailboxUrl')),
+                              'folder_shape': folder_shape(child)}))
             elif old.state == 'excluded':
                 old.state = 'pending'
                 old.scope_generation += 1
@@ -639,6 +643,7 @@ class ArchiveCapture:
                 old.parent_generation = row.scope_generation
                 old.parent_scope_key = row.scope_key
                 old.declared_count = count
+                old.evidence = {**(old.evidence or {}), 'folder_shape': folder_shape(child)}
             elif old.base_url != route or old.folder_id != child['id']:
                 raise ArchiveConflict('archive scope hash collision')
 
@@ -655,11 +660,12 @@ class ArchiveCapture:
     @staticmethod
     def _settle_page(row, base, nxt, inserted_count, delta):
         row.observed_count += inserted_count
+        row.evidence = {**(row.evidence or {}), 'response_base': base}
         if not nxt:
             row.state = 'complete'
             if row.declared_count is not None and row.observed_count < row.declared_count:
                 row.state, row.gap_kind = 'unresolved', 'count_shortfall'
-        row.evidence = {**(row.evidence or {}), 'response_base': base}
+                folder_gap(row, "listing_shortfall")
         if delta:
             if row.observed_count != row.declared_count or not row.terminal_page:
                 raise ArchivePageError('delta_commit_mismatch')
@@ -689,8 +695,7 @@ class ArchiveCapture:
                 'message': str(error)[:500]}}
             if row.evidence['error']['status'] == 404:
                 row.evidence = {**row.evidence, 'missing_reads': row.evidence.get('missing_reads', 0) + 1}
-            logger.warning('archive folder %s (%s, %s) unresolved: %s: %s', row.display_path, row.phase,
-                           row.folder_id, type(error).__name__, str(error)[:500])
+            folder_gap(row, "enumeration")
             delay = getattr(error, 'retry_after', None)
             if delay is not None:
                 row.not_before = datetime.now(timezone.utc) + timedelta(seconds=max(0, delay))
@@ -763,6 +768,7 @@ class ArchiveCapture:
                 await self.lock(db)
                 row = await self._scope(db, scope)
                 proof = dict(row.evidence['count_reconciliation'])
+                proof.update(provider_details(error))
                 proof['metadata_unavailable'] = True
                 proof['metadata_status'] = status if isinstance(status, int) else None
                 proof['metadata_phase'] = 'after' if after else 'before'
@@ -792,6 +798,7 @@ class ArchiveCapture:
     async def verify_repair_counts(self, read_folder):
         while True:
             async with self.factory() as db:
+                await trace_sql(db, self.fence.snapshot_id, 'verify_repair_counts')
                 rows = list((await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                     Folder.capture_generation == self.generation, Folder.phase.in_(('items', 'children')),
                     Folder.restart_count > 0, Folder.state != 'excluded',
@@ -858,6 +865,7 @@ class ArchiveCapture:
         after, discovered_children = '', False
         while True:
             async with self.factory() as db:
+                await trace_sql(db, self.fence.snapshot_id, 'reconcile_short_folders')
                 keys = (await db.scalars(select(Folder.scope_key).where(
                     Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation,
                     Folder.state == 'unresolved', Folder.phase.in_(('items', 'children')),
@@ -913,6 +921,7 @@ class ArchiveCapture:
     async def manifest_batch(self, *, after='', limit=128, state=None):
         clause = ' AND i.state=:state' if state else ''
         async with self.factory() as db:
+            await trace_sql(db, self.fence.snapshot_id, 'manifest_batch')
             return [dict(r) for r in (await db.execute(text('''SELECT DISTINCT ON (i.external_id) i.*
                 FROM archive_item_work i JOIN archive_folder_work f
                 ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
@@ -922,7 +931,7 @@ class ArchiveCapture:
 
     async def baseline(self, days=30):
         async with self.factory.begin() as db:
-            await _bounded(db)      # the retained count reads the prior's whole effective inventory
+            await _bounded(db, self.fence.snapshot_id, 'baseline')      # the retained count reads the prior's whole effective inventory
             snap = await self.lock(db)
             context = dict(snap.extra_data['archive_capture'])
             if 'baseline_count' in context:
@@ -959,7 +968,7 @@ class ArchiveCapture:
         try:
             async with self.factory.begin() as db:
                 await db.execute(text("SET LOCAL lock_timeout = '5s'"))
-                await _bounded(db)
+                await _bounded(db, self.fence.snapshot_id, 'analyze')
                 await db.execute(text('ANALYZE archive_item_work'))
         except Exception as exc:
             logger.info('[ARCHIVE] ANALYZE archive_item_work skipped: %s', first_db_sqlstate(exc) or type(exc).__name__)
@@ -969,7 +978,7 @@ class ArchiveCapture:
         after = ''
         while True:
             async with self.factory.begin() as db:
-                await _bounded(db)
+                await _bounded(db, self.fence.snapshot_id, 'classify')
                 await self.lock(db)
                 # Page only unclassified identities. Re-read every non-excluded facet in
                 # that page for conflicting observations, including already processed ones.
@@ -1011,7 +1020,7 @@ class ArchiveCapture:
         while batch := await self.manifest_batch(after=after):
             after = batch[-1]['external_id']
             async with self.factory.begin() as db:
-                await _bounded(db)
+                await _bounded(db, self.fence.snapshot_id, 'classify')
                 await self.lock(db)
                 await self._carry(db, prior_id, [r['external_id'] for r in batch], copy_collection)
             self.on_progress(advance=len(batch))
@@ -1031,7 +1040,7 @@ class ArchiveCapture:
         self.on_progress('archive reuse')
         from shared.snapshot_reuse import point_at
         async with self.factory.begin() as db:
-            await _bounded(db)
+            await _bounded(db, self.fence.snapshot_id, 'point_at_prior')
             await self.lock(db)
             prior = await db.get(Snapshot, prior_id, with_for_update={'read': True})
             if (not prior or prior.resource_id != self.fence.resource_id
@@ -1109,7 +1118,7 @@ class ArchiveCapture:
         self.on_progress('archive overlay')
         try:
             async with self.factory.begin() as db:
-                await _bounded(db)
+                await _bounded(db, self.fence.snapshot_id, 'overlay')
                 snap = await self.lock(db)
                 if snap.overlay_base_id is not None:
                     return True     # built by an earlier attempt of this capture
@@ -1248,6 +1257,7 @@ class ArchiveCapture:
 
     async def missing_samples(self, prior, limit=60):
         async with self.factory() as db:
+            await trace_sql(db, self.fence.snapshot_id, 'missing_samples')
             return list((await db.scalars(text('''SELECT external_id FROM (SELECT p.external_id, p.folder_path, row_number() OVER (PARTITION BY p.folder_path ORDER BY p.external_id) AS ordinal FROM snapshot_items_effective(CAST(:prior AS uuid)) p
                 WHERE p.item_type='ARCHIVE_ITEM' AND NOT EXISTS (
                     SELECT 1 FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
@@ -1259,7 +1269,7 @@ class ArchiveCapture:
         """Pre-export callers need counts only. Publication always verifies the complete inventory."""
         if db is None:
             async with self.factory() as session:
-                await _bounded(session)
+                await _bounded(session, self.fence.snapshot_id, 'summary')
                 return await self.summary(session, census_only=census_only)
         folder = (await db.execute(text('''SELECT count(*) FILTER (WHERE phase='root' AND logical_attempts>0) AS locations_walked,
             count(*) FILTER (WHERE phase='root') AS locations_planned,
@@ -1340,6 +1350,27 @@ class ArchiveCapture:
         result['folder_failures_truncated'] = result['folders_failed'] > 20
         return result
 
+    async def log_folder_gaps(self, summary):
+        """One streaming read only on a failed census, before any failure cap or publication."""
+        if not summary.get('folders_failed'):
+            return
+        try:
+            import asyncio
+            async with asyncio.timeout(5), self.factory() as db:
+                await _bounded(db, self.fence.snapshot_id, 'folder_diagnostics')
+                gaps = await db.stream_scalars(select(Folder).where(
+                    Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation,
+                    text(_FAILED_SCOPE)).order_by(Folder.scope_key).execution_options(yield_per=128))
+                async for row in gaps:
+                    folder_gap(row, "post_repair")
+            for missing in summary.get("folder_failures", ()):
+                if missing.get("phase") == "membership":
+                    logger.warning("[ARCHIVE] archive_membership_gap snapshot_id=%s generation=%s missing=%s",
+                                   self.fence.snapshot_id, self.generation, missing.get("count"))
+        except Exception as exc:
+            logger.warning("[ARCHIVE] archive_folder_diagnostics_incomplete snapshot_id=%s expected=%d error=%s",
+                           self.fence.snapshot_id, summary['folders_failed'], type(exc).__name__)
+
     async def failure_breakdown(self, db, summary):
         """Top item and folder gaps of a run with failures, with counts, for its reason and the UI."""
         rows = (await db.execute(text('''SELECT COALESCE(i.gap_kind,'no_receipt') AS kind, i.display_path AS path,
@@ -1373,6 +1404,7 @@ class ArchiveCapture:
                 evidence->'count_reconciliation'->'final_count' AS final_declared,
                 evidence->'count_reconciliation'->'metadata_status' AS metadata_status,
                 evidence->'count_reconciliation'->'metadata_phase' AS metadata_phase,
+                evidence->'folder_shape' AS folder_shape,
                 evidence->'error'->'status' AS http_status,
                 evidence->'delta_repair'->'attempts' AS delta_attempts,
                 evidence->'delta_repair'->'outcome' AS delta_outcome,
@@ -1481,6 +1513,7 @@ class ArchiveCapture:
 
     async def has_copies(self):
         async with self.factory() as db:
+            await trace_sql(db, self.fence.snapshot_id, 'has_copies')
             return bool(await db.scalar(select(func.count()).select_from(Item).where(Item.snapshot_id == self.fence.snapshot_id,
                 Item.capture_generation == self.generation, Item.copy_task_id.is_not(None))))
 
