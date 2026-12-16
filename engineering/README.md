@@ -2,6 +2,7 @@
 
 | Question | Evidence |
 | --- | --- |
+| How are repeated archive count gaps checked and reported? | [Folder recovery and Activity evidence](archive-folder-reconciliation.md) |
 | How can a finished backup still be running after repeated timeouts? | [Parent retries, copy ownership and independent recovery](backup-settlement-1216.md) |
 | What changed for the December 15 archive and Teams incidents? | [Sections 2–8, measurements and recovery checks](backup-recovery-1216.md) |
 | Who owns a backup and when may another worker resume it? | [Architecture, sequence, and state transitions](backup-completion.md) |
