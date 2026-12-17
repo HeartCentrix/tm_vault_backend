@@ -2,7 +2,7 @@
 
 TMVAULT_REPEAT_SCALE=1 builds the largest customer member's shape: 6,445 chats, 670,280 prior rows,
 ~150 chats refusing the direct check and 17 chats incomplete in the prior. The default is small enough
-for every run.
+for every run; the large shape needs `--timeout=0` (building it takes minutes).
 """
 from __future__ import annotations
 
@@ -294,8 +294,8 @@ async def test_slow_copy_falls_back_to_per_chat_and_a_retry_continues(store, ada
     from types import SimpleNamespace
     import shared.chat_catalogue as catalogue
     import shared.provider_work as provider_work
-    monkeypatch.setenv("CHAT_LINK_CHUNK_ROWS", str(MESSAGES * max(CHATS // 4, 1)))
-    monkeypatch.setenv("CHAT_PUBLICATION_STATEMENT_TIMEOUT_S", "0.2")
+    monkeypatch.setenv("CHAT_LINK_CHUNK_ROWS", str(MESSAGES * 100))
+    monkeypatch.setenv("CHAT_PUBLICATION_STATEMENT_TIMEOUT_S", "1")
     prior = await _prior(store, adapters, overlay=False, age_days=8)
     target = await store.new_scope()
     monkeypatch.setattr(provider_work, "current_claim", lambda: SimpleNamespace(snapshot_id=target.snapshot_id))
@@ -304,7 +304,7 @@ async def test_slow_copy_falls_back_to_per_chat_and_a_retry_continues(store, ada
     async def second_chunk_slow(session, **kwargs):
         calls.append(kwargs.get("only"))
         if calls.count("copy") == 2:
-            await session.execute(text("SELECT pg_sleep(1)"))
+            await session.execute(text("SELECT pg_sleep(2)"))
         return await real(session, **kwargs)
     monkeypatch.setattr(catalogue, "publish_unchanged_inventories", second_chunk_slow)
     caplog.set_level(logging.INFO, logger="shared.chat_capture")
@@ -316,6 +316,7 @@ async def test_slow_copy_falls_back_to_per_chat_and_a_retry_continues(store, ada
     assert set(chats) == first and attempts == len(first)   # the slow chunk wrote nothing
 
     monkeypatch.setattr(catalogue, "publish_unchanged_inventories", real)
+    monkeypatch.delenv("CHAT_PUBLICATION_STATEMENT_TIMEOUT_S")
     rest = await _link(store, adapters, prior, target)
     assert rest == _expected() - first
     rows, chats, attempts = await _view(store, target.snapshot_id)
