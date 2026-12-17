@@ -1082,9 +1082,13 @@ _CHAT_ROW_TYPES = ["TEAMS_CHAT_MESSAGE", "CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT
 # (every retained copy of the version: grows with history).
 _SOURCE_ROW = ("JOIN LATERAL (SELECT si.* FROM snapshot_items_effective(CAST(:source AS uuid)) si "
                "WHERE si.external_id = ii.logical_key OFFSET 0) si ON si.chat_version_id = ii.version_id ")
-# The linked chats (``c``: inventory, this snapshot's folder) and their inventory entries (``ii``).
+# The linked chats (``c``: inventory, this snapshot's folder) and their inventory entries (``ii``). The
+# OFFSET 0 fence keeps ``ii`` a primary-key range read per linked chat. As a plain join, stale statistics let
+# the planner read every inventory ever published and probe the source once per entry before joining the
+# chats (customer stall 2026-12-16; 670k entries x 6,278 chats: 377 s for one statement in a test schema).
 _LINKED = ("FROM unnest(CAST(:inventories AS uuid[]), CAST(:folders AS text[])) AS c(inventory_id, folder) "
-           "JOIN chat_inventory_items ii ON ii.inventory_id = c.inventory_id ")
+           "CROSS JOIN LATERAL (SELECT ii.logical_key, ii.version_id FROM chat_inventory_items ii "
+           "WHERE ii.inventory_id = c.inventory_id OFFSET 0) ii ")
 _COPY_LINKED = ("""INSERT INTO snapshot_items (id, snapshot_id, tenant_id, external_id, parent_external_id, item_type,
         name, folder_path, content_hash, content_checksum, content_size, blob_path, encryption_key_id, backup_version,
         metadata, is_deleted, backend_id, chat_version_id, created_at)
@@ -1209,7 +1213,9 @@ async def _overlay_unchanged(session, params, expected) -> bool:
         "SELECT :snapshot, b.item_type, b.external_id FROM (SELECT ba.chat_id, ba.inventory_id "
         "  FROM snapshot_chat_inventories ba WHERE ba.snapshot_id = :base "
         "  EXCEPT SELECT * FROM unnest(CAST(:whole AS text[]), CAST(:whole_ids AS uuid[]))) ba "
-        "JOIN chat_inventory_items bi ON bi.inventory_id = ba.inventory_id "
+        # OFFSET 0, as in _LINKED: one primary-key range read per remaining base chat, never every inventory.
+        "CROSS JOIN LATERAL (SELECT bi.logical_key, bi.version_id FROM chat_inventory_items bi "
+        "  WHERE bi.inventory_id = ba.inventory_id OFFSET 0) bi "
         "JOIN LATERAL (SELECT b.item_type, b.external_id, b.chat_version_id, b.folder_path FROM snapshot_items b "
         "  WHERE b.snapshot_id = :base AND b.external_id = bi.logical_key OFFSET 0) b ON b.chat_version_id = bi.version_id "
         "LEFT JOIN unnest(CAST(:chats AS text[]), CAST(:inventories AS uuid[]), CAST(:folders AS text[])) "
