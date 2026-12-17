@@ -222,3 +222,102 @@ async def test_bulk_link_of_partial_prior_at_scale(store, adapters, overlay, age
     # Refused checks and chats incomplete in the prior are left for their own capture, never linked.
     assert linked == {f"chat-{c}" for c in range(1, CHATS + 1)
                       if not _denied(f"chat-{c}") and not _incomplete(f"chat-{c}")}
+
+
+async def _view(store, snapshot):
+    """What restore and browse see: effective rows (no row ids or write times), associations, and the
+    recovery totals, which must equal the effective rows' count and bytes."""
+    from shared.database import RECOVERY_INVENTORY_TOTALS
+    async with store.factory() as db:
+        rows = sorted(tuple(map(str, row)) for row in (await db.execute(text(
+            "SELECT item_type, external_id, chat_version_id, folder_path, content_size, is_deleted "
+            "FROM snapshot_items_effective(:s)"), {"s": snapshot})).all())
+        chats = dict((await db.execute(text("SELECT chat_id, inventory_id::text FROM snapshot_chat_inventories "
+                                            "WHERE snapshot_id = :s AND coverage_status = 'COMPLETE'"),
+                                       {"s": snapshot})).all())
+        totals = tuple((await db.execute(text(RECOVERY_INVENTORY_TOTALS), {"sid": str(snapshot)})).one())
+        attempts = await db.scalar(text("SELECT count(*) FROM chat_capture_attempts WHERE snapshot_id = :s"),
+                                   {"s": snapshot})
+    assert totals == (len(rows), sum(int(row[4]) for row in rows))
+    return rows, chats, attempts
+
+
+def _expected():
+    return {f"chat-{c}" for c in range(1, CHATS + 1) if not _denied(f"chat-{c}") and not _incomplete(f"chat-{c}")}
+
+
+@pytest.mark.parametrize("overlay,age_days", [(True, 1), (False, 8)], ids=["overlay-prior", "aged-prior"])
+async def test_chunked_bulk_link_equals_the_per_chat_path(store, adapters, monkeypatch, caplog, overlay, age_days):
+    """Same rows, chats, counts and bytes as linking each chat on its own (the path before the bulk link),
+    with the copy path in bounded transactions, each logged."""
+    import logging
+    limit = MESSAGES * max(CHATS // 8, 1)
+    monkeypatch.setenv("CHAT_LINK_CHUNK_ROWS", str(limit))
+    prior = await _prior(store, adapters, overlay=overlay, age_days=age_days)
+    bulk, single = await store.new_scope(), await store.new_scope()
+    caplog.set_level(logging.INFO, logger="shared.chat_capture")
+    started = time.monotonic()
+    linked = await _link(store, adapters, prior, bulk)
+    bulk_s = time.monotonic() - started
+    assert linked == _expected()
+    chunks = [r.getMessage() for r in caplog.records if r.getMessage().startswith("chat_link_chunk ")]
+    if not overlay:
+        assert len(chunks) >= 2
+        assert all(int(line.split(" rows=")[1].split()[0]) <= limit + MESSAGES + 1 for line in chunks)
+
+    async with store.factory() as db:
+        sources = (await db.execute(text(
+            "SELECT s.chat_id, s.inventory_id, a.evidence FROM snapshot_chat_inventories s "
+            "JOIN chat_capture_attempts a ON a.id = s.capture_attempt_id WHERE s.snapshot_id = :s"),
+            {"s": prior.snapshot_id})).all()
+    started = time.monotonic()
+    for chat, inventory, evidence in sources:
+        if chat in linked:
+            result = await adapters.capture._link_unchanged(scope=replace(single, chat_id=chat),
+                session_factory=store.factory, folder_path="chats/" + chat, inventory_id=inventory,
+                source_snapshot_id=prior.snapshot_id, source_evidence=evidence, history=[])
+            assert result is not None
+    single_s = time.monotonic() - started
+    print(f"\nPATHS chats={len(linked)} rows={len(linked) * MESSAGES} overlay={overlay} chunks={len(chunks)} "
+          f"bulk_s={bulk_s:.2f} per_chat_s={single_s:.2f}")
+    (bulk_rows, bulk_chats, bulk_attempts), (single_rows, single_chats, single_attempts) = (
+        await _view(store, bulk.snapshot_id), await _view(store, single.snapshot_id))
+    assert bulk_rows == single_rows and len(bulk_rows) >= len(linked) * MESSAGES
+    assert bulk_chats == single_chats and set(bulk_chats) == linked
+    assert bulk_attempts == single_attempts == len(linked)
+
+
+async def test_slow_copy_falls_back_to_per_chat_and_a_retry_continues(store, adapters, monkeypatch, caplog):
+    """A copy statement past CHAT_PUBLICATION_STATEMENT_TIMEOUT_S rolls back only its own chunk; linking stops
+    so the rest take their own small path, and a later turn links what is left without repeating any chat."""
+    import logging
+    from types import SimpleNamespace
+    import shared.chat_catalogue as catalogue
+    import shared.provider_work as provider_work
+    monkeypatch.setenv("CHAT_LINK_CHUNK_ROWS", str(MESSAGES * max(CHATS // 4, 1)))
+    monkeypatch.setenv("CHAT_PUBLICATION_STATEMENT_TIMEOUT_S", "0.2")
+    prior = await _prior(store, adapters, overlay=False, age_days=8)
+    target = await store.new_scope()
+    monkeypatch.setattr(provider_work, "current_claim", lambda: SimpleNamespace(snapshot_id=target.snapshot_id))
+    real, calls = catalogue.publish_unchanged_inventories, []
+
+    async def second_chunk_slow(session, **kwargs):
+        calls.append(kwargs.get("only"))
+        if calls.count("copy") == 2:
+            await session.execute(text("SELECT pg_sleep(1)"))
+        return await real(session, **kwargs)
+    monkeypatch.setattr(catalogue, "publish_unchanged_inventories", second_chunk_slow)
+    caplog.set_level(logging.INFO, logger="shared.chat_capture")
+    first = await _link(store, adapters, prior, target)
+    assert first and first < _expected()
+    assert any(r.getMessage().startswith("chat_link_fallback ") and "sqlstate=57014" in r.getMessage()
+               for r in caplog.records)
+    _, chats, attempts = await _view(store, target.snapshot_id)
+    assert set(chats) == first and attempts == len(first)   # the slow chunk wrote nothing
+
+    monkeypatch.setattr(catalogue, "publish_unchanged_inventories", real)
+    rest = await _link(store, adapters, prior, target)
+    assert rest == _expected() - first
+    rows, chats, attempts = await _view(store, target.snapshot_id)
+    assert set(chats) == _expected() and attempts == len(_expected())
+    assert len(rows) == len(_expected()) * MESSAGES

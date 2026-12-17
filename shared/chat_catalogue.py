@@ -60,8 +60,19 @@ class ChatPublicationBusy(ChatCatalogueWorkLeaseMoved):
     """The provider must yield its turn without settling this unpublished snapshot."""
 
 
+class ChatPublicationSlow(ChatPublicationBusy):
+    """A publication statement passed CHAT_PUBLICATION_STATEMENT_TIMEOUT_S (57014) and rolled back. Callers
+    with a smaller path take it; anywhere else it defers the turn like a busy lock."""
+
+
+def _publication_bound_ms() -> int:
+    return max(1, int(_env_float("CHAT_PUBLICATION_STATEMENT_TIMEOUT_S", 120.0) * 1000))
+
+
 async def run_chat_publication(session_factory, operation, phase):
-    """Bound lock waits in bulk publication, not the time allowed to copy a large history."""
+    """Bound lock waits (5 s) and each statement (CHAT_PUBLICATION_STATEMENT_TIMEOUT_S, default 120 s) of a
+    bulk publication. Callers keep each transaction to a bounded number of rows; the statement bound turns a
+    plan gone wrong into a counted retry or a fallback, never a silent hour (customer stall 2026-12-16)."""
     from shared import resource_progress
     from shared.db_retry import first_db_sqlstate, run_catalogue_transaction
     from shared.provider_work import current_claim
@@ -69,14 +80,18 @@ async def run_chat_publication(session_factory, operation, phase):
     claim = current_claim()
     if claim is None:
         return await run_catalogue_transaction(session_factory, operation)
+    bound = f"{_publication_bound_ms()}ms"
 
     async def publish(session):
         # Transaction-local, preserving a stricter operator setting. Never apply to Graph I/O.
         await session.execute(text("""
-            SELECT set_config('lock_timeout', '5s', true)
-             WHERE current_setting('lock_timeout')::interval NOT BETWEEN
-                   interval '1 millisecond' AND interval '5 seconds'
-        """))
+            SELECT CASE WHEN current_setting('lock_timeout')::interval NOT BETWEEN
+                             interval '1 millisecond' AND interval '5 seconds'
+                        THEN set_config('lock_timeout', '5s', true) END,
+                   CASE WHEN current_setting('statement_timeout')::interval NOT BETWEEN
+                             interval '1 millisecond' AND CAST(CAST(:bound AS text) AS interval)
+                        THEN set_config('statement_timeout', CAST(:bound AS text), true) END
+        """), {"bound": bound})
         return await operation(session)
 
     started = time.monotonic()
@@ -84,12 +99,17 @@ async def run_chat_publication(session_factory, operation, phase):
     try:
         return await run_catalogue_transaction(session_factory, publish)
     except SQLAlchemyError as exc:
-        if first_db_sqlstate(exc) != "55P03":
+        state = first_db_sqlstate(exc)
+        if state not in ("55P03", "57014"):
             raise
         # Transaction has rolled back. Never log bound values, URLs or the driver exception.
-        logger.warning("chat_db_busy snapshot=%s phase=%s sqlstate=55P03 elapsed_ms=%d",
-                       claim.snapshot_id, phase, (time.monotonic() - started) * 1000)
+        logger.warning("chat_db_busy snapshot=%s phase=%s sqlstate=%s elapsed_ms=%d",
+                       claim.snapshot_id, phase, state, (time.monotonic() - started) * 1000)
+        if state == "57014":
+            raise ChatPublicationSlow(f"{phase} statement exceeded {bound} (57014)") from exc
         raise ChatPublicationBusy(f"{phase} lock unavailable (55P03)") from exc
+    finally:
+        resource_progress.progress(step=phase)
 
 
 class ChatCatalogueIntegrityError(RuntimeError):
@@ -1274,13 +1294,15 @@ async def compact_chat_overlay(session, snapshot_id) -> int:
     return dropped
 
 
-async def publish_unchanged_inventories(session, *, scopes, links, folders, source_snapshot_id) -> set:
+async def publish_unchanged_inventories(session, *, scopes, links, folders, source_snapshot_id, only=None) -> set | None:
     """Publish many chats of one snapshot as their unchanged COMPLETE inventories in one transaction:
     attempts and associations as multi-row inserts, rows copied from their publication in
     ``source_snapshot_id`` with one statement. The per-user delta feed showed these chats unchanged;
     one by one, 1,107 linked chats took 6-12 min per user (Railway 2026-11-05). ``links``: chat id ->
     (inventory id, evidence, history). Returns the published chat ids; chats already attempted in
-    this snapshot or whose inventory no longer matches are left out for the per-chat path."""
+    this snapshot or whose inventory no longer matches are left out for the per-chat path.
+    ``only="overlay"``: build the overlay or write nothing and return None; ``only="copy"``: copy the rows
+    (the caller bounds ``links`` per transaction); default: the overlay, else the copy."""
     if not links:
         return set()
     first = scopes[next(iter(links))]
@@ -1327,14 +1349,20 @@ async def publish_unchanged_inventories(session, *, scopes, links, folders, sour
         expected += inventory.item_count
     if not chosen:
         return set()
+    nested = await session.begin_nested() if only == "overlay" else None
     for start in range(0, len(attempts), 500):  # ~22 binds a row; Postgres allows 32,767 per statement
         await session.execute(insert(ChatCaptureAttempt.__table__).values(attempts[start:start + 500]))
         await session.execute(insert(SnapshotChatInventory.__table__).values(associations[start:start + 500]))
     params = {"snapshot": first.snapshot_id, "source": str(source_snapshot_id), "chats": [cid for cid, _, _ in chosen],
               "inventories": [inventory_id for _, inventory_id, _ in chosen],
               "folders": [folder for _, _, folder in chosen]}
-    if chat_overlay_enabled() and await _overlay_unchanged(session, params, expected):
+    if only != "copy" and chat_overlay_enabled() and await _overlay_unchanged(session, params, expected):
+        if nested is not None:
+            await nested.commit()
         return {cid for cid, _, _ in chosen}
+    if nested is not None:
+        await nested.rollback()
+        return None
     copied = (await session.execute(text(_COPY_LINKED + _SOURCE_ROW), params)).rowcount
     if copied != expected:
         raise ChatCatalogueIntegrityError("unchanged chats' earlier rows differ from their inventories")

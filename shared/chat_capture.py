@@ -2132,23 +2132,78 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
         async def point(session):
             return await _point_at_source(session, scopes=scopes, links=links, folders=folders,
                                           source_snapshot_id=source_snapshot_id, external_chats=external_chats or set())
-        if await catalogue.run_chat_publication(session_factory, point, "chat_link_source"):
+        try:
+            pointed = await catalogue.run_chat_publication(session_factory, point, "chat_link_source")
+        except catalogue.ChatPublicationSlow:
+            pointed = False   # rolled back: link the chats instead
+        if pointed:
             logger.info("chat_unchanged_backup_reused snapshot=%s source=%s chats=%s",
                         next(iter(scopes.values())).snapshot_id, source_snapshot_id, len(scopes))
             return set(scopes)
-
-    async def publish(session):
-        return await catalogue.publish_unchanged_inventories(session, scopes=scopes, links=links, folders=folders,
-                                                             source_snapshot_id=source_snapshot_id)
-    try:
-        linked = await catalogue.run_chat_publication(session_factory, publish, "chat_link_inventories") if links else set()
-    except catalogue.ChatCatalogueWorkLeaseMoved:
-        raise
-    except (catalogue.ChatCatalogueIntegrityError, catalogue.ChatCatalogueConflict) as exc:
-        logger.warning("chat_delta_bulk_link_rejected chats=%s reason=%s", len(links), exc)
-        linked = set()
+    linked = await _publish_links(scopes=scopes, links=links, folders=folders, session_factory=session_factory,
+        source_snapshot_id=source_snapshot_id, rows={attempt.chat_id: inventory.item_count
+                                                     for attempt, inventory, *_ in eligible})
     logger.info("chat_delta_bulk_linked chats=%s eligible=%s checked_changed=%s candidates=%s",
                 len(linked), len(links), len(eligible) - len(links), len(scopes))
+    return linked
+
+
+def _link_chunks(links, rows):
+    """``links`` in transactions of at most CHAT_LINK_CHUNK_ROWS copied rows (one larger chat alone) and 500 chats."""
+    limit = max(1, int(float(os.getenv("CHAT_LINK_CHUNK_ROWS", "50000"))))
+    chunk, size = {}, 0
+    for cid, link in links.items():
+        if chunk and (size + rows.get(cid, 0) > limit or len(chunk) >= 500):
+            yield chunk
+            chunk, size = {}, 0
+        chunk[cid], size = link, size + rows.get(cid, 0)
+    if chunk:
+        yield chunk
+
+
+async def _publish_links(*, scopes, links, folders, session_factory, source_snapshot_id, rows) -> set:
+    """Publish ``links`` (chat id -> inventory, evidence, history): first as one overlay of the source's base
+    (no rows copied, O(chats) writes), else copied in transactions of bounded rows, each committed and logged
+    (run_chat_publication reports progress after each). A retry continues: publish_unchanged_inventories skips
+    chats this snapshot already holds. A statement past its bound (ChatPublicationSlow) stops linking; the chats
+    left take the per-chat path, one small transaction each, so they complete instead of retrying the bulk
+    statement. A busy lock (ChatPublicationBusy) defers the turn; committed chunks stay published."""
+    if not links:
+        return set()
+    snapshot_id = next(iter(scopes.values())).snapshot_id
+    linked, pending, started = set(), dict(links), time.monotonic()
+
+    def publish(chunk, only):
+        async def run(session):
+            return await catalogue.publish_unchanged_inventories(session, scopes=scopes, links=chunk, folders=folders,
+                                                                 source_snapshot_id=source_snapshot_id, only=only)
+        return run
+    try:
+        if catalogue.chat_overlay_enabled():
+            try:
+                built = await catalogue.run_chat_publication(session_factory, publish(pending, "overlay"),
+                                                             "chat_link_overlay")
+            except catalogue.ChatPublicationSlow:
+                built = None   # rolled back: copy in bounded transactions
+            logger.info("chat_link_overlay snapshot=%s chats=%s built=%s elapsed_ms=%d", snapshot_id, len(pending),
+                        built is not None, (time.monotonic() - started) * 1000)
+            if built is not None:
+                return built
+        for number, chunk in enumerate(_link_chunks(pending, rows), 1):
+            began = time.monotonic()
+            try:
+                linked |= await catalogue.run_chat_publication(session_factory, publish(chunk, "copy"), "chat_link_copy")
+            except catalogue.ChatPublicationSlow:
+                logger.warning("chat_link_fallback snapshot=%s phase=copy sqlstate=57014 linked=%s left=%s",
+                               snapshot_id, len(linked), len(set(links) - linked))
+                return linked
+            logger.info("chat_link_chunk snapshot=%s chunk=%s chats=%s rows=%s linked=%s of=%s elapsed_ms=%d",
+                        snapshot_id, number, len(chunk), sum(rows.get(cid, 0) for cid in chunk), len(linked),
+                        len(links), (time.monotonic() - began) * 1000)
+    except catalogue.ChatCatalogueWorkLeaseMoved:
+        raise   # busy or ownership moved: the turn defers; committed chunks stay published
+    except (catalogue.ChatCatalogueIntegrityError, catalogue.ChatCatalogueConflict) as exc:
+        logger.warning("chat_delta_bulk_link_rejected chats=%s reason=%s", len(links) - len(linked), exc)
     return linked
 
 

@@ -209,3 +209,23 @@ async def test_stricter_db_lock_limit_survives_publication_and_suspension(store)
             nested = async_sessionmaker(await db.connection(), join_transaction_mode='create_savepoint')
             with work.work_scope(owner):
                 assert await run_chat_publication(nested, check, 'chat_link_source') == '80ms'
+
+
+async def test_publication_statement_bound_respects_a_stricter_operator_limit(store, monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from shared.chat_catalogue import run_chat_publication
+
+    monkeypatch.setenv('CHAT_PUBLICATION_STATEMENT_TIMEOUT_S', '90')
+    await enqueue(store)
+    owner = await take_claim(store)
+
+    async def check(session):
+        return await session.scalar(text('SHOW statement_timeout'))
+
+    for operator, expected in (('0', '90s'), ('10min', '90s'), ('80ms', '80ms')):
+        async with store.factory() as db:
+            async with db.begin():
+                await db.execute(text(f"SET LOCAL statement_timeout = '{operator}'"))
+                nested = async_sessionmaker(await db.connection(), join_transaction_mode='create_savepoint')
+                with work.work_scope(owner):
+                    assert await run_chat_publication(nested, check, 'chat_link_copy') == expected
