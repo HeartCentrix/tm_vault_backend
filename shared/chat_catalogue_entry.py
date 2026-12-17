@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 
 from shared.chat_catalogue import (_ACTIVE, RESUMABLE, incomplete_summary, ChatCatalogueConflict, ChatCatalogueIntegrityError,
     ChatCatalogueWorkLeaseMoved, _overlay_unchanged, chat_overlay_diff_rule, chat_overlay_enabled,
-    compact_chat_overlay, drop_unresumed_captures, resume_enabled)
+    compact_chat_overlay, drop_unresumed_captures, resume_enabled, run_chat_publication, ChatPublicationSlow)
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
@@ -536,12 +536,13 @@ def _chat_members(chat):
     return {str(m.get("userId") or "").lower() for m in chat.get("members") or [] if isinstance(m, dict)}
 
 
-def _capture_owner(chat, principal, peers):
+def _capture_owner(chat, principal, peers, *, skip_owner=None):
     """The member whose backup captures a shared chat in this run; the others copy their visible
     part of it. It is the one who sees the most history (earliest visibleHistoryStartDateTime,
     full history first) among this member and the chat's members backed up in this run
     (``peers``, lower-case). Graph lists every member's start, and ties go to a fixed hash,
-    so every member's worker picks the same capturer whatever order the workers run in."""
+    so every member's worker picks the same capturer whatever order the workers run in.
+    Excluding the owner selects one alternate among current members, or none."""
     # Only current members: a donor must be a member to be copied from, and someone who left still
     # lists the chat but is invisible to the members' workers.
     me = (principal or "").lower()
@@ -552,10 +553,10 @@ def _capture_owner(chat, principal, peers):
         if not isinstance(record, dict):
             continue
         key = str(record.get("userId") or "").lower()
-        if (key == me or key in peers) and key not in candidates:
+        if key != skip_owner and (key == me or key in peers) and key not in candidates:
             candidates[key] = record
     if not candidates:
-        return me
+        return me if skip_owner is None else None
     if len(candidates) == 1:
         return next(iter(candidates))
 
@@ -889,13 +890,22 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     latest = await session.scalar(select(ChatCaptureAttempt.state).where(
                         ChatCaptureAttempt.snapshot_id == theirs.id, ChatCaptureAttempt.chat_id == cid)
                         .order_by(ChatCaptureAttempt.created_at.desc()).limit(1))
-                    if latest is None and final and await session.scalar(select(ProviderWork.id).where(
-                            ProviderWork.snapshot_id == theirs.id,
-                            ProviderWork.last_reason == "shared_chat_wait").limit(1)) is not None:
-                        # The owner already went through its whole chat list and is waiting itself: a chat
-                        # it never tried is not in its own list (fresh-1 2026-12-05: two members each owned
-                        # a chat the other's list lacked, and waited on each other for good).
-                        return False
+                    if latest is None and final:
+                        waited = set((await session.scalars(select(ProviderWork.snapshot_id).where(
+                            ProviderWork.snapshot_id.in_((theirs.id, snapshot_id)),
+                            ProviderWork.last_reason == "shared_chat_wait").distinct())).all())
+                        if theirs.id in waited:
+                            # A parked owner may lack this chat entirely. Avoid a mutual wait.
+                            return False
+                        # A large incremental can spend many minutes checking unrelated chats before
+                        # starting this one. After one hand-back, let one alternate read its own view
+                        # through normal capture. An active attempt or published inventory wins above.
+                        if (snapshot_id in waited and not full_backup and partition_id is None and allowed is None
+                                and _capture_owner(chats[cid], principal, peers, skip_owner=owner) == me):
+                            logging.getLogger(__name__).info(
+                                "chat_shared_alternate snapshot=%s owner_snapshot=%s chat_hash=%s",
+                                snapshot_id, theirs.id, hashlib.sha256(cid.encode()).hexdigest())
+                            return False
                     return latest != "FAILED"
             async def capture(cid, final=True):
                 await cancel_check()
@@ -1084,7 +1094,10 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     if prior is not None:
                         await _overlay_unchanged(session, {"snapshot": snapshot_id, "chats": [], "inventories": [],
                             "folders": [], "source": await items_snapshot_id(session, prior)}, 0)
-                await run_catalogue_transaction(session_factory, overlay_nothing_linked)
+                try:
+                    await run_chat_publication(session_factory, overlay_nothing_linked, "chat_link_overlay")
+                except ChatPublicationSlow:
+                    pass   # rolled back: every chat below writes its own rows, as without an overlay
             lap("link")
             settled, left = set(), published & set(keys)
             if left:

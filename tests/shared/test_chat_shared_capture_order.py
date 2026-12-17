@@ -36,6 +36,19 @@ def test_members_with_the_same_history_agree_on_one_capturer():
     assert _capture_owner(chat, "X", {"w"}) == _capture_owner(chat, "W", {"x"})
 
 
+def test_one_current_member_can_cover_for_an_owner_that_has_not_started():
+    from shared.chat_catalogue_entry import _capture_owner
+
+    chat = group(("X", None), ("Y", "2026-03-01T00:00:00Z"), ("Z", "2026-06-01T00:00:00Z"),
+                 ("outside", None))
+    run = {"x", "y", "z", "departed"}
+    assert {_capture_owner(chat, me, run - {me}, skip_owner="x") for me in run} == {"y"}
+    assert _capture_owner(group(("X", None)), "departed", {"x"}, skip_owner="x") is None
+    tied = group(("X", None), ("Y", None), ("Z", None))
+    assert _capture_owner(tied, "Y", {"x", "z"}, skip_owner="x") == _capture_owner(
+        tied, "Z", {"x", "y"}, skip_owner="x")
+
+
 def test_a_member_captures_the_shared_chats_others_wait_for_first():
     chats = [f"19:chat-{n}@thread.v2" for n in range(20)]
     owned = {chats[7], chats[13]}
@@ -79,4 +92,6 @@ def test_owner_selection_reads_only_actual_members():
     chat["members"] = Members(chat["members"])
     assert _capture_owner(chat, "me", peers) == "5"
     assert chat["members"].scans == 1
+    assert _capture_owner(chat, "me", peers, skip_owner="5") == "me"
+    assert chat["members"].scans == 2
     assert _capture_owner(group(("outside", None)), "Me", peers) == "me"

@@ -500,46 +500,60 @@ SNAPSHOT_REUSE_VALIDATE_FUNCTION = """CREATE OR REPLACE FUNCTION validate_snapsh
 # removes every row of a chat it does not inherit, children included: shared.chat_catalogue._overlay_unchanged).
 # A full snapshot's second branch is empty. LANGUAGE
 # sql + STABLE + single SELECT so the planner inlines it and pushes the caller's predicates down.
-SNAPSHOT_ITEMS_EFFECTIVE_FUNCTION = """CREATE OR REPLACE FUNCTION snapshot_items_effective(p_snapshot_id uuid)
-        RETURNS SETOF snapshot_items LANGUAGE sql STABLE AS $$
+_EFFECTIVE_ITEMS = """\
         SELECT o.* FROM snapshot_items o
          WHERE o.snapshot_id = (SELECT COALESCE(s.reuse_chain_root_id, s.id) FROM snapshots s
-                                 WHERE s.id = p_snapshot_id)
+                                 WHERE s.id = {snapshot})
         UNION ALL
         SELECT b.* FROM snapshot_items b
          WHERE b.snapshot_id = (SELECT t.overlay_base_id FROM snapshots s
                                   JOIN snapshots t ON t.id = COALESCE(s.reuse_chain_root_id, s.id)
-                                 WHERE s.id = p_snapshot_id)
+                                 WHERE s.id = {snapshot})
            AND b.item_type IN ('EMAIL', 'EMAIL_ATTACHMENT', 'ARCHIVE_ITEM', 'ARCHIVE_ATTACHMENT',
                                'TEAMS_CHAT_MESSAGE', 'CHAT_ATTACHMENT', 'CHAT_HOSTED_CONTENT',
                                'SHAREPOINT_LIST', 'SHAREPOINT_FILE', 'SHAREPOINT_FOLDER', 'SHAREPOINT_LIST_ITEM')
            AND NOT EXISTS (SELECT 1 FROM snapshot_items o
                             WHERE o.snapshot_id = (SELECT COALESCE(s.reuse_chain_root_id, s.id) FROM snapshots s
-                                                    WHERE s.id = p_snapshot_id)
-                              AND o.item_type = b.item_type AND o.external_id = b.external_id)
+                                                    WHERE s.id = {snapshot})
+                              AND o.item_type = b.item_type AND o.external_id = b.external_id{fence})
            AND NOT EXISTS (SELECT 1 FROM snapshot_overlay_removals r
                             WHERE r.snapshot_id = (SELECT COALESCE(s.reuse_chain_root_id, s.id) FROM snapshots s
-                                                    WHERE s.id = p_snapshot_id)
-                              AND r.item_type = b.item_type AND r.external_id = b.external_id)
+                                                    WHERE s.id = {snapshot})
+                              AND r.item_type = b.item_type AND r.external_id = b.external_id{fence})
            AND (b.item_type NOT IN ('EMAIL_ATTACHMENT', 'ARCHIVE_ATTACHMENT')
                 OR EXISTS (SELECT 1 FROM snapshot_items o
                             WHERE o.snapshot_id = (SELECT COALESCE(s.reuse_chain_root_id, s.id) FROM snapshots s
-                                                    WHERE s.id = p_snapshot_id)
+                                                    WHERE s.id = {snapshot})
                               AND o.item_type = CASE b.item_type WHEN 'ARCHIVE_ATTACHMENT' THEN 'ARCHIVE_ITEM' ELSE 'EMAIL' END
                               AND o.external_id = COALESCE(b.parent_external_id, split_part(b.external_id, '::', 1)))
                 OR (EXISTS (SELECT 1 FROM snapshot_items p
                              WHERE p.snapshot_id = (SELECT t.overlay_base_id FROM snapshots s
                                                       JOIN snapshots t ON t.id = COALESCE(s.reuse_chain_root_id, s.id)
-                                                     WHERE s.id = p_snapshot_id)
+                                                     WHERE s.id = {snapshot})
                                AND p.item_type = CASE b.item_type WHEN 'ARCHIVE_ATTACHMENT' THEN 'ARCHIVE_ITEM' ELSE 'EMAIL' END
                                AND p.external_id = COALESCE(b.parent_external_id, split_part(b.external_id, '::', 1)))
                     AND NOT EXISTS (SELECT 1 FROM snapshot_overlay_removals r
                                      WHERE r.snapshot_id = (SELECT COALESCE(s.reuse_chain_root_id, s.id)
-                                                              FROM snapshots s WHERE s.id = p_snapshot_id)
+                                                              FROM snapshots s WHERE s.id = {snapshot})
                                        AND r.item_type = CASE b.item_type WHEN 'ARCHIVE_ATTACHMENT' THEN 'ARCHIVE_ITEM' ELSE 'EMAIL' END
                                        AND r.external_id = COALESCE(b.parent_external_id,
                                                                     split_part(b.external_id, '::', 1)))))
-        $$;"""
+"""
+
+SNAPSHOT_ITEMS_EFFECTIVE_FUNCTION = """CREATE OR REPLACE FUNCTION snapshot_items_effective(p_snapshot_id uuid)
+        RETURNS SETOF snapshot_items LANGUAGE sql STABLE AS $$
+""" + _EFFECTIVE_ITEMS.format(snapshot="p_snapshot_id", fence="") + """        $$;"""
+
+# Exhaustion can run while the overlay is too new for statistics. An unfenced
+# anti-join rescanned every removal for every inherited row (55 s for 146k
+# rows). Keep both full-key probes correlated for this one terminal count.
+# Use the same visibility rules as the installed function without changing its DDL.
+RECOVERY_INVENTORY_TOTALS = (
+    "SELECT count(*), COALESCE(sum(content_size), 0) FROM ("
+    + _EFFECTIVE_ITEMS.format(snapshot="CAST(:sid AS uuid)", fence=" OFFSET 0")
+    + ") AS effective"
+)
+
 
 SNAPSHOT_OVERLAY_VALIDATE_FUNCTION = """CREATE OR REPLACE FUNCTION validate_snapshot_overlay_base()
         RETURNS TRIGGER AS $$

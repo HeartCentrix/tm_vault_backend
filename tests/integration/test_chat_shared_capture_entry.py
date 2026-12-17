@@ -219,12 +219,16 @@ async def test_waiting_member_finishes_ready_chats_before_handing_back(store, mo
                for entry in (await attempt(beta[1], blocked)).evidence_history)
 
 
-@pytest.mark.parametrize("owner_parked", [True, False])
-async def test_member_captures_a_chat_its_parked_owner_never_tried(store, monkeypatch, owner_parked):
-    """fresh-1 2026-12-05: a chat's owner (picked from the members list) did not have the chat in its
-    own chat list, so it never tried it; it was itself waiting on the other member for another such
-    chat, and both waited on each other for good. An owner already parked in shared_chat_wait has
-    been through its whole list: a chat it never tried is captured by the waiting member."""
+@pytest.mark.parametrize("owner_parked,member_waited,full,expected_read", [
+    (True, False, False, True),    # owner already waiting on another member
+    (False, False, False, False),  # give the owner its first chance
+    (False, True, False, True),    # owner still checking other chats on our next turn
+    (False, True, True, False),    # full backups keep the original ownership rule
+])
+async def test_member_waiting_for_unstarted_shared_chat(store, monkeypatch, owner_parked, member_waited,
+                                                       full, expected_read):
+    """A parked owner can be waiting on us. A busy owner can still be probing thousands of
+    other chats while a small incremental keeps re-listing its whole user for one chat."""
     from shared import provider_runtime
     members = [{"userId": ALPHA}, {"userId": BETA}]
     hidden = next(cid for cid in (f"chat-hidden-{i}" for i in range(64)) if chat_catalogue_entry._capture_owner(
@@ -280,6 +284,7 @@ async def test_member_captures_a_chat_its_parked_owner_never_tried(store, monkey
                 await session.flush()
             snaps[principal] = (resource, uuid4())
             session.add(models.Snapshot(id=snaps[principal][1], resource_id=resource, job_id=job,
+                type=models.SnapshotType.FULL if full else models.SnapshotType.INCREMENTAL,
                 backend_id=store.backend, status=models.SnapshotStatus.IN_PROGRESS,
                 extra_data={"chat_inventory_format": 1}))
         await session.flush()
@@ -290,10 +295,16 @@ async def test_member_captures_a_chat_its_parked_owner_never_tried(store, monkey
             resource_id=snaps[BETA][0], job_id=job, snapshot_id=snaps[BETA][1], weight=1, tenant_queue_key=queue,
             policy_queue_key=queue, resource_queue_key=queue, parent_lease_token=0, snapshot_lease_token=0,
             job_lease_token=0, state="WAITING", last_reason="shared_chat_wait" if owner_parked else "app_pace_wait"))
+        if member_waited:
+            session.add(models.ProviderWork(leaf_key=f"snapshot:{snaps[ALPHA][1]}", tenant_id=store.tenant,
+                resource_id=snaps[ALPHA][0], job_id=job, snapshot_id=snaps[ALPHA][1], weight=1, tenant_queue_key=queue,
+                policy_queue_key=queue, resource_queue_key=queue, parent_lease_token=0, snapshot_lease_token=0,
+                job_lease_token=0, state="RESUMING", generation=3, last_reason="shared_chat_wait"))
 
     run = chat_catalogue_entry.run_chat_catalogue_resource(resource_id=snaps[ALPHA][0], snapshot_id=snaps[ALPHA][1],
-        writer_enabled=True, graph_client=object(), session_factory=store.factory, storage=Storage(), concurrency=1)
-    if owner_parked:
+        writer_enabled=True, graph_client=object(), session_factory=store.factory, storage=Storage(), concurrency=1,
+        full_backup=full)
+    if expected_read:
         result = await asyncio.wait_for(run, timeout=30)
         assert result["outcome"] == "complete", result.get("failure_reason")
         assert set(reads) == {hidden}
