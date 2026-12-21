@@ -258,3 +258,65 @@ async def test_legacy_skip_receipt_requires_missing_children(legacy_mail):
     item.extra_data = {"attachments_skipped": "source_gone_404"}
     result = await worker._restore_email_to_mailbox(_AttGraph(), _resource("MAILBOX"), item, session=None)
     assert result == _rw.MailAttachmentResult(0, True)
+
+@pytest.mark.parametrize("handler", ["restore_cross_user", "restore_cross_resource"])
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_room_booking_targets_calendar_without_inviting_or_duplicating(handler, resumed, monkeypatch):
+    target = _resource("ROOM_MAILBOX", external_id="room-id")
+    worker = _caller_worker(target)
+    monkeypatch.setattr(_rw, "job_resumed", lambda: resumed)
+    posted, replayed, mail = [], [], []
+
+    def event(key, **raw):
+        return SimpleNamespace(id=uuid.uuid4(), item_type="CALENDAR_EVENT", name=key, external_id=key,
+                               extra_data={"raw": {"subject": "Booking", **raw}})
+
+    master = event("series", type="seriesMaster", attendees=[{"emailAddress": {"address": "guest@example.invalid"}}])
+    child = event("instance", type="occurrence", seriesMasterId="series")
+
+    class Graph:
+        async def create_calendar_event(self, user, payload, transaction_id):
+            posted.append((user, payload))
+            return {"id": "booking-id"}
+
+        async def list_restore_key_ids(self, path):
+            assert path == "/users/room-id/events"
+            return {_rw.restore_key(master.id): "booking-id"}
+
+    async def client(tenant):
+        return Graph()
+
+    async def replay(session, graph, user, item, destination, check_existing):
+        replayed.append((user, item.id, destination, check_existing))
+        return 1
+
+    async def email(*args, **kwargs):
+        mail.append(True)
+        return _rw.MailAttachmentResult(0, False)
+
+    worker.get_graph_client = client
+    worker._replay_event_attachments = replay
+    worker._restore_email_to_mailbox = email
+    spec = {"targetUserId": str(target.id), "targetResourceId": str(target.id)}
+    result = await getattr(worker, handler)(_caller_session(target), [child, master], {}, spec)
+    assert not mail
+    assert replayed == [("room-id", master.id, "booking-id", resumed)]
+    assert (result["restored_count"], result["failed_count"]) == (1, 1)
+    if resumed:
+        assert not posted
+    else:
+        (user, payload), = posted
+        assert user == "room-id"
+        assert not payload.get("attendees")
+        assert "guest@example.invalid" in payload["body"]["content"]
+
+
+@pytest.mark.parametrize("handler", ["restore_cross_user", "restore_cross_resource"])
+async def test_room_booking_without_payload_is_failed(handler):
+    target = _resource("ROOM_MAILBOX")
+    worker = _caller_worker(target)
+    items = [SimpleNamespace(id=uuid.uuid4(), item_type="CALENDAR_EVENT", external_id="ev", name="booking",
+                             extra_data={"raw": value}) for value in (None, "invalid")]
+    spec = {"targetUserId": str(target.id), "targetResourceId": str(target.id)}
+    result = await getattr(worker, handler)(_caller_session(target), items, {}, spec)
+    assert (result["restored_count"], result["failed_count"]) == (0, 2)

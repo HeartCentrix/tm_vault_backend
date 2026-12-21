@@ -1244,6 +1244,13 @@ class MailAttachmentResult(NamedTuple):
     skipped_at_backup: bool
 
 
+def _calendar_failure_actions(incomplete_series: int) -> List[str]:
+    if not incomplete_series:
+        return []
+    return [f"Cancellation replay was incomplete for {incomplete_series} restored calendar "
+            "series. Review the series for extra occurrences."]
+
+
 def _mail_attachment_failure_actions(n: int, skipped_messages: int = 0) -> List[str]:
     """Report known replay failures separately from unknown source file counts."""
     actions = []
@@ -2612,11 +2619,8 @@ class RestoreWorker:
                 restored_count += a_summary.get("created", 0)
                 failed_count += a_summary.get("failed", 0)
 
-            series_children = _series_children_restored_by_master(
-                resource_items, lambda it: self._get_item_metadata(it).get("raw"))
-            # Re-run after a worker restart: events its first run created carry their restore key.
-            events_done = await self._restored_event_keys(graph_client, resource) if job_resumed() and any(
-                it.item_type == "CALENDAR_EVENT" for it in resource_items) else {}
+            series_children, events_done = await self._calendar_restore_state(
+                graph_client, resource, resource_items)
             passes = ThrottlePasses(resource_items)
             async for item in passes:
                 try:
@@ -2650,17 +2654,8 @@ class RestoreWorker:
                     elif item.item_type == "CALENDAR_EVENT":
                         if item.id in series_children:
                             continue  # its series master recreates this occurrence
-                        existing = events_done.get(restore_key(item.id))
-                        if existing:
-                            cancellation_failed = 0
-                            attachment_failures = await self._replay_event_attachments(
-                                session, graph_client, _calendar_graph_user_id(resource),
-                                item, existing, check_existing=True,
-                            )
-                        else:
-                            cancellation_failed, attachment_failures = await self._restore_event_to_calendar(
-                                session, graph_client, resource, item,
-                            )
+                        cancellation_failed, attachment_failures = await self._restore_calendar_item(
+                            session, graph_client, resource, item, events_done)
                         failed_count += attachment_failures
                         if cancellation_failed:
                             failed_count += 1
@@ -2723,11 +2718,7 @@ class RestoreWorker:
             total_teams_skipped += teams_skipped
 
         manual_actions = _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips)
-        if incomplete_calendar_series:
-            manual_actions.append(
-                f"Cancellation replay was incomplete for {incomplete_calendar_series} restored calendar "
-                "series. Review the series for extra occurrences."
-            )
+        manual_actions.extend(_calendar_failure_actions(incomplete_calendar_series))
         if total_entra_skipped:
             manual_actions.append(f"{total_entra_skipped} selected Entra item(s) are download-only. Export them as JSON.")
         if total_entra_membership_gaps:
@@ -2940,10 +2931,25 @@ class RestoreWorker:
                         flush=True,
                     )
 
+        calendar_target = target_type in (
+            "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_CALENDAR", "ENTRA_USER")
+        incomplete_calendar_series = 0
+        if calendar_target:
+            series_children, events_done = await self._calendar_restore_state(
+                graph_client, target_resource, items)
         passes = ThrottlePasses(items)
         async for item in passes:
             try:
-                if item.item_type in ("EMAIL",):
+                if calendar_target and item.item_type == "CALENDAR_EVENT":
+                    if item.id in series_children:
+                        continue
+                    cancellations, missing = await self._restore_calendar_item(
+                        session, graph_client, target_resource, item, events_done)
+                    failed_count += missing + int(bool(cancellations))
+                    incomplete_calendar_series += int(bool(cancellations))
+                elif calendar_target and item.item_type == "EVENT_ATTACHMENT":
+                    continue  # Replayed by the parent event.
+                elif item.item_type == "EMAIL":
                     att_failed, skipped = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
                     mail_capture_gaps += int(skipped)
                     if att_failed or skipped:
@@ -2981,7 +2987,9 @@ class RestoreWorker:
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
-            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips),
+            "manual_actions": (_mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps)
+                               + _sp_list_skip_actions(sp_list_skips)
+                               + _calendar_failure_actions(incomplete_calendar_series)),
             "restore_type": "CROSS_USER",
             "target_resource_id": target_user_id,
         }
@@ -3015,11 +3023,26 @@ class RestoreWorker:
 
         graph_client = await self.get_graph_client(tenant)
 
+        calendar_target = target_resource.type.value in (
+            "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_CALENDAR", "ENTRA_USER")
+        incomplete_calendar_series = 0
+        if calendar_target:
+            series_children, events_done = await self._calendar_restore_state(
+                graph_client, target_resource, items)
         passes = ThrottlePasses(items)
         async for item in passes:
             try:
-                # Restore based on target resource type
-                if target_resource.type.value in ("MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"):
+                if calendar_target and item.item_type == "CALENDAR_EVENT":
+                    if item.id in series_children:
+                        continue
+                    cancellations, missing = await self._restore_calendar_item(
+                        session, graph_client, target_resource, item, events_done)
+                    failed_count += missing + int(bool(cancellations))
+                    incomplete_calendar_series += int(bool(cancellations))
+                elif calendar_target and item.item_type == "EVENT_ATTACHMENT":
+                    continue  # Replayed by the parent event.
+                elif item.item_type == "EMAIL" and target_resource.type.value in (
+                        "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"):
                     att_failed, skipped = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
                     mail_capture_gaps += int(skipped)
                     if att_failed or skipped:
@@ -3055,7 +3078,9 @@ class RestoreWorker:
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
-            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips),
+            "manual_actions": (_mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps)
+                               + _sp_list_skip_actions(sp_list_skips)
+                               + _calendar_failure_actions(incomplete_calendar_series)),
             "restore_type": "CROSS_RESOURCE",
         }
 
@@ -5365,6 +5390,26 @@ class RestoreWorker:
             flush=True,
         )
 
+    async def _calendar_restore_state(self, graph_client, resource, items):
+        events = [it for it in items if it.item_type == "CALENDAR_EVENT"]
+
+        def raw_event(item):
+            raw = self._get_item_metadata(item).get("raw")
+            return raw if isinstance(raw, dict) else {}
+
+        children = _series_children_restored_by_master(events, raw_event)
+        done = await self._restored_event_keys(graph_client, resource) if events and job_resumed() else {}
+        return children, done
+
+    async def _restore_calendar_item(self, session, graph_client, resource, item, events_done):
+        existing = events_done.get(restore_key(item.id))
+        if existing:
+            missing = await self._replay_event_attachments(
+                session, graph_client, _calendar_graph_user_id(resource),
+                item, existing, check_existing=True)
+            return 0, missing
+        return await self._restore_event_to_calendar(session, graph_client, resource, item)
+
     async def _restored_event_keys(self, graph_client, resource) -> dict:
         """A resumed event can still be missing files. Keep the destination ID."""
         return await graph_client.list_restore_key_ids(f"/users/{_calendar_graph_user_id(resource)}/events")
@@ -5382,9 +5427,8 @@ class RestoreWorker:
         """
         meta = self._get_item_metadata(event_item)
         raw_event = meta.get("raw") or {}
-        if not raw_event:
-            print(f"[{self.worker_id}] CALENDAR_EVENT {event_item.id} has no raw payload")
-            return 0, 0
+        if not isinstance(raw_event, dict) or not raw_event:
+            raise ValueError(f"CALENDAR_EVENT {event_item.id} has no usable raw payload")
 
         # Tier 2 USER_CALENDAR resources carry external_id = "{user}:calendar";
         # route through the helper so /users/<uuid>:calendar/events 404s

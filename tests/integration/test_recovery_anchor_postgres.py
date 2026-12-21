@@ -784,11 +784,12 @@ async def test_partitioned_all_bootstrapped_finalizer_stamps_only_a_complete_run
 
 
 @pytest.mark.parametrize("start", ["mail", "calendar", "contacts"])
-async def test_shared_mailbox_download_all_uses_same_account_as_recovery(db, api, restore, start):
+@pytest.mark.parametrize("kind_of_box", [models.ResourceType.SHARED_MAILBOX, models.ResourceType.ROOM_MAILBOX])
+async def test_shared_mailbox_download_all_uses_same_account_as_recovery(db, api, restore, start, kind_of_box):
     import sys
     module = sys.modules[type(restore).__module__]
     types = models.ResourceType
-    box = await db.resource(types.SHARED_MAILBOX)
+    box = await db.resource(kind_of_box)
     account = await db.resource(types.ENTRA_USER)
     calendar = await db.resource(types.USER_CALENDAR)
     contacts = await db.resource(types.USER_CONTACTS)
