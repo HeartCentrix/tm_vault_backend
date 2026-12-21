@@ -61,3 +61,31 @@ def test_shared_original_id_does_not_conflict_in_the_ledger():
     with ChatObservationLedger(SimpleNamespace(chat_id="chat"), observation_hash_version=2) as ledger:
         for attachment in normalized["attachments"]:
             assert ledger.record(0, CapturedChatItem("CHAT_ATTACHMENT", attachment["id"], "message", attachment, None))
+
+
+# TM 2026-12-21: 2,392 messages of one user failed `untrustedTarget missing_url` every cycle with new
+# attachment ids. Graph documents contentUrl and content as mutually exclusive; only a reference (or an
+# attachment that names a URL) is a file. Anything else carries its data inline.
+CONNECTOR = {"contentType": "application/vnd.microsoft.teams.card.o365connector", "contentUrl": None,
+             "content": '{"title":"Build passed"}'}
+
+
+def test_attachment_with_inline_content_and_no_url_is_metadata_only():
+    from shared.chat_catalogue_identity import metadata_only_attachment
+    assert metadata_only_attachment({**CONNECTOR, "id": "a"})
+    assert metadata_only_attachment({"id": "a", "contentType": "text/html", "content": "<pre>x</pre>"})
+    assert metadata_only_attachment({"id": "a", "content": "no content type at all"})
+
+
+def test_reference_or_any_attachment_with_a_url_is_a_file():
+    from shared.chat_catalogue_identity import metadata_only_attachment
+    assert not metadata_only_attachment({"id": "f", "contentType": "reference", "contentUrl": None})
+    assert not metadata_only_attachment({"id": "f", "contentType": "image/png", "contentUrl": "https://tenant.sharepoint.com/a.png"})
+    # Cards and pointers stay metadata-only even with a URL (unchanged).
+    assert metadata_only_attachment({"id": "c", "contentType": "application/vnd.microsoft.card.codesnippet",
+                                     "contentUrl": "https://graph.microsoft.com/v1.0/chats/c/messages/m/hostedContents/h/$value"})
+
+
+def test_inline_attachment_with_rotating_graph_id_keeps_one_identity():
+    assert stable_attachment_identity({**CONNECTOR, "id": "a"}) == stable_attachment_identity({**CONNECTOR, "id": "b"})
+    assert stable_attachment_identity({**CONNECTOR, "id": "a"}).startswith("card:")

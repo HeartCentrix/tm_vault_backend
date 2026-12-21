@@ -19,12 +19,19 @@ def api():
     return importlib.import_module("shared.chat_catalogue_identity")
 
 
-@pytest.mark.parametrize("content_type", ["image/png", "application/octet-stream", "unknown"])
-def test_non_card_non_pointer_attachment_without_bytes_is_not_captured(content_type):
+@pytest.mark.parametrize("payload", [
+    {"contentType": "image/png", "contentUrl": "https://tenant.sharepoint.com/a.png"},
+    {"contentType": "application/octet-stream", "contentUrl": "https://tenant.sharepoint.com/a.bin"},
+    {"contentType": "unknown", "contentUrl": "https://tenant.sharepoint.com/a"},
+    {"contentType": "reference", "contentUrl": None},
+])
+def test_file_attachment_without_bytes_is_not_captured(payload):
+    """A file (a reference, or any attachment naming a URL) needs bytes. One with inline content and no
+    URL is metadata (tests/shared/test_chat_attachment_identity.py)."""
     with pytest.raises(ValueError, match="binary content"):
         api().CapturedChatItem(
             item_type="CHAT_ATTACHMENT", graph_id="attachment-alpha",
-            parent_graph_id="message-alpha", payload={"contentType": content_type}, content=None,
+            parent_graph_id="message-alpha", payload=payload, content=None,
         )
 
 

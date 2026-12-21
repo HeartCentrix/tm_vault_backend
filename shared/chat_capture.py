@@ -78,6 +78,13 @@ def _file_exclusion(error):
     return evidence
 
 
+def _content_type_label(value):
+    """A Graph contentType as a bounded log label; anything else is 'other' (content is never logged)."""
+    if value is None:
+        return None
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9.+/_-]{1,100}", value) else "other"
+
+
 class ChatObservationLedger:
     """Disk-backed hash ordering; retain no whole-chat payload list in memory."""
 
@@ -235,7 +242,7 @@ class ChatObservationLedger:
             "SELECT 1 FROM locks WHERE parent=? AND child=? AND until>?",
             (parent_id, graph_id, time.monotonic())).fetchone() is not None
 
-    def failure(self, observation, phase, error, graph_id=None, parent_id=None):
+    def failure(self, observation, phase, error, graph_id=None, parent_id=None, content_type=None):
         # Exception text can contain signed URLs. Retain only typed diagnostics.
         status = getattr(error, "status_code", None)
         if type(status) is not int:
@@ -243,7 +250,8 @@ class ChatObservationLedger:
         if phase == "CHAT_ATTACHMENT" and status == 423:
             self._retain_lock(error, graph_id, parent_id)
         target = getattr(error, "target_diagnostics", None) if isinstance(error, ChatGraphError) else None
-        details = ""
+        # The attachment's contentType label (never its content) says which shape was rejected.
+        details = f" content_type={_content_type_label(content_type)}" if phase == "CHAT_ATTACHMENT" else ""
         if target:
             details = "".join(f" {field}={value}" for field, value in target.items())
             if phase == "CHAT_ATTACHMENT" and graph_id:
@@ -260,9 +268,10 @@ class ChatObservationLedger:
         frames = None if isinstance(error, ChatGraphError) else " < ".join(
             f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}" for f in reversed(traceback.extract_tb(getattr(error, "__traceback__", None))[-8:]))
         resource_progress.error(f"chat {phase}: {type(error).__name__} status={status}")
-        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s request_id=%s reason=%s frames=%s%s %s",
+        logger.warning("chat_capture_failure observation=%s phase=%s error=%s status=%s code=%s inner_code=%s request_id=%s reason=%s frames=%s%s %s",
                        observation, phase, type(error).__name__, status,
-                       _identifier(getattr(error, "code", None)), _identifier(getattr(error, "request_id", None)), reason,
+                       _identifier(getattr(error, "code", None)), _identifier(getattr(error, "inner_code", None)),
+                       _identifier(getattr(error, "request_id", None)), reason,
                        frames, details, self._label())
 
     def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending):
@@ -271,8 +280,14 @@ class ChatObservationLedger:
         settled = _source_unavailable(error, kind, graph_id)
         if isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child):
             settled = False
+        # Microsoft listed a file reference with no link (and no earlier capture knows its file): nothing to fetch.
+        no_url = (kind == "CHAT_ATTACHMENT" and getattr(error, "code", None) == UNTRUSTED_TARGET
+                  and (getattr(error, "target_diagnostics", None) or {}).get("rejection_rule") == "missing_url")
         evidence = None
-        if settled and kind == "CHAT_ATTACHMENT":
+        if no_url:
+            settled, evidence = True, {"reason": "no_reference_url"}
+            self.exclusions["no_reference_url", None, None] += 1
+        elif settled and kind == "CHAT_ATTACHMENT":
             evidence = _file_exclusion(error)
             code = evidence.get("code")
             if code not in ("accessDenied", "invalidRequest", MALWARE_DETECTED, "itemNotFound", "notFound", None):
@@ -281,7 +296,7 @@ class ChatObservationLedger:
             if evidence["reason"] == "external_reference":
                 self.external_references += 1
         else:
-            self.failure(observation, kind, error, graph_id, parent_id)
+            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"))
         if not settled:
             stats.unresolved += 1
             return False

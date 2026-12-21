@@ -454,6 +454,7 @@ _EXCLUSION_REASONS = {
     "not_found": "Microsoft 365 returned no file at the requested location.",
     "app_content_denied": "The app read the file metadata. Graph denied both the drive and share downloads for this app.",
     "not_listed": "Graph refused the share and path. The app could read the folder but the file was not listed.",
+    "no_reference_url": "Microsoft listed this file reference without a link to the file.",
 }
 
 
@@ -514,9 +515,14 @@ POINTER_ATTACHMENT_TYPES = frozenset({"messageReference", "forwardedMessageRefer
 
 
 def metadata_only_attachment(payload) -> bool:
+    """No file bytes to fetch: a card or pointer, or (Graph: content and contentUrl are mutually exclusive)
+    any attachment that is not a file reference and names no URL. Its data is inline in the payload."""
     content_type = payload.get("contentType", payload.get("content_type", ""))
-    return isinstance(content_type, str) and (
-        content_type.startswith("application/vnd.microsoft.card") or content_type in POINTER_ATTACHMENT_TYPES)
+    if isinstance(content_type, str) and (
+            content_type.startswith("application/vnd.microsoft.card") or content_type in POINTER_ATTACHMENT_TYPES):
+        return True
+    url = payload.get("contentUrl", payload.get("content_url"))
+    return content_type not in ("reference", "fileAttachment") and not (isinstance(url, str) and url.strip())
 
 
 

@@ -647,6 +647,88 @@ async def test_teams_tab_is_complete_without_download(store, adapters):
     assert result.uploaded_bytes == 0 and adapters.source.downloads == 0
 
 
+def _reject_missing_url(adapters):
+    """The real adapter rejects a reference without a URL before any request (untrustedTarget missing_url)."""
+    from shared.chat_capture_graph import ChatGraphError, UNTRUSTED_TARGET
+    original = adapters.source.resolve_file
+
+    async def resolve(url):
+        if not url:
+            error = ChatGraphError("untrusted HTTPS capture target")
+            error.code = UNTRUSTED_TARGET
+            error.target_diagnostics = {"target_stage": "reference", "rejection_rule": "missing_url"}
+            raise error
+        return await original(url)
+    adapters.source.resolve_file = resolve
+
+
+def _connector_message(identity):
+    return dict(message(), attachments=[{"id": identity, "contentType": "application/vnd.microsoft.teams.card.o365connector",
+        "contentUrl": None, "content": '{"title":"Build passed","sections":[]}', "name": None}],
+        body={"contentType": "html", "content": f'<attachment id="{identity}"></attachment>'})
+
+
+async def test_inline_attachment_without_url_is_complete_and_stops_versioning(store, adapters):
+    """TM 2026-12-21: non-file attachments with no contentUrl went down the file path, failed
+    `untrustedTarget missing_url` every cycle and, with Graph's per-read ids, stored ~2,400 new
+    message versions per cycle for one user. Their content is inline: keep it, settle the chat."""
+    _reject_missing_url(adapters)
+    reads = iter(range(1000))
+    adapters.source.movement = lambda passes: [_connector_message(f"rotating-{next(reads)}")]
+    first_scope, first = await run_capture(store, adapters)
+    assert first.outcome == "complete" and first.item_count == 2 and adapters.source.downloads == 0
+    _, second = await run_capture(store, adapters)
+    assert second.outcome == "complete"
+    async with store.factory() as session:
+        versions = (await session.scalars(select(ChatItemVersion).where(ChatItemVersion.item_type == "CHAT_ATTACHMENT"))).all()
+        messages = await session.scalar(select(func.count()).select_from(ChatItemVersion).where(
+            ChatItemVersion.item_type == "TEAMS_CHAT_MESSAGE"))
+    assert messages == 1 and len(versions) == 1
+    assert versions[0].graph_id.startswith("card:") and versions[0].payload["content"] == '{"title":"Build passed","sections":[]}'
+
+
+async def test_inline_attachment_rows_of_an_older_build_converge(store, adapters, monkeypatch):
+    """Upgrade in place: a chat left PARTIAL by the old file-only rule gets one new message version, then none."""
+    import shared.chat_catalogue as catalogue_module
+    import shared.chat_catalogue_identity as identity
+    _reject_missing_url(adapters)
+    reads = iter(range(1000))
+    adapters.source.movement = lambda passes: [_connector_message(f"rotating-{next(reads)}")]
+    old_rule = lambda payload: str(payload.get("contentType", "")).startswith("application/vnd.microsoft.card")
+    with monkeypatch.context() as old_build:
+        for module in (adapters.capture, catalogue_module, identity):
+            old_build.setattr(module, "metadata_only_attachment", old_rule)
+        _, old = await run_capture(store, adapters)
+    assert old.outcome == "partial"
+
+    async def message_versions():
+        async with store.factory() as session:
+            return await session.scalar(select(func.count()).select_from(ChatItemVersion).where(
+                ChatItemVersion.item_type == "TEAMS_CHAT_MESSAGE"))
+    before = await message_versions()
+    counts = []
+    for _ in range(3):
+        _, result = await run_capture(store, adapters)
+        assert result.outcome == "complete"
+        counts.append(await message_versions())
+    assert counts == [before + 1] * 3
+
+
+async def test_reference_without_url_settles_as_documented_refusal(store, adapters):
+    """A file reference Microsoft lists without any link has no bytes to fetch: noted, not PARTIAL forever."""
+    from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD, SOURCE_EXCLUSION_FIELD, source_unavailable_note
+    _reject_missing_url(adapters)
+    adapters.source.messages = [dict(message(), attachments=[{"id": "file-ref", "contentType": "reference",
+        "contentUrl": None, "name": "plan.pdf"}])]
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == "complete"
+    async with store.factory() as session:
+        version = await session.scalar(select(ChatItemVersion).where(ChatItemVersion.item_type == "CHAT_ATTACHMENT"))
+    assert version.payload[SOURCE_UNAVAILABLE_FIELD] is True
+    assert version.payload[SOURCE_EXCLUSION_FIELD]["reason"] == "no_reference_url"
+    assert "without a link" in source_unavailable_note(version.payload)
+
+
 async def test_shared_file_reuses_object_after_each_principals_own_byte_verification(store, adapters, monkeypatch):
     from shared.chat_catalogue_identity import ChatCaptureScope
     from shared.models import (ChatInventory, Job, JobStatus, JobType, Resource,
