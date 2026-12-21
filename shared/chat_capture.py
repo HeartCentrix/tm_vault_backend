@@ -101,7 +101,9 @@ class ChatObservationLedger:
         self.db.execute("CREATE TABLE observed (pass INTEGER, key TEXT, semantic TEXT, binary INTEGER, item_type TEXT, "
                         "graph_id TEXT, parent_graph_id TEXT, file_payload TEXT, PRIMARY KEY(pass,key))")
         self.db.execute("CREATE TABLE expected (pass INTEGER, key TEXT, required INTEGER, evidence TEXT, PRIMARY KEY(pass,key))")
-        self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT, target_diagnostics TEXT)")
+        self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT, target_diagnostics TEXT, "
+                        "content_type TEXT, link TEXT, settled_as TEXT, rule TEXT)")
+        self.shapes = Counter()   # attachment class x outcome of the first pass (attachment_shapes)
         self.db.execute("CREATE TABLE source_messages (pass INTEGER, message_id TEXT, source_sha256 TEXT NOT NULL, created TEXT, "
                         "PRIMARY KEY(pass,message_id))")
         # Pass-2 resume counts (count_from) walk one cursor step of messages, then their items.
@@ -242,7 +244,8 @@ class ChatObservationLedger:
             "SELECT 1 FROM locks WHERE parent=? AND child=? AND until>?",
             (parent_id, graph_id, time.monotonic())).fetchone() is not None
 
-    def failure(self, observation, phase, error, graph_id=None, parent_id=None, content_type=None, url=None):
+    def failure(self, observation, phase, error, graph_id=None, parent_id=None, content_type=None, url=None, name=None,
+                settled_as=None):
         # Exception text can contain signed URLs. Retain only typed diagnostics.
         status = getattr(error, "status_code", None)
         if type(status) is not int:
@@ -259,10 +262,14 @@ class ChatObservationLedger:
                 # A source ID can itself be a URL. Never inject it into a log line.
                 graph_id = _identifier(graph_id) or "sha256:" + hashlib.sha256(graph_id.encode()).hexdigest()
                 details += f" attachment_id={graph_id}"
-        self.db.execute("INSERT INTO failures VALUES (?,?,?,?,?,?,?,?,?,?)",
+        attachment = phase == "CHAT_ATTACHMENT"
+        self.db.execute("INSERT INTO failures VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (observation, phase, type(error).__name__, status, graph_id, parent_id,
              _identifier(getattr(error, "code", None)), _identifier(getattr(error, "inner_code", None)),
-             _identifier(getattr(error, "request_id", None)), json.dumps(target) if target else None))
+             _identifier(getattr(error, "request_id", None)), json.dumps(target) if target else None,
+             _content_type_label(content_type) if attachment else None,
+             chat_trace.link_key(url, name) if attachment else None, settled_as,
+             chat_trace.label((target or {}).get("rejection_rule"))))
         # ChatGraphError messages are fixed adapter strings (no URLs); other exception text is not logged.
         reason = str(error)[:80] if isinstance(error, ChatGraphError) and status is None else None
         # An unexpected error's frames (file:line:function only, never its text) locate the bug.
@@ -293,7 +300,8 @@ class ChatObservationLedger:
             settled, evidence = True, repeated
             self.exclusions[evidence["reason"], evidence["http_status"], evidence["code"]] += 1
             # Still recorded as this run's failure: the next run counts it, a success ends the streak.
-            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"), url=child.get("contentUrl"))
+            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"),
+                         url=child.get("contentUrl"), name=child.get("name"), settled_as=evidence["reason"])
         elif settled and kind == "CHAT_ATTACHMENT":
             evidence = _file_exclusion(error)
             code = evidence.get("code")
@@ -303,7 +311,8 @@ class ChatObservationLedger:
             if evidence["reason"] == "external_reference":
                 self.external_references += 1
         else:
-            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"), url=child.get("contentUrl"))
+            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"),
+                         url=child.get("contentUrl"), name=child.get("name"))
         if not settled:
             stats.unresolved += 1
             return False
@@ -328,11 +337,42 @@ class ChatObservationLedger:
         key = qualified_chat_item_key(self.scope.chat_id, item_type, graph_id, parent_graph_id)
         return self.db.execute("SELECT 1 FROM expected WHERE pass=0 AND key=? AND required=0", (key,)).fetchone() is not None
 
-    def failure_details(self):
+    def failure_details(self, limit=50):
+        """The first ``limit`` failures, those Microsoft answered (an HTTP status) first: the next run's
+        refusal streak and the diagnostics need them, and local rejections can number thousands."""
         names = ("observation", "phase", "error_type", "status_code", "graph_id", "parent_graph_id",
                  "provider_code", "provider_inner_code", "provider_request_id")
-        return [dict(zip(names, row)) | (json.loads(row[-1]) if row[-1] else {})
-                for row in self.db.execute("SELECT * FROM failures LIMIT 50")]
+        extra = ("content_type", "link", "settled_as")
+        return [dict(zip(names, row)) | {k: v for k, v in zip(extra, row[10:13]) if v is not None}
+                | (json.loads(row[9]) if row[9] else {})
+                for row in self.db.execute("SELECT * FROM failures ORDER BY status IS NULL, rowid LIMIT ?", (limit,))]
+
+    def failure_summary(self, kept=50, groups=30):
+        """Every failure of the attempt, grouped (failure_details keeps only ``kept`` rows): {total, kept,
+        groups: the ``groups`` largest [{phase, status_code, provider_code, provider_inner_code, error_type,
+        rejection_rule, content_type, link, count}], groups_folded: how many smaller groups are not listed}."""
+        names = ("phase", "status_code", "provider_code", "provider_inner_code", "error_type", "rejection_rule",
+                 "content_type", "link", "count")
+        rows = self.db.execute("SELECT phase, status, provider_code, provider_inner_code, error_type, rule, content_type, link, "
+                               "count(*) FROM failures GROUP BY 1,2,3,4,5,6,7,8 ORDER BY 9 DESC, 2, 3").fetchall()
+        total = sum(row[-1] for row in rows)
+        return {"total": total, "kept": min(total, kept), "groups": [dict(zip(names, row)) for row in rows[:groups]],
+                "groups_folded": max(len(rows) - groups, 0)}
+
+    def shape(self, child, outcome):
+        """Count one first-pass attachment by contentType, link presence, outcome and link class."""
+        url = child.get("contentUrl")
+        key = (f"{_content_type_label(child.get('contentType'))}|url={int(bool(url))}|content={int(child.get('content') not in (None, ''))}"
+               f"|{outcome}|{chat_trace.link_key(url, child.get('name')) or '' if url else ''}")
+        self.shapes[key] += 1
+
+    def attachment_shapes(self, limit=40):
+        """attachment_shapes of the attempt: the ``limit`` largest classes, ``folded`` counts the rest."""
+        top = self.shapes.most_common()
+        shapes = dict(top[:limit])
+        if len(top) > limit:
+            shapes["folded"] = sum(count for _, count in top[limit:])
+        return shapes
 
     def difference_details(self):
         queries = {
@@ -917,8 +957,10 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             await _stage(factory, keeper, batch)
 
     async def capture_binary(kind, child, identifier, marker):
+        shape = ledger.shape if kind == "CHAT_ATTACHMENT" and observation == 0 else (lambda *_: None)
         if kind == "CHAT_ATTACHMENT" and ledger.lock_active(child["id"], identifier):
             stats.unresolved += 1
+            shape(child, "locked")
             return
         with chat_trace.reference(scope.snapshot_id, scope.chat_id, identifier, child["id"], child.get("contentUrl")) as trace:
             try:
@@ -929,12 +971,14 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
                     deferred=pending)
                 if ledger.record(observation, captured):
                     stats.verified_binary += 1
+                shape(child, "captured")
             except _STOPS_CAPTURE:
                 raise
             except Exception as exc:
                 repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc) if kind == "CHAT_ATTACHMENT" else None
                 settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)
                 trace["end"] = "metadata_only" if settled else "unresolved"
+                shape(child, "settled" if settled else "unresolved")
 
     try:
         await _observe_pages(scope=scope, keeper=keeper, factory=factory, source=source, ledger=ledger,
@@ -1099,6 +1143,8 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                         if kind == "CHAT_HOSTED_CONTENT" and observation == 0 and gone is None:
                             gone = await _known_unavailable(factory, scope)
                         if kind == "CHAT_ATTACHMENT" and metadata_only_attachment(child):
+                            if observation == 0:
+                                ledger.shape(child, "inline")
                             captured = CapturedChatItem(kind, child["id"], identifier, child, None, from_source=True)
                             if ledger.record(observation, captured) and observation == 0:
                                 pending.append(captured)
@@ -1534,6 +1580,7 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     latest = None
     try:
         if not frozen:
+            chat_trace.count("probes")
             async with _source(graph_client, scope.principal_id) as source:
                 latest = await source.latest_message_change(scope.chat_id)
     except ChatGraphError as exc:
@@ -1541,6 +1588,7 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
         return None
     if latest is not None and latest > observed - overlap and not (
             latest <= observed and await _changes_already_read(session_factory, {scope.chat_id: (inventory_id, latest)})):
+        chat_trace.probe_overruled(scope.chat_id, latest, observed, overlap)
         return None
     provenance = {"reused_unchanged_from_attempt": str(attempt_id), "source_observed_at": observed.isoformat(),
                   "full_observed_at": full.isoformat(), "latest_message_change": latest.isoformat() if latest else None}
@@ -1792,9 +1840,11 @@ async def _capture_from_export(*, scopes, source, session_factory, storage, fold
     # A chat with neither a capture nor an earlier empty sweep sweeps the user's whole export (pages grow with history).
     until = datetime.now(timezone.utc)
     since = min(after or _EXPORT_EPOCH for _, after in priors.values())
+    began = time.monotonic()
     rows = await source.export_messages(since, until, set(scopes))
     if window is not None:
-        window.update(since=since, until=until)
+        window.update(since=since, until=until, s=round(time.monotonic() - began, 1),
+                      rows=sum(len(v) for v in rows.values()), chats=len(scopes))
     results, empty = {}, set()
     for cid, scope in scopes.items():
         (found, after), (exclude, filter_hash) = priors[cid], filters[cid]
@@ -2111,6 +2161,8 @@ async def _shared_latest_changes(run_key, tenant_id, chat_ids, probe) -> dict:
             except ChatGraphError:
                 return False
     found.update(zip(missing, await asyncio.gather(*(check(cid) for cid in missing))))
+    chat_trace.count("probes", len(missing))
+    chat_trace.count("probes_shared", len(cached))
     fresh = {keys[cid]: "none" if found[cid] is None else found[cid].isoformat()
              for cid in missing if found[cid] is not False}
     if redis is not None and fresh:
@@ -2202,6 +2254,8 @@ async def link_unchanged_chats(*, scopes, folders, filter_hashes, session_factor
         changed_at = latest[attempt.chat_id]
         if changed_at is False or (changed_at is not None and changed_at > observed - overlap
                                    and attempt.chat_id not in already_read):
+            if changed_at:
+                chat_trace.probe_overruled(attempt.chat_id, changed_at, observed, overlap)
             continue
         provenance = {"reused_unchanged_from_attempt": str(attempt.id), "source_observed_at": observed.isoformat(),
                       "full_observed_at": full.isoformat(), "delta_unchanged_since_snapshot": str(source_snapshot_id),
@@ -2594,11 +2648,16 @@ async def _capture_chat_inventory(*, scope, graph_client, storage, session_facto
                         observation_hash_version=lease.observation_hash_version)
                     keeper.check()
                     failure_details = ledger.failure_details()
+                    # Durable diagnostics (TM 2026-12-22: worker logs rotate): every failure grouped, and the
+                    # attachment classes of the read (the working links of a chat with failing ones).
+                    diagnostics = {**({"capture_errors": failure_details, "capture_error_groups": ledger.failure_summary()}
+                                      if failure_details else {}),
+                                   **({"attachment_shapes": shapes} if (shapes := ledger.attachment_shapes()) else {})}
                     async def finish(session):
                         await catalogue.record_capture_evidence(session, lease=keeper.lease, evidence=evidence)
-                        if failure_details:
+                        if diagnostics:
                             attempt = await session.get(ChatCaptureAttempt, keeper.lease.attempt_id)
-                            attempt.evidence_history = [*(attempt.evidence_history or []), {"capture_errors": failure_details}]
+                            attempt.evidence_history = [*(attempt.evidence_history or []), diagnostics]
                         return await catalogue.publish_inventory(session, lease=keeper.lease)
                     return await run_catalogue_transaction(session_factory, finish)
             except ProviderTurnDeferred as deferred:

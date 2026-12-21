@@ -23,7 +23,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from shared import chat_trace
+from shared import chat_trace, resource_progress
 from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget, _sharepoint_quick_budget
 from shared.graph_file_reference import (
@@ -515,6 +515,7 @@ class StrictChatGraphSource:
             await self._pace_inner(url)
         finally:
             waited = time.monotonic() - started
+            resource_progress.paced(waited)
             if waited >= 1:
                 logging.getLogger(__name__).info("chat_pace_wait ms=%d service=%s snapshot=%s", waited * 1000,
                     "graph" if urlsplit(url).hostname == _GRAPH_HOST else "storage", self.snapshot_id)

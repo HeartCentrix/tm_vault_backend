@@ -15,6 +15,9 @@ MARKER = "chat_reference_trace "
 _LOG = logging.getLogger(__name__)
 _ACTIVE = ContextVar("chat_file_trace", default=None)
 _BATCH = ContextVar("chat_batch_references", default=None)
+# The running chat turn's durable diagnostics (chat_catalogue_entry.run_chat_catalogue_resource): a dict the
+# capture paths add counts to; keys starting with "_" are working state and are not stored.
+TURN = ContextVar("chat_turn_diagnostics", default=None)
 _GRAPH = "graph.microsoft.com"
 _LABEL = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _SECRET = re.compile(r"(?i)(?:[?&#;]|^)(?:signature|sig|access_token|token|authkey|tempauth|code|key|x-amz-[^=]*)=")
@@ -147,6 +150,61 @@ def url_shape(url):
             out.append("*")
     keys = sorted({k for k, _, _ in (pair.partition("=") for pair in parts.query.split("&")) if k.lower() in _SHAPE_QUERY})
     return f"{kind}:/" + "/".join(out) + ("?" + ",".join(keys) if keys else "")
+
+
+def chat_hash(chat_id):
+    """The 16-hex id a stored diagnostic uses for a chat (sha256 prefix; collectors match it, never the id)."""
+    return digest(str(chat_id))[:16]
+
+
+def probe_overruled(chat_id, changed_at, observed_at, overlap):
+    """The direct per-chat check found a change after this member's last reading, so the chat is read
+    instead of linked. When the turn's delta feed was in use and did not name the chat although the change
+    is older than the feed round less the overlap, the feed missed it: counted and sampled (10 per turn)."""
+    turn = TURN.get()
+    if turn is None or chat_id in turn.setdefault("_overruled", set()):
+        return   # the bulk check and the per-chat path may both overrule the same chat: count it once
+    turn["_overruled"].add(chat_id)
+    turn["probe_changed"] = turn.get("probe_changed", 0) + 1
+    started = turn.get("_started")
+    if turn.get("_feed_active") and started is not None and changed_at < started - overlap:
+        turn["feed_missed"] = turn.get("feed_missed", 0) + 1
+        samples = turn.setdefault("feed_missed_samples", [])
+        if len(samples) < 10:
+            samples.append({"chat": chat_hash(chat_id), "changed_at": changed_at.isoformat(),
+                            "observed_at": observed_at.isoformat() if observed_at else None})
+
+
+def count(field, n=1):
+    turn = TURN.get()
+    if turn is not None:
+        turn[field] = turn.get(field, 0) + n
+
+
+_LINK_FLAGS = (("h", r"(?i)^(?!https?://)"), ("q", r"\?"), ("f", "#"), ("p", "%"),
+               ("b", r"%([^0-9A-Fa-f]|[0-9A-Fa-f]([^0-9A-Fa-f]|$)|$)"), ("d", r"(?i)%25[0-9a-f]{2}"),
+               ("s", r"[\x01-\x20]"), ("n", r"[^\x01-\x7F]"), ("x", r"[+&'\"<>{}|\\^`\[\]]"))
+
+
+def link_key(url, name=None):
+    """``host|shape|depth|flags|length|ext`` of an attachment link for durable diagnostics, never the link:
+    the link's domain, its path class (share-link, personal, sites, teams, layouts, other), segment count,
+    which encoding/character flags it carries (h not http, q query, f fragment, p percent-escape, b broken
+    escape, d double-escaped, s space/control, n non-ASCII, x special), a length bucket and the file
+    extension (from ``name`` when given). Same classes as the TM SQL of 2026-12-22."""
+    if not isinstance(url, str):
+        return None
+    host = (re.match(r"(?i)^https?://([^/?#]+)", url) or [None, ""])[1].lower()
+    host = host if re.fullmatch(r"[a-z0-9.-]{1,253}", host) else ("other" if host else "")
+    rest = url.split("?", 1)[0].split("#", 1)[0]
+    shape = next((label for label, pattern in (("share-link", r"(?i)^https?://[^/]+/:[a-z]:/"),
+        ("personal", r"(?i)^https?://[^/]+/personal/"), ("sites", r"(?i)^https?://[^/]+/sites/"),
+        ("teams", r"(?i)^https?://[^/]+/teams/"), ("layouts", r"(?i)_layouts")) if re.search(pattern, url)), "other")
+    depth = max(len(rest.split("/")) - 3, 0)
+    flags = "".join(letter for letter, pattern in _LINK_FLAGS if re.search(pattern, url))
+    size = "<100" if len(url) < 100 else "100-249" if len(url) < 250 else "250-399" if len(url) < 400 else "400+"
+    ext = re.search(r"\.([A-Za-z0-9]{1,8})$", name if isinstance(name, str) and name else rest.split("/")[-1] if depth else "")
+    return f"{host}|{shape}|{depth}|{flags}|{size}|{ext[1].lower() if ext else ''}"
 
 
 @contextmanager

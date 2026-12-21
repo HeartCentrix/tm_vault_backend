@@ -73,6 +73,7 @@ class Entry:
     throttle_wait_s: float = 0.0
     admission_waits: int = 0
     admission_wait_s: float = 0.0
+    pace_wait_s: float = 0.0   # our own per-route pacing (chat token buckets), not Microsoft's
     errors: int = 0
     last_error: str = ''
 
@@ -233,6 +234,14 @@ def admission_wait(wait_s):
 
 
 @_safe
+def paced(wait_s):
+    """A wait for our own request pacing (chat route token buckets)."""
+    entry = _CURRENT.get()
+    if entry is not None:
+        entry.pace_wait_s += max(0.0, float(wait_s))
+
+
+@_safe
 def error(reason):
     entry = _CURRENT.get()
     if entry is not None:
@@ -315,6 +324,31 @@ def done(snapshot, resource=None):
     if len(_REPORTED) > 10000:
         _REPORTED.clear()
     _REPORTED[sid] = None
+
+
+_RECORD_SQL = """UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) || jsonb_build_object(
+    CAST(:key AS text), (SELECT COALESCE(jsonb_agg(e ORDER BY n), '[]'::jsonb) FROM jsonb_array_elements(
+        COALESCE(extra_data::jsonb -> CAST(:key AS text), '[]'::jsonb) || jsonb_build_array(CAST(:entry AS jsonb)))
+        WITH ORDINALITY t(e, n) WHERE n > jsonb_array_length(COALESCE(extra_data::jsonb -> CAST(:key AS text), '[]'::jsonb)) + 1 - :cap),
+    CAST(:key AS text) || '_dropped', COALESCE((extra_data::jsonb ->> (CAST(:key AS text) || '_dropped'))::int, 0)
+        + GREATEST(jsonb_array_length(COALESCE(extra_data::jsonb -> CAST(:key AS text), '[]'::jsonb)) + 1 - :cap, 0)))::json
+    WHERE id = CAST(:sid AS uuid)"""
+
+
+async def record(session_factory, snapshot_id, key, entry, cap):
+    """Append ``entry`` to the list snapshots.extra_data[key], keeping the newest ``cap``; ``<key>_dropped``
+    counts the rest. One atomic jsonb statement (other writers keep their keys), its own short transaction,
+    5 s lock wait at most. Durable diagnostics: worker logs rotate (TM 2026-12-22). Never fails the caller."""
+    try:
+        import asyncio
+        from sqlalchemy import text
+        async with asyncio.timeout(10), session_factory() as session:
+            await session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            await session.execute(text(_RECORD_SQL), {"sid": str(snapshot_id), "key": key, "cap": max(1, int(cap)),
+                                                      "entry": json.dumps(entry, default=str)})
+            await session.commit()
+    except Exception as exc:
+        logger.warning('diagnostic_record_failed key=%s snapshot=%s error=%s', key, snapshot_id, type(exc).__name__)
 
 
 _DONE_ONCE_SQL = {

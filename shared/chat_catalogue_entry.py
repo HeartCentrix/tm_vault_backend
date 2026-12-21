@@ -23,6 +23,7 @@ from shared.models import (ChatCaptureAttempt, ProviderWork, ChatInventory, Job,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
+from shared import chat_trace, resource_progress
 
 
 class ChatCatalogueAdoptionError(RuntimeError):
@@ -709,29 +710,41 @@ async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id
     resumed turn reuses it: (ids of chats changed since the snapshot whose run started the saved
     cursor, or None when unknown; that snapshot's id). The new cursor is promoted only when this
     snapshot completes. None when the feed is not used."""
+    feed = (chat_trace.TURN.get() or {}).setdefault("feed", {"mode": "off"})
     if not _delta_enabled() or not hasattr(source, "message_delta"):
         return None
     async with session_factory() as session:
         metadata = (await session.get(Resource, resource_id)).extra_data or {}
+        cursor = (metadata.get("chat_delta_cursor") or {}).get("snapshot_id")
+        try:
+            cursor = await session.scalar(select(Snapshot.created_at).where(Snapshot.id == UUID(cursor))) if cursor else None
+        except ValueError:
+            cursor = None
+        # How old the saved feed position is: its backup's start (TM: the last COMPLETE run, days back).
+        feed["cursor_at"] = cursor.isoformat() if cursor else None
     pending, saved = metadata.get("chat_delta_pending") or {}, metadata.get("chat_delta_cursor") or {}
     if (pending.get("snapshot_id") == str(snapshot_id) and pending.get("principal") == principal
             and pending.get("scope") == source.permission_scope_hash):
         changed = pending.get("changed")
+        feed["mode"] = "pending"
         return (None if changed is None else set(changed)), pending.get("since_snapshot")
     changed = link = None
     if saved.get("link") and saved.get("principal") == principal and saved.get("scope") == source.permission_scope_hash:
         try:
             changed, link = await source.message_delta(saved["link"])
+            feed["mode"] = "resumed"
         except Exception as exc:
             logging.getLogger(__name__).warning("chat_delta_resume_failed resource=%s error=%s status=%s snapshot=%s",
                                                 resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
-            changed = None
+            changed, feed["mode"] = None, "resume_failed:" + type(exc).__name__
     if link is None:
         try:
             _, link = await source.message_delta(None, since=since - timedelta(minutes=5))
+            feed["mode"] = "started" if feed["mode"] == "off" else feed["mode"] + "+started"
         except Exception as exc:
             logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s status=%s snapshot=%s",
                                                 resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
+            feed["mode"] = "start_failed:" + type(exc).__name__
     since_snapshot = saved.get("snapshot_id") if changed is not None else None
     old_pending = pending
     pending = {"snapshot_id": str(snapshot_id), "link": link, "since_snapshot": since_snapshot,
@@ -776,12 +789,49 @@ async def _chat_list(source):
     return chats
 
 
-async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enabled, graph_client,
+def _turn_waits(entry):
+    return {"requests": entry.requests, "retry_after_s": entry.throttle_wait_s, "admission_s": entry.admission_wait_s,
+            "pace_s": entry.pace_wait_s} if entry is not None else {}
+
+
+async def run_chat_catalogue_resource(*, snapshot_id, session_factory, **kwargs):
+    """Return None only for an eligible disabled legacy path; never downgrade.
+    full_backup: a requested full backup re-reads every chat (no unchanged-chat reuse).
+    Every turn, however it ends, logs ``chat_turn_phases`` and appends its record to
+    snapshots.extra_data.chat_turns (newest CHAT_TURN_RECORDS_MAX, default 48; chat_turns_dropped counts the
+    rest): phases, chat counts by path, direct checks and what they overruled, the feed round, refused chats,
+    the export sweep, requests and Microsoft/our waits. TM 2026-12-22: worker logs rotate, the database stays."""
+    turn = {"phases": {}, "paths": {}, "probes": 0, "probes_shared": 0, "probe_changed": 0, "feed_missed": 0}
+    token, began, before = chat_trace.TURN.set(turn), time.monotonic(), _turn_waits(resource_progress.current())
+    end = "finished"
+    try:
+        return await _run_chat_turn(snapshot_id=snapshot_id, session_factory=session_factory, **kwargs)
+    except BaseException as exc:
+        from shared.provider_runtime import ProviderTurnDeferred
+        end = ("deferred:" + (chat_trace.label(str(exc)) or "other") if isinstance(exc, ProviderTurnDeferred)
+               else "cancelled" if isinstance(exc, asyncio.CancelledError) else "error:" + type(exc).__name__)
+        raise
+    finally:
+        chat_trace.TURN.reset(token)
+        if "at" in turn:
+            after = _turn_waits(resource_progress.current())
+            record = {k: v for k, v in turn.items() if not k.startswith("_")}
+            record.update({k: round(v - before.get(k, 0), 1) for k, v in after.items()} if after
+                          else dict.fromkeys(("requests", "retry_after_s", "admission_s", "pace_s")))
+            record.update(end=end, s=round(time.monotonic() - began, 1),
+                          phases={k: round(v, 2) for k, v in turn["phases"].items()})
+            logging.getLogger(__name__).info("chat_turn_phases snapshot=%s chats=%s captured=%s end=%s %s", snapshot_id,
+                record.get("chats"), record.get("processed"), end,
+                " ".join(f"{k}_s={turn['phases'].get(k, 0):.2f}" for k in ("list", "delta", "link", "capture", "final_list", "finish")))
+            if end != "cancelled":
+                await resource_progress.record(session_factory, snapshot_id, "chat_turns", record,
+                                               os.getenv("CHAT_TURN_RECORDS_MAX") or 48)
+
+
+async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_client,
         session_factory, storage, partition_filter=None, partition_id=None,
         exclude_message=None, scope_filter_hash=None, check_cancelled=None, concurrency=1,
         snapshot_lease_token=None, partition_lease_token=None, job_lease_token=None, full_backup=False):
-    """Return None only for an eligible disabled legacy path; never downgrade.
-    full_backup: a requested full backup re-reads every chat (no unchanged-chat reuse)."""
     from shared.provider_runtime import (unit_scope, checkpoint_unit, check_provider_turn,
         ProviderTurnDeferred, current_execution, other_provider_work_waiting, yield_provider_turn)
     from shared.chat_capture import (capture_changed_only, capture_chat_inventory, capture_from_export, derive_shared_chat,
@@ -851,6 +901,11 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             if allowed != set((payload or {}).get("chat_ids") or []):
                 raise ChatCatalogueAdoptionError("chat partition allowlist differs from its claimed scope")
     started = datetime.now(timezone.utc)
+    turn = chat_trace.TURN.get()
+    turn = turn if turn is not None else {"phases": {}, "paths": {}}
+    turn.update(at=started.isoformat(), _started=started)
+    def path(name):
+        turn["paths"][name] = turn["paths"].get(name, 0) + 1
     # Yielding costs a re-claim and a full chat re-list; keep a fresh turn
     # productive for at least this long after its listing before fair checkpoints apply.
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
@@ -862,7 +917,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     refused, refused_status, export_empty, export_fallback = {}, {}, [], export_fallback_enabled()
     refused_codes = {}   # chat id: (Graph code, inner code) of its refusal
     export_window = {}   # this turn's export sweep: since, until, full_at (last whole-history sweep)
-    laps, lap_at, processed = {}, [turn_started], 0
+    laps, lap_at, processed = turn["phases"], [turn_started], 0
     def lap(name):
         now = time.monotonic()
         laps[name], lap_at[0] = laps.get(name, 0) + now - lap_at[0], now
@@ -878,6 +933,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             turn_started, min_turn_s = time.monotonic(), max(min_turn_s, 4 * laps["list"])
             selected = set(chats) if allowed is None else set(chats) & allowed
             planned = len(chats) if allowed is None else len(allowed)
+            turn["chats"] = planned
             if allowed is not None and allowed - set(chats):
                 errors.append("some planned chats are no longer visible to the capture principal")
             if published - selected and allowed is None:
@@ -968,18 +1024,21 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         interrupted = await session.scalar(select(func.count()).select_from(ChatCaptureAttempt).where(
                             ChatCaptureAttempt.snapshot_id == scope.snapshot_id, ChatCaptureAttempt.chat_id == cid,
                             ChatCaptureAttempt.failure_reason == "chat_export_fallback interrupted"))
+                via = None
                 if previous is None and latest is not None and _refused_in_this_run(*latest, interrupted):
                     now = datetime.now(timezone.utc)
-                    previous = CaptureResult("failed", None, False, 0, 0, 0, now, now, latest.failure_reason)
+                    previous, via = CaptureResult("failed", None, False, 0, 0, 0, now, now, latest.failure_reason), "refused_before"
                 fast = not full_backup and not resuming and cid not in retry_chats
                 if previous is None:
                     previous = await _refused_elsewhere(source, chats[cid], getattr(source, "home_tenant_id", None))
+                    via = via or (previous and "elsewhere")
                 if previous is None and cid in departed:
                     if fast and cid not in changed_chats:
                         # A former member sees nothing new: their own trimmed capture stands, no chat read.
                         previous = await reuse_unchanged_chat(scope=scope, graph_client=source,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             scope_filter_hash=filters[cid][1], frozen=True)
+                        via = via or (previous and "reused")
                     if previous is None and cid not in windows_read:
                         windows_read.add(cid)
                         from shared.chat_capture_graph import ChatGraphError
@@ -1004,19 +1063,23 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     busy = previous is SHARED_CAPTURE_BUSY
                     if busy:
                         previous = None
+                    via = via or (previous and "derived")
                 if previous is None and fast and cid not in changed_chats:
                     # Changed-only capture checks for missed edits itself. Never discard a positive feed.
                     previous = await reuse_unchanged_chat(scope=scope, graph_client=source,
                         session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                         exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                    via = via or (previous and "reused")
                 if previous is None and shared_capture and (busy or await owner_will_capture(cid, final)):
                     # Another member of this run is capturing it (busy) or will: leave it for now.
                     if not final:
+                        path("postponed")
                         return _POSTPONED
                     if current_execution() is not None:
                         # The turn hands back after the other postponed chats (some are ready by
                         # now); on resume this chat derives from the finished capture.
                         waiting.append(cid)
+                        path("shared_wait")
                         return _POSTPONED
                 async with unit_scope(_chat_unit_key(cid), 'chat'):
                     result = previous
@@ -1026,19 +1089,24 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                             records=feed_records.get(cid), since_snapshot_id=since_snapshot,
                             session_factory=session_factory, storage=storage, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                        via = via or (result and "changed_only")
                     elif result is None and fast:
                         # Its weekly full check is due: one bounded slice of it instead of every page.
                         result = await reconcile_unchanged_chat(scope=scope, source=source, storage=storage,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                        via = via or (result and "reconciled")
                     if result is None:
                         result = await capture_chat_inventory(scope=scope, graph_client=source, storage=storage,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                        via = via or "full"
                     if export_fallback and (refusal := await _refused(session_factory, snapshot_id, cid, result)):
                         refused[cid] = result   # its unit is settled with the export fallback below
                         refused_status[cid], refused_codes[cid] = refusal[0], refusal[1:]
+                        path("refused")
                         return _REFUSED
+                    path(via or "other")
                     try:
                         await run_catalogue_transaction(session_factory,
                             lambda session: refresh_catalogue_progress(session, scope))
@@ -1075,6 +1143,11 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 # A fresh round carries each changed chat's records; a resumed turn only their ids.
                 changed_chats = set(changed or ())
                 feed_records = changed if isinstance(changed, dict) else {}
+                turn["retry"] = len(retry_chats)
+                if changed is not None:   # the feed names what changed: a chat it leaves out and a check overrules is a miss
+                    turn["_feed_active"] = True
+                    turn.setdefault("feed", {}).update(changed=len(changed_chats),
+                        changed_hashes=sorted(chat_trace.chat_hash(c) for c in changed_chats)[:200])
                 if changed is not None and not full_backup:
                     # A resumed turn does not walk chats this snapshot already linked, and a chat hosted in
                     # another tenant at the cursor's snapshot that the feed shows unchanged is listed again
@@ -1116,6 +1189,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         latest_change=source.latest_message_change,
                         changed_since=source.changed_chats_since if settings.CHAT_ALLMESSAGES_CHANGE_SWEEP else None,
                         whole_snapshot=bool(since_snapshot) and not published and len(unchanged) == len(keys), external_chats=set(external))
+                    turn["linked"] = len(linked)
                     if linked:
                         completed += len(linked)
                         keys = [cid for cid in keys if cid not in linked]
@@ -1256,6 +1330,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     for task in workers:
                         task.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
+            turn["processed"] = processed
             if refused:
                 from shared.provider_runtime import ProviderBudgetExhausted
                 for cid in refused:
@@ -1277,6 +1352,14 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                     logging.getLogger(__name__).warning("chat_export_fallback_sweep_failed error=%s status=%s snapshot=%s",
                         type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
                     fallen, swept_empty = {}, set()
+                home = getattr(source, "home_tenant_id", None)
+                turn["refused_chats"] = [{"chat": chat_trace.chat_hash(cid), "type": chat_trace.label((chats.get(cid) or {}).get("chatType")),
+                    "elsewhere": _listed_elsewhere(chats.get(cid), home), "status": refused_status.get(cid),
+                    "code": (refused_codes.get(cid) or (None, None))[0], "inner": (refused_codes.get(cid) or (None, None))[1],
+                    "export_rows": getattr(fallen.get(cid), "item_count", 0) or 0} for cid in sorted(refused)][:100]
+                if "since" in export_window:
+                    turn["export"] = {**{k: export_window[k].isoformat() for k in ("since", "until") if export_window.get(k)},
+                                      **{k: export_window.get(k) for k in ("s", "rows", "chats")}, "empty": len(swept_empty)}
                 for cid, failed in sorted(refused.items()):
                     result = fallen.get(cid, failed)
                     elsewhere = _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result)
@@ -1344,6 +1427,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 # A partial attempt cannot authorize a new delta checkpoint. Keep the
                 # verified cursor even on failure, and never clear another turn's pending round.
                 update = {}
+                turn["cursor_promoted"] = bool(complete and pending.get("link"))
                 if complete and pending.get("link"):
                     update["chat_delta_cursor"] = {
                         "link": pending["link"], "snapshot_id": str(snapshot_id),
@@ -1351,6 +1435,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 await _merge_resource_metadata(session, resource_id, update, drop=("chat_delta_pending",),
                                                expected_pending=pending)
         outcome = "complete" if complete else ("partial" if known or result["item_count"] else "failed")
+        turn.update(incomplete=len(incomplete), refused=len(refused), outcome=outcome)
         # extra_data.failure_reason (UI/API): which chats are incomplete and why, then resource-level problems.
         summary = [incomplete_summary(incomplete, planned)] if incomplete else []
         reason = "; ".join([*summary, *dict.fromkeys(errors)])[:300] or None
@@ -1403,6 +1488,4 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     lap_at[0] = time.monotonic()
     result = await run_catalogue_transaction(session_factory, finish)
     lap("finish")
-    logging.getLogger(__name__).info("chat_turn_phases snapshot=%s chats=%s captured=%s %s", snapshot_id, planned, processed,
-        " ".join(f"{k}_s={laps.get(k, 0):.2f}" for k in ("list", "delta", "link", "capture", "final_list", "finish")))
     return result
