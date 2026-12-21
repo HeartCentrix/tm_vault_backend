@@ -2,6 +2,7 @@
 
 | Question | Evidence |
 | --- | --- |
+| How do I check a synchronized build pair? | [Sync and regression checklist](dev-sync.md) |
 | How do I narrow down a failure? | [Troubleshooting](dev-troubleshooting.md) |
 | How can I reproduce both builds without touching installed dependencies? | [Local build pair](dev-local-check.md) |
 | How can I verify restored content and proposed expiry? | [Recovery and retention rehearsal](dev-recovery-retention.md) |
