@@ -779,6 +779,16 @@ async def _restate_lying_counters(
     return corrected
 
 
+def _dependent_busy_sql(alias: str) -> str:
+    """A terminal row can still have live writers. Never rebase it while in use."""
+    return f"""({alias}.lease_expires_at > NOW()
+        OR {alias}.hc_drain_status = 'PENDING'
+        OR EXISTS (SELECT 1 FROM snapshot_partitions active_part
+                    WHERE active_part.snapshot_id = {alias}.id
+                      AND active_part.status IN ('QUEUED','CLAIMED','IN_PROGRESS'))
+        OR NOT ({copy_source_pinned_sql(alias + '.id')}))"""
+
+
 async def _delete_snapshots(
     session: AsyncSession,
     snap_ids: Set[uuid.UUID],
@@ -862,7 +872,8 @@ async def _delete_snapshots(
                  SELECT 1 FROM snapshots d
                   WHERE (d.overlay_base_id = snapshots.id OR d.reuse_chain_root_id = snapshots.id)
                     AND d.id <> snapshots.id
-                    AND d.status::text <> ALL(CAST(:terminal AS TEXT[]))
+                    AND (d.status::text <> ALL(CAST(:terminal AS TEXT[]))
+                         OR {_dependent_busy_sql("d")})
                )
          ORDER BY (overlay_base_id IS NULL), id
          FOR UPDATE
@@ -948,12 +959,13 @@ async def _sparse_fold_target(session: AsyncSession, sid, doomed: Set[uuid.UUID]
     if row is None:
         return None
     keeper = (await session.execute(text(
-        "SELECT id, created_at, status::text AS status FROM snapshots WHERE resource_id = :r AND created_at > :t "
+        f"SELECT id, created_at, status::text AS status, {_dependent_busy_sql('k')} AS busy "
+        "FROM snapshots k WHERE resource_id = :r AND created_at > :t "
         "AND id <> ALL(CAST(:doomed AS uuid[])) AND status::text <> ALL(CAST(:out AS text[])) "
         "ORDER BY created_at, id LIMIT 1"),
         {"r": row.resource_id, "t": row.created_at, "doomed": [str(x) for x in doomed],
          "out": list(_NOT_IN_UNION)})).first()
-    if keeper is None or keeper.status not in ("COMPLETED", "PARTIAL"):
+    if keeper is None or keeper.busy or keeper.status not in ("COMPLETED", "PARTIAL"):
         return False
     window = (await session.execute(text(
         "SELECT id FROM snapshots WHERE resource_id = :r AND created_at > :t AND created_at <= :k "
