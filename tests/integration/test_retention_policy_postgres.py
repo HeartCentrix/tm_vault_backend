@@ -1,5 +1,5 @@
 """Exercise retention against disposable PostgreSQL with concurrent policy edits."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -62,3 +62,37 @@ async def test_recheck_policy_after_preload(db, monkeypatch, change):
         assert set(await session.scalars(select(models.Snapshot.id))) == set(ids) - deleted
         assert set(await session.scalars(select(models.SnapshotItem.snapshot_id))) == set(ids) - deleted
         assert set(await session.scalars(select(models.AuditEvent.snapshot_id))) == deleted
+
+
+@pytest.mark.parametrize("guard", ["partition", "lease", "drain", "reopened", "unsupported"])
+async def test_guards_preserve_inventory_and_report_actual_survivors(db, monkeypatch, guard):
+    mode = "UNKNOWN" if guard == "unsupported" else "FLAT"
+    _, ids = await _history(db, retention_mode=mode)
+    monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", True)
+    original = rc._delete_snapshots
+
+    async def race(session, snap_ids, **kwargs):
+        assert guard != "unsupported"
+        assert snap_ids == {ids[1]}
+        async with db.factory.begin() as writer:
+            point = await writer.get(models.Snapshot, ids[1])
+            if guard == "partition":
+                writer.add(models.SnapshotPartition(snapshot_id=point.id, tenant_id=db.tenant,
+                           resource_id=point.resource_id, job_id=point.job_id, partition_index=0,
+                           partition_type="MAIL_FOLDERS", status="CLAIMED"))
+            elif guard == "lease":
+                point.lease_expires_at = datetime.now(timezone.utc) + timedelta(days=1)
+            elif guard == "drain":
+                point.hc_drain_status = "PENDING"
+            else:
+                point.status = models.SnapshotStatus.IN_PROGRESS
+        return await original(session, snap_ids, **kwargs)
+
+    monkeypatch.setattr(rc, "_delete_snapshots", race)
+    async with db.factory() as session:
+        stats = await rc.enforce_retention_for_tenant(session, db.tenant)
+        assert stats["deleted_snapshots"] == 0
+        assert stats["kept_snapshots"] == 3
+        assert stats.get("unsupported_resources", 0) == int(guard == "unsupported")
+        assert set(await session.scalars(select(models.SnapshotItem.snapshot_id))) == set(ids)
+        assert await session.scalar(select(models.AuditEvent.id)) is None

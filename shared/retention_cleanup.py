@@ -1465,11 +1465,16 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
         if _is_archived(res):
             keep = _archived_keep_ids(snaps, policy)
         if keep is None:
-            mode = (policy.retention_mode or "FLAT").upper()
+            mode = (policy.retention_mode or "").upper()
             if mode == "GFS":
                 keep = _gfs_keep_ids(snaps, policy)
-            else:
+            elif mode == "FLAT":
                 keep = _flat_keep_ids(snaps, policy)
+            else:
+                # An unhandled rule never authorizes whole-snapshot removal.
+                logger.warning("[retention] deferring unsupported policy=%s mode=%s", policy.id, mode)
+                stats["unsupported_resources"] = stats.get("unsupported_resources", 0) + 1
+                keep = {s.id for s in snaps}
             # Each selector already force-keeps a declared FULL baseline
             # (_with_baseline). On the active-resource path also protect the
             # BROADENED anchors — largest/oldest data-bearing — because
@@ -1518,7 +1523,7 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
                 stats["would_delete"] = stats.get("would_delete", 0) + len(to_delete)
             deleted = 0
         stats["deleted_snapshots"] += deleted
-        stats["kept_snapshots"] += len(keep | skipped)
+        stats["kept_snapshots"] += len(snaps) - deleted
 
         since_commit += 1
         if since_commit >= COMMIT_EVERY:
