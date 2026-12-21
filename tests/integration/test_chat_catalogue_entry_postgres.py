@@ -1219,3 +1219,63 @@ async def test_pending_replaced_during_settlement_preserves_new_round(store, sou
     async with store.factory() as session:
         meta = (await session.get(models.Resource, scope.resource_id)).extra_data
         assert meta.get("chat_delta_pending") == replacement and "chat_delta_cursor" not in meta
+
+
+async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_refusals_completes(store, source_adapter):
+    """TM 2026-12-21: every chat run of all 6 pilots ended PARTIAL ("attachments unresolved"): non-file
+    attachments without a URL (rotating ids) and the same 423/400 attachments every cycle. Then the delta
+    cursor never moved and those chats were re-read every cycle. Once settled: COMPLETE, the cursor
+    advances, and the next cycle does not read those chats again."""
+    from sqlalchemy import text
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+    reads = iter(range(10_000))
+    source.chats += [{"id": "inline", "topic": "Connector"}, {"id": "locked", "topic": "Locked file"}]
+    source.messages["locked"] = [{"id": "doc", "body": {"content": "see file"}, "attachments": [
+        {"id": "ref", "contentType": "reference", "contentUrl": "https://example.sharepoint.com/sites/x/locked.docx", "name": "locked.docx"}]}]
+    original = source.iter_message_pages
+
+    async def pages(chat_id):
+        if chat_id == "inline":   # Graph mints a new attachment id on every read
+            source.message_calls.append(chat_id)
+            n = next(reads)
+            yield [{"id": "card-msg", "body": {"contentType": "html", "content": f'<attachment id="r{n}"></attachment>'},
+                    "attachments": [{"id": f"r{n}", "contentType": "application/vnd.microsoft.teams.card.o365connector",
+                                     "contentUrl": None, "content": '{"title":"Deploy done"}', "name": None}]}]
+            return
+        async for page in original(chat_id):
+            yield page
+    source.iter_message_pages = pages
+
+    async def locked(url):
+        error = ChatGraphError("Graph capture metadata failed with HTTP 423", status_code=423)
+        error.code, error.inner_code, error.request_id, error.retry_after = "notAllowed", None, None, None
+        raise error
+    source.resolve_file = locked
+    feed, rounds, checks = [], [], []
+    delta_source(source, feed, rounds, checks, latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+
+    async def cycle(scope=None):
+        scope = scope or await store.new_scope()
+        if rounds:
+            feed.append(set())
+        result = await source_adapter.run(scope)
+        async with store.factory.begin() as session:
+            (await session.get(models.Snapshot, scope.snapshot_id)).status = (
+                models.SnapshotStatus.COMPLETED if result["outcome"] == "complete" else models.SnapshotStatus.PARTIAL)
+        return scope, result
+
+    first, result = await cycle(await legacy_scope(store))
+    assert result["outcome"] == "partial" and "attachments unresolved" in result["failure_reason"]
+    for _ in range(2):
+        assert (await cycle())[1]["outcome"] == "partial"   # 423 within 48 h: not yet settled
+    assert await delta_cursor(store, first.resource_id) is None
+    async with store.factory.begin() as session:
+        await session.execute(text("UPDATE chat_capture_attempts SET created_at = created_at - interval '49 hours'"))
+    settled, result = await cycle()
+    assert result["outcome"] == "complete", result
+    assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(settled.snapshot_id)
+    source.message_calls.clear()
+    following, result = await cycle()
+    assert result["outcome"] == "complete" and source.message_calls == []
+    assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(following.snapshot_id)
