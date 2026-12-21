@@ -1,4 +1,13 @@
 """Alert Service - Manages alerts, notifications, and access groups"""
+import asyncio
+import logging
+from typing import Literal
+from fastapi import BackgroundTasks
+from pydantic import Field
+from shared.alert_preferences import Hook, Preferences, LEVELS, level, load_config, save_config
+from shared.notification_delivery import MailUnavailable, mailbox, post_webhook, send_email
+from shared.database import async_session_factory
+from shared.config import settings
 import ipaddress
 import socket
 from contextlib import asynccontextmanager
@@ -45,6 +54,8 @@ _BLOCKED_WEBHOOK_TLDS = (".local", ".internal", ".cluster.local", ".localdomain"
 
 def _validate_webhook_url(value: str) -> str:
     parsed = urlparse(value)
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise ValueError("Webhook URLs cannot include credentials or fragments")
     if parsed.scheme not in ("http", "https"):
         raise ValueError("Webhook URL must use http or https")
     host = (parsed.hostname or "").strip().lower()
@@ -69,7 +80,8 @@ def _validate_webhook_url(value: str) -> str:
             raise ValueError(f"Webhook URL host {host!r} resolved to no usable IPs")
     for ip in candidates:
         if (
-            ip.is_loopback
+            not ip.is_global
+            or ip.is_loopback
             or ip.is_private
             or ip.is_link_local
             or ip.is_multicast
@@ -79,7 +91,7 @@ def _validate_webhook_url(value: str) -> str:
             raise ValueError(
                 f"Webhook URL host resolves to a non-routable address ({ip})"
             )
-    return value
+    return str(candidates[0])
 
 
 @asynccontextmanager
@@ -220,7 +232,8 @@ class AddMemberRequest(BaseModel):
 
 class WebhookCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str
+    name: str = Field(min_length=1, max_length=100, pattern=r"\S")
+    channel: Literal["slack", "teams"] = "slack"
     # HttpUrl gives us scheme + structural validation for free; the
     # field_validator below adds the SSRF guard (private/loopback IPs,
     # cloud-metadata hostnames, link-local). See B-H3.
@@ -229,6 +242,8 @@ class WebhookCreate(BaseModel):
     @field_validator("url")
     @classmethod
     def _no_ssrf(cls, value: HttpUrl) -> HttpUrl:
+        if value.scheme != "https":
+            raise ValueError("Use an HTTPS webhook")
         _validate_webhook_url(str(value))
         return value
 
@@ -301,6 +316,7 @@ def _alert_row(a: Alert) -> dict:
 @app.post("/api/v1/alerts")
 async def create_alert(
     payload: AlertCreate,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     principal: dict = Depends(require_admin_principal),
 ):
@@ -320,6 +336,10 @@ async def create_alert(
     Otherwise a row is inserted and answered 201. Both replies are the
     list_alerts row shape.
     """
+    if principal.get("_principal") == "user":
+        if payload.tenant_id is None:
+            raise HTTPException(400, "Specify the tenant")
+        _authorize_tenant_filter(principal, str(payload.tenant_id))
     existing = (await db.execute(
         select(Alert)
         .where(
@@ -334,6 +354,7 @@ async def create_alert(
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     details = payload.details if payload.details is not None else {}
     if existing is not None:
+        escalating = LEVELS.index(level(payload.severity)) > LEVELS.index(level(existing.severity))
         existing.severity = payload.severity
         existing.message = payload.message
         existing.details = details
@@ -341,6 +362,9 @@ async def create_alert(
             existing.resource_type = payload.resource_type
         existing.updated_at = now
         await db.flush()
+        if escalating:
+            await db.commit()
+            background.add_task(deliver_alert, existing.tenant_id, existing.id, existing.severity)
         return JSONResponse(status_code=200, content=_alert_row(existing))
     alert = Alert(
         id=uuid4(),
@@ -358,7 +382,107 @@ async def create_alert(
     )
     db.add(alert)
     await db.flush()
+    await db.commit()
+    background.add_task(deliver_alert, alert.tenant_id, alert.id, alert.severity)
     return JSONResponse(status_code=201, content=_alert_row(alert))
+
+
+def notification_tenant(tenantId: Optional[str] = None, user=Depends(get_current_user_from_token)):
+    _require_admin(user)
+    ids = _authorize_tenant_filter(user, tenantId)
+    if len(ids) != 1:
+        raise HTTPException(400, "Specify tenantId")
+    return ids[0]
+
+
+async def send_hook(hook, text):
+    address = await asyncio.to_thread(_validate_webhook_url, hook.url)
+    await post_webhook(hook.url, address, text)
+
+
+async def deliver_alert(tenant_id, alert_id, severity):
+    """Best-effort after commit. Never send raw alert details to third parties."""
+    if tenant_id is None:
+        return
+    log = logging.getLogger(__name__)
+    try:
+        async with async_session_factory() as db:
+            _, config = await load_config(db, tenant_id)
+        prefs = config.preferences
+        key = level(severity)
+        if not prefs.alertThresholds[key]:
+            return
+        subject = f"TM Vault {key} alert"
+        text = f"{subject} ({alert_id}). Sign in to TM Vault for details."
+        deliveries = [send_hook(h, text) for h in config.hooks
+                      if (prefs.slackEnabled if h.channel == "slack" else prefs.teamsEnabled)]
+        if prefs.emailEnabled:
+            deliveries.extend(send_email(to=to, subject=subject, body_text=text)
+                              for to in prefs.recipients)
+        results = await asyncio.gather(*deliveries, return_exceptions=True)
+        failed = sum(isinstance(result, Exception) for result in results)
+        if failed:
+            log.warning("Alert %s failed for %d destinations", alert_id, failed)
+    except Exception:
+        log.warning("Alert notification unavailable for %s", alert_id)
+
+
+@app.get("/api/v1/alerts/notifications/settings")
+async def get_notification_settings(tid=Depends(notification_tenant), db=Depends(get_db)):
+    _, config = await load_config(db, tid)
+    return config.preferences
+
+
+@app.put("/api/v1/alerts/notifications/settings")
+async def update_notification_settings(
+    preferences: Preferences, tid=Depends(notification_tenant), db=Depends(get_db),
+):
+    row, config = await load_config(db, tid, write=True)
+    config.preferences = preferences
+    await save_config(db, row, config)
+    return preferences
+
+
+@app.get("/api/v1/alerts/webhooks")
+async def list_webhooks(tid=Depends(notification_tenant), db=Depends(get_db)):
+    _, config = await load_config(db, tid)
+    return [hook.public() for hook in config.hooks]
+
+
+@app.post("/api/v1/alerts/webhooks")
+async def create_webhook(
+    webhook: WebhookCreate, tid=Depends(notification_tenant), db=Depends(get_db),
+):
+    row, config = await load_config(db, tid, write=True)
+    if len(config.hooks) >= 20 or any(h.url == str(webhook.url) for h in config.hooks):
+        raise HTTPException(409, "Webhook already registered or limit reached")
+    hook = Hook(id=uuid4(), name=webhook.name.strip(), url=str(webhook.url),
+                channel=webhook.channel, createdAt=datetime.now(timezone.utc).isoformat())
+    config.hooks.append(hook)
+    await save_config(db, row, config)
+    return hook.public()
+
+
+@app.delete("/api/v1/alerts/webhooks/{webhook_id}", status_code=204)
+async def delete_webhook(
+    webhook_id: UUID, tid=Depends(notification_tenant), db=Depends(get_db),
+):
+    row, config = await load_config(db, tid, write=True)
+    config.hooks.remove(config.find(webhook_id))
+    await save_config(db, row, config)
+
+
+@app.post("/api/v1/alerts/webhooks/{webhook_id}/test")
+async def test_webhook(
+    webhook_id: UUID, tid=Depends(notification_tenant), db=Depends(get_db),
+):
+    _, config = await load_config(db, tid)
+    hook = config.find(webhook_id)
+    try:
+        await send_hook(hook, "TM Vault notification test")
+    except Exception:
+        raise HTTPException(502, "Webhook delivery failed") from None
+    return {"success": True, "message": "Webhook accepted the test"}
 
 
 @app.get("/api/v1/alerts/{alert_id}")
@@ -403,52 +527,6 @@ async def resolve_alert(
     alert.resolved = True
     alert.resolved_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await db.flush()
-
-
-@app.get("/api/v1/alerts/notifications/settings")
-async def get_notification_settings(
-    current_user: dict = Depends(get_current_user_from_token),
-):
-    return {"emailEnabled": False, "slackEnabled": False, "teamsEnabled": False, "alertThresholds": {"critical": True, "high": True, "medium": False, "low": False}}
-
-
-@app.put("/api/v1/alerts/notifications/settings")
-async def update_notification_settings(
-    settings: dict,
-    current_user: dict = Depends(get_current_user_from_token),
-):
-    return settings
-
-
-@app.get("/api/v1/alerts/webhooks")
-async def list_webhooks(
-    current_user: dict = Depends(get_current_user_from_token),
-):
-    return []
-
-
-@app.post("/api/v1/alerts/webhooks")
-async def create_webhook(
-    webhook: WebhookCreate,
-    current_user: dict = Depends(get_current_user_from_token),
-):
-    return {"id": str(uuid4()), "name": webhook.name, "url": str(webhook.url), "enabled": True, "createdAt": datetime.now(timezone.utc).isoformat()}
-
-
-@app.delete("/api/v1/alerts/webhooks/{webhook_id}", status_code=204)
-async def delete_webhook(
-    webhook_id: str,
-    current_user: dict = Depends(get_current_user_from_token),
-):
-    pass
-
-
-@app.post("/api/v1/alerts/webhooks/{webhook_id}/test")
-async def test_webhook(
-    webhook_id: str,
-    current_user: dict = Depends(get_current_user_from_token),
-):
-    return {"success": True, "message": "Webhook test successful"}
 
 
 # ============ Access Groups ============
@@ -634,14 +712,11 @@ async def update_ip_restrictions(
 
 # ============ Export Notifications ============
 
-from pydantic import BaseModel
-
-
 class ExportNotification(BaseModel):
     user_email: str = ""
     user_display_name: str = ""
-    job_id: str
-    status: str  # "COMPLETED" | "COMPLETED_WITH_ERRORS" | "FAILED"
+    job_id: UUID
+    status: Literal["COMPLETED", "COMPLETED_WITH_ERRORS", "COMPLETED_WITH_WARNINGS", "PARTIAL", "FAILED"]
     download_url: str
     exported_count: int = 0
     failed_count: int = 0
@@ -654,45 +729,22 @@ async def notify_export_completed(
     payload: ExportNotification,
     current_user: dict = Depends(require_principal),
 ):
-    """Send the export-completed email. Delegates to the existing email helper
-    when one is available; otherwise logs for audit. Fire-and-forget from the
-    caller's perspective — we return 202 before the email physically leaves.
-
-    Auth note (B-H2): this endpoint is called by the restore-worker after an
-    export job finishes. The caller must present EITHER a valid user JWT OR
-    the internal-services shared secret (X-Internal-Api-Key) — the machine
-    path audit-service / delta-token already use. Workers hold no user JWT,
-    so the JWT-only gate in place until 2026-10-14 rejected every
-    notification with 401. Anonymous invocation is still refused.
-    """
-    subject = f"Your TMvault export is ready — {payload.exported_count} items"
-    if payload.status != "COMPLETED":
-        subject = (
-            f"Your TMvault export finished with warnings — "
-            f"{payload.failed_count} skipped"
-        )
-
-    body_text = (
-        f"Hi {payload.user_display_name or payload.user_email or 'there'},\n\n"
-        f"Your mail export job {payload.job_id} is complete.\n\n"
-        f"  Status:   {payload.status}\n"
-        f"  Items:    {payload.exported_count} exported, {payload.failed_count} skipped\n"
-        f"  Size:     {payload.size_bytes / (1024 ** 3):.2f} GB\n"
-        f"  Duration: {payload.duration_seconds // 60} min {payload.duration_seconds % 60}s\n\n"
-        f"Download: {payload.download_url}\n\n"
-        f"The download link is valid for 24 hours.\n"
-    )
-
+    """Accept worker notifications or send a signed-in user their own email only."""
     try:
-        # Delegate to existing helper. Replace the call below if your helper has
-        # a different signature. Keep the surrounding try so a mail failure
-        # doesn't turn the POST into a 500 — we want fire-and-forget semantics.
-        await send_email(to=payload.user_email, subject=subject, body_text=body_text)
-    except NameError:
-        # No send_email in scope — log for audit until SMTP wiring lands.
-        print(
-            f"[ALERT/email] would send to={payload.user_email!r} subject={subject!r}\n{body_text}"
-        )
-    except Exception as exc:
-        print(f"[ALERT/email] send failed (non-fatal): {exc}")
+        recipient = mailbox(payload.user_email if current_user.get("_principal") == "internal"
+                            else current_user.get("email") or "")
+    except ValueError:
+        raise HTTPException(422, "Missing or invalid recipient") from None
+    subject = f"TM Vault export {payload.status.lower().replace('_', ' ')}"
+    body = (
+        f"{subject} ({payload.job_id}).\n"
+        f"{payload.exported_count} exported, {payload.failed_count} skipped.\n"
+        f"Check Activity for details: {settings.FRONTEND_URL.rstrip('/')}/activity"
+    )
+    try:
+        await send_email(to=recipient, subject=subject, body_text=body)
+    except MailUnavailable:
+        raise HTTPException(503, "Email delivery unavailable") from None
+    except Exception:
+        raise HTTPException(502, "Email delivery failed") from None
     return {"queued": True}

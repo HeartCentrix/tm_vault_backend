@@ -907,6 +907,7 @@ async def download_usage_report(tenant_id: str, db: AsyncSession = Depends(get_d
 import base64 as _b64
 import json as _json
 from shared.models import TenantSecret
+from shared.alert_preferences import SECRET_TYPE as ALERT_SECRET
 from shared.security import encrypt_secret
 
 
@@ -933,7 +934,7 @@ async def list_tenant_secrets(
 ):
     """Return every secret for a tenant (optionally filtered by type)."""
     tenant_uuid = UUID(tenant_id)
-    stmt = select(TenantSecret).where(TenantSecret.tenant_id == tenant_uuid)
+    stmt = select(TenantSecret).where(TenantSecret.tenant_id == tenant_uuid, TenantSecret.type != ALERT_SECRET)
     if type:
         stmt = stmt.where(TenantSecret.type == type)
     stmt = stmt.order_by(TenantSecret.created_at.desc())
@@ -950,7 +951,7 @@ async def create_tenant_secret(
     """Create a new tenant secret. `payload` is encrypted before persist."""
     tenant_uuid = UUID(tenant_id)
     stype = (body.get("type") or "").strip()
-    if not stype:
+    if not stype or stype == ALERT_SECRET:
         raise HTTPException(status_code=400, detail="`type` is required")
     name = (body.get("name") or "").strip()
     if not name:
@@ -992,7 +993,7 @@ async def get_tenant_secret(
     db: AsyncSession = Depends(get_db),
 ):
     row = await db.get(TenantSecret, UUID(secret_id))
-    if not row or str(row.tenant_id) != tenant_id:
+    if not row or row.type == ALERT_SECRET or str(row.tenant_id) != tenant_id:
         raise HTTPException(status_code=404, detail="Secret not found")
     return _secret_to_response(row)
 
@@ -1003,7 +1004,7 @@ async def delete_tenant_secret(
     db: AsyncSession = Depends(get_db),
 ):
     row = await db.get(TenantSecret, UUID(secret_id))
-    if not row or str(row.tenant_id) != tenant_id:
+    if not row or row.type == ALERT_SECRET or str(row.tenant_id) != tenant_id:
         raise HTTPException(status_code=404, detail="Secret not found")
     await db.delete(row)
     await db.commit()

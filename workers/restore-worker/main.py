@@ -1421,7 +1421,7 @@ async def _post_export_notification(url: str, payload: Dict) -> None:
     if resp.status_code >= 300:
         print(
             f"[restore-worker] export-completed notify rejected (non-fatal): "
-            f"HTTP {resp.status_code} {resp.text[:200]}",
+            f"HTTP {resp.status_code}",
             flush=True,
         )
 
@@ -3626,7 +3626,7 @@ class RestoreWorker:
                     from shared.config import settings as _cfg_ns
 
                     user_email, user_display_name = "", "User"
-                    uid = (message or {}).get("userId") or (message or {}).get("user_id")
+                    uid = spec.get("userId") or (message or {}).get("userId") or (message or {}).get("user_id")
                     if uid:
                         try:
                             from shared.models import PlatformUser as _PlatformUser
@@ -3661,7 +3661,7 @@ class RestoreWorker:
                         },
                     )
                 except Exception as _notify_err:
-                    print(f"[restore-worker] export-completed notify failed (non-fatal): {_notify_err}")
+                    print(f"[restore-worker] export-completed notify failed (non-fatal): {type(_notify_err).__name__}")
 
             return {
                 "exported_count": result["exported_count"],
