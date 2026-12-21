@@ -132,9 +132,10 @@ def client(monkeypatch):
     _js.app.dependency_overrides.clear()
 
 
-def test_zip_download_streams_without_buffering(client):
+@pytest.mark.parametrize("prefix", ["jobs/export", "exports"])
+def test_zip_download_streams_without_buffering(client, prefix):
     tc, job, shard = client
-    r = tc.get(f"/api/v1/jobs/export/{job.id}/download")
+    r = tc.get(f"/api/v1/{prefix}/{job.id}/download")
     assert r.status_code == 200
     assert r.content == b"".join(CHUNKS)
     assert r.headers["content-length"] == str(sum(len(c) for c in CHUNKS))

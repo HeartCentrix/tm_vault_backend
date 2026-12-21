@@ -426,7 +426,6 @@ async def vm_volume_download(request: Request):
 @app.post("/api/v1/jobs/export")
 @app.get("/api/v1/jobs/export/{job_id}/status")
 @app.get("/api/v1/exports/{job_id}/download")
-@app.get("/api/v1/exports/{job_id}/download")
 @app.get("/api/v1/jobs/export/{job_id}/download")
 async def restore(request: Request):
     return await proxy_request("job", request.url.path, request)

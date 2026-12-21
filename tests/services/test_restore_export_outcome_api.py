@@ -139,3 +139,9 @@ def test_partial_error_only_uses_safe_summary():
 def test_partial_fails_without_inventing_an_attempted_total():
     job = _job("EXPORT", {"failed_count": 1, "failed_items": [{"reason": "HTTP 500"}]})
     assert job_outcome(job)["summary"] == "1 item failed · Provider service error"
+
+
+def test_status_matches_browser_partial_recovery_contract(recovery_contract):
+    body = _helper("services/job-service/main.py", "_job_status_body", job_outcome=job_outcome)
+    result = dict(RESTORE_RESULT, manual_actions=["Review two messages."])
+    assert body(_job("RESTORE", result)) == recovery_contract["partial"]

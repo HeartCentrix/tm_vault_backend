@@ -3285,6 +3285,7 @@ async def get_export_status(
     return _job_status_body(job)
 
 
+@app.get("/api/v1/exports/{job_id}/download")
 @app.get("/api/v1/jobs/export/{job_id}/download")
 async def download_export_zip(
     job_id: str,

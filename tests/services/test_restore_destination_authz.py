@@ -782,3 +782,15 @@ def test_stamped_job_resource_id_is_always_in_the_check():
     )
     r = _client(sess, _token()).get(f"/api/v1/jobs/export/{job.id}/status")
     assert r.status_code == 403, r.text
+
+
+def test_recovery_routes_match_browser_contract(recovery_contract):
+    from starlette.routing import Match
+
+    for signature in [*recovery_contract["routes"].values(), "GET /exports/{job_id}/download"]:
+        method, path = signature.split()
+        path = "/api/v1" + path.replace("{job_id}", recovery_contract["partial"]["jobId"])
+        scope = {"type": "http", "method": method, "path": path}
+        matches = [route for route in _js.app.routes if route.matches(scope)[0] == Match.FULL]
+        assert len(matches) == 1, (signature, matches)
+        assert matches[0].path == "/api/v1" + signature.split()[1]
