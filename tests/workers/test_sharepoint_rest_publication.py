@@ -25,7 +25,7 @@ def run_row():
     tree = ast.parse(path.read_text())
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_backup_sp_rest_row")
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_sp_row_version", "_sp_content_key", "_reusable_sp_copy", "_sp_fields_raw")]
-    state = {"uploads": [], "rows": [], "db_fail": False, "metadata_calls": 0}
+    state = {"backend": uuid.uuid4(), "uploads": [], "rows": [], "db_fail": False, "metadata_calls": 0}
     stats = {k: 0 for k in ("rest_rows", "rest_fail", "rest_files_ok", "rest_bytes")}
 
     class Session:
@@ -74,7 +74,7 @@ def run_row():
                 yield chunk
         worker = SimpleNamespace(worker_id="test", backup_semaphore=asyncio.Semaphore(1))
         await ns[fn.name](worker, resource=SimpleNamespace(id=uuid.uuid4()), tenant=SimpleNamespace(id=uuid.uuid4()),
-            snapshot=SimpleNamespace(id=uuid.uuid4()), graph_client=SimpleNamespace(
+            snapshot=SimpleNamespace(id=uuid.uuid4(), backend_id=state["backend"]), graph_client=SimpleNamespace(
                 get_sharepoint_file_metadata_via_rest=get_meta, stream_sharepoint_file_via_rest=stream),
             shard=None, container="container", stats=stats, work={
                 "row": {"Id": 1, "FileRef": "/sites/a/x", "FileLeafRef": "x", "FileSystemObjectType": 0,
@@ -128,7 +128,9 @@ async def test_valid_content_and_metadata_published(run_row):
     await run()
     assert stats["rest_fail"] == 0
     assert stats["rest_files_ok"] == 1
-    assert state["rows"][0]["content_hash"] == hashlib.sha256(b"abc").hexdigest()
+    receipt = state["rows"][0]
+    assert receipt["content_hash"] == receipt["content_checksum"] == hashlib.sha256(b"abc").hexdigest()
+    assert receipt["backend_id"] == state["backend"]
 
 
 async def test_listed_file_identity_skips_the_first_metadata_request(run_row):
@@ -157,12 +159,15 @@ async def test_restamped_file_with_unchanged_content_reuses_the_stored_copy(run_
     # content version did not) and the row worker downloaded it again. Reuse the stored blob.
     run, state, stats = run_row
     listed = {"Length": "3", "ETag": '"{F},24"', "ContentTag": "{F},24,3", "UniqueId": "f", "UIVersionLabel": "18.0"}
-    previous = {"row_version": "f|23", "blob_path": "prior/blob", "content_hash": "h", "content_size": 3,
+    previous = {"backend_id": uuid.uuid4(), "content_checksum": "h", "encryption_key_id": "key-v1",
+                "backup_version": 2, "row_version": "f|23", "blob_path": "prior/blob", "content_hash": "h", "content_size": 3,
                 "ghosted": False, "file": {**listed, "ETag": '"{F},23"', "ContentTag": "{F},23,3"}}
     await run(listed=listed, previous=previous)
     assert not state["uploads"] and state["metadata_calls"] == 0
     row = state["rows"][0]
     assert (row["blob_path"], row["content_hash"], row["content_size"]) == ("prior/blob", "h", 3)
+    for field in ("backend_id", "content_checksum", "encryption_key_id", "backup_version"):
+        assert row[field] == previous[field]
     assert row["metadata"]["file"] == listed          # the new version is what this restore point records
     assert stats["rest_reused"] == 1 and stats["rest_fail"] == 0
 

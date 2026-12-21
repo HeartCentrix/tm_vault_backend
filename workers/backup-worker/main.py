@@ -24955,7 +24955,8 @@ class BackupWorker:
             if prev is None:
                 return {}
             rows = (await sess.execute(_text("""
-                SELECT external_id, blob_path, content_hash, content_size,
+                SELECT external_id, blob_path, content_hash, content_size, backend_id, content_checksum,
+                       encryption_key_id, backup_version,
                        metadata->>'row_version' AS row_version, metadata->>'ghosted' AS ghosted, metadata->'file' AS file
                 FROM snapshot_items_effective(:prev) WHERE metadata->>'source' = 'sp_rest'
                   AND metadata->>'site_id' = :site AND metadata->>'row_version' IS NOT NULL"""),
@@ -32923,7 +32924,12 @@ class BackupWorker:
                     folder_path=item_folder_path,
                     content_size=downloaded_bytes if blob_path else size,
                     content_hash=content_hash,
-                    content_checksum=None,
+                    # A reused file still belongs to its original storage backend.
+                    backend_id=previous["backend_id"] if reused and blob_path else snapshot.backend_id,
+                    content_checksum=(previous.get("content_checksum") if reused
+                                      else content_hash if blob_path else None),
+                    encryption_key_id=previous.get("encryption_key_id") if reused else None,
+                    backup_version=previous.get("backup_version", 1) if reused else 1,
                     blob_path=blob_path,
                     # DB column name — the ORM attr extra_data maps to
                     # column "metadata" (see backup_single_file note).

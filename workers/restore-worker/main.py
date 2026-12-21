@@ -42,6 +42,7 @@ from shared.message_bus import message_bus
 from shared.config import settings
 from shared.mail_raw import attachment_parent, attachments_skipped_at_backup, email_blob_reader, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
+from shared.drive_integrity import verified_drive_stream, verify_drive_bytes
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
 from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, failed_items, item_done, item_failed,
@@ -4635,42 +4636,13 @@ class RestoreWorker:
         if outcome.outcome in ("failed", "skipped"):
             raise RuntimeError(outcome.reason or "onedrive restore failed")
 
-    async def _read_sharepoint_file_bytes(self, item: SnapshotItem) -> Optional[bytes]:
-        """Fetch a SharePoint item's captured bytes from object storage.
-
-        Mirrors ``OneDriveRestoreEngine._read_blob_bytes``. SharePoint
-        bytes have shipped under two containers: drive-walked files go
-        through ``backup_single_file`` → the "files" container, while
-        REST-walked catalog/list files land in "sharepoint" — so both
-        are tried. Returns None when the item has no blob or the blob
-        is unreadable in either container.
-        """
-        blob_path = getattr(item, "blob_path", None)
-        if not blob_path:
-            return None
-        tenant_id = str(item.tenant_id)
-        shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
-        for workload in ("files", "sharepoint"):
-            container = azure_storage_manager.get_container_name(tenant_id, workload)
-            try:
-                data = await shard.download_blob(container, blob_path)
-            except Exception as exc:
-                print(
-                    f"[{self.worker_id}] [SP-RESTORE] blob read "
-                    f"{container}/{blob_path} failed: {type(exc).__name__}: {exc}",
-                    flush=True,
-                )
-                continue
-            if data is not None:
-                return data
-        return None
-
     async def _sharepoint_blob_location(
         self, item: SnapshotItem,
     ) -> Optional[Tuple[str, int]]:
         """Probe which container holds the item's captured bytes and the
         blob's authoritative size — WITHOUT downloading it. Same
-        two-container search as ``_read_sharepoint_file_bytes``.
+        two-container search for drive and REST captures. The returned
+        container is used for both buffered and streaming reads.
 
         Returns ``(container, size)``, or None only when the blob is
         CONFIRMED absent in both containers. A probe error with no hit
@@ -5124,9 +5096,9 @@ class RestoreWorker:
             result = await graph_client.upload_large_file_stream_to_drive(
                 drive_id=drive_id,
                 drive_path=target_path,
-                byte_iter=self._iter_sharepoint_blob_stream(
+                byte_iter=verified_drive_stream(item, self._iter_sharepoint_blob_stream(
                     item, container, settings.SHAREPOINT_RESTORE_CHUNK_BYTES,
-                ),
+                ), total_size),
                 total_size=total_size,
                 chunk_size=settings.SHAREPOINT_RESTORE_CHUNK_BYTES,
                 conflict_behavior="replace",
@@ -5185,18 +5157,30 @@ class RestoreWorker:
         # 0-byte files while the job reported success.
         file_content = raw_data.get("content")
         stream_plan: Optional[Tuple[str, int]] = None
-        if not file_content and getattr(item, "blob_path", None):
+        if getattr(item, "blob_path", None):
             loc = await self._sharepoint_blob_location(item)
+            file_content = None
             if loc and loc[1] > settings.SHAREPOINT_RESTORE_STREAMING_THRESHOLD_BYTES:
                 stream_plan = loc
-        if stream_plan is None and not file_content:
-            file_content = await self._read_sharepoint_file_bytes(item)
-            if file_content is None:
-                raise RuntimeError(
-                    f"no captured content for {item.item_type} {item.external_id} "
-                    f"(blob_path={getattr(item, 'blob_path', None)!r}) — "
-                    "refusing to upload an empty body"
-                )
+            elif loc:
+                container, size = loc
+                shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
+                file_content = await shard.download_blob(container, item.blob_path)
+                if file_content is not None:
+                    verify_drive_bytes(item, file_content, size)
+        elif file_content:
+            # Legacy inline captures have no object location.
+            if isinstance(file_content, str):
+                file_content = file_content.encode("utf-8")
+            verify_drive_bytes(item, file_content, None)
+        else:
+            file_content = None
+        if stream_plan is None and file_content is None:
+            raise RuntimeError(
+                f"no captured content for {item.item_type} {item.external_id} "
+                f"(blob_path={getattr(item, 'blob_path', None)!r}) — "
+                "refusing to upload an empty body"
+            )
         file_name = raw_data.get("name", item.name or f"restored_{item.external_id}")
 
         # Land in the file's own library, inside its own sub-folder ('{site}/lists/{library}/sub' is the

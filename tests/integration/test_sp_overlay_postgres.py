@@ -261,6 +261,8 @@ async def test_previous_rows_and_lists_are_read_through_the_overlay(site):
     rows = await site.worker._previous_sp_rest_rows(snap, SITE)
     assert sorted(rows) == ["assets:0", "assets:1", "assets:2", "tasks:1", "tasks:2", "tasks:3"]
     assert rows["tasks:2"]["row_version"] == "2"
+    assert rows["assets:0"]["backend_id"] == snap.backend_id
+    assert {"content_checksum", "encryption_key_id", "backup_version"} <= rows["assets:0"].keys()
     prior_id, lists = await site.worker._previous_sp_lists(snap, SITE)
     assert prior_id == sid and sorted(lists) == ["assets", "tasks"]
 
