@@ -5390,14 +5390,15 @@ class RestoreWorker:
             flush=True,
         )
 
+    def _calendar_event_payload(self, item):
+        if item.item_type != "CALENDAR_EVENT":
+            raise ValueError("Expected a calendar event")
+        raw = self._get_item_metadata(item).get("raw")
+        return raw if isinstance(raw, dict) else {}
+
     async def _calendar_restore_state(self, graph_client, resource, items):
         events = [it for it in items if it.item_type == "CALENDAR_EVENT"]
-
-        def raw_event(item):
-            raw = self._get_item_metadata(item).get("raw")
-            return raw if isinstance(raw, dict) else {}
-
-        children = _series_children_restored_by_master(events, raw_event)
+        children = _series_children_restored_by_master(events, self._calendar_event_payload)
         done = await self._restored_event_keys(graph_client, resource) if events and job_resumed() else {}
         return children, done
 
@@ -5406,7 +5407,7 @@ class RestoreWorker:
         if existing:
             user_id = _calendar_graph_user_id(resource)
             cancellations = await self._replay_event_cancellations(
-                graph_client, user_id, existing, self._get_item_metadata(item).get("raw") or {},
+                graph_client, user_id, existing, self._calendar_event_payload(item),
                 check_existing=True)
             missing = await self._replay_event_attachments(
                 session, graph_client, user_id, item, existing, check_existing=True)
@@ -5428,9 +5429,8 @@ class RestoreWorker:
 
         Return separate counts of failed cancellations and failed attachments.
         """
-        meta = self._get_item_metadata(event_item)
-        raw_event = meta.get("raw") or {}
-        if not isinstance(raw_event, dict) or not raw_event:
+        raw_event = self._calendar_event_payload(event_item)
+        if not raw_event:
             raise ValueError(f"CALENDAR_EVENT {event_item.id} has no usable raw payload")
 
         # Tier 2 USER_CALENDAR resources carry external_id = "{user}:calendar";
