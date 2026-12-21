@@ -232,7 +232,9 @@ async def test_hosted_image_the_export_names_is_recorded_missing_not_a_failed_ch
             "(SELECT 'COMPLETED' AS status, extra_data FROM snapshots WHERE id=:s) ps"),
             {"s": scope.snapshot_id})
     details = snapshot_issue_details(issue, None)
-    assert details["chatSourceExclusions"] == {"metadataOnlyItems": 1, "fileBytesCaptured": False}
+    shown = details["chatSourceExclusions"]
+    assert shown["metadataOnlyItems"] == 1 and shown["fileBytesCaptured"] is False
+    assert [c["chatId"] for c in shown["chats"]] == ["x-tenant"] and sum(r["count"] for r in shown["chats"][0]["reasons"]) == 1
     assert "chatGaps" not in details
 
 

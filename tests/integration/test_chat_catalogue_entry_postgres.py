@@ -1274,6 +1274,15 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
         await session.execute(text("UPDATE chat_capture_attempts SET created_at = created_at - interval '49 hours'"))
     settled, result = await cycle()
     assert result["outcome"] == "complete", result
+    # The settled refusal stays visible to the customer: which chat, which file, Microsoft's answer.
+    from shared.batch_rollup import SNAPSHOT_ISSUE_SQL, snapshot_issue_details
+    async with store.factory() as db:
+        issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT status, extra_data FROM snapshots WHERE id=:s) ps"),
+                                {"s": settled.snapshot_id})
+    assert snapshot_issue_details(issue, None)["chatSourceExclusions"] == {
+        "metadataOnlyItems": 1, "fileBytesCaptured": False, "chats": [{"chatId": "locked", "name": "Locked file",
+            "reasons": [{"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "count": 1}],
+            "examples": ["locked.docx"]}], "chatsTotal": 1}
     assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(settled.snapshot_id)
     source.message_calls.clear()
     following, result = await cycle()

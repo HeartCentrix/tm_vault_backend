@@ -351,11 +351,14 @@ SNAPSHOT_ISSUE_SQL = (
     "'archive', ps.extra_data::jsonb->'archive_failure_breakdown', "
     "'chats', (SELECT jsonb_agg(jsonb_build_object('incomplete', v->'incomplete_chats', "
     "'incomplete_count', v->'incomplete_chat_count', 'inaccessible', v->'inaccessible_chats', "
-    "'fallback', v->'export_fallback_chats', 'names', v->'chat_names')) "
+    "'fallback', v->'export_fallback_chats', 'excluded', v->'source_exclusion_chats', 'names', v->'chat_names')) "
     "FROM jsonb_each(CASE WHEN jsonb_typeof(ps.extra_data::jsonb->'chat_catalogue_scopes') = 'object' "
     "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) "
     "WHEN ps.status::text = 'COMPLETED' AND ps.extra_data->'chat_source_exclusions' IS NOT NULL "
-    "THEN jsonb_build_object('source_exclusions', ps.extra_data->'chat_source_exclusions') END")
+    "THEN jsonb_build_object('source_exclusions', ps.extra_data->'chat_source_exclusions', "
+    "'chats', (SELECT jsonb_agg(jsonb_build_object('excluded', v->'source_exclusion_chats', 'names', v->'chat_names')) "
+    "FROM jsonb_each(CASE WHEN jsonb_typeof(ps.extra_data::jsonb->'chat_catalogue_scopes') = 'object' "
+    "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) END")
 
 ISSUE_LIST_CAP = 50
 
@@ -390,6 +393,27 @@ def _chat_gaps(issue, out):
         out["chatGaps"] = chat_gaps
 
 
+def _excluded_chats(issue):
+    """Chats whose files Microsoft would not serve (settled, metadata kept): name, reasons with HTTP status
+    and code, a few file names. From the snapshot's chat scopes (source_exclusion_chats)."""
+    out = []
+    for scope in issue.get("chats") or ():
+        if not isinstance(scope, dict) or not isinstance(scope.get("excluded"), list):
+            continue
+        names = scope.get("names") if isinstance(scope.get("names"), dict) else {}
+        for entry in scope["excluded"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("reasons"), dict):
+                continue
+            reasons = []
+            for why, count in sorted(entry["reasons"].items()):
+                reason, status, code = (str(why).split("|") + ["", ""])[:3]
+                reasons.append({"reason": reason or None, "httpStatus": int(status) if status.isdigit() else None,
+                                "code": code or None, "count": count})
+            out.append({"chatId": entry.get("chat_id"), "name": names.get(entry.get("chat_id")), "reasons": reasons,
+                        "examples": [n for n in entry.get("names") or () if isinstance(n, str)]})
+    return out
+
+
 def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, Any]:
     """Drilldown fields from SNAPSHOT_ISSUE_SQL, including completed chats with exclusions.
 
@@ -403,6 +427,9 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, An
     excluded = issue.get("source_exclusions")
     if type(excluded) is int and excluded > 0:
         out["chatSourceExclusions"] = {"metadataOnlyItems": excluded, "fileBytesCaptured": False}
+        chats = _excluded_chats(issue)
+        if chats:
+            out["chatSourceExclusions"].update(chats=chats[:ISSUE_LIST_CAP], chatsTotal=len(chats))
     archive = issue.get("archive")
     if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
         out["archiveGaps"] = archive

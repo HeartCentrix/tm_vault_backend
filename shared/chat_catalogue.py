@@ -31,7 +31,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PGUUID, insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from shared.chat_catalogue_identity import (
-    SOURCE_UNAVAILABLE_FIELD,
+    SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD,
     CaptureEvidence, CaptureLease, CaptureResult, CapturedChatItem, InventoryDigest,
     ChatCaptureScope, ChatContentDescriptor, StageResult,
     _digest, _payload, authentication_context_fingerprint,
@@ -736,6 +736,7 @@ async def _staged(session, inventory, scope):
     rows = await session.stream(statement.execution_options(yield_per=25, populate_existing=True))
     digest = InventoryDigest(authentication_context_fingerprint(scope), hash_version)
     logical_bytes = durable = primary_item_count = unavailable_item_count = item_required = with_content = 0
+    unavailable_reasons, unavailable_names = {}, []
     previous = None
     async for row in rows:
         key, version, obj = row[0], row[1], row[2]
@@ -770,7 +771,15 @@ async def _staged(session, inventory, scope):
         primary_item_count += int(item.item_type not in _CHILD_TYPES)
         # Settlement's source_unavailable_items (was SQL: object_id IS NULL AND payload->>field = 'true').
         flag = item.payload.get(SOURCE_UNAVAILABLE_FIELD) if isinstance(item.payload, Mapping) else None
-        unavailable_item_count += int(version.object_id is None and (flag is True or flag == "true"))
+        if version.object_id is None and (flag is True or flag == "true"):
+            unavailable_item_count += 1
+            # Why, for the customer's view of the backup: reason|HTTP status|code -> count, a few file names.
+            info = item.payload.get(SOURCE_EXCLUSION_FIELD)
+            info = info if isinstance(info, Mapping) else {}
+            why = "|".join(str(info.get(k) or "") for k in ("reason", "http_status", "code"))
+            unavailable_reasons[why] = unavailable_reasons.get(why, 0) + 1
+            if len(unavailable_names) < 5 and isinstance(item.payload.get("name"), str):
+                unavailable_names.append(item.payload["name"][:200])
     await rows.close()
     # Only this chat's keys: counting every row of the snapshot made each chat of a FULL run O(snapshot).
     # EXISTS keeps the ownership test a per-row primary-key probe (an OR across an outer join planned a
@@ -854,7 +863,8 @@ async def _staged(session, inventory, scope):
     gaps += [{"kind": "unmanifested_child", "logical_key": key} for key in sorted(unmanifested)]
     source_hash, representation_hash = digest.hexdigests()
     return SimpleNamespace(item_count=digest.count, logical_bytes=logical_bytes, primary_item_count=primary_item_count,
-        unavailable_item_count=unavailable_item_count,
+        unavailable_item_count=unavailable_item_count, unavailable_reasons=unavailable_reasons,
+        unavailable_names=unavailable_names,
         source_hash=source_hash, representation_hash=representation_hash, durable=durable, required=required, gaps=gaps,
         item_required=item_required, with_content=with_content, uploaded=uploaded)
 
@@ -913,7 +923,10 @@ def _coverage(scope, items):
 
 def _counters(staged):
     """Per-inventory counts settlement sums one row per chat instead of re-reading every message."""
-    return {"primary_item_count": staged.primary_item_count, "unavailable_item_count": staged.unavailable_item_count}
+    counters = {"primary_item_count": staged.primary_item_count, "unavailable_item_count": staged.unavailable_item_count}
+    if staged.unavailable_reasons:
+        counters.update(unavailable_reasons=staged.unavailable_reasons, unavailable_names=staged.unavailable_names)
+    return counters
 
 
 async def publish_inventory(session, *, lease: CaptureLease, copy_evidence=None) -> CaptureResult:
