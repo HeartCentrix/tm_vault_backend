@@ -40,7 +40,7 @@ from shared.models import (
 )
 from shared.message_bus import message_bus
 from shared.config import settings
-from shared.mail_raw import attachment_parent, attachments_skipped_at_backup, email_blob_reader, load_mail_raw, raw_in_blob
+from shared.mail_raw import attachment_parent, attachments_skipped_at_backup, email_blob_reader, export_mail_key, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.drive_integrity import verified_drive_stream, verify_drive_bytes
 from shared.worker_logging import ensure_worker_stdout_logging
@@ -92,36 +92,42 @@ async def _picked_snapshots(session, picked_uuids, explicit=False):
     Each pick reads its resource's whole point (history included), so two listed points of one mailbox
     exported every item twice. With ``explicit`` item ids the older points stay, marked superseded:
     they contribute only the explicitly picked rows (a picked row may live only in an older point).
-    Chat-catalogue picks read their exact snapshot (no history) and are all kept."""
+    Chat inventories use exact captured rows. Keep their picks separate from
+    legacy history when the same resource spans both formats."""
     rows = (await session.execute(select(Snapshot).where(Snapshot.id.in_(picked_uuids))
                                   .order_by(Snapshot.created_at.desc(), Snapshot.id.desc()))).scalars().all()
     seen: set = set()
     picked, superseded = [], set()
     for row in rows:
-        if (row.extra_data or {}).get("chat_inventory_format") != 1:
-            if row.resource_id in seen:
-                if not explicit:
-                    continue
-                superseded.add(row.id)
-            seen.add(row.resource_id)
+        scope = (row.resource_id, (row.extra_data or {}).get("chat_inventory_format") == 1)
+        if scope in seen:
+            if not explicit:
+                continue
+            superseded.add(row.id)
+        seen.add(scope)
         picked.append(row)
     return picked, superseded
 
 
 async def _point_read(session, picked):
-    """The Recovery anchor read of restore point ``picked`` - the same restore point, row source, dedup key
-    and live rule as browse (shared.snapshot_reuse.restore_point) - as ``(entity, key, family types,
-    sibling ids)``; None when it has no anchor (today's sibling union)."""
+    """One resource per read. Graph identifiers are local to a resource and type."""
     from sqlalchemy import String, cast, func
     from shared.snapshot_reuse import point_entity, resource_item_types, restore_point
+    if (picked.extra_data or {}).get("chat_inventory_format") == 1:
+        from shared.snapshot_reuse import chat_rows
+        ids = [picked.reuse_chain_root_id or picked.id]
+        entity, _ = await chat_rows(session, ids)
+        # No logical dedup key: the catalogue is already the exact inventory.
+        # Graph ids can repeat across threads in that inventory.
+        return entity, None, (), ids
     point = await restore_point(session, picked.id, None)
-    if point is None:
-        return None
     sibling_ids = list((await session.execute(select(Snapshot.id).where(
         Snapshot.resource_id == picked.resource_id,
         Snapshot.created_at <= picked.created_at,
         Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES),
     ))).scalars().all())
+    if point is None:
+        return SnapshotItem, SnapshotItem.external_id, (), sibling_ids
     other = sorted(await resource_item_types(session, sibling_ids) - set(point.fam))
     entity = point_entity(point, sibling_ids, other)
     return entity, func.coalesce(entity.external_id, cast(entity.id, String)), point.fam, sibling_ids
@@ -231,17 +237,6 @@ async def _export_resource_labels(session, snapshot_ids):
     return by_snapshot, to_resource, by_resource, primary
 
 
-def _point_latest(entity, key, *columns):
-    """Newest row per (item type, item) of a point read."""
-    return (select(*(columns or (entity,))).order_by(entity.item_type, key, entity.created_at.desc(), entity.id.desc())
-            .distinct(entity.item_type, key))
-
-
-def _point_live(item, fam) -> bool:
-    """Browse's live rule: an item whose newest row is a deletion is gone at this point."""
-    return not (getattr(item, "is_deleted", False) and (item.item_type in fam or item.item_type in _FILE_TOMBSTONE_TYPES))
-
-
 def _selection_clause(entity, item_ids, folder_paths):
     """OR of picked ids, folder prefixes and exact folders on ``entity`` (SnapshotItem or a
     chat_rows alias); None when nothing narrows the snapshot."""
@@ -260,24 +255,62 @@ def _selection_clause(entity, item_ids, folder_paths):
     return or_(*clauses) if clauses else false()
 
 
-def _select_live_folder(stmt, entity, item_ids, folder_paths, *, point=False, count=False):
-    """Match folder membership after DISTINCT ON has resolved moves and deletions.
+def _selection_modes(item_ids, folders, older):
+    # Explicit versions stay independent of the live folder expansion.
+    if item_ids:
+        yield True
+    if not older and (folders or not item_ids):
+        yield False
 
-    With no folder scope keep exact row picks, including historical versions.
-    Reapply the keyset order outside the subquery before a caller limits the page.
+
+def _point_selection(read, item_ids, folders, excluded, explicit, *, cursor=None, item_types=None):
+    """Shared selection for ZIP, preflight and paged PST reads.
+
+    Match folders and exclusions after newest-wins, or a move, deletion or
+    explicitly selected newest row would expose an earlier copy.
     """
-    if not folder_paths:
-        return stmt.where(_selection_clause(entity, item_ids, [])) if item_ids else stmt
-    from sqlalchemy import String, cast, func
+    from sqlalchemy import String, cast, func, tuple_
     from sqlalchemy.orm import aliased
-    latest = stmt.subquery()
-    if count:
-        return select(latest).where(_selection_clause(latest.c, item_ids, folder_paths))
-    row = aliased(SnapshotItem, latest, adapt_on_names=True)
-    scoped = select(row).where(_selection_clause(row, item_ids, folder_paths))
-    if point:
-        return scoped.order_by(row.item_type, func.coalesce(row.external_id, cast(row.id, String)))
-    return scoped.order_by(row.external_id)
+    entity, key, family, siblings = read
+    stmt = select(entity)
+    newest = entity.created_at
+    if key is None:
+        stmt = stmt.where(entity.snapshot_id.in_(siblings))
+    elif entity is SnapshotItem:
+        stmt = stmt.join(Snapshot, Snapshot.id == entity.snapshot_id).where(
+            entity.snapshot_id == any_(bindparam(None, siblings, type_=ARRAY(PGUUID(as_uuid=True)))))
+        newest = Snapshot.created_at
+    if item_types:
+        stmt = stmt.where(entity.item_type.in_(item_types))
+    if explicit or key is None:
+        stmt = stmt.order_by(entity.id)
+        if explicit:
+            stmt = stmt.where(entity.id.in_(item_ids))
+        else:
+            if folders:
+                stmt = stmt.where(_selection_clause(entity, [], folders))
+            if item_ids:
+                stmt = stmt.where(entity.id.notin_(item_ids))
+        if cursor is not None:
+            stmt = stmt.where(entity.id > cursor)
+        row = entity
+    else:
+        if cursor is not None:
+            stmt = stmt.where(tuple_(entity.item_type, key) > tuple_(*cursor))
+        latest = (stmt.distinct(entity.item_type, key)
+                  .order_by(entity.item_type, key, newest.desc(), entity.id.desc()).subquery())
+        row = aliased(SnapshotItem, latest, adapt_on_names=True)
+        order_key = row.external_id if entity is SnapshotItem else func.coalesce(row.external_id, cast(row.id, String))
+        stmt = select(row).order_by(row.item_type, order_key)
+        if folders:
+            stmt = stmt.where(_selection_clause(row, [], folders))
+        if item_ids:
+            stmt = stmt.where(row.id.notin_(item_ids))
+    if excluded:
+        stmt = stmt.where(row.id.notin_(excluded))
+    deleted_types = sorted(set(family) | set(_FILE_TOMBSTONE_TYPES))
+    return stmt.where(~(row.is_deleted.is_(True) & row.item_type.in_(deleted_types))).execution_options(
+        populate_existing=True)
 
 
 async def _power_bi_point(session, picked, item_ids, folders):
@@ -1398,10 +1431,6 @@ async def _post_export_notification(url: str, payload: Dict) -> None:
 _FILE_TOMBSTONE_TYPES = ("ONEDRIVE_FILE", "FILE", "SHAREPOINT_FILE", "CALENDAR_EVENT", "USER_CONTACT", "CONTACT")
 
 
-def _is_file_tombstone(item) -> bool:
-    return bool(getattr(item, "is_deleted", False)) and getattr(item, "item_type", None) in _FILE_TOMBSTONE_TYPES
-
-
 class TerminalStatePersistFailed(Exception):
     """A restore whose terminal status (either outcome) could not be written. consume_queue
     acks every other outcome; this one is redelivered (resume path) so the
@@ -1820,32 +1849,9 @@ class RestoreWorker:
     ) -> List[SnapshotItem]:
         """Resolve the SnapshotItems a restore job should process.
 
-        Three modes, in priority order:
-
-          * ``folder_paths`` OR ``excluded_item_ids`` given → delegate to
-            ``shared.folder_resolver.resolve_selection`` which handles
-            id ∪ folder-prefix ∪ exact-folder-match in one indexed SQL
-            round-trip. Single snapshot id (first of ``snapshot_ids``)
-            is used — the Files folder-select v2 payload is
-            single-snapshot by contract.
-          * ``item_ids`` given → strict lookup by id. The user picked
-            specific items in the UI; restore exactly those.
-          * only ``snapshot_ids`` given → point-in-time fan-out. Because
-            M365 backups are delta-based, a single INCREMENTAL snapshot
-            holds only rows that changed since the prior run. Restoring
-            just that one snapshot would replay the delta alone and leave
-            the target mailbox / drive missing every item captured in an
-            earlier snapshot but untouched in this one.
-
-            Fix: for each picked snapshot, resolve every sibling snapshot
-            of the same resource with ``created_at <= picked.created_at``
-            and union them. Then dedupe by ``external_id`` with newest-
-            wins semantics via ``DISTINCT ON``. An item edited or moved
-            in a later snapshot gets its newest captured state; untouched
-            items come through from the original FULL snapshot.
-
-            Mirrors ``_resolve_sibling_snapshot_ids`` in snapshot-service
-            so the restore matches what the Recovery UI was showing.
+        Each resource contributes its newest listed point. Explicit row
+        picks can also come from earlier points. Expand folders on the
+        live inventory and subtract exclusions after resolving versions.
         """
         folder_paths = folder_paths or []
         excluded_item_ids = excluded_item_ids or []
@@ -1873,87 +1879,25 @@ class RestoreWorker:
         picked_uuids = [uuid.UUID(sid) for sid in snapshot_ids]
         picked_rows, superseded = await _picked_snapshots(session, picked_uuids, bool(item_ids))
 
-        # ── Sibling-snapshot union ──────────────────────────────────────
-        # Delta-based backups: a single INCREMENTAL snapshot only contains
-        # rows that changed in that interval. The user-picked snapshot may
-        # be empty/sparse while older sibling snapshots hold the bulk of
-        # the content. Union ALL siblings of the same resource with
-        # created_at <= picked.created_at, then DISTINCT ON (external_id)
-        # with newest-wins. This applies uniformly to:
-        #   - snapshot-only exports
-        #   - folder_paths-filtered exports (the user-reported bug)
-        #   - item_ids-filtered exports when combined with folder_paths
-        sibling_ids: set = set()
-        catalogue_ids = set()
-        point_rows: list = []
-        point_picked = False
-        if picked_rows:
-            for picked in picked_rows:
-                if (picked.extra_data or {}).get("base_full_snapshot_id") and picked.extra_data.get("workspace_id"):
-                    point_rows += await _power_bi_point(
-                        session, picked, item_ids, [] if picked.id in superseded else folder_paths)
-                    point_picked = True
-                    continue
-                if (picked.extra_data or {}).get("chat_inventory_format") == 1:
-                    self._require_catalogue_restore_point(picked)
-                    # A backup whose every chat was unchanged reuses a full backup's rows.
-                    catalogue_ids.add(picked.reuse_chain_root_id or picked.id)
-                    continue
-                read = await _point_read(session, picked)
-                if read is not None:
-                    # A stamped restore point restores exactly what browse shows of it.
-                    entity, key, fam, _ = read
-                    stmt = _select_live_folder(
-                        _point_latest(entity, key), entity, item_ids,
-                        [] if picked.id in superseded else folder_paths, point=True,
-                    ).execution_options(populate_existing=True)
-                    point_rows += [r for r in (await session.execute(stmt)).scalars().all() if _point_live(r, fam)]
-                    point_picked = True
-                    continue
-                rows = (
-                    await session.execute(
-                        select(Snapshot.id).where(
-                            Snapshot.resource_id == picked.resource_id,
-                            Snapshot.created_at <= picked.created_at,
-                            Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES),
-                        )
-                    )
-                ).all()
-                sibling_ids.update(r[0] for r in rows)
-        if not sibling_ids and not catalogue_ids and not point_picked:
-            sibling_ids = set(picked_uuids)
-
-        # Build the newest-wins base query over all siblings.
-        base_stmt = (
-            select(SnapshotItem)
-            .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
-            .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
-            .distinct(SnapshotItem.external_id)
-        )
-
-        # Apply folder/item filters on top of the sibling-unioned base.
-        base_stmt = _select_live_folder(base_stmt, SnapshotItem, item_ids, folder_paths)
-
-        rows = list((await session.execute(base_stmt)).scalars().all()) if sibling_ids else []
-        # Newest-wins first, then drop items whose newest row is a deletion (a file deleted by then).
-        # An explicitly picked row read from two listed points of its resource exports once.
-        rows = [r for r in rows if not _is_file_tombstone(r)] + list({r.id: r for r in point_rows}.values())
-        if catalogue_ids:
-            # A chat overlay's unchanged chats are its base's rows (snapshot_items_effective).
-            from shared.snapshot_reuse import chat_rows
-            SI, scope = await chat_rows(session, catalogue_ids)
-            exact = select(SI).where(scope).execution_options(populate_existing=True)
-            selection = _selection_clause(SI, item_ids, folder_paths)
-            if selection is not None:
-                exact = exact.where(selection)
-            rows.extend((await session.execute(exact)).scalars().all())
-
-        # Excluded-id filtering happens client-side after newest-wins —
-        # excluded ids reference a specific row, not a logical item.
-        if excluded_item_ids:
-            excluded_uuids = {uuid.UUID(iid) for iid in excluded_item_ids}
-            rows = [r for r in rows if r.id not in excluded_uuids]
+        explicit = {uuid.UUID(i) for i in item_ids}
+        excluded = {uuid.UUID(i) for i in excluded_item_ids}
+        by_id = {}
+        for picked in picked_rows:
+            older = picked.id in superseded
+            extra = picked.extra_data or {}
+            if extra.get("base_full_snapshot_id") and extra.get("workspace_id"):
+                items = await _power_bi_point(session, picked, item_ids, [] if older else folder_paths)
+                by_id.update((r.id, r) for r in items)
+                continue
+            if extra.get("chat_inventory_format") == 1:
+                self._require_catalogue_restore_point(picked)
+            read = await _point_read(session, picked)
+            for exact in _selection_modes(explicit, folder_paths, older):
+                stmt = _point_selection(read, explicit, folder_paths, excluded, exact)
+                by_id.update((r.id, r) for r in (await session.execute(stmt)).scalars())
+        rows = list(by_id.values())
+        if excluded:
+            rows = [r for r in rows if r.id not in excluded]
 
         return await self._materialize_catalogue_selection(session, rows, snapshot_ids=snapshot_ids,
             excluded_item_ids=excluded_item_ids)
@@ -1975,6 +1919,8 @@ class RestoreWorker:
             return []
         snapshots = {s.id: s for s in (await session.execute(select(Snapshot).where(
             Snapshot.id == any_(bindparam(None, list({item.snapshot_id for item in rows}), type_=ARRAY(PGUUID(as_uuid=True))))))).scalars().all()}
+        for item in rows:
+            item._export_resource_id = snapshots[item.snapshot_id].resource_id
         catalogue_ids = {sid for sid, snap in snapshots.items() if (snap.extra_data or {}).get("chat_inventory_format") == 1}
         if not catalogue_ids:
             return rows
@@ -2056,80 +2002,21 @@ class RestoreWorker:
         picked_uuids = [uuid.UUID(sid) for sid in snapshot_ids]
         picked_rows, superseded = await _picked_snapshots(session, picked_uuids, bool(item_ids))
 
-        sibling_ids: set = set()
-        catalogue_ids = set()
-        excluded = [uuid.UUID(i) for i in excluded_item_ids]
-        point_total = 0
-        explicit_seen: set = set()
-        point_picked = False
-        if picked_rows:
-            for picked in picked_rows:
-                if (picked.extra_data or {}).get("chat_inventory_format") == 1:
-                    # Exact, like fetch_snapshot_items: the snapshot's effective rows (overlay-aware).
-                    catalogue_ids.add(picked.reuse_chain_root_id or picked.id)
-                    continue
-                read = await _point_read(session, picked)
-                if read is not None:
-                    entity, key, fam, _ = read
-                    inner = _point_latest(entity, key, entity.id, entity.item_type, entity.is_deleted, entity.folder_path)
-                    older = picked.id in superseded
-                    inner = _select_live_folder(inner, entity, item_ids, [] if older else folder_paths, count=True)
-                    latest = inner.subquery()
-                    live = ~(latest.c.is_deleted.is_(True)
-                             & latest.c.item_type.in_(sorted(set(fam) | set(_FILE_TOMBSTONE_TYPES))))
-                    if excluded:
-                        live &= latest.c.id.notin_(excluded)
-                    if older:
-                        # Only explicit ids the newer point of the resource did not already count.
-                        found = set((await session.execute(select(latest.c.id).where(live))).scalars().all())
-                        point_total += len(found - explicit_seen)
-                        explicit_seen |= found
-                    else:
-                        point_total += int((await session.execute(
-                            select(func.count()).select_from(latest).where(live))).scalar_one() or 0)
-                        if superseded:
-                            explicit_seen |= set((await session.execute(select(latest.c.id).where(
-                                live, latest.c.id.in_([uuid.UUID(i) for i in item_ids])))).scalars().all())
-                    point_picked = True
-                    continue
-                rows = (await session.execute(
-                    select(Snapshot.id).where(
-                        Snapshot.resource_id == picked.resource_id,
-                        Snapshot.created_at <= picked.created_at,
-                        Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES),
-                    )
-                )).all()
-                sibling_ids.update(r[0] for r in rows)
-        if not sibling_ids and not catalogue_ids and not point_picked:
-            sibling_ids = set(picked_uuids)
-        total = point_total
-        if catalogue_ids:
-            from shared.snapshot_reuse import chat_rows
-            SI, scope = await chat_rows(session, catalogue_ids)
-            exact = select(func.count()).select_from(SI).where(scope)
-            selection = _selection_clause(SI, item_ids, folder_paths)
-            if selection is not None:
-                exact = exact.where(selection)
-            if excluded:
-                exact = exact.where(SI.id.notin_(excluded))
-            total += int((await session.execute(exact)).scalar_one() or 0)
-        if not sibling_ids:
-            return total
-
-        # Inner: DISTINCT external_id newest-wins; outer: COUNT(*) of the live ones.
-        inner = (
-            select(SnapshotItem.id, SnapshotItem.item_type, SnapshotItem.is_deleted, SnapshotItem.folder_path)
-            .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
-            .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
-            .distinct(SnapshotItem.external_id)
-        )
-        latest = _select_live_folder(inner, SnapshotItem, item_ids, folder_paths, count=True).subquery()
-        live = ~(latest.c.is_deleted.is_(True) & latest.c.item_type.in_(_FILE_TOMBSTONE_TYPES))
-        if excluded:
-            live &= latest.c.id.notin_(excluded)
-        cnt = (await session.execute(select(func.count()).select_from(latest).where(live))).scalar_one()
-        return total + int(cnt or 0)
+        explicit = {uuid.UUID(i) for i in item_ids}
+        excluded = {uuid.UUID(i) for i in excluded_item_ids}
+        seen = set()
+        total = 0
+        for picked in picked_rows:
+            read = await _point_read(session, picked)
+            for exact in _selection_modes(explicit, folder_paths, picked.id in superseded):
+                selected = _point_selection(read, explicit, folder_paths, excluded, exact).order_by(None).subquery()
+                if exact:
+                    # Only user-picked ids can overlap between the selected points.
+                    seen.update((await session.execute(select(selected.c.id))).scalars())
+                else:
+                    total += (await session.execute(select(func.count()).select_from(selected))).scalar_one()
+        total += len(seen)
+        return total
 
     async def stream_snapshot_items_by_group(
         self,
@@ -2141,49 +2028,12 @@ class RestoreWorker:
         item_types: Optional[set] = None,
         batch_size: int = 1000,
     ):
-        """Yield ``(group_key, items_batch)`` tuples in stable order.
-
-        Bounded memory regardless of mailbox size: each batch is at most
-        ``batch_size`` items, and we re-open a fresh DB session per batch
-        so SQLAlchemy's identity map / ORM heap doesn't grow unboundedly.
-
-        Order: ``(item_type, folder_path, external_id)``. Items sharing
-        the leading two columns are emitted contiguously, so a downstream
-        consumer can detect group transitions by comparing
-        ``(item_type, folder_path)`` between successive items.
-
-        Sibling-snapshot unioning + DISTINCT ON (external_id) newest-wins
-        is applied identically to ``fetch_snapshot_items``.
-        """
-
-        # Resolve sibling snapshot set ONCE, in its own short-lived session.
+        """Page over the same resource-local selections as ZIP, with bounded batches."""
         async with session_factory() as session:
-            picked_uuids = [uuid.UUID(sid) for sid in snapshot_ids]
-            picked_rows, superseded = await _picked_snapshots(session, picked_uuids, bool(item_ids))
-
-            sibling_ids: set = set()
-            # Each stamped restore point streams exactly what browse shows of it (the entity is plain
-            # SQL with bound values, reusable across the per-batch sessions below); only unstamped
-            # picks share today's sibling union.
-            point_reads: list = []
-            if picked_rows:
-                for picked in picked_rows:
-                    read = await _point_read(session, picked)
-                    if read is not None:
-                        point_reads.append((read, picked.id in superseded))
-                        continue
-                    rows = (await session.execute(
-                        select(Snapshot.id).where(
-                            Snapshot.resource_id == picked.resource_id,
-                            Snapshot.created_at <= picked.created_at,
-                            Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES),
-                        )
-                    )).all()
-                    sibling_ids.update(r[0] for r in rows)
-            if not sibling_ids and not point_reads:
-                sibling_ids = set(picked_uuids)
-        # Series masters of picked occurrences live in any of the picks' histories.
-        master_sibling_ids = set(sibling_ids).union(*(read[3] for read, _ in point_reads))
+            picked_rows, superseded = await _picked_snapshots(
+                session, [uuid.UUID(sid) for sid in snapshot_ids], bool(item_ids))
+            point_reads = [(await _point_read(session, p), p.id in superseded, p.resource_id) for p in picked_rows]
+        master_sibling_ids = {sid for read, _, _ in point_reads for sid in read[3]}
 
         excluded_uuids = (
             {uuid.UUID(iid) for iid in (excluded_item_ids or [])}
@@ -2200,113 +2050,66 @@ class RestoreWorker:
         if item_ids:
             try:
                 async with session_factory() as session:
-                    child_rows = (await session.execute(
-                        select(SnapshotItem.id, SnapshotItem.extra_data)
-                        .where(SnapshotItem.id.in_([uuid.UUID(i) for i in item_ids]))
-                        .where(SnapshotItem.item_type == "CALENDAR_EVENT")
-                    )).all()
-                    master_ext_ids: set = set()
-                    for _row_id, _ed in child_rows:
-                        if not isinstance(_ed, dict):
-                            continue
-                        _raw = _ed.get("raw") if isinstance(_ed, dict) else None
-                        if isinstance(_raw, dict) and _raw.get("seriesMasterId"):
-                            master_ext_ids.add(_raw["seriesMasterId"])
-                    if master_ext_ids:
-                        master_id_rows = (await session.execute(
-                            select(SnapshotItem.id)
-                            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(master_sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
-                            .where(SnapshotItem.item_type == "CALENDAR_EVENT")
-                            .where(SnapshotItem.external_id.in_(master_ext_ids))
-                        )).scalars().all()
-                        added = [str(mid) for mid in master_id_rows if str(mid) not in set(item_ids)]
-                        if added:
-                            item_ids = list(item_ids) + added
-                            print(
-                                f"[{self.worker_id}] expanded calendar item_ids: "
-                                f"{len(added)} series-master row(s) added "
-                                f"({len(master_ext_ids)} requested)",
-                                flush=True,
-                            )
-                        missing = master_ext_ids - {
-                            str(ext) for ext in (await session.execute(
-                                select(SnapshotItem.external_id)
-                                .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(master_sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
-                                .where(SnapshotItem.external_id.in_(master_ext_ids))
-                            )).scalars().all()
-                        }
-                        if missing:
-                            print(
-                                f"[{self.worker_id}] WARN: {len(missing)} series-master "
-                                f"event(s) referenced by selected occurrences are not "
-                                f"backed up — those occurrences will be skipped",
-                                flush=True,
-                            )
+                    from sqlalchemy import tuple_
+                    children = await session.execute(
+                        select(Snapshot.resource_id, SnapshotItem.extra_data)
+                        .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
+                        .where(SnapshotItem.id.in_([uuid.UUID(i) for i in item_ids]),
+                               SnapshotItem.item_type == "CALENDAR_EVENT"))
+                    masters = set()
+                    for rid, metadata in children:
+                        raw = (metadata or {}).get("raw")
+                        if isinstance(raw, dict) and raw.get("seriesMasterId"):
+                            masters.add((rid, raw["seriesMasterId"]))
+                    if masters:
+                        # These are automatic additions, not explicit version
+                        # picks. Include only the live master in the child's calendar.
+                        identity = (Snapshot.resource_id, SnapshotItem.external_id)
+                        latest = (select(SnapshotItem.id, SnapshotItem.is_deleted)
+                                  .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
+                                  .where(SnapshotItem.snapshot_id == any_(bindparam(
+                                      None, list(master_sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
+                                      SnapshotItem.item_type == "CALENDAR_EVENT",
+                                      tuple_(*identity).in_(masters))
+                                  .distinct(*identity)
+                                  .order_by(*identity, Snapshot.created_at.desc(), SnapshotItem.id.desc()))
+                        found = [str(mid) for mid, deleted in await session.execute(latest) if not deleted]
+                        item_ids = list(item_ids) + found
+                        if len(found) < len(masters):
+                            print(f"[{self.worker_id}] {len(masters) - len(found)} calendar series masters "
+                                  "unavailable for export", flush=True)
             except Exception as _exp_exc:
                 print(
                     f"[{self.worker_id}] series-master expansion failed (non-fatal): {_exp_exc}",
                     flush=True,
                 )
 
-        # Keyset pagination on (external_id, snapshot_id) — DISTINCT ON
-        # external_id with newest-wins means we always get one row per
-        # logical item, so external_id alone is a stable cursor.
-
-        from sqlalchemy import tuple_ as _tuple
-
-        # Explicitly picked rows streamed so far: one may be read from two listed points of its resource.
-        explicit_ids = {uuid.UUID(i) for i in item_ids or []}
-        streamed_explicit: set = set()
-
-        async def _stream(point_read, older=False):
-            last_ext = ""
-            last_point = ("", "")
-            while True:
-                async with session_factory() as session:
-                    if point_read is not None:
-                        E, point_key, point_fam, _ = point_read
-                        inner = _point_latest(E, point_key).where(
-                            _tuple(E.item_type, point_key) > _tuple(*last_point)
-                        )
+        explicit = {uuid.UUID(i) for i in item_ids or []}
+        streamed_explicit = set()
+        for read, older, owner in point_reads:
+            for exact in _selection_modes(explicit, folder_paths, older):
+                cursor = None
+                while True:
+                    stmt = _point_selection(read, explicit, folder_paths, excluded_uuids, exact,
+                                            cursor=cursor, item_types=item_types).limit(batch_size)
+                    async with session_factory() as session:
+                        batch = (await session.execute(stmt)).scalars().all()
+                        for item in batch:
+                            item._export_resource_id = owner
+                            session.expunge(item)
+                    if not batch:
+                        break
+                    last = batch[-1]
+                    if exact or read[1] is None:
+                        cursor = last.id
                     else:
-                        E = SnapshotItem
-                        inner = (
-                            select(SnapshotItem)
-                            .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
-                            .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
-                            .where(SnapshotItem.external_id > last_ext)
-                            .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
-                            .distinct(SnapshotItem.external_id)
-                        )
-
-                    if item_types:
-                        inner = inner.where(E.item_type.in_(item_types))
-                    inner = _select_live_folder(
-                        inner, E, item_ids, [] if older else folder_paths, point=point_read is not None,
-                    ).limit(batch_size).execution_options(populate_existing=True)
-                    batch = (await session.execute(inner)).scalars().all()
-                    # Detach so caller can safely use after session close.
-                    for it in batch:
-                        session.expunge(it)
-
-                if not batch:
-                    break
-                # Cursor from the unfiltered batch: a wholly excluded batch kept the old cursor and re-read it forever.
-                last_ext = batch[-1].external_id
-                if point_read is not None:
-                    last_point = (batch[-1].item_type, batch[-1].external_id or str(batch[-1].id))
-                    batch = [r for r in batch if r.id not in excluded_uuids and _point_live(r, point_read[2])]
-                else:
-                    batch = [r for r in batch if r.id not in excluded_uuids and not _is_file_tombstone(r)]
-                if explicit_ids:
-                    batch = [r for r in batch if r.id not in streamed_explicit]
-                    streamed_explicit.update(r.id for r in batch if r.id in explicit_ids)
-                if batch:
-                    yield batch
-
-        for point_read, older in list(point_reads) + ([(None, False)] if sibling_ids else []):
-            async for batch in _stream(point_read, older):
-                yield batch
+                        key = last.external_id if last.external_id is not None else str(last.id)
+                        cursor = (last.item_type, key)
+                    if exact:
+                        batch = [r for r in batch if r.id not in streamed_explicit]
+                        streamed_explicit.update(r.id for r in batch)
+                    if batch:
+                        yield batch
 
     # ==================== Restore Handlers ====================
 
@@ -3371,7 +3174,7 @@ class RestoreWorker:
             except Exception:
                 return False
 
-        # Pre-fetch the EMAIL_ATTACHMENT index keyed by parent EMAIL.external_id.
+        # Pre-fetch the EMAIL_ATTACHMENT index keyed by resource, workload and parent id.
         # The PST writer streams items in (item_type, external_id) lex order, so
         # an email may flush before its attachment siblings arrive — building
         # the index on the fly would silently drop those attachments. One
@@ -3405,7 +3208,7 @@ class RestoreWorker:
                 print(f"[{self.worker_id}] [ARCHIVE_EXPORT] staging pass failed (non-fatal): "
                       f"{type(_arc_exc).__name__}: {_arc_exc}", flush=True)
 
-        attachment_index: Dict[str, List[SnapshotItem]] = {}
+        attachment_index = {}
         if snapshot_ids_stream:
             try:
                 async for _batch in self.stream_snapshot_items_by_group(
@@ -3421,7 +3224,7 @@ class RestoreWorker:
                         _ed = getattr(_att, "extra_data", None) or {}
                         _parent = _ed.get("parent_item_id")
                         if _parent:
-                            attachment_index.setdefault(_parent, []).append(_att)
+                            attachment_index.setdefault(export_mail_key(_att, _parent), []).append(_att)
                 print(
                     f"[{self.worker_id}] pre-fetched attachment index: "
                     f"{sum(len(v) for v in attachment_index.values())} attachments "
@@ -3678,17 +3481,17 @@ class RestoreWorker:
             # referenceAttachment stays skipped. "Download all" selections carry
             # the attachment rows; email-only selections get them pre-fetched
             # from the picked snapshots, as export_as_pst does.
-            _eml_att_index: Dict[str, List] = {}
+            _eml_att_index = {}
             for _it in items:
                 if getattr(_it, "item_type", None) not in {"EMAIL_ATTACHMENT", "ARCHIVE_ATTACHMENT"}:
                     continue
                 _parent = (getattr(_it, "extra_data", None) or {}).get("parent_item_id")
                 if _parent:
-                    _eml_att_index.setdefault(_parent, []).append(_it)
+                    _eml_att_index.setdefault(export_mail_key(_it, _parent), []).append(_it)
             _att_snapshot_ids = [str(s) for s in (
                 (message or {}).get("snapshotIds") or (spec or {}).get("snapshot_ids") or [])]
             # A mixed selection can supply siblings for only some parents.
-            _wanted = {it.external_id for it in _email_items} - _eml_att_index.keys()
+            _wanted = {export_mail_key(it) for it in _email_items} - _eml_att_index.keys()
             if _wanted and _att_snapshot_ids and (spec or {}).get("includeAttachments", True):
                 async for _batch in self.stream_snapshot_items_by_group(
                     async_session_factory,
@@ -3700,11 +3503,10 @@ class RestoreWorker:
                 ):
                     for _att in _batch:
                         _parent = (getattr(_att, "extra_data", None) or {}).get("parent_item_id")
-                        if _parent in _wanted:
-                            _eml_att_index.setdefault(_parent, []).append(_att)
+                        if _parent and export_mail_key(_att, _parent) in _wanted:
+                            _eml_att_index.setdefault(export_mail_key(_att, _parent), []).append(_att)
             for _it in _email_items:
-                if _it.external_id in _eml_att_index:
-                    _it._email_attachment_items = _eml_att_index[_it.external_id]
+                _it._email_attachment_items = _eml_att_index.get(export_mail_key(_it), [])
             # Archive rows staging could not convert are failures, not silently shorter output.
             _unconverted = [it for it in items if it.item_type == "ARCHIVE_ITEM"
                             and not _is_exportable_mail(it)]

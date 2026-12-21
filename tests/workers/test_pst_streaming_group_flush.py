@@ -406,3 +406,19 @@ def test_cancel_staging_does_not_seal_partial_groups(monkeypatch, tmp_path, stor
     assert result["status"] == "cancelled"
     assert checkpoints and all(not cp["completed_keys"] for cp in checkpoints)
     assert not list(tmp_path.iterdir())
+
+
+def test_identical_message_ids_keep_their_mailboxes_attachments(monkeypatch, tmp_path, storage):
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    items = [_mk_item(1), _mk_item(1)]
+    orch = _mk_orchestrator(items, [], tmp_path, batch_size=1)
+    for item, owner in zip(items, ("first", "second")):
+        item.snapshot_id = owner
+        item._export_resource_id = owner
+        attachment = SimpleNamespace(item_type="EMAIL_ATTACHMENT", _export_resource_id=owner,
+                                     name=owner, content_size=12)
+        key = pst_export.export_mail_key(attachment, item.external_id)
+        orch.attachment_index.setdefault(key, []).append(attachment)
+    result = asyncio.run(orch.run())
+    assert result["item_counts_by_type"] == {"EMAIL": 2}
+    assert [[a.name for a in i._email_attachment_items] for i in items] == [["first"], ["second"]]

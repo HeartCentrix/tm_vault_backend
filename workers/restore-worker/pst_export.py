@@ -20,6 +20,8 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from shared.mail_raw import export_mail_key
+
 # ---------------------------------------------------------------------------
 # Tunables (all env-configurable for production deployment)
 # ---------------------------------------------------------------------------
@@ -414,7 +416,7 @@ class PstExportOrchestrator:
         checkpoint_loader=None,    # async () -> dict | None
         checkpoint_saver=None,     # async (dict) -> None
         item_stream_factory=None,  # callable -> async-iterator of [SnapshotItem] batches
-        attachment_index=None,     # dict[str, list[SnapshotItem]] keyed by parent EMAIL.external_id
+        attachment_index=None,     # attachment rows indexed by export_mail_key
     ):
         self.job_id = job_id
         self.items = items
@@ -639,7 +641,7 @@ class PstExportOrchestrator:
 
         def _est_bytes(item) -> int:
             size = int(getattr(item, "content_size", 0) or 0)
-            for att in self.attachment_index.get(getattr(item, "external_id", None), ()):
+            for att in self.attachment_index.get(export_mail_key(item), ()):
                 size += int(getattr(att, "content_size", 0) or 0)
             return size
 
@@ -682,7 +684,7 @@ class PstExportOrchestrator:
             # Other item types are unaffected.
             if item_type in ("EMAIL", "ARCHIVE_ITEM") and self.attachment_index:
                 for it in items_to_write:
-                    matched = self.attachment_index.get(it.external_id, [])
+                    matched = self.attachment_index.get(export_mail_key(it), [])
                     it._email_attachment_items = matched
 
             # Every flush of the same group is its own PST part. A group
@@ -1201,7 +1203,7 @@ class PstExportOrchestrator:
                 _ed = getattr(_it, "extra_data", None) or {}
                 _parent = _ed.get("parent_item_id")
                 if _parent:
-                    local_index.setdefault(_parent, []).append(_it)
+                    local_index.setdefault(export_mail_key(_it, _parent), []).append(_it)
             if local_index:
                 self.attachment_index = local_index
         planner = PstGroupPlanner()
@@ -1306,7 +1308,7 @@ class PstExportOrchestrator:
                 if group.item_type in ("EMAIL", "ARCHIVE_ITEM") and self.attachment_index:
                     for _it in group.items:
                         _it._email_attachment_items = self.attachment_index.get(
-                            _it.external_id, []
+                            export_mail_key(_it), []
                         )
 
                 # Per-group exception isolation: a failed group must not poison
