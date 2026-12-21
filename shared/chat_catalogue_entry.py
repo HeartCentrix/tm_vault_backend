@@ -453,11 +453,11 @@ def _visibility_filter(chat, principal_id, exclude_message, scope_filter_hash, w
     if windows is not None:
         def outside(raw):
             created = _graph_time(raw.get("createdDateTime"))
-            if created is not None and not any((start is None or start <= created) and created <= end
-                                               for start, end in windows):
+            if created is None or not any((start is None or start <= created) and created <= end
+                                          for start, end in windows):
                 return True
             return bool(exclude_message is not None and exclude_message(raw))
-        return outside, hashlib.sha256(json.dumps(["chat-membership-windows-v1", scope_filter_hash],
+        return outside, hashlib.sha256(json.dumps(["chat-membership-windows-v2", scope_filter_hash],
                                                   separators=(",", ":")).encode()).hexdigest()
     boundary = visible_history_start(chat, principal_id)
     if boundary is None:
@@ -930,6 +930,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 fast = not full_backup and not resuming and cid not in retry_chats
                 if previous is None:
                     previous = await _refused_elsewhere(source, chats[cid], getattr(source, "home_tenant_id", None))
+                denied_membership = None
                 if previous is None and cid in departed:
                     if fast and cid not in changed_chats:
                         # A former member sees nothing new: their own trimmed capture stands, no chat read.
@@ -942,10 +943,14 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         try:
                             windows = membership_windows(await _membership_events(source, cid), principal)
                         except ChatGraphError as exc:
-                            if exc.status_code != 403:
+                            if exc.status_code not in _REFUSING_STATUSES:
                                 raise
-                            # Refused: the filter still hides everything; the direct read below records the 403
-                            # (_message_read_refused) and the export fallback takes the chat.
+                            # Without the member's windows a donor would publish an empty
+                            # inventory as complete. Only the principal's export can settle it.
+                            denied_membership = exc.status_code
+                            now = datetime.now(timezone.utc)
+                            previous = CaptureResult("failed", None, False, 0, 0, 0, now, now,
+                                                     "chat membership history unavailable")
                             windows = None
                         if windows is not None:
                             if not windows:
@@ -991,7 +996,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         result = await capture_chat_inventory(scope=scope, graph_client=source, storage=storage,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
-                    if export_fallback and (status := await _refused(session_factory, snapshot_id, cid, result)):
+                    if export_fallback and (status := denied_membership or await _refused(session_factory, snapshot_id, cid, result)):
                         refused[cid] = result   # its unit is settled with the export fallback below
                         refused_status[cid] = status
                         return _REFUSED
@@ -1216,7 +1221,15 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 from shared.provider_runtime import ProviderBudgetExhausted
                 for cid in refused:
                     # The export (getAllMessages) is already the user's own view: no former-member windows.
-                    filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash)
+                    if cid in departed:
+                        # Export deltas preserve absent rows. Never seed a former member's
+                        # export from a capture made while they still had full history.
+                        digest = hashlib.sha256(json.dumps(
+                            ["chat-departed-export-v1", scope_filter_hash], separators=(",", ":")
+                        ).encode()).hexdigest()
+                        filters[cid] = (exclude_message, digest)
+                    else:
+                        filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash)
                 try:
                     fallen, swept_empty = await capture_from_export(
                         scopes={cid: chat_scope(cid) for cid in refused}, source=source,
