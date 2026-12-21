@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -334,8 +335,9 @@ class OneDriveRestoreEngine:
         per_user_sem = asyncio.Semaphore(settings.ONEDRIVE_RESTORE_PER_TARGET_USER_CAP)
         outcomes: List[ItemOutcome] = []
         passes = ThrottlePasses(items)
-        async for batch in passes.each_pass():
-            await self._run_pass(batch, per_user_sem, outcomes, passes)
+        async with aclosing(passes.each_pass()) as batches:
+            async for batch in batches:
+                await self._run_pass(batch, per_user_sem, outcomes, passes)
         outcomes += [self._failed_outcome(it, "job cancelled before its retry") for it in passes.left]
         return self._summarise(outcomes)
 
@@ -350,40 +352,37 @@ class OneDriveRestoreEngine:
         is parked for the next pass; on the last pass it is recorded failed."""
         queue: asyncio.Queue = asyncio.Queue(maxsize=2048)
 
+        num_consumers = max(1, min(settings.ONEDRIVE_RESTORE_CONCURRENCY, 64))
+
         async def producer():
             for it in items:
                 await queue.put(it)
+            for _ in range(num_consumers):
+                await queue.put(None)
 
         async def consumer():
-            while True:
+            while (it := await queue.get()) is not None:
                 try:
-                    it = await queue.get()
-                except Exception:
-                    return
-                try:
-                    if it is None:
-                        return
-                    try:
-                        async with per_user_sem:
-                            outcome = await self.upload_one(it)
-                    except Exception as exc:
-                        if passes.retry_later(it, exc):
-                            continue
-                        outcome = self._failed_outcome(it, f"{type(exc).__name__}: {exc}")
-                    outcomes.append(outcome)
-                    item_done()
-                finally:
-                    queue.task_done()
+                    async with per_user_sem:
+                        outcome = await self.upload_one(it)
+                except Exception as exc:
+                    if passes.retry_later(it, exc):
+                        continue
+                    outcome = self._failed_outcome(it, f"{type(exc).__name__}: {exc}")
+                outcomes.append(outcome)
+                item_done()
 
-        num_consumers = max(1, min(settings.ONEDRIVE_RESTORE_CONCURRENCY, 64))
-        prod = asyncio.create_task(producer())
-        cons = [asyncio.create_task(consumer()) for _ in range(num_consumers)]
-
-        await prod
-        await queue.join()
-        for _ in range(num_consumers):
-            await queue.put(None)
-        await asyncio.gather(*cons, return_exceptions=True)
+        # Redelivery may start immediately after cancellation. Do not leave
+        # producers or uploads running against the same destination.
+        tasks = [asyncio.create_task(producer())]
+        tasks.extend(asyncio.create_task(consumer()) for _ in range(num_consumers))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _summarise(self, outcomes: List[ItemOutcome]) -> Dict[str, Any]:
         summary: Dict[str, Any] = {

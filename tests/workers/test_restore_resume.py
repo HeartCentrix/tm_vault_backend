@@ -1040,3 +1040,33 @@ def test_separate_folder_date_is_the_jobs_so_a_resume_after_midnight_lands_in_th
     restore_passes.bind_job(JOB, None, resumed=datetime(2026, 12, 9, 23, 59), created_at=datetime(2026, 12, 9, 23, 59))
     assert restore_passes.restore_day() == "2026-12-09"
     assert _worker_module().RestoreWorker._conflict_path_prefix("SEPARATE_FOLDER") == "Restored by TM/2026-12-09/"
+
+
+@pytest.mark.parametrize("count", [3, 2051])
+async def test_interrupted_drive_pass_stops_and_joins_uploads_before_retry(monkeypatch, count):
+    """Cancel with the producer both finished and blocked on a full queue."""
+    import onedrive_restore as drive
+
+    monkeypatch.setattr(drive.settings, "ONEDRIVE_RESTORE_CONCURRENCY", 1)
+    engine = drive.OneDriveRestoreEngine(None, SimpleNamespace(id="r"), "user", "t", drive.Mode.OVERWRITE)
+    started, released, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def blocked(item):
+        attempts.append(item)
+        started.set()
+        try:
+            await released.wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(engine, "upload_one", blocked)
+    tasks_before = asyncio.all_tasks()
+    run = asyncio.create_task(engine.run(list(range(count))))
+    await asyncio.wait_for(started.wait(), 2)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert finished.is_set()
+    assert not (asyncio.all_tasks() - tasks_before)
+    assert attempts == [0]
