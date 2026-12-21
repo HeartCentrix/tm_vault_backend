@@ -3147,58 +3147,38 @@ async def sharepoint_download(
     if not resource:
         raise HTTPException(status_code=404, detail="Resource not found")
     resource_type = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
-    if resource_type != "SHAREPOINT":
+    if resource_type not in {"SHAREPOINT", "SHAREPOINT_SITE"}:
         raise HTTPException(status_code=400, detail=f"Resource is not SharePoint (got {resource_type})")
 
-    snapshot_ids: List[str] = []
-    item_ids: List[str] = []
-    preserve_tree = True
-    export_format = "ZIP"
-
-    if scope == "site":
-        snap_id = request.get("snapshotId")
-        if not snap_id:
-            # Pick the latest completed snapshot for the site.
-            stmt = select(Snapshot).where(Snapshot.resource_id == resource.id).order_by(Snapshot.created_at.desc()).limit(1)
-            latest = (await db.execute(stmt)).scalar_one_or_none()
-            if not latest:
-                raise HTTPException(status_code=404, detail="No snapshot found for SharePoint site")
-            snap_id = str(latest.id)
-        snapshot_ids = [snap_id]
-
-    elif scope == "folder":
+    # Pass the chosen point plus literal folder to the same newest-wins
+    # resolver as Recovery. Expanding a prefix across history included
+    # siblings, old versions and files that have since moved or disappeared.
+    item_ids, folder_paths = [], []
+    if scope == "folder":
         folder_path = request.get("folderPath")
-        snap_id = request.get("snapshotId")
-        if not folder_path:
+        if not isinstance(folder_path, str) or not folder_path.strip():
             raise HTTPException(status_code=400, detail="folderPath required for scope=folder")
-        stmt = select(SnapshotItem).where(
-            SnapshotItem.folder_path.startswith(folder_path),
-        )
-        if snap_id:
-            from shared.snapshot_reuse import SnapshotNotFound, items_scope   # an overlay inherits list rows
-            try:
-                stmt = stmt.where(await items_scope(db, _parse_uuid(snap_id, "snapshotId")))
-            except SnapshotNotFound:
-                raise HTTPException(status_code=404, detail="Snapshot not found")
-        else:
-            # Restrict to snapshots of this resource so a bare folderPath
-            # can't bleed across sites.
-            sub = select(Snapshot.id).where(Snapshot.resource_id == resource.id)
-            stmt = stmt.where(SnapshotItem.snapshot_id.in_(sub))
-        items = (await db.execute(stmt)).scalars().all()
-        if not items:
-            raise HTTPException(status_code=404, detail=f"No items under folder {folder_path!r}")
-        item_ids = [str(i.id) for i in items]
-        # preserveTree stays True — a folder download must keep the tree even
-        # if the folder happens to have a single file inside.
+        folder_paths = [folder_path]
 
-    else:  # scope == "file"
-        item_id = request.get("itemId")
-        if not item_id:
+    if scope == "file":
+        if not request.get("itemId"):
             raise HTTPException(status_code=400, detail="itemId required for scope=file")
-        item_ids = [item_id]
-        preserve_tree = False
-        export_format = "ORIGINAL"
+        item = await db.get(SnapshotItem, _parse_uuid(request["itemId"], "itemId"))
+        point = await db.get(Snapshot, item.snapshot_id) if item else None
+        if not point or point.resource_id != resource.id:
+            raise HTTPException(status_code=404, detail="File not found on this site")
+        item_ids = [str(item.id)]
+    else:
+        if request.get("snapshotId"):
+            point = await db.get(Snapshot, _parse_uuid(request["snapshotId"], "snapshotId"))
+        else:
+            point = (await db.execute(select(Snapshot).where(
+                Snapshot.resource_id == resource.id,
+                Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]),
+            ).order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(1))).scalar_one_or_none()
+        if not point or point.resource_id != resource.id:
+            raise HTTPException(status_code=404, detail="Snapshot not found on this site")
+    snapshot_ids = [str(point.id)]
 
     # Reuse the existing export pipeline — same audit, same worker path,
     # same download endpoint — so this wrapper doesn't duplicate plumbing.
@@ -3206,8 +3186,9 @@ async def sharepoint_download(
         "restoreType": "EXPORT_ZIP",
         "snapshotIds": snapshot_ids,
         "itemIds": item_ids,
-        "preserveTree": preserve_tree,
-        "exportFormat": export_format,
+        "folderPaths": folder_paths,
+        "preserveTree": scope != "file",
+        "exportFormat": "ORIGINAL" if scope == "file" else "ZIP",
         "scope": scope,
     }
     return await trigger_export(body, db, user)

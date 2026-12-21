@@ -255,7 +255,29 @@ def _selection_clause(entity, item_ids, folder_paths):
     clauses += [entity.folder_path.like(prefix, escape=LIKE_ESCAPE) for prefix in prefixes]
     if exacts:
         clauses.append(entity.folder_path.in_(exacts))
-    return or_(*clauses) if clauses else None
+    # A supplied list of blank paths must never widen to the entire point.
+    from sqlalchemy import false
+    return or_(*clauses) if clauses else false()
+
+
+def _select_live_folder(stmt, entity, item_ids, folder_paths, *, point=False, count=False):
+    """Match folder membership after DISTINCT ON has resolved moves and deletions.
+
+    With no folder scope keep exact row picks, including historical versions.
+    Reapply the keyset order outside the subquery before a caller limits the page.
+    """
+    if not folder_paths:
+        return stmt.where(_selection_clause(entity, item_ids, [])) if item_ids else stmt
+    from sqlalchemy import String, cast, func
+    from sqlalchemy.orm import aliased
+    latest = stmt.subquery()
+    if count:
+        return select(latest).where(_selection_clause(latest.c, item_ids, folder_paths))
+    row = aliased(SnapshotItem, latest, adapt_on_names=True)
+    scoped = select(row).where(_selection_clause(row, item_ids, folder_paths))
+    if point:
+        return scoped.order_by(row.item_type, func.coalesce(row.external_id, cast(row.id, String)))
+    return scoped.order_by(row.external_id)
 
 
 async def _power_bi_point(session, picked, item_ids, folders):
@@ -1373,7 +1395,7 @@ async def _post_export_notification(url: str, payload: Dict) -> None:
 # blob (ONEDRIVE_RECORD_DELETIONS, SharePoint library tombstones, CALENDAR_/CONTACTS_RECORD_DELETIONS). As
 # the newest row of its item it means "deleted by this point": recovery hides it and restore must not
 # try to write it.
-_FILE_TOMBSTONE_TYPES = ("ONEDRIVE_FILE", "FILE", "CALENDAR_EVENT", "USER_CONTACT", "CONTACT")
+_FILE_TOMBSTONE_TYPES = ("ONEDRIVE_FILE", "FILE", "SHAREPOINT_FILE", "CALENDAR_EVENT", "USER_CONTACT", "CONTACT")
 
 
 def _is_file_tombstone(item) -> bool:
@@ -1881,10 +1903,10 @@ class RestoreWorker:
                 if read is not None:
                     # A stamped restore point restores exactly what browse shows of it.
                     entity, key, fam, _ = read
-                    stmt = _point_latest(entity, key).execution_options(populate_existing=True)
-                    selection = _selection_clause(entity, item_ids, [] if picked.id in superseded else folder_paths)
-                    if selection is not None:
-                        stmt = stmt.where(selection)
+                    stmt = _select_live_folder(
+                        _point_latest(entity, key), entity, item_ids,
+                        [] if picked.id in superseded else folder_paths, point=True,
+                    ).execution_options(populate_existing=True)
                     point_rows += [r for r in (await session.execute(stmt)).scalars().all() if _point_live(r, fam)]
                     point_picked = True
                     continue
@@ -1911,9 +1933,7 @@ class RestoreWorker:
         )
 
         # Apply folder/item filters on top of the sibling-unioned base.
-        selection = _selection_clause(SnapshotItem, item_ids, folder_paths)
-        if selection is not None:
-            base_stmt = base_stmt.where(selection)
+        base_stmt = _select_live_folder(base_stmt, SnapshotItem, item_ids, folder_paths)
 
         rows = list((await session.execute(base_stmt)).scalars().all()) if sibling_ids else []
         # Newest-wins first, then drop items whose newest row is a deletion (a file deleted by then).
@@ -2038,6 +2058,7 @@ class RestoreWorker:
 
         sibling_ids: set = set()
         catalogue_ids = set()
+        excluded = [uuid.UUID(i) for i in excluded_item_ids]
         point_total = 0
         explicit_seen: set = set()
         point_picked = False
@@ -2050,14 +2071,14 @@ class RestoreWorker:
                 read = await _point_read(session, picked)
                 if read is not None:
                     entity, key, fam, _ = read
-                    inner = _point_latest(entity, key, entity.id, entity.item_type, entity.is_deleted)
+                    inner = _point_latest(entity, key, entity.id, entity.item_type, entity.is_deleted, entity.folder_path)
                     older = picked.id in superseded
-                    selection = _selection_clause(entity, item_ids, [] if older else folder_paths)
-                    if selection is not None:
-                        inner = inner.where(selection)
+                    inner = _select_live_folder(inner, entity, item_ids, [] if older else folder_paths, count=True)
                     latest = inner.subquery()
                     live = ~(latest.c.is_deleted.is_(True)
                              & latest.c.item_type.in_(sorted(set(fam) | set(_FILE_TOMBSTONE_TYPES))))
+                    if excluded:
+                        live &= latest.c.id.notin_(excluded)
                     if older:
                         # Only explicit ids the newer point of the resource did not already count.
                         found = set((await session.execute(select(latest.c.id).where(live))).scalars().all())
@@ -2089,28 +2110,25 @@ class RestoreWorker:
             selection = _selection_clause(SI, item_ids, folder_paths)
             if selection is not None:
                 exact = exact.where(selection)
-            total = int((await session.execute(exact)).scalar_one() or 0)
+            if excluded:
+                exact = exact.where(SI.id.notin_(excluded))
+            total += int((await session.execute(exact)).scalar_one() or 0)
         if not sibling_ids:
             return total
 
         # Inner: DISTINCT external_id newest-wins; outer: COUNT(*) of the live ones.
         inner = (
-            select(SnapshotItem.id, SnapshotItem.item_type, SnapshotItem.is_deleted)
+            select(SnapshotItem.id, SnapshotItem.item_type, SnapshotItem.is_deleted, SnapshotItem.folder_path)
             .join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id)
             .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))))
             .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
             .distinct(SnapshotItem.external_id)
         )
-        # Same escaped-pattern contract as fetch_snapshot_items — the count must match the rows the restore will write.
-        selection = _selection_clause(SnapshotItem, item_ids, folder_paths)
-        if selection is not None:
-            inner = inner.where(selection)
-
-        latest = inner.subquery()
-        cnt = (await session.execute(
-            select(func.count()).select_from(latest).where(
-                ~(latest.c.is_deleted.is_(True) & latest.c.item_type.in_(_FILE_TOMBSTONE_TYPES)))
-        )).scalar_one()
+        latest = _select_live_folder(inner, SnapshotItem, item_ids, folder_paths, count=True).subquery()
+        live = ~(latest.c.is_deleted.is_(True) & latest.c.item_type.in_(_FILE_TOMBSTONE_TYPES))
+        if excluded:
+            live &= latest.c.id.notin_(excluded)
+        cnt = (await session.execute(select(func.count()).select_from(latest).where(live))).scalar_one()
         return total + int(cnt or 0)
 
     async def stream_snapshot_items_by_group(
@@ -2137,7 +2155,6 @@ class RestoreWorker:
         Sibling-snapshot unioning + DISTINCT ON (external_id) newest-wins
         is applied identically to ``fetch_snapshot_items``.
         """
-        from sqlalchemy import or_ as _or
 
         # Resolve sibling snapshot set ONCE, in its own short-lived session.
         async with session_factory() as session:
@@ -2234,8 +2251,6 @@ class RestoreWorker:
         # Keyset pagination on (external_id, snapshot_id) — DISTINCT ON
         # external_id with newest-wins means we always get one row per
         # logical item, so external_id alone is a stable cursor.
-        from shared.folder_resolver import LIKE_ESCAPE, _prefix_and_exact_for
-        prefixes, exacts = _prefix_and_exact_for(folder_paths or [])
 
         from sqlalchemy import tuple_ as _tuple
 
@@ -2250,9 +2265,9 @@ class RestoreWorker:
                 async with session_factory() as session:
                     if point_read is not None:
                         E, point_key, point_fam, _ = point_read
-                        inner = (_point_latest(E, point_key)
-                                 .where(_tuple(E.item_type, point_key) > _tuple(*last_point))
-                                 .limit(batch_size).execution_options(populate_existing=True))
+                        inner = _point_latest(E, point_key).where(
+                            _tuple(E.item_type, point_key) > _tuple(*last_point)
+                        )
                     else:
                         E = SnapshotItem
                         inner = (
@@ -2262,23 +2277,13 @@ class RestoreWorker:
                             .where(SnapshotItem.external_id > last_ext)
                             .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
                             .distinct(SnapshotItem.external_id)
-                            .limit(batch_size)
                         )
 
-                    clauses = []
-                    if item_ids:
-                        clauses.append(E.id.in_([uuid.UUID(i) for i in item_ids]))
-                    for prefix in ([] if older else prefixes):
-                        # Escaped pattern — declare the ESCAPE char so a
-                        # folder like /HR_2026 can't sweep in /HRX2026.
-                        clauses.append(E.folder_path.like(prefix, escape=LIKE_ESCAPE))
-                    if exacts and not older:
-                        clauses.append(E.folder_path.in_(exacts))
-                    if clauses:
-                        inner = inner.where(_or(*clauses))
                     if item_types:
                         inner = inner.where(E.item_type.in_(item_types))
-
+                    inner = _select_live_folder(
+                        inner, E, item_ids, [] if older else folder_paths, point=point_read is not None,
+                    ).limit(batch_size).execution_options(populate_existing=True)
                     batch = (await session.execute(inner)).scalars().all()
                     # Detach so caller can safely use after session close.
                     for it in batch:
@@ -3924,6 +3929,7 @@ class RestoreWorker:
             # expansion must produce a ZIP that preserves the folder path.
             preserve_tree = bool(
                 _spec.get("preserveTree")
+                or _spec.get("folderPaths")
                 or (message or {}).get("preserveTree")
                 or False
             )

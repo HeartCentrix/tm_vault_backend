@@ -577,3 +577,40 @@ def test_unattributable_job_is_operator_only():
         f"/api/v1/jobs/export/{job.id}/download"
     )
     assert r2.status_code == _NOT_READY
+
+
+def test_sharepoint_folder_hands_literal_path_and_site_point_to_export():
+    site = _entra_user(VICTIM)
+    site.type = ResourceType.SHAREPOINT_SITE
+    snap = _snapshot(site)
+    other = _snapshot(_entra_user(ATTACKER))
+    sess = _FakeSession(resources=[site], snapshots=[snap, other], tenants=[_tenant(TENANT_A, ORG_A)])
+    client = _client(sess, _token(roles=["RESTORE_OPERATOR"]))
+    route = f"/api/v1/sharepoint/{site.id}/download"
+    body = {"scope": "folder", "snapshotId": str(snap.id), "folderPath": "/HR_20%"}
+    assert client.post(route, json={**body, "snapshotId": str(other.id)}).status_code == 404
+    assert client.post(route, json={**body, "folderPath": "  "}).status_code == 400
+    response = client.post(route, json=body)
+    assert response.status_code == 200, response.text
+    job, = sess.added
+    assert job.spec["snapshot_ids"] == [str(snap.id)] and not job.spec["item_ids"]
+    assert job.spec["folderPaths"] == ["/HR_20%"] and job.spec["preserveTree"]
+
+
+def test_sharepoint_legacy_site_and_file_scopes_stay_bound_to_site():
+    site = _entra_user(VICTIM)
+    site.type = ResourceType.SHAREPOINT_SITE
+    point, other = _snapshot(site), _snapshot(_entra_user(ATTACKER))
+    file, foreign = _item(point), _item(other)
+    file.item_type = foreign.item_type = "FILE"
+    sess = _FakeSession(resources=[site], snapshots=[point, other], items=[file, foreign],
+                        tenants=[_tenant(TENANT_A, ORG_A)])
+    client = _client(sess, _token(roles=["RESTORE_OPERATOR"]))
+    route = f"/api/v1/sharepoint/{site.id}/download"
+    assert client.post(route, json={"scope": "file", "itemId": str(foreign.id)}).status_code == 404
+    assert client.post(route, json={"scope": "site", "snapshotId": str(other.id)}).status_code == 404
+    assert client.post(route, json={"scope": "site", "snapshotId": str(point.id)}).status_code == 200
+    assert client.post(route, json={"scope": "file", "itemId": str(file.id)}).status_code == 200
+    tree, single = sess.added
+    assert tree.spec["preserveTree"] and tree.spec["exportFormat"] == "ZIP"
+    assert not single.spec["preserveTree"] and single.spec["exportFormat"] == "ORIGINAL"
