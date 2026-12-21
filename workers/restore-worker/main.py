@@ -6832,7 +6832,7 @@ class RestoreWorker:
     def _get_item_metadata(self, item: SnapshotItem) -> Dict[str, Any]:
         return getattr(item, "extra_data", None) or getattr(item, "metadata", None) or {}
 
-    async def _load_snapshot_item_payload(self, item: SnapshotItem, resource_type: str) -> Dict[str, Any]:
+    async def _load_snapshot_item_payload(self, item: SnapshotItem, workload: str) -> Dict[str, Any]:
         """Load a snapshot item's JSON payload — inline ``raw`` metadata
         first, else its blob via the storage facade. Routed through
         azure_storage_manager (not the Azure-only blob_service_client)
@@ -6864,14 +6864,14 @@ class RestoreWorker:
         if not item.blob_path:
             return {}
 
-        container_name = azure_storage_manager.get_container_name(str(item.tenant_id), resource_type)
+        container_name = azure_storage_manager.get_container_name(str(item.tenant_id), workload)
         shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
         payload_bytes = await shard.download_blob(container_name, item.blob_path)
         if payload_bytes is None:
             raise RuntimeError(
                 f"snapshot item blob missing: {container_name}/{item.blob_path}"
             )
-        if resource_type == "power-bi":
+        if workload == "power-bi":
             verify_drive_bytes(item, payload_bytes, item.content_size)
         return json.loads(payload_bytes.decode("utf-8"))
 

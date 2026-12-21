@@ -23,3 +23,14 @@ def pst_convert(tmp_path_factory) -> str:
     subprocess.run(["cmake", "--build", str(build), "--target", "pst_convert", "-j", "8"],
                    check=True, text=True)
     return str(build / "bin" / "pst_convert")
+
+
+@pytest.fixture(autouse=True)
+def reset_bound_restore_job():
+    # Synchronous tests can bind a job outside asyncio.run. That context
+    # otherwise leaks to the next event loop and activates real receipts.
+    from shared import restore_passes
+
+    restore_passes.bind_job(None, None)
+    yield
+    restore_passes.bind_job(None, None)
