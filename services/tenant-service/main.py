@@ -129,7 +129,7 @@ async def lifespan(app: FastAPI):
 from shared.audit import internal_audit_headers  # Check 17: internal call auth
 from shared.audit_middleware import AuditMiddleware  # Ops/Data Check 3: mutation-audit backstop
 app = FastAPI(title="Tenant Service", version="1.0.0", lifespan=lifespan)
-from shared.auth_enforcement import AuthMiddleware  # Ops/Data Check 17: verified principal required
+from shared.auth_enforcement import AuthMiddleware, verified_user  # Ops/Data Check 17: verified principal required
 app.add_middleware(AuthMiddleware, service_name="tenant-service", require_admin_for_mutations=True, enforce_tenant_scope=True)
 app.add_middleware(AuditMiddleware, service_name="tenant-service")
 
@@ -506,6 +506,7 @@ async def backup_user_with_discovery(
     user_resource_id: str,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
+    principal: dict = Depends(verified_user),
 ):
     """Fire-and-forget user backup: returns 202 immediately, then in the
     background runs Tier 2 content discovery and queues a bulk backup for
@@ -562,11 +563,12 @@ async def backup_user_with_discovery(
     except Exception as _e:
         # bytes_expected is ETA-only — non-fatal if the rollup query fails.
         bytes_expected = None
+    from shared.audit import principal_actor
     db.add(BackupBatch(
         id=batch_row_id,
         tenant_id=tenant_uuid,
         source="manual_user",
-        actor_email=None,  # request-scope user identity not propagated here yet
+        actor_email=principal_actor(principal)["actor_email"],
         scope_user_ids=[user_id],
         bytes_expected=int(bytes_expected) if bytes_expected else None,
         status="IN_PROGRESS",

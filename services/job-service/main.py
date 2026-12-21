@@ -29,7 +29,7 @@ from shared.azure_recovery import audit_restore
 from shared.m365_recovery import audit_recovery, recovery_scope
 from shared.export_jobs import EXPORT_RESTORE_TYPES, export_dispatch
 from shared.batch_pending import classify_scope, BatchPendingState
-from shared.audit import emit_backup_triggered, internal_audit_headers
+from shared.audit import emit_backup_triggered, internal_audit_headers, principal_actor
 from shared.job_outcome import job_outcome
 from shared.security import get_current_user_from_token
 from shared.sla_workloads import filter_resource_map_by_policy_flags
@@ -204,6 +204,7 @@ async def _create_batch_backup_jobs(
     trigger_label: str = "MANUAL_BATCH",
     batch_id: Optional[str] = None,
     tier2: bool = False,
+    principal=None,
 ):
     if not resources_map:
         raise HTTPException(status_code=404, detail="No valid resources found")
@@ -324,15 +325,16 @@ async def _create_batch_backup_jobs(
             # function entry (Tier-2 children excluded — see comment there).
             await db.execute(text("""
                 INSERT INTO backup_batches
-                    (id, tenant_id, source, scope_user_ids, status, created_at)
+                    (id, tenant_id, source, actor_email, scope_user_ids, status, created_at)
                 VALUES
-                    (cast(:bid AS uuid), cast(:tid AS uuid), :src,
+                    (cast(:bid AS uuid), cast(:tid AS uuid), :src, :actor,
                      cast(:scope AS uuid[]), 'IN_PROGRESS', NOW())
                 ON CONFLICT (id) DO NOTHING
             """), {
                 "bid": batch_id,
                 "tid": str(tenant_for_batch),
                 "src": "manual_bulk",
+                "actor": principal_actor(principal)["actor_email"],
                 "scope": [str(x) for x in scope_ids],
             })
             await db.commit()
@@ -753,7 +755,7 @@ async def _create_batch_backup_jobs(
 
     for queued_job in job_objects:
         await emit_backup_triggered(
-            job=queued_job,
+            job=queued_job, **principal_actor(principal),
             tenant=None,  # BATCH rows carry tenant_id via the Job itself
             trigger_label=trigger_label,
             full_backup=full_backup or False,
@@ -1293,7 +1295,7 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db), user: dict
         resource = await db.get(Resource, job.resource_id) if job.resource_id else None
         return await _cancel_recovery(db, job, resource, user)
     try:
-        await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S)
+        await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S, principal=user)
         return None
     except Exception as exc:
         if first_db_sqlstate(exc) != "55P03":
@@ -1303,14 +1305,15 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db), user: dict
     await db.execute(text("SELECT set_config('lock_timeout', :t, true)"), {"t": f"{int(CANCEL_LOCK_WAIT_S * 1000)}ms"})
     await db.execute(text(
         "UPDATE jobs SET status = 'CANCELLING', result = (COALESCE(result::jsonb, '{}'::jsonb) "
-        "|| jsonb_build_object('cancel_requested_at', now()::text))::json "
-        "WHERE id = :j AND status IN ('QUEUED', 'RUNNING', 'RETRYING')"), {"j": jid})
+        "|| jsonb_build_object('cancel_requested_at', now()::text, 'cancel_actor', CAST(:actor AS jsonb)))::json "
+        "WHERE id = :j AND status IN ('QUEUED', 'RUNNING', 'RETRYING')"),
+        {"j": jid, "actor": json.dumps(principal_actor(user))})
     await db.commit()
     asyncio.create_task(_finish_cancel(jid))
     return Response(status_code=202)
 
 
-async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[float] = None):
+async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[float] = None, principal=None):
     """Cancel a job and fully revert any partial work.
 
     Concurrency model: the UI fires Cancel POSTs for every sibling job
@@ -1379,6 +1382,11 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    # The first accepted cancellation owns the event even after process restart.
+    actor = principal_actor(principal)
+    if _cancel_requested(job):
+        saved = (job.result or {}).get("cancel_actor")
+        actor = {key: saved.get(key) for key in actor} if isinstance(saved, dict) else principal_actor(None)
     cancelled_copy_workflows = await cancel_copy_work(db, job_id=job.id, reason="job_cancelled")
 
     if job.status not in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING) and not _cancel_requested(job):
@@ -1770,7 +1778,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
             await _client.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
                 "action": action,
                 "tenant_id": str(job.tenant_id) if job.tenant_id else None,
-                "actor_type": "USER",
+                **actor,
                 "resource_id": str(job.resource_id) if job.resource_id else None,
                 "outcome": "CANCELLED",
                 "job_id": str(job.id),
@@ -1821,7 +1829,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
 
 
 @app.post("/api/v1/jobs/{job_id}/retry", dependencies=[Depends(require_principal)])
-async def retry_job(job_id: str, db: AsyncSession = Depends(get_db)):
+async def retry_job(job_id: str, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     """Re-run the work of a terminal job.
 
     History (2026-08-18, "retry button is not working"): this used to flip
@@ -1858,7 +1866,7 @@ async def retry_job(job_id: str, db: AsyncSession = Depends(get_db)):
         )
     # Same code path as POST /backups/trigger-user/{id} — one behavior.
     return await trigger_bulk_backup(
-        resource_id=str(job.resource_id), request=None, db=db,
+        resource_id=str(job.resource_id), request=None, db=db, principal=principal,
     )
 
 
@@ -1912,6 +1920,7 @@ async def _route_single_trigger(
     priority: int,
     note: Optional[str] = None,
     trigger_label: str = "MANUAL",
+    principal=None,
 ) -> Optional[Dict]:
     """Single-resource trigger with Tier-2 auto-discovery gap-fill.
 
@@ -1964,12 +1973,13 @@ async def _route_single_trigger(
         priority=priority,
         note=note,
         trigger_label=trigger_label,
+        principal=principal,
         batch_id=str(uuid4()),
     )
 
 
 @app.post("/api/v1/backups/trigger", response_model=JobResponse, dependencies=[Depends(require_principal)])
-async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depends(get_db)):
+async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     # Fetch resource to get tenant info
     resource_uuid = _parse_uuid(request.resourceId, "resourceId")
     resource_stmt = select(Resource).where(Resource.id == resource_uuid)
@@ -2015,7 +2025,7 @@ async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depen
         full_backup=effective_full_backup,
         priority=request.priority or 1,
         note=request.note,
-        trigger_label="MANUAL",
+        trigger_label="MANUAL", principal=principal,
     )
     if batched:
         # _create_batch_backup_jobs returns a list of BATCH-job dicts
@@ -2105,7 +2115,7 @@ async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depen
 
     await emit_backup_triggered(
         job=job, resource=resource,
-        trigger_label="MANUAL", full_backup=effective_full_backup,
+        trigger_label="MANUAL", full_backup=effective_full_backup, **principal_actor(principal),
         extra_details={"note": request.note} if request.note else None,
     )
 
@@ -2119,7 +2129,7 @@ async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depen
 
 @app.post("/api/v1/backups/trigger-user/{resource_id}", dependencies=[Depends(require_principal)])
 @app.post("/api/v1/backups/trigger-bulk", dependencies=[Depends(require_principal)])
-async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBackupRequest = None, db: AsyncSession = Depends(get_db)):
+async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBackupRequest = None, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     if request and request.resourceIds:
         # Fetch all resources with tenant info
         resources_map = {}
@@ -2152,7 +2162,7 @@ async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBacku
             full_backup=request.fullBackup or False,
             priority=request.priority or 1,
             note=request.note,
-            trigger_label="MANUAL_BATCH",
+            trigger_label="MANUAL_BATCH", principal=principal,
             batch_id=request.batchId or str(uuid4()),
             tier2=bool(getattr(request, "tier2", False)),
         )
@@ -2194,7 +2204,7 @@ async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBacku
             full_backup=effective_full_backup,
             priority=1,
             note=None,
-            trigger_label="MANUAL",
+            trigger_label="MANUAL", principal=principal,
         )
         if batched:
             first = batched[0] if isinstance(batched, list) and batched else None
@@ -2254,14 +2264,14 @@ async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBacku
 
         await emit_backup_triggered(
             job=job, resource=res,
-            trigger_label="MANUAL", full_backup=effective_full_backup,
+            trigger_label="MANUAL", full_backup=effective_full_backup, **principal_actor(principal),
         )
         return {"jobId": str(job.id), "status": "QUEUED", "resourceId": resource_id}
     return {"error": "No resources provided"}
 
 
 @app.post("/api/v1/backups/trigger-datasource", dependencies=[Depends(require_principal)])
-async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db: AsyncSession = Depends(get_db)):
+async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     service_key = (request.serviceType or "").lower()
     resource_types = M365_RESOURCE_TYPES if service_key == "m365" else AZURE_RESOURCE_TYPES if service_key == "azure" else None
     if resource_types is None:
@@ -2378,7 +2388,7 @@ async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db:
         full_backup=request.fullBackup or False,
         priority=request.priority or 1,
         note=request.note,
-        trigger_label=f"MANUAL_DATASOURCE_{service_key.upper()}",
+        trigger_label=f"MANUAL_DATASOURCE_{service_key.upper()}", principal=principal,
         batch_id=batch_id,
     )
     # Emit an audit event for the gap-fill rather than mutating the
@@ -2388,7 +2398,7 @@ async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db:
         try:
             from shared.audit import emit_audit_event
             await emit_audit_event(
-                action="BULK_BACKUP_PENDING_DISCOVERY",
+                action="BULK_BACKUP_PENDING_DISCOVERY", **principal_actor(principal),
                 tenant_id=str(tenant_uuid),
                 resource_type=service_key.upper(),
                 details={

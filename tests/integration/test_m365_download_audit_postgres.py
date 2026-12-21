@@ -36,6 +36,7 @@ async def check_feed(drive, monkeypatch, sid, status, family="FILE"):
                       start_date=None, end_date=None, status=None, group=group, page=1, size=10)
         data = await audit.list_activities(**params)
         row, = data["items"]
+        assert row["actorEmail"] == USER["email"]
         assert row["status"] == status and row["finish_time"] and data["total"] == 1
         for override in ({"serviceType": "azure"}, {"tenantId": str(uuid4())}, {"status": "In Progress"}):
             assert (await audit.list_activities(**{**params, **override}))["total"] == 0

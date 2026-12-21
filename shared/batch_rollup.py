@@ -1151,6 +1151,7 @@ def build_batch_rollup_query(
     SELECT
         b.batch_id,
         b.tenant_id,
+        bb.actor_email,
         b.started_at,
         b.jobs_max_completed_at,
         sr.snaps_max_completed_at,
@@ -1202,6 +1203,9 @@ def build_batch_rollup_query(
         eo.entra_user_name                  AS entra_user_name,
         COALESCE(b.any_preemptive, false)   AS any_preemptive
     FROM batches b
+    LEFT JOIN backup_batches bb ON bb.id = CASE
+        WHEN b.batch_id ~* '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
+        THEN cast(b.batch_id AS uuid) END AND bb.tenant_id = b.tenant_id
     LEFT JOIN snap_roll   sr ON sr.batch_id = b.batch_id
     LEFT JOIN parts_roll  pr ON pr.batch_id = b.batch_id
     LEFT JOIN fanout       f ON f.batch_id  = b.batch_id
@@ -1426,6 +1430,7 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
     return {
         "id":             row.batch_id,
         "batchId":        row.batch_id,
+        "actorEmail":     getattr(row, "actor_email", None),
         "jobIds":         job_ids,
         "start_time":     row.started_at.isoformat() if row.started_at else "",
         "operation":      "BACKUP",

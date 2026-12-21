@@ -218,9 +218,11 @@ class AuditMiddleware:
                 except Exception:
                     continue
             token = _extract_token(headers)
-            principal = scope.get("tmvault_user") if info else None
+            principal = scope.get("tmvault_audit_actor") or scope.get("tmvault_user")
             if principal:
                 actor_id, actor_email, org_id = principal.get("id"), principal.get("email"), principal.get("org_id")
+                if principal.get("_principal") == "internal":
+                    actor_email = None
                 actor_type = "SYSTEM" if principal.get("_principal") == "internal" else "USER"
             else:
                 actor_id, actor_email, org_id, actor_type = _actor_from_token(token)

@@ -1380,11 +1380,12 @@ async def logout(response: Response, http_request: Request):
     # is malformed, still clear the cookies and return success so the client
     # transitions to the signed-out state.
     cookie_token = http_request.cookies.get("refresh_token")
-    logout_sub = None
+    logout_sub = logout_email = None
     if cookie_token:
         try:
             payload = decode_token(cookie_token, expected_type="refresh")
             logout_sub = payload.get("sub")
+            logout_email = payload.get("email") if logout_sub else None
             jti = payload.get("jti")
             exp = payload.get("exp")
             if jti:
@@ -1410,8 +1411,9 @@ async def logout(response: Response, http_request: Request):
 
     emit_audit_event_bg(
         action="LOGOUT",
-        actor_type="USER",
+        actor_type="USER" if logout_sub else "UNKNOWN",
         actor_id=logout_sub,
+        actor_email=logout_email,
         outcome="SUCCESS",
         details={},
     )

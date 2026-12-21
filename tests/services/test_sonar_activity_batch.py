@@ -202,6 +202,8 @@ async def test_batch_feed_lists_completed_restore_jobs(audit, monkeypatch, opera
                 ])
             if "FROM jobs" in sql:
                 return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [restore]))
+            if "FROM audit_events" in sql and "audit_events.job_id = ANY" in sql:
+                return SimpleNamespace(all=lambda: [(restore.id, _TENANT, "requester@example.invalid")])
             if "FROM resources" in sql:
                 return SimpleNamespace(all=lambda: [(restore.resource_id, "Alex Mailbox")])
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
@@ -214,6 +216,7 @@ async def test_batch_feed_lists_completed_restore_jobs(audit, monkeypatch, opera
         operation=operation, status=None, page=1, size=50,
     )
     restores = [row for row in out["items"] if row["operation"] == "RESTORE"]
+    assert restores[0]["actorEmail"] == "requester@example.invalid"
     assert [(r["id"], r["status"], r["object"]) for r in restores] == [
         (str(restore.id), "Done", "Alex Mailbox"),
     ]

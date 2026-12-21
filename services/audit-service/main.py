@@ -1071,7 +1071,29 @@ def _batch_activity_sources(operation, status):
     return include_backup, include_discovery, include_warnings, include_jobs
 
 
-def _job_activity_row(job, resource_name, issue=""):
+async def _job_requesters(db, jobs):
+    """Only successful submissions identify the requester. Ignore later operators
+    (cancel, download), worker events and historical caller-supplied job specs."""
+    ids = [j.id for j in jobs]
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(AuditEvent.job_id, AuditEvent.tenant_id, AuditEvent.actor_email)
+        .where(AuditEvent.job_id == any_(bindparam(None, ids, type_=ARRAY(PGUUID(as_uuid=True)))),
+               AuditEvent.action.in_(("RESTORE_TRIGGERED", "EXPORT_TRIGGERED", "CHAT_EXPORT_START", "BACKUP_TRIGGERED")),
+               AuditEvent.outcome.in_(("IN_PROGRESS", "SUCCESS")), AuditEvent.actor_type == "USER",
+               AuditEvent.actor_email.isnot(None))
+        .order_by(AuditEvent.occurred_at, AuditEvent.id)
+    )).all()
+    tenants = {j.id: j.tenant_id for j in jobs}
+    emails = {}
+    for job_id, tenant_id, email in rows:
+        if tenant_id and tenant_id == tenants.get(job_id):
+            emails.setdefault(job_id, email)
+    return emails
+
+
+def _job_activity_row(job, resource_name, issue="", requester=None):
     from shared.export_jobs import activity_operation, export_availability
     cached = _running_job_cache.get(str(job.id), {})
     return {
@@ -1079,6 +1101,7 @@ def _job_activity_row(job, resource_name, issue=""):
         "id": str(job.id),
         "start_time": job.created_at.isoformat() if job.created_at else "",
         "operation": activity_operation(job),
+        "actorEmail": requester,
         "object": resource_name,
         "status": _JOB_STATUS_LABELS.get(job.status, "In Progress"),
         "finish_time": job.completed_at.isoformat() if job.completed_at else "",
@@ -1110,8 +1133,9 @@ async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, opera
             Resource.id == any_(bindparam(None, resource_ids, type_=ARRAY(PGUUID(as_uuid=True)))),
         ))).all())
     issues = await _job_issue_texts(db, jobs)
+    requesters = await _job_requesters(db, jobs)
     rows = [
-        _job_activity_row(j, names.get(j.resource_id) or "Bulk Operation", issues.get(str(j.id), ""))
+        _job_activity_row(j, names.get(j.resource_id) or "Bulk Operation", issues.get(str(j.id), ""), requesters.get(j.id))
         for j in jobs
     ]
     return [r for r in rows if not status or r["status"] == status]
@@ -1190,6 +1214,7 @@ async def _download_rows(db, *, tenant_id, service, start_date, end_date, operat
             description += f" · {details['failed_count']} unavailable"
         rows.append({
             "id": str(pair[-1].id), "operation": "DOWNLOAD",
+            "actorEmail": getattr(event, "actor_email", None),
             "object": details.get("filename") or event.resource_name or event.resource_type or "File",
             "status": label, "details": description,
             "start_time": pair[-1].occurred_at.isoformat(),
@@ -1608,6 +1633,7 @@ async def _list_activities_batch_v2(
                 # PARTIAL/FAILED say why (TM #35); others take the live rollup's text in the merge.
                 "details": _ab_mod.issue_details(r, bytes_done) if r.status in ("PARTIAL", "FAILED") else "",
                 "batchSource": r.source,
+                "actorEmail": r.actor_email,
                 "jobIds": [str(j) for j in (r.job_ids or [])],
                 "progressPct": progress_pct,
                 "bytesDone": bytes_done,
@@ -1844,12 +1870,13 @@ async def list_activities(
         batch_jobs = [j for j in jobs if j.resource_id is None and j.type not in _PER_JOB_ACTIVITY_TYPES]
 
         issues = await _job_issue_texts(db, jobs)
+        requesters = await _job_requesters(db, single_jobs)
         for job in single_jobs:
             resource_name = "Bulk Operation"
             resource = await db.get(Resource, job.resource_id) if job.resource_id else None
             if resource:
                 resource_name = resource.display_name
-            items.append(_job_activity_row(job, resource_name, issues.get(str(job.id), "")))
+            items.append(_job_activity_row(job, resource_name, issues.get(str(job.id), ""), requesters.get(job.id)))
 
         # Batch Jobs: a single "Backup all" click partitions resources by
         # (tenant, routing_key) and creates one Job row per partition. The
@@ -2104,7 +2131,7 @@ async def export_activity_csv(
             "Status", "Finish Time", "Details",
             "Snapshots Total", "Snapshots Done",
             "Snapshots Partial", "Snapshots Failed",
-            "Bytes Backed Up",
+            "Bytes Backed Up", "Requested By",
         ])
         for it in data["items"]:
             counts = it.get("counts") or {}
@@ -2125,6 +2152,7 @@ async def export_activity_csv(
                 counts.get("partial", 0),
                 counts.get("failed", 0),
                 it.get("data_backed_up") or 0,
+                it.get("actorEmail") or "",
             ])
         output.seek(0)
         return StreamingResponse(
@@ -2186,9 +2214,10 @@ async def export_activity_csv(
         writer = SafeCsvWriter(csv.writer(output))
         writer.writerow([
             "ID", "Start Time", "Operation", "Object",
-            "Status", "Finish Time", "Details"
+            "Status", "Finish Time", "Details", "Requested By"
         ])
         issues = await _job_issue_texts(db, jobs)
+        requesters = await _job_requesters(db, jobs)
         for job in jobs:
             writer.writerow([
                 str(job.id),
@@ -2198,6 +2227,7 @@ async def export_activity_csv(
                 job.status.value if hasattr(job.status, 'value') else str(job.status),
                 job.completed_at.isoformat() if job.completed_at else "",
                 _compute_details(job, issues.get(str(job.id), "")),
+                requesters.get(job.id, ""),
             ])
 
         events, discovery_capped = await _discovery_rows(db, tenantId, service_key, start_date, end_date, operation, status)
@@ -2212,7 +2242,7 @@ async def export_activity_csv(
         for row in downloads + events:
             writer.writerow([row[key] for key in (
                 "id", "start_time", "operation", "object", "status", "finish_time", "details"
-            )])
+            )] + [row.get("actorEmail") or ""])
 
         output.seek(0)
         return StreamingResponse(
@@ -2805,6 +2835,14 @@ def _detect_risk_signals(event: dict) -> Optional[dict]:
     return signals if risk_score > 0 else None
 
 
+def _actor_uuid(value):
+    try:
+        parsed = uuid.UUID(str(value))
+        return str(parsed) if parsed.int else None
+    except ValueError:
+        return None
+
+
 def _normalize_event(event: dict) -> dict:
     """
     Normalize incoming events to ensure consistent schema.
@@ -2821,9 +2859,12 @@ def _normalize_event(event: dict) -> dict:
     # e.g. a LOGIN_FAILED or an anonymous write caught by the audit
     # middleware — is stored truthfully rather than mislabelled as the system
     # having acted.
-    actor_type = event.get("actor_type", "SYSTEM")
-    if actor_type not in ("USER", "SYSTEM", "WORKER", "UNKNOWN"):
-        actor_type = "SYSTEM"
+    actor_type = event.get("actor_type")
+    event["actor_id"] = _actor_uuid(event.get("actor_id"))
+    if actor_type not in ("USER", "SYSTEM", "WORKER", "APPLICATION"):
+        actor_type = "UNKNOWN"
+    if actor_type == "USER" and not (event["actor_id"] or event.get("actor_email")):
+        actor_type = "UNKNOWN"
 
     # Normalize outcome based on action context. IN_PROGRESS covers the
     # STARTED bookend emitted by backup/discovery workers (Activity page
@@ -3162,7 +3203,7 @@ async def export_audit_csv(
         writer.writerow([
             "Timestamp", "Action", "Outcome", "Resource Type",
             "Resource Name", "Actor Type", "Actor Email",
-            "Job ID", "Snapshot ID", "Details"
+            "Job ID", "Snapshot ID", "Details", "Actor ID"
         ])
         for e in events:
             writer.writerow([
@@ -3176,6 +3217,7 @@ async def export_audit_csv(
                 str(e.job_id) if e.job_id else "",
                 str(e.snapshot_id) if e.snapshot_id else "",
                 str(e.details) if e.details else "",
+                str(e.actor_id) if e.actor_id else "",
             ])
 
         output.seek(0)
@@ -3328,6 +3370,7 @@ async def stream_audit_events_for_siem(
                 f"destination={_cef_extension_value(event.resource_name or '')}",
                 f"deviceExternalId={_cef_extension_value(event.resource_id or '')}",
                 f"requester={_cef_extension_value(event.actor_email or '')}",
+                f"suid={_cef_extension_value(getattr(event, 'actor_id', None) or '')}",
                 f"externalId={_cef_extension_value(event.job_id or '')}",
                 f"flexString1={_cef_extension_value(event.tenant_id or '')}",
             ]
@@ -3416,6 +3459,23 @@ async def get_graph_apps():
     }
 
 
+def _graph_actor(entry, signin):
+    # A client app or target resource on a user sign-in is not the initiator.
+    initiator = entry.get("initiatedBy") or {}
+    user = entry if signin else initiator.get("user") or {}
+    app = entry if signin else initiator.get("app") or {}
+    email = user.get("userPrincipalName") or None
+    user_id = _actor_uuid(user.get("userId" if signin else "id"))
+    if user_id or email:
+        return "USER", user_id, email
+    app_id = _actor_uuid(app.get("servicePrincipalId"))
+    if not signin:
+        app_id = app_id or _actor_uuid(app.get("appId"))
+    if app_id or (not signin and app.get("displayName")):
+        return "APPLICATION", app_id, None
+    return "UNKNOWN", None, None
+
+
 @app.post("/api/v1/audit/ingest/graph/{tenant_id}", dependencies=[Depends(require_admin_principal)])
 async def ingest_graph_audit_logs(
     tenant_id: str,
@@ -3435,22 +3495,23 @@ async def ingest_graph_audit_logs(
         if not tenant:
             raise HTTPException(status_code=404, detail="Tenant not found")
 
-    # Build date filter for Graph API
+    if log_type not in ("directory", "signin"):
+        raise HTTPException(400, detail="Expected directory or signin")
+    signin = log_type == "signin"
+    time_field = "createdDateTime" if signin else "activityDateTime"
     from_dt = datetime.utcnow() - timedelta(days=days)
-    filter_expr = f"activityDateTime ge {from_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-
-    # Create Graph client
+    filter_expr = f"{time_field} ge {from_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+    from shared.security import decrypt_secret
     graph = GraphClient(
-        client_id=tenant.client_id or "",
-        client_secret="",  # Would use secret ref in production
+        client_id=tenant.graph_client_id or tenant.client_id or "",
+        client_secret=decrypt_secret(tenant.graph_client_secret_encrypted) if tenant.graph_client_secret_encrypted else "",
         tenant_id=tenant.external_tenant_id or "",
     )
-
-    # Fetch logs from Graph
-    if log_type == "directory":
-        logs = await graph.get_directory_audit_logs(filter_expr=filter_expr, top=500)
-    else:
-        logs = await graph.get_sign_in_logs(filter_expr=filter_expr, top=500)
+    try:
+        fetch = graph.get_sign_in_logs if signin else graph.get_directory_audit_logs
+        logs = await fetch(filter_expr=filter_expr, top=500)
+    finally:
+        await graph.aclose()
 
     ingested = 0
     async with async_session_factory() as db:
@@ -3464,23 +3525,31 @@ async def ingest_graph_audit_logs(
                 select(AuditEvent).where(
                     AuditEvent.tenant_id == uuid.UUID(tenant_id),
                     AuditEvent.action == f"GRAPH_{log_type.upper()}",
-                    AuditEvent.details.cast(str).contains(log_id),
+                    AuditEvent.details["id"].as_string() == log_id,
                 ).limit(1)
             )
             if existing.scalars().first():
                 continue
 
+            actor_type, actor_id, email = _graph_actor(log_entry, signin)
+            stamp = log_entry.get(time_field)
+            occurred = datetime.fromisoformat(stamp.replace("Z", "+00:00")) if stamp else datetime.utcnow()
+            if occurred.tzinfo:
+                occurred = occurred.astimezone(timezone.utc).replace(tzinfo=None)
+            success = ((log_entry.get("status") or {}).get("errorCode") == 0 if signin
+                       else log_entry.get("result") == "success")
             audit = AuditEvent(
                 id=uuid.uuid4(),
                 tenant_id=uuid.UUID(tenant_id),
                 org_id=tenant.org_id,
-                actor_type="SYSTEM",
-                actor_email=log_entry.get("initiatedBy", {}).get("user", {}).get("userPrincipalName"),
+                actor_type=actor_type,
+                actor_id=uuid.UUID(actor_id) if actor_id else None,
+                actor_email=email,
                 action=f"GRAPH_{log_type.upper()}",
                 resource_name=log_entry.get("displayName") or log_entry.get("resultReason"),
-                outcome="SUCCESS" if log_entry.get("result") == "success" else "FAILURE",
+                outcome="SUCCESS" if success else "FAILURE",
                 details=log_entry,
-                occurred_at=datetime.fromisoformat(log_entry["activityDateTime"]) if log_entry.get("activityDateTime") else datetime.utcnow(),
+                occurred_at=occurred,
             )
             db.add(audit)
             ingested += 1
@@ -3524,7 +3593,7 @@ async def consume_audit_events():
                 "action": body.get("action"),
                 "tenant_id": body.get("tenantId"),
                 "org_id": body.get("orgId"),
-                "actor_type": body.get("actorType", "SYSTEM"),
+                "actor_type": body.get("actorType"),
                 "actor_id": body.get("actorId"),
                 "actor_email": body.get("actorEmail"),
                 "resource_id": body.get("resourceId"),

@@ -156,6 +156,7 @@ def shape_activity_row(row) -> Dict[str, Any]:
         "object": user_label,
         "details": details,
         "batchSource": row.source,
+        "actorEmail": getattr(row, "actor_email", None),
         "jobIds": [str(j) for j in (row.job_ids or [])],
         "progressPct": progress_pct,
         "bytesDone": bytes_done,
