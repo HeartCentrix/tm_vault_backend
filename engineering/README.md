@@ -2,6 +2,7 @@
 
 | Question | Evidence |
 | --- | --- |
+| How do I rerun a workload check? | [Synthetic workload suites](dev-workloads.md) |
 | Which workloads have recovery coverage? | [Capability matrix](dev-capabilities.md) |
 | Why can chat backups stop after the last Graph request? | [Teams publication, retries, and six-user checks](teams-stall-recovery.md) |
 | Which folder or SQL statement is holding up an archive? | [Archive worker diagnostics](archive-diagnostics.md) |
