@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple, Optional, List, Dict, Set, Tuple
 from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, func, asc, desc, and_, or_, text, any_, bindparam
+from sqlalchemy import select, literal_column, func, asc, desc, and_, or_, text, any_, bindparam
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1112,6 +1112,13 @@ def _job_activity_row(job, resource_name, issue="", requester=None):
     }
 
 
+def _inclusive_end(value: Optional[str]) -> Optional[str]:
+    """Expand the date picker’s YYYY-MM-DD, preserving explicit timestamp boundaries."""
+    if isinstance(value, str) and len(value) == 10 and value[4] == value[7] == "-":
+        return value + "T23:59:59.999999"
+    return value
+
+
 async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, operation, limit, status, resource_types=None):
     """RESTORE/EXPORT rows for the batch feed: one row per Job, as group=job shows them."""
     filters = [Job.type.in_(_PER_JOB_ACTIVITY_TYPES), *_job_filters(operation, status)]
@@ -1735,6 +1742,7 @@ async def list_activities(
     audit-service container. Set to ``job`` for a 30-second rollback
     without redeploying anything else.
     """
+    end_date = _inclusive_end(end_date)
     if group is None:
         group = os.environ.get("ACTIVITY_GROUP_DEFAULT", "batch")
     if group == "batch":
@@ -2110,6 +2118,7 @@ async def export_activity_csv(
     auditor-facing report). Default driven by ``ACTIVITY_GROUP_DEFAULT``
     env var so the rollback flip is single-knob.
     """
+    end_date = _inclusive_end(end_date)
     if group is None:
         group = os.environ.get("ACTIVITY_GROUP_DEFAULT", "batch")
     if group == "batch":
@@ -2944,6 +2953,7 @@ async def list_audit_events(
     List audit events with filtering and pagination.
     Query params: tenantId, action, outcome, resourceId, actorType, from_date, to_date, page, size
     """
+    to_date = _inclusive_end(to_date)
     async with async_session_factory() as db:
         stmt = select(AuditEvent).order_by(desc(AuditEvent.occurred_at), desc(AuditEvent.id))
         count_stmt = select(func.count()).select_from(AuditEvent)
@@ -3051,6 +3061,7 @@ async def get_high_risk_events(
     if not to_date:
         to_date = datetime.utcnow().isoformat()
 
+    to_date = _inclusive_end(to_date)
     async with async_session_factory() as db:
         # A row qualifies as a risk signal if it carries an explicit
         # `risk_signals` payload (legacy scorer output) OR is a
@@ -3059,7 +3070,7 @@ async def get_high_risk_events(
             AuditEvent.occurred_at >= datetime.fromisoformat(from_date),
             AuditEvent.occurred_at <= datetime.fromisoformat(to_date),
             or_(
-                text("details @> '{\"risk_signals\":{}}'"),
+                text("CAST(details AS jsonb) @> '{\"risk_signals\":{}}'"),
                 AuditEvent.action == "RANSOMWARE_SIGNAL",
             ),
         ]
@@ -3071,7 +3082,14 @@ async def get_high_risk_events(
             # controlled, so `' OR '1'='1` and worse went to the planner
             # verbatim. Found 2026-08-12 while fixing the sort below.
             filters.append(
-                text("details->'risk_signals'->>'risk_level' = :risk_level")
+                text(
+                    "COALESCE(details->'risk_signals'->>'risk_level', "
+                    "CASE WHEN action = 'RANSOMWARE_SIGNAL' THEN "
+                    "CASE WHEN (details->>'drop_pct')::float >= 90 THEN 'CRITICAL' "
+                    "WHEN (details->>'drop_pct')::float >= 70 THEN 'HIGH' "
+                    "WHEN (details->>'drop_pct')::float >= 50 THEN 'MEDIUM' "
+                    "ELSE 'LOW' END END) = :risk_level"
+                )
                 .bindparams(risk_level=risk_level)
             )
 
@@ -3085,7 +3103,7 @@ async def get_high_risk_events(
         # RANSOMWARE_SIGNAL rows carry no risk_signals payload — their score
         # is synthesised from drop_pct below — so the same derivation is
         # mirrored here to keep one ordering across every page.
-        score_sql = text(
+        score_sql = literal_column(
             "COALESCE("
             "  NULLIF(details->'risk_signals'->>'risk_score','')::int,"
             "  CASE WHEN action = 'RANSOMWARE_SIGNAL' THEN"
@@ -3096,12 +3114,14 @@ async def get_high_risk_events(
             "  END,"
             "  0)"
         )
+        filters.append(score_sql >= min_risk_score)
         sort_expr = score_sql if sort == "risk_score" else AuditEvent.occurred_at
         primary = desc(sort_expr) if order == "desc" else asc(sort_expr)
         # occurred_at is the tiebreaker so equal scores have a stable,
         # meaningful order instead of whatever the heap returns.
         order_by = [primary] if sort == "date" else [primary, desc(AuditEvent.occurred_at)]
 
+        order_by.append(desc(AuditEvent.id))
         stmt = select(AuditEvent).where(and_(*filters)).order_by(*order_by)
         count_stmt = select(func.count()).select_from(AuditEvent).where(and_(*filters))
 
@@ -3179,6 +3199,7 @@ async def export_audit_csv(
     if not to_date:
         to_date = datetime.utcnow().isoformat()
 
+    to_date = _inclusive_end(to_date)
     async with async_session_factory() as db:
         filters = [AuditEvent.occurred_at <= datetime.fromisoformat(to_date)]
         if from_date:

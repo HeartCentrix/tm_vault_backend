@@ -218,3 +218,65 @@ async def test_write_through_export_endpoint_is_a_recovery(drive, js, monkeypatc
         job = await db.get(models.Job, UUID(response["jobId"]))
         assert job.type == models.JobType.RESTORE
     await check(drive, monkeypatch, {response["jobId"]}, "In Progress", "RESTORE")
+
+
+async def test_date_only_end_includes_whole_day_in_activity_audit_risk_and_csv(drive, monkeypatch):
+    from datetime import datetime
+
+    audit = _load("export_activity_api", "services/audit-service/main.py")
+    monkeypatch.setattr(audit, "async_session_factory", drive.factory)
+    day = "2026-02-28"
+    tenant = str(drive.tenant)
+    ids = []
+    async with drive.factory.begin() as db:
+        for stamp in (day + "T23:59:59.999999", "2026-03-01T00:00:00"):
+            at = datetime.fromisoformat(stamp)
+            ids.append(str(uuid4()))
+            db.add(models.Job(id=UUID(ids[-1]), tenant_id=drive.tenant, resource_id=drive.resource,
+                type=models.JobType.RESTORE, status=models.JobStatus.RUNNING, created_at=at,
+                spec={"restoreType": "EXPORT_ZIP"}))
+            db.add(models.AuditEvent(id=uuid4(), tenant_id=drive.tenant, occurred_at=at,
+                action="TEST", outcome="SUCCESS", resource_name=stamp,
+                details={"risk_signals": {"risk_level": "HIGH", "risk_score": 85}}))
+
+    async def records(response):
+        return list(csv.reader(io.StringIO("".join([part async for part in response.body_iterator]))))[1:]
+
+    for group in ("job", "batch"):
+        params = dict(tenantId=tenant, serviceType="m365", operation="EXPORT", status=None,
+                      start_date=day, end_date=day, group=group)
+        data = await audit.list_activities(page=1, size=50, **params)
+        assert [row["id"] for row in data["items"]] == ids[:1]
+        assert [row[0] for row in await records(await audit.export_activity_csv(**params))] == ids[:1]
+        if group == "batch":
+            mixed = await audit.list_activities(page=1, size=50, **{**params, "operation": None})
+            assert [row["id"] for row in mixed["items"]] == ids[:1]
+        params["end_date"] = day + "T12:00:00"
+        assert (await audit.list_activities(page=1, size=50, **params))["total"] == 0
+
+    dates = dict(tenantId=tenant, from_date=day, to_date=day)
+    events = await audit.list_audit_events(**dates, action="TEST", outcome=None, actorType=None,
+                                          resourceId=None, page=1, size=50)
+    assert events["total"] == 1
+    risk = await audit.get_high_risk_events(**dates, min_risk_score=20, risk_level="HIGH",
+                                           page=1, size=50, sort="date", order="desc")
+    assert risk["total"] == 1
+    rows = await records(await audit.export_audit_csv(**dates, action="TEST"))
+    assert [row[4] for row in rows] == [day + "T23:59:59.999999"]
+
+
+async def test_risk_filters_precede_count_and_pagination(drive, monkeypatch):
+    audit = _load("export_activity_api", "services/audit-service/main.py")
+    monkeypatch.setattr(audit, "async_session_factory", drive.factory)
+    async with drive.factory.begin() as db:
+        for drop in (40, 50, 75, 91):
+            db.add(models.AuditEvent(id=uuid4(), tenant_id=drive.tenant, action="RANSOMWARE_SIGNAL",
+                                     outcome="SUCCESS", details={"drop_pct": drop}))
+    params = dict(tenantId=str(drive.tenant), from_date=None, to_date=None, page=1, size=1,
+                  sort="risk_score", order="desc", min_risk_score=70)
+    result = await audit.get_high_risk_events(**params, risk_level=None)
+    assert result["total"] == 2 and result["has_more"]
+    assert result["items"][0]["risk_score"] == 90
+    high = await audit.get_high_risk_events(**params, risk_level="HIGH")
+    assert high["total"] == 1 and not high["has_more"]
+    assert high["items"][0]["risk_score"] == 70
