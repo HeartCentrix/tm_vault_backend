@@ -824,6 +824,7 @@ from export_authz import (  # noqa: E402
     authorize_restore_destinations,
     authorized_scope_stamp,
     ensure_job_access,
+    entitled_tenants,
     ensure_resource_access,
     spec_scope_ids,
 )
@@ -2894,16 +2895,66 @@ async def get_restore_status(
     return _job_status_body(job)
 
 
-@app.get("/api/v1/jobs/restore/history", dependencies=[Depends(require_principal)])
-async def get_restore_history(page: int = 1, size: int = 50, db: AsyncSession = Depends(get_db)):
-    stmt = (
-        select(Job).where(Job.type == JobType.RESTORE)
-        .order_by(Job.created_at.desc(), Job.id.desc())
-        .offset((page-1)*size).limit(size)
-    )
-    result = await db.execute(stmt)
-    jobs = result.scalars().all()
-    return {"content": [{"id": str(j.id), "status": j.status.value, "createdAt": j.created_at.isoformat()} for j in jobs], "totalPages": 1, "totalElements": len(jobs), "size": size, "number": page}
+@app.get("/api/v1/jobs/restore/history")
+async def get_restore_history(
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=100),
+    tenant_id: Optional[UUID] = Query(None, alias="tenantId"),
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(get_current_user_from_token),
+):
+    """List only entitled restores. Apply ownership before counting or paging."""
+    if not user.get("id"):
+        raise HTTPException(401, detail={"error": "AUTH_REQUIRED"})
+    tenants = await entitled_tenants(db, user)
+    if tenant_id is not None:
+        tenants = tenants.intersection({tenant_id})
+    offset = (page - 1) * size
+    total = 0
+    content = []
+    if tenants:
+        # Resource ownership can change after job creation. A spec userId or a
+        # single resource join cannot authorize a multi-resource job. Stream
+        # candidates so exact totals don't retain the full history in memory.
+        from shared.export_jobs import activity_operation
+        from sqlalchemy.orm import load_only
+
+        stmt = (
+            select(Job).where(Job.type == JobType.RESTORE, Job.tenant_id.in_(tenants))
+            .options(load_only(Job.id, Job.type, Job.tenant_id, Job.resource_id,
+                               Job.status, Job.created_at, Job.spec))
+            .order_by(Job.created_at.desc(), Job.id.desc())
+            .execution_options(yield_per=100)
+        )
+        rows = await db.stream_scalars(stmt)
+        try:
+            async for job in rows:
+                if job.spec is not None and not isinstance(job.spec, dict):
+                    continue
+                spec = job.spec or {}
+                mode = spec.get("restore_type") or spec.get("restoreType")
+                if mode is not None and not isinstance(mode, str):
+                    continue
+                if activity_operation(job) == "EXPORT":
+                    continue
+                try:
+                    await ensure_job_access(db, user, job)
+                except HTTPException as exc:
+                    if exc.status_code in (400, 403, 404):
+                        continue
+                    raise
+                if offset <= total < offset + size:
+                    entry = {"id": str(job.id), "status": job.status.value,
+                             "createdAt": job.created_at.isoformat()}
+                    if mode in ("IN_PLACE", "CROSS_USER", "CROSS_RESOURCE"):
+                        entry["restoreType"] = mode
+                    content.append(entry)
+                total += 1
+        finally:
+            await rows.close()
+    return {"tenantId": str(tenant_id) if tenant_id else None,
+            "content": content, "totalPages": (total + size - 1) // size,
+            "totalElements": total, "size": size, "number": page}
 
 
 @app.post("/api/v1/jobs/export")
