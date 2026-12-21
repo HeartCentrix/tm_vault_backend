@@ -1,5 +1,7 @@
 """Export jobs can enter through either the export or the restore API."""
-from shared.models import JobType
+from datetime import datetime, timedelta, timezone
+
+from shared.models import JobStatus, JobType
 
 EXPORT_RESTORE_TYPES = frozenset({"EXPORT_ZIP", "EXPORT_PST", "DOWNLOAD"})
 
@@ -10,6 +12,39 @@ def is_export_job(job):
     return kind == JobType.EXPORT or (
         kind == JobType.RESTORE and spec.get("restore_type") in EXPORT_RESTORE_TYPES
     )
+
+
+def export_availability(job, *, now=None):
+    """Describe download access independently of job history and physical GC.
+
+    Match the one-day export lifecycle in ops/azure-lifecycle-exports.json
+    and services.exports_cleanup. The same limit applies to direct file
+    links, without ever expiring the underlying backup.
+    """
+    # Older restore jobs persisted camelCase specs. Recognize them here
+    # without changing how current workers claim or cancel jobs.
+    legacy = (getattr(job, "type", None) == JobType.RESTORE
+              and (getattr(job, "spec", None) or {}).get("restoreType") in EXPORT_RESTORE_TYPES)
+    if job.status not in (JobStatus.COMPLETED, JobStatus.PARTIAL) or not (is_export_job(job) or legacy):
+        return {}
+    result = getattr(job, "result", None) or {}
+    if not (result.get("blob_path") or result.get("blobPath") or result.get("signed_url")
+            or result.get("output_mode") == "raw_single"):
+        return {}
+    anchor = (getattr(job, "completed_at", None) or getattr(job, "updated_at", None)
+              or getattr(job, "created_at", None))
+    if anchor is None:
+        # A corrupt legacy row must not grant perpetual access.
+        return {"exportExpired": True}
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    hours = 24
+    if (job.spec or {}).get("kind") == "chat_export_thread":
+        from shared.config import settings
+        hours = min(hours, settings.chat_export_blob_ttl_hours, settings.chat_export_sas_ttl_hours)
+    deadline = anchor.astimezone(timezone.utc) + timedelta(hours=max(0, hours))
+    return {"exportExpiresAt": deadline.isoformat(),
+            "exportExpired": (now or datetime.now(timezone.utc)) >= deadline}
 
 
 async def run_export(operation, cancelled, *, interval=2.0):

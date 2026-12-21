@@ -379,6 +379,7 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> N
         .where(Job.status.in_(_ACTIVE_EXPORT_STATUSES))
         .values(
             status=JobStatus.COMPLETED,
+            completed_at=datetime.utcnow(),
             result={
                 "export_zip_blob_path": f"{account}/{container}/{blob_path}",
                 "blob_path": blob_path,

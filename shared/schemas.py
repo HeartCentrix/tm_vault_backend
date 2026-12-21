@@ -284,6 +284,8 @@ class JobResponse(BaseModel):
     copy_work: Optional[Dict[str, Any]] = None
     # Export/restore: attachments never captured at backup time, written as placeholders.
     unavailableAttachmentCount: Optional[int] = None
+    exportExpiresAt: Optional[str] = None
+    exportExpired: Optional[bool] = None
     # RESTORE/EXPORT: counts, manual actions and why it ended PARTIAL (shared.job_outcome).
     outcome: Optional[Dict[str, Any]] = None
 

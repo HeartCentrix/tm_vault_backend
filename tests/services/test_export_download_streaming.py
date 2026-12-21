@@ -23,6 +23,7 @@ import os
 import pathlib
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 os.environ.setdefault("JWT_SECRET", "unit-test-only-not-a-real-secret")
@@ -101,6 +102,7 @@ def _export_job():
         resource_id=None,
         type=JobType.EXPORT,
         status=JobStatus.COMPLETED,
+        completed_at=datetime.now(timezone.utc).replace(tzinfo=None),
         spec={"restore_type": "EXPORT_ZIP", "snapshot_ids": [], "item_ids": []},
         result={"blob_path": BLOB_PATH, "container": "exports"},
     )
@@ -327,3 +329,65 @@ def test_routed_storage_outage_is_retryable_not_missing(client, events, monkeypa
     assert response.status_code == 503
     assert "private storage error" not in response.text
     assert [e["outcome"] for e in events] == ["FAILURE"]
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("probe", [False, True])
+def test_expired_download_denied_before_storage(client, events, monkeypatch, raw, probe):
+    tc, job, _ = client
+    job.completed_at -= timedelta(days=1)
+    job.updated_at = datetime.now(timezone.utc)
+    if raw:
+        job.type = JobType.RESTORE
+        job.status = JobStatus.PARTIAL
+        job.result.update(output_mode="raw_single", source_container="source", source_blob_path="original")
+    monkeypatch.setattr(azure_storage.azure_storage_manager, "get_default_shard",
+                        lambda: pytest.fail("expired export touched storage"))
+    response = tc.get(f"/api/v1/jobs/export/{job.id}/download", params={"probe": probe})
+    assert response.status_code == 410
+    assert response.headers["cache-control"] == "private, no-store"
+    assert events[0]["details"]["reason"] == "EXPORT_EXPIRED"
+    assert events[0]["outcome"] == "FAILURE"
+    assert _js._job_status_body(job)["exportExpired"] is True
+    assert _js._build_job_response(job, None).exportExpired is True
+    assert job.status in (JobStatus.PARTIAL, JobStatus.COMPLETED)
+
+
+def test_expiry_boundary_and_legacy_timestamps():
+    from shared.export_jobs import export_availability
+    job = _export_job()
+    end = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    job.completed_at = end.replace(tzinfo=None) - timedelta(days=1)
+    assert export_availability(job, now=end - timedelta(microseconds=1))["exportExpired"] is False
+    assert export_availability(job, now=end) == {
+        "exportExpired": True, "exportExpiresAt": "2026-01-02T00:00:00+00:00"}
+    job.completed_at = None
+    job.created_at = end - timedelta(days=2)
+    job.updated_at = end - timedelta(hours=3)
+    assert export_availability(job, now=end)["exportExpired"] is False
+    job.updated_at = None
+    assert export_availability(job, now=end)["exportExpired"] is True
+    job.created_at = None
+    assert export_availability(job, now=end)["exportExpired"] is True
+    job.status = JobStatus.RUNNING
+    assert export_availability(job, now=end) == {}
+    job.status = JobStatus.COMPLETED
+    job.type = JobType.RESTORE
+    job.spec = {"restoreType": "EXPORT_PST"}
+    assert export_availability(job, now=end)["exportExpired"] is True
+    job.type = JobType.BACKUP
+    assert export_availability(job, now=end) == {}
+
+
+def test_chat_status_hides_expired_link(monkeypatch):
+    from chat_export import _job_snapshot, KIND
+    from shared.config import settings
+    job = _export_job()
+    job.spec = {"kind": KIND}
+    job.result["signed_url"] = "private-link"
+    job.completed_at -= timedelta(hours=3)
+    assert _job_snapshot(job)["download"]["url"] == "private-link"
+    monkeypatch.setattr(settings, "chat_export_blob_ttl_hours", 2)
+    data = _job_snapshot(job)
+    assert "download" not in data and data["exportExpired"]
+    assert data["status"] == "COMPLETED" and "summary" in data

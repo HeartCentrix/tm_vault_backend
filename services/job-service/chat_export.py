@@ -490,6 +490,7 @@ async def trigger(
 
 
 def _job_snapshot(job: Job) -> dict:
+    from shared.export_jobs import export_availability
     status_val = job.status.value if hasattr(job.status, "value") else str(job.status)
     out = {
         "jobId": str(job.id),
@@ -512,6 +513,9 @@ def _job_snapshot(job: Job) -> dict:
             "format": (job.spec or {}).get("exportFormat"),
             "layoutMode": (job.spec or {}).get("layoutMode"),
         }
+    out.update(export_availability(job))
+    if out.get("exportExpired"):
+        out.pop("download", None)
     if job.status == JobStatus.FAILED and job.result:
         out["error"] = (job.result or {}).get("error", {"code": "UNKNOWN"})
     return out
@@ -550,6 +554,11 @@ async def status_or_sse(
     # uses JSON; the live progress bar subscribes over SSE.
     if "text/event-stream" not in (request.headers.get("Accept") or ""):
         return _job_snapshot(job)
+
+    if _job_snapshot(job).get("exportExpired"):
+        # An old completion event may no longer exist in Redis.
+        return StreamingResponse(iter(['event: error\ndata: {"code":"EXPORT_EXPIRED"}\n\n']),
+                                 media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
     async def event_stream():
         r = Redis.from_url(settings.REDIS_URL_FULL)

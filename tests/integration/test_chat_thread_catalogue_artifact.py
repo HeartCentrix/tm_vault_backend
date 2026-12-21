@@ -135,7 +135,7 @@ async def test_thread_consumer_uploads_encrypted_zip_with_exact_download_route_o
             assert saved == {} and tenants == []
             target.ensure_container.assert_not_awaited()
         else:
-            assert job.status == models.JobStatus.COMPLETED
+            assert job.status == models.JobStatus.COMPLETED and job.completed_at
             assert envelope.is_encrypted(saved["bytes"])
             assert result["chat_catalogue_format"] == 1 and result["backend_id"] == str(target_backend)
             assert result["container"] == "exports" and result["blob_path"] == f"exports/{export_id}/export.zip"

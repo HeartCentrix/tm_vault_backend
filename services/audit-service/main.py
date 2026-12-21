@@ -1003,8 +1003,10 @@ def _batch_activity_sources(operation, status):
 
 
 def _job_activity_row(job, resource_name, issue=""):
+    from shared.export_jobs import export_availability
     cached = _running_job_cache.get(str(job.id), {})
     return {
+        **export_availability(job),
         "id": str(job.id),
         "start_time": job.created_at.isoformat() if job.created_at else "",
         "operation": job.type.value if hasattr(job.type, 'value') else str(job.type),

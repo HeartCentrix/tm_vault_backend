@@ -912,7 +912,9 @@ def _project_job_progress(job: "Job", roll: Optional[Dict]) -> int:
 
 
 def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Dict] = None) -> JobResponse:
+    from shared.export_jobs import export_availability
     return JobResponse(
+        **export_availability(job),
         id=str(job.id),
         type=job.type.value if hasattr(job.type, "value") else str(job.type),
         status=job.status.value if hasattr(job.status, "value") else str(job.status),
@@ -938,7 +940,8 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
 
 def _job_status_body(job) -> dict:
     """The restore/export status the UI polls: state, progress and the outcome (why PARTIAL)."""
-    return {"jobId": str(job.id), "status": job.status.value if hasattr(job.status, 'value') else str(job.status),
+    from shared.export_jobs import export_availability
+    return {**export_availability(job), "jobId": str(job.id), "status": job.status.value if hasattr(job.status, 'value') else str(job.status),
             "progress": job.progress_pct or 0, "outcome": job_outcome(job)}
 
 
@@ -3300,6 +3303,14 @@ async def download_export_zip(
             outcome="FAILURE" if reason else "SUCCESS", **actor,
             details={**details, "bytesSent": sent, **({"reason": reason} if reason else {})},
         )
+
+    from shared.export_jobs import export_availability
+    availability = export_availability(job)
+    if availability.get("exportExpired"):
+        details.update(availability)
+        await record("EXPORT_EXPIRED")
+        raise HTTPException(410, "Export expired. Create a new export.",
+                            headers={"Cache-Control": "private, no-store"})
 
     try:
         if not path:
