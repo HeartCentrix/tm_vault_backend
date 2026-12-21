@@ -781,3 +781,56 @@ async def test_partitioned_all_bootstrapped_finalizer_stamps_only_a_complete_run
                            _rewind_failed_partitioned_user_mail=nothing)
     assert await worker.BackupWorker._carry_forward_partitioned_user_mail_inner(fake, sid) == 0
     assert await _stamp(db, sid) == stamp
+
+
+@pytest.mark.parametrize("start", ["mail", "calendar", "contacts"])
+async def test_shared_mailbox_download_all_uses_same_account_as_recovery(db, api, restore, start):
+    import sys
+    module = sys.modules[type(restore).__module__]
+    types = models.ResourceType
+    box = await db.resource(types.SHARED_MAILBOX)
+    account = await db.resource(types.ENTRA_USER)
+    calendar = await db.resource(types.USER_CALENDAR)
+    contacts = await db.resource(types.USER_CONTACTS)
+    stale = await db.resource(types.USER_MAIL)
+    unrelated = await db.resource(types.USER_CALENDAR)
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE resources SET external_id='shared' WHERE id IN (:b,:a)"),
+                              {"b": box, "a": account})
+        await session.execute(text("UPDATE resources SET parent_resource_id=:a WHERE id IN (:c,:k,:m)"),
+                              {"a": account, "c": calendar, "k": contacts, "m": stale})
+        other = uuid4()
+        session.add(models.Tenant(id=other, org_id=(await session.get(models.Tenant, db.tenant)).org_id,
+                                  display_name="Other synthetic tenant"))
+        await session.flush()
+        # A cross-tenant link must never be followed even if a stale parent FK points at our account.
+        await session.execute(text("UPDATE resources SET tenant_id=:t, parent_resource_id=:a WHERE id=:id"),
+                              {"t": other, "a": account, "id": unrelated})
+    points = {}
+    for key, rid, kind in [("mail", box, "EMAIL"), ("calendar", calendar, "CALENDAR_EVENT"),
+                           ("contacts", contacts, "USER_CONTACT"), ("duplicate", stale, "EMAIL"),
+                           ("foreign", unrelated, "CALENDAR_EVENT")]:
+        sid, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, item_count=1)
+        await db.item(sid, key, kind)
+        points[key] = sid
+    for status in (models.SnapshotStatus.IN_PROGRESS, models.SnapshotStatus.SKIPPED):
+        await db.snapshot(box, status)
+    async with db.factory() as session:
+        ids = await module._with_sibling_export_snapshots(session, [points[start]],
+                                                        {"EMAIL", "CALENDAR_EVENT", "USER_CONTACT"})
+        assert len(ids) == 3
+        assert set(ids) == {str(points[k]) for k in ("mail", "calendar", "contacts")}
+        body = await api.get_content_snapshots(resource_id=str(box), db=session)
+        assert body["byContent"]["calendar"]["childResourceId"] == str(calendar)
+        assert body["byContent"]["contacts"]["childResourceId"] == str(contacts)
+    rows = [i.external_id async for batch in restore.stream_snapshot_items_by_group(
+        db.factory, ids, [], item_types={"EMAIL", "CALENDAR_EVENT", "USER_CONTACT"}) for i in batch]
+    assert sorted(rows) == ["calendar", "contacts", "mail"]
+
+    if start != "mail":
+        async with db.factory.begin() as session:
+            point = await session.get(models.Snapshot, points["mail"])
+            point.extra_data = {"skipped_concurrent": True}
+            ids = await module._with_sibling_export_snapshots(
+                session, [points[start]], {"EMAIL", "CALENDAR_EVENT", "USER_CONTACT"})
+            assert set(ids) == {str(points[k]) for k in ("duplicate", "calendar", "contacts")}

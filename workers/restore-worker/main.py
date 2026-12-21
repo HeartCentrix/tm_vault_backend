@@ -130,26 +130,42 @@ async def _sibling_export_snapshots(session, picked_snapshot_id, needed_resource
     parent) whose type is in ``needed_resource_types``; the picked resource itself is never added.
     One restore point per sibling - its newest usable snapshot, what its Recovery tab shows: each
     pick streams its whole point (history included), so adding older points duplicated every item."""
-    from sqlalchemy import or_
+    from sqlalchemy import func
+    from shared.mailbox_scope import MAILBOXES, export_siblings
+
     first_snap = await session.get(Snapshot, uuid.UUID(str(picked_snapshot_id)))
     picked_resource = first_snap and await session.get(Resource, first_snap.resource_id)
     if not picked_resource:
         return []
-    parent_id = getattr(picked_resource, "parent_resource_id", None) or picked_resource.id
-    sibling_rows = (await session.execute(select(Resource).where(
-        or_(Resource.parent_resource_id == parent_id, Resource.id == parent_id)))).scalars().all()
-    added: list = []
+    sibling_rows = await export_siblings(session, picked_resource)
+    added = []
+    mailbox_points = []
+    account_mail = []
     for sib in sibling_rows:
-        sib_type = sib.type.value if hasattr(sib.type, "value") else str(sib.type)
-        if sib_type not in needed_resource_types or sib.id == picked_resource.id:
+        if sib.type.value not in needed_resource_types:
             continue
         newest = (await session.execute(
-            select(Snapshot.id).where(Snapshot.resource_id == sib.id,
-                                      Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES))
-            .order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(1)
-        )).scalar()
-        if newest is not None:
-            added.append(str(newest))
+            select(Snapshot.id, Snapshot.created_at).where(
+                Snapshot.resource_id == sib.id,
+                Snapshot.status.in_((SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL)),
+                func.coalesce(func.json_extract_path_text(Snapshot.extra_data, "skipped_concurrent"),
+                              "false").notin_(("true", "t", "1")),
+            ).order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(1)
+        )).first()
+        if newest is None:
+            continue
+        if sib.type in MAILBOXES:
+            mailbox_points.append(newest)
+        elif sib.type == ResourceType.USER_MAIL:
+            account_mail.append(str(newest.id))
+        else:
+            added.append(str(newest.id))
+    # A historical account copy must not duplicate the mailbox. Retain
+    # that fallback when no usable mailbox snapshot exists yet.
+    if mailbox_points:
+        added.append(str(max(mailbox_points, key=lambda p: (p.created_at, p.id)).id))
+    elif picked_resource.type not in MAILBOXES:
+        added.extend(account_mail)
     return added
 
 
