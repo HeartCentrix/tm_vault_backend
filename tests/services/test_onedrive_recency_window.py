@@ -112,15 +112,9 @@ def test_onedrive_forwards_the_window_into_the_paged_query():
     assert "createdDateTime" in src and "lastModifiedDateTime" in src
 
 
-def test_the_window_is_applied_inside_the_dedup_so_the_count_matches():
-    """`totalElements` must describe the window, not the whole drive — that
-    is the actual TMV-016 symptom (8,295 either way)."""
-    src = inspect.getsource(_mod._paged_latest_items)
-    where_build = src.split("where_sql = ", 1)[0]
-    assert "where_parts.append(extra_where)" in where_build, (
-        "the recency predicate must join the shared WHERE that BOTH the "
-        "COUNT subquery and the page query are built from"
-    )
+def test_onedrive_applies_the_window_to_the_winning_version():
+    # The mixed-delta PostgreSQL test checks count and page behavior.
+    assert "filter_latest=True" in inspect.getsource(_mod.list_snapshot_onedrive)
 
 
 def test_the_window_is_part_of_the_cache_key():

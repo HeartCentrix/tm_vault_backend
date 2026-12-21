@@ -2577,6 +2577,7 @@ async def _paged_latest_items(
     size: int = 500,
     point=None,
     post_where: Optional[str] = None,
+    filter_latest: bool = False,
 ):
     """Newest-wins dedup + display sort + pagination, all database-side.
 
@@ -2614,23 +2615,23 @@ async def _paged_latest_items(
     source, where_parts, params = _row_source(sibling_ids, item_types, point)
     where_parts.append("si.item_type = ANY(:types)")
     params["types"] = list(item_types)
+    # On incremental drives a folder, name or timestamp may refer to an
+    # obsolete version. Apply these predicates only to the winning row.
+    predicates = [] if filter_latest else where_parts
     if folder is not None:
-        where_parts.append("si.folder_path = :folder")
+        predicates.append("si.folder_path = :folder")
         params["folder"] = folder
     if search:
-        where_parts.append("si.name ILIKE :search")
+        predicates.append("si.name ILIKE :search")
         params["search"] = f"%{search}%"
-    # exclude_deleted hides an item whose NEWEST row is a deletion (OneDrive delta tombstone): the
-    # newest-wins dedup runs first, the filter after - filtering rows before it let the older live
-    # row win and the deleted file kept showing.
     live = "si.is_deleted IS NOT TRUE" if exclude_deleted else "true"
-    # Caller-supplied row predicate (currently the OneDrive recency window —
-    # see list_snapshot_onedrive). Applied INSIDE the dedup subquery so the
-    # COUNT and the page agree, and folded into both cache keys below so a
-    # different window can never read another window's cached total.
     if extra_where:
-        where_parts.append(extra_where)
+        predicates.append(extra_where)
         params.update(extra_params or {})
+    if filter_latest and predicates:
+        if post_where:
+            predicates.append(post_where)
+        post_where = " AND ".join(f"({expr})" for expr in predicates)
     where_sql = " AND ".join(where_parts)
 
     sort_dir = "ASC" if sort_dir.upper() == "ASC" else "DESC"
@@ -4452,7 +4453,7 @@ async def list_snapshot_onedrive(
         # resources) store `metadata.structured` with NO `raw` key, so both
         # timestamps read NULL there. With a bare COALESCE(..,'') those rows
         # compare '' >= cutoff = false and 100% of them vanish — and because
-        # this predicate is applied INSIDE the dedup subquery, totalElements
+        # this predicate is applied to the newest rows, totalElements
         # would report the reduced number as the truth. That is a file browser
         # silently hiding a backup's contents, which is the one thing this
         # product must never do. A row we cannot date is kept and left for the
@@ -4467,7 +4468,7 @@ async def list_snapshot_onedrive(
 
     items, total = await _paged_latest_items(
         db, sibling_ids, list(ONEDRIVE_ITEM_TYPES),
-        folder=folder, search=search, exclude_deleted=True,
+        folder=folder, search=search, exclude_deleted=True, filter_latest=True,
         sort_sql=sort_sql, sort_dir=sort_dir,
         extra_where=(" AND ".join(recency_clauses) or None),
         extra_params=(recency_params or None),
@@ -4508,43 +4509,24 @@ async def list_onedrive_ids_by_prefix(
     )
     if not sibling_ids:
         sibling_ids = [UUID(snapshot_id)]
-    prefix = folder_prefix
-    if prefix == "/" or prefix == "":
-        # Root select → every file in the drive.
-        filters = [
-            SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
-            SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES),
-        ]
-    else:
-        # Match the folder itself AND any nested child (LIKE 'prefix%').
-        # Escape SQL LIKE wildcards in the prefix so a folder named with
-        # a literal `_` doesn't accidentally match sibling paths.
-        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        filters = [
-            SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
-            SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES),
-            (SnapshotItem.folder_path == prefix) | (SnapshotItem.folder_path.like(f"{escaped}/%", escape="\\")),
-        ]
-    rows = (await db.execute(
-        select(SnapshotItem.id, SnapshotItem.external_id, SnapshotItem.is_deleted)
-        .where(*filters)
-        .order_by(SnapshotItem.external_id, SnapshotItem.created_at.desc())
-    )).all()
-    # Newest-wins dedup by external_id. Rows without external_id are
-    # passed through (e.g. legacy ones); they can't collide with each
-    # other meaningfully since `id` is unique anyway. A newest row that is a
-    # deletion (tombstone, no blob) hides the file: never send it to restore.
-    seen: set = set()
-    deduped_ids: list = []
-    for row_id, ext_id, deleted in rows:
-        key = ext_id if ext_id else str(row_id)
-        if ext_id and key in seen:
-            continue
-        if ext_id:
-            seen.add(key)
-        if not deleted:
-            deduped_ids.append(str(row_id))
-    return {"ids": deduped_ids, "count": len(deduped_ids)}
+    # Choose the newest version before checking the folder. A move or
+    # pathless deletion must remove the old version from bulk selection.
+    key = func.coalesce(SnapshotItem.external_id, cast(SnapshotItem.id, String))
+    latest = (
+        select(SnapshotItem.id, SnapshotItem.folder_path, SnapshotItem.is_deleted)
+        .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
+               SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES))
+        .distinct(key)
+        .order_by(key, SnapshotItem.created_at.desc(), SnapshotItem.id.desc())
+        .subquery()
+    )
+    query = select(latest.c.id).where(latest.c.is_deleted.is_not(True))
+    prefix = folder_prefix.rstrip("/")
+    if prefix:
+        query = query.where(or_(latest.c.folder_path == prefix,
+                                latest.c.folder_path.startswith(prefix + "/", autoescape=True)))
+    ids = [str(row_id) for row_id in (await db.scalars(query))]
+    return {"ids": ids, "count": len(ids)}
 
 
 # A SharePoint restore point = its own list/REST rows (every list is re-read on every run) plus library files
