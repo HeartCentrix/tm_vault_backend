@@ -1,5 +1,6 @@
 """Drive content from a synthetic HTTP source through the real stream and receipt writer."""
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -22,6 +23,14 @@ class Objects:
     def __init__(self, backend_id):
         self.backend_id = backend_id
         self.data = {}
+
+    async def download(self, container, path):
+        return self.data.get((container, path))
+
+    async def download_stream(self, container, path, *, chunk_size):
+        data = self.data[container, path]
+        for start in range(0, len(data), chunk_size):
+            yield data[start:start + chunk_size]
 
     async def upload_stream(self, container, path, chunks, size, **kwargs):
         data = b"".join([block async for block in chunks])
@@ -87,3 +96,44 @@ async def test_truncated_source_cannot_publish_a_receipt(store, bw, monkeypatch)
     assert not rows["bad"].blob_path
     assert not rows["bad"].content_checksum
     assert list(objects.data.values()) == [source["ok"]]
+
+
+class Destination:
+    def __init__(self):
+        self.uploads = []
+
+    async def upload_small_file_to_drive(self, *, body, **kwargs):
+        self.uploads.append(("simple", kwargs, body))
+        return {"name": kwargs["drive_path"].split("/")[-1]}
+
+    async def upload_large_file_stream_to_drive(self, *, byte_iter, total_size, chunk_size, **kwargs):
+        parts = [part async for part in byte_iter]
+        assert len(parts) > 1 and max(map(len, parts)) <= chunk_size
+        assert sum(map(len, parts)) == total_size
+        self.uploads.append(("stream", kwargs, b"".join(parts)))
+        return {"name": kwargs["drive_path"].split("/")[-1]}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_restore_from_committed_backup_recreates_original_bytes(store, bw, monkeypatch, stream):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "workers/restore-worker"))
+    import onedrive_restore as restore
+
+    original = bytes(range(256)) * 65 + b"last-part"
+    _, rows, objects = await capture(store, bw, monkeypatch, {"doc": original})
+    row = rows["doc"]
+    # Restore from a new facade, without access to the initial Graph response.
+    monkeypatch.setattr(restore.azure_storage_manager, "get_shard_for_resource",
+                        lambda *args: _StoreFacade(objects))
+    monkeypatch.setattr(restore.azure_storage_manager, "get_container_name", lambda *args: "files")
+    monkeypatch.setattr(restore.settings, "ONEDRIVE_RESTORE_STREAMING_THRESHOLD_BYTES",
+                        1 if stream else len(original) + 1, raising=False)
+    monkeypatch.setattr(restore.settings, "ONEDRIVE_RESTORE_CHUNK_BYTES", 4096)
+    destination = Destination()
+    engine = restore.OneDriveRestoreEngine(destination, SimpleNamespace(id=store.resource),
+        "target-user", str(store.tenant), restore.Mode.SEPARATE_FOLDER, separate_folder_root="Recovered")
+    result = await engine.upload_one(row)
+    assert result.outcome == "created" and result.size_bytes == len(original)
+    assert destination.uploads == [("stream" if stream else "simple", {
+        "drive_id": "target-user", "drive_path": "Recovered/doc.bin", "conflict_behavior": "rename"
+    }, original)]
