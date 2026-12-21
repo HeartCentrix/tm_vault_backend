@@ -74,7 +74,8 @@ def issue_text(row) -> str:
     count = int(getattr(row, "issue_count", 0) or 0)
     if not count:
         return ""
-    reason = " ".join(str(getattr(row, "issue_reason", None) or "no reason recorded").split())
+    from shared.job_outcome import reason_text
+    reason = reason_text(getattr(row, "issue_reason", None)) or "no reason recorded"
     first = f"{getattr(row, 'issue_name', None) or 'a resource'}: {reason}"
     if len(first) > 200:
         first = first[:199] + "…"
@@ -85,7 +86,7 @@ def issue_details(row, bytes_done: int) -> str:
     """Details text of a PARTIAL or FAILED backup batch row, with the reason."""
     if row.status == "FAILED":
         return " — ".join(filter(None, ("Failed", issue_text(row))))
-    return " · ".join(filter(None, (f"Partial — {_fmt_bytes(bytes_done)} backed up", issue_text(row))))
+    return " · ".join((f"Partial — {_fmt_bytes(bytes_done)} backed up", issue_text(row) or "Snapshot reason unavailable"))
 
 
 def shape_activity_row(row) -> Dict[str, Any]:
@@ -214,6 +215,12 @@ def merge_backup_batch_rows(
                     row["progressPct"] = legacy_progress
                     row["progress_pct"] = legacy_progress
 
+            warnings = fallback.get("warnings")
+            has_gaps = isinstance(warnings, dict) and (warnings.get("partial") or warnings.get("failed"))
+            if (has_gaps and row.get("status") in ("Done", "Partial")
+                    and fallback.get("details") and (row.get("status") == "Done"
+                    or "Snapshot reason unavailable" in (row.get("details") or ""))):
+                row["details"] = fallback["details"]
             if not row.get("details") and fallback.get("details"):
                 row["details"] = fallback["details"]
             if not row.get("finish_time") and fallback.get("finish_time"):

@@ -208,7 +208,7 @@ async def test_partial_batch_and_job_rows_in_the_activity_list_say_why(store, mo
         return {item["id"]: item["details"] for item in body["items"]}
     batch_rows, job_rows = await rows("batch"), await rows("job")
     assert batch_rows[str(batch_id)].endswith("· Mail — Han Kim: MS 500 on 4 folders"), batch_rows
-    assert job_rows[str(single_id)] == "Completed · Mail — Han Kim: MS 500 on 4 folders", job_rows
+    assert job_rows[str(single_id)] == "Partial · Mail — Han Kim: MS 500 on 4 folders", job_rows
 
 
 async def test_batch_activity_lists_restore_and_export_jobs(store, monkeypatch):

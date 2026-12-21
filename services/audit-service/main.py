@@ -94,7 +94,12 @@ async def _job_issue_texts(db, jobs) -> Dict[str, str]:
     rows = (await db.execute(text(
         "SELECT x.id::text AS job_id, i.* FROM unnest(CAST(:ids AS uuid[])) AS x(id) "
         "CROSS JOIN LATERAL (" + job_issues_sql("j.id = x.id") + ") i"), {"ids": ids})).all()
-    return {**texts, **{r.job_id: _ab_mod.issue_text(r) for r in rows}}
+    from shared.job_outcome import backup_outcome
+    by_id = {str(j.id): j for j in partial}
+    for row in rows:
+        job = by_id[row.job_id]
+        texts[row.job_id] = _ab_mod.issue_text(row) or (backup_outcome(job) or {}).get("summary", "")
+    return texts
 
 
 def _compute_details(job: Job, issue: str = "") -> str:
@@ -109,6 +114,13 @@ def _compute_details(job: Job, issue: str = "") -> str:
         return "Cancellation requested"
     if job.status == JobStatus.CANCELLED and (job.result or {}).get("m365_provider_state") == "unconfirmed":
         return "Cancelled in TM Vault. Check Microsoft 365 for changes already in progress."
+    if job.status == JobStatus.PARTIAL:
+        from shared.job_outcome import reason_text
+        saved = job.bytes_processed if getattr(job, "type", None) == "BACKUP" else None
+        return " · ".join(filter(None, (
+            "Partial", f"{_fmt_bytes(saved)} backed up" if saved else "",
+            issue or reason_text(job.error_message) or "Reason unavailable",
+        )))
     if job.error_message:
         return job.error_message
 
@@ -119,7 +131,7 @@ def _compute_details(job: Job, issue: str = "") -> str:
     )
 
     # Terminal states: never show "Progress: X%" — the job is finished.
-    if job.status in (JobStatus.COMPLETED, JobStatus.PARTIAL):
+    if job.status == JobStatus.COMPLETED:
         if total_data > 0:
             done = f"{_fmt_bytes(data_backed_up or total_data)} backed up"
         elif data_backed_up > 0:
@@ -184,6 +196,7 @@ def _group_batch_jobs(
     status_reverse_map: Dict[Any, str],
     group_storage: Optional[Dict[Tuple[Any, str, str], Tuple[int, int]]] = None,
     preemptive_names: Optional[Dict[Tuple[Any, str, str], str]] = None,
+    issues: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Collapse partitioned batch Jobs into one Activity row per click.
 
@@ -280,7 +293,10 @@ def _group_batch_jobs(
         completed_at = [c.completed_at for c in children if c.completed_at]
         finish_iso = max(completed_at).isoformat() if completed_at and not any_active else ""
 
-        if group_status in ("Done", "Partial"):
+        if group_status == "Partial":
+            reason = next((issues[str(c.id)] for c in children if (issues or {}).get(str(c.id))), "")
+            details = f"Partial · {reason or 'Snapshot reason unavailable'}"
+        elif group_status == "Done":
             if total_data > 0:
                 details = f"{_fmt_bytes(data_backed_up or total_data)} backed up"
             elif data_backed_up > 0:
@@ -1195,7 +1211,7 @@ async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, li
             # "Partial" = Done with partial/failed warnings, the feed's view of a PARTIAL job.
             partial = (row.get("status") == "Done" and isinstance(w, dict)
                        and (w.get("partial") or 0) + (w.get("failed") or 0) > 0)
-            if row.get("status") != status and not (status == "Partial" and partial):
+            if ("Partial" if partial else row.get("status")) != status:
                 continue
         items.append(row)
     return items
@@ -1818,7 +1834,7 @@ async def list_activities(
         single_jobs = [j for j in jobs if j.resource_id is not None or j.type in _PER_JOB_ACTIVITY_TYPES]
         batch_jobs = [j for j in jobs if j.resource_id is None and j.type not in _PER_JOB_ACTIVITY_TYPES]
 
-        issues = await _job_issue_texts(db, single_jobs)
+        issues = await _job_issue_texts(db, jobs)
         for job in single_jobs:
             resource_name = "Bulk Operation"
             resource = await db.get(Resource, job.resource_id) if job.resource_id else None
@@ -1972,6 +1988,12 @@ async def list_activities(
                 WHERE b.id::text = ANY(:bids)
             """), {"bids": batched_group_keys})).all()
             items.extend(shape_activity_row(r) for r in bb_rows)
+            # Some historical jobs have a batch ID but no backup_batches row.
+            # Keep their partial result and the surviving snapshot evidence.
+            found = {str(r.batch_id) for r in bb_rows}
+            for key, children in groups.items():
+                if key[1] == "BATCH" and key[2] not in found:
+                    legacy_groups[key] = children
 
         if legacy_groups:
             # Pre-fetch resource display_name for PREEMPTIVE groups so the
@@ -2007,7 +2029,7 @@ async def list_activities(
                         preemptive_names[gk] = name_map[rid]
             items.extend(_group_batch_jobs(
                 legacy_groups, _JOB_STATUS_LABELS, group_storage,
-                preemptive_names=preemptive_names,
+                preemptive_names=preemptive_names, issues=issues,
             ))
         # Per-group collapse reduces the post-pagination total.
         job_total -= max(0, len(batch_jobs) - len(groups))
@@ -2077,12 +2099,16 @@ async def export_activity_csv(
         ])
         for it in data["items"]:
             counts = it.get("counts") or {}
+            warnings = it.get("warnings")
+            label = it.get("status") or ""
+            if label == "Done" and isinstance(warnings, dict) and (warnings.get("partial") or warnings.get("failed")):
+                label = "Partial"
             writer.writerow([
                 it.get("batchId") or it.get("id") or "",
                 it.get("start_time") or "",
                 it.get("operation") or "",
                 it.get("object") or "",
-                it.get("status") or "",
+                label,
                 it.get("finish_time") or "",
                 it.get("details") or "",
                 counts.get("total", 0),
@@ -2392,7 +2418,8 @@ async def get_batch_children(batch_id: str):
                 "chatListDone":   bool(sr.chat_list_done),
             }
             if sr.status in ("PARTIAL", "FAILED"):
-                snap_by_rid[sr.resource_id]["reason"] = sr.reason or "no reason recorded"
+                from shared.job_outcome import reason_text
+                snap_by_rid[sr.resource_id]["reason"] = reason_text(sr.reason) or "no reason recorded"
             # Per-folder / per-chat breakdown behind the reason, and mail attachments skipped.
             snap_by_rid[sr.resource_id].update(snapshot_issue_details(sr.issue, sr.attachments_skipped))
 

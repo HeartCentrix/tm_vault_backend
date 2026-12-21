@@ -348,8 +348,15 @@ def job_partial_sql(job_expr: str) -> str:
             "AND ps.status::text IN ('PARTIAL','FAILED'))")
 
 
-SNAPSHOT_REASON_SQL = ("COALESCE(ps.extra_data->>'failure_reason', ps.extra_data->>'degraded_reason', "
-                       "ps.extra_data->>'error')")
+SNAPSHOT_REASON_SQL = "COALESCE(" + ", ".join(
+    f"NULLIF(btrim(ps.extra_data->>'{key}'), '')"
+    for key in ("failure_reason", "degraded_reason", "partial_reason", "error")
+) + ")"
+
+# Keep one bounded example in the existing aggregate, without collecting a
+# second array of snapshot metadata or looking up every job separately.
+PARTIAL_REASON_SQL = (f"min(left({SNAPSHOT_REASON_SQL.replace('ps.', 's.')}, 300)) "
+                      "FILTER (WHERE s.status::text IN ('PARTIAL','FAILED')) AS partial_reason")
 
 # What the Activity drilldown needs of a snapshot's extra_data to say WHY it is PARTIAL/FAILED,
 # per folder and per chat (TM: "a reason per chat and per folder behind every Partial status").
@@ -780,6 +787,7 @@ def build_batch_rollup_query(
                         'false'
                       ) = 'true'
             )                                                       AS snap_skipped,
+            {PARTIAL_REASON_SQL},
             COUNT(*) FILTER (WHERE s.status::text = 'PARTIAL')      AS snap_partial,
             COUNT(*) FILTER (WHERE s.status::text = 'FAILED')       AS snap_failed,
             COUNT(*) FILTER (WHERE s.status::text IN ('QUEUED','IN_PROGRESS')
@@ -1170,6 +1178,7 @@ def build_batch_rollup_query(
         COALESCE(sr.snap_total, 0)          AS snap_total,
         COALESCE(sr.snap_done, 0)           AS snap_done,
         COALESCE(sr.snap_skipped, 0)        AS snap_skipped,
+        sr.partial_reason,
         COALESCE(sr.snap_partial, 0)        AS snap_partial,
         COALESCE(sr.snap_failed, 0)         AS snap_failed,
         COALESCE(sr.snap_pending, 0)        AS snap_pending,
@@ -1399,6 +1408,17 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
     cancellable = not (counts.all_jobs_terminal or counts.any_cancelled)
 
     job_ids = [str(j) for j in (row.job_ids or [])]
+    details = _format_details(status, bytes_added, counts)
+    if isinstance(warnings, str):
+        details = warnings
+    elif status == "Done" and warnings and (warnings.get("partial") or warnings.get("failed")):
+        from shared.job_outcome import MISSING_BACKUP_REASON, reason_text
+        reason = reason_text(getattr(row, "partial_reason", None))
+        if counts.missing_t2 and not counts.any_tier2_jobs:
+            reason = " · ".join(filter(None, (reason, f"{counts.missing_t2} expected workloads never started")))
+        details = " · ".join(filter(None, (
+            "Partial", details if bytes_added else "", reason or MISSING_BACKUP_REASON,
+        )))
 
     return {
         "id":             row.batch_id,
@@ -1409,7 +1429,7 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         "object":         obj_label,
         "status":         status,
         "finish_time":    finish_iso,
-        "details":        _format_details(status, bytes_added, counts),
+        "details":        details,
         "data_backed_up": bytes_added,
         # Unknown totals remain zero; never manufacture a denominator from
         # bytes already captured. For shard captures this is the planned work.

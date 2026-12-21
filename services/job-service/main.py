@@ -854,7 +854,7 @@ async def _job_rollup_bulk(db: AsyncSession, job_ids: List[UUID]) -> Dict[str, D
     a stuck-at-35% experience even when every child snapshot is done
     (observed Railway 2026-05-13 on job ad2868bd-…).
 
-    This helper aggregates COMPLETED/FAILED/IN_PROGRESS snapshots for
+    This helper aggregates COMPLETED/PARTIAL/FAILED/IN_PROGRESS snapshots for
     each job_id in one SQL round-trip (covered by the existing
     snapshots(job_id) index). Empty rollup is returned for job_ids
     with no child snapshots (QUEUED, or single-snapshot already
@@ -862,23 +862,26 @@ async def _job_rollup_bulk(db: AsyncSession, job_ids: List[UUID]) -> Dict[str, D
     """
     if not job_ids:
         return {}
-    rows = (await db.execute(text("""
+    from shared.batch_rollup import PARTIAL_REASON_SQL
+    rows = (await db.execute(text(f"""
         SELECT
             job_id,
+            {PARTIAL_REASON_SQL},
+            COUNT(*) FILTER (WHERE status='PARTIAL')       AS partial,
             COUNT(*)                                       AS total,
             COUNT(*) FILTER (WHERE status='COMPLETED')     AS done,
             COUNT(*) FILTER (WHERE status='FAILED')        AS failed,
             COUNT(*) FILTER (WHERE status='IN_PROGRESS')   AS inflight,
             COALESCE(SUM(item_count)  FILTER (WHERE status IN ('COMPLETED','PARTIAL','IN_PROGRESS')), 0) AS items,
             COALESCE(SUM(bytes_added) FILTER (WHERE status IN ('COMPLETED','PARTIAL')), 0) AS bytes
-        FROM snapshots
+        FROM snapshots s
         WHERE job_id = ANY(:jids)
         GROUP BY job_id
     """), {"jids": [str(j) for j in job_ids]})).fetchall()
     out: Dict[str, Dict] = {}
     for r in rows:
         total = int(r.total or 0)
-        terminal = int(r.done or 0) + int(r.failed or 0)
+        terminal = int(r.done or 0) + int(r.partial or 0) + int(r.failed or 0)
         progress = int(round(100.0 * terminal / total)) if total else 0
         out[str(r.job_id)] = {
             "progress": progress,
@@ -886,6 +889,8 @@ async def _job_rollup_bulk(db: AsyncSession, job_ids: List[UUID]) -> Dict[str, D
             "bytes": int(r.bytes or 0),
             "snapshots_total": total,
             "snapshots_completed": int(r.done or 0),
+            "partial_reason": r.partial_reason,
+            "snapshots_partial": int(r.partial or 0),
             "snapshots_failed": int(r.failed or 0),
             "snapshots_in_progress": int(r.inflight or 0),
         }
@@ -916,6 +921,7 @@ def _project_job_progress(job: "Job", roll: Optional[Dict]) -> int:
 
 def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Dict] = None) -> JobResponse:
     from shared.export_jobs import export_availability
+    from shared.job_outcome import backup_outcome
     return JobResponse(
         **export_availability(job),
         id=str(job.id),
@@ -933,11 +939,12 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
         bytesProcessed=(roll or {}).get("bytes"),
         snapshotsTotal=(roll or {}).get("snapshots_total"),
         snapshotsCompleted=(roll or {}).get("snapshots_completed"),
+        snapshotsPartial=(roll or {}).get("snapshots_partial"),
         snapshotsFailed=(roll or {}).get("snapshots_failed"),
         snapshotsInProgress=(roll or {}).get("snapshots_in_progress"),
         copy_work=copy_work,
         unavailableAttachmentCount=(job.result or {}).get("unavailable_attachment_count", 0),
-        outcome=job_outcome(job),
+        outcome=backup_outcome(job, roll) or job_outcome(job),
     )
 
 

@@ -53,7 +53,7 @@ def test_partial_export_outcome_counts_exported_items():
 def test_clean_restore_has_counts_but_no_summary_and_backups_have_no_outcome():
     assert job_outcome(_job("RESTORE", {"restored_count": 3, "failed_count": 0}, JobStatus.COMPLETED))["summary"] is None
     assert job_outcome(_job("BACKUP", {"total_bytes": 9})) is None
-    assert job_outcome(_job("RESTORE", None)) is None
+    assert job_outcome(_job("RESTORE", None, JobStatus.COMPLETED)) is None
 
 
 def test_long_summary_is_capped():
@@ -66,7 +66,7 @@ def test_job_response_carries_the_outcome():
                     Optional=Optional, Dict=Dict, _project_job_progress=lambda job, roll: 100,
                     job_outcome=job_outcome)
     assert build(_job("RESTORE", RESTORE_RESULT), None).outcome["failedCount"] == 2
-    assert build(_job("BACKUP", {}), None).outcome is None
+    assert build(_job("BACKUP", {}, JobStatus.COMPLETED), None).outcome is None
 
 
 def test_restore_and_export_status_bodies_carry_the_outcome():
@@ -104,3 +104,38 @@ def test_job_response_says_a_download_is_waiting_for_a_slot():
     for reason, expect in (("waiting_export_slot", "download_slot"), (None, None), ("storage_toggle", None)):
         job.retry_reason = reason
         assert build(job, None).waiting == expect
+
+
+def test_partial_outcome_tolerates_legacy_results_and_explains_missing_evidence():
+    for result in (None, {}, {"failed_count": "unknown", "manual_actions": [None, " "]}):
+        body = job_outcome(_job("EXPORT", result))
+        assert "reason unavailable" in body["summary"]
+    body = job_outcome(_job("RESTORE", {"skipped_count": "2", "manual_actions": "Retry later"}))
+    assert body["summary"] == "2 skipped · Retry later"
+
+
+def test_partial_outcome_distinguishes_representative_causes_from_exact_counts():
+    out = job_outcome(_job("RESTORE", {"restored_count": 4, "failed_count": 17,
+        "failed_items": [{"reason": "HTTP 429 private"}, {"reason": "HTTP 429 private"},
+                         {"reason": "403 private"}, {"error": "Blob not found"}, None]}))
+    assert out["summary"].startswith("17 of 21 items failed")
+    assert out["summary"].count("Throttled") == 1
+    assert "Access denied" in out["summary"] and "not found" in out["summary"]
+    assert "private" not in str(out)
+
+
+def test_partial_snapshot_counts_do_not_double_count_missing_resources():
+    from shared.job_outcome import backup_outcome
+    job = _job("BACKUP", {"snapshots_partial": 3, "snapshots_failed": 5, "snapshots_missing": 2})
+    summary = backup_outcome(job)["summary"]
+    assert "3 partial, 3 failed, 2 missing" in summary
+
+
+def test_partial_error_only_uses_safe_summary():
+    job = _job("RESTORE", {"error": {"message": "HTTP 429 https://example.invalid/?token=private"}})
+    assert job_outcome(job)["summary"] == "Throttled"
+
+
+def test_partial_fails_without_inventing_an_attempted_total():
+    job = _job("EXPORT", {"failed_count": 1, "failed_items": [{"reason": "HTTP 500"}]})
+    assert job_outcome(job)["summary"] == "1 item failed · Provider service error"
