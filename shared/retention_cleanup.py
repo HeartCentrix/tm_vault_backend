@@ -1449,11 +1449,14 @@ async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
     for row in sorted(rows, key=lambda r: (r.captured or datetime.min, r.id)):
         if row.reuse_chain_root_id in drops and row.state == "COMPLETED":
             heirs.setdefault(row.reuse_chain_root_id, row.id)
-    # Catalogue-backed chat presentations are immutable projections of
-    # version sets. Editing only their projection would break DR verification.
-    if any(r.catalogue == "1" for r in rows):
-        stats["deferred_catalogue_resources"] = stats.get("deferred_catalogue_resources", 0) + 1
-        return
+    catalogues = {r.id for r in rows if r.catalogue == "1"}
+    if catalogues:
+        from shared.chat_item_retention import catalogue_ready, expire_chat_links, publish_retained_chats
+
+        for sid in sorted(catalogues):
+            if not await catalogue_ready(session, sid, resource.tenant_id):
+                stats["deferred_catalogue_resources"] = stats.get("deferred_catalogue_resources", 0) + 1
+                return
     cutoff = datetime.utcnow() - timedelta(days=policy.item_retention_days)
     by_snapshot = policy.item_retention_basis == "SNAPSHOT"
     # Newer pointers have no inventory of their own. Their physical roots
@@ -1475,7 +1478,10 @@ async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
             continue
         if by_snapshot and (row.id in pinned or row.captured is None or row.captured >= cutoff):
             continue
-        count = await expire_items(session, sid=row.id, **options, apply=False)
+        if row.id in catalogues:
+            count = await expire_chat_links(session, row.id, resource.tenant_id, cutoff, by_snapshot, apply=False)
+        else:
+            count = await expire_items(session, sid=row.id, **options, apply=False)
         for source, window in incoming.get(row.id, ()):
             count += await expire_items(session, sid=source, **options, apply=False, fold_window=window)
         if count:
@@ -1496,7 +1502,12 @@ async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
         if row.overlay_base_id and (row.id in plan or row.overlay_base_id in plan):
             await _materialize_overlay(session, row.id, row.overlay_base_id)
     for sid, expected in plan.items():
-        count = await expire_items(session, sid=sid, **options, apply=True)
+        if sid in catalogues:
+            count = await expire_chat_links(session, sid, resource.tenant_id, cutoff, by_snapshot, apply=True)
+            pointers = [r.id for r in rows if r.reuse_chain_root_id == sid]
+            await publish_retained_chats(session, resource, sid, pointers, policy)
+        else:
+            count = await expire_items(session, sid=sid, **options, apply=True)
         if count != expected:
             raise RuntimeError(f"Item retention inventory changed for snapshot {sid}")
         await _restate_counts(session, sid)

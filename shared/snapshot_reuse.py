@@ -148,9 +148,9 @@ def _coerce_uuid(value: UUIDLike) -> uuid.UUID:
 
 
 async def chat_rows(session: AsyncSession, snapshot_ids, chat_id=None):
-    """``(entity, scope)`` for reading the snapshot_items rows of ``snapshot_ids`` (already resolved to
-    the snapshots that hold rows). Full snapshots: ``(SnapshotItem, snapshot_id IN ids)``, today's plan.
-    When any is an overlay: an aliased SnapshotItem over snapshot_items_effective(), every row labelled
+    """``(entity, scope)`` for reading snapshot_items under their requested snapshot IDs.
+    Full snapshots use ``(SnapshotItem, snapshot_id IN ids)``.
+    When any is an overlay or a reuse pointer: an aliased SnapshotItem over snapshot_items_effective(), every row labelled
     with the snapshot it was asked for (a chat overlay's inherited chats are its base's rows, which
     readers matching rows to snapshot_chat_inventories or to the requested scope must see as its own).
     Read only: rows of the alias are never flushed (populate_existing keeps labels per query).
@@ -163,11 +163,11 @@ async def chat_rows(session: AsyncSession, snapshot_ids, chat_id=None):
     from sqlalchemy.orm import aliased
     from shared.models import SnapshotItem
     ids = [_coerce_uuid(s) for s in snapshot_ids]
-    overlays = set((await session.execute(text(
-        "SELECT s.id FROM snapshots s JOIN snapshots t ON t.id = COALESCE(s.reuse_chain_root_id, s.id) "
-        "WHERE s.id = ANY(CAST(:ids AS uuid[])) AND t.overlay_base_id IS NOT NULL"),
+    indirect = set((await session.execute(text(
+        "SELECT s.id FROM snapshots s WHERE s.id = ANY(CAST(:ids AS uuid[])) "
+        "AND (s.reuse_chain_root_id IS NOT NULL OR s.overlay_base_id IS NOT NULL)"),
         {"ids": [str(i) for i in ids]})).scalars().all()) if ids else set()
-    if not overlays:
+    if not indirect:
         return SnapshotItem, SnapshotItem.snapshot_id.in_(ids)
     versions = None
     if chat_id is not None:

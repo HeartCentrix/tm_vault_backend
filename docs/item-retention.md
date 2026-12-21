@@ -7,7 +7,7 @@ The tenant retention pass in `shared/retention_cleanup.py` handles two policies 
 | ITEM_LEVEL | Preserve snapshot headers | Evaluate eligible inventories |
 | HYBRID | Apply the flat retention window and preserve baseline anchors and dependencies | Evaluate surviving inventories after any transfers |
 
-An explicit archived-resource rule takes precedence. Legal hold and locked immutability protect both passes. A busy inventory, an incomplete worker operation, or a pending copy can delay expiry. Catalogue-backed Teams chat inventories currently defer the item pass to preserve their immutable version sets. The sweep reports `deferred_catalogue_resources` separately.
+An explicit archived-resource rule takes precedence. Legal hold and locked immutability protect both passes. A busy inventory, an incomplete worker operation, or a pending copy can delay expiry. Teams chat retention preserves the original immutable inventory and publishes the retained subset with partial coverage. A future capture must verify the source again before claiming full coverage. An active reader pin or an inconsistent inventory defers pruning and increments `deferred_catalogue_resources`.
 
 ## Choosing a date
 
