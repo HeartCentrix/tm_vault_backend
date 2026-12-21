@@ -2,6 +2,7 @@
 
 | Question | Evidence |
 | --- | --- |
+| How can I reproduce both builds without touching installed dependencies? | [Local build pair](dev-local-check.md) |
 | How can I verify restored content and proposed expiry? | [Recovery and retention rehearsal](dev-recovery-retention.md) |
 | How do the web, API and workers connect? | [Architecture and data flow](dev-architecture.md) |
 | How do I rerun a workload check? | [Synthetic workload suites](dev-workloads.md) |
