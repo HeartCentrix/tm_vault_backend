@@ -712,7 +712,7 @@ class _TaskGraph:
     async def _get(self, url, params=None):
         self.gets.append(url)
         path = url[len(self.GRAPH_URL):]
-        return {"@odata.etag": "e", "value": self.reads[path]} if path in self.reads else {"@odata.etag": "e"}
+        return {"@odata.etag": "e", "value": self.reads.get(path, [])}
 
     async def _post(self, url, payload, headers=None):
         path = url[len(self.GRAPH_URL):]
@@ -1118,3 +1118,42 @@ def test_contact_default_folder_uses_job_creation_minute_on_resume():
             object(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE,
             graph_user_id="u", worker_id="t")
         assert engine._separate_root.endswith("/2026-12-09 23:59")
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"value": [{"title": "unknown"}]}])
+def test_planner_resume_stops_before_creating_when_listing_is_unverified(invalid):
+    from datetime import datetime
+
+    class Unknown(_TaskGraph):
+        async def _get(self, url, params=None):
+            if invalid is None:
+                raise RuntimeError("provider unavailable")
+            return invalid
+
+    graph = Unknown({})
+    with pytest.raises(RuntimeError, match="verify"):
+        _task_run("_restore_planner_items", graph, _planner_items(), datetime(2026, 12, 9))
+    assert not graph.posts
+
+
+@pytest.mark.parametrize("bad", ["plans", "buckets", "tasks", "details"])
+def test_planner_requires_creation_ids_and_safe_detail_preconditions(bad):
+    class Incomplete(_TaskGraph):
+        async def _post(self, url, payload, headers=None):
+            result = await super()._post(url, payload, headers)
+            return {} if url.endswith("/" + bad) else result
+
+        async def _get(self, url, params=None):
+            return {} if bad == "details" else await super()._get(url, params)
+
+    graph = Incomplete({})
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Build"}),
+             _row("PLANNER_BUCKET", "b1", planId="p1", raw={"name": "Doing"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "Task", "bucketId": "b1"}),
+             _row("PLANNER_TASK_DETAILS", "t1:details", taskId="t1", raw={"description": "saved"})]
+    out = _task_run("_restore_planner_items", graph, items, False)
+    n = ["plans", "buckets", "tasks", "details"].index(bad)
+    assert len(graph.posts) == min(n + 1, 3)
+    assert not graph.patches
+    assert (out["restored_count"], out["failed_count"]) == (n, 4 - n)
+    assert len(restore_passes.failed_items()) == 4 - n

@@ -1161,6 +1161,13 @@ def _graph_reason(exc) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _created_task_object_id(response) -> str:
+    target = response.get("id") if isinstance(response, dict) else None
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("Graph create returned no destination id")
+    return target
+
+
 async def _receipted(receipts, live_ids=None) -> Dict[str, str]:
     """{snapshot item id: Planner / To Do target id} this job already created (and still in ``live_ids``, if given)."""
     if receipts is None:
@@ -2317,6 +2324,7 @@ class RestoreWorker:
 
         # Cross-resource accumulator: Teams messages are a platform limit, surface them
         # in the aggregate manual_actions even if multiple resources contribute.
+        workload_actions = []
         total_teams_skipped = 0
         total_entra_skipped = 0
         total_entra_membership_gaps = 0
@@ -2373,6 +2381,7 @@ class RestoreWorker:
                 continue
             if resource_type == "PLANNER":
                 result = await self._restore_planner_items(session, resource, resource_items, tenant)
+                workload_actions.extend(result.get("manual_actions", []))
                 restored_count += result.get("restored_count", 0)
                 failed_count += result.get("failed_count", 0)
                 continue
@@ -2727,6 +2736,7 @@ class RestoreWorker:
 
         manual_actions = _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips)
         failed_count += contact_photo_failures
+        manual_actions.extend(workload_actions)
         manual_actions.extend(_contact_photo_actions(contact_photo_failures))
         manual_actions.extend(_calendar_failure_actions(incomplete_calendar_series))
         if total_entra_skipped:
@@ -6433,18 +6443,25 @@ class RestoreWorker:
         }
 
     async def _resumed_listing(self, graph_client, path: str) -> List[Dict[str, Any]]:
-        """A resumed job's listing (all pages) of what its first run may have made; [] if Graph fails."""
+        """Recreate missing items only after a verified listing of the destination."""
         rows, url = [], f"{graph_client.GRAPH_URL}{path}"
+        seen = set()
         try:
             while url:
+                if url in seen:
+                    raise ValueError("Repeated listing page")
+                seen.add(url)
                 page = await graph_client._get(url)
-                rows += page.get("value") or []
+                values = page.get("value")
+                if not isinstance(values, list) or any(
+                        not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                        or not row["id"].strip() for row in values):
+                    raise ValueError("Invalid destination listing")
+                rows.extend(values)
                 url = page.get("@odata.nextLink")
             return rows
         except Exception as exc:
-            print(f"[{self.worker_id}] resumed job: listing {path} failed ({type(exc).__name__}); "
-                  f"its items are created again", flush=True)
-            return []
+            raise RuntimeError("Could not verify the destination before resuming restore") from exc
 
     async def _landed_late(self, graph_client, path: str, match) -> Optional[str]:
         """A resumed job's in-flight create (pending receipt, not listed yet): Microsoft's listing lags creation
@@ -6540,12 +6557,16 @@ class RestoreWorker:
                     f"{graph_client.GRAPH_URL}/planner/plans",
                     {"owner": group_id, "title": title},
                 )
-                plan_id_map[item.external_id] = created.get("id")
-                await _receipt(receipts, item, created.get("id"))
+                new_id = _created_task_object_id(created)
+                plan_id_map[item.external_id] = new_id
+                await _receipt(receipts, item, new_id)
                 restored += 1
             except Exception as exc:
                 fail(item, f"{title} (plan)", f"create failed — {_graph_reason(exc)}")
 
+        # A legacy snapshot may omit buckets entirely. A captured bucket
+        # that failed to restore must not redirect its tasks to the default.
+        captured_buckets = {i.external_id for i in items if i.item_type == "PLANNER_BUCKET"}
         # Pass 2: buckets
         for item in [i for i in items if i.item_type == "PLANNER_BUCKET"]:
             meta = self._get_item_metadata(item)
@@ -6570,8 +6591,9 @@ class RestoreWorker:
             await _receipt(receipts, item, None, "pending")
             try:
                 created = await graph_client._post(f"{graph_client.GRAPH_URL}/planner/buckets", payload)
-                bucket_id_map[item.external_id] = created.get("id")
-                await _receipt(receipts, item, created.get("id"))
+                new_id = _created_task_object_id(created)
+                bucket_id_map[item.external_id] = new_id
+                await _receipt(receipts, item, new_id)
                 restored += 1
             except Exception as exc:
                 fail(item, f"{name} (bucket)", f"create failed — {_graph_reason(exc)}")
@@ -6594,6 +6616,9 @@ class RestoreWorker:
             for key in ("dueDateTime", "priority", "percentComplete", "startDateTime"):
                 if raw.get(key) is not None:
                     payload[key] = raw[key]
+            if raw.get("bucketId") in captured_buckets and raw["bucketId"] not in bucket_id_map:
+                fail(item, f"{title} (task)", "parent bucket not restored")
+                continue
             if raw.get("bucketId") in bucket_id_map:   # else the plan's default (no bucket backed up)
                 payload["bucketId"] = bucket_id_map[raw["bucketId"]]
             first = done.get(str(item.id)) or (made_tasks.get(new_plan_id, {}).get(title) or [None]).pop(0)
@@ -6610,8 +6635,9 @@ class RestoreWorker:
                 created = await graph_client._post(
                     f"{graph_client.GRAPH_URL}/planner/tasks", payload,
                 )
-                task_id_map[item.external_id] = created.get("id")
-                await _receipt(receipts, item, created.get("id"))
+                new_id = _created_task_object_id(created)
+                task_id_map[item.external_id] = new_id
+                await _receipt(receipts, item, new_id)
                 restored += 1
             except Exception as exc:
                 fail(item, f"{title} (task)", f"create failed — {_graph_reason(exc)}")
@@ -6622,7 +6648,8 @@ class RestoreWorker:
             old_task_id = meta.get("taskId")
             new_task_id = task_id_map.get(old_task_id)
             if not new_task_id:
-                continue  # task wasn't restored, nothing to attach details to
+                fail(item, "task details", "parent task not restored")
+                continue
             what = f"details for task {new_task_id}"
             try:
                 raw = await self._load_snapshot_item_payload(item, "planner")
@@ -6644,6 +6671,8 @@ class RestoreWorker:
             url = f"{graph_client.GRAPH_URL}/planner/tasks/{new_task_id}/details"
             try:
                 etag = (await graph_client._get(url)).get("@odata.etag")
+                if not isinstance(etag, str) or not etag.strip():
+                    raise ValueError("Missing Planner details eTag")
                 await graph_client._patch(url, patch_payload, headers={"If-Match": etag})
                 restored += 1
             except Exception as exc:
