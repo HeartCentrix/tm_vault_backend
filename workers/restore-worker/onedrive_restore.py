@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from shared.azure_storage import azure_storage_manager, with_item_resource
 from shared.config import settings
 from shared.graph_client import GraphClient
+from shared.drive_integrity import verified_drive_stream, verify_drive_bytes
 from shared.models import Resource, SnapshotItem
 from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed, retry_throttled
 
@@ -236,14 +237,15 @@ class OneDriveRestoreEngine:
                 )
 
         try:
+            if body is not None:
+                verify_drive_bytes(item, body, getattr(item, "content_size", None))
             if streaming_eligible:
                 created = await self.graph.upload_large_file_stream_to_drive(
                     drive_id=self.target_user_id,
                     drive_path=drive_path,
-                    byte_iter=self._iter_blob_stream(
-                        item,
-                        chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
-                    ),
+                    byte_iter=verified_drive_stream(item, self._iter_blob_stream(
+                        item, chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
+                    ), size),
                     total_size=size,
                     chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
                     conflict_behavior=conflict,

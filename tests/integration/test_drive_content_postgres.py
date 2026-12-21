@@ -176,3 +176,51 @@ async def test_absent_historical_backend_never_falls_back_to_active(monkeypatch)
     item.backend_id = None
     assert (await engine.upload_one(item)).outcome == "overwritten"
     assert destination.uploads[0][-1] == b"new"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("damage", ["modified", "short", "extra", "late_error"])
+async def test_restore_never_commits_corrupt_drive_content(monkeypatch, stream, damage):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "workers/restore-worker"))
+    import onedrive_restore as restore
+
+    original = b"abcdefgh"
+    captured = {"modified": b"abcdEfgh", "short": original[:-1],
+                "extra": original + b"x", "late_error": original}[damage]
+    sent = bytearray()
+
+    class Graph:
+        async def upload_small_file_to_drive(self, body, **kwargs):
+            sent.extend(body)
+            return {"id": "unexpected", "name": "test.bin"}
+
+        async def upload_large_file_stream_to_drive(self, byte_iter, **kwargs):
+            async for block in byte_iter:
+                sent.extend(block)
+            return {"id": "unexpected", "name": "test.bin"}
+
+    class Shard:
+        async def download_blob(self, *args):
+            if damage == "late_error":
+                raise IOError("read failed")
+            return captured
+
+        async def download_blob_stream(self, *args, **kwargs):
+            for offset in range(0, len(captured), 4):
+                yield captured[offset:offset + 4]
+            if damage == "late_error":
+                raise IOError("read failed after final chunk")
+
+    monkeypatch.setattr(restore.azure_storage_manager, "get_shard_for_resource", lambda *args: Shard())
+    monkeypatch.setattr(restore.azure_storage_manager, "get_container_name", lambda *args: "files")
+    monkeypatch.setattr(restore.settings, "ONEDRIVE_RESTORE_STREAMING_THRESHOLD_BYTES",
+                        1 if stream else 32, raising=False)
+    row = SimpleNamespace(id="row", external_id="f", content_size=len(original), name="test.bin",
+                          blob_path="blob", content_checksum=sha256(original).hexdigest())
+    engine = restore.OneDriveRestoreEngine(Graph(), SimpleNamespace(id="drive"), "target", "t", restore.Mode.OVERWRITE)
+    result = await engine.upload_one(row)
+    assert result.outcome in {"failed", "skipped"}
+    # The final byte can commit the upload session even before the iterator ends.
+    assert len(sent) < len(original)
+    if not stream:
+        assert not sent
