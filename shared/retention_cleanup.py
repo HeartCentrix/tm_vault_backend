@@ -157,7 +157,7 @@ def _latest_restorable_id(snapshots: List[Snapshot]):
         return None
     completed = [s for s in snapshots if _snap_status(s) == SnapshotStatus.COMPLETED.value]
     pool = completed or list(snapshots)
-    return max(pool, key=_snap_ts).id
+    return max(pool, key=_snapshot_order).id
 
 
 def _audit_events_for_deletion(snaps, to_delete, resource, policy) -> List[AuditEvent]:
@@ -199,6 +199,11 @@ def _is_archived(resource: Resource) -> bool:
 
 def _snap_ts(s: Snapshot) -> datetime:
     return s.started_at or s.created_at or datetime.min
+
+
+def _snapshot_order(s: Snapshot):
+    """Identical start times must select the same winner on every sweep."""
+    return _snap_ts(s), str(s.id)
 
 
 def _enum_val(v) -> Optional[str]:
@@ -374,9 +379,9 @@ def _latest_ids(snapshots: List[Snapshot]) -> Set[uuid.UUID]:
     candidates = _bucket_candidates(snapshots)
     restorable = [s for s in candidates if _is_restorable(s)] or candidates
     return {
-        max(snapshots, key=_snap_ts).id,
-        max(candidates, key=_snap_ts).id,
-        max(restorable, key=_snap_ts).id,
+        max(snapshots, key=_snapshot_order).id,
+        max(candidates, key=_snapshot_order).id,
+        max(restorable, key=_snapshot_order).id,
         _latest_restorable_id(snapshots),
     }
 
@@ -449,7 +454,7 @@ def _baseline_keep_ids(snapshots: List[Snapshot]) -> Set[uuid.UUID]:
     # breaks every tie toward the older row.
     real = sorted(
         (s for s in snapshots if _holds_recoverable_data(s)),
-        key=_snap_ts,
+        key=_snapshot_order,
     )
     if not real:
         return set()
@@ -520,7 +525,7 @@ def _full_anchor_ids(snapshots: List[Snapshot]) -> Set[uuid.UUID]:
         s for s in real
         if _enum_val(getattr(s, "type", None)) == SnapshotType.FULL.value
     ]
-    return {max(fulls, key=_snap_ts).id} if fulls else set()
+    return {max(fulls, key=_snapshot_order).id} if fulls else set()
 
 
 def _with_baseline(keep, snapshots: List[Snapshot]):
@@ -646,7 +651,7 @@ def _gfs_keep_ids(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uuid.UUID
 
 
 def _gfs_keep_ids_inner(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uuid.UUID]:
-    """GFS: keep N most-recent daily + N weekly (Sunday) + N monthly (1st) + N yearly (Jan 1).
+    """GFS: retain the best point per calendar day, ISO week, month and year.
     A snapshot can count toward multiple buckets; it's kept if *any* bucket claims it.
 
     Only data-bearing snapshots compete for the buckets, so a 0-item FAILED
@@ -663,7 +668,7 @@ def _gfs_keep_ids_inner(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uui
 
     sorted_snaps = sorted(
         _bucket_candidates(snapshots),
-        key=lambda s: s.started_at or s.created_at or datetime.min,
+        key=_snapshot_order,
         reverse=True,
     )
 
