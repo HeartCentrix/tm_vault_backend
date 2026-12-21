@@ -910,8 +910,11 @@ async def _snapshot_prune_plan(session, snap_ids, *, policy_context=None, previe
         return [], {}
     doomed = set(ids)
     folds = {}
+    # Use the same exclusion set throughout. A deferred candidate must
+    # never become the next fold destination just because its UUID sorted first.
+    candidates = frozenset(ids)
     for sid in ids:
-        target = await _sparse_fold_target(session, sid, doomed)
+        target = await _sparse_fold_target(session, sid, candidates)
         if target is False:
             doomed.discard(sid)
         elif target is not None:
