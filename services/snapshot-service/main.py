@@ -26,6 +26,7 @@ from shared.snapshot_reuse import (SnapshotNotFound, chat_rows, items_snapshot_i
                                    CHAT_FAMILY_TYPES, anchor_families, point_params, point_rows_sql,
                                    restore_point)
 from shared.audit import internal_audit_headers
+from shared.folder_resolver import literal_contains_pattern
 from shared.config import settings
 # Producer-only; on-demand archive enrichment nudge. Defensive so this read API
 # still boots if the broker deps are ever absent — the trigger just no-ops.
@@ -438,9 +439,9 @@ async def _catalogue_page(db, snapshot, *, page, size, item_type=None, chat_id=N
     if folder is not None and not chat_id:
         stmt = stmt.where(SI.folder_path == folder)
     if query:
-        stmt = stmt.where(or_(SI.name.ilike(f"%{query}%"),
-            ChatItemVersion.graph_id.ilike(f"%{query}%"),
-            ChatItemVersion.payload["body"]["content"].as_string().ilike(f"%{query}%")))
+        stmt = stmt.where(or_(SI.name.ilike(literal_contains_pattern(query)),
+            ChatItemVersion.graph_id.ilike(literal_contains_pattern(query)),
+            ChatItemVersion.payload["body"]["content"].as_string().ilike(literal_contains_pattern(query))))
     total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     # Source-created timestamps are immutable; the item UUID breaks ties.
     stmt = stmt.order_by(cast(ChatItemVersion.payload["createdDateTime"].as_string(), DateTime(timezone=True)).desc().nullslast(),
@@ -632,8 +633,8 @@ async def _legacy_captured_message_response(db, snapshot, *, page, size, chat_id
         SnapshotItem.id.in_(selected.with_only_columns(SnapshotItem.id)),
         or_(SnapshotItem.tenant_id.is_(None), SnapshotItem.tenant_id == resource.tenant_id))
     if search:
-        stmt = stmt.where(or_(ChatThreadMessage.body_content.ilike(f'%{search}%'),
-            SnapshotItem.extra_data['raw']['body']['content'].as_string().ilike(f'%{search}%')))
+        stmt = stmt.where(or_(ChatThreadMessage.body_content.ilike(literal_contains_pattern(search)),
+            SnapshotItem.extra_data['raw']['body']['content'].as_string().ilike(literal_contains_pattern(search))))
     total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     rows = (await db.execute(stmt.order_by(ChatThreadMessage.created_date_time.desc().nullslast(),
         SnapshotItem.created_at.desc(), SnapshotItem.id).offset((page - 1) * size).limit(size))).all()
@@ -2039,8 +2040,8 @@ async def search_snapshot_items(
     if query:
         filters.append(
             or_(
-                SnapshotItem.name.ilike(f"%{query}%"),
-                SnapshotItem.external_id.ilike(f"%{query}%"),
+                SnapshotItem.name.ilike(literal_contains_pattern(query)),
+                SnapshotItem.external_id.ilike(literal_contains_pattern(query)),
             )
         )
 
@@ -2619,7 +2620,7 @@ async def _paged_latest_items(
         params["folder"] = folder
     if search:
         predicates.append("si.name ILIKE :search")
-        params["search"] = f"%{search}%"
+        params["search"] = literal_contains_pattern(search)
     live = "si.is_deleted IS NOT TRUE" if exclude_deleted else "true"
     if extra_where:
         predicates.append(extra_where)
@@ -3027,7 +3028,7 @@ async def _serve_archive_items(db: AsyncSession, snapshot_id: str, page: int = 1
     if folder is not None:
         filters.append(SnapshotItem.folder_path == folder)
     if search:
-        filters.append(SnapshotItem.name.ilike(f"%{search}%"))
+        filters.append(SnapshotItem.name.ilike(literal_contains_pattern(search)))
     all_rows = (await db.execute(select(SnapshotItem).where(*filters))).scalars().all()
     seen: set = set()
     deduped = []
@@ -3302,7 +3303,7 @@ async def list_snapshot_messages(
     where_parts = list(si_where_parts)
     if search:
         where_parts.append("ctm.body_content ILIKE :search")
-        params["search"] = f"%{search}%"
+        params["search"] = literal_contains_pattern(search)
 
     # The JOIN to chat_threads is keyed by (tenant_id, chat_id) — both
     # come from the snapshot_items pointer row, no need to load tenant
@@ -4683,7 +4684,7 @@ def _files_filters(search: Optional[str], folder: Optional[str], recursive: bool
     from shared.folder_resolver import LIKE_ESCAPE, _prefix_and_exact_for
     filters = []
     if search:
-        filters.append(SnapshotItem.name.ilike(f"%{search}%"))
+        filters.append(SnapshotItem.name.ilike(literal_contains_pattern(search)))
     if folder:
         prefixes, exacts = _prefix_and_exact_for([folder])
         clause = SnapshotItem.folder_path.in_(exacts)

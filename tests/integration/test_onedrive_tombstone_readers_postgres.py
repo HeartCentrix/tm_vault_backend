@@ -87,3 +87,20 @@ async def test_mixed_delta_filters_never_resurrect_an_old_file(db, monkeypatch):
         for prefix, expected in [("/Documents", {"added", "kept", "edited"}), ("/Archive", {"moved"})]:
             selected = await api.list_onedrive_ids_by_prefix(str(delta), folder_prefix=prefix, db=session)
             assert set(selected["ids"]) == {str(row.id) for row in items if row.external_id in expected}
+
+
+async def test_search_treats_wildcard_characters_as_literal_file_name_text(db, monkeypatch):
+    api = _load("literal_search_api", "services/snapshot-service/main.py")
+    monkeypatch.setattr(api, "_count_session_factory", db.factory)
+    rid = await db.resource(models.ResourceType.USER_ONEDRIVE)
+    point, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED)
+    names = ["Q1_100%.txt", "Q1x1000.txt", r"Q1\final.txt"]
+    for name in names:
+        await db.item(point, name, "ONEDRIVE_FILE", name=name, folder="/Reports", blob=name)
+    await db.item(point, "other", "ONEDRIVE_FILE", name=names[0], folder="/Other", blob="other")
+    async with db.factory() as session:
+        for term, expected in [("%", names[0]), ("_", names[0]), ("q1_100%", names[0]), ("\\", names[2])]:
+            result = await api.list_snapshot_onedrive(str(point), page=1, size=50, folder="/Reports",
+                search=term, sort=None, createdSince=None, modifiedSince=None, db=session)
+            assert result["totalElements"] == 1
+            assert [row.name for row in result["content"]] == [expected]
