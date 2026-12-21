@@ -1766,14 +1766,18 @@ async def capture_from_export(**kwargs) -> tuple[dict, set]:
         return await _capture_from_export(**kwargs)
 
 
-async def _capture_from_export(*, scopes, source, session_factory, storage, folders, filters) -> tuple[dict, set]:
+async def _capture_from_export(*, scopes, source, session_factory, storage, folders, filters, swept=None,
+                               window=None) -> tuple[dict, set]:
     """({chat id: result}, ids of chats with no prior capture whose whole-history sweep held no rows) for chats
     whose direct read Microsoft refused (403), from ONE sweep of the principal's Teams export (getAllMessages,
     shared by all of them). A chat this member captured COMPLETE before takes
     only the rows modified since that read (less CHAT_INCREMENTAL_OVERLAP_MIN) in place of those messages and
     keeps every other one: the export keeps deleted messages ~21 days, so absence is never deletion. Without
     a prior capture the whole history is swept. A chat without rows is left out of the results; with no prior
-    capture it is in the second set (the sweep, _EXPORT_EPOCH..now, finished: an error raises)."""
+    capture it is in the second set (the sweep, _EXPORT_EPOCH..now, finished: an error raises).
+    ``swept``: {chat id: time} for chats without a capture whose earlier sweep up to that time was empty:
+    only what changed since is swept (the caller decides when the whole history is due again).
+    ``window`` (a dict) receives this sweep's since/until."""
     from shared.config import settings
     version = settings.CHAT_OBSERVATION_HASH_VERSION
     overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
@@ -1782,12 +1786,13 @@ async def _capture_from_export(*, scopes, source, session_factory, storage, fold
         found = await run_catalogue_transaction(session_factory,
             lambda session, scope=scope: _own_complete_capture(session, scope, version))
         observed = _observed_times(found[0])[0] if found else None
-        priors[cid] = (found, observed - overlap if observed else None)
-    # ponytail: one chat with no prior capture sweeps the user's whole export (pages grow with history);
-    # a chat whose sweep stays empty is retried each run unless the delta path skips it (export_fallback_empty).
+        priors[cid] = (found, observed - overlap if observed else (swept or {}).get(cid))
+    # A chat with neither a capture nor an earlier empty sweep sweeps the user's whole export (pages grow with history).
     until = datetime.now(timezone.utc)
     since = min(after or _EXPORT_EPOCH for _, after in priors.values())
     rows = await source.export_messages(since, until, set(scopes))
+    if window is not None:
+        window.update(since=since, until=until)
     results, empty = {}, set()
     for cid, scope in scopes.items():
         (found, after), (exclude, filter_hash) = priors[cid], filters[cid]

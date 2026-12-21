@@ -343,6 +343,28 @@ async def source_unavailable_items(session, snapshot_id):
          WHERE sci.snapshot_id = :s"""), {"s": snapshot_id, "field": SOURCE_UNAVAILABLE_FIELD}) or 0)
 
 
+async def _export_swept(session_factory, snapshot, refused):
+    """({chat id: time}, last whole-history sweep) for refused chats without a capture that the prior backup's
+    export sweep found empty: their history up to that sweep (less CHAT_INCREMENTAL_OVERLAP_MIN) is known
+    empty. A chat whose rows failed to capture is not in that list: it is swept in full again. Empty when
+    the whole history is due again: its last sweep is older than CHAT_INCREMENTAL_RECONCILE_HOURS (the
+    weekly full read every chat gets), or unknown (a backup from before this record)."""
+    async with session_factory() as session:
+        prior = await _prior_snapshot_id(session, snapshot)
+        extra = (await session.get(Snapshot, prior)).extra_data if prior else None
+    known = (((extra or {}).get("chat_catalogue_scopes") or {}).get("resource") or {})
+    sweep = known.get("export_sweep") or {}
+    try:
+        until, full_at = (datetime.fromisoformat(sweep[k]) for k in ("until", "full_at"))
+    except (KeyError, TypeError, ValueError):
+        return {}, None
+    period = timedelta(hours=float(os.getenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "168")))
+    if datetime.now(timezone.utc) - full_at >= period:
+        return {}, None
+    since = until - timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
+    return {cid: since for cid in refused & set(sweep.get("empty") or ())}, full_at
+
+
 def _published_query(snapshot_id):
     return (select(SnapshotChatInventory, ChatInventory, ChatCaptureAttempt)
         .join(ChatInventory, ChatInventory.id == SnapshotChatInventory.inventory_id)
@@ -744,7 +766,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         ProviderTurnDeferred, current_execution, other_provider_work_waiting, yield_provider_turn)
     from shared.chat_capture import (capture_changed_only, capture_chat_inventory, capture_from_export, derive_shared_chat,
                                      export_fallback_enabled, reconcile_unchanged_chat, reuse_unchanged_chat,
-                                     SHARED_CAPTURE_BUSY)
+                                     SHARED_CAPTURE_BUSY, _EXPORT_EPOCH)
     from shared.provider_admission import ProviderDeferred
     from shared.provider_runtime import defer_provider
     from shared.chat_capture_graph import pinned_chat_source, effective_capture_scope_hash
@@ -818,6 +840,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     chats = {}   # the run's chat listing; names the chats the summary lists
     # Chats Microsoft refused directly this turn (403/404/410), captured after the loop from one export sweep.
     refused, refused_status, export_empty, export_fallback = {}, {}, [], export_fallback_enabled()
+    export_window = {}   # this turn's export sweep: since, until, full_at (last whole-history sweep)
     laps, lap_at, processed = {}, [turn_started], 0
     def lap(name):
         now = time.monotonic()
@@ -1217,12 +1240,15 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                 for cid in refused:
                     # The export (getAllMessages) is already the user's own view: no former-member windows.
                     filters[cid] = _visibility_filter(chats[cid], principal, exclude_message, scope_filter_hash)
+                swept = ({}, None) if full_backup else await _export_swept(session_factory, snapshot, set(refused))
                 try:
                     fallen, swept_empty = await capture_from_export(
                         scopes={cid: chat_scope(cid) for cid in refused}, source=source,
                         session_factory=session_factory, storage=storage,
                         folders={cid: chat_folder(chats[cid], principal) for cid in refused},
-                        filters={cid: filters[cid] for cid in refused})
+                        filters={cid: filters[cid] for cid in refused}, swept=swept[0], window=export_window)
+                    export_window.update(empty=sorted(swept_empty), full_at=export_window["until"]
+                                         if export_window["since"] <= _EXPORT_EPOCH else swept[1])
                 except (ChatCatalogueConflict, ProviderBudgetExhausted):
                     raise
                 except Exception as exc:
@@ -1318,6 +1344,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
         fallback = sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
             cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all()))
+        key = str(partition_id) if partition_id is not None else "resource"
+        metadata_before = snapshot.extra_data or {}
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
             "source_exclusion_chats": excluded,
@@ -1328,6 +1356,11 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             # Captured from the user's Teams export (Microsoft refused the direct read): partial fidelity.
             "export_fallback_chats": fallback,
             "export_fallback_empty": sorted(set(export_empty)),
+            # The last export sweep (until) and whole-history sweep (full_at): the next run's empty refused
+            # chats are swept from here (_export_swept). An earlier turn's value is kept by a turn without one.
+            "export_sweep": ({"empty": export_window["empty"], **{k: export_window[k].isoformat()
+                                  for k in ("until", "full_at") if export_window.get(k)}} if "empty" in export_window
+                             else ((metadata_before.get("chat_catalogue_scopes") or {}).get(key) or {}).get("export_sweep")),
             "inaccessible_chats": [{"chat_id": cid, "reason": inaccessible[cid]} for cid in sorted(inaccessible)],
             "inaccessible_chat_count": len(inaccessible),
             # Display names of the chats listed above (the Activity drilldown shows names, not Graph ids).
@@ -1336,7 +1369,6 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}
-        key = str(partition_id) if partition_id is not None else "resource"
         metadata = dict(snapshot.extra_data or {})
         metadata["chat_catalogue_scopes"] = {**metadata.get("chat_catalogue_scopes", {}), key: record}
         _record_source_exclusions(metadata, snapshot_id, unavailable, outcome)

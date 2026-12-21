@@ -203,6 +203,34 @@ async def test_next_run_reads_only_the_window_since_the_last_capture(store, sour
     assert (await scope_record(store, second.snapshot_id))["export_fallback_chats"] == ["removed", "x-tenant"]
 
 
+async def test_empty_refused_chat_is_swept_from_the_last_sweep_not_from_2016(store, source_adapter, monkeypatch):
+    """TM 2026-12-21: chats Microsoft refuses (403) with no prior capture made every cycle sweep the user's
+    whole export from 2016 (7,991 sweeps, 0 rows each). The history up to the last empty sweep is known
+    empty: the next run sweeps from there. The whole history is swept again once per
+    CHAT_INCREMENTAL_RECONCILE_HOURS (the weekly full read of every chat), and a message that shows up is kept."""
+    from shared.chat_capture import _EXPORT_EPOCH
+    export = []
+    sweeps = blocked_source(source_adapter, export, refused=("removed",))
+
+    async def run():
+        scope = await store.new_scope() if sweeps else await legacy_scope(store)
+        assert (await source_adapter.run(scope))["outcome"] == "complete"
+        await settle(store, scope.snapshot_id)
+        return scope
+    await run()
+    await run()
+    assert sweeps[0][0] == _EXPORT_EPOCH
+    assert sweeps[0][1] - timedelta(minutes=15) <= sweeps[1][0] < sweeps[0][1]   # from the last empty sweep
+    monkeypatch.setenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "0")
+    await run()
+    monkeypatch.delenv("CHAT_INCREMENTAL_RECONCILE_HOURS")
+    assert sweeps[2][0] == _EXPORT_EPOCH                                           # the periodic whole-history sweep
+    export.append(row("removed", "r-new", 0, modified=datetime.now(timezone.utc)))
+    latest = await run()
+    assert sweeps[3][0] > _EXPORT_EPOCH + timedelta(days=365)
+    assert await chat_items(store, latest.snapshot_id, "removed") == {"r-new"}     # what appears is kept
+
+
 async def test_recovery_browses_a_fallback_chat_like_any_other(store, source_adapter):
     blocked_source(source_adapter, [row("x-tenant", "x1", 1, body="hello"),
                                     row("x-tenant", "x2", 2, body="from vendor", sender="guest", tenant="other-tenant")],
