@@ -134,7 +134,7 @@ class _KeysetSession:
 
 
 def _run_sweep(monkeypatch, session) -> Dict[str, int]:
-    async def _fake_delete(sess, snap_ids, *, audit_events=None):
+    async def _fake_delete(sess, snap_ids, *, audit_events=None, policy_context=None):
         return 0
 
     monkeypatch.setattr(rc, "_delete_snapshots", _fake_delete)

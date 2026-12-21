@@ -1,0 +1,64 @@
+"""Exercise retention against disposable PostgreSQL with concurrent policy edits."""
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select, update
+
+from shared import models, retention_cleanup as rc
+from tests.integration.test_mail_overlay_postgres import db  # noqa: F401
+
+pytestmark = pytest.mark.integration
+
+
+async def _history(db, *, default=False, **kwargs):
+    rid = await db.resource()
+    pid = uuid4()
+    async with db.factory.begin() as session:
+        session.add(models.SlaPolicy(id=pid, tenant_id=db.tenant, name="Synthetic",
+                                     retention_days=1, is_default=default, **kwargs))
+        await session.flush()
+        if not default:
+            await session.execute(update(models.Resource).where(models.Resource.id == rid)
+                                  .values(sla_policy_id=pid))
+    ids = []
+    for i in range(3):
+        sid, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, item_count=1)
+        await db.item(sid, str(i))
+        async with db.factory.begin() as session:
+            await session.execute(update(models.Snapshot).where(models.Snapshot.id == sid)
+                                  .values(started_at=datetime(2000, 1, i + 1)))
+        ids.append(sid)
+    return pid, ids
+
+
+@pytest.mark.parametrize("change", ["hold", "locked", "busy", "expired"])
+async def test_recheck_policy_after_preload(db, monkeypatch, change):
+    pid, ids = await _history(db, default=change in ("locked", "expired"))
+    monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", True)
+    original = rc._iter_tenant_resources
+
+    async with db.factory() as editor:
+        async def after_preload(session, tenant_id):
+            async for resource in original(session, tenant_id):
+                values = dict(legal_hold_enabled=True)
+                if change == "locked":
+                    values = dict(immutability_mode="Locked")
+                if change == "expired":
+                    values["legal_hold_until"] = datetime.utcnow() - timedelta(days=1)
+                # Preserve timestamp to exercise the hold check independently of version checks.
+                await editor.execute(update(models.SlaPolicy).where(models.SlaPolicy.id == pid)
+                                     .values(updated_at=models.SlaPolicy.updated_at, **values))
+                if change != "busy":
+                    await editor.commit()
+                yield resource
+
+        monkeypatch.setattr(rc, "_iter_tenant_resources", after_preload)
+        async with db.factory() as session:
+            stats = await rc.enforce_retention_for_tenant(session, db.tenant)
+    deleted = {ids[1]} if change == "expired" else set()
+    assert stats["deleted_snapshots"] == len(deleted)
+    async with db.factory() as session:
+        assert set(await session.scalars(select(models.Snapshot.id))) == set(ids) - deleted
+        assert set(await session.scalars(select(models.SnapshotItem.snapshot_id))) == set(ids) - deleted
+        assert set(await session.scalars(select(models.AuditEvent.snapshot_id))) == deleted

@@ -614,7 +614,10 @@ def _is_on_hold(policy: SlaPolicy) -> bool:
     if policy.legal_hold_enabled:
         if policy.legal_hold_until is None:
             return True
-        if policy.legal_hold_until > datetime.utcnow():
+        until = policy.legal_hold_until
+        if until.tzinfo is not None:
+            until = until.astimezone(timezone.utc).replace(tzinfo=None)
+        if until > datetime.utcnow():
             return True
     if (policy.immutability_mode or "").lower() == "locked":
         return True
@@ -794,11 +797,35 @@ def _dependent_busy_sql(alias: str) -> str:
         OR NOT ({copy_source_pinned_sql(alias + '.id')}))"""
 
 
+async def _lock_prune_policy(session: AsyncSession, resource: Resource, policy: SlaPolicy) -> bool:
+    """Serialize pruning with hold edits and reassignment until transaction end.
+
+    Read columns directly to bypass the identity map populated at sweep start.
+    Skip busy rows so an operator already editing a hold takes precedence.
+    """
+    current = (await session.execute(
+        select(SlaPolicy.legal_hold_enabled, SlaPolicy.legal_hold_until, SlaPolicy.immutability_mode)
+        .select_from(Resource)
+        .join(SlaPolicy, SlaPolicy.tenant_id == Resource.tenant_id)
+        .where(
+            Resource.id == resource.id,
+            Resource.tenant_id == resource.tenant_id,
+            SlaPolicy.id == policy.id,
+            SlaPolicy.updated_at == policy.updated_at,
+            (Resource.sla_policy_id == SlaPolicy.id)
+            | (Resource.sla_policy_id.is_(None) & SlaPolicy.is_default.is_(True)),
+        )
+        .with_for_update(read=True, skip_locked=True)
+    )).one_or_none()
+    return current is not None and not _is_on_hold(current)
+
+
 async def _delete_snapshots(
     session: AsyncSession,
     snap_ids: Set[uuid.UUID],
     *,
     audit_events: Optional[Dict[uuid.UUID, AuditEvent]] = None,
+    policy_context: Optional[Tuple[Resource, SlaPolicy]] = None,
 ) -> int:
     """Delete snapshot rows and their items.
 
@@ -828,6 +855,9 @@ async def _delete_snapshots(
     Returns the count of Snapshot rows actually deleted.
     """
     if not snap_ids:
+        return 0
+    if policy_context and not await _lock_prune_policy(session, *policy_context):
+        logger.info("[retention] deferred pruning due to held, busy or changed policy")
         return 0
     rows = (await session.execute(text(f"""
         SELECT id
@@ -1475,7 +1505,7 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
                 for event in _audit_events_for_deletion(snaps, to_delete, res, policy)
             }
             deleted = await _delete_snapshots(
-                session, to_delete, audit_events=audit_events,
+                session, to_delete, audit_events=audit_events, policy_context=(res, policy),
             )
         else:
             if to_delete:

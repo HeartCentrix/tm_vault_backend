@@ -170,7 +170,7 @@ def _run_enforce(monkeypatch, policies, resources, snaps_by_resource,
     decided to delete."""
     deleted: Set[Any] = set()
 
-    async def _fake_delete(session, snap_ids, *, audit_events=None):
+    async def _fake_delete(session, snap_ids, *, audit_events=None, policy_context=None):
         deleted.update(snap_ids)
         return len(snap_ids)
 
