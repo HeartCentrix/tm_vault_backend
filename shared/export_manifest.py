@@ -26,6 +26,14 @@ class ExportManifestBuilder:
                 "size_bytes": size_bytes,
             })
 
+    def record_partial(self, *, item_id: str, name: str, folder: str, size_bytes: int, error: str) -> None:
+        """One delivered message with a gap counts as exported and failed."""
+        with self._lock:
+            self._items.append({
+                "id": item_id, "name": name, "folder": folder,
+                "status": "partial", "size_bytes": size_bytes, "error": error,
+            })
+
     def record_failure(
         self,
         *,
@@ -47,11 +55,11 @@ class ExportManifestBuilder:
 
     @property
     def exported_count(self) -> int:
-        return sum(1 for i in self._items if i["status"] == "success")
+        return sum(1 for i in self._items if i["status"] in ("success", "partial"))
 
     @property
     def failed_count(self) -> int:
-        return sum(1 for i in self._items if i["status"] == "failed")
+        return sum(1 for i in self._items if i["status"] in ("failed", "partial"))
 
     def to_json(self) -> bytes:
         payload = {

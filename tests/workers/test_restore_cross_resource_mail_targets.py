@@ -51,6 +51,7 @@ async def test_cross_resource_restores_mail_into_every_mailbox_type(rtype):
 
     async def _email(graph, resource, item, session=None):
         restored.append((resource, item))
+        return _rw.MailAttachmentResult(0, False)
 
     worker.get_graph_client = _client
     worker._restore_email_to_mailbox = _email
@@ -152,7 +153,7 @@ async def test_legacy_email_restore_returns_its_attachment_failures(legacy_mail)
     worker, item, session = legacy_mail
     graph = _AttGraph(fail_names={"refused.txt"})
     failed = await worker._restore_email_to_mailbox(graph, _resource("MAILBOX"), item, session=session)
-    assert failed == 2                      # unreadable blob + refused upload
+    assert failed == _rw.MailAttachmentResult(2, False)                      # unreadable blob + refused upload
     assert graph.posted == ["ok.txt"]       # the message and its good attachment stay
 
 
@@ -170,7 +171,8 @@ def _caller_worker(target):
         return object()
 
     async def _email(graph, resource, item, session=None):
-        return 2 if item.name == "partial" else 0
+        return _rw.MailAttachmentResult(2 if item.name == "partial" else 0,
+                                        _rw.attachments_skipped_at_backup(item))
 
     worker.get_graph_client = _client
     worker._restore_email_to_mailbox = _email
@@ -233,3 +235,26 @@ def test_conflicting_parent_receipts_cannot_attach_to_another_message():
     row = SimpleNamespace(extra_data={"parent_item_id": "m"}, parent_external_id="m", external_id="other::file")
     with pytest.raises(ValueError, match="conflicting attachment"):
         attachment_parent(row)
+
+
+@pytest.mark.parametrize("handler", ["restore_in_place", "restore_cross_user", "restore_cross_resource"])
+async def test_missing_at_backup_is_counted_per_message_in_legacy_restore(handler, monkeypatch):
+    monkeypatch.setattr(_rw.settings, "MAIL_RESTORE_V2_ENABLED", False)
+    target = _resource("MAILBOX")
+    worker = _caller_worker(target)
+    items = [SimpleNamespace(id=uuid.uuid4(), item_type="EMAIL", name=n, snapshot_id=uuid.uuid4(),
+                             external_id=n, extra_data={"attachments_skipped": "attachment_list_404"})
+             for n in ("clean", "partial")]
+    spec = {"targetUserId": str(target.id), "targetResourceId": str(target.id)}
+    result = await getattr(worker, handler)(_caller_session(target), items, {}, spec)
+    assert (result["restored_count"], result["failed_count"]) == (2, 2)
+    assert any("2 message(s)" in note and "backup" in note for note in result["manual_actions"])
+    assert any("2 mail attachment(s)" in note for note in result["manual_actions"])
+    assert _rw.decide_restore_terminal_status(result["restore_type"], result).status.value == "PARTIAL"
+
+
+async def test_legacy_skip_receipt_requires_missing_children(legacy_mail):
+    worker, item, _ = legacy_mail
+    item.extra_data = {"attachments_skipped": "source_gone_404"}
+    result = await worker._restore_email_to_mailbox(_AttGraph(), _resource("MAILBOX"), item, session=None)
+    assert result == _rw.MailAttachmentResult(0, True)

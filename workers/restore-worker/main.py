@@ -40,7 +40,7 @@ from shared.models import (
 )
 from shared.message_bus import message_bus
 from shared.config import settings
-from shared.mail_raw import attachment_parent, email_blob_reader, load_mail_raw, raw_in_blob
+from shared.mail_raw import attachment_parent, attachments_skipped_at_backup, email_blob_reader, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
@@ -1223,10 +1223,20 @@ def _sp_list_skip_actions(skips: Counter) -> List[str]:
             + "; ".join(f"{col} x{n}" for col, n in sorted(skips.items()))]
 
 
-def _mail_attachment_failure_actions(n: int) -> List[str]:
-    """The result's manual_actions entry for ``n`` mail attachments that did not restore."""
-    return [f"{n} mail attachment(s) could not be restored; their messages were "
-            "restored without them and counted as failed."] if n else []
+class MailAttachmentResult(NamedTuple):
+    failed: int
+    skipped_at_backup: bool
+
+
+def _mail_attachment_failure_actions(n: int, skipped_messages: int = 0) -> List[str]:
+    """Report known replay failures separately from unknown source file counts."""
+    actions = []
+    if n:
+        actions.append(f"{n} mail attachment(s) could not be restored. Their messages were kept.")
+    if skipped_messages:
+        actions.append(f"Attachments were skipped during backup for {skipped_messages} message(s). "
+                       "Check another restore point for the missing files.")
+    return actions
 
 
 def decide_restore_terminal_status(restore_type: str, result: Dict) -> RestoreOutcome:
@@ -2286,6 +2296,7 @@ class RestoreWorker:
         total_entra_members_not_captured = 0
         total_entra_members_legacy = 0
         mail_attachment_failures = 0
+        mail_capture_gaps = 0
         incomplete_calendar_series = 0
         sp_list_skips: Counter = Counter()
 
@@ -2399,6 +2410,7 @@ class RestoreWorker:
                 mail_summary = await engine.run(await self._with_email_attachments(mail_items))
                 restored_count += mail_summary["created"] + mail_summary["updated"]
                 failed_count += mail_summary["failed"]
+                mail_capture_gaps += mail_summary.get("messages_with_skipped_attachments", 0)
                 print(
                     f"[{self.worker_id}] [MAIL-RESTORE] summary: "
                     f"created={mail_summary.get('created',0)} "
@@ -2593,8 +2605,9 @@ class RestoreWorker:
             async for item in passes:
                 try:
                     if item.item_type in ("EMAIL",):
-                        att_failed = await self._restore_email_to_mailbox(graph_client, resource, item, session=session)
-                        if att_failed:   # message kept: restored AND failed, like MailRestoreEngine.run
+                        att_failed, skipped = await self._restore_email_to_mailbox(graph_client, resource, item, session=session)
+                        mail_capture_gaps += int(skipped)
+                        if att_failed or skipped:
                             failed_count += 1
                             mail_attachment_failures += att_failed
                     elif self._is_sharepoint_file(resource, item):
@@ -2693,7 +2706,7 @@ class RestoreWorker:
 
             total_teams_skipped += teams_skipped
 
-        manual_actions = _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips)
+        manual_actions = _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips)
         if incomplete_calendar_series:
             manual_actions.append(
                 f"Cancellation replay was incomplete for {incomplete_calendar_series} restored calendar "
@@ -2746,6 +2759,7 @@ class RestoreWorker:
         restored_count = 0
         failed_count = 0
         mail_attachment_failures = 0
+        mail_capture_gaps = 0
         sp_list_skips: Counter = Counter()
 
         # Fetch target resource. Accept either a Resource.id (DB UUID,
@@ -2822,6 +2836,7 @@ class RestoreWorker:
             mail_summary = await engine.run(await self._with_email_attachments(mail_items))
             restored_count += mail_summary["created"] + mail_summary["updated"]
             failed_count += mail_summary["failed"]
+            mail_capture_gaps += mail_summary.get("messages_with_skipped_attachments", 0)
             mail_attachment_failures += mail_summary.get("attachments_failed", 0)
 
         # Contact cross-user — same batched engine as IN_PLACE. Target
@@ -2913,8 +2928,9 @@ class RestoreWorker:
         async for item in passes:
             try:
                 if item.item_type in ("EMAIL",):
-                    att_failed = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
-                    if att_failed:
+                    att_failed, skipped = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
+                    mail_capture_gaps += int(skipped)
+                    if att_failed or skipped:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif self._is_sharepoint_file(target_resource, item):
@@ -2949,7 +2965,7 @@ class RestoreWorker:
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
-            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips),
+            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips),
             "restore_type": "CROSS_USER",
             "target_resource_id": target_user_id,
         }
@@ -2970,6 +2986,7 @@ class RestoreWorker:
         restored_count = 0
         failed_count = 0
         mail_attachment_failures = 0
+        mail_capture_gaps = 0
         sp_list_skips: Counter = Counter()
 
         target_resource = await session.get(Resource, uuid.UUID(target_resource_id))
@@ -2987,8 +3004,9 @@ class RestoreWorker:
             try:
                 # Restore based on target resource type
                 if target_resource.type.value in ("MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"):
-                    att_failed = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
-                    if att_failed:
+                    att_failed, skipped = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
+                    mail_capture_gaps += int(skipped)
+                    if att_failed or skipped:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif target_resource.type.value == "ONEDRIVE":
@@ -3021,7 +3039,7 @@ class RestoreWorker:
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
-            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips),
+            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips),
             "restore_type": "CROSS_RESOURCE",
         }
 
@@ -4332,20 +4350,12 @@ class RestoreWorker:
         resource: Resource,
         item: SnapshotItem,
         session: Optional[AsyncSession] = None,
-    ):
-        """Restore email to Exchange mailbox via MIME import.
+    ) -> MailAttachmentResult:
+        """Create one message and replay the captured attachments.
 
-        Legacy fallback (used when ``MAIL_RESTORE_V2_ENABLED`` is off).
-        Previously POSTed a JSON payload to ``/users/{id}/messages`` which
-        made Graph create the row as a draft with ``sender unknown`` and
-        silently dropped every attachment. We now rebuild the RFC-822
-        MIME — headers, body, inline and regular attachments — and POST
-        it so Graph imports it with ``isDraft=false``, the original
-        ``From``/``Sender``/``Date`` preserved, and every attachment's
-        ``Content-ID`` intact so inline images render.
+        A later successful capture can leave a stale skip receipt. An actual
+        child row takes precedence and its own replay result decides success.
         """
-        from mail_restore import MailRestoreEngine
-
         # Raises MailRawUnavailable for a body-in-blob row whose blob is gone: never POST an empty body.
         if raw_in_blob(item):
             await with_item_resource(item, factory=async_session_factory)
@@ -4475,7 +4485,10 @@ class RestoreWorker:
             except Exception as e:
                 print(f"[{self.worker_id}] attachment replay failed {att.name}: {type(e).__name__}: {e}")
                 att_failed += 1
-        return att_failed
+        skipped = not att_items and attachments_skipped_at_backup(item)
+        if skipped:
+            item_failed(item.id, item.external_id, getattr(item, "name", None), "attachments_skipped_at_backup")
+        return MailAttachmentResult(att_failed, skipped)
 
     @staticmethod
     def _conflict_path_prefix(conflict_mode: str) -> str:

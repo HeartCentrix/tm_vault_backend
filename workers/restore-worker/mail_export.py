@@ -148,6 +148,22 @@ class FolderExportTask:
         print(f"[FolderExportTask/{self.folder_name}] EML built size={len(eml_bytes)} ext_id={item.external_id}", flush=True)
         return msg_json, eml_bytes
 
+    def _record_export(self, result, item, size_bytes):
+        from shared.mail_raw import attachments_skipped_at_backup
+
+        result.exported_count += 1
+        name = getattr(item, "name", "")
+        fields = dict(item_id=item.external_id, name=name, folder=self.folder_name, size_bytes=size_bytes)
+        if (self.include_attachments and attachments_skipped_at_backup(item)
+                and not getattr(item, "attachment_blob_paths", None)
+                and not getattr(item, "_email_attachment_items", None)):
+            reason = "attachments_skipped_at_backup"
+            result.failed_items.append({"id": item.external_id, "name": name, "error": reason})
+            if self.manifest:
+                self.manifest.record_partial(**fields, error=reason)
+        elif self.manifest:
+            self.manifest.record_success(**fields)
+
     async def _run_mbox(self, result: FolderExportResult):
         """Build a folder's MBOX bytes with a two-tier storage strategy:
 
@@ -278,12 +294,7 @@ class FolderExportTask:
 
                 prior_part = part_index
                 writer.append_message(eml_bytes, sender_addr=sender, sent_at_epoch=sent_epoch)
-                result.exported_count += 1
-                if self.manifest:
-                    self.manifest.record_success(
-                        item_id=it.external_id, name=getattr(it, "name", ""),
-                        folder=self.folder_name, size_bytes=len(eml_bytes),
-                    )
+                self._record_export(result, it, len(eml_bytes))
 
                 if part_index != prior_part:
                     await finalize_current()
@@ -348,12 +359,7 @@ class FolderExportTask:
                     f"unsafe arcname: {arcname!r}"
                 )
                 result.produced_inline_members.append((arcname, eml_bytes))
-                result.exported_count += 1
-                if self.manifest:
-                    self.manifest.record_success(
-                        item_id=it.external_id, name=getattr(it, "name", ""),
-                        folder=self.folder_name, size_bytes=len(eml_bytes),
-                    )
+                self._record_export(result, it, len(eml_bytes))
 
         print(f"[FolderExportTask/{self.folder_name}] _run_eml DONE produced_inline={len(result.produced_inline_members)} failed={len(result.failed_items)}", flush=True)
 
@@ -680,7 +686,7 @@ class MailExportOrchestrator:
                 dest_shard_index=dest_shard_index,
             )
 
-            status = "COMPLETED"
+            status = "COMPLETED_WITH_ERRORS" if self.manifest and self.manifest.failed_count else "COMPLETED"
             if breached.is_set():
                 status = "COMPLETED_WITH_ERRORS"
                 print("[MailExportOrchestrator] M6 breach — export finalized under pressure")

@@ -105,6 +105,12 @@ def require_attachment_list(message, attachments, error_type):
         raise error_type("mail attachment list omitted a known attachment")
 
 
+def attachments_skipped_at_backup(item) -> bool:
+    """A skip receipt identifies an affected message, not a known file count."""
+    metadata = getattr(item, "extra_data", None)
+    return isinstance(metadata, dict) and bool(metadata.get("attachments_skipped"))
+
+
 def attachment_parent(item, *, selected=None):
     """Resolve an attachment parent across the three catalog formats. Never guess on conflict."""
     meta = (getattr(item, "extra_data", None) or {}).get("parent_item_id")

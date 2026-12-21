@@ -134,7 +134,10 @@ class PstWriterBase:
         # A batch at a time only for groups holding body-in-blob mail rows (one body GET per
         # message); every other group collects one by one exactly as before. Results are handled
         # in item order either way.
-        from shared.mail_raw import raw_in_blob
+        from shared.mail_raw import attachments_skipped_at_backup, raw_in_blob
+        # The chunker reorders these same dictionaries by folder. Count
+        # attachment gaps only after a successful write, even after bisection.
+        incomplete_messages = set()
         outcomes: list = []
         step = max(1, self.collect_batch) if any(raw_in_blob(i) for i in group.items) else 1
         for start in range(0, len(group.items), step):
@@ -166,6 +169,9 @@ class PstWriterBase:
                 # Permanent skip (None body, missing extra_data, etc.)
                 result.failed_count += 1
                 continue
+            if (self.item_type == "EMAIL" and attachments_skipped_at_backup(item)
+                    and not getattr(item, "_email_attachment_items", None)):
+                incomplete_messages.add(id(graph_obj))
             collected.append(graph_obj)
             per_item_bytes.append(self._estimate_item_size(item, graph_obj))
 
@@ -216,6 +222,8 @@ class PstWriterBase:
                 )
                 emitted += 1
                 result.item_count += written
+                if incomplete_messages:
+                    result.failed_count += sum(id(obj) in incomplete_messages for obj in chunk)
                 result.pst_paths.append(pst_path)
                 logger.info(
                     "[pst_writer] wrote PST %d type=%s items=%d path=%s",
