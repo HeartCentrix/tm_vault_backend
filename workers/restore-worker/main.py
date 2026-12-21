@@ -2700,7 +2700,13 @@ class RestoreWorker:
                         continue
                     elif item.item_type in ("ENTRA_USER_PROFILE", "USER_PROFILE"):
                         await self._restore_entra_user(graph_client, resource, item)
-                    elif item.item_type in ("ENTRA_GROUP_META",):
+                    elif item.item_type in ("GROUP_MEMBER", "GROUP_OWNER"):
+                        # Legacy per-group snapshots lack a complete membership marker.
+                        # Never implicitly grant privileges in a profile recovery.
+                        total_entra_membership_gaps += 1
+                        failed_count += 1
+                        continue
+                    elif item.item_type in ("ENTRA_GROUP_META", "GROUP_PROFILE"):
                         await self._restore_entra_group(graph_client, resource, item)
                     elif item.item_type == "APP_REGISTRATION":
                         await self._restore_entra_app(graph_client, resource, item)
@@ -3925,6 +3931,7 @@ class RestoreWorker:
 
         def _workload_for_item(item_type: str) -> str:
             """Map item_type → container workload for blob download."""
+            if item_type.startswith("GROUP_MAILBOX_"): return "group-mailbox"
             if item_type.startswith("POWER_BI"): return "power-bi"
             if item_type.startswith("POWER_APP"): return "power-apps"
             if item_type.startswith("POWER_FLOW"): return "power-automate"
@@ -5286,27 +5293,10 @@ class RestoreWorker:
         resource: Resource,
         thread_item: SnapshotItem,
     ) -> None:
-        """Restore a captured GROUP_MAILBOX_THREAD (and any embedded post)
-        back to the source / target M365 group as a new conversation thread.
+        """Create a new conversation from a captured post or embedded thread body.
 
-        Microsoft Graph exposes POST /groups/{id}/threads with topic +
-        posts as the atomic create. Unlike user mail, there's no
-        app-only impersonation of the original sender — Graph stamps
-        `from` as the calling service principal on create. Mirroring
-        the afi-parity pattern from calendar restore, we prepend a
-        provenance banner to body.content identifying the original
-        sender + conversation subject so the restored row is still
-        evidentiary.
-
-        Requires Group.ReadWrite.All (Application permission) granted
-        on every app in the multi-app rotation. If it's missing, Graph
-        returns 403 ErrorAccessDenied and this raises so the outer
-        restore_in_place loop counts it as failed (correct accounting —
-        contrast with the silent-skip bug we hit on calendar earlier).
-
-        Live 2026-12-10: Graph refuses app-only tokens here (403 "does not support the OAuth2 profile"),
-        so this creates nothing and a re-run after a worker restart duplicates nothing. If it ever runs
-        delegated, a re-run makes every thread again: match topic + lastDeliveredDateTime since the job.
+        Graph may reject the application's identity. Propagate refusals to the
+        item failure report and never substitute a preview for a missing body.
         """
         meta = self._get_item_metadata(thread_item)
         raw = meta.get("raw") or {}
@@ -5331,21 +5321,31 @@ class RestoreWorker:
             )
             raise RuntimeError(f"cannot restore GROUP_MAILBOX_THREAD to {rtype}")
 
-        topic = raw.get("topic") or thread_item.name or "Restored thread"
-        # Thread payload typically embeds the first post under
-        # posts[0] or preview. Prefer the explicit first post; fall
-        # back to a preview-only body if that's all we captured.
-        first_post = {}
-        posts_list = raw.get("posts")
-        if isinstance(posts_list, list) and posts_list:
-            first_post = posts_list[0] if isinstance(posts_list[0], dict) else {}
-        if not first_post:
-            preview = raw.get("preview")
-            if isinstance(preview, str) and preview:
-                first_post = {"body": {"contentType": "text", "content": preview}}
-
+        if not group_id:
+            raise ValueError("Missing destination group ID")
+        topic = raw.get("topic") or meta.get("threadTopic") or raw.get("subject") or thread_item.name or "Restored thread"
+        if thread_item.item_type == "GROUP_MAILBOX_POST":
+            first_post = raw
+        else:
+            posts = raw.get("posts") or []
+            if len(posts) != 1:
+                raise ValueError("Select individual group posts to restore their complete bodies")
+            first_post = posts[0]
         body_obj = first_post.get("body") or {}
-        original_content = body_obj.get("content") or ""
+        original_content = body_obj.get("content")
+        if not isinstance(original_content, str) or not original_content.strip():
+            raise ValueError("Missing group post body")
+        if first_post.get("hasAttachments") or first_post.get("attachments"):
+            raise ValueError("Group post attachments require manual recovery")
+        receipts = self._job_receipts()
+        if receipts is not None:
+            key = str(thread_item.id)
+            if job_resumed():
+                saved = (await receipts.load()).get(key)
+                if saved:
+                    if saved[0] == "done" and saved[1]:
+                        return
+                    raise ValueError("Check destination for an interrupted group post creation")
         original_type = (body_obj.get("contentType") or "html").lower()
         # Afi-parity provenance banner — same shape as calendar.
         sender = first_post.get("from") or first_post.get("sender") or {}
@@ -5370,9 +5370,7 @@ class RestoreWorker:
                 if (sender_name or sender_addr) else ''
             )
             + f'<div style="margin-top:6px;color:#8a6d3b;">Restored {restored_at}. '
-              'The service principal that ran this restore is the new '
-              '`from` field on Graph — Microsoft platform constraint, not '
-              'a TMvault limit.</div>'
+              'The restored post uses the restoring identity.</div>'
             '</div>'
         )
         if original_type == "text":
@@ -5385,28 +5383,12 @@ class RestoreWorker:
                 "content": banner + original_html,
             },
         }
-        try:
-            created = await graph_client.create_group_thread(group_id, topic, new_post)
-        except Exception as e:
-            body_snippet = ""
-            resp = getattr(e, "response", None)
-            if resp is not None:
-                try:
-                    body_snippet = (resp.text or "")[:400]
-                except Exception:
-                    body_snippet = ""
-            print(
-                f"[{self.worker_id}] group thread create failed: {type(e).__name__}: {e} "
-                f"| body={body_snippet!r}",
-                flush=True,
-            )
-            raise
-        new_id = created.get("id") or ""
-        print(
-            f"[{self.worker_id}] [GROUP THREAD RESTORE] {topic!r} → "
-            f"group={group_id} thread_id={new_id[:30]}",
-            flush=True,
-        )
+        if receipts is not None:
+            await receipts.mark(key, "pending")
+        created = await graph_client.create_group_thread(group_id, topic, new_post)
+        new_id = _created_object_id(created)
+        if receipts is not None:
+            await receipts.mark(key, "done", new_id)
 
     def _calendar_event_payload(self, item):
         if item.item_type != "CALENDAR_EVENT":
@@ -5969,13 +5951,14 @@ class RestoreWorker:
 
         group_id = resource.external_id
 
-        # PATCH group properties
-        update_payload = {
-            "displayName": raw_data.get("displayName"),
-            "description": raw_data.get("description"),
-            "mailEnabled": raw_data.get("mailEnabled"),
-            "securityEnabled": raw_data.get("securityEnabled"),
-        }
+        kind = getattr(resource.type, "value", resource.type)
+        if not group_id or kind not in ("ENTRA_GROUP", "DYNAMIC_GROUP", "M365_GROUP"):
+            raise ValueError("Expected a destination group")
+        # Group type and access configuration are outside a profile restore.
+        update_payload = {k: raw_data[k] for k in ("displayName", "description")
+                          if isinstance(raw_data.get(k), str) and raw_data[k].strip()}
+        if not update_payload:
+            raise ValueError("No restorable group profile fields")
 
         await graph_client._patch(
             f"{graph_client.GRAPH_URL}/groups/{group_id}",

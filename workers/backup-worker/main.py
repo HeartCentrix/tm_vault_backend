@@ -360,6 +360,13 @@ async def _insert_snapshot_items(
     return total
 
 
+def _group_capture_gap(snapshot, count):
+    tracking = dict(snapshot.delta_tokens_json or {})
+    tracking["files_failed"] = int(tracking.get("files_failed") or 0) + count
+    tracking["group_mailbox_failures"] = int(tracking.get("group_mailbox_failures") or 0) + count
+    snapshot.delta_tokens_json = tracking
+
+
 async def _bulk_upsert_snapshot_items(session, rows: List[Dict[str, Any]]) -> int:
     """Compatibility adapter: preserve the caller-owned session/commit contract."""
     if not rows:
@@ -27320,6 +27327,8 @@ class BackupWorker:
                     bytes_added += mailbox_bytes
                     item_count += mbx_count
                 except Exception as mbx_exc:
+                    _raise_chat_control_signal(mbx_exc)
+                    _group_capture_gap(snapshot, 1)
                     logger.warning(
                         "[%s] Group mailbox backup skipped for %s: %s",
                         self.worker_id, resource.display_name, mbx_exc,
@@ -27826,6 +27835,8 @@ class BackupWorker:
                         item_count += mbx_count
                         bytes_added += mbx_bytes
                 except Exception as mbx_exc:
+                    _raise_chat_control_signal(mbx_exc)
+                    _group_capture_gap(snapshot, 1)
                     logger.warning(
                         "[%s] Team group-mailbox backup skipped for %s: %s",
                         self.worker_id, resource.display_name, mbx_exc,
@@ -34393,7 +34404,9 @@ class BackupWorker:
         watermark = existing_ed.get("group_mailbox_watermark")
 
         threads = await graph_client.get_group_threads(group_id)
-        thread_list = threads.get("value", []) or []
+        thread_list = threads["value"]
+        if not isinstance(thread_list, list) or any(not t.get("id") for t in thread_list):
+            raise ValueError("Incomplete group thread listing")
 
         def _thread_stamp(t: Dict[str, Any]) -> str:
             return (
@@ -34404,9 +34417,9 @@ class BackupWorker:
 
         # Keep only threads newer than the saved watermark. First run
         # (no watermark) processes everything.
-        if watermark:
+        if watermark and snapshot.type != SnapshotType.FULL:
             active_threads = [
-                t for t in thread_list if _thread_stamp(t) > watermark
+                t for t in thread_list if not _thread_stamp(t) or _thread_stamp(t) > watermark
             ]
         else:
             active_threads = thread_list
@@ -34431,15 +34444,17 @@ class BackupWorker:
         async def _bulk_persist(rows: List[Dict[str, Any]]) -> None:
             if not rows:
                 return
+            for row in rows:
+                row["backend_id"] = snapshot.backend_id
             async with async_session_factory() as _sess:
                 await _bulk_upsert_snapshot_items(_sess, rows)
 
         # ---- Step 1: persist thread envelopes ----
         thread_rows: List[Dict[str, Any]] = []
-        thread_bytes_total = 0
+        failures = 0
         thread_uploads: List[Tuple[str, str, bytes, str]] = []  # (thread_id, blob_path, bytes, hash)
         for thread in active_threads:
-            thread_id = thread.get("id") or str(uuid.uuid4())
+            thread_id = thread["id"]
             conversation_id = thread.get("conversationId")
             t_body = _json_dumps_bytes(thread)
             t_hash = _fast_hash_hex(t_body)
@@ -34465,13 +34480,13 @@ class BackupWorker:
                 },
                 "content_checksum": t_hash,
             })
-            thread_bytes_total += len(t_body)
 
         async def _upload_thread_envelope(tid: str, path: str, body: bytes, hh: str) -> bool:
             try:
                 r = await upload_blob_with_retry(container, path, body, shard)
                 return bool(r.get("success"))
             except Exception as e:
+                _raise_chat_control_signal(e)
                 logger.warning(
                     "[%s] [GROUP_MAILBOX] thread envelope upload "
                     "failed for %s: %s", self.worker_id, tid, e,
@@ -34483,10 +34498,14 @@ class BackupWorker:
                 *[_upload_thread_envelope(tid, p, b, h) for tid, p, b, h in thread_uploads],
                 return_exceptions=True,
             )
+            for outcome in upload_results:
+                if isinstance(outcome, BaseException):
+                    _raise_chat_control_signal(outcome)
             kept = [row for row, ok in zip(thread_rows, upload_results) if ok is True]
             await _bulk_persist(kept)
             totals["items"] += len(kept)
-            totals["bytes"] += thread_bytes_total
+            totals["bytes"] += sum(row["content_size"] for row in kept)
+            failures += len(thread_rows) - len(kept)
 
         # ---- Step 2: fetch posts in $batch groups of 20 ----
         thread_topics = {
@@ -34499,6 +34518,7 @@ class BackupWorker:
         BATCH = 20
 
         async def _process_batch(batch_threads: List[Dict[str, Any]]) -> None:
+            nonlocal failures
             reqs = [
                 BatchRequest(
                     id=t["id"], method="GET",
@@ -34518,6 +34538,7 @@ class BackupWorker:
                         f"{time.monotonic() - _gb_t0:.2f}s"
                     )
             except Exception as e:
+                _raise_chat_control_signal(e)
                 logger.warning(
                     "[%s] [GROUP_MAILBOX] $batch posts failed for %s: "
                     "%s — retrying per-thread (parallel)",
@@ -34551,6 +34572,7 @@ class BackupWorker:
                             )
                             return tid, None
                         except Exception as exc:
+                            _raise_chat_control_signal(exc)
                             logger.warning(
                                 "[%s] [GROUP_MAILBOX] posts fallback "
                                 "task raised for %s: %s",
@@ -34563,6 +34585,8 @@ class BackupWorker:
                     return_exceptions=True,
                 )
                 for _r in _fb_results:
+                    if isinstance(_r, BaseException):
+                        _raise_chat_control_signal(_r)
                     if isinstance(_r, tuple):
                         _tid, _resp = _r
                         if _resp is not None:
@@ -34570,18 +34594,31 @@ class BackupWorker:
 
             post_rows: List[Dict[str, Any]] = []
             post_uploads: List[Tuple[str, str, bytes]] = []
-            post_idx: List[int] = []
-            batch_bytes = 0
-
-            for tid, resp in responses.items():
-                if resp is None or getattr(resp, "status", 200) != 200:
+            for req in reqs:
+                tid = req.id
+                resp = responses.get(tid)
+                body = getattr(resp, "body", None)
+                if (getattr(resp, "status", None) != 200 or not isinstance(body, dict)
+                        or not isinstance(body.get("value"), list)):
+                    failures += 1
                     continue
-                body = getattr(resp, "body", None) or {}
-                posts = body.get("value", []) or []
+                posts = list(body["value"])
+                seen = set()
+                while link := body.get("@odata.nextLink"):
+                    if link in seen:
+                        raise ValueError("Repeated group post continuation")
+                    seen.add(link)
+                    body = await graph_client._get(link)
+                    if not isinstance(body.get("value"), list):
+                        raise ValueError("Incomplete group post continuation")
+                    posts.extend(body["value"])
                 topic = thread_topics.get(tid, "")
                 conv = thread_convs.get(tid)
                 for post in posts:
-                    post_id = post.get("id") or str(uuid.uuid4())
+                    post_id = post.get("id")
+                    if not post_id:
+                        failures += 1
+                        continue
                     if not post.get("subject") and topic:
                         post["subject"] = topic
                     if not post.get("bodyPreview"):
@@ -34620,7 +34657,6 @@ class BackupWorker:
                         "content_checksum": p_hash,
                     })
                     post_uploads.append((post_id, p_blob, p_body))
-                    batch_bytes += len(p_body)
 
             if not post_uploads:
                 return
@@ -34632,9 +34668,12 @@ class BackupWorker:
             kept_rows = []
             kept_bytes = 0
             for row, (_pid, _p, b), res in zip(post_rows, post_uploads, up_results):
+                if isinstance(res, BaseException):
+                    _raise_chat_control_signal(res)
                 if isinstance(res, dict) and res.get("success"):
                     kept_rows.append(row)
                     kept_bytes += len(b)
+            failures += len(post_rows) - len(kept_rows)
             await _bulk_persist(kept_rows)
             async with totals_lock:
                 totals["items"] += len(kept_rows)
@@ -34653,14 +34692,16 @@ class BackupWorker:
             async with batch_sem:
                 await _process_batch(b)
 
-        await asyncio.gather(
+        outcomes = await asyncio.gather(
             *[_run_batch(b) for b in batches], return_exceptions=True,
         )
 
-        # Advance the watermark so next run processes only fresh
-        # activity. Written even on 0-new-item runs so a quiet group
-        # doesn't re-enumerate forever.
-        if next_watermark and next_watermark != watermark:
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        if failures:
+            _group_capture_gap(snapshot, failures)
+        elif next_watermark and (not watermark or next_watermark > watermark):
             try:
                 async with async_session_factory() as _s:
                     r = await _s.get(Resource, resource.id)

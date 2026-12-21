@@ -26,6 +26,13 @@ from shared.file_path_sanitize import sanitize_arcname, resolve_arcname_collisio
 from shared.restore_passes import item_done  # noqa: E402
 
 
+def _source_for(item, default):
+    if getattr(item, "item_type", None) in ("GROUP_MAILBOX_THREAD", "GROUP_MAILBOX_POST"):
+        from shared.azure_storage import azure_storage_manager
+        return azure_storage_manager.get_container_name(str(item.tenant_id), "group-mailbox")
+    return default
+
+
 @dataclass
 class FileFolderExportResult:
     folder_name: str
@@ -74,7 +81,7 @@ class FileFolderExportTask:
         try:
             snap_id = str(getattr(item, "snapshot_id", "") or "")
             ext_id = getattr(item, "external_id", "") or ""
-            async for name in self.shard.list_blobs(self.source_container):
+            async for name in self.shard.list_blobs(_source_for(item, self.source_container)):
                 if snap_id and snap_id in name and name.endswith(f"/{ext_id}"):
                     return name
         except Exception:
@@ -209,7 +216,7 @@ class FileFolderExportTask:
             )
             unique = resolve_arcname_collision(safe, external_id=ext_id, used=used_arcnames)
 
-            result.produced_members.append((unique, self.source_container, blob_path))
+            result.produced_members.append((unique, _source_for(item, self.source_container), blob_path))
             result.exported_count += 1
             if self.manifest:
                 self.manifest.record_success(
@@ -336,7 +343,7 @@ class FileExportOrchestrator:
 
         return {
             "output_mode": "raw_single",
-            "source_container": self.source_container,
+            "source_container": _source_for(item, self.source_container),
             "source_blob_path": item.blob_path,
             "original_name": name,
             "content_type": content_type,
