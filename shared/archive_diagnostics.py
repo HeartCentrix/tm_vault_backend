@@ -54,6 +54,14 @@ def _path_label(row):
 def folder_gap(row, stage, recorded_as=None):
     """Keep the same folder path as the admin report, encoded on one line. ``recorded_as``: the
     archive_provider_gaps kind the run records this folder under instead of failing it."""
+    info = folder_facts(row, stage, recorded_as)
+    level = logging.INFO if stage == "listing_shortfall" else logging.WARNING
+    logger.log(level, "[ARCHIVE] archive_folder_gap %s", json.dumps(info, ensure_ascii=True, separators=(",", ":")))
+
+
+def folder_facts(row, stage, recorded_as=None):
+    """One folder scope's evidence: counts, every read's status and Graph codes, the count re-read's
+    rejecting check, the delta answer, routes (hashed) and folder shape. ``path`` is the display path."""
     evidence = row.evidence or {}
     counts = evidence.get("count_reconciliation") or {}
     error = evidence.get("error") or {}
@@ -106,8 +114,20 @@ def folder_gap(row, stage, recorded_as=None):
     if info["error_type"] in ("ArchivePageError", "ArchiveLocationCap") and isinstance(message, str):
         if re.fullmatch(r"[A-Za-z0-9_., ()/-]{1,200}", message):
             info["validation"] = message
-    level = logging.INFO if stage == "listing_shortfall" else logging.WARNING
-    logger.log(level, "[ARCHIVE] archive_folder_gap %s", json.dumps(info, ensure_ascii=True, separators=(",", ":")))
+    return info
+
+
+def stored_folder_facts(row, recorded_as=None):
+    """folder_facts for snapshots.extra_data.archive_folder_diagnostics: no display path or snapshot ids;
+    the folder's depth, and whether the mailbox Microsoft named for it (parentMailboxUrl) differs from the
+    route of the listing that returned it."""
+    info = folder_facts(row, "final", recorded_as)
+    path = row.display_path or ""
+    request = (row.evidence or {}).get("request_base")
+    info = {k: v for k, v in info.items() if k not in ("path", "path_truncated", "snapshot_id", "generation", "stage")
+            and v is not None}
+    info.update(depth=path.count("/"), parent_route_differs=bool(request) and request != row.base_url)
+    return info
 
 
 def _template(context):

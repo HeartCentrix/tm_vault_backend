@@ -978,17 +978,41 @@ class ArchiveCapture:
             wait = max(1.0, float(os.getenv('ARCHIVE_ANALYZE_LOCK_WAIT_S') or 120))
         except ValueError:
             wait = 120.0
+        began, result = time.monotonic(), 'ok'
         try:
             async with self.factory.begin() as db:
                 await db.execute(text("SELECT set_config('lock_timeout', :ms, true)"), {'ms': str(int(wait * 1000))})
                 await _bounded(db, self.fence.snapshot_id, 'analyze')
                 await db.execute(text('ANALYZE archive_item_work'))
         except Exception as exc:
+            result = 'skipped:' + (first_db_sqlstate(exc) or type(exc).__name__)
             logger.warning('[ARCHIVE] ANALYZE archive_item_work skipped: %s', first_db_sqlstate(exc) or type(exc).__name__)
+        await self.note_sql('analyze', began, result, lock_wait_limit_s=wait)
 
     async def classify(self, prior_id, *, force_full=False, copy_collection=None):
         await self._analyze()
+        began = time.monotonic()
+        try:
+            await self._classify_pages(prior_id, force_full)
+        except Exception as exc:
+            from shared.db_retry import first_db_sqlstate
+            await self.note_sql('classify', began, 'error:' + (first_db_sqlstate(exc) or type(exc).__name__))
+            raise
+        await self.note_sql('classify', began, 'ok', pages=self._classified[0], items=self._classified[1])
+        if not prior_id or (not force_full and await self._point_at_prior(prior_id)) or await self._overlay(prior_id):
+            return
+        self.on_progress('archive carry', done=0)
         after = ''
+        while batch := await self.manifest_batch(after=after):
+            after = batch[-1]['external_id']
+            async with self.factory.begin() as db:
+                await _bounded(db, self.fence.snapshot_id, 'classify')
+                await self.lock(db)
+                await self._carry(db, prior_id, [r['external_id'] for r in batch], copy_collection)
+            self.on_progress(advance=len(batch))
+
+    async def _classify_pages(self, prior_id, force_full):
+        after, self._classified = '', [0, 0]
         while True:
             async with self.factory.begin() as db:
                 await _bounded(db, self.fence.snapshot_id, 'classify')
@@ -1025,18 +1049,9 @@ class ArchiveCapture:
                     self.params(after=after, prior=prior_id, full=force_full))).one()
             if not advanced:
                 break
+            self._classified[0] += 1
+            self._classified[1] += advanced
             self.on_progress(advance=advanced)
-        if not prior_id or (not force_full and await self._point_at_prior(prior_id)) or await self._overlay(prior_id):
-            return
-        self.on_progress('archive carry', done=0)
-        after = ''
-        while batch := await self.manifest_batch(after=after):
-            after = batch[-1]['external_id']
-            async with self.factory.begin() as db:
-                await _bounded(db, self.fence.snapshot_id, 'classify')
-                await self.lock(db)
-                await self._carry(db, prior_id, [r['external_id'] for r in batch], copy_collection)
-            self.on_progress(advance=len(batch))
 
     async def _point_at_prior(self, prior_id):
         """An unchanged archive - complete census, every item copy_pending (same changeKey as a stored
@@ -1244,6 +1259,23 @@ class ArchiveCapture:
                 'paths': list(dict.fromkeys(r.path or '/' for r in group))[:3],
                 **({'missing': sum(r.missing for r in group), 'delta': group[0].delta} if kind != 'archive_folder_gone' else {})}
         return gaps
+
+    async def folder_diagnostics(self, db, limit=100):
+        """{folders: stored_folder_facts of the first ``limit`` gap scopes (failed or recorded as Microsoft's),
+        total} for snapshots.extra_data.archive_folder_diagnostics; None without a gap."""
+        from sqlalchemy import literal_column
+        from shared.archive_diagnostics import stored_folder_facts
+        rows = (await db.execute(select(Folder, literal_column(_NOTED_KIND), func.count().over()).where(
+            Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation,
+            text(_GAP_SCOPE)).order_by(Folder.scope_key).limit(limit))).all()
+        return {'folders': [stored_folder_facts(row, noted) for row, noted, _ in rows], 'total': rows[0][2]} if rows else None
+
+    async def note_sql(self, op, began, result, **counts):
+        """Append one ANALYZE/classify outcome to snapshots.extra_data.archive_sql (newest 20)."""
+        from shared import resource_progress
+        await resource_progress.record(self.factory, self.fence.snapshot_id, 'archive_sql', {
+            'op': op, 'at': datetime.now(timezone.utc).isoformat(), 's': round(time.monotonic() - began, 1),
+            'result': result, **counts}, 20)
 
     async def fail_items(self, ids, kind):
         async with self.factory.begin() as db:
@@ -1598,9 +1630,12 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), **summary}
     # Recomputed on every gate: re-gating never counts twice, and rows an older build wrote qualify too.
     gaps = await ledger.provider_gaps(db)
-    extra = {k: v for k, v in (snapshot.extra_data or {}).items() if k != 'archive_provider_gaps'}
+    folders = await ledger.folder_diagnostics(db)
+    extra = {k: v for k, v in (snapshot.extra_data or {}).items() if k not in ('archive_provider_gaps', 'archive_folder_diagnostics')}
     if gaps:
         extra['archive_provider_gaps'] = gaps
+    if folders:   # durable: the census is pruned after the run (TM 2026-12-22)
+        extra['archive_folder_diagnostics'] = folders
     if extra != (snapshot.extra_data or {}):
         snapshot.extra_data = extra
     # A complete census (every scope settled, every item stored) is a Recovery anchor; a gap run is not
