@@ -6274,6 +6274,13 @@ class GraphClient:
                     raise
                 await asyncio.sleep(retry_wait(status, None, attempt))
 
+    async def get_restored_series(self, user_id: str, master_id: str) -> dict:
+        """Read the destination master's cancellation evidence before resuming."""
+        return await self._get(
+            f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}",
+            params={"$select": "id,type,cancelledOccurrences"},
+        )
+
     async def cancel_restored_calendar_occurrence(
         self, user_id: str, master_id: str, day: date, series_zone: Optional[str],
     ) -> bool:

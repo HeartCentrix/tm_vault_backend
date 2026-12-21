@@ -5404,10 +5404,13 @@ class RestoreWorker:
     async def _restore_calendar_item(self, session, graph_client, resource, item, events_done):
         existing = events_done.get(restore_key(item.id))
         if existing:
+            user_id = _calendar_graph_user_id(resource)
+            cancellations = await self._replay_event_cancellations(
+                graph_client, user_id, existing, self._get_item_metadata(item).get("raw") or {},
+                check_existing=True)
             missing = await self._replay_event_attachments(
-                session, graph_client, _calendar_graph_user_id(resource),
-                item, existing, check_existing=True)
-            return 0, missing
+                session, graph_client, user_id, item, existing, check_existing=True)
+            return cancellations, missing
         return await self._restore_event_to_calendar(session, graph_client, resource, item)
 
     async def _restored_event_keys(self, graph_client, resource) -> dict:
@@ -5476,31 +5479,51 @@ class RestoreWorker:
                 f"{raw_event.get('subject', event_item.id)}"
             )
 
-        cancellation_failures = 0
-        if raw_event.get("type") == "seriesMaster" and raw_event.get("cancelledOccurrences") is not None:
-            cancelled_dates = _calendar_cancelled_dates(raw_event)
-            series_zone = (
-                ((raw_event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
-                or raw_event.get("originalStartTimeZone")
-                or (raw_event.get("start") or {}).get("timeZone")
-            )
-            if cancelled_dates is None:
-                cancellation_failures = 1
-            for day in sorted(set(cancelled_dates or [])):
-                try:
-                    if await graph_client.cancel_restored_calendar_occurrence(
-                        graph_user_id, new_event_id, day, series_zone,
-                    ):
-                        continue
-                except Exception as exc:
-                    print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
-                cancellation_failures += 1
-
+        cancellation_failures = await self._replay_event_cancellations(
+            graph_client, graph_user_id, new_event_id, raw_event, check_existing=job_resumed())
         missing = await self._replay_event_attachments(
             session, graph_client, graph_user_id, event_item, new_event_id,
             check_existing=job_resumed(),
         )
         return cancellation_failures, missing
+
+    async def _replay_event_cancellations(self, graph, user_id, master_id, raw_event, *, check_existing):
+        if raw_event.get("type") != "seriesMaster" or raw_event.get("cancelledOccurrences") is None:
+            return 0
+        dates = _calendar_cancelled_dates(raw_event)
+        if dates is None:
+            return 1
+        pending = set(dates)
+        if pending and check_existing:
+            # A worker can stop after any single deletion. Never infer that a
+            # missing instance was cancelled from an empty instances page.
+            try:
+                current = await graph.get_restored_series(user_id, master_id)
+            except Exception as exc:
+                print(f"[{self.worker_id}] calendar series lookup failed: {type(exc).__name__}")
+                return 1
+            if (not isinstance(current, dict) or current.get("id") != master_id
+                    or current.get("type") != "seriesMaster"):
+                return 1
+            applied = _calendar_cancelled_dates(current)
+            if applied is None:
+                return 1
+            pending.difference_update(applied)
+
+        series_zone = (
+            ((raw_event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
+            or raw_event.get("originalStartTimeZone")
+            or (raw_event.get("start") or {}).get("timeZone")
+        )
+        failures = 0
+        for day in sorted(pending):
+            try:
+                if await graph.cancel_restored_calendar_occurrence(user_id, master_id, day, series_zone):
+                    continue
+            except Exception as exc:
+                print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
+            failures += 1
+        return failures
 
     @staticmethod
     async def _existing_event_files(graph, user_id, event_id):
