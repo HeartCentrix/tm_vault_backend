@@ -122,9 +122,22 @@ async def test_restore_from_committed_backup_recreates_original_bytes(store, bw,
     original = bytes(range(256)) * 65 + b"last-part"
     _, rows, objects = await capture(store, bw, monkeypatch, {"doc": original})
     row = rows["doc"]
-    # Restore from a new facade, without access to the initial Graph response.
+    # A later backup uses a different backend. Even a same-path object on
+    # the current shard must not replace the older recovery point's bytes.
+    from shared import database
+    from shared.storage.router import router
+    monkeypatch.setattr(database, "async_session_factory", store.factory)
+    current = Objects("new-backend")
+    current.data["files", row.blob_path] = original[::-1]
     monkeypatch.setattr(restore.azure_storage_manager, "get_shard_for_resource",
-                        lambda *args: _StoreFacade(objects))
+                        lambda *args: _StoreFacade(current))
+
+    def historical_shard(tenant_id, resource_id):
+        assert (tenant_id, resource_id) == (str(store.tenant), str(store.resource))
+        return objects
+
+    backend = SimpleNamespace(shard_for=historical_shard)
+    monkeypatch.setattr(router, "_backends", {str(store.backend): backend})
     monkeypatch.setattr(restore.azure_storage_manager, "get_container_name", lambda *args: "files")
     monkeypatch.setattr(restore.settings, "ONEDRIVE_RESTORE_STREAMING_THRESHOLD_BYTES",
                         1 if stream else len(original) + 1, raising=False)
@@ -137,3 +150,29 @@ async def test_restore_from_committed_backup_recreates_original_bytes(store, bw,
     assert destination.uploads == [("stream" if stream else "simple", {
         "drive_id": "target-user", "drive_path": "Recovered/doc.bin", "conflict_behavior": "rename"
     }, original)]
+
+
+async def test_absent_historical_backend_never_falls_back_to_active(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "workers/restore-worker"))
+    import onedrive_restore as restore
+    from shared.storage.router import router
+
+    active = Objects("active")
+    active.data["files", "same-path"] = b"new"
+    monkeypatch.setattr(router, "_backends", {})
+    monkeypatch.setattr(restore.azure_storage_manager, "get_shard_for_resource",
+                        lambda *args: _StoreFacade(active))
+    monkeypatch.setattr(restore.azure_storage_manager, "get_container_name", lambda *args: "files")
+    destination = Destination()
+    engine = restore.OneDriveRestoreEngine(destination, SimpleNamespace(id="drive"),
+        "target-user", "tenant", restore.Mode.OVERWRITE)
+    item = SimpleNamespace(id="row", name="doc.bin", external_id="doc", content_size=3,
+        tenant_id="tenant", resource_id="drive", blob_path="same-path", backend_id="offline")
+    result = await engine.upload_one(item)
+    assert result.outcome == "skipped"
+    assert not destination.uploads
+
+    # Legacy rows have no recorded backend. Continue to support resource routing.
+    item.backend_id = None
+    assert (await engine.upload_one(item)).outcome == "overwritten"
+    assert destination.uploads[0][-1] == b"new"

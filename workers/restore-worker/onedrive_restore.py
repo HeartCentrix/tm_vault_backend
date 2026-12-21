@@ -16,7 +16,7 @@ import enum
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from shared.azure_storage import azure_storage_manager
+from shared.azure_storage import azure_storage_manager, with_item_resource
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
@@ -142,8 +142,17 @@ class OneDriveRestoreEngine:
 
     # ---------- single-file upload ----------
 
+    async def _source_shard(self, item: SnapshotItem):
+        """Resolve the capture location even after a backend switch."""
+        if getattr(item, "backend_id", None):
+            return azure_storage_manager.get_shard_for_item(await with_item_resource(item))
+        # Legacy rows predate per-item backend receipts.
+        return azure_storage_manager.get_shard_for_resource(
+            str(getattr(self.source, "id", "")), str(self.tenant_id),
+        )
+
     async def _read_blob_bytes(self, item: SnapshotItem) -> Optional[bytes]:
-        """Fetch captured bytes from Azure Blob. Returns None on missing
+        """Fetch bytes from the recorded backup location. Returns None on missing
         blob_path or any read error — callers treat that as 'skipped'.
 
         Uses ``AzureStorageShard.download_blob`` which returns bytes
@@ -155,9 +164,7 @@ class OneDriveRestoreEngine:
         if not blob_path:
             return None
         try:
-            shard = azure_storage_manager.get_shard_for_resource(
-                str(getattr(self.source, "id", "")), str(self.tenant_id),
-            )
+            shard = await self._source_shard(item)
             container = azure_storage_manager.get_container_name(
                 str(self.tenant_id), "files",
             )
@@ -170,7 +177,7 @@ class OneDriveRestoreEngine:
     async def _iter_blob_stream(
         self, item: SnapshotItem, chunk_size: int = 8 * 1024 * 1024,
     ):
-        """Async-iterate blob bytes from the active storage backend
+        """Async-iterate blob bytes from the recorded storage backend
         (SeaweedFS or Azure Blob via the facade) in bounded chunks.
         Used by the streaming large-file restore path so a 100 GB
         file never materialises in worker RAM.
@@ -178,9 +185,7 @@ class OneDriveRestoreEngine:
         blob_path = getattr(item, "blob_path", None)
         if not blob_path:
             return
-        shard = azure_storage_manager.get_shard_for_resource(
-            str(getattr(self.source, "id", "")), str(self.tenant_id),
-        )
+        shard = await self._source_shard(item)
         container = azure_storage_manager.get_container_name(
             str(self.tenant_id), "files",
         )
