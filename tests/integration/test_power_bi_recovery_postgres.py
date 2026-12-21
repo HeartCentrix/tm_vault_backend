@@ -95,6 +95,13 @@ async def test_power_bi_workspace_replay(store, bw, monkeypatch, case):
     async with store.factory() as session:
         point = await reader.fetch_snapshot_items(session, [str(snap.id)], [])
         assert {r.id for r in point} == {r.id for r in items}
+        api = load("power_bi_snapshot_api", "services/snapshot-service/main.py")
+        listing = await api.list_snapshot_items(str(snap.id), page=1, size=1000, itemType=None, db=session)
+        assert {item.id for item in listing.content} == {str(item.id) for item in point}
+        assert all(item.blobPath for item in listing.content)
+        assert sum(item.metadata["restore_supported"] for item in listing.content) == (
+            1 if case == "missing_definition" else 2
+        )
     if case == "resume":
         # Deletions remove the earlier version from the assembled point.
         artifacts.pop(0)

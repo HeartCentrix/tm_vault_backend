@@ -59,6 +59,11 @@ async def lifespan(app: FastAPI):
 # the per-type rationale.
 
 
+def map_status(status: str) -> str:
+    """Keep restrictions visible to Protection alongside retained backup history."""
+    return "protected" if status == "ACTIVE" else (status or "DISCOVERED").lower()
+
+
 def format_bytes(bytes_val: int) -> str:
     if bytes_val < 1024**3:
         return f"{bytes_val / 1024**2:.1f} MiB"
@@ -1014,9 +1019,6 @@ async def list_resources(
              "TODO": "todo", "ONENOTE": "onenote"}
         return m.get(t, t.lower() if t else "unknown")
 
-    def map_status(s):
-        return {"ACTIVE": "protected", "ARCHIVED": "archived", "SUSPENDED": "suspended"}.get(s, "discovered")
-
     def format_backup_size(bytes_val: int) -> str:
         """Format bytes to human-readable size string"""
         if not bytes_val or bytes_val == 0:
@@ -1317,9 +1319,6 @@ async def get_resources_by_type(
              "POWER_DLP": "power_dlp", "COPILOT": "copilot", "PLANNER": "planner",
              "TODO": "todo", "ONENOTE": "onenote"}
         return m.get(t, t.lower() if t else "unknown")
-
-    def map_status(s):
-        return {"ACTIVE": "protected", "ARCHIVED": "archived", "SUSPENDED": "suspended"}.get(s, "discovered")
 
     def format_backup_size(bytes_val: int) -> str:
         """Format bytes to human-readable size string"""
