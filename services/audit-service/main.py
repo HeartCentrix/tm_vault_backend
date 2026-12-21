@@ -832,7 +832,12 @@ async def shutdown():
     await message_bus.disconnect()
 
 
+RETENTION_ACTIONS = ("RETENTION_RUN", "RETENTION_SNAPSHOT_DELETED", "RETENTION_ITEMS_EXPIRED")
+
 ACTIONS = {
+    "RETENTION_RUN": "Scheduled retention run",
+    "RETENTION_SNAPSHOT_DELETED": "Snapshot deleted by retention",
+    "RETENTION_ITEMS_EXPIRED": "Items expired by retention",
     "BACKUP_TRIGGERED": "Manual or scheduled backup triggered",
     "BACKUP_STARTED": "Backup job started executing",
     "BACKUP_COMPLETED": "Backup completed successfully",
@@ -893,6 +898,7 @@ ACTIONS = {
 
 # Built-in audit filter presets surfaced to the UI via /audit/presets
 AUDIT_PRESETS = [
+    {"key": "retention", "label": "Retention", "actions": list(RETENTION_ACTIONS)},
     {"key": "chat_exports", "label": "Chat exports",
      "actions": ["CHAT_EXPORT_START", "CHAT_EXPORT_RUNNING", "CHAT_EXPORT_FAILED", "CHAT_EXPORT_COMPLETED", "CHAT_EXPORT_CANCELLED",
                  "CHAT_EXPORT_DOWNLOADED", "CHAT_EXPORT_FORCE_DELETED"]},
@@ -2866,8 +2872,15 @@ def _normalize_event(event: dict) -> dict:
     }
 
 
+def _retention_run_filter(run_id):
+    return and_(AuditEvent.action.in_(RETENTION_ACTIONS),
+                AuditEvent.details["run_id"].as_string() == str(run_id))
+
+
 def _action_filter(action):
     # Group new admin records while retaining exact HTTP actions for SIEM clients.
+    if action == "RETENTION":
+        return AuditEvent.action.in_(RETENTION_ACTIONS)
     if action == "ADMIN_CHANGES":
         return AuditEvent.details["admin_change"]["operation"].as_string().is_not(None)
     return AuditEvent.action == action
@@ -2884,13 +2897,14 @@ async def list_audit_events(
     to_date: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     size: int = Query(50, ge=1, le=500),
+    retentionRunId: Optional[uuid.UUID] = None,
 ):
     """
     List audit events with filtering and pagination.
     Query params: tenantId, action, outcome, resourceId, actorType, from_date, to_date, page, size
     """
     async with async_session_factory() as db:
-        stmt = select(AuditEvent).order_by(desc(AuditEvent.occurred_at))
+        stmt = select(AuditEvent).order_by(desc(AuditEvent.occurred_at), desc(AuditEvent.id))
         count_stmt = select(func.count()).select_from(AuditEvent)
 
         filters = []
@@ -2898,6 +2912,8 @@ async def list_audit_events(
             filters.append(AuditEvent.tenant_id == uuid.UUID(tenantId))
         if action:
             filters.append(_action_filter(action))
+        if retentionRunId:
+            filters.append(_retention_run_filter(retentionRunId))
         if outcome:
             filters.append(AuditEvent.outcome == outcome)
         if resourceId:
@@ -3114,18 +3130,18 @@ async def export_audit_csv(
     to_date: Optional[str] = Query(None),
     actorType: Optional[str] = None,
     resourceId: Optional[str] = None,
+    retentionRunId: Optional[uuid.UUID] = None,
 ):
     """Export audit log as CSV (defaults to last 30 days if no dates provided)"""
-    if not from_date:
+    if not from_date and not retentionRunId:
         from_date = (datetime.utcnow() - timedelta(days=30)).isoformat()
     if not to_date:
         to_date = datetime.utcnow().isoformat()
 
     async with async_session_factory() as db:
-        filters = [
-            AuditEvent.occurred_at >= datetime.fromisoformat(from_date),
-            AuditEvent.occurred_at <= datetime.fromisoformat(to_date),
-        ]
+        filters = [AuditEvent.occurred_at <= datetime.fromisoformat(to_date)]
+        if from_date:
+            filters.append(AuditEvent.occurred_at >= datetime.fromisoformat(from_date))
         if tenantId:
             filters.append(AuditEvent.tenant_id == uuid.UUID(tenantId))
         if actorType:
@@ -3134,6 +3150,8 @@ async def export_audit_csv(
             filters.append(AuditEvent.resource_id == uuid.UUID(resourceId))
         if action:
             filters.append(_action_filter(action))
+        if retentionRunId:
+            filters.append(_retention_run_filter(retentionRunId))
 
         stmt = select(AuditEvent).where(and_(*filters)).order_by(desc(AuditEvent.occurred_at))
         result = await db.execute(stmt)

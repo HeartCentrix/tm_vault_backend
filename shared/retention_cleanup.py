@@ -85,6 +85,46 @@ from shared.config import settings
 from shared.item_retention import expire_items, valid_item_rule
 
 
+RETENTION_COMMIT_EVERY = 100
+
+
+class _ScheduledRun:
+    """Only advance the failure summary after a successful batch commit."""
+
+    def __init__(self, tenant):
+        self.id = str(uuid.uuid4())
+        self.tenant_id = tenant.id
+        self.org_id = getattr(tenant, "org_id", None)
+        self.started = datetime.utcnow().isoformat()
+        self.enabled = settings.RETENTION_DELETE_ENABLED
+        self.committed = {}
+
+    def event(self, stats=None):
+        failed = stats is None
+        counts = self.committed if failed else stats
+        warning = any(counts.get(key) for key in (
+            "invalid_item_rules", "unsupported_resources", "deferred_item_resources",
+            "deferred_catalogue_resources", "deferred_snapshots", "no_policies",
+        ))
+        return AuditEvent(
+            action="RETENTION_RUN", actor_type="SYSTEM", tenant_id=self.tenant_id, org_id=self.org_id,
+            resource_type="TENANT", resource_name=str(self.tenant_id),
+            outcome="FAILURE" if failed else "WARNING" if warning else "SUCCESS",
+            details={"run_id": self.id, "started_at": self.started, "dry_run": not self.enabled,
+                     "checked_resources": 0, "deleted_snapshots": 0, "expired_items": 0, **counts,
+                     "committed_batches_only": failed},
+        )
+
+
+def _rule(policy):
+    """Freeze selection inputs before the live policy can be edited or removed."""
+    return {key: value for key in (
+        "retention_days", "retention_hot_days", "retention_cool_days", "retention_archive_days",
+        "archived_retention_mode", "archived_retention_days", "gfs_daily_count", "gfs_weekly_count",
+        "gfs_monthly_count", "gfs_yearly_count", "item_retention_days", "item_retention_basis",
+    ) if (value := getattr(policy, key, None)) is not None}
+
+
 def build_retention_audit(snapshot, resource, policy, *, reason: str) -> AuditEvent:
     """P4a: one forensic AuditEvent per snapshot retention deletes, so a delete is
     always reconstructable — WHICH snapshot of WHICH resource, when it was created,
@@ -104,6 +144,7 @@ def build_retention_audit(snapshot, resource, policy, *, reason: str) -> AuditEv
         resource_name=getattr(resource, "display_name", None) or getattr(resource, "external_id", None),
         details={
             "reason": reason,
+            "rule": _rule(policy),
             "retention_mode": _enum_val(getattr(policy, "retention_mode", None)),
             "policy_id": str(getattr(policy, "id", "")) or None,
             "policy_name": getattr(policy, "name", None),
@@ -166,7 +207,8 @@ def _audit_events_for_deletion(snaps, to_delete, resource, policy) -> List[Audit
     never disagree with what actually vanished."""
     mode = (getattr(policy, "retention_mode", None) or "FLAT").upper()
     reason = (f"archived-resource retention ({policy.archived_retention_mode})"
-              if _is_archived(resource) else f"outside {mode} retention window")
+              if _is_archived(resource) and policy.archived_retention_mode != "SAME"
+              else f"outside {mode} retention window")
     return [build_retention_audit(s, resource, policy, reason=reason)
             for s in snaps if s.id in to_delete]
 
@@ -995,6 +1037,8 @@ async def _delete_snapshots(
     # snapshot with no inventory — worse than either outcome.
     await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id.in_(ids)))
     result = await session.execute(delete(Snapshot).where(Snapshot.id.in_(ids)))
+    if audit_events is not None and result.rowcount != len(ids):
+        raise RuntimeError("Retention delete count differs from the locked snapshot set")
     # Only rows that passed the locked guard were actually deleted. Recording
     # the original candidate set would falsely audit leased/deferred snapshots.
     for sid in ids:
@@ -1433,7 +1477,7 @@ async def _iter_tenant_resources(
 
 
 async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
-                             preview_drops=(), preview_folds=None):
+                             preview_drops=(), preview_folds=None, run=None):
     """Lock the inventory as one unit. Even a finished point may supply an
     in-progress incremental, a pending copy or an overlay in another wave."""
     if not valid_item_rule(policy):
@@ -1529,7 +1573,8 @@ async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
             action="RETENTION_ITEMS_EXPIRED", actor_type="SYSTEM", outcome="SUCCESS",
             tenant_id=resource.tenant_id, resource_id=resource.id, snapshot_id=sid,
             resource_type=_enum_val(resource.type), resource_name=resource.display_name,
-            details={"policy_id": str(policy.id), "retention_mode": policy.retention_mode,
+            details={"policy_id": str(policy.id), "policy_name": policy.name, "rule": _rule(policy),
+                     **({"run_id": run.id} if run else {}), "retention_mode": policy.retention_mode,
                      "basis": policy.item_retention_basis, "cutoff_utc": cutoff.isoformat(),
                      "expired_items": count},
         ))
@@ -1542,6 +1587,7 @@ async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
 async def enforce_retention_for_tenant(
     session: AsyncSession, tenant_id: uuid.UUID, *,
     preview: Optional[Callable[[uuid.UUID, uuid.UUID, uuid.UUID], None]] = None,
+    run: Optional[_ScheduledRun] = None,
 ) -> Dict[str, int]:
     """Walk all resources for a tenant, apply each resource's SLA policy,
     delete snapshots outside retention. Returns per-mode stats.
@@ -1559,7 +1605,7 @@ async def enforce_retention_for_tenant(
     """
     stats = {"checked_resources": 0, "held": 0, "deleted_snapshots": 0, "kept_snapshots": 0}
 
-    delete_enabled = preview is None and settings.RETENTION_DELETE_ENABLED
+    delete_enabled = preview is None and (run.enabled if run else settings.RETENTION_DELETE_ENABLED)
 
     # Preload all policies for the tenant once — there are O(10) policies
     # per tenant even at scale, so this is cheap and avoids re-querying
@@ -1573,6 +1619,9 @@ async def enforce_retention_for_tenant(
     if not policies_by_id and default_policy is None:
         # Tenant has no policies at all — nothing to enforce. Bail before
         # the resource scan to save cursor work.
+        if run:
+            session.add(run.event({**stats, "no_policies": True}))
+            await session.commit()
         return stats
 
     # Page resources by keyset over the primary key (_iter_tenant_resources)
@@ -1583,13 +1632,13 @@ async def enforce_retention_for_tenant(
     # Commit periodically so we don't hold an open transaction across
     # the entire tenant — at 25k resources this would block VACUUM and
     # any concurrent writers for the duration of the sweep.
-    COMMIT_EVERY = 100
     since_commit = 0
 
     async for res in _iter_tenant_resources(session, tenant_id):
         stats["checked_resources"] += 1
         policy = policies_by_id.get(res.sla_policy_id) or default_policy
         if policy is None:
+            stats["without_policy"] = stats.get("without_policy", 0) + 1
             continue
         if _is_on_hold(policy):
             stats["held"] += 1
@@ -1625,7 +1674,7 @@ async def enforce_retention_for_tenant(
         if keep is None:
             mode = (policy.retention_mode or "").upper()
             if mode == "ITEM_LEVEL":
-                await _enforce_item_rule(session, res, policy, snaps, stats, apply=delete_enabled)
+                await _enforce_item_rule(session, res, policy, snaps, stats, apply=delete_enabled, run=run)
                 keep = {s.id for s in snaps}
             elif mode == "GFS":
                 keep = _gfs_keep_ids(snaps, policy)
@@ -1651,6 +1700,7 @@ async def enforce_retention_for_tenant(
             keep = keep | _baseline_keep_ids(snaps)
 
         to_delete = {s.id for s in snaps} - keep
+        candidates = len(to_delete)
         copy_guard = copy_source_pinned_sql("snapshots.id")
         if to_delete and copy_guard != "TRUE":
             pinned = (await session.execute(text(f"""
@@ -1678,6 +1728,9 @@ async def enforce_retention_for_tenant(
                 event.snapshot_id: event
                 for event in _audit_events_for_deletion(snaps, to_delete, res, policy)
             }
+            if run:
+                for event in audit_events.values():
+                    event.details["run_id"] = run.id
             deleted = await _delete_snapshots(
                 session, to_delete, audit_events=audit_events, policy_context=(res, policy),
             )
@@ -1703,15 +1756,22 @@ async def enforce_retention_for_tenant(
                     select(Snapshot.id).where(Snapshot.resource_id == res.id)))
                 survivors = [s for s in snaps if s.id in surviving_ids]
             await _enforce_item_rule(session, res, policy, survivors, stats, apply=delete_enabled,
-                                     preview_drops=eligible, preview_folds=folds)
+                                     preview_drops=eligible, preview_folds=folds, run=run)
+        deferred = candidates - deleted - len(eligible)
+        if deferred:
+            stats["deferred_snapshots"] = stats.get("deferred_snapshots", 0) + deferred
         stats["deleted_snapshots"] += deleted
         stats["kept_snapshots"] += len(snaps) - deleted
 
         since_commit += 1
-        if since_commit >= COMMIT_EVERY:
+        if since_commit >= RETENTION_COMMIT_EVERY:
             await session.commit()
+            if run:
+                run.committed = stats.copy()
             since_commit = 0
 
+    if run:
+        session.add(run.event(stats))
     await session.commit()
     return stats
 
@@ -1722,14 +1782,19 @@ async def enforce_retention_all_tenants(session_factory) -> Dict[str, Dict[str, 
     async with session_factory() as session:
         tenants = (await session.execute(select(Tenant))).scalars().all()
     for t in tenants:
-        async with session_factory() as session:
+        run = _ScheduledRun(t)
+        try:
+            async with session_factory() as session:
+                results[str(t.id)] = await enforce_retention_for_tenant(session, t.id, run=run)
+        except Exception as exc:
+            # The failed transaction must close before we write a failure event.
+            # Keep exception text in service logs, never in the operator audit.
+            print(f"[RETENTION] ERROR tenant={t.id}: {type(exc).__name__}: {exc}")
+            results[str(t.id)] = {"error": str(exc)}
             try:
-                results[str(t.id)] = await enforce_retention_for_tenant(session, t.id)
-            except Exception as exc:
-                # Loud, on its own line, with the exception TYPE: the
-                # scheduler's summary only counts errors, so the daily
-                # portal failure read as "errors=1" for weeks with nothing
-                # saying what failed.
-                print(f"[RETENTION] ERROR tenant={t.id}: {type(exc).__name__}: {exc}")
-                results[str(t.id)] = {"error": str(exc)}
+                async with session_factory() as audit_session:
+                    audit_session.add(run.event())
+                    await audit_session.commit()
+            except Exception:
+                logger.exception("Could not audit retention failure tenant=%s run=%s", t.id, run.id)
     return results
