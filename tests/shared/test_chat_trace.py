@@ -108,3 +108,13 @@ def test_reference_aborts_on_cancellation_and_unsets_scope(caplog):
     chat_trace.response(httpx.Response(404, request=req), "metadata")
     first, last = events(caplog)
     assert first["retry_after"] == "75" and last["stage"] == "failed"
+
+
+def test_refusal_trace_carries_graph_inner_error_code(caplog):
+    """TM 2026-12-21: ~30 attachments answer 400 invalidRequest every cycle; the inner code tells
+    Microsoft's verdict from a malformed share id of ours."""
+    req = httpx.Request("GET", "https://graph.microsoft.com/v1.0/shares/u!HIDDEN/driveItem")
+    body = {"error": {"code": "invalidRequest", "message": "HIDDEN", "innerError": {"code": "invalidShareId", "date": "x"}}}
+    chat_trace.response(httpx.Response(400, request=req, json=body), "metadata", snapshot=SID)
+    row, = events(caplog)
+    assert row["status"] == 400 and row["code"] == "invalidRequest" and row["inner_code"] == "invalidShareId"

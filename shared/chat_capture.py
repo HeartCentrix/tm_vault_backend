@@ -274,8 +274,9 @@ class ChatObservationLedger:
                        _identifier(getattr(error, "request_id", None)), reason,
                        frames, details, self._label())
 
-    def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending):
-        """Only a settled source absence may replace a required binary with metadata."""
+    def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending, repeated=None):
+        """Only a settled source absence may replace a required binary with metadata. ``repeated``:
+        evidence from ``_repeated_refusal`` that Microsoft answered the same way on earlier runs."""
         graph_id = child["id"]
         settled = _source_unavailable(error, kind, graph_id)
         if isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child):
@@ -287,6 +288,11 @@ class ChatObservationLedger:
         if no_url:
             settled, evidence = True, {"reason": "no_reference_url"}
             self.exclusions["no_reference_url", None, None] += 1
+        elif repeated:
+            settled, evidence = True, repeated
+            self.exclusions[evidence["reason"], evidence["http_status"], evidence["code"]] += 1
+            # Still recorded as this run's failure: the next run counts it, a success ends the streak.
+            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"))
         elif settled and kind == "CHAT_ATTACHMENT":
             evidence = _file_exclusion(error)
             code = evidence.get("code")
@@ -567,6 +573,60 @@ async def _known_file(factory, scope, graph_id, parent_id):
     content = await run_catalogue_transaction(factory, find)
     known = (content.get("source_drive_id"), content.get("source_item_id")) if isinstance(content, dict) else (None,)
     return known if all(isinstance(part, str) and part for part in known) else None
+
+
+async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
+    """Evidence for a documented refusal when Microsoft refused this attachment with the same status
+    (400 or a 423 without Retry-After) on PROVIDER_PERSISTENT_RUNS consecutive runs of this resource
+    (default 3, this one included; 0 = off) spanning PROVIDER_PERSISTENT_HOURS (default 48), else None.
+    The runs are earlier attempts' persisted capture_errors, newest first; a run without this failure
+    (a success, another answer) ends the streak. Keyed on the attachment's Graph id, which is stable for
+    files. Our own or transient failures (no HTTP status, 429, 5xx, 401/403) never qualify."""
+    status = getattr(error, "status_code", None)
+    if not isinstance(error, ChatGraphError) or status not in (400, 423) or getattr(error, "retry_after", None):
+        return None
+    try:
+        runs, hours = int(os.getenv("PROVIDER_PERSISTENT_RUNS") or 3), float(os.getenv("PROVIDER_PERSISTENT_HOURS") or 48)
+    except ValueError:
+        runs, hours = 3, 48.0
+    if runs <= 0:
+        return None
+    # failure() logs a non-label id by digest; match either form.
+    ids = {graph_id, _identifier(graph_id) or "sha256:" + hashlib.sha256(graph_id.encode()).hexdigest()}
+
+    def failed(history):
+        return any(isinstance(event, dict) and any(
+            isinstance(e, dict) and e.get("phase") == "CHAT_ATTACHMENT" and e.get("graph_id") in ids
+            and e.get("parent_graph_id") == parent_id and e.get("status_code") == status
+            for e in event.get("capture_errors") or ()) for event in history or ())
+
+    async def find(session):
+        return (await session.execute(select(ChatCaptureAttempt.snapshot_id, ChatCaptureAttempt.created_at,
+                ChatCaptureAttempt.evidence_history).where(
+            ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
+            ChatCaptureAttempt.resource_id == scope.resource_id, ChatCaptureAttempt.snapshot_id != scope.snapshot_id,
+            ChatCaptureAttempt.state.in_(("PUBLISHED", "PARTIAL")))
+            .order_by(ChatCaptureAttempt.created_at.desc()).limit(100))).all()
+    try:
+        rows = await run_catalogue_transaction(factory, find)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("chat_refusal_history_unreadable chat=%s error=%s", scope.chat_id, type(exc).__name__)
+        return None   # stays unresolved: read again next run
+    seen, streak, first = set(), 1, None
+    for snapshot_id, created, history in rows:
+        if snapshot_id in seen:
+            continue   # the newest published attempt of each run decides
+        seen.add(snapshot_id)
+        if not failed(history):
+            break
+        streak, first = streak + 1, created
+    if streak < runs or first is None or datetime.now(timezone.utc) - first < timedelta(hours=hours):
+        return None
+    logger.info("chat_refusal_persistent chat=%s status=%s code=%s runs=%s since=%s", scope.chat_id, status,
+                _identifier(getattr(error, "code", None)), streak, first.isoformat(timespec="seconds"))
+    return {"reason": "repeated_refusal", "http_status": status, "code": _identifier(getattr(error, "code", None))}
 
 
 async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload):
@@ -870,7 +930,8 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             except _STOPS_CAPTURE:
                 raise
             except Exception as exc:
-                settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending)
+                repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc) if kind == "CHAT_ATTACHMENT" else None
+                settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)
                 trace["end"] = "metadata_only" if settled else "unresolved"
 
     try:

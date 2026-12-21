@@ -455,6 +455,7 @@ _EXCLUSION_REASONS = {
     "app_content_denied": "The app read the file metadata. Graph denied both the drive and share downloads for this app.",
     "not_listed": "Graph refused the share and path. The app could read the folder but the file was not listed.",
     "no_reference_url": "Microsoft listed this file reference without a link to the file.",
+    "repeated_refusal": "Microsoft refused this file the same way on every backup for at least two days. It is read again whenever the chat is.",
 }
 
 

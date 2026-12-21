@@ -729,6 +729,66 @@ async def test_reference_without_url_settles_as_documented_refusal(store, adapte
     assert "without a link" in source_unavailable_note(version.payload)
 
 
+def _refuse_file(adapters, status, code):
+    from shared.chat_capture_graph import ChatGraphError
+    original = adapters.source.resolve_file
+    adapters.source.refusing = True
+
+    async def resolve(url):
+        if adapters.source.refusing:
+            error = ChatGraphError(f"Graph capture metadata failed with HTTP {status}", status_code=status)
+            error.code, error.inner_code, error.request_id, error.retry_after = code, None, None, None
+            raise error
+        return await original(url)
+    adapters.source.resolve_file = resolve
+
+
+async def _age_attempts(store, hours):
+    async with store.factory.begin() as session:
+        await session.execute(text("UPDATE chat_capture_attempts SET created_at = created_at - make_interval(hours => :h)"),
+                              {"h": hours})
+
+
+@pytest.mark.parametrize("status,code", [(423, "notAllowed"), (400, "invalidRequest")])
+async def test_repeated_microsoft_refusal_settles_after_two_days(store, adapters, status, code, caplog):
+    """TM 2026-12-21: 8 locked (423 notAllowed) and ~30 invalidRequest (400) attachments failed the same way
+    every cycle and kept 5 of 6 users PARTIAL. Repeated for 3 runs over 48 h, it is a documented refusal."""
+    from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD, SOURCE_EXCLUSION_FIELD, source_unavailable_note
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, status, code)
+    outcomes = [(await run_capture(store, adapters))[1].outcome for _ in range(3)]
+    assert outcomes == ["partial"] * 3   # 3 runs, but within 48 h
+    await _age_attempts(store, 49)
+    caplog.set_level("WARNING")
+    _, settled = await run_capture(store, adapters)
+    assert settled.outcome == "complete"
+    async with store.factory() as session:
+        version = await session.scalar(select(ChatItemVersion).where(ChatItemVersion.item_type == "CHAT_ATTACHMENT"))
+    assert version.payload[SOURCE_UNAVAILABLE_FIELD] is True
+    assert version.payload[SOURCE_EXCLUSION_FIELD] == {"reason": "repeated_refusal", "http_status": status, "code": code}
+    assert f"HTTP {status} {code}" in source_unavailable_note(version.payload)
+    assert f"status={status} code={code} inner_code=None" in caplog.text and "content_type=reference" in caplog.text
+    # Still read on the next run that re-reads the chat, and still settled.
+    adapters.source.messages = [message("edited", attached=True)]
+    _, next_run = await run_capture(store, adapters)
+    assert next_run.outcome == "complete"
+
+
+async def test_repeated_refusal_count_restarts_after_a_success(store, adapters):
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, 423, "notAllowed")
+    await run_capture(store, adapters)
+    await run_capture(store, adapters)
+    adapters.source.refusing = False
+    adapters.source.messages = [message("edited", attached=True)]
+    assert (await run_capture(store, adapters))[1].outcome == "complete"
+    adapters.source.refusing = True
+    adapters.source.messages = [message("edited again", attached=True)]
+    await _age_attempts(store, 49)
+    outcomes = [(await run_capture(store, adapters))[1].outcome for _ in range(2)]
+    assert outcomes == ["partial", "partial"]   # 2 runs since the success
+
+
 async def test_shared_file_reuses_object_after_each_principals_own_byte_verification(store, adapters, monkeypatch):
     from shared.chat_catalogue_identity import ChatCaptureScope
     from shared.models import (ChatInventory, Job, JobStatus, JobType, Resource,

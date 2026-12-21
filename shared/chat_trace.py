@@ -199,14 +199,15 @@ def response(reply, stage, *, snapshot=None, path=None):
         else:
             host = _GRAPH
         headers = reply.headers
-        code = None
+        code = inner = None
         if reply.status_code >= 400:
             try:
-                body = reply.json()
-                code = label(body.get("error", {}).get("code"))
+                error = reply.json().get("error", {})
+                code = label(error.get("code"))
+                inner = label((error.get("innerError") or error.get("innererror") or {}).get("code"))
             except (ValueError, AttributeError, RuntimeError):
                 pass
-        details = {"status": reply.status_code, "host": label(host), "code": code,
+        details = {"status": reply.status_code, "host": label(host), "code": code, "inner_code": inner,
                    "request_id": label(headers.get("request-id") or headers.get("sprequestguid")),
                    "retry_after": label(headers.get("retry-after")),
                    "path": request_path(host, path),
