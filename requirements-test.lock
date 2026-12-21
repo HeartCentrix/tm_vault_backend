@@ -84,6 +84,8 @@ charset-normalizer==3.5.2
     # via requests
 click==8.5.1
     # via uvicorn
+cmake==4.5.1
+    # via -r requirements-test.txt
 cryptography==43.0.3
     # via
     #   -r requirements.base.txt
@@ -143,6 +145,8 @@ jmespath==1.1.0
     # via
     #   boto3
     #   botocore
+libpff-python==20261030
+    # via -r requirements-test.txt
 mako==1.4.3
     # via alembic
 markupsafe==3.0.4
