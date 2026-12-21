@@ -107,6 +107,8 @@ def _compute_details(job: Job, issue: str = "") -> str:
     """
     if job.status == JobStatus.CANCELLING:
         return "Cancellation requested"
+    if job.status == JobStatus.CANCELLED and (job.result or {}).get("m365_provider_state") == "unconfirmed":
+        return "Cancelled in TM Vault. Check Microsoft 365 for changes already in progress."
     if job.error_message:
         return job.error_message
 

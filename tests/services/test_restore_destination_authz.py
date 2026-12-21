@@ -194,6 +194,10 @@ class _FakeSession:
 
 @pytest.fixture(autouse=True)
 def _no_audit_calls(monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(_js.settings, "RABBITMQ_ENABLED", True)
+    monkeypatch.setattr(_js.message_bus, "exchange", object())
+    monkeypatch.setattr(_js.message_bus, "publish", AsyncMock())
     import httpx
 
     class _Boom:

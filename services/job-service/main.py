@@ -26,6 +26,8 @@ from shared.schemas import (
 )
 from shared.message_bus import message_bus, create_backup_message, create_restore_message, AZURE_RESTORE_QUEUE_BY_TYPE
 from shared.azure_recovery import audit_restore
+from shared.m365_recovery import audit_recovery, recovery_scope
+from shared.export_jobs import EXPORT_RESTORE_TYPES
 from shared.batch_pending import classify_scope, BatchPendingState
 from shared.audit import emit_backup_triggered, internal_audit_headers
 from shared.job_outcome import job_outcome
@@ -1248,7 +1250,7 @@ async def _cancel_export(db, job, user):
     await emit_audit_event(**payload)
 
 
-async def _cancel_azure_restore(db, job, resource, user):
+async def _cancel_recovery(db, job, resource, user):
     """Serialize cancellation with worker pickup and completion."""
     await ensure_job_access(db, user, job)
     job = await db.get(Job, job.id, with_for_update=True, populate_existing=True)
@@ -1260,9 +1262,14 @@ async def _cancel_azure_restore(db, job, resource, user):
     active = job.status in (JobStatus.RUNNING, JobStatus.CANCELLING)
     job.status = JobStatus.CANCELLED
     job.completed_at = datetime.utcnow()
+    azure = getattr(resource, "type", None) in AZURE_RESTORE_QUEUE_BY_TYPE
     if active:
-        job.result = {**(job.result or {}), "azure_provider_state": "unconfirmed"}
+        state = "azure_provider_state" if azure else "m365_provider_state"
+        job.result = {**(job.result or {}), state: "unconfirmed"}
     await db.commit()
+    if not azure:
+        return await audit_recovery(recovery_scope(job, resource, user), "RESTORE_CANCELLED", "CANCELLED",
+                                    provider_may_continue=active)
     await audit_restore(job=job, resource=resource, actor=user, action="RESTORE_CANCELLED",
                         outcome="CANCELLED", provider_may_continue=active)
 
@@ -1279,10 +1286,9 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db), user: dict
     job = (await db.execute(select(Job).where(Job.id == _parse_uuid(job_id, "job_id")))).scalar_one_or_none()
     if is_export_job(job):
         return await _cancel_export(db, job, user)
-    if job and job.type == JobType.RESTORE and job.resource_id:
-        resource = await db.get(Resource, job.resource_id)
-        if getattr(resource, "type", None) in AZURE_RESTORE_QUEUE_BY_TYPE:
-            return await _cancel_azure_restore(db, job, resource, user)
+    if job and job.type == JobType.RESTORE:
+        resource = await db.get(Resource, job.resource_id) if job.resource_id else None
+        return await _cancel_recovery(db, job, resource, user)
     try:
         await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S)
         return None
@@ -2559,17 +2565,25 @@ async def _chat_request_statement(db, request, snapshot_ids):
         raise HTTPException(400, detail={'error': str(exc)}) from exc
 
 
-async def _dispatch_azure_recovery(db, job, resource, spec):
+async def _dispatch_recovery(db, job, resource, spec, resource_type):
     """Record submission first. A failed broker confirm races worker pickup."""
-    await audit_restore(job=job, resource=resource, action="RESTORE_TRIGGERED", outcome="IN_PROGRESS")
+    azure = resource_type in AZURE_RESTORE_QUEUE_BY_TYPE
+
+    async def record(action, outcome, **extra):
+        if azure:
+            await audit_restore(job=job, resource=resource, action=action, outcome=outcome, **extra)
+        else:
+            await audit_recovery(recovery_scope(job, resource), action, outcome, **extra)
+
+    await record("RESTORE_TRIGGERED", "IN_PROGRESS")
     try:
         if not settings.RABBITMQ_ENABLED or not message_bus.exchange:
-            raise RuntimeError("Azure recovery queue unavailable")
+            raise RuntimeError("Recovery queue unavailable")
         message = create_restore_message(
             job_id=str(job.id), restore_type=job.spec["restore_type"],
             snapshot_ids=job.spec["snapshot_ids"], item_ids=job.spec["item_ids"],
             resource_id=str(resource.id), tenant_id=str(job.tenant_id),
-            resource_type=job.spec["azureResourceType"], spec=spec,
+            resource_type=resource_type, spec=spec,
         )
         await message_bus.publish(message["queue"], message, priority=message["priority"])
     except Exception:
@@ -2577,11 +2591,10 @@ async def _dispatch_azure_recovery(db, job, resource, spec):
         current = await db.get(Job, job.id, populate_existing=True, with_for_update=True)
         if current.status == JobStatus.QUEUED:
             current.status = JobStatus.FAILED
-            current.error_message = "Azure recovery could not be queued"
+            current.error_message = "Azure recovery could not be queued" if azure else "Recovery could not be queued"
             current.completed_at = datetime.utcnow()
             await db.commit()
-            await audit_restore(job=current, resource=resource, action="RESTORE_FAILED",
-                                outcome="FAILURE", stage="dispatch")
+            await record("RESTORE_FAILED", "FAILURE", stage="dispatch")
             raise HTTPException(503, current.error_message) from None
         await db.commit()
     return {"jobId": str(job.id), "status": job.status.value, "restoreType": job.spec["restore_type"],
@@ -2696,6 +2709,7 @@ async def trigger_restore(
     from sqlalchemy import select as sa_select
     tenant_id = None
     resource_id = None
+    resource = None
     snapshot = None
     if snapshot_ids:
         stmt = sa_select(Snapshot).where(Snapshot.id == _parse_uuid(snapshot_ids[0], "snapshotId"))
@@ -2786,8 +2800,8 @@ async def trigger_restore(
     await db.commit()
 
     # Publish to RabbitMQ
-    if resource_type in AZURE_RESTORE_QUEUE_BY_TYPE:
-        return await _dispatch_azure_recovery(db, job, resource, spec)
+    if resource_type in AZURE_RESTORE_QUEUE_BY_TYPE or restore_type not in EXPORT_RESTORE_TYPES:
+        return await _dispatch_recovery(db, job, resource, spec, resource_type)
 
     if settings.RABBITMQ_ENABLED:
         restore_message = create_restore_message(

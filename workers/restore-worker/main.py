@@ -40,6 +40,7 @@ from shared.models import (
 )
 from shared.message_bus import message_bus
 from shared.config import settings
+from shared.m365_recovery import recovery_scope, audit_recovery
 from shared.export_jobs import EXPORT_RESTORE_TYPES as _EXPORT_RESTORE_TYPES, is_export_job, run_export
 from shared.mail_raw import attachment_parent, attachments_skipped_at_backup, email_blob_reader, export_mail_key, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
@@ -1615,6 +1616,7 @@ class RestoreWorker:
             async with async_session_factory() as session:
                 print(f"[{self.worker_id}] DB session opened job={job_id}", flush=True)
                 catalogue_operation = False
+                scope = None
                 try:
                     # Drop CANCELLED messages at intake. Without this,
                     # update_job_status below reverses the user's cancel
@@ -1646,6 +1648,9 @@ class RestoreWorker:
                         if resumed:
                             print(f"[{self.worker_id}] job={job_id} was already {_status_name}: "
                                   f"resuming, items already restored are skipped", flush=True)
+                    if getattr(_existing, "type", None) == JobType.RESTORE and not is_export_job(_existing):
+                        resource = await session.get(Resource, _existing.resource_id) if _existing.resource_id else None
+                        scope = recovery_scope(_existing, resource)
                     # Update job status — flip to RUNNING and seed
                     # progress=5 so the Activity bar moves the moment
                     # the worker accepts the message.
@@ -1664,7 +1669,7 @@ class RestoreWorker:
                     await session.commit()
                     print(f"[{self.worker_id}] job status RUNNING job={job_id}", flush=True)
                     await self.log_audit_event(
-                        job_id, message, {}, action="RESTORE_RUNNING", outcome="IN_PROGRESS",
+                        job_id, message, {}, scope=scope, action="RESTORE_RUNNING", outcome="IN_PROGRESS",
                     )
 
                     # Fetch snapshot items to restore
@@ -1796,7 +1801,7 @@ class RestoreWorker:
                             f"was not saved: {persist_exc}") from persist_exc
 
                     await self.log_audit_event(
-                        job_id, message, result, action=action, outcome=outcome,
+                        job_id, message, result, scope=scope, action=action, outcome=outcome,
                     )
 
                     print(
@@ -1816,6 +1821,11 @@ class RestoreWorker:
                     persist_failed = False
                     try:
                         await session.rollback()
+                        if scope is None and restore_type not in _EXPORT_RESTORE_TYPES:
+                            current = await session.get(Job, job_id)
+                            if getattr(current, "type", None) == JobType.RESTORE:
+                                resource = await session.get(Resource, current.resource_id) if current.resource_id else None
+                                scope = recovery_scope(current, resource)
                         fenced = catalogue_operation or isinstance(e, ChatCatalogueIntegrityError)
                         if fenced:
                             persisted = await self.handle_restore_failure(session, job_id, e, catalogue_fenced=True)
@@ -1836,16 +1846,13 @@ class RestoreWorker:
                             f"status for job {job_id}: {persist_exc}",
                             flush=True,
                         )
-                    # Failure audit so the Audit feed shows the FAILED
-                    # transition alongside the original TRIGGERED event.
-                    await self.log_audit_event(
-                        job_id, message, {"error": str(e)[:500]},
-                        action="RESTORE_FAILED", outcome="FAILURE",
-                    )
                     print(f"[{self.worker_id}] Restore job {job_id} failed: {e}")
                     if persist_failed:
                         raise TerminalStatePersistFailed(
                             f"restore job {job_id} failed but its FAILED status was not saved") from e
+                    await self.log_audit_event(
+                        job_id, message, {}, scope=scope, action="RESTORE_FAILED", outcome="FAILURE",
+                    )
                     raise
 
     async def fetch_snapshot_items(
@@ -6932,7 +6939,10 @@ class RestoreWorker:
     ):
         """Update job status"""
         job = await session.get(Job, job_id)
-        if is_export_job(job) or (result and result.get("chat_inventory_format") == 1):
+        if job is None:
+            raise CatalogueExportCancelled("job no longer exists")
+        if (getattr(job, "type", None) == JobType.RESTORE or is_export_job(job)
+                or (result and result.get("chat_inventory_format") == 1)):
             # A cached RUNNING object cannot tell us who won a concurrent
             # cancellation. Test ownership in the same statement as the write.
             allowed = [JobStatus.RUNNING, JobStatus.RETRYING]
@@ -6950,7 +6960,7 @@ class RestoreWorker:
             changed = await session.execute(update(Job).where(
                 Job.id == job_id, Job.status.in_(allowed)).values(**values))
             if not changed.rowcount:
-                raise CatalogueExportCancelled("export is no longer active")
+                raise CatalogueExportCancelled("job is no longer active")
             return
         if job:
             job.status = status
@@ -6976,7 +6986,12 @@ class RestoreWorker:
     ):
         """Handle restore job failure"""
         job = await session.get(Job, job_id)
-        if catalogue_fenced or is_export_job(job):
+        if job is None:
+            return False
+        if getattr(job, "type", None) == JobType.RESTORE and job.status in (JobStatus.QUEUED, JobStatus.PENDING):
+            # No RUNNING commit landed. Requeue instead of acknowledging a stranded delivery.
+            raise TerminalStatePersistFailed("recovery pickup did not commit")
+        if catalogue_fenced or is_export_job(job) or getattr(job, "type", None) == JobType.RESTORE:
             from sqlalchemy import func
             changed = await session.execute(update(Job).where(Job.id == job_id,
                 Job.status.in_([JobStatus.RUNNING, JobStatus.RETRYING])).values(
@@ -6996,32 +7011,21 @@ class RestoreWorker:
 
     async def log_audit_event(
         self, job_id: uuid.UUID, message: Dict, result: Dict,
-        action: str = "RESTORE_COMPLETED", outcome: str = "SUCCESS",
+        action: str = "RESTORE_COMPLETED", outcome: str = "SUCCESS", *, scope=None,
     ):
-        """Best-effort audit emission for any restore lifecycle event.
-        Defaults preserve the old "completed/success" behaviour for any
-        existing call sites that don't pass action/outcome explicitly."""
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                await client.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
-                    "action": action,
-                    "tenant_id": message.get("tenantId"),
-                    "org_id": None,
-                    "actor_type": "WORKER",
-                    "resource_id": message.get("resourceId"),
-                    "resource_type": message.get("resourceType"),
-                    "outcome": outcome,
-                    "job_id": str(job_id),
-                    "details": {
-                        "restore_type": message.get("restoreType", "IN_PLACE"),
-                        "restored_count": result.get("restored_count", result.get("exported_count", 0)),
-                        "failed_count": result.get("failed_count", 0),
-                        **({"done_with_errors": True} if result.get("done_with_errors") else {}),
-                        **({"error": result["error"]} if result.get("error") else {}),
-                    },
-                })
-        except Exception as e:
-            print(f"[{self.worker_id}] Failed to log audit event: {e}")
+        """Emit after commit, including counts only when the handler returned them."""
+        if scope is None:
+            # Older export dispatches do not yet carry a persisted recovery scope.
+            scope = dict(job_id=str(job_id), tenant_id=message.get("tenantId"),
+                         resource_id=message.get("resourceId"), resource_type=message.get("resourceType"),
+                         details={"restore_type": message.get("restoreType", "IN_PLACE")})
+        counts = {}
+        if result:
+            counts["restored_count"] = result.get("restored_count", result.get("exported_count", 0))
+            counts["failed_count"] = result.get("failed_count", 0)
+            if result.get("done_with_errors"):
+                counts["done_with_errors"] = True
+        await audit_recovery(scope, action, outcome, **counts)
 
 
 # Global worker instance
