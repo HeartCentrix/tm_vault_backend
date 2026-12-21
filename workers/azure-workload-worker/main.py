@@ -29,6 +29,7 @@ from shared.azure_storage import azure_storage_manager
 
 from handlers.vm_handler import VmBackupHandler
 from handlers.sql_handler import SqlBackupHandler
+from handlers.restore_validation import restore_mode
 from handlers.sql_restore_handler import SqlRestoreHandler
 from handlers.vm_restore_handler import VmRestoreHandler
 from handlers.postgres_handler import PostgresBackupHandler
@@ -238,7 +239,8 @@ class AzureWorkloadWorker:
             try:
                 # Pass job_id into the handlers so they can emit live
                 # progress ticks via shared._progress.update_job_pct().
-                restore_params = {**restore_params, "job_id": str(job_id)}
+                mode = restore_mode(queue_name, mode, restore_params)
+                restore_params = {**restore_params, "job_id": str(job_id), "mode": mode}
 
                 if queue_name == "azure.restore.vm":
                     if mode == "DISK":
@@ -421,8 +423,9 @@ class AzureWorkloadWorker:
                     or result.get("size_bytes")
                     or 0
                 )
-                if result.get("success"):
-                    snapshot.status = SnapshotStatus.COMPLETED
+                partial = bool(result.get("partial"))
+                if result.get("success") or partial:
+                    snapshot.status = SnapshotStatus.PARTIAL if partial else SnapshotStatus.COMPLETED
                     snapshot.completed_at = datetime.utcnow()
                     snapshot.item_count = (
                         result.get("disks_copied")
@@ -439,16 +442,17 @@ class AzureWorkloadWorker:
                     snapshot.status = SnapshotStatus.FAILED
 
                 # Update job
-                job.status = JobStatus.COMPLETED if result.get("success") else JobStatus.FAILED
+                job.status = (JobStatus.PARTIAL if partial else
+                              JobStatus.COMPLETED if result.get("success") else JobStatus.FAILED)
                 job.result = result
                 job.progress_pct = 100
-                if job.status == JobStatus.COMPLETED:
-                    job.completed_at = datetime.utcnow()
+                job.completed_at = datetime.utcnow()
 
                 # Update resource last backup info
                 resource.last_backup_job_id = job_id
-                resource.last_backup_at = datetime.utcnow()
-                resource.last_backup_status = "COMPLETED" if result.get("success") else "FAILED"
+                if job.status == JobStatus.COMPLETED:
+                    resource.last_backup_at = datetime.utcnow()
+                resource.last_backup_status = job.status.value
                 
                 # Update storage_bytes from backup result
                 bytes_added = result.get("size_bytes", 0) or result.get("total_size_bytes", 0) or 0
@@ -464,7 +468,7 @@ class AzureWorkloadWorker:
                 await session.commit()
                 logger.info("[%s] Backup %s for %s (%s)",
                             self.worker_id,
-                            "completed" if result.get("success") else "failed",
+                            job.status.value,
                             resource.display_name, resource_id)
 
             except Exception as e:

@@ -14,6 +14,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
+from handlers.restore_validation import table_data, values_for
 from handlers._progress import update_job_pct
 
 import asyncpg
@@ -49,10 +50,32 @@ class PostgresRestoreHandler:
         server_type = (restore_params.get("server_type")
                        or snapshot.extra_data.get("server_type", "FLEXIBLE")).upper()
         mode = (restore_params.get("mode") or "FULL").upper()
-        drop_existing = bool(restore_params.get("drop_existing", False))
+        drop_existing = restore_params.get("drop_existing", False)
+        if not isinstance(drop_existing, bool):
+            raise ValueError("drop_existing must be a boolean")
 
         if not target_server or not target_db:
             raise ValueError("target_server_name and target_database_name are required")
+
+        meta = snapshot.extra_data
+        source_db = restore_params.get("source_database_name") or meta.get("database_name")
+        prefixes = meta.get("data_prefixes") or {}
+        if mode not in {"FULL", "SCHEMA_ONLY", "DATA_ONLY"} or (drop_existing and mode == "DATA_ONLY"):
+            raise ValueError("Invalid PostgreSQL restore mode or drop option")
+        if prefixes:
+            data_prefix = prefixes.get(source_db)
+            if not data_prefix:
+                raise ValueError("Source database not captured by this snapshot")
+            schema_blob = (meta.get("schema_blobs") or {}).get(source_db)
+        else:
+            if not source_db or source_db != meta.get("database_name"):
+                raise ValueError("Source database does not match this snapshot")
+            data_prefix = meta.get("blob_path_prefix") or self._derive_data_prefix(snapshot)
+            schema_blob = meta.get("schema_blob")
+        data_prefix = data_prefix.rstrip("/") + "/"
+        expected_tables = (meta.get("table_counts") or {}).get(source_db)
+        if expected_tables is None and len(prefixes) <= 1:
+            expected_tables = meta.get("tables_exported")
 
         self._log(f"Restore start: {target_server}/{target_db} (mode={mode}, server_type={server_type})")
 
@@ -73,48 +96,42 @@ class PostgresRestoreHandler:
             conn = await self._connect(target_server, target_db, server_type, restore_params)
             await update_job_pct(job_id, 20)
 
-            # Pick the right schema dump + data prefix for the SOURCE
-            # database the user chose in the modal. The backup handler
-            # records both as per-DB dicts (schema_blobs / data_prefixes).
-            # Falls back to the legacy single-db fields for older snapshots.
-            source_db = (restore_params.get("source_database_name")
-                         or snapshot.extra_data.get("database_name"))
-            schema_blobs = snapshot.extra_data.get("schema_blobs") or {}
-            data_prefixes = snapshot.extra_data.get("data_prefixes") or {}
-            schema_blob = (schema_blobs.get(source_db)
-                           or snapshot.extra_data.get("schema_blob"))
-            data_prefix = (data_prefixes.get(source_db)
-                           or snapshot.extra_data.get("blob_path_prefix")
-                           or self._derive_data_prefix(snapshot))
+            async with conn.transaction():
+                if drop_existing:
+                    await self._drop_user_tables(conn)
+                    await update_job_pct(job_id, 30)
 
-            if drop_existing:
-                await self._drop_user_tables(conn)
-                await update_job_pct(job_id, 30)
+                schema_applied = 0
+                if mode in ("FULL", "SCHEMA_ONLY"):
+                    # The backup dumps the schema across a folder of
+                    # per-object files (schema/sql/<schema>/Tables/...,
+                    # Sequences/..., Other/grants etc). Older snapshots
+                    # stored schema_blobs[db] = the FIRST of those files,
+                    # so trusting it rebuilt exactly one table and every
+                    # data insert after it failed. Always try the schema
+                    # tree first; the stored blob is only a fallback for
+                    # genuinely monolithic pre-tree dumps.
+                    schema_applied = await self._apply_schema_tree(
+                        conn, tenant, data_prefix,
+                    )
+                    if schema_applied == 0 and schema_blob and "/schema/sql/" not in schema_blob:
+                        schema_applied = await self._apply_schema(conn, tenant, schema_blob)
+                    if not schema_applied:
+                        raise ValueError("No executable PostgreSQL schema found")
+                    await update_job_pct(job_id, 50)
 
-            schema_applied = 0
-            if mode in ("FULL", "SCHEMA_ONLY"):
-                # The backup dumps the schema across a folder of
-                # per-object files (schema/sql/<schema>/Tables/...,
-                # Sequences/..., Other/grants etc). Older snapshots
-                # stored schema_blobs[db] = the FIRST of those files,
-                # so trusting it rebuilt exactly one table and every
-                # data insert after it failed. Always try the schema
-                # tree first; the stored blob is only a fallback for
-                # genuinely monolithic pre-tree dumps.
-                schema_applied = await self._apply_schema_tree(
-                    conn, tenant, data_prefix,
-                )
-                if schema_applied == 0 and schema_blob:
-                    schema_applied = await self._apply_schema(conn, tenant, schema_blob)
-                await update_job_pct(job_id, 50)
-
-            tables_applied = 0
-            rows_applied = 0
-            if mode in ("FULL", "DATA_ONLY"):
-                stats = await self._apply_data(conn, tenant, data_prefix)
-                tables_applied = stats["tables"]
-                rows_applied = stats["rows"]
-                await update_job_pct(job_id, 95)
+                tables_applied = 0
+                rows_applied = 0
+                if mode in ("FULL", "DATA_ONLY"):
+                    stats = await self._apply_data(conn, tenant, data_prefix,
+                                                   require_json=meta.get("mode") == "AFI_STREAMING")
+                    tables_applied = stats["tables"]
+                    rows_applied = stats["rows"]
+                    if expected_tables is not None and tables_applied != expected_tables:
+                        raise ValueError("PostgreSQL restore table count differs from snapshot")
+                    if not tables_applied and expected_tables != 0:
+                        raise ValueError("No PostgreSQL data artifacts found")
+                    await update_job_pct(job_id, 95)
 
             self._log(f"Restore completed: schema_objects={schema_applied}, tables={tables_applied}, rows={rows_applied}")
             return {
@@ -205,7 +222,9 @@ class PostgresRestoreHandler:
               AND table_schema !~ '^pg_toast'
         """)
         for r in rows:
-            await conn.execute(f'DROP TABLE IF EXISTS "{r["table_schema"]}"."{r["table_name"]}" CASCADE')
+            schema = r["table_schema"].replace('"', '""')
+            table = r["table_name"].replace('"', '""')
+            await conn.execute(f'DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE')
         self._log(f"Dropped {len(rows)} pre-existing tables")
 
     async def _apply_schema(self, conn, tenant: Tenant, schema_blob: str) -> int:
@@ -229,7 +248,7 @@ class PostgresRestoreHandler:
         # Count statements for reporting only — not authoritative on syntax.
         return sum(1 for ln in content.splitlines() if ln.strip().upper().startswith(("CREATE", "ALTER")))
 
-    async def _apply_data(self, conn, tenant: Tenant, data_prefix: str) -> Dict[str, int]:
+    async def _apply_data(self, conn, tenant: Tenant, data_prefix: str, *, require_json=False) -> Dict[str, int]:
         """Replay every per-table data dump back into the destination.
         The backup handler writes two siblings per table:
             data/<schema>_<table>.json  ← authoritative full snapshot
@@ -266,14 +285,8 @@ class PostgresRestoreHandler:
             if not chosen:
                 continue
             payload = await shard.download_blob(container, chosen)
-            if payload is None:
-                self._log(f"  ✗ {chosen}: blob missing, skipping", "WARNING")
-                continue
-            if not payload:
-                tables += 1
-                self._log(f"  ✓ {chosen} is empty — table exists, no rows to apply")
-                continue
-
+            if not payload or (require_json and "json" not in kinds):
+                raise ValueError(f"Missing complete PostgreSQL table dump for {stem}")
             try:
                 if chosen.endswith(".json"):
                     inserted = await self._apply_table_from_json(conn, payload)
@@ -292,8 +305,7 @@ class PostgresRestoreHandler:
                     rows += insert_count
                     self._log(f"  ✓ Applied {chosen} ({insert_count} rows)")
             except Exception as e:
-                self._log(f"  ✗ Failed to apply {chosen}: {e}", "WARNING")
-                # Continue with other tables — partial restores beat total failure.
+                raise RuntimeError(f"Could not restore PostgreSQL table {chosen}") from e
 
         return {"tables": tables, "rows": rows}
 
@@ -327,11 +339,8 @@ class PostgresRestoreHandler:
         applied = 0
         for _, name in files:
             payload = await shard.download_blob(container, name)
-            if payload is None:
-                self._log(f"  ✗ {name}: blob missing, skipping", "WARNING")
-                continue
             if not payload:
-                continue
+                raise ValueError(f"Missing PostgreSQL schema artifact {name}")
             content = payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload)
             # Comment-only files (zero rows / no real DDL) crash asyncpg.
             real = [ln for ln in content.splitlines()
@@ -352,7 +361,7 @@ class PostgresRestoreHandler:
                 await conn.execute(cleaned)
                 applied += sum(1 for ln in real if ln.strip().upper().startswith(("CREATE", "ALTER", "GRANT")))
             except Exception as e:
-                self._log(f"  ✗ Failed to apply {name}: {e}", "WARNING")
+                raise RuntimeError(f"Could not restore PostgreSQL schema artifact {name}") from e
         return applied
 
     async def _apply_table_from_json(self, conn, payload: bytes) -> int:
@@ -364,62 +373,36 @@ class PostgresRestoreHandler:
 
         text = payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload)
         data = _json.loads(text)
-        schema = data.get("schema") or "public"
-        table = data.get("table")
-        columns = data.get("columns") or []
-        rows = data.get("rows") or []
-        if not table or not columns or not rows:
+        schema, table, columns, rows = table_data(data, "public")
+        if not rows:
             return 0
 
-        col_list = ", ".join(f'"{c}"' for c in columns)
+        def quote(name):
+            return '"' + name.replace('"', '""') + '"'
+
+        col_list = ", ".join(map(quote, columns))
         placeholders = ", ".join(f"${i + 1}" for i in range(len(columns)))
-        stmt = f'INSERT INTO "{schema}"."{table}" ({col_list}) VALUES ({placeholders})'
+        stmt = f'INSERT INTO {quote(schema)}.{quote(table)} ({col_list}) VALUES ({placeholders})'
+        prepared = await conn.prepare(stmt)
+        types = prepared.get_parameters()
 
-        # JSON has no native datetime so the backup serialised them
-        # as ISO-8601 strings. asyncpg's parameter binder is strict —
-        # a string can't go into a TIMESTAMP / DATE column. Detect
-        # ISO-8601 strings and convert back to datetime/date so the
-        # bind succeeds. Anything that doesn't parse passes through
-        # unchanged so plain strings still make it to TEXT columns.
-        from datetime import datetime as _dt, date as _date
-        import re as _re
-        _ISO_DT_RE = _re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
-        _ISO_DATE_RE = _re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        def convert(value, kind):
+            if not isinstance(value, str):
+                return value
+            if kind.name == "date":
+                return datetime.fromisoformat(value).date()
+            if kind.name in ("timestamp", "timestamptz"):
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if kind.name == "numeric":
+                from decimal import Decimal
+                return Decimal(value)
+            return value
 
-        def _coerce(v):
-            if not isinstance(v, str):
-                return v
-            if _ISO_DT_RE.match(v):
-                # asyncpg accepts both naive and tz-aware datetimes;
-                # fromisoformat handles both for Python 3.11+.
-                try:
-                    return _dt.fromisoformat(v.replace("Z", "+00:00"))
-                except ValueError:
-                    return v
-            if _ISO_DATE_RE.match(v):
-                try:
-                    return _date.fromisoformat(v)
-                except ValueError:
-                    return v
-            return v
-
-        inserted = 0
-        first_err: Optional[str] = None
-        for r in rows:
-            values = [_coerce(r.get(c)) for c in columns]
-            try:
-                await conn.execute(stmt, *values)
-                inserted += 1
-            except Exception as e:
-                # One bad row shouldn't sink the whole table — keep
-                # the first error so the operator can see WHY rows
-                # are being skipped instead of getting a silent zero.
-                if first_err is None:
-                    first_err = str(e)[:200]
-                continue
-        if inserted == 0 and first_err:
-            self._log(f"    all {len(rows)} rows failed for {schema}.{table}: {first_err}", "WARNING")
-        return inserted
+        await prepared.executemany(
+            [convert(v, kind) for v, kind in zip(values_for(row, columns), types)]
+            for row in rows
+        )
+        return len(rows)
 
     @staticmethod
     def _derive_data_prefix(snapshot: Snapshot) -> str:

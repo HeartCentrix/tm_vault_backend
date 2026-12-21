@@ -97,7 +97,7 @@ class PostgresBackupHandler:
             try:
                 rows = await probe.fetch(
                     "SELECT datname FROM pg_database "
-                    "WHERE datname NOT IN ('azure_sys','azure_maintenance') "
+                    "WHERE datallowconn AND datname NOT IN ('azure_sys','azure_maintenance') "
                     "ORDER BY datname"
                 )
                 for r in rows:
@@ -135,11 +135,13 @@ class PostgresBackupHandler:
             # each database on the server. Accumulated rollups are
             # handed to the persister below.
             per_db_results = {}
+            failed_databases = []
             total_tables = 0
             total_rows = 0
             total_data_bytes = 0
 
-            for db_name in all_dbs:
+            all_dbs = [db for db in all_dbs if db != "template0"]
+            for done, db_name in enumerate(all_dbs, 1):
                 conn = None
                 try:
                     conn = await self._get_azure_ad_connection(server_name, db_name, server_type, resource)
@@ -150,13 +152,11 @@ class PostgresBackupHandler:
                         conn, server_name, db_name, snapshot, resource
                     )
                 except Exception as db_exc:
-                    # A bad permission / unreachable db shouldn't fail
-                    # the whole server backup — log and continue with
-                    # an empty placeholder so the DB still shows up in
-                    # the left rail.
+                    # Keep healthy databases available without advertising the
+                    # failed database as an empty, restorable recovery point.
+                    failed_databases.append(db_name)
                     self._log(f"WARN database {db_name} capture failed: {db_exc}", "WARN")
-                    data_result = {"tables_count": 0, "rows_count": 0, "total_bytes": 0, "tables": []}
-                    schema_result = {"blob_path": "", "size_bytes": 0}
+                    continue
                 finally:
                     try:
                         if conn:
@@ -171,18 +171,17 @@ class PostgresBackupHandler:
 
                 # Live progress: 10% after enumerate, +80% spread across
                 # databases, remaining 10% for persist/finalize.
-                done = len(per_db_results)
                 await update_job_pct(job_id, 10 + int(80 * done / max(1, len(all_dbs))))
 
-            # Persist one batch of SnapshotItem rows covering every DB.
-            try:
-                await self._persist_snapshot_items_multi(
-                    resource=resource, tenant=tenant, snapshot=snapshot,
-                    server_name=server_name, server_type=server_type,
-                    per_db_results=per_db_results, config_result=config_result,
-                )
-            except Exception as pe:
-                self._log(f"WARN snapshot_item persist failed: {pe}", "WARN")
+            if not per_db_results:
+                raise RuntimeError("No PostgreSQL databases were captured")
+            if primary_db not in per_db_results:
+                primary_db = next(iter(per_db_results))
+            await self._persist_snapshot_items_multi(
+                resource=resource, tenant=tenant, snapshot=snapshot,
+                server_name=server_name, server_type=server_type,
+                per_db_results=per_db_results, config_result=config_result,
+            )
 
             # Finalize
             total_size = total_data_bytes + sum(r["schema"].get("size_bytes", 0) for r in per_db_results.values()) + config_result.get("size_bytes", 0)
@@ -190,7 +189,7 @@ class PostgresBackupHandler:
             # Record last backup time on RESOURCE for incremental
             resource.extra_data = {
                 **(resource.extra_data or {}),
-                "last_full_backup_at": datetime.now(timezone.utc).isoformat(),
+                **({} if failed_databases else {"last_full_backup_at": datetime.now(timezone.utc).isoformat()}),
                 "last_backup_rows": total_rows,
                 "databases_captured": list(per_db_results.keys()),
             }
@@ -224,17 +223,19 @@ class PostgresBackupHandler:
                 "tables_exported": total_tables,
                 "rows_exported": total_rows,
                 "databases_count": len(per_db_results),
+                "failed_databases": failed_databases,
                 "databases": list(per_db_results.keys()),
                 "config_blob": config_result.get("blob_path", ""),
                 "schema_prefixes": schema_prefixes,
                 "data_prefixes": data_prefixes,
+                "table_counts": {db: r["data"]["tables_count"] for db, r in per_db_results.items()},
                 "server_name": server_name,
                 "database_name": primary_db,
                 "resource_group": rg,
                 "subscription_id": sub_id,
                 "auth_method": "AzureADServicePrincipal",
                 "backup_timestamp": datetime.now(timezone.utc).isoformat(),
-                "last_full_backup_at": datetime.now(timezone.utc).isoformat(),
+                **({} if failed_databases else {"last_full_backup_at": datetime.now(timezone.utc).isoformat()}),
             }
 
             size_str = self._format_size(total_size)
@@ -245,7 +246,9 @@ class PostgresBackupHandler:
             )
 
             return {
-                "success": True,
+                "success": not failed_databases,
+                "partial": bool(failed_databases),
+                "failed_databases": failed_databases,
                 "mode": "AFI_STREAMING",
                 "server_type": server_type,
                 "tables_exported": total_tables,
