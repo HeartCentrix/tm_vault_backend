@@ -652,3 +652,10 @@ def test_a_genuinely_empty_batch_is_unaffected():
     """No snapshots at all still follows the retention-pruned arm."""
     r = _r(snap_total=0, any_job_completed=True)
     assert derive_batch_status(r) == ("Done", None)
+
+
+def test_terminal_warning_counts_survive_pruning_without_double_counting():
+    mixed = _r(any_job_completed=True, any_job_failed=True, failed_jobs=1, partial_jobs=2)
+    assert derive_batch_status(mixed) == ("Done", {"partial": 2, "failed": 1})
+    retained = _r(any_job_completed=True, partial_jobs=1, snap_total=4, snap_done=1, snap_partial=3)
+    assert derive_batch_status(retained) == ("Done", {"partial": 3, "failed": 0})

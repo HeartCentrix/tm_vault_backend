@@ -336,3 +336,21 @@ async def test_scheduler_waits_for_shards_then_exposes_a_masked_gap(store, bw, m
         if anchor == "WITH terminal_per_job AS":
             assert job.result["completed"] == 1
             assert job.result["failed"] == 1
+
+
+@pytest.mark.parametrize("keep_success", [False, True])
+async def test_retention_cannot_turn_a_partial_job_into_clean_success(store, monkeypatch, keep_success):
+    from sqlalchemy import delete, select
+
+    await _partial_batch(store)
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+    async with store.factory.begin() as db:
+        job = await db.scalar(select(models.Job).where(models.Job.status == models.JobStatus.PARTIAL))
+        await db.execute(delete(models.Snapshot).where(models.Snapshot.job_id == job.id))
+        if keep_success:
+            await _add_snapshot(db, store, job.id, models.SnapshotStatus.COMPLETED)
+    async with store.factory() as db:
+        rows = await _as._batch_backup_activity_rows(
+            db, tenant_id=str(store.tenant), start_date=None, end_date=None, limit=50, status="Partial")
+    assert len(rows) == 1
+    assert rows[0]["warnings"]["partial"] == 1

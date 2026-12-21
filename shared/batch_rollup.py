@@ -133,6 +133,9 @@ class RollupCounts:
     # horizon (48h). Defaults True (conservative: unknown age behaves
     # like a fresh batch and keeps the anti-flicker wedge).
     batch_recent: bool = True
+    # Durable fallback if retention has removed snapshot-level warning evidence.
+    partial_jobs: int = 0
+    failed_jobs: int = 0
 
 
 def derive_batch_status(
@@ -215,11 +218,21 @@ def derive_batch_status(
     # are the durable record -- trust them. A batch that genuinely
     # never wrote anything still fails below: its jobs are FAILED /
     # CANCELLED, never COMPLETED.
+    # Count snapshot warnings when available. Never add the same work's
+    # job and snapshot counts together. With no surviving warnings, use
+    # the durable terminal jobs rather than claiming clean completion.
+    partial, failed = r.snap_partial, r.snap_failed + missing_unspawned
+    if not partial and not failed:
+        partial, failed = r.partial_jobs, r.failed_jobs
+    warnings = {"partial": partial, "failed": failed} if partial or failed else {}
+    if r.skipped_no_license:
+        warnings["skipped_no_license"] = r.skipped_no_license
+
     if r.snap_total == 0:
+        if r.any_job_completed:
+            return ("Done", warnings or None)
         if r.skipped_no_license > 0 and not r.any_job_failed and not missing_unspawned:
             return ("Done", {"skipped_no_license": r.skipped_no_license})
-        if r.any_job_completed:
-            return ("Done", None)
         if r.any_cancelled:
             return ("Canceled", None)
         return ("Failed", None) if r.any_job_failed else ("Expired", None)
@@ -280,12 +293,8 @@ def derive_batch_status(
     # — we surface a warning so the operator sees the truncation even
     # if every committed snapshot itself was clean. Missing fan-out counts
     # as failed; license skips remain a separate informational count.
-    warnings: Dict[str, int] = {}
-    if r.snap_partial > 0 or r.snap_failed > 0 or r.any_cancelled or missing_unspawned > 0:
-        warnings["partial"] = r.snap_partial
-        warnings["failed"] = r.snap_failed + missing_unspawned
-    if r.skipped_no_license > 0:
-        warnings["skipped_no_license"] = r.skipped_no_license
+    if r.any_cancelled and not partial and not failed:
+        warnings.update(partial=0, failed=0)
     return ("Done", warnings or None)
 
 
@@ -651,6 +660,8 @@ def build_batch_rollup_query(
             MAX(j.completed_at)                                    AS jobs_max_completed_at,
             ARRAY_AGG(j.id ORDER BY j.created_at)                  AS job_ids,
             BOOL_OR(j.status::text = 'CANCELLED')                  AS any_cancelled,
+            COUNT(*) FILTER (WHERE j.status::text = 'PARTIAL') AS partial_jobs,
+            COUNT(*) FILTER (WHERE j.status::text = 'FAILED') AS failed_jobs,
             BOOL_OR(j.status::text = 'FAILED')                     AS any_job_failed,
             BOOL_OR(j.status::text IN ('COMPLETED','PARTIAL'))     AS any_job_completed,
             BOOL_AND(j.status::text IN ('COMPLETED','PARTIAL','FAILED','CANCELLED'))
@@ -1145,6 +1156,7 @@ def build_batch_rollup_query(
         b.any_cancelled,
         b.any_job_failed,
         b.any_job_completed,
+        b.partial_jobs, b.failed_jobs,
         b.any_tier2_jobs,
         -- Freshness horizon for the missing_t2 gate (see
         -- derive_batch_status): expectations are computed against the
@@ -1220,6 +1232,8 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         all_jobs_terminal=bool(row.all_jobs_terminal),
         any_cancelled=bool(row.any_cancelled),
         any_job_failed=bool(row.any_job_failed),
+        partial_jobs=int(getattr(row, "partial_jobs", 0) or 0),
+        failed_jobs=int(getattr(row, "failed_jobs", 0) or 0),
         any_job_completed=bool(getattr(row, "any_job_completed", False)),
         snap_total=int(row.snap_total or 0),
         snap_done=int(row.snap_done or 0),
