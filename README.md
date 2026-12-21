@@ -57,37 +57,39 @@ Every SQL server and database the application connects to:
 | `postgres-ha-rw.databases.svc.cluster.local:5432` (CNPG primary, direct — bypasses the pooler) | `tmvault_prod` | `asyncpg` (`DB_DIRECT_HOST`) | LISTEN/NOTIFY only — the pgbouncer transaction pooler does not support LISTEN/NOTIFY, so the notify path connects directly. |
 | Per-tenant **Azure SQL** databases (customer-owned; server + database resolved dynamically per backup workload from the tenant's Azure configuration) | (customer databases) | `pyodbc` (`workers/azure-workload-worker/handlers/sql_handler.py` for backup, `sql_restore_handler.py` for restore), `Encrypt=yes` + `TrustServerCertificate=no` | Backing up and restoring customer Azure SQL workloads. Not a fixed connection — one per protected Azure SQL resource. |
 
-Local development uses a single-container `postgres` (see the Configuration block below); production is the shared HA cluster above.
+The integration suite uses disposable PostgreSQL. The deployment described above uses the shared HA cluster above.
 
-## Quick Start
+## Local development
 
-### Docker Compose (Recommended)
-
-```bash
-cd tm_backend
-
-# Copy environment file
-cp .env.example .env
-
-# Start all services
-docker-compose up -d
-
-# View logs
-docker-compose logs -f api-gateway
-
-# Stop
-docker-compose down
-```
-
-### Manual Development
+Use Python 3.11 on a clean development checkout. Keep the frontend in a sibling directory named `tm_vault`. Start a shell without service credentials, tenant identifiers, database overrides or local environment files. Historical storage and databases are unnecessary for these checks.
 
 ```bash
-# Start PostgreSQL first
-# Then run each service:
-cd services/auth-service
-pip install -r requirements.txt
-PYTHONPATH=../.. uvicorn main:app --reload --port 8001
+python3.11 -m venv ../tm-test-env
+source ../tm-test-env/bin/activate
+python -m pip install -r requirements-test.lock
+python -m pip check
+python scripts/release_diagnostics.py --frontend ../tm_vault
 ```
+
+The diagnostic reads both Git revisions, the migration graph, lockfiles and paired API fixtures. It expects clean checkouts. For the local unit suite, use a randomly generated test signing key scoped to a subshell.
+
+```bash
+(
+  export ALLOW_DEV_JWT_SECRETS=true
+  export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+  python -m pytest tests/ -q --tb=short --timeout=300 \
+    -m 'not integration and not slow and not chaos and not worm'
+)
+```
+
+For integration tests, start Docker, install the redis-server executable and keep the virtual environment active. Both scripts use disposable PostgreSQL containers on loopback and remove them on exit. Redis tests launch non-persistent processes on private Unix sockets.
+
+```bash
+bash scripts/run-postgres-tests.sh
+bash scripts/run-redis-tests.sh
+```
+
+A required integration case that skips is a failed check. Use [the workflow](.github/workflows/backend.yml) for runner prerequisites. Avoid starting the full Compose stack for inspection. It includes schedulers and workers that can act on configured queues. A deployment needs its own provisioned database, migrations, keys, storage, broker and consent review.
 
 ## API Endpoints
 
@@ -141,32 +143,9 @@ All endpoints are accessible through the API Gateway at `http://localhost:8000/a
 - `GET /alerts` - List alerts
 - `POST /alerts/{id}/resolve` - Resolve alert
 
-## Configuration
+## Deployment configuration
 
-Copy `.env.example` to `.env` and configure:
-
-```env
-# Database
-DB_HOST=postgres
-DB_PORT=5432
-DB_NAME=tm_vault_db
-DB_USERNAME=tm_vault_admin
-DB_PASSWORD=<set-a-strong-password>
-
-# JWT — generate with: python -c "import secrets; print(secrets.token_hex(32))"
-JWT_SECRET=<set-a-strong-random-secret>
-
-# Microsoft OAuth
-MICROSOFT_CLIENT_ID=your-client-id
-MICROSOFT_CLIENT_SECRET=your-client-secret
-MICROSOFT_TENANT_ID=common
-
-# RabbitMQ (optional)
-RABBITMQ_ENABLED=false
-
-# Redis (optional)
-REDIS_ENABLED=false
-```
+Use [.env.example](.env.example) as a list of available settings and [shared/config.py](shared/config.py) to check defaults. Obtain unique credentials for each isolated deployment through its secret store. Set database, broker, Redis, internal service authentication and public origin settings together. Preserve the encryption keys required to read existing backups. Local tests above need no deployment environment file.
 
 ## Project Structure
 
@@ -294,16 +273,7 @@ ENCRYPTION_KEY=your-fernet-key
 
 ## Frontend Integration
 
-Frontend connects to API Gateway at `http://localhost:8000/api/v1/`
-
-Update frontend environment:
-```typescript
-// environment.ts
-export const environment = {
-  apiUrl: 'http://localhost:8000/api/v1'
-};
-```
-
+Follow the frontend README for Node 22 and the synthetic browser suite. Compose publishes gateway container port 8000 on host port 8080. Use `VITE_API_URL=http://localhost:8080/api/v1` for a separately provisioned local gateway. Set CORS and OAuth redirects for the actual browser origin. No service credentials belong in frontend configuration.
 
 ## Customer code integration (October 2026)
 
