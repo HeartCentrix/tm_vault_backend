@@ -3,12 +3,16 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'self' file: 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{{ thread_name }} — single message — TMvault</title>
 <link rel="stylesheet" href="../../../styles.css">
 </head>
 <body>
 <div class="container">
   <header class="thread-header">
+    {% if index %}<a class="back" href="../../../index.html">All messages</a>{% endif %}
     <h1>{{ thread_name }}</h1>
     <div class="meta">single message · exported {{ exported_at }}</div>
   </header>

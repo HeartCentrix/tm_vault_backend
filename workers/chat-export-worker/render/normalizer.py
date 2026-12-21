@@ -6,13 +6,17 @@ Pure function — no IO. Consumers pre-fetch attachment + hosted dicts.
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from urllib.parse import quote, unquote
 from hashlib import sha1
 from typing import Iterable, Literal, Optional
 import html as ihtml
 import re
 
 import bleach
+
+from shared.metadata_extractor import _build_event_detail
 
 
 EventKind = Literal[
@@ -101,7 +105,7 @@ class EventDetail:
 class RenderMessage:
     id: str
     external_id: str
-    created_at: datetime
+    created_at: Optional[datetime]
     last_edited_at: Optional[datetime]
     deleted_at: Optional[datetime]
     is_reply: bool
@@ -118,6 +122,7 @@ class RenderMessage:
     event: Optional[EventDetail] = None
     quoted_parent: Optional[QuotedParent] = None
     web_url: Optional[str] = None
+    subject: Optional[str] = None
 
 
 def _initials(name: str) -> str:
@@ -135,16 +140,18 @@ def _hsl_color(seed: str) -> str:
 
 
 def _strip_html(h: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", h or "")).strip()
+    return " ".join(ihtml.unescape(re.sub(r"<[^>]+>", " ", h or "")).split())
 
 
 def _parse_iso(s: Optional[str]) -> Optional[datetime]:
     if not s:
         return None
-    s = s.replace("Z", "+00:00")
     try:
-        return datetime.fromisoformat(s)
-    except ValueError:
+        dt = s if isinstance(s, datetime) else datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -158,35 +165,48 @@ def _iso_duration_to_seconds(iso: Optional[str]) -> Optional[int]:
     return h * 3600 + mn * 60 + s
 
 
-def _rewrite_inline_imgs(html: str, hosted_for_msg: list[dict]) -> str:
-    if not hosted_for_msg:
-        return html
-    def _one(match: re.Match) -> str:
-        src = match.group(1)
-        for hc in hosted_for_msg:
-            if f"/hostedContents/{hc['hc_id']}/" in src or src.endswith(f"/{hc['hc_id']}/$value"):
-                return f'src="{hc["local_path"]}"'
-        return match.group(0)
-    return re.sub(r'src="([^"]+hostedContents[^"]+)"', _one, html or "")
+class _OfflineBody(HTMLParser):
+    """Resolve images only against this message's captured hosted content."""
+
+    def __init__(self, hosted):
+        super().__init__()
+        self.paths = {str(item["hc_id"]): item["local_path"] for item in hosted}
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "img":
+            # Bleach has already sanitized tags and their attributes.
+            self.parts.append(self.get_starttag_text())
+            return
+        fields = dict(attrs)
+        src = fields.get("src") or ""
+        match = re.search(r"/hostedContents/([^?#]+?)/\$value(?:[?#]|$)", src, re.I)
+        path = self.paths.get(unquote(match[1])) if match else None
+        alt = ihtml.escape(fields.get("alt") or "Inline image")
+        if path:
+            self.parts.append(f'<img src="{quote(path)}" alt="{alt}">')
+        else:
+            self.parts.append(f'<span class="chat-source-note">{alt} unavailable</span>')
+
+    def handle_endtag(self, tag):
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        self.parts.append(ihtml.escape(data, quote=False))
 
 
-def _strip_remote_img_src(html: str) -> str:
-    """Defence in depth against SSRF-via-PDF-render: after inline images
-    have been rewritten to offline local paths, drop any <img> whose src
-    still points at a remote resource (has a URL scheme other than the
-    inline data: URI). Only schemeless/relative local paths and data:
-    URIs survive, so no remote fetch can reach the PDF renderer even if
-    the deny-by-default url_fetcher were bypassed."""
-    def _one(match: re.Match) -> str:
-        src = (match.group(1) or "").strip()
-        low = src.lower()
-        # Keep inline data: URIs and schemeless relative local paths;
-        # reject anything with a URL scheme (http:, https:, file:, ...)
-        # or a protocol-relative //host reference.
-        if low.startswith("//") or (re.match(r"[a-z][a-z0-9+.-]*:", low) and not low.startswith("data:")):
-            return '<img alt="[remote image removed]">'
-        return match.group(0)
-    return re.sub(r'<img\b[^>]*?\bsrc="([^"]*)"[^>]*>', _one, html or "")
+def _offline_body(body: str, hosted: list[dict]) -> str:
+    parser = _OfflineBody(hosted)
+    parser.feed(_sanitize(body))
+    parser.close()
+    return "".join(parser.parts)
+
+
+def unavailable_image(body: str, path: str, note: str) -> str:
+    """Replace the generated image tag when the deferred storage read fails."""
+    pattern = r'<img src="' + re.escape(quote(path)) + r'" alt="[^"]*">'
+    marker = f'<span class="chat-source-note">Inline image unavailable. {ihtml.escape(note)}</span>'
+    return re.sub(pattern, lambda _: marker, body)
 
 
 def _sanitize(html: str) -> str:
@@ -254,11 +274,13 @@ def normalize_messages(
             meta = getattr(it, "extra_data", None)
         meta = meta or {}
         raw = meta.get("raw") or {}
-        body_raw = (raw.get("body") or {}).get("content") or meta.get("body", {}).get("content_preview") or ""
-        body_is_html = (raw.get("body") or {}).get("contentType") == "html" or meta.get("body", {}).get("content_type") == "html"
+        body = raw.get("body") or {}
+        preview = meta.get("body") or {}
+        body_raw = body.get("content") or preview.get("content_preview") or ""
+        body_is_html = (body.get("contentType") or preview.get("content_type") or "").lower() == "html"
         hosted = hosted_by_msg.get(meta.get("message_id") or g(it, "external_id"), [])
         if body_is_html:
-            body_safe = _sanitize(_strip_remote_img_src(_rewrite_inline_imgs(body_raw, hosted)))
+            body_safe = _offline_body(body_raw, hosted)
         else:
             body_safe = _plaintext_to_html(body_raw)
 
@@ -269,7 +291,8 @@ def normalize_messages(
         sender_name = sender.get("display_name")
         sender_email = sender.get("email") or sender.get("user_id")
         if not sender_name:
-            raw_from = (raw.get("from") or {}).get("user") or {}
+            identity = raw.get("from") or {}
+            raw_from = identity.get("user") or identity.get("application") or identity.get("device") or {}
             sender_name = raw_from.get("displayName")
             sender_email = sender_email or raw_from.get("userPrincipalName") or raw_from.get("id")
         sender_name = sender_name or "Unknown"
@@ -283,29 +306,31 @@ def normalize_messages(
 
         mentions = [
             Mention(
-                text=m.get("mention_text") or "",
-                user_display_name=(m.get("mentioned") or {}).get("user", {}).get("displayName"),
-                user_email=(m.get("mentioned") or {}).get("user", {}).get("userPrincipalName"),
+                text=m.get("mentionText") or m.get("mention_text") or "",
+                user_display_name=((m.get("mentioned") or {}).get("user") or {}).get("displayName"),
+                user_email=((m.get("mentioned") or {}).get("user") or {}).get("userPrincipalName"),
             )
-            for m in (raw.get("mentions") or meta.get("mentions") or [])
+            for m in (raw.get("mentions") or meta.get("mentions") or []) if m
         ]
         reactions = [
             Reaction(
-                emoji=_reaction_glyph(r.get("reactionType")),
-                display_name=(r.get("user") or {}).get("user", {}).get("displayName"),
-                at=r.get("createdDateTime"),
+                emoji=_reaction_glyph(r.get("reactionType") or r.get("reaction_type")),
+                display_name=(((r.get("user") or {}).get("user") or {}).get("displayName")
+                              or (r.get("user") or {}).get("display_name")),
+                at=r.get("createdDateTime") or r.get("created_at"),
             )
-            for r in (raw.get("reactions") or meta.get("reactions") or [])
+            for r in (raw.get("reactions") or meta.get("reactions") or []) if r
         ]
 
         ext_id = meta.get("message_id") or g(it, "external_id")
-        reply_to_id = meta.get("reply_to_id") or raw.get("replyToId")
+        reply_to_id = (meta.get("reply_to_id") or raw.get("replyToId")
+                       or (meta.get("thread_info") or {}).get("reply_to_id"))
 
         rm = RenderMessage(
             id=str(g(it, "id")),
             external_id=ext_id,
-            created_at=_parse_iso(meta.get("created_at") or raw.get("createdDateTime")) or datetime.min,
-            last_edited_at=_parse_iso(raw.get("lastEditedDateTime") or meta.get("last_modified_at")),
+            created_at=_parse_iso(meta.get("created_at")) or _parse_iso(raw.get("createdDateTime")),
+            last_edited_at=_parse_iso(raw.get("lastEditedDateTime") or meta.get("last_edited_at")),
             deleted_at=_parse_iso(raw.get("deletedDateTime") or meta.get("deleted_at")),
             is_reply=bool(reply_to_id),
             reply_to_id=reply_to_id,
@@ -318,8 +343,9 @@ def normalize_messages(
             mentions=mentions,
             reactions=reactions,
             attachments=attachments,
-            event=_event_from_meta(meta.get("event_detail")),
+            event=_event_from_meta(meta.get("event_detail") or _build_event_detail(raw)),
             web_url=raw.get("webUrl") or meta.get("web_url"),
+            subject=raw.get("subject") or meta.get("subject"),
         )
         by_ext_id[ext_id] = rm
         result.append(rm)
@@ -334,10 +360,10 @@ def normalize_messages(
                 snippet="[referenced message not in backup]",
             )
         else:
-            snippet = _strip_html(parent.body_html)
+            snippet = "This message was deleted" if parent.deleted_at else _strip_html(parent.body_html)
             if len(snippet) > 200:
                 snippet = snippet[:200].rstrip() + "…"
             rm.quoted_parent = QuotedParent(sender_name=parent.sender_name, snippet=snippet)
 
-    result.sort(key=lambda r: r.created_at)
+    result.sort(key=lambda r: (r.created_at is None, r.created_at))
     return result

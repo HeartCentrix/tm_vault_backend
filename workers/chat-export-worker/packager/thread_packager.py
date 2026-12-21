@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import AsyncIterator, Protocol
 import io, re, zipfile
 
-from workers.chat_export_worker.render.normalizer import RenderMessage, AttachmentRef
-from workers.chat_export_worker.render.html_renderer import render_thread_html, render_message_html
+from workers.chat_export_worker.render.normalizer import RenderMessage, AttachmentRef, unavailable_image
+from workers.chat_export_worker.render.html_renderer import render_thread_html, render_message_html, render_index_html
 from workers.chat_export_worker.render.json_renderer import render_thread_json, render_message_json
 from workers.chat_export_worker.render.activity_log import (
     build_activity_text, build_activity_json, build_manifest,
@@ -21,7 +21,12 @@ _STYLES = Path(__file__).resolve().parents[1] / "templates" / "styles.css"
 def _safe_name(name: str, fallback: str = "item") -> str:
     s = re.sub(r'[\\/:*?"<>|]+', "_", (name or fallback).strip())
     s = re.sub(r"\s+", " ", s)
-    return (s[:120] or fallback)
+    # Leave room for collision suffixes and unavailable-file notices on extraction.
+    s = re.sub(r"[\x00-\x1f]", "_", s)
+    s = s[:120].encode("utf-8")[:180].decode("utf-8", "ignore").rstrip(". ")
+    if re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", s, re.I):
+        s = "_" + s
+    return s or fallback
 
 
 def _hosted_archive_key(message_id: str, hosted: dict, *, thread_path: str) -> str:
@@ -48,14 +53,14 @@ def _unique_in_dir(name: str, used: set[str]) -> str:
     """
     candidate = name
     n = 2
-    while candidate.lower() in used:
+    while candidate.casefold() in used:
         stem, dot, ext = name.rpartition(".")
         if dot and stem:
             candidate = f"{stem} ({n}).{ext}"
         else:
             candidate = f"{name} ({n})"
         n += 1
-    used.add(candidate.lower())
+    used.add(candidate.casefold())
     return candidate
 
 
@@ -140,14 +145,19 @@ class ThreadPackager:
 
         inline_count = 0; attachment_count = 0; unavailable_count = 0
         used_att_names: dict[str, set] = {}  # att_dir -> lowercased names taken
+        used_pages = set()
+        pages = []
         for m in messages:
+            base = _unique_in_dir(_safe_name(m.external_id), used_pages)
+            folder = f"per-message/{tsafe}/{base}"
+            pages.append((m, folder, base))
             att_dir = (f"{tsafe}-attachments" if self.layout == "single_thread"
-                       else f"per-message/{tsafe}/{_safe_name(m.external_id)}/attachments")
+                       else f"{folder}/attachments")
             new_atts = []
             for att in attachment_map.get(m.external_id, []):
                 clean_name = _unique_in_dir(
                     _safe_name(att["name"]),
-                    used_att_names.setdefault(att_dir, set()),
+                    used_att_names.setdefault(att_dir, {"inline"}),
                 )
                 target = f"{att_dir}/{clean_name}"
                 written, missing = await _add_stream(target, att if att.get("catalogue") else att["blob_path"])
@@ -178,6 +188,11 @@ class ThreadPackager:
                 if missing:
                     _add(f"{att_dir}/inline/{archive_key}.MISSING.txt",
                          b"Inline image could not be retrieved from storage at export time.\n")
+                if missing or hc.get("unavailable"):
+                    path = (f"./{target}" if self.layout == "single_thread"
+                            else f"./attachments/inline/{archive_key}{ext}")
+                    note = hc.get("unavailable") or "The file could not be read during export."
+                    m.body_html = unavailable_image(m.body_html, path, note)
                 inline_count += 1
                 unavailable_count += missing or bool(hc.get("unavailable"))
 
@@ -199,11 +214,12 @@ class ThreadPackager:
                 from workers.chat_export_worker.render.pdf_renderer import render_thread_pdf
                 _add(f"{tsafe}.pdf", render_thread_pdf(messages, self.thread_name))
         else:
-            for m in messages:
-                folder = f"per-message/{tsafe}/{_safe_name(m.external_id)}"
-                base = _safe_name(m.external_id)
+            if self.format == "HTML":
+                links = [(m, f"{folder}/{base}.html") for m, folder, base in pages]
+                _add("index.html", render_index_html(links, self.thread_name).encode())
+            for m, folder, base in pages:
                 if self.format == "HTML":
-                    _add(f"{folder}/{base}.html", render_message_html(m, self.thread_name).encode())
+                    _add(f"{folder}/{base}.html", render_message_html(m, self.thread_name, index=True).encode())
                 elif self.format == "JSON":
                     _add(f"{folder}/{base}.json",
                          render_message_json(m, thread_path=self.thread_path).encode())
