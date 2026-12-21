@@ -105,8 +105,8 @@ frozenlist==1.8.0
     #   aiosignal
 greenlet==3.5.6
     # via
-    #   -r requirements-test.txt
     #   -r requirements.base.txt
+    #   -r requirements-test.txt
     #   sqlalchemy
 h11==0.16.0
     # via
@@ -291,3 +291,5 @@ yarl==1.25.1
     #   aio-pika
     #   aiohttp
     #   aiormq
+zipstream-ng==1.9.3
+    # via -r requirements-test.txt
