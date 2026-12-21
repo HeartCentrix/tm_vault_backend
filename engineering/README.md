@@ -2,6 +2,7 @@
 
 | Question | Evidence |
 | --- | --- |
+| Which workloads have recovery coverage? | [Capability matrix](dev-capabilities.md) |
 | Why can chat backups stop after the last Graph request? | [Teams publication, retries, and six-user checks](teams-stall-recovery.md) |
 | Which folder or SQL statement is holding up an archive? | [Archive worker diagnostics](archive-diagnostics.md) |
 | How are repeated archive count gaps checked and reported? | [Folder recovery and Activity evidence](archive-folder-reconciliation.md) |
