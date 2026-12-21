@@ -362,3 +362,43 @@ async def test_recovery_lists_and_streams_the_same_attachments_before_and_after(
     assert after["Plan.docx", "m2"][0] is False
     assert after["m1::logo"] == (LOGO, "logo@x", True)
     assert after["m2::captured"] == (CAPTURED, None, False)
+
+
+@pytest.mark.parametrize("damage", ["same_length", "truncated", "wrong_size"])
+async def test_deduplicated_attachment_integrity_at_restore(vault, monkeypatch, damage):
+    """Both references must reject bad bytes, without breaking unrelated inline images."""
+    from shared.azure_storage import azure_storage_manager
+
+    restore = _load("mail_integrity_fetch", "workers/restore-worker/mail_fetch.py")
+    monkeypatch.setattr(azure_storage_manager, "get_shard_for_item", lambda item: vault.store)
+    prior, _ = await vault.snapshot(models.SnapshotStatus.COMPLETED)
+    await vault.mailbox(prior)
+    target, job = await vault.snapshot()
+    assert await vault.externalize(target, job) == len(INLINE)
+    rows = await vault.items(prior)
+
+    async with vault.factory() as db:
+        reports = [await db.get(models.SnapshotItem, rows[key]["id"])
+                   for key in ("m1::report", "m2::report")]
+        logo = await db.get(models.SnapshotItem, rows["m1::logo"]["id"])
+        assert reports[0].blob_path == reports[1].blob_path
+        for report in reports:
+            body = await restore.read_attachment_bytes(report, (vault.container,))
+            assert body == REPORT
+            assert report.name == "report.pdf" and report.content_size == len(body)
+            assert report.content_checksum == hashlib.sha256(REPORT).hexdigest()
+
+        location = vault.container, reports[0].blob_path
+        if damage == "wrong_size":
+            for report in reports:
+                report.content_size += 1
+        elif damage == "same_length":
+            vault.store.blobs[location] = bytes([REPORT[0] ^ 1]) + REPORT[1:]
+        else:
+            vault.store.blobs[location] = REPORT[:-1]
+        for report in reports:
+            with pytest.raises(restore.AttachmentUnavailable, match="receipt mismatch"):
+                await restore.read_attachment_bytes(report, (vault.container,))
+
+        ref = await restore._file_attachment_ref(logo, logo.extra_data, (vault.container,), 10 ** 7)
+        assert (ref.content_id, ref.inline, ref.data_bytes) == ("logo@x", True, LOGO)
