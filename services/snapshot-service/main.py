@@ -2129,7 +2129,7 @@ async def _load_mail_raw_or_502(db: AsyncSession, snapshot_id: str, item: Snapsh
 # ==================== Content-Type-Specific Endpoints ====================
 
 
-async def _load_blob_context(db: AsyncSession, snapshot_id: str):
+async def _load_blob_context(db: AsyncSession, snapshot_id: str, *, drive_item=None):
     """Load the snapshot + resource + prepared shard/workload hints needed to read blobs
     for every item in this snapshot. Returns (shard, tenant_id, candidates) or (None, None, ()).
 
@@ -2146,9 +2146,20 @@ async def _load_blob_context(db: AsyncSession, snapshot_id: str):
     # Azure shard at all. Never gate on `azure_storage_manager.shards`: S3/SeaweedFS-only
     # deployments (TM) have none, and every blob read answered "source: none".
     try:
-        shard = azure_storage_manager.get_shard_for_resource(
-            str(resource.id), str(resource.tenant_id)
-        )
+        if drive_item is not None:
+            # The active backend can change after capture. A retained file
+            # can also belong to a different shard than its current resource.
+            from types import SimpleNamespace
+            if drive_item.tenant_id and drive_item.tenant_id != resource.tenant_id:
+                raise ValueError("file and snapshot tenants differ")
+            origin = (drive_item.extra_data or {}).get("source_resource_id") or resource.id
+            shard = azure_storage_manager.get_shard_for_item(SimpleNamespace(
+                resource_id=origin, tenant_id=resource.tenant_id, backend_id=drive_item.backend_id,
+            ))
+        else:
+            shard = azure_storage_manager.get_shard_for_resource(
+                str(resource.id), str(resource.tenant_id)
+            )
     except Exception as exc:
         logger.warning("no storage shard for resource %s: %s", resource.id, exc)
         return None, str(resource.tenant_id), ()
@@ -4748,8 +4759,8 @@ async def list_snapshot_contacts(
 
 
 # Rows whose blob is the item's binary content (the row's raw, if any, is only metadata about it).
-_BINARY_ITEM_TYPES = frozenset({"FILE", "ONEDRIVE_FILE", "SHAREPOINT_FILE", "FILE_VERSION",
-                                "ONENOTE_RESOURCE", "CHAT_HOSTED_CONTENT"})
+_DRIVE_FILE_TYPES = frozenset((*ONEDRIVE_ITEM_TYPES, "SHAREPOINT_FILE"))
+_BINARY_ITEM_TYPES = _DRIVE_FILE_TYPES | {"ONENOTE_RESOURCE", "CHAT_HOSTED_CONTENT"}
 
 
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/items/{item_id}/content")
@@ -4769,7 +4780,8 @@ async def get_item_content(
         Content-Disposition: attachment header carrying the original
         filename so the browser saves it with the right name/extension.
       - Inline items (extra_data.raw) return JSON as before.
-      - Missing items return an empty shape so the caller doesn't 404."""
+      - Missing rows return 404. Drive downloads require captured bytes
+        matching the backup receipt, including for zero-length files."""
     from fastapi.responses import Response
 
     item = await db.get(SnapshotItem, UUID(item_id))
@@ -4796,6 +4808,7 @@ async def get_item_content(
     # covers EMAIL_ATTACHMENT / CHAT_ATTACHMENT / CHAT_HOSTED_CONTENT
     # rows ≤256 KB. Check this before the blob path because inline rows
     # have blob_path=None by construction.
+    drive_file = item.item_type in _DRIVE_FILE_TYPES
     _ed_for_inline = item.extra_data or {}
     _inline_b64 = _ed_for_inline.get("inline_b64")
     data: Optional[bytes] = None
@@ -4803,9 +4816,11 @@ async def get_item_content(
     if _inline_b64 is not None:
         import base64 as _b64
         try:
-            data = _b64.b64decode(_inline_b64)
+            data = _b64.b64decode(_inline_b64, validate=drive_file)
             source = "inline"
         except Exception as e:
+            if drive_file:
+                raise HTTPException(status_code=502, detail="Invalid stored file encoding") from e
             raise HTTPException(status_code=500, detail=f"Inline decode failed: {e}")
 
     if data is None and raw_in_blob(item):
@@ -4822,7 +4837,10 @@ async def get_item_content(
     _archive_download = download and item.item_type == "ARCHIVE_ITEM"
     if data is None and item.blob_path and (azure_storage_manager.shards or _binary or not _row_raw
                                             or _archive_download):
-        shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
+        if drive_file:
+            shard, tenant_id, candidates = await _load_blob_context(db, read_sid, drive_item=item)
+        else:
+            shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
         try:
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
             source = "blob"
@@ -4831,6 +4849,14 @@ async def get_item_content(
         if data is None and _binary and _row_raw:
             # Never hand back the metadata JSON as the file's bytes.
             raise HTTPException(status_code=502, detail="Stored file content is unavailable")
+    if drive_file and download:
+        from shared.drive_integrity import verify_drive_bytes
+        if data is None:
+            raise HTTPException(status_code=502, detail="Stored file content is unavailable")
+        try:
+            verify_drive_bytes(item, data, item.content_size)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Stored file failed integrity checks") from exc
     if data is not None:
             import json as _json
             meta = item.extra_data or {}
@@ -4884,8 +4910,10 @@ async def get_item_content(
                 # backup time from Graph's `name` field, which already
                 # includes the extension).
                 import urllib.parse as _urlp
-                fname = (item.name or f"item-{item.id}").strip()
-                safe = _urlp.quote(fname)
+                fname = _re.sub(r"[\\/\x00-\x1f\x7f]+", "_", (item.name or "").strip())
+                if fname in {"", ".", ".."}:
+                    fname = f"item-{item.id}"
+                safe = _urlp.quote(fname, safe="")
                 # HTTP headers are latin-1 only. Graph-sourced filenames often
                 # carry chars like U+202F (narrow no-break space) that break
                 # Response() header encoding. Strip to ASCII for the plain
