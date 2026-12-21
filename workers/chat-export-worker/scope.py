@@ -34,6 +34,47 @@ class ResolvedScope:
     catalogue_snapshot_ids: tuple = ()
 
 
+async def _verify_attachment_links(sess, inventory_id, parents, children):
+    """Verify each selected snapshot before de-duplicating identical inventories."""
+    from shared.models import ChatInventoryItem, ChatItemVersion
+
+    selected = {(row.snapshot_id, row.external_id): row.chat_version_id for row in parents}
+    actual = {(row.snapshot_id, row.parent_external_id, row.external_id): row.chat_version_id
+              for row in children}
+    manifests = {}
+    # Read just the expected child keys from each selected inventory member.
+    keys = list({key for _, key in selected})
+    for start in range(0, len(keys), 500):
+        rows = await sess.execute(select(
+            ChatInventoryItem.logical_key, ChatItemVersion.id, ChatItemVersion.chat_id,
+            ChatItemVersion.graph_id, ChatItemVersion.payload["chat_catalogue_expected_children"],
+        ).join(ChatItemVersion, ChatItemVersion.id == ChatInventoryItem.version_id).where(
+            ChatInventoryItem.inventory_id == inventory_id,
+            ChatInventoryItem.logical_key.in_(keys[start:start + 500])))
+        for key, version, chat, parent, manifest in rows:
+            if not isinstance(manifest, dict) or not manifest.get("complete"):
+                raise ChatCatalogueIntegrityError("missing attachment inventory manifest")
+            manifests[key] = version, {qualified_chat_item_key(chat, item["item_type"], item["graph_id"], parent)
+                                       for item in manifest["items"]}
+
+    expected = set()
+    for (sid, key), version in selected.items():
+        if key not in manifests or manifests[key][0] != version:
+            raise ChatCatalogueIntegrityError("message version differs from selected inventory")
+        expected.update((sid, key, child) for child in manifests[key][1])
+    if expected != set(actual) or len(actual) != len(children):
+        raise ChatCatalogueIntegrityError("attachment links differ from selected inventory")
+    keys = list({key for _, _, key in expected})
+    versions = {}
+    for start in range(0, len(keys), 500):
+        rows = await sess.execute(select(ChatInventoryItem.logical_key, ChatInventoryItem.version_id).where(
+            ChatInventoryItem.inventory_id == inventory_id,
+            ChatInventoryItem.logical_key.in_(keys[start:start + 500])))
+        versions.update(rows.all())
+    if any(versions.get(key) != version for (_, _, key), version in actual.items()):
+        raise ChatCatalogueIntegrityError("attachment version differs from selected inventory")
+
+
 async def _catalogue_scope(sess, msgs, *, layout, effective, catalogue_ids):
     if any(m.snapshot_id not in catalogue_ids for m in msgs):
         raise ValueError("AMBIGUOUS_CAPTURE_VERSIONS")
@@ -69,9 +110,13 @@ async def _catalogue_scope(sess, msgs, *, layout, effective, catalogue_ids):
             SI.item_type.in_(["CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"]),
             tuple_(SI.snapshot_id, SI.parent_external_id).in_(pairs[start:start + 500]))
             .execution_options(populate_existing=True))).all())
-        children.extend(await materialize_chat_items(sess, batch))
+        children.extend(batch)
+    await _verify_attachment_links(sess, inventory_rows[0].inventory_id, msgs, children)
+    hydrated_children = []
+    for start in range(0, len(children), 500):
+        hydrated_children.extend(await materialize_chat_items(sess, children[start:start + 500]))
     att_map, hosted_map, seen = {}, {}, set()
-    for item in children:
+    for item in hydrated_children:
         if item.chat_version_id in seen:
             continue
         seen.add(item.chat_version_id)
