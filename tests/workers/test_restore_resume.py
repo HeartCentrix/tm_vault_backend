@@ -1070,3 +1070,40 @@ async def test_interrupted_drive_pass_stops_and_joins_uploads_before_retry(monke
     assert finished.is_set()
     assert not (asyncio.all_tasks() - tasks_before)
     assert attempts == [0]
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_redelivery_never_renames_a_duplicate_when_target_listing_fails(monkeypatch, recovers):
+    import httpx
+    import onedrive_restore as drive
+
+    restore_passes.bind_job(JOB, None, resumed=True)
+    monkeypatch.setenv("RESTORE_THROTTLE_WAIT_S", "0")
+    monkeypatch.setenv("RESTORE_THROTTLE_PASSES", "2")
+    calls = []
+
+    class Graph:
+        async def list_drive_folder_files(self, drive_id, folder):
+            calls.append(folder)
+            if not recovers or len(calls) == 1:
+                raise httpx.ReadTimeout("temporary listing failure")
+            return {**_at(5, name="one.txt"), **_at(5, name="two.txt")}
+
+    engine = drive.OneDriveRestoreEngine(Graph(), SimpleNamespace(id="r"), "drive", "t",
+                                         drive.Mode.SEPARATE_FOLDER, separate_folder_root="Restore")
+    reads = []
+
+    async def read(item):
+        reads.append(item.id)
+        return b"12345"
+
+    monkeypatch.setattr(engine, "_read_blob_bytes", read)
+    items = [SimpleNamespace(id=name, external_id=name, name=name, folder_path="/Documents",
+                             content_size=5, extra_data={"quickxor": "Q"}) for name in ("one.txt", "two.txt")]
+    result = asyncio.run(engine.run(items))
+    assert not reads
+    assert calls == ["Restore/Documents"] * 2
+    assert result["failed"] == (0 if recovers else 2)
+    assert result["created"] == (2 if recovers else 0)
+    if not recovers:
+        assert all("verify" in item["reason"] for item in result["items"])

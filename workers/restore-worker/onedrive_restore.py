@@ -21,7 +21,7 @@ from shared.azure_storage import azure_storage_manager, with_item_resource
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed, retry_throttled
 
 
 SMALL_FILE_MAX_BYTES = 4 * 1024 * 1024  # Graph simple-upload cap
@@ -307,14 +307,14 @@ class OneDriveRestoreEngine:
         One listing per target folder, shared by the concurrent uploads into it."""
         folder, _, leaf = drive_path.rpartition("/")
         if folder not in self._target_files:
-            self._target_files[folder] = asyncio.ensure_future(
-                self.graph.list_drive_folder_files(self.target_user_id, folder))
+            self._target_files[folder] = asyncio.create_task(retry_throttled(
+                lambda: self.graph.list_drive_folder_files(self.target_user_id, folder)))
         try:
             at = (await self._target_files[folder]).get(leaf.lower())
         except Exception as exc:
-            print(f"[{self.worker_id}] [ONEDRIVE-RESTORE] resumed job: listing {folder!r} failed "
-                  f"({type(exc).__name__}: {exc}); its files are uploaded again", flush=True)
-            return False
+            # An unavailable listing is not evidence of absence. A new
+            # upload using conflictBehavior=rename could create duplicates.
+            raise RuntimeError("Could not verify previously restored files") from exc
         if not at or int(at.get("size") or 0) != size:
             return False
         want = (getattr(item, "extra_data", None) or {}).get("quickxor")
