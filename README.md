@@ -336,3 +336,16 @@ Run the backend tests with `./scripts/run-tests.sh`. For the cross-repository
 frontend coverage assertion, set `TM_VAULT_FRONTEND_PATH` to the frontend checkout.
 Production Graph/SSO/backup validation and diagnosis of the live copy-slot holder
 remain deployment checks; offline tests cannot establish those outcomes.
+
+### Offline release diagnostics
+
+From the backend checkout, run `python3 scripts/release_diagnostics.py` with the
+frontend at `../tm_vault`, or pass `--frontend /path/to/checkout`. Keep the JSON
+with the test results for the same two commits. A nonzero exit lists dirty or
+missing checkouts, broken migration ancestry, missing lockfiles, frontend
+dependency drift or a recovery contract mismatch. Run from clean checkouts to
+make the recorded commits reproducible.
+
+The command reads local source metadata only. It does not contact a database,
+run workers, check remote branch freshness or establish that a deployment,
+upgrade or restore passed. Record those results separately.
