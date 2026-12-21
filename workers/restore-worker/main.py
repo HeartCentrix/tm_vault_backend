@@ -2601,6 +2601,10 @@ class RestoreWorker:
                     + entra_summary.get("updated", 0)
                     + entra_summary.get("unchanged", 0)
                 )
+                if review := entra_summary.get("needs_review"):
+                    workload_actions.append(
+                        f"Check the destination directory for {review} unconfirmed Entra creation(s) before retrying."
+                    )
                 entra_skipped = entra_summary.get("skipped", 0)
                 membership_gaps = entra_summary.get("members_skipped", 0) + entra_summary.get("members_failed", 0)
                 total_entra_skipped += entra_skipped

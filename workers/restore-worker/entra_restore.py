@@ -91,31 +91,25 @@ def classify_outcome(
 # ---- Engine ----
 
 # A resumed job waits this long for a create that was in flight at the restart to show in the
-# directory (Entra queries lag creation by seconds), then creates it.
+# directory. An inconclusive lookup requires manual reconciliation.
 _INFLIGHT_WAIT_S = 60
 _INFLIGHT_POLL_S = 10
 
 # item_type -> (collection, name field, Graph-side $filter + $select or None to filter locally)
 _LOOKUP = {
     "ENTRA_DIR_USER": ("/users", "userPrincipalName", "id,userPrincipalName,createdDateTime"),
-    "ENTRA_DIR_GROUP": ("/groups", "displayName", "id,displayName,createdDateTime"),
-    "ENTRA_DIR_APPLICATION": ("/applications", "displayName", "id,displayName,createdDateTime"),
-    # ponytail: no createdDateTime on admin units / role definitions, so a same-named one that
-    # predates the job can be taken (role names are tenant-unique: the create would fail anyway).
-    "ENTRA_DIR_ADMIN_UNIT": ("/directory/administrativeUnits", "displayName", "id,displayName"),
-    "ENTRA_DIR_ROLE": ("/roleManagement/directory/roleDefinitions", "displayName", "id,displayName"),
-    "ENTRA_DIR_SECURITY": ("/identity/conditionalAccess/policies", "displayName", None),
-    "ENTRA_DIR_INTUNE": ("/deviceManagement/deviceCompliancePolicies", "displayName", None),
+    "ENTRA_DIR_GROUP": ("/groups", "displayName", "id,displayName,mailNickname,createdDateTime"),
+    # A display name alone cannot identify an interrupted create for other sections.
 }
 
 
 def _created_since(row: Dict[str, Any], floor: datetime) -> bool:
     at = row.get("createdDateTime")
     if not at:
-        return "createdDateTime" not in row   # a type without the field: name match only
+        return False
     try:
         return datetime.fromisoformat(str(at).replace("Z", "+00:00")) >= floor
-    except ValueError:
+    except (TypeError, ValueError):
         return False
 
 
@@ -146,6 +140,8 @@ class EntraRestoreEngine:
         self._done: Dict[str, str] = {}
         self._pending: set = set()
         self._claimed: set = set()
+        self._member_targets: Dict[str, Optional[str]] = {}
+        self._review: set = set()
 
     @staticmethod
     def build_plan(items: List[Any], sections: Optional[List[str]]) -> EntraPlan:
@@ -345,11 +341,7 @@ class EntraRestoreEngine:
     async def _mark(self, item_id: str, state: str, target: Optional[str] = None) -> None:
         if self.receipts is None:
             return
-        try:
-            await self.receipts.mark(item_id, state, target)
-        except Exception as exc:   # bookkeeping only: never fails the restore
-            print(f"[{self.worker_id}] entra restore receipt for {item_id} not written "
-                  f"({type(exc).__name__}: {exc})", flush=True)
+        await self.receipts.mark(item_id, state, target)
 
     async def _create_once(self, item_type: str, snap_item: Any, raw: Dict[str, Any]) -> Optional[str]:
         """Create the object unless this job already did: a restarted run reuses its first run's
@@ -357,20 +349,28 @@ class EntraRestoreEngine:
         key = str(snap_item.id)
         if key in self._done:
             return self._done[key]
-        if key in self._pending and self.since is not None:
-            found = await self._landed_late(item_type, raw)
+        if key in self._pending:
+            self._review.add(key)
+            found = await self._landed_late(item_type, raw) if self.since is not None else None
             if found:
                 await self._mark(key, "done", found)
+                self._review.discard(key)
                 return found
+            raise ValueError("Interrupted directory creation requires destination review")
         await self._mark(key, "pending")
+        self._review.add(key)
         try:
             new_id = await self._create_dispatch(item_type, raw)
         except Exception as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
             if status is not None and status < 500 and status != 429:
+                self._review.discard(key)
                 await self._mark(key, "failed")   # refused: nothing to find on a resume
             raise
-        await self._mark(key, "done" if new_id else "failed", new_id)
+        # A response without an ID cannot prove that the POST had no effect.
+        if new_id:
+            await self._mark(key, "done", new_id)
+            self._review.discard(key)
         return new_id
 
     async def _landed_late(self, item_type: str, raw: Dict[str, Any]) -> Optional[str]:
@@ -385,18 +385,19 @@ class EntraRestoreEngine:
         floor = self.since - timedelta(seconds=60)   # whole-second clocks
         deadline = time.monotonic() + _INFLIGHT_WAIT_S
         while True:
-            try:
-                rows = (await self.graph._get(f"{self.graph.GRAPH_URL}{path}", params=params)).get("value") or []
-            except Exception:
-                rows = []
-            hit = next((r.get("id") for r in rows if r.get(field) == value and r.get("id")
-                        and r["id"] not in self._claimed and _created_since(r, floor)), None)
-            if hit or time.monotonic() >= deadline:
-                if hit:
-                    self._claimed.add(hit)
-                print(f"[{self.worker_id}] resumed entra restore: in-flight {item_type} "
-                      f"{'found as ' + hit if hit else 'not found, creating it'}", flush=True)
+            rows = (await self.graph._get(f"{self.graph.GRAPH_URL}{path}", params=params))["value"]
+            matches = {r["id"] for r in rows if r.get(field) == value and r.get("id")
+                       and _created_since(r, floor) and (
+                           item_type != "ENTRA_DIR_GROUP" or
+                           (raw.get("mailNickname") and raw["mailNickname"] == r.get("mailNickname")))}
+            if matches:
+                if len(matches) != 1 or matches & self._claimed:
+                    return None
+                hit = matches.pop()
+                self._claimed.add(hit)
                 return hit
+            if time.monotonic() >= deadline:
+                return None
             await asyncio.sleep(_INFLIGHT_POLL_S)
 
     async def _patch_dispatch(self, item_type: str, object_id: str, raw: Dict[str, Any]) -> None:
@@ -446,14 +447,14 @@ class EntraRestoreEngine:
         summary = {"unchanged": 0, "updated": 0, "created": 0, "failed": 0, "skipped": plan.export_only}
         all_outcomes: List[EntraOutcome] = []
 
+        self._member_targets.clear()
+        self._review.clear()
         if self.receipts is not None:
-            try:
-                rows = await self.receipts.load()
-            except Exception as exc:
-                print(f"[{self.worker_id}] entra restore receipts unreadable ({type(exc).__name__}: {exc})", flush=True)
-                rows = {}
+            # Without the job journal, an apparently missing object could
+            # already have been recreated under a different directory ID.
+            rows = await self.receipts.load()
             self._done = {k: v[1] for k, v in rows.items() if v[0] == "done" and v[1]}
-            self._pending = {k for k, v in rows.items() if v[0] == "pending"}
+            self._pending = {k for k, v in rows.items() if v[0] == "pending" or (v[0] == "done" and not v[1])}
             self._claimed = set(self._done.values())
 
         global_sem = asyncio.Semaphore(settings.ENTRA_RESTORE_GLOBAL_POOL)
@@ -508,6 +509,8 @@ class EntraRestoreEngine:
             for o in outcomes:
                 summary[o.outcome] = summary.get(o.outcome, 0) + 1
                 all_outcomes.append(o)
+                if item_type in ("ENTRA_DIR_USER", "ENTRA_DIR_GROUP"):
+                    self._remember_member_target(o)
 
             if item_type == "ENTRA_DIR_GROUP" and self.include_group_membership:
                 rb = await self._reconcile_group_memberships(outcomes, section_items)
@@ -519,10 +522,29 @@ class EntraRestoreEngine:
                 counter = f"members_{key}"
                 summary[counter] = summary.get(counter, 0) + count
 
+        summary["needs_review"] = len(self._review)
         summary["items"] = [o.__dict__ for o in all_outcomes]
         return summary
 
     # ---- phase 6: membership rebind ----
+
+    def _remember_member_target(self, outcome: EntraOutcome) -> None:
+        """Membership rows reference original IDs, including nested groups."""
+        try:
+            source = str(UUID(str(outcome.external_id)))
+        except ValueError:
+            return  # _membership_ids rejects non-UUID references
+        target = None
+        if outcome.outcome in ("updated", "unchanged"):
+            target = source
+        elif outcome.outcome == "created":
+            try:
+                target = str(UUID(str(outcome.graph_id)))
+            except ValueError:
+                pass
+        if self._member_targets.get(source, target) != target:
+            target = None  # conflicting targets from multiple recovery points
+        self._member_targets[source] = target
 
     async def _reconcile_group_memberships(
         self, group_outcomes: List[EntraOutcome], snap_items: List[Any],
@@ -570,6 +592,14 @@ class EntraRestoreEngine:
                                 and "_members_complete" not in raw)
                 totals["not_captured" if not_captured else "skipped"] += 1
                 continue
+            resolved = set()
+            for original in desired:
+                target = self._member_targets.get(original, original)
+                if target is None:
+                    totals["skipped"] += 1
+                else:
+                    resolved.add(target)
+            desired = resolved
             try:
                 object_id = str(UUID(outcome.graph_id or outcome.external_id))
                 url = f"{self.graph.GRAPH_URL}{collection}/{object_id}/members"
