@@ -44,18 +44,16 @@ def test_contact_writer_attaches_the_backed_up_photo(monkeypatch):
     assert "_photo" not in with_photo.extra_data["raw"]  # stored row untouched
 
 
-def test_pst_contact_carries_photo_attachment(tmp_path):
+def test_pst_contact_carries_photo_attachment(tmp_path, pst_convert):
     pytest.importorskip("pypff")
-    from tests.workers.test_pstwriter_scale import _convert, _prop, _read, _walk, pst_convert  # noqa: F401
-    import os
-    cli = os.environ.get("PSTWRITER_CLI") or pytest.skip("set PSTWRITER_CLI to a built pst_convert")
+    from tests.workers.test_pstwriter_scale import _convert, _prop, _read, _walk
     contacts = [
         {"id": "c1", "displayName": "Ann Photo", "emailAddresses": [{"address": "ann@example.com"}],
          "_photo": {"contentBytes": base64.b64encode(PHOTO).decode(), "contentType": "image/jpeg"}},
         {"id": "c2", "displayName": "Bob Plain", "emailAddresses": [{"address": "bob@example.com"}]},
     ]
     pst = tmp_path / "contacts.pst"
-    _convert(cli, contacts, pst, kind="contacts")
+    _convert(pst_convert, contacts, pst, kind="contacts")
     f = _read(pst)
     try:
         by = {m.subject: m for _, m in _walk(f.get_root_folder())}
