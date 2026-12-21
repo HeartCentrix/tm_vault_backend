@@ -319,8 +319,8 @@ def test_partial_batch_row_says_why():
 
 def test_failed_batch_row_says_why():
     out = shape_activity_row(_row(status="FAILED", issue_count=1, issue_name="Mail — Rohit", issue_reason="token expired"))
-    assert out["details"] == "Failed — Mail — Rohit: token expired"
-    assert shape_activity_row(_row(status="FAILED"))["details"] == "Failed"
+    assert out["details"].startswith("Failed — Mail — Rohit — Authentication failed.")
+    assert "Failure cause unavailable" in shape_activity_row(_row(status="FAILED"))["details"]
 
 
 @pytest.mark.parametrize("label,details", [

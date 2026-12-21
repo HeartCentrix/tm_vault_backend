@@ -85,7 +85,9 @@ def issue_text(row) -> str:
 def issue_details(row, bytes_done: int) -> str:
     """Details text of a PARTIAL or FAILED backup batch row, with the reason."""
     if row.status == "FAILED":
-        return " — ".join(filter(None, ("Failed", issue_text(row))))
+        from shared.job_outcome import failure_diagnostic, failure_summary
+        diagnostic = failure_diagnostic(getattr(row, "issue_reason", None))
+        return " — ".join(filter(None, ("Failed", getattr(row, "issue_name", None), failure_summary(diagnostic))))
     return " · ".join((f"Partial — {_fmt_bytes(bytes_done)} backed up", issue_text(row) or "Snapshot reason unavailable"))
 
 

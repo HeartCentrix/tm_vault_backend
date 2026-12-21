@@ -218,7 +218,8 @@ async def _execute_export_job(sess, job_id, spec, job):
             await _settle_cancellation(sess, job_id)
             return
         await emit_audit_event(action="CHAT_EXPORT_FAILED", outcome="FAILURE", actor_type="WORKER", **fields)
-        await publish(job_id, "error", {"code": code, "message": str(exc)})
+        from shared.job_outcome import failure_diagnostic
+        await publish(job_id, "error", failure_diagnostic(code, str(exc)))
 
 
 async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None, audit_fields=None) -> None:

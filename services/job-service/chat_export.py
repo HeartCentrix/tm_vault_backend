@@ -516,8 +516,9 @@ def _job_snapshot(job: Job) -> dict:
     out.update(export_availability(job))
     if out.get("exportExpired"):
         out.pop("download", None)
-    if job.status == JobStatus.FAILED and job.result:
-        out["error"] = (job.result or {}).get("error", {"code": "UNKNOWN"})
+    if job.status == JobStatus.FAILED:
+        from shared.job_outcome import failure_outcome
+        out["error"] = failure_outcome(job)["diagnostic"]
     return out
 
 
@@ -560,6 +561,25 @@ async def status_or_sse(
         return StreamingResponse(iter(['event: error\ndata: {"code":"EXPORT_EXPIRED"}\n\n']),
                                  media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
+    if job.status == JobStatus.FAILED:
+        data = json.dumps(_job_snapshot(job)["error"])
+        return StreamingResponse(iter([f"event: error\ndata: {data}\n\n"]),
+                                 media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    def frame(data):
+        # Older workers and cached events may still include exception text.
+        from shared.job_outcome import failure_diagnostic
+        try:
+            body = json.loads(data)
+        except (ValueError, TypeError):
+            return "progress", "{}"
+        if not isinstance(body, dict):
+            return "progress", "{}"
+        event = body.get("event", "progress")
+        if event == "error":
+            body = failure_diagnostic(body.get("code"), body.get("message"))
+        return event, json.dumps(body)
+
     async def event_stream():
         r = Redis.from_url(settings.REDIS_URL_FULL)
         ps = r.pubsub()
@@ -567,19 +587,17 @@ async def status_or_sse(
         await ps.subscribe(channel)
         # Replay the most-recent progress snapshot so clients reconnecting
         # mid-export see current state instead of silence until the next tick.
-        last = await r.get(f"chat_export:last:{job_id}")
-        if last:
-            last_str = last.decode() if isinstance(last, bytes) else last
-            yield f"event: progress\ndata: {last_str}\n\n"
         try:
+            last = await r.get(f"chat_export:last:{job_id}")
+            if last:
+                evt, data = frame(last)
+                yield f"event: {evt}\ndata: {data}\n\n"
+                if evt in ("complete", "error", "cancelled"):
+                    return
             async for msg in ps.listen():
                 if msg["type"] != "message":
                     continue
-                data = msg["data"].decode() if isinstance(msg["data"], bytes) else msg["data"]
-                try:
-                    evt = json.loads(data).get("event", "progress")
-                except (ValueError, TypeError):
-                    evt = "progress"
+                evt, data = frame(msg["data"])
                 yield f"event: {evt}\ndata: {data}\n\n"
                 if evt in ("complete", "error", "cancelled"):
                     break

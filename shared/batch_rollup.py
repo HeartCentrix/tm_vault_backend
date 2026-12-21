@@ -1409,7 +1409,10 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
 
     job_ids = [str(j) for j in (row.job_ids or [])]
     details = _format_details(status, bytes_added, counts)
-    if isinstance(warnings, str):
+    if status == "Failed":
+        from shared.job_outcome import failure_diagnostic, failure_summary
+        details = failure_summary(failure_diagnostic(getattr(row, "partial_reason", None)))
+    elif isinstance(warnings, str):
         details = warnings
     elif status == "Done" and warnings and (warnings.get("partial") or warnings.get("failed")):
         from shared.job_outcome import MISSING_BACKUP_REASON, reason_text

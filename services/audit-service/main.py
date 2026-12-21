@@ -83,21 +83,23 @@ def _fmt_bytes(b: int) -> str:
 
 
 async def _job_issue_texts(db, jobs) -> Dict[str, str]:
-    """Why each PARTIAL job is partial (TM #35), keyed by job id. A backup's reason is its PARTIAL/FAILED
-    snapshots'; a RESTORE/EXPORT job has none - its reason is its own stored result."""
-    partial = [j for j in jobs if j.status == JobStatus.PARTIAL]
-    texts = {str(j.id): (job_outcome(j) or {}).get("summary") for j in partial}
+    """Use snapshot evidence for backups and stored results for recovery and export."""
+    from shared.job_outcome import backup_outcome, failure_outcome
+    affected = [j for j in jobs if j.status in (JobStatus.PARTIAL, JobStatus.FAILED)]
+    texts = {str(j.id): (job_outcome(j) or {}).get("summary") for j in affected if j.type != "BACKUP"}
     texts = {k: v for k, v in texts.items() if v}
-    ids = [str(j.id) for j in partial if str(j.id) not in texts]
+    ids = [str(j.id) for j in affected if str(j.id) not in texts]
     if not ids:
         return texts
     rows = (await db.execute(text(
         "SELECT x.id::text AS job_id, i.* FROM unnest(CAST(:ids AS uuid[])) AS x(id) "
         "CROSS JOIN LATERAL (" + job_issues_sql("j.id = x.id") + ") i"), {"ids": ids})).all()
-    from shared.job_outcome import backup_outcome
-    by_id = {str(j.id): j for j in partial}
+    by_id = {str(j.id): j for j in affected}
     for row in rows:
         job = by_id[row.job_id]
+        if job.status == JobStatus.FAILED:
+            texts[row.job_id] = failure_outcome(job, row.issue_reason)["summary"]
+            continue
         texts[row.job_id] = _ab_mod.issue_text(row) or (backup_outcome(job) or {}).get("summary", "")
     return texts
 
@@ -121,6 +123,9 @@ def _compute_details(job: Job, issue: str = "") -> str:
             "Partial", f"{_fmt_bytes(saved)} backed up" if saved else "",
             issue or reason_text(job.error_message) or "Reason unavailable",
         )))
+    if job.status == JobStatus.FAILED:
+        from shared.job_outcome import failure_outcome
+        return issue or failure_outcome(job)["summary"]
     if job.error_message:
         return job.error_message
 
@@ -139,8 +144,6 @@ def _compute_details(job: Job, issue: str = "") -> str:
         else:
             done = "Completed"
         return f"{done} · {issue}" if issue else done
-    if job.status == JobStatus.FAILED:
-        return job.error_message or "Failed"
     if job.status == JobStatus.CANCELLED:
         provider = (job.result or {}).get("azure_provider_state")
         if provider:
@@ -311,8 +314,8 @@ def _group_batch_jobs(
             else:
                 details = "Completed"
         elif group_status == "Failed":
-            first_err = next((c.error_message for c in children if c.error_message), None)
-            details = first_err or "Failed"
+            failed = next(c for c in children if c.status == JobStatus.FAILED)
+            details = _compute_details(failed, (issues or {}).get(str(failed.id), ""))
         elif group_status == "Canceled":
             details = "Cancelled"
         else:
@@ -2417,7 +2420,10 @@ async def get_batch_children(batch_id: str):
                 # USER_CHATS: the worker finished listing the user's chats.
                 "chatListDone":   bool(sr.chat_list_done),
             }
-            if sr.status in ("PARTIAL", "FAILED"):
+            if sr.status == "FAILED":
+                from shared.job_outcome import failure_diagnostic, failure_summary
+                snap_by_rid[sr.resource_id]["reason"] = failure_summary(failure_diagnostic(sr.reason))
+            elif sr.status == "PARTIAL":
                 from shared.job_outcome import reason_text
                 snap_by_rid[sr.resource_id]["reason"] = reason_text(sr.reason) or "no reason recorded"
             # Per-folder / per-chat breakdown behind the reason, and mail attachments skipped.

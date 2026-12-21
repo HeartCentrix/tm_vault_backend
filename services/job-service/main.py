@@ -922,6 +922,7 @@ def _project_job_progress(job: "Job", roll: Optional[Dict]) -> int:
 def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Dict] = None) -> JobResponse:
     from shared.export_jobs import export_availability
     from shared.job_outcome import backup_outcome
+    outcome = backup_outcome(job, roll) or job_outcome(job)
     return JobResponse(
         **export_availability(job),
         id=str(job.id),
@@ -933,7 +934,7 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
         createdAt=job.created_at.isoformat() if job.created_at else "",
         updatedAt=job.updated_at.isoformat() if job.updated_at else "",
         completedAt=job.completed_at.isoformat() if job.completed_at else None,
-        errorMessage=job.error_message,
+        errorMessage=outcome["summary"] if (outcome or {}).get("diagnostic") else job.error_message,
         waiting="download_slot" if getattr(job, "retry_reason", None) == "waiting_export_slot" else None,
         itemsProcessed=(roll or {}).get("items"),
         bytesProcessed=(roll or {}).get("bytes"),
@@ -944,7 +945,7 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
         snapshotsInProgress=(roll or {}).get("snapshots_in_progress"),
         copy_work=copy_work,
         unavailableAttachmentCount=(job.result or {}).get("unavailable_attachment_count", 0),
-        outcome=backup_outcome(job, roll) or job_outcome(job),
+        outcome=outcome,
     )
 
 

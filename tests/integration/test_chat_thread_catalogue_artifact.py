@@ -139,6 +139,9 @@ async def test_thread_consumer_uploads_encrypted_zip_with_exact_download_route_o
         if not runtime_ready:
             assert job.status == models.JobStatus.FAILED
             assert "configured encryption runtime is unavailable" in result["error"]["message"]
+            failure = thread_consumer.publish.await_args.args[2]
+            assert failure["code"] == "ENCRYPTION_UNAVAILABLE" and failure["nextStep"]
+            assert "configured encryption runtime" not in str(failure)
             assert saved == {} and tenants == []
             target.ensure_container.assert_not_awaited()
         else:

@@ -48,7 +48,11 @@ def reason_text(value):
 
 def backup_outcome(job, roll=None):
     """Live counts belong to the rollup. Job.result can outlive the snapshots."""
-    if getattr(job.type, "value", job.type) != "BACKUP" or getattr(job.status, "value", job.status) != "PARTIAL":
+    if getattr(job.type, "value", job.type) != "BACKUP":
+        return None
+    if getattr(job.status, "value", job.status) == "FAILED":
+        return failure_outcome(job, (roll or {}).get("partial_reason"))
+    if getattr(job.status, "value", job.status) != "PARTIAL":
         return None
     result = job.result if isinstance(job.result, dict) else {}
     roll = roll or {}
@@ -74,18 +78,19 @@ def backup_outcome(job, roll=None):
 def job_outcome(job) -> Optional[dict]:
     """Describe a recovery or export. Sampled failed items never determine total counts."""
     jtype = getattr(job.type, "value", job.type)
+    failure = getattr(job.status, "value", job.status) == "FAILED"
     if jtype not in ("RESTORE", "EXPORT"):
-        return None
+        return failure_outcome(job) if failure else None
     result = job.result if isinstance(job.result, dict) else {}
     partial = getattr(job.status, "value", job.status) == "PARTIAL"
-    if not result and not partial:
+    if not result and not partial and not failure:
         return None
     exported = "exported_count" in result or (jtype == "EXPORT" and "restored_count" not in result)
     completed_key = "exported_count" if exported else "restored_count"
     done = _count(result.get(completed_key))
     failed = _count(result.get("failed_count"))
     skipped = _count(result.get("skipped_count"))
-    actions = result.get("manual_actions") or []
+    actions = [] if failure else result.get("manual_actions") or []
     if isinstance(actions, str):
         actions = [actions]
     actions = [text for a in actions if (text := reason_text(a))] if isinstance(actions, list) else []
@@ -100,6 +105,12 @@ def job_outcome(job) -> Optional[dict]:
         counts.append(f"{skipped} skipped")
     if counts:
         parts.append(", ".join(counts))
+    if failure:
+        outcome = failure_outcome(job)
+        parts.append(outcome["summary"])
+        return {**outcome, ("exportedCount" if exported else "restoredCount"): done,
+                "failedCount": failed, "skippedCount": skipped, "manualActions": [],
+                "summary": " · ".join(parts)[:_SUMMARY_MAX]}
     error = result.get("error")
     if isinstance(error, dict):
         error = error.get("message") or error.get("code")
@@ -132,3 +143,50 @@ def job_outcome(job) -> Optional[dict]:
         summary = summary[:_SUMMARY_MAX - len(more) - 1] + "…"
     return {("exportedCount" if exported else "restoredCount"): done, "failedCount": failed,
             "skippedCount": skipped, "manualActions": actions, "summary": (summary + more) or None}
+
+
+# Only fixed text crosses the API, CSV and worker notification boundaries.
+_FAILURES = (
+    ("INTEGRITY", r"checksum|integrity|hash mismatch", "Content integrity check failed", "Verify the source snapshot before using this data."),
+    ("ENCRYPTION_UNAVAILABLE", r"encryption runtime is unavailable", "Encryption unavailable", "Check key service configuration."),
+    ("QUEUE_FAILED", r"could not be queued|enqueue failed", "Job could not be queued", "Check queue availability and confirm the job did not start."),
+    ("SCOPE_EMPTY", r"scope_empty|empty selection", "No matching items", "Check the selected items and recovery point."),
+    ("AUTHENTICATION_FAILED", r"401|unauthori[sz]ed|invalid(authentication)?token|token expired", "Authentication failed", "Check the tenant connection and renew expired credentials."),
+    ("ACCESS_DENIED", r"403|access.?denied|forbidden|permission", "Access denied", "Check application permissions and access to the resource."),
+    ("THROTTLED", r"429|throttl|too many requests", "Throttled", "Wait for the provider limit to reset and check Activity before retrying."),
+    ("NOT_FOUND", r"404|not.?found|missing blob", "Content not found", "Check the selected resource and recovery point."),
+    ("SIZE_LIMIT", r"413|size limit|too large", "Size limit exceeded", "Check the item size and reduce the selection where possible."),
+    ("CONFLICT", r"409|conflict", "Destination conflict", "Check for existing items at the destination."),
+    ("TIMEOUT", r"timeout|timed out|504", "Request timed out", "Check provider availability and any changes already applied."),
+    ("SERVICE_ERROR", r"5\d\d", "Provider service error", "Check provider health and Activity before retrying."),
+)
+
+
+def failure_diagnostic(*evidence):
+    for value in evidence:
+        if not isinstance(value, str):
+            continue
+        # Only standalone status numbers, never fragments of identifiers.
+        value = re.sub(r"\d{4,}|(?<=[^\s\d])\d+|\d+(?=[^\s\d:,.)])", " ", value[:4096])
+        for code, pattern, message, step in _FAILURES:
+            if code == value or re.search(pattern, value, re.I):
+                return {"code": code, "message": message, "nextStep": step}
+    return {"code": "UNKNOWN", "message": "Failure cause unavailable",
+            "nextStep": "Use the job or batch ID to check service logs."}
+
+
+def failure_summary(diagnostic):
+    return f"{diagnostic['message']}. {diagnostic['nextStep']}"
+
+
+def failure_outcome(job, snapshot_reason=None):
+    result = getattr(job, "result", None)
+    result = result if isinstance(result, dict) else {}
+    error = result.get("error")
+    error = error if isinstance(error, dict) else {"message": error}
+    items = result.get("failed_items")
+    samples = [item.get("reason") or item.get("error") for item in items[:20]
+               if isinstance(item, dict)] if isinstance(items, list) else []
+    diagnostic = failure_diagnostic(snapshot_reason, error.get("code"), error.get("message"),
+                                    result.get("failure_reason"), getattr(job, "error_message", None), *samples)
+    return {"diagnostic": diagnostic, "summary": failure_summary(diagnostic)}
