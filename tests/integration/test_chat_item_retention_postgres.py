@@ -156,3 +156,65 @@ async def test_pointer_tracks_retained_subset_and_archives_logical_rows(store, m
     assert await state(store, root) == await state(store, pointer)
     assert (await counts(store, pointer))[0] == 1
     await verify_archive(store, pointer, tmp_path, 1)
+
+
+async def hybrid_points(store):
+    from test_chat_catalogue_postgres import message
+    from test_chat_overlay_postgres import settle
+    anchor, _, _ = await store.capture([message(graph_id=f"anchor-{i}") for i in range(3)])
+    await settle(store, anchor.snapshot_id)
+    root, _ = await mixed_capture(store)
+    heir = await point_to(store, root)
+    await policy(store, mode="HYBRID")
+    async with store.factory.begin() as session:
+        for sid, days in [(anchor.snapshot_id, 90), (root, 45), (heir, 1)]:
+            await session.execute(update(m.Snapshot).where(m.Snapshot.id == sid)
+                                  .values(started_at=datetime.utcnow() - timedelta(days=days)))
+            await rc._restate_counts(session, sid)
+    return anchor.snapshot_id, root, heir
+
+
+async def test_hybrid_chat_promotion_honours_reader_then_reopens_archive(store, monkeypatch, tmp_path):
+    from shared.chat_catalogue_gc import acquire_catalogue_read_pins, release_catalogue_read_pins
+
+    anchor, root, heir = await hybrid_points(store)
+    owner = uuid4()
+    async with store.factory.begin() as session:
+        pins = await acquire_catalogue_read_pins(session, snapshot_ids=[root], owner_kind="dr", owner_id=owner)
+    assert not (await sweep(store, monkeypatch, False)).get("would_delete")
+    frozen = await sweep(store, monkeypatch)
+    assert frozen["deleted_snapshots"] == 0 and not frozen.get("expired_items")
+    assert len(await effective(store, root)) == 2
+    async with store.factory.begin() as session:
+        await release_catalogue_read_pins(session, pin_ids=pins, owner_id=owner)
+    preview = await sweep(store, monkeypatch, False)
+    assert preview["would_delete"] == preview["would_expire_items"] == 1
+    applied = await sweep(store, monkeypatch)
+    assert applied["deleted_snapshots"] == applied["expired_items"] == 1
+    async with store.factory() as session:
+        assert await session.get(m.Snapshot, root) is None
+        assert (await session.get(m.Snapshot, heir)).reuse_chain_root_id is None
+        events = (await session.execute(select(m.AuditEvent.action, m.AuditEvent.snapshot_id)
+                  .where(m.AuditEvent.action.like("RETENTION_%")))).all()
+        assert set(events) == {("RETENTION_SNAPSHOT_DELETED", root), ("RETENTION_ITEMS_EXPIRED", heir)}
+    await verify_archive(store, anchor, tmp_path / "anchor", 3)
+    await verify_archive(store, heir, tmp_path / "heir", 1)
+
+
+async def test_hybrid_validation_failure_preserves_chat_source_and_heir(store, monkeypatch):
+    from shared import chat_item_retention
+
+    anchor, root, heir = await hybrid_points(store)
+    before = {sid: await state(store, sid) for sid in (anchor, root, heir)}
+
+    async def reject(*args):
+        raise RuntimeError("synthetic failure after promotion")
+
+    monkeypatch.setattr(chat_item_retention, "_staged", reject)
+    with pytest.raises(RuntimeError, match="after promotion"):
+        await sweep(store, monkeypatch)
+    for sid in before:
+        assert await state(store, sid) == before[sid]
+    async with store.factory() as session:
+        assert (await session.get(m.Snapshot, heir)).reuse_chain_root_id == root
+        assert await session.scalar(select(m.AuditEvent.id).where(m.AuditEvent.action.like("RETENTION_%"))) is None

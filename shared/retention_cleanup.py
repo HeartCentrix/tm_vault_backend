@@ -895,6 +895,20 @@ async def _snapshot_prune_plan(session, snap_ids, *, policy_context=None, previe
         "terminal": sorted(_TERMINAL_STATUSES),
     })).fetchall()
     ids = [r[0] for r in rows]
+    if ids and policy_context and _enum_val(policy_context[0].type) == "USER_CHATS":
+        # Readers lock their snapshot FOR SHARE before committing a pin. Use
+        # a fresh statement after FOR UPDATE so a pin committed during the
+        # lock wait is visible before a root can be handed to a new heir.
+        from shared.chat_item_retention import catalogue_ready
+
+        resource, _ = policy_context
+        catalogue_ids = set(await session.scalars(text("""
+            SELECT id FROM snapshots WHERE resource_id = :rid
+               AND id = ANY(CAST(:ids AS UUID[]))
+               AND extra_data->>'chat_inventory_format' = '1'
+        """), {"rid": resource.id, "ids": ids}))
+        ids = [sid for sid in ids if sid not in catalogue_ids
+               or await catalogue_ready(session, sid, resource.tenant_id)]
     deferred = len(snap_ids) - len(ids)
     if deferred:
         # Loud: this is a real observed race, not routine noise.
@@ -902,7 +916,7 @@ async def _snapshot_prune_plan(session, snap_ids, *, policy_context=None, previe
             "[retention] delete-time guard deferred %d of %d snapshot(s) — "
             "no longer deletable (claimed/leased/HC-draining/live shards, "
             "counters that read empty while snapshot_items exist, or "
-            "already gone) since the keep-set read; re-evaluated next pass",
+            "pinned/inconsistent chat inventory or already gone) since the keep-set read; re-evaluated next pass",
             deferred, len(snap_ids),
         )
     if not ids:
