@@ -51,7 +51,7 @@ namespace pstwriter {
 //   * PidTagBirthday                  (0x3A420040)
 //   * PidTagWeddingAnniversary        (0x3A410040)
 //
-//   Email (first only):
+//   Email (primary SMTP fields plus up to three named PSETID_Address slots):
 //   * PidTagEmailAddress_W            (0x3003001F) — first emailAddresses[]
 //   * PidTagAddressType_W             (0x3002001F) — "SMTP"
 //
