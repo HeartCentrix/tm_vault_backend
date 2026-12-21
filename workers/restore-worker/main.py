@@ -3507,6 +3507,35 @@ class RestoreWorker:
         "GROUP_INFO",
     })
 
+    async def _mail_companions(self, rows, folders, manifest):
+        """Keep calendar JSON and contact vCards alongside streamed EML/MBOX."""
+        for item in rows:
+            item_done()
+            folder = getattr(item, "folder_path", None) or ""
+            fields = dict(item_id=item.external_id, name=item.name or "", folder=folder)
+            try:
+                if item.item_type == "USER_CONTACT":
+                    metadata = self._get_item_metadata(item)
+                    folder = (metadata.get("structured") or {}).get("parentFolderName") or folder or "Contacts"
+                    if folders and folder not in folders:
+                        continue
+                    fields["folder"] = folder
+                payload = await self._load_snapshot_item_payload(item, "files")
+                if not payload:
+                    raise ValueError("no captured content")
+                if item.item_type == "CALENDAR_EVENT":
+                    path = f"calendar/{_safe_name(item.external_id)}.json"
+                    data = json.dumps(payload, indent=2).encode("utf-8")
+                else:
+                    name = _safe_name(item.name or item.external_id)
+                    path = f"contacts/{_contact_zip_dir(folder)}/{name}.vcf"
+                    data = _contact_to_vcard(payload, folder=folder, photo=await load_contact_photo(item)).encode("utf-8")
+            except Exception as exc:
+                manifest.record_failure(**fields, error=str(exc), error_class=type(exc).__name__)
+                continue
+            manifest.record_success(**fields, size_bytes=len(data))
+            yield path, data
+
     async def export_as_zip(
         self,
         session: AsyncSession,
@@ -3598,7 +3627,10 @@ class RestoreWorker:
         # once the enrichment service has staged them; we NUDGE that enrichment
         # below so a re-export succeeds — browse does the same in snapshot-service).
         # We DON'T silently include them — that would emit empty EMLs.
-        _MAIL_V2_TYPES = {"EMAIL", "EMAIL_ATTACHMENT", "ARCHIVE_ITEM"}
+        _MAIL_V2_TYPES = {"EMAIL", "EMAIL_ATTACHMENT", "ARCHIVE_ITEM", "ARCHIVE_ATTACHMENT"}
+        _requested = ((spec or {}).get("exportFormat") or (message or {}).get("exportFormat") or "").upper()
+        _companions = {"CALENDAR_EVENT", "USER_CONTACT"} if _requested in {"EML", "MBOX"} else set()
+        _MAIL_V2_TYPES.update(_companions)
 
         def _is_exportable_mail(it):
             t = getattr(it, "item_type", None)
@@ -3643,16 +3675,16 @@ class RestoreWorker:
             # from the picked snapshots, as export_as_pst does.
             _eml_att_index: Dict[str, List] = {}
             for _it in items:
-                if getattr(_it, "item_type", None) != "EMAIL_ATTACHMENT":
+                if getattr(_it, "item_type", None) not in {"EMAIL_ATTACHMENT", "ARCHIVE_ATTACHMENT"}:
                     continue
-                _ed = getattr(_it, "extra_data", None) or {}
-                _parent = _ed.get("parent_item_id")
+                _parent = (getattr(_it, "extra_data", None) or {}).get("parent_item_id")
                 if _parent:
                     _eml_att_index.setdefault(_parent, []).append(_it)
             _att_snapshot_ids = [str(s) for s in (
                 (message or {}).get("snapshotIds") or (spec or {}).get("snapshot_ids") or [])]
-            if not _eml_att_index and _att_snapshot_ids:
-                _wanted = {getattr(_it, "external_id", None) for _it in _email_items}
+            # A mixed selection can supply siblings for only some parents.
+            _wanted = {it.external_id for it in _email_items} - _eml_att_index.keys()
+            if _wanted and _att_snapshot_ids and (spec or {}).get("includeAttachments", True):
                 async for _batch in self.stream_snapshot_items_by_group(
                     async_session_factory,
                     snapshot_ids=_att_snapshot_ids,
@@ -3665,15 +3697,16 @@ class RestoreWorker:
                         _parent = (getattr(_att, "extra_data", None) or {}).get("parent_item_id")
                         if _parent in _wanted:
                             _eml_att_index.setdefault(_parent, []).append(_att)
-                print(f"[{self.worker_id}] v2 path: pre-fetched "
-                      f"{sum(map(len, _eml_att_index.values()))} attachment rows", flush=True)
-            if _eml_att_index:
-                for _it in _email_items:
-                    _it._email_attachment_items = _eml_att_index.get(_it.external_id, [])
+            for _it in _email_items:
+                if _it.external_id in _eml_att_index:
+                    _it._email_attachment_items = _eml_att_index[_it.external_id]
             # Archive rows staging could not convert are failures, not silently shorter output.
-            _unconverted = sum(1 for _it in items if getattr(_it, "item_type", None) == "ARCHIVE_ITEM"
-                               and not _is_exportable_mail(_it))
-            # Drop attachment rows — they're handled inline by the orchestrator.
+            _unconverted = [it for it in items if it.item_type == "ARCHIVE_ITEM"
+                            and not _is_exportable_mail(it)]
+            # Mixed Download all selections must still use the requested
+            # mail format and attachment handling, alongside the other files.
+            companion_rows = [it for it in items if it.item_type in _companions]
+            contact_folders = set((spec or {}).get("contactFolders") or [])
             items = _email_items
             from mail_export import MailExportOrchestrator
             from shared.azure_storage import azure_storage_manager
@@ -3689,31 +3722,6 @@ class RestoreWorker:
                 )
             ]
             job_id = str((message or {}).get("jobId") or (message or {}).get("job_id") or "unknown")
-
-            # Task 24 — resumable exports: pull prior checkpoint from Job.result
-            # and install a persister that writes back after each folder completes.
-            import uuid as _uuid
-            from shared.models import Job as _Job
-
-            async def _load_checkpoint():
-                async with async_session_factory() as s:
-                    j = await s.get(_Job, _uuid.UUID(job_id))
-                    if j and isinstance(j.result, dict):
-                        return j.result.get("checkpoint")
-                    return None
-
-            async def _persist_cp(cp_dict):
-                async with async_session_factory() as s:
-                    j = await s.get(_Job, _uuid.UUID(job_id))
-                    if j:
-                        r = dict(j.result or {})
-                        r["checkpoint"] = cp_dict
-                        j.result = r
-                        await s.commit()
-
-            print(f"[{self.worker_id}] v2 path: loading checkpoint", flush=True)
-            prior_checkpoint = await _load_checkpoint()
-            print(f"[{self.worker_id}] v2 path: checkpoint loaded (exists={prior_checkpoint is not None})", flush=True)
 
             # Annotate items with the shard index that holds their source data
             # so the orchestrator can group by (folder, shard) — Task 27 (M8).
@@ -3747,16 +3755,18 @@ class RestoreWorker:
             )
             print(f"[{self.worker_id}] v2 path: source_container={source_container} fallback={mailbox_fallback_container} dest_container={dest_container}", flush=True)
 
-            # Ensure dest container exists.
-            try:
-                _default_shard = azure_storage_manager.get_default_shard()
-                await _default_shard.ensure_container(dest_container)
-            except Exception as _ensure_err:
-                print(f"[{self.worker_id}] v2 path: ensure_container({dest_container}) failed (non-fatal): {_ensure_err}", flush=True)
-
             # Stash fallback container on each item so _fetch_message can retry.
             for it in items:
                 it._mailbox_fallback_container = mailbox_fallback_container
+
+            from shared.export_manifest import ExportManifestBuilder
+            mail_manifest = ExportManifestBuilder(job_id, snapshot_ids)
+            for skipped in _unconverted:
+                item_done()
+                mail_manifest.record_failure(
+                    item_id=skipped.external_id, name=skipped.name or "", folder=skipped.folder_path or "",
+                    error="Archive message could not be converted", error_class="ArchiveConversionFailed",
+                )
 
             orch = MailExportOrchestrator(
                 job_id=job_id,
@@ -3772,9 +3782,8 @@ class RestoreWorker:
                 queue_maxsize=_mail_export_settings.EXPORT_FOLDER_QUEUE_MAXSIZE,
                 format=fmt,
                 include_attachments=include_attachments,
-                manifest=None,
-                checkpoint=prior_checkpoint,
-                persist_checkpoint=_persist_cp,
+                manifest=mail_manifest,
+                extra_members=lambda manifest: self._mail_companions(companion_rows, contact_folders, manifest),
                 mbox_inline_limit_bytes=_mail_export_settings.EXPORT_MBOX_INLINE_LIMIT_BYTES,
             )
             import time as _time
@@ -3832,7 +3841,7 @@ class RestoreWorker:
 
             return {
                 "exported_count": result["exported_count"],
-                "failed_count": result["failed_count"] + _unconverted,
+                "failed_count": max(result["failed_count"], mail_manifest.failed_count),
                 "export_type": fmt,
                 "blob_path": result["blob_path"],
                 "manifest": result.get("manifest"),

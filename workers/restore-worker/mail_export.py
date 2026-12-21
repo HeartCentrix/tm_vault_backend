@@ -10,12 +10,13 @@ import asyncio
 import json
 import os
 import sys
-import time
+import tempfile
 import uuid
 import zipfile
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, List, Optional
+from datetime import timezone
+from typing import Any, Callable, List, Optional
 
 # Import shared utilities. The restore-worker runtime mounts /app/shared, so
 # `from shared.X import ...` works in prod. Tests import via shim that preloads
@@ -25,9 +26,9 @@ _SHARED = os.path.abspath(os.path.join(_HERE, "..", "..", "shared"))
 if os.path.isdir(_SHARED) and _SHARED not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))  # parent so `import shared.X` works
 
-from shared.mime_builder import AttachmentRef, build_eml, build_eml_streaming  # noqa: E402
+from shared.mime_builder import _parse_date, build_eml, build_eml_streaming  # noqa: E402
 from shared.restore_passes import item_done  # noqa: E402
-from shared.mbox_writer import MboxWriter  # noqa: E402
+from shared.mbox_writer import iter_mbox_message  # noqa: E402
 from shared.file_path_sanitize import sanitize_arcname  # noqa: E402
 
 # Reserved chars forbidden in Windows path components, reused for arcname confinement.
@@ -43,21 +44,15 @@ def _confine_arcname(raw: str) -> str:
 @dataclass
 class FolderExportResult:
     folder_name: str
-    # MBOX path: per-folder MBOX blobs already uploaded to the destination
-    # container. ZIP assembly pulls these via server-side copy / download.
+    # Only standalone and legacy callers collect finished members.
     produced_blobs: List[str] = field(default_factory=list)
-    # EML path: inline (arcname, bytes) pairs. For scale, EML format skips the
-    # intermediate per-message blob upload and feeds bytes straight into the
-    # ZIP streamer. Memory is the currently-being-zipped member only.
     produced_inline_members: List[tuple] = field(default_factory=list)
     exported_count: int = 0
     failed_items: List[dict] = field(default_factory=list)
 
 
 class FolderExportTask:
-    """Streams one folder's worth of messages into per-folder MBOX blobs (or
-    loose EML blobs) on the given Azure shard. Parallel fetch of message JSON
-    and attachment bytes; serial writer path so mbox chunks stay ordered."""
+    """Prepare bounded batches concurrently and emit members in source order."""
 
     def __init__(
         self,
@@ -90,65 +85,46 @@ class FolderExportTask:
         self.format = format.upper()
         self.include_attachments = include_attachments
         self.manifest = manifest
-        # MBOX tiering — folders under this byte size accumulate in memory and
-        # go inline into the final ZIP; larger folders fall back to staging an
-        # intermediate folder-MBOX blob so memory stays bounded.
         self.mbox_inline_limit_bytes = mbox_inline_limit_bytes
 
     async def run(self) -> FolderExportResult:
+        """Materialize a standalone folder for callers needing byte pairs.
+        Full jobs consume iter_members directly with backpressure from storage.
+        """
         result = FolderExportResult(folder_name=self.folder_name)
-        if self.format == "MBOX":
-            await self._run_mbox(result)
-        elif self.format == "EML":
-            await self._run_eml(result)
-        else:
-            raise ValueError(f"Unknown format: {self.format}")
+        async with aclosing(self.iter_members(result)) as members:
+            async for name, stream in members:
+                result.produced_inline_members.append((name, b"".join([b async for b in stream])))
         return result
 
     async def _fetch_message(self, item) -> Optional[dict]:
         from mail_fetch import fetch_message
         return await fetch_message(item, self.shard, self.source_container)
 
-    async def _gather_attachments(self, att_paths) -> List[AttachmentRef]:
-        from mail_fetch import gather_attachments
-        return await gather_attachments(att_paths, self.shard, self.source_container, self.include_attachments)
-
-    async def _gather_item_attachments(self, item) -> List[AttachmentRef]:
-        """message/rfc822 refs for any itemAttachment (mail-in-mail) siblings
-        stamped on the EMAIL item. Additive — fileAttachment / inline-image
-        handling above is untouched."""
-        from mail_fetch import gather_item_attachments
-        rows = getattr(item, "_email_attachment_items", None) or []
-        if not rows:
-            return []
-        return await gather_item_attachments(
-            rows, self.shard, self.source_container, self.include_attachments
-        )
-
-    async def _build_eml_for_item(self, item):
-        print(f"[FolderExportTask/{self.folder_name}] _build_eml_for_item START ext_id={item.external_id}", flush=True)
+    async def _build_eml_for_item(self, item, *, output=None):
         msg_json = await self._fetch_message(item)
         if msg_json is None:
-            raise FileNotFoundError(f"blob missing: {item.blob_path}")
-        attachments = await self._gather_attachments(
-            getattr(item, "attachment_blob_paths", []) or []
-        )
-        # Mail-in-mail: nested emails (itemAttachment) embed as message/rfc822
-        # parts. Separate channel from file attachments so the latter is
-        # unchanged; refs simply append to the same attachment list.
-        item_atts = await self._gather_item_attachments(item)
-        if item_atts:
-            attachments = list(attachments) + item_atts
-        print(f"[FolderExportTask/{self.folder_name}] building EML ext_id={item.external_id} atts={len(attachments)}", flush=True)
-        if attachments:
-            pieces = []
+            raise FileNotFoundError("message body unavailable")
+        rich = getattr(item, "_email_attachment_items", None) or []
+        covered = {getattr(att, "blob_path", None) for att in rich}
+        paths = [p for p in (getattr(item, "attachment_blob_paths", None) or []) if p not in covered]
+        from mail_fetch import _normalize_containers, _row_containers, gather_attachments, gather_item_attachments
+        containers = _normalize_containers(self.source_container, _row_containers(item))
+        attachments = await gather_attachments(paths, self.shard, containers, self.include_attachments)
+        attachments.extend(await gather_item_attachments(rich, self.shard, containers, self.include_attachments))
+        if not attachments:
+            return msg_json, build_eml(msg_json, attachments=[])
+        # The ZIP entry cannot be rolled back once its first byte is sent.
+        # Finish each MIME message in a private spool before publishing it.
+        if output is None:
+            import io
+            output = io.BytesIO()
             async for chunk in build_eml_streaming(msg_json, attachments):
-                pieces.append(chunk)
-            eml_bytes = b"".join(pieces)
-        else:
-            eml_bytes = build_eml(msg_json, attachments=[])
-        print(f"[FolderExportTask/{self.folder_name}] EML built size={len(eml_bytes)} ext_id={item.external_id}", flush=True)
-        return msg_json, eml_bytes
+                output.write(chunk)
+            return msg_json, output.getvalue()
+        async for chunk in build_eml_streaming(msg_json, attachments):
+            output.write(chunk)
+        return msg_json, None
 
     def _record_export(self, result, item, size_bytes):
         from shared.mail_raw import attachments_skipped_at_backup
@@ -156,219 +132,93 @@ class FolderExportTask:
         result.exported_count += 1
         name = getattr(item, "name", "")
         fields = dict(item_id=item.external_id, name=name, folder=self.folder_name, size_bytes=size_bytes)
-        if (self.include_attachments and attachments_skipped_at_backup(item)
-                and not getattr(item, "attachment_blob_paths", None)
-                and not getattr(item, "_email_attachment_items", None)):
-            reason = "attachments_skipped_at_backup"
+        rows = getattr(item, "_email_attachment_items", None) or []
+        unresolved = any(
+            not getattr(att, "blob_path", None) and (getattr(att, "extra_data", None) or {}).get("inline_b64") is None
+            and "referenceattachment" not in str((getattr(att, "extra_data", None) or {}).get("attachment_kind")).lower()
+            for att in rows
+        )
+        skipped = (attachments_skipped_at_backup(item) and not rows
+                   and not getattr(item, "attachment_blob_paths", None))
+        if self.include_attachments and (skipped or unresolved):
+            reason = "attachments_skipped_at_backup" if skipped else "unresolved_attachment"
             result.failed_items.append({"id": item.external_id, "name": name, "error": reason})
             if self.manifest:
                 self.manifest.record_partial(**fields, error=reason)
         elif self.manifest:
             self.manifest.record_success(**fields)
 
-    async def _run_mbox(self, result: FolderExportResult):
-        """Build a folder's MBOX bytes with a two-tier storage strategy:
+    async def _messages(self, result):
+        async def prepare(item, spool):
+            try:
+                msg, data = await self._build_eml_for_item(item, output=spool)
+                if data is not None:
+                    spool.write(data)
+                sender = ((msg.get("from") or msg.get("sender") or {}).get("emailAddress") or {})
+                sent = _parse_date(msg.get("sentDateTime")) or _parse_date(msg.get("receivedDateTime"))
+                if sent and not sent.tzinfo:
+                    sent = sent.replace(tzinfo=timezone.utc)
+                return (sender.get("address") or "unknown@unknown", int(sent.timestamp()) if sent else 0)
+            except Exception as exc:
+                return exc
+            finally:
+                item_done()
 
-        Phase A — inline accumulation (default).
-            All bytes go into an in-memory bytearray. No Azure I/O. At folder
-            close, emits as an inline ZIP member. Avoids the double I/O cost
-            (write intermediate blob + read during ZIP assembly).
+        step = max(1, min(self.fetch_batch_size, self.queue_maxsize))
+        limit = max(1, min(self.mbox_inline_limit_bytes, 1024 * 1024))
+        for start in range(0, len(self.items), step):
+            batch = self.items[start:start + step]
+            with ExitStack() as stack:
+                files = [stack.enter_context(tempfile.SpooledTemporaryFile(max_size=limit)) for _ in batch]
+                async with asyncio.TaskGroup() as tasks:
+                    prepared = [tasks.create_task(prepare(it, f)) for it, f in zip(batch, files)]
+                for item, spool, task in zip(batch, files, prepared):
+                    info = task.result()
+                    if isinstance(info, Exception):
+                        error = f"{type(info).__name__}: {info}"
+                        name = getattr(item, "name", "")
+                        result.failed_items.append({"id": item.external_id, "name": name, "error": error})
+                        if self.manifest:
+                            self.manifest.record_failure(item_id=item.external_id, name=name,
+                                                         folder=self.folder_name, error=error)
+                        continue
+                    self._record_export(result, item, spool.tell())
+                    spool.seek(0)
+                    yield item, spool, info
 
-        Phase B — blob spillover (only if folder exceeds mbox_inline_limit_bytes).
-            When the in-memory buffer crosses the threshold, flushes everything
-            accumulated so far to an Azure intermediate blob via stage_block,
-            and every subsequent message streams to the same blob. At close,
-            commits the blob and emits as a blob-path ZIP member. Memory stays
-            bounded regardless of folder size.
+    async def _eml_bytes(self, spool):
+        while chunk := spool.read(self.block_size):
+            yield chunk
 
-        Size-splits (split_bytes) still fire inside the MboxWriter; each part
-        is evaluated independently under the same inline/blob rule.
-        """
-        print(f"[FolderExportTask/{self.folder_name}] _run_mbox START items={len(self.items)} prefix={self.dest_blob_prefix} inline_limit={self.mbox_inline_limit_bytes}", flush=True)
+    async def _mbox_bytes(self, first, messages):
+        size = 0
+        current = first
+        while current is not None:
+            _, spool, (sender, timestamp) = current
+            for chunk in iter_mbox_message(spool, sender_addr=sender, sent_at_epoch=timestamp):
+                size += len(chunk)
+                yield chunk
+            if self.split_bytes > 0 and size >= self.split_bytes:
+                break
+            current = await anext(messages, None)
 
-        part_index = 1
-        current_path = f"{self.dest_blob_prefix}.01.mbox"
-
-        # Per-part state. Reset at each size-split rollover.
-        state = {
-            "buf": bytearray(),          # accumulating bytes (Phase A and pre-flush Phase B)
-            "mode": "inline",            # "inline" or "blob"
-            "block_ids": [],             # blob mode: staged block ids so far
-            "total_bytes": 0,            # running count for this part (both modes)
-        }
-
-        async def _spillover_to_blob():
-            """Transition current part from inline → blob: stage all buffered
-            bytes to Azure, switch mode."""
-            print(f"[FolderExportTask/{self.folder_name}] part={part_index} spill to blob at {state['total_bytes']} bytes", flush=True)
-            # Drain buf in block-sized chunks.
-            while state["buf"]:
-                take = min(self.block_size, len(state["buf"]))
-                chunk = bytes(state["buf"][:take])
-                del state["buf"][:take]
-                bid = f"blk-{len(state['block_ids']):05d}"
-                await self.shard.stage_block(self.dest_container, current_path, bid, chunk)
-                state["block_ids"].append(bid)
-            state["mode"] = "blob"
-
-        async def flush_block(final: bool = False):
-            """In blob mode: drain buf into stage_block calls."""
-            if state["mode"] != "blob":
-                return
-            buf = state["buf"]
-            while len(buf) >= self.block_size or (final and buf):
-                take = min(self.block_size, len(buf))
-                chunk = bytes(buf[:take])
-                del buf[:take]
-                bid = f"blk-{len(state['block_ids']):05d}"
-                await self.shard.stage_block(self.dest_container, current_path, bid, chunk)
-                state["block_ids"].append(bid)
-
-        def emit(data: bytes):
-            state["buf"].extend(data)
-            state["total_bytes"] += len(data)
-
-        def _on_rollover(idx: int):
-            # MboxWriter fires this AFTER append_message crosses split_bytes.
-            # The folder-level loop below notices part_index changed and
-            # finalizes current before continuing.
-            nonlocal part_index
-            part_index = idx + 1
-
-        writer = MboxWriter(emit=emit, split_bytes=self.split_bytes, on_rollover=_on_rollover)
-
-        async def finalize_current():
-            """Close out the current part: emit as inline or commit blob."""
-            nonlocal current_path
-            if state["mode"] == "inline":
-                if state["buf"]:
-                    arc = f"{self.folder_name}.{part_index:02d}.mbox" if part_index > 1 else f"{self.folder_name}.mbox"
-                    result.produced_inline_members.append((arc, bytes(state["buf"])))
-                    print(f"[FolderExportTask/{self.folder_name}] part={part_index} finalized INLINE size={state['total_bytes']}", flush=True)
-            else:  # blob mode
-                await flush_block(final=True)
-                if state["block_ids"]:
-                    await self.shard.commit_block_list_manual(
-                        self.dest_container, current_path, state["block_ids"],
-                        metadata={"folder": _sanitize_metadata(self.folder_name), "part": str(part_index)},
-                    )
-                    result.produced_blobs.append(current_path)
-                    print(f"[FolderExportTask/{self.folder_name}] part={part_index} finalized BLOB path={current_path} size={state['total_bytes']}", flush=True)
-            # Reset for next part.
-            state["buf"] = bytearray()
-            state["mode"] = "inline"
-            state["block_ids"] = []
-            state["total_bytes"] = 0
-
-        idx = 0
-        while idx < len(self.items):
-            batch = self.items[idx : idx + self.fetch_batch_size]
-            idx += len(batch)
-
-            async def _prep(it):
-                try:
-                    msg_json, eml_bytes = await self._build_eml_for_item(it)
-                    return it, (msg_json, eml_bytes), None
-                except Exception as exc:
-                    return it, None, f"{type(exc).__name__}: {exc}"
-
-            prepared = await asyncio.gather(*(_prep(i) for i in batch))
-
-            for it, data, err in prepared:
-                item_done()   # job progress: this message is finished (exported or failed)
-                if err:
-                    print(f"[FolderExportTask/{self.folder_name}] ITEM FAILED ext_id={it.external_id} error={err}", flush=True)
-                    result.failed_items.append({"id": it.external_id, "name": getattr(it, "name", ""), "error": err})
-                    if self.manifest:
-                        self.manifest.record_failure(
-                            item_id=it.external_id, name=getattr(it, "name", ""),
-                            folder=self.folder_name, error=err,
-                        )
-                    continue
-                msg_json, eml_bytes = data
-                sender = ((msg_json.get("from") or {}).get("emailAddress") or {}).get("address", "unknown@unknown")
-                sent_iso = msg_json.get("sentDateTime") or msg_json.get("receivedDateTime")
-                try:
-                    from email.utils import parsedate_to_datetime
-                    sent_epoch = int(parsedate_to_datetime(sent_iso).timestamp()) if sent_iso else int(time.time())
-                except Exception:
-                    sent_epoch = int(time.time())
-
-                prior_part = part_index
-                writer.append_message(eml_bytes, sender_addr=sender, sent_at_epoch=sent_epoch)
-                self._record_export(result, it, len(eml_bytes))
-
-                if part_index != prior_part:
-                    await finalize_current()
-                    current_path = f"{self.dest_blob_prefix}.{part_index:02d}.mbox"
-
-                # Tier transition: inline → blob when folder grows past limit.
-                if state["mode"] == "inline" and state["total_bytes"] > self.mbox_inline_limit_bytes:
-                    await _spillover_to_blob()
-
-                # In blob mode, flush whenever buf exceeds block_size.
-                if state["mode"] == "blob" and len(state["buf"]) >= self.block_size:
-                    await flush_block()
-
-        writer.close()
-        await finalize_current()
-        print(f"[FolderExportTask/{self.folder_name}] _run_mbox DONE produced_blobs={len(result.produced_blobs)} produced_inline={len(result.produced_inline_members)} failed={len(result.failed_items)}", flush=True)
-
-    async def _run_eml(self, result: FolderExportResult):
-        """Build EMLs in-memory and stage them for ZIP assembly. No per-message
-        Azure upload — that was an I/O bottleneck that scaled linearly with
-        mailbox size and blew past the 60s frontend-poll budget for full
-        mailboxes.
-
-        Messages are fetched + EMLs built in parallel batches so a thousand-
-        message folder completes in ~seconds instead of ~minutes. Inline
-        (arcname, bytes) pairs land on result.produced_inline_members; the
-        orchestrator feeds them directly into the streaming ZIP writer.
-        """
-        print(f"[FolderExportTask/{self.folder_name}] _run_eml START items={len(self.items)} prefix={self.dest_blob_prefix}", flush=True)
-
-        idx = 0
-        while idx < len(self.items):
-            batch = self.items[idx : idx + self.fetch_batch_size]
-            idx += len(batch)
-
-            async def _prep(it):
-                try:
-                    _, eml_bytes = await self._build_eml_for_item(it)
-                    return it, eml_bytes, None
-                except Exception as exc:
-                    return it, None, f"{type(exc).__name__}: {exc}"
-
-            prepared = await asyncio.gather(*(_prep(i) for i in batch))
-
-            for it, eml_bytes, err in prepared:
-                item_done()   # job progress: this message is finished (exported or failed)
-                if err:
-                    print(f"[FolderExportTask/{self.folder_name}] ITEM FAILED (EML path) ext_id={it.external_id} error={err}", flush=True)
-                    result.failed_items.append({
-                        "id": it.external_id, "name": getattr(it, "name", ""),
-                        "error": err,
-                    })
-                    if self.manifest:
-                        self.manifest.record_failure(
-                            item_id=it.external_id, name=getattr(it, "name", ""),
-                            folder=self.folder_name, error=err,
-                        )
-                    continue
-                safe_name = "".join(c if c.isalnum() or c in "-._" else "_" for c in (it.name or it.external_id))
-                arcname = _confine_arcname(f"{self.folder_name}/{safe_name}-{it.external_id}.eml")
-                assert arcname and ".." not in arcname.split("/") and not arcname.startswith("/"), (
-                    f"unsafe arcname: {arcname!r}"
-                )
-                result.produced_inline_members.append((arcname, eml_bytes))
-                self._record_export(result, it, len(eml_bytes))
-
-        print(f"[FolderExportTask/{self.folder_name}] _run_eml DONE produced_inline={len(result.produced_inline_members)} failed={len(result.failed_items)}", flush=True)
-
-
-def _sanitize_metadata(val: str) -> str:
-    """Azure blob metadata values must be ASCII — folder names can be UTF-8."""
-    return val.encode("ascii", errors="replace").decode("ascii")
+    async def iter_members(self, result):
+        """The caller drains each member before requesting the next one."""
+        if self.format not in {"EML", "MBOX"}:
+            raise ValueError(f"Unknown format: {self.format}")
+        part = 0
+        async with aclosing(self._messages(result)) as messages:
+            async for current in messages:
+                item, spool, _ = current
+                if self.format == "EML":
+                    raw = getattr(item, "name", None) or item.external_id
+                    name = "".join(c if c.isalnum() or c in "-._" else "_" for c in raw)
+                    ident = item.external_id.replace("/", "_").replace("\\", "_")
+                    yield _confine_arcname(f"{self.folder_name}/{name}-{ident}.eml"), self._eml_bytes(spool)
+                else:
+                    part += 1
+                    suffix = f".{part:02d}" if part > 1 else ""
+                    yield f"{self.folder_name}{suffix}.mbox", self._mbox_bytes(current, messages)
 
 
 try:
@@ -401,6 +251,12 @@ class _ZipBuffer:
 
 
 async def _member_bytes(member, default_shard, block_size):
+    if len(member) == 2 and hasattr(member[1], "__aiter__"):
+        async with aclosing(member[1]) as chunks:
+            async for chunk in chunks:
+                for i in range(0, len(chunk), block_size):
+                    yield memoryview(chunk)[i:i + block_size]
+        return
     if len(member) == 2 or (len(member) == 3 and member[1] == "inline"
                              and isinstance(member[2], (bytes, bytearray, memoryview))):
         data = memoryview(member[-1])
@@ -439,6 +295,15 @@ async def _member_bytes(member, default_shard, block_size):
                 raise IOError(f"Empty stream for nonempty ZIP source {member[0]}")
 
 
+async def _iter_members(members):
+    if hasattr(members, "__aiter__"):
+        async for member in members:
+            yield member
+    else:
+        for member in members:
+            yield member
+
+
 async def _zip_chunks(members, source, manifest, block_size):
     # ZipFile retains central-directory metadata per entry. Payloads are
     # pulled on demand, including when one inline member exceeds a block.
@@ -446,7 +311,7 @@ async def _zip_chunks(members, source, manifest, block_size):
     used = {"_manifest.json"}
     suffixes = {}
     with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-        for member in members:
+        async for member in _iter_members(members):
             name = _confine_arcname(member[0].replace("\x00", "_"))
             if not name or ".." in name.split("/") or name.startswith("/"):
                 raise ValueError("Invalid ZIP member name")
@@ -469,7 +334,7 @@ async def _zip_chunks(members, source, manifest, block_size):
                 yield block
 
         with archive.open("_MANIFEST.json", "w", force_zip64=True) as entry:
-            data = memoryview(manifest)
+            data = memoryview(manifest() if callable(manifest) else manifest)
             for i in range(0, len(data), block_size):
                 entry.write(data[i:i + block_size])
                 for block in sink.drain():
@@ -485,12 +350,12 @@ async def stream_zip_to_block_blob(
     dest_blob_path: str,
     members,
     member_source_shard,
-    manifest_bytes: bytes,
+    manifest_bytes: bytes | Callable[[], bytes],
     block_size: int,
 ) -> None:
     """Stream ZIP64 to staged blocks or multipart storage.
 
-    Members are (name, bytes), (name, "inline", bytes), or
+    Members are (name, bytes or async stream), (name, "inline", bytes), or
     (name, container, path[, source_shard[, plaintext_size]]).
     """
     if block_size <= 0:
@@ -530,17 +395,10 @@ async def stream_zip_to_block_blob(
 
 
 class MailExportOrchestrator:
-    """Entry point for the mail-export pipeline. Partitions items by folder,
-    spawns one FolderExportTask per folder under asyncio.Semaphore(parallelism),
-    assembles the final ZIP + manifest.
-
-    When shard_manager is provided (Task 27+), items are grouped by
-    (folder, shard_index) and each FolderExportTask runs on the shard that
-    holds its source data. The final ZIP lands on the shard with the biggest
-    byte contribution. The legacy shard= kwarg is preserved for single-shard
-    callers.
-
-    The final archive streams directly from each source shard."""
+    """Stream folders from their original shards into one ZIP.
+    Select the destination by estimated source bytes and serialize the
+    manifest after the last member has been consumed.
+    """
 
     def __init__(
         self,
@@ -561,7 +419,8 @@ class MailExportOrchestrator:
         include_attachments: bool,
         manifest: Optional["ExportManifestBuilder"] = None,
         checkpoint: Optional[dict] = None,
-        persist_checkpoint=None,  # async callable(dict) — e.g. update Job.result in DB
+        persist_checkpoint=None,  # legacy signature, old inline checkpoints are replayed
+        extra_members=None,
         mbox_inline_limit_bytes: int = 100 * 1024 * 1024,
     ):
         if shard_manager is None and shard is None:
@@ -587,15 +446,7 @@ class MailExportOrchestrator:
             else None
         )
         self.checkpoint = dict(checkpoint or {"completed_folders": [], "produced_blobs": {}})
-        self.persist_checkpoint = persist_checkpoint
-
-    async def _safe_persist_checkpoint(self, cp_dict: dict, folder_name: str) -> None:
-        """Best-effort background checkpoint write. Errors logged, never raised."""
-        try:
-            await self.persist_checkpoint(cp_dict)
-            print(f"[MailExportOrchestrator] checkpoint persisted folder={folder_name}", flush=True)
-        except Exception as exc:
-            print(f"[MailExportOrchestrator] checkpoint persist failed folder={folder_name} (non-fatal): {type(exc).__name__}: {exc}", flush=True)
+        self.extra_members = extra_members
 
     def preflight(self) -> List[str]:
         """M5 — warn if total export size is pathologically large."""
@@ -640,104 +491,63 @@ class MailExportOrchestrator:
                 groups = self._partition_by_folder_and_shard()
             else:
                 groups = {(fn, 0): items for fn, items in self._partition_by_folder().items()}
-            print(f"[MailExportOrchestrator] partitioned into {len(groups)} (folder,shard) groups: {list(groups.keys())}", flush=True)
+            print(f"[MailExportOrchestrator] groups={len(groups)}", flush=True)
 
-            completed = set(self.checkpoint.get("completed_folders", []))
-            sem = asyncio.Semaphore(self.parallelism)
+            # Old checkpoints name folders, but inline bytes disappear on
+            # restart. Replay the selection into a fresh archive on each run.
+            self.checkpoint = {"completed_folders": [], "produced_blobs": {}}
+            totals = {}
+            for (_, index), items in groups.items():
+                totals[index] = totals.get(index, 0) + sum(getattr(i, "content_size", 0) or 0 for i in items)
+            dest_shard_index = max(totals, key=totals.get, default=0)
 
-            async def _run_and_persist(folder_name, shard_index, folder_items):
-                print(f"[MailExportOrchestrator] _run_and_persist START folder={folder_name} shard={shard_index} items={len(folder_items)}", flush=True)
-                shard = self.shard_manager.get_shard_by_index(shard_index) if self.shard_manager else self.shard
-                async with sem:
-                    print(f"[MailExportOrchestrator] folder sem acquired folder={folder_name}", flush=True)
+            def shard_for(index):
+                return self.shard_manager.get_shard_by_index(index) if self.shard_manager else self.shard
+
+            results = []
+
+            async def members():
+                for (folder, index), items in groups.items():
                     task = FolderExportTask(
-                        folder_name=folder_name,
-                        items=folder_items,
-                        shard=shard,
-                        source_container=self.source_container,
-                        dest_container=self.dest_container,
-                        dest_blob_prefix=(
-                            f"{self.job_id}/shard-{shard_index}/{folder_name}"
-                            if self.shard_manager else f"{self.job_id}/{folder_name}"
-                        ),
-                        split_bytes=self.split_bytes,
-                        block_size=self.block_size,
-                        fetch_batch_size=self.fetch_batch_size,
-                        queue_maxsize=self.queue_maxsize,
-                        format=self.format,
-                        include_attachments=self.include_attachments,
+                        folder_name=folder, items=items, shard=shard_for(index),
+                        source_container=self.source_container, dest_container=self.dest_container,
+                        dest_blob_prefix=f"{self.job_id}/shard-{index}/{folder}",
+                        split_bytes=self.split_bytes, block_size=self.block_size,
+                        fetch_batch_size=min(self.parallelism, self.fetch_batch_size),
+                        queue_maxsize=self.queue_maxsize, format=self.format,
+                        include_attachments=self.include_attachments, manifest=self.manifest,
                         mbox_inline_limit_bytes=self.mbox_inline_limit_bytes,
-                        manifest=self.manifest,
                     )
-                    result = await task.run()
-                    print(f"[MailExportOrchestrator] folder={folder_name} produced={len(result.produced_blobs)} failures={len(result.failed_items)}", flush=True)
+                    result = FolderExportResult(folder_name=folder)
+                    results.append(result)
+                    async with aclosing(task.iter_members(result)) as folder_members:
+                        async for member in folder_members:
+                            yield member
+                if self.extra_members:
+                    async with aclosing(self.extra_members(self.manifest)) as extra:
+                        async for member in extra:
+                            yield member
 
-                cp_folders = list(self.checkpoint.get("completed_folders", []))
-                cp_blobs = dict(self.checkpoint.get("produced_blobs", {}))
-                if folder_name not in cp_folders:
-                    cp_folders.append(folder_name)
-                cp_blobs[folder_name] = list(result.produced_blobs)
-                self.checkpoint["completed_folders"] = cp_folders
-                self.checkpoint["produced_blobs"] = cp_blobs
-                # Mid-run checkpoint persist disabled — it opened a second DB
-                # session that raced with the main session's final commit and
-                # clobbered result.blob_path. Checkpoint is carried in the
-                # final returned dict (see run() below) and persisted as part
-                # of the main job update, so resumability still works across
-                # redeliveries.
-                print(f"[MailExportOrchestrator] _run_and_persist RETURN folder={folder_name}", flush=True)
-                return shard_index, shard, result
+            manifest_data = None
 
-            remaining_groups = {
-                k: v for k, v in groups.items() if k[0] not in completed
-            }
-            print(f"[MailExportOrchestrator] gathering {len(remaining_groups)} folder tasks", flush=True)
-            per_group = await asyncio.gather(
-                *(_run_and_persist(fn, si, items)
-                  for (fn, si), items in remaining_groups.items())
-            )
-            print(f"[MailExportOrchestrator] all folder tasks done ({len(per_group)} results)", flush=True)
+            def finish_manifest():
+                nonlocal manifest_data
+                manifest_data = self.manifest.to_json() if self.manifest else b"{}"
+                return manifest_data
 
-            # For legacy single-shard path: also recover prior checkpoint blobs
-            # into folder_results so ZIP assembly includes them.
-            if not self.shard_manager:
-                done_folder_names = {fr.folder_name for (_, _, fr) in per_group}
-                extra = []
-                for prior_folder, prior_blobs in self.checkpoint.get("produced_blobs", {}).items():
-                    if prior_folder not in done_folder_names:
-                        rec = FolderExportResult(folder_name=prior_folder)
-                        rec.produced_blobs = list(prior_blobs)
-                        extra.append((0, self.shard, rec))
-                per_group = list(per_group) + extra
-
-            # Pick destination shard: the one with the largest contribution.
-            bytes_per_shard: dict = {}
-            for shard_index, shard, fr in per_group:
-                total = 0
-                for p in fr.produced_blobs:
-                    try:
-                        props = await shard.get_blob_properties(self.dest_container, p)
-                        total += (props or {}).get("size", 0) or 0
-                    except Exception:
-                        pass
-                bytes_per_shard[shard_index] = bytes_per_shard.get(shard_index, 0) + total
-
-            dest_shard_index = max(bytes_per_shard, key=bytes_per_shard.get) if bytes_per_shard else 0
-            dest_shard = (
-                self.shard_manager.get_shard_by_index(dest_shard_index)
-                if self.shard_manager else self.shard
-            )
-
-            zip_blob_path = f"{self.job_id}/export_{int(time.time())}.zip"
-            print(f"[MailExportOrchestrator] assembling ZIP dest_shard={dest_shard_index} path={zip_blob_path}", flush=True)
-            await self._assemble_zip_multi_shard(
-                dest_shard=dest_shard,
-                zip_blob_path=zip_blob_path,
-                per_group=per_group,
-                dest_shard_index=dest_shard_index,
-            )
-
-            status = "COMPLETED_WITH_ERRORS" if self.manifest and self.manifest.failed_count else "COMPLETED"
+            zip_blob_path = f"{self.job_id}/export_{uuid.uuid4().hex}.zip"
+            destination = shard_for(dest_shard_index)
+            if hasattr(destination, "ensure_container"):
+                await destination.ensure_container(self.dest_container)
+            async with aclosing(members()) as stream:
+                await stream_zip_to_block_blob(
+                    dest_shard=destination, dest_container=self.dest_container,
+                    dest_blob_path=zip_blob_path, members=stream, member_source_shard=None,
+                    manifest_bytes=finish_manifest,
+                    block_size=self.block_size,
+                )
+            failures = self.manifest.failed_count if self.manifest else sum(len(fr.failed_items) for fr in results)
+            status = "COMPLETED_WITH_ERRORS" if failures else "COMPLETED"
             if breached.is_set():
                 status = "COMPLETED_WITH_ERRORS"
                 print("[MailExportOrchestrator] M6 breach — export finalized under pressure")
@@ -745,11 +555,11 @@ class MailExportOrchestrator:
             return {
                 "blob_path": zip_blob_path,
                 "dest_shard_index": dest_shard_index,
-                "exported_count": self.manifest.exported_count if self.manifest else sum(fr.exported_count for (_, _, fr) in per_group),
-                "failed_count": self.manifest.failed_count if self.manifest else sum(len(fr.failed_items) for (_, _, fr) in per_group),
+                "exported_count": self.manifest.exported_count if self.manifest else sum(fr.exported_count for fr in results),
+                "failed_count": failures,
                 "folder_count": len(groups),
                 "status": status,
-                "manifest": json.loads(self.manifest.to_json().decode("utf-8")) if self.manifest else None,
+                "manifest": json.loads(manifest_data) if self.manifest else None,
                 "checkpoint": dict(self.checkpoint),
             }
         finally:
