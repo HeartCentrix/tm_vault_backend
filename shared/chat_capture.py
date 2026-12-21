@@ -242,7 +242,7 @@ class ChatObservationLedger:
             "SELECT 1 FROM locks WHERE parent=? AND child=? AND until>?",
             (parent_id, graph_id, time.monotonic())).fetchone() is not None
 
-    def failure(self, observation, phase, error, graph_id=None, parent_id=None, content_type=None):
+    def failure(self, observation, phase, error, graph_id=None, parent_id=None, content_type=None, url=None):
         # Exception text can contain signed URLs. Retain only typed diagnostics.
         status = getattr(error, "status_code", None)
         if type(status) is not int:
@@ -251,7 +251,8 @@ class ChatObservationLedger:
             self._retain_lock(error, graph_id, parent_id)
         target = getattr(error, "target_diagnostics", None) if isinstance(error, ChatGraphError) else None
         # The attachment's contentType label (never its content) says which shape was rejected.
-        details = f" content_type={_content_type_label(content_type)}" if phase == "CHAT_ATTACHMENT" else ""
+        details = (f" content_type={_content_type_label(content_type)} url_shape={chat_trace.url_shape(url)}"
+                   if phase == "CHAT_ATTACHMENT" else "")
         if target:
             details = "".join(f" {field}={value}" for field, value in target.items())
             if phase == "CHAT_ATTACHMENT" and graph_id:
@@ -292,7 +293,7 @@ class ChatObservationLedger:
             settled, evidence = True, repeated
             self.exclusions[evidence["reason"], evidence["http_status"], evidence["code"]] += 1
             # Still recorded as this run's failure: the next run counts it, a success ends the streak.
-            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"))
+            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"), url=child.get("contentUrl"))
         elif settled and kind == "CHAT_ATTACHMENT":
             evidence = _file_exclusion(error)
             code = evidence.get("code")
@@ -302,7 +303,7 @@ class ChatObservationLedger:
             if evidence["reason"] == "external_reference":
                 self.external_references += 1
         else:
-            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"))
+            self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"), url=child.get("contentUrl"))
         if not settled:
             stats.unresolved += 1
             return False
@@ -577,13 +578,14 @@ async def _known_file(factory, scope, graph_id, parent_id):
 
 async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     """Evidence for a documented refusal when Microsoft refused this attachment with the same status
-    (400 or a 423 without Retry-After) on PROVIDER_PERSISTENT_RUNS consecutive runs of this resource
+    (a 423 without Retry-After: locked) on PROVIDER_PERSISTENT_RUNS consecutive runs of this resource
     (default 3, this one included; 0 = off) spanning PROVIDER_PERSISTENT_HOURS (default 48), else None.
     The runs are earlier attempts' persisted capture_errors, newest first; a run without this failure
     (a success, another answer) ends the streak. Keyed on the attachment's Graph id, which is stable for
-    files. Our own or transient failures (no HTTP status, 429, 5xx, 401/403) never qualify."""
+    files. Our own or transient failures (no HTTP status, 429, 5xx, 401/403) never qualify, nor does a 400:
+    that says our request was malformed until a well-formed request is proven refused."""
     status = getattr(error, "status_code", None)
-    if not isinstance(error, ChatGraphError) or status not in (400, 423) or getattr(error, "retry_after", None):
+    if not isinstance(error, ChatGraphError) or status != 423 or getattr(error, "retry_after", None):
         return None
     try:
         runs, hours = int(os.getenv("PROVIDER_PERSISTENT_RUNS") or 3), float(os.getenv("PROVIDER_PERSISTENT_HOURS") or 48)

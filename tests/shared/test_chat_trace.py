@@ -118,3 +118,35 @@ def test_refusal_trace_carries_graph_inner_error_code(caplog):
     chat_trace.response(httpx.Response(400, request=req, json=body), "metadata", snapshot=SID)
     row, = events(caplog)
     assert row["status"] == 400 and row["code"] == "invalidRequest" and row["inner_code"] == "invalidShareId"
+
+
+def test_share_token_follows_microsofts_documented_encoding():
+    """learn.microsoft.com shares-get "Encoding sharing URLs": base64 of the URL's UTF-8 bytes, '=' trimmed,
+    '/' -> '_', '+' -> '-', prefixed u!. Spaces, non-ASCII and query strings are encoded as given."""
+    import base64
+    def documented(url):
+        return "u!" + base64.b64encode(url.encode("utf-8")).decode().rstrip("=").replace("/", "_").replace("+", "-")
+    for url in ["https://onedrive.live.com/redir?resid=1231244193912!12&authKey=1201919!12921!1",
+                "https://tenant.sharepoint.com/sites/T/Shared Documents/Plan ü?.docx",
+                "https://tenant-my.sharepoint.com/:x:/r/personal/a_b/Documents/x.xlsx?d=w1&csf=1&web=1",
+                "https://tenant.sharepoint.com/sites/T/_layouts/15/Doc.aspx?sourcedoc=%7B00000000-0000-0000-0000-000000000000%7D"]:
+        assert share_path(url) == f"/shares/{documented(url)}/driveItem"
+    assert share_path("https://onedrive.live.com/redir?resid=1231244193912!12&authKey=1201919!12921!1") == (
+        "/shares/u!aHR0cHM6Ly9vbmVkcml2ZS5saXZlLmNvbS9yZWRpcj9yZXNpZD0xMjMxMjQ0MTkzOTEyITEyJmF1dGhLZXk9MTIwMTkxOSExMjkyMSEx/driveItem")
+
+
+@pytest.mark.parametrize("url, shape", [
+    ("https://contoso.sharepoint.com/sites/Team/Shared Documents/a b.docx", "sharepoint:/sites/*/*.docx"),
+    ("https://contoso-my.sharepoint.com/personal/a_b/Documents/x.pdf?web=1", "sharepoint_my:/personal/*/*.pdf?web"),
+    ("https://contoso.sharepoint.com/:x:/r/sites/T/Doc/x.xlsx?d=w1&csf=1", "sharepoint:/:x:/r/sites/*/*.xlsx?csf,d"),
+    ("https://contoso.sharepoint.com/:w:/g/personal/a/EaBc?e=x", "sharepoint:/:w:/g/personal/*"),
+    ("https://contoso.sharepoint.com/sites/T/_layouts/15/Doc.aspx?sourcedoc=%7Bx%7D&file=a.docx",
+     "sharepoint:/sites/*/_layouts/15/*.aspx?file,sourcedoc"),
+    ("https://1drv.ms/u/s!abc", "1drv.ms:/u/*"),
+    ("https://teams.microsoft.com/l/file/abc?tenantId=x", "teams.microsoft.com:/l/file/*?tenantId"),
+    ("https://loop.cloud.microsoft/p/abc", "other:/p/*"),
+    ("https://evil.example/a.docx", "other:/*.docx"),
+    (None, None), ("not a url", "unparsable"),
+])
+def test_url_shape_names_host_class_and_path_pattern_never_the_url(url, shape):
+    assert chat_trace.url_shape(url) == shape

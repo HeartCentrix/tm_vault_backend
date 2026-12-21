@@ -1281,7 +1281,7 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
                                 {"s": settled.snapshot_id})
     assert snapshot_issue_details(issue, None)["chatSourceExclusions"] == {
         "metadataOnlyItems": 1, "fileBytesCaptured": False, "chats": [{"chatId": "locked", "name": "Locked file",
-            "reasons": [{"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "count": 1}],
+            "reasons": [{"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "count": 1}],
             "examples": ["locked.docx"]}], "chatsTotal": 1}
     assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(settled.snapshot_id)
     source.message_calls.clear()

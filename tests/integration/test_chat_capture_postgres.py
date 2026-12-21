@@ -687,6 +687,28 @@ async def test_inline_attachment_without_url_is_complete_and_stops_versioning(st
     assert versions[0].graph_id.startswith("card:") and versions[0].payload["content"] == '{"title":"Build passed","sections":[]}'
 
 
+def _profile_cards_message(n):
+    """TM user C (DB, 2026-12-22): application/vnd.microsoft.teams.card.profile (~6 per message, 14,148 on
+    2,358 messages) and ...teams.card.list, inline content, no contentUrl, new ids on every read."""
+    cards = [{"id": f"p{n}-{i}", "contentType": "application/vnd.microsoft.teams.card.profile", "contentUrl": None,
+              "content": f'{{"type":"profile","person":{i}}}', "name": None} for i in range(5)]
+    cards.append({"id": f"l{n}", "contentType": "application/vnd.microsoft.teams.card.list", "contentUrl": None,
+                  "content": '{"items":[{"type":"person"}]}', "name": None})
+    body = "".join(f'<attachment id="{c["id"]}"></attachment>' for c in cards)
+    return dict(message(), attachments=cards, body={"contentType": "html", "content": body})
+
+
+async def test_tm_teams_profile_and_list_cards_are_complete_and_stop_versioning(store, adapters):
+    _reject_missing_url(adapters)
+    reads = iter(range(1000))
+    adapters.source.movement = lambda passes: [_profile_cards_message(next(reads))]
+    results = [(await run_capture(store, adapters))[1] for _ in range(2)]
+    assert [r.outcome for r in results] == ["complete", "complete"] and adapters.source.downloads == 0
+    async with store.factory() as session:
+        kinds = dict((await session.execute(select(ChatItemVersion.item_type, func.count()).group_by(ChatItemVersion.item_type))).all())
+    assert kinds == {"TEAMS_CHAT_MESSAGE": 1, "CHAT_ATTACHMENT": 6}
+
+
 async def test_inline_attachment_rows_of_an_older_build_converge(store, adapters, monkeypatch):
     """Upgrade in place: a chat left PARTIAL by the old file-only rule gets one new message version, then none."""
     import shared.chat_catalogue as catalogue_module
@@ -749,10 +771,10 @@ async def _age_attempts(store, hours):
                               {"h": hours})
 
 
-@pytest.mark.parametrize("status,code", [(423, "notAllowed"), (400, "invalidRequest")])
+@pytest.mark.parametrize("status,code", [(423, "notAllowed")])
 async def test_repeated_microsoft_refusal_settles_after_two_days(store, adapters, status, code, caplog):
-    """TM 2026-12-21: 8 locked (423 notAllowed) and ~30 invalidRequest (400) attachments failed the same way
-    every cycle and kept 5 of 6 users PARTIAL. Repeated for 3 runs over 48 h, it is a documented refusal."""
+    """TM 2026-12-21: 8 locked (423 notAllowed) attachments failed the same way every cycle and kept users
+    PARTIAL. Locked for 3 runs over 48 h, it is a documented refusal."""
     from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD, SOURCE_EXCLUSION_FIELD, source_unavailable_note
     adapters.source.messages = [message(attached=True)]
     _refuse_file(adapters, status, code)
@@ -768,10 +790,22 @@ async def test_repeated_microsoft_refusal_settles_after_two_days(store, adapters
     assert version.payload[SOURCE_EXCLUSION_FIELD] == {"reason": "repeated_refusal", "http_status": status, "code": code}
     assert f"HTTP {status} {code}" in source_unavailable_note(version.payload)
     assert f"status={status} code={code} inner_code=None" in caplog.text and "content_type=reference" in caplog.text
+    assert "url_shape=sharepoint:/*.pdf" in caplog.text and "tenant.sharepoint.com" not in caplog.text
     # Still read on the next run that re-reads the chat, and still settled.
     adapters.source.messages = [message("edited", attached=True)]
     _, next_run = await run_capture(store, adapters)
     assert next_run.outcome == "complete"
+
+
+async def test_a_400_is_never_settled_as_microsofts(store, adapters):
+    """HTTP 400 says our request was malformed until proven otherwise (TM: ~30 attachments answer
+    /shares/{id}/driveItem 400 invalidRequest every cycle; the URL shapes are not yet known)."""
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, 400, "invalidRequest")
+    for _ in range(3):
+        await run_capture(store, adapters)
+    await _age_attempts(store, 49)
+    assert (await run_capture(store, adapters))[1].outcome == "partial"
 
 
 async def test_repeated_refusal_count_restarts_after_a_success(store, adapters):

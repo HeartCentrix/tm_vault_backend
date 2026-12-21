@@ -89,3 +89,12 @@ def test_reference_or_any_attachment_with_a_url_is_a_file():
 def test_inline_attachment_with_rotating_graph_id_keeps_one_identity():
     assert stable_attachment_identity({**CONNECTOR, "id": "a"}) == stable_attachment_identity({**CONNECTOR, "id": "b"})
     assert stable_attachment_identity({**CONNECTOR, "id": "a"}).startswith("card:")
+
+
+def test_tm_teams_card_types_are_metadata_only():
+    """Proven on TM's DB 2026-12-22: these Teams card types carry inline content and no contentUrl."""
+    from shared.chat_catalogue_identity import metadata_only_attachment
+    for content_type in ("application/vnd.microsoft.teams.card.profile", "application/vnd.microsoft.teams.card.list"):
+        card = {"contentType": content_type, "contentUrl": None, "content": "{}"}
+        assert metadata_only_attachment({**card, "id": "x"})
+        assert stable_attachment_identity({**card, "id": "x"}) == stable_attachment_identity({**card, "id": "y"})

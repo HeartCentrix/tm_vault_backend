@@ -394,8 +394,8 @@ def _chat_gaps(issue, out):
 
 
 def _excluded_chats(issue):
-    """Chats whose files Microsoft would not serve (settled, metadata kept): name, reasons with HTTP status
-    and code, a few file names. From the snapshot's chat scopes (source_exclusion_chats)."""
+    """Chats whose files Microsoft would not serve (settled, metadata kept): name, reasons with HTTP status,
+    code and the link's host class (sharepoint, sharepoint_my, other...), a few file names. From the snapshot's chat scopes (source_exclusion_chats)."""
     out = []
     for scope in issue.get("chats") or ():
         if not isinstance(scope, dict) or not isinstance(scope.get("excluded"), list):
@@ -406,9 +406,9 @@ def _excluded_chats(issue):
                 continue
             reasons = []
             for why, count in sorted(entry["reasons"].items()):
-                reason, status, code = (str(why).split("|") + ["", ""])[:3]
+                reason, status, code, host = (str(why).split("|") + ["", "", ""])[:4]
                 reasons.append({"reason": reason or None, "httpStatus": int(status) if status.isdigit() else None,
-                                "code": code or None, "count": count})
+                                "code": code or None, "host": host or None, "count": count})
             out.append({"chatId": entry.get("chat_id"), "name": names.get(entry.get("chat_id")), "reasons": reasons,
                         "examples": [n for n in entry.get("names") or () if isinstance(n, str)]})
     return out

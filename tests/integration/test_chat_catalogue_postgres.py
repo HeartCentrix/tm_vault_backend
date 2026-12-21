@@ -1121,9 +1121,10 @@ async def test_publish_fingerprints_and_coverage_gaps_are_unchanged(store):
     assert inventory.evidence["validation_gaps"] == GOLDEN_GAPS
 
 
-GOLDEN_COUNTS = (14, 3, 1, 10)
+# card-x names no contentType key the reader keeps (content_type) and no URL: since attachments are files only
+# when a reference or URL-bearing, it is metadata in both its manifest and its listing (was: required, a conflict).
+GOLDEN_COUNTS = (14, 2, 1, 10)
 GOLDEN_GAPS = [
-    {"kind": "conflicting_child_manifest", "logical_key": "7f3545325d3338ead397bd02e93abace788903d4d3aa35ba7e16584a53abbf95"},
     {"kind": "conflicting_child_manifest", "logical_key": "ffb0fa311ab99f1d95f5b0f4f1661af10421156fdcd0f0c0439ff121beebd281"},
     {"kind": "invalid_child_manifest", "parent_graph_id": "nulls"},
     {"kind": "incomplete_child_manifest", "parent_graph_id": "bare"},

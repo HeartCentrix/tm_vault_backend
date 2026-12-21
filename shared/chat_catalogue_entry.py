@@ -662,12 +662,32 @@ async def _refused(session_factory, snapshot_id, cid, result):
     if result.outcome != "failed" or result.item_count:
         return None
     if result.failure_reason == _REFUSED_ELSEWHERE:
-        return 403
+        return 403, None, None
     async with session_factory() as session:
         history = await session.scalar(select(ChatCaptureAttempt.evidence_history).where(
             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.chat_id == cid)
             .order_by(ChatCaptureAttempt.generation.desc()).limit(1))
-    return _message_read_refused(history)
+    status = _message_read_refused(history)
+    if not status:
+        return None
+    error = next((e for entry in history or [] if isinstance(entry, dict) for e in entry.get("capture_errors") or []
+                  if isinstance(e, dict) and e.get("phase") == "message_enumeration" and e.get("status_code") == status), {})
+    return status, error.get("provider_code"), error.get("provider_inner_code")
+
+
+_CHAT_KINDS = {"oneOnOne": "1:1 chat", "group": "group chat", "meeting": "meeting chat"}
+
+
+def _refusal_detail(chat, home_tenant, status, codes):
+    """Why Microsoft refused a chat, for the customer: HTTP status, Graph code and inner code as Microsoft
+    answered, the chat's type and whether it is hosted in this organization (its listed tenantId)."""
+    chat = chat or {}
+    code, inner = codes or (None, None)
+    answer = f"HTTP {status}" + (f" {code}" if code else "") + (f", inner {inner}" if inner else "")
+    tenant = chat.get("tenantId")
+    where = ("hosted in another organization" if _listed_elsewhere(chat, home_tenant) else
+             "hosted in this organization" if isinstance(tenant, str) and tenant else "hosting organization not listed")
+    return f" ({answer}; {_CHAT_KINDS.get(chat.get('chatType'), 'chat')} {where})"
 
 
 def _delta_enabled() -> bool:
@@ -840,6 +860,7 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
     chats = {}   # the run's chat listing; names the chats the summary lists
     # Chats Microsoft refused directly this turn (403/404/410), captured after the loop from one export sweep.
     refused, refused_status, export_empty, export_fallback = {}, {}, [], export_fallback_enabled()
+    refused_codes = {}   # chat id: (Graph code, inner code) of its refusal
     export_window = {}   # this turn's export sweep: since, until, full_at (last whole-history sweep)
     laps, lap_at, processed = {}, [turn_started], 0
     def lap(name):
@@ -1014,9 +1035,9 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         result = await capture_chat_inventory(scope=scope, graph_client=source, storage=storage,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
                             exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
-                    if export_fallback and (status := await _refused(session_factory, snapshot_id, cid, result)):
+                    if export_fallback and (refusal := await _refused(session_factory, snapshot_id, cid, result)):
                         refused[cid] = result   # its unit is settled with the export fallback below
-                        refused_status[cid] = status
+                        refused_status[cid], refused_codes[cid] = refusal[0], refusal[1:]
                         return _REFUSED
                     try:
                         await run_catalogue_transaction(session_factory,
@@ -1269,7 +1290,8 @@ async def run_chat_catalogue_resource(*, resource_id, snapshot_id, writer_enable
                         if elsewhere and result.outcome != "complete":
                             external.append(cid)
                         elif hidden:
-                            inaccessible[cid] = _INACCESSIBLE if refused_status.get(cid) == 403 else _NO_THREAD
+                            inaccessible[cid] = (_INACCESSIBLE if refused_status.get(cid) == 403 else _NO_THREAD) + _refusal_detail(
+                                chats.get(cid), getattr(source, "home_tenant_id", None), refused_status.get(cid), refused_codes.get(cid))
                             logging.getLogger(__name__).info("chat_inaccessible chat=%s reason=refused_export_empty", cid)
                     else:
                         incomplete[cid] = result.failure_reason or "chat capture has incomplete coverage"

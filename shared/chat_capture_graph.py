@@ -153,6 +153,22 @@ class _PinnedGraphClient(GraphClient):
         return self._admitted_http(self._http)
 
 
+_ROLES_LOGGED = set()
+
+
+def _log_app_roles(app, token):
+    """Once per app and role set: the application permissions (role names) the chat token carries, so a
+    refusal is told apart from a permission the app lacks. Never the token or any other claim."""
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=" * (-len(token.split(".")[1]) % 4)))
+        roles = sorted(r for r in claims.get("roles") or () if isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9.]{1,64}", r))
+    except Exception:
+        return
+    if (app, tuple(roles)) not in _ROLES_LOGGED:
+        _ROLES_LOGGED.add((app, tuple(roles)))
+        logging.getLogger(__name__).info("chat_app_roles app=%s roles=%s", app, ",".join(roles))
+
+
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _STORAGE_HOSTS = {"1drv.ms", "1drv.com", "onedrive.com", "onedrive.live.com", "storage.live.com"}
 _STORAGE_SUFFIXES = (".sharepoint.com", ".sharepoint.us", ".1drv.com", ".onedrive.com",
@@ -490,6 +506,7 @@ class StrictChatGraphSource:
                 raise ValueError
         except Exception:
             raise ChatGraphError("capture authorization token unavailable") from None
+        _log_app_roles(self._initial_app, token)
         return token
 
     async def _pace(self, url: str):

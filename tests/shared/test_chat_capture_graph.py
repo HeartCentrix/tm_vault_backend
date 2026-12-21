@@ -2580,3 +2580,19 @@ async def test_first_share_ambiguity_never_publishes_a_file(
         assert err.value.retry_after >= 180
     assert "OPAQUE" not in caplog.text and "sp-token" not in caplog.text
     assert all(not r.url.path.endswith("/content") for r in requests)
+
+
+async def test_app_roles_of_the_chat_token_are_logged_once_by_name(source_factory, caplog):
+    """A refused chat or file is told apart from a permission the app lacks: the token's role names (never
+    the token) are logged once per app and role set."""
+    import base64, json as _json, logging
+    make, _, _, tokens, _ = source_factory
+    claims = base64.urlsafe_b64encode(_json.dumps({"roles": ["Files.Read.All", "Chat.Read.All"], "tid": "t"}).encode()).decode().rstrip("=")
+    tokens["value"] = f"header.{claims}.signature"
+    caplog.set_level(logging.INFO)
+    async with make(lambda request: httpx.Response(200, json={"value": []})) as source:
+        assert [chat async for chat in source.iter_chats()] == []
+        assert [chat async for chat in source.iter_chats()] == []
+    lines = [m for m in caplog.messages if m.startswith("chat_app_roles")]
+    assert lines == ["chat_app_roles app=app roles=Chat.Read.All,Files.Read.All"]
+    assert "signature" not in caplog.text and claims not in caplog.text

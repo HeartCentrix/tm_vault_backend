@@ -155,7 +155,8 @@ async def test_refused_chat_with_an_empty_full_export_sweep_is_inaccessible_not_
     record = await scope_record(store, scope.snapshot_id)
     assert record["incomplete_chats"] == [] and record["external_tenant_chats"] == ["x-tenant"]
     assert record["inaccessible_chats"] == [{"chat_id": "removed", "reason":
-        "Microsoft refused access; its Teams export shows no messages to this user"}]
+        "Microsoft refused access; its Teams export shows no messages to this user "
+        "(HTTP 403; group chat hosted in this organization)"}]
     assert record["inaccessible_chat_count"] == 1 and record["complete"]
     assert record["export_fallback_chats"] == [] and len(sweeps) == 1 and sweeps[0][0] == _EXPORT_EPOCH
     assert "chat_inaccessible chat=removed reason=refused_export_empty" in caplog.text
@@ -509,4 +510,4 @@ async def test_meeting_chat_without_a_message_thread_is_named_not_partial(store,
     assert record["incomplete_chats"] == [] and record["complete"]
     assert record["inaccessible_chats"] == [{"chat_id": "meeting", "reason":
         "Microsoft has no message thread for this chat (404/410 Not Found, e.g. a meeting chat nobody wrote in); "
-        "its Teams export shows no messages to this user"}]
+        "its Teams export shows no messages to this user (HTTP 404; meeting chat hosted in this organization)"}]

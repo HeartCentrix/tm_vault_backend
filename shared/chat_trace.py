@@ -114,6 +114,41 @@ def request_path(host, path):
     return "/[redacted]"
 
 
+_SHAPE_HOSTS = {"1drv.ms", "onedrive.live.com", "graph.microsoft.com", "teams.microsoft.com"}
+_SHAPE_SEGMENTS = {"sites", "teams", "personal", "_layouts", "15", "l", "file", "my", "redir", "shares", "v1.0", "drives", "items"}
+_SHAPE_QUERY = {"web", "csf", "d", "file", "sourcedoc", "tenantid", "id", "uniqueid", "sourceurl", "action", "download", "resid"}
+
+
+def url_shape(url):
+    """A link's class for diagnostics, never the link: host class + path pattern + selector names, e.g.
+    ``sharepoint:/:x:/r/sites/*/*.xlsx?csf,d``. Tenant names, folders, file names and values are dropped."""
+    if url is None:
+        return None
+    try:
+        parts = urlsplit(url) if isinstance(url, str) else None
+        host = (parts.hostname or "") if parts else ""
+    except ValueError:
+        return "unparsable"
+    if not host or (parts.scheme not in ("http", "https")):
+        return "unparsable"
+    if host.endswith((".sharepoint.com", ".sharepoint.us")):
+        kind = "sharepoint_my" if "-my." in host else "sharepoint"
+    else:
+        kind = host if host in _SHAPE_HOSTS else "other"
+    out = []
+    segments = [seg for seg in parts.path.split("/") if seg]
+    for i, seg in enumerate(segments):
+        if seg in _SHAPE_SEGMENTS or re.fullmatch(r":[a-z]:", seg) or (
+                len(seg) == 1 and seg.isalpha() and (i == 0 or re.fullmatch(r":[a-z]:", segments[i - 1]))):
+            out.append(seg)
+        elif i == len(segments) - 1 and (ext := re.search(r"\.([A-Za-z0-9]{1,8})$", seg)):
+            out.append("*." + ext.group(1))
+        elif not out or out[-1] != "*":
+            out.append("*")
+    keys = sorted({k for k, _, _ in (pair.partition("=") for pair in parts.query.split("&")) if k.lower() in _SHAPE_QUERY})
+    return f"{kind}:/" + "/".join(out) + ("?" + ",".join(keys) if keys else "")
+
+
 @contextmanager
 def reference(snapshot, chat, message, attachment, url, *, end="resolved"):
     # Keep the normal success path free of URL parsing, hashing and log I/O.
@@ -161,6 +196,7 @@ def _emit(state, stage, **details):
                 "message_hash": digest(str(parent)) if parent else None,
                 "attachment_id": _identifier(attachment),
                 "source_sha256": digest(url) if isinstance(url, str) else None,
+                "source_shape": url_shape(url),
             }
         # A local rejection alone has no request. Keep it fingerprint-only until an HTTP response.
         if "status" in details and "source_url" not in state["base"]:
