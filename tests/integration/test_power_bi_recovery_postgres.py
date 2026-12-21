@@ -1,0 +1,147 @@
+"""Synthetic Fabric workspace capture, incremental assembly and restore receipts."""
+import json
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import pytest
+
+from test_chat_catalogue_postgres import store
+from test_chat_catalogue_reads import load
+from test_copy_worker_handoff_postgres import bw
+from shared import models
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("case", ["resume", "corrupt", "missing_id", "ambiguous", "missing_definition"])
+async def test_power_bi_workspace_replay(store, bw, monkeypatch, case):
+    objects = {}
+    source = NS(id=store.resource, display_name="Workspace", external_id="source", extra_data={})
+    tenant = NS(id=store.tenant)
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id = "test"
+    artifacts = [worker._build_power_bi_artifact_descriptor(
+        item_type=kind, external_id=key, name=name, folder_path="items",
+        artifact={"id": key, "name": name, **extra}, fabric_item_type=fabric,
+        definition_supported=True, restore_supported=True)
+        for kind, key, name, fabric, extra in (
+            ("POWER_BI_REPORT", "r", "Report A", "Report", {"datasetId": "m"}),
+            ("POWER_BI_SEMANTIC_MODEL", "m", "Model A", "SemanticModel", {}))]
+    worker._collect_power_bi_artifacts = AsyncMock(return_value=(
+        artifacts, {"admin_scan_available": True, "governance_complete": True}))
+    definitions = {key: {"parts": [{"path": key + ".json", "payload": "e30="}]} for key in ("r", "m")}
+
+    async def fetch(workspace, item, **kwargs):
+        if item == "m" and case == "missing_definition":
+            return {}
+        return {"definition": definitions[item]}
+
+    async def upload(container, path, body, shard):
+        objects[path] = body
+        return {"success": True}
+
+    async def download(container, path):
+        return objects[path]
+
+    backend = NS(download_blob=download)
+    manager = NS(get_shard_for_resource=lambda *args: backend, get_shard_for_item=lambda row: backend,
+                 get_container_name=lambda *args: "power-bi", build_blob_path=lambda *args: "/".join(args))
+    client = NS(refresh_token=None, get_item_definition=fetch)
+    worker.get_power_bi_client = lambda _: client
+    monkeypatch.setattr(bw, "azure_storage_manager", manager)
+    monkeypatch.setattr(bw, "upload_blob_with_retry", upload)
+    monkeypatch.setattr(bw, "async_session_factory", store.factory)
+
+    async with store.factory.begin() as session:
+        resource = await session.get(models.Resource, source.id)
+        resource.type = models.ResourceType.POWER_BI
+        resource.extra_data = {"workspace_id": source.external_id}
+
+    async def capture(full=False):
+        scope = await store.new_scope()
+        async with store.factory.begin() as session:
+            snap = await session.get(models.Snapshot, scope.snapshot_id)
+            snap.extra_data = {}
+            result = await worker.backup_power_bi_workspace(None, source, snap, tenant, {"fullBackup": full})
+            snap.status = models.SnapshotStatus.COMPLETED
+        return snap, result
+
+    snap, result = await capture()
+    assert result["item_count"] == 2
+    if case == "missing_definition":
+        assert snap.delta_tokens_json["files_failed"] == 1
+    else:
+        _, unchanged = await capture()
+        assert unchanged["item_count"] == 0
+        definitions["r"]["parts"][0]["payload"] = "W10="
+        snap, changed = await capture()
+        assert changed["item_count"] == 1
+
+    state = await worker._get_power_bi_previous_state(source.id)
+    items = list(state["items"].values())
+    assert len(items) == 2
+    assert all(item.backend_id == store.backend for item in items)
+    model = next(item for item in items if item.external_id == "m")
+    if case == "corrupt":
+        objects[model.blob_path] = objects[model.blob_path].replace(b"e30=", b"W10=")
+    elif case != "missing_definition":
+        assert json.loads(objects[model.blob_path])["definition"] == definitions["m"]
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "workers/restore-worker"))
+    rw = load("power_bi_replay_worker", "workers/restore-worker/main.py")
+    from archive_restore import ImportReceipts
+    reader = rw.RestoreWorker.__new__(rw.RestoreWorker)
+    async with store.factory() as session:
+        point = await reader.fetch_snapshot_items(session, [str(snap.id)], [])
+        assert {r.id for r in point} == {r.id for r in items}
+    if case == "resume":
+        # Deletions remove the earlier version from the assembled point.
+        artifacts.pop(0)
+        deleted, _ = await capture()
+        async with store.factory() as session:
+            live = await reader.fetch_snapshot_items(session, [str(deleted.id)], [])
+            assert [r.external_id for r in live] == ["m"]
+            assert not await reader.fetch_snapshot_items(session, [str(deleted.id)], [], folder_paths=["items"],
+                                                         excluded_item_ids=[str(model.id)])
+        artifacts.clear()
+        empty, _ = await capture(full=True)
+        async with store.factory() as session:
+            assert not await reader.fetch_snapshot_items(session, [str(empty.id)], [])
+            historical = await reader.fetch_snapshot_items(session, [str(snap.id)], [])
+            assert {r.id for r in historical} == {r.id for r in items}
+    monkeypatch.setattr(rw, "azure_storage_manager", manager)
+    monkeypatch.setattr(rw, "with_item_resource", AsyncMock(side_effect=lambda row: row))
+    target = NS(id=source.id, external_id="target", type="POWER_BI", extra_data={})
+    existing = [{"id": key, "type": "SemanticModel", "displayName": "Model A"}
+                for key in ("x", "y")] if case == "ambiguous" else []
+    client.list_fabric_items = AsyncMock(return_value=existing)
+    client.create_item = AsyncMock(side_effect=[{} if case == "missing_id" else {"id": "new-m"}, {"id": "new-r"}])
+    client.update_item_definition = AsyncMock()
+    client.rebind_report_in_group = AsyncMock(side_effect=[RuntimeError("interrupted"), None])
+    receipts = ImportReceipts(store.factory, snap.job_id)
+
+    async def restore(resume=False):
+        restorer = rw.RestoreWorker.__new__(rw.RestoreWorker)
+        restorer.get_power_bi_client = lambda _: client
+        restorer._job_receipts = lambda: receipts
+        monkeypatch.setattr(rw, "job_resumed", lambda: resume)
+        return await restorer._restore_power_bi_items(None, target, items, tenant)
+
+    result = await restore()
+    client.update_item_definition.assert_not_awaited()
+    if case != "resume":
+        assert result["failed_count"] == 2 and result["restored_count"] == 0
+        assert result["manual_actions"]
+        assert client.create_item.await_count == int(case == "missing_id")
+        client.rebind_report_in_group.assert_not_awaited()
+        return
+    assert result["failed_count"] == result["restored_count"] == 1
+    result = await restore(True)
+    assert result["restored_count"] == 2 and not result["failed_count"]
+    assert client.create_item.await_count == 2
+    assert [call.kwargs["definition"] for call in client.create_item.await_args_list] == [
+        definitions["m"], definitions["r"]]
+    assert client.rebind_report_in_group.await_count == 2
+    client.rebind_report_in_group.assert_awaited_with("target", "new-r", "new-m")
+    assert all(row[0] == "done" for row in (await receipts.load()).values())

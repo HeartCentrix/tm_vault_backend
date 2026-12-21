@@ -48,6 +48,7 @@ from shared.multi_app_manager import multi_app_manager
 from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, failed_items, item_done, item_failed,
                                    job_resumed, report_progress, restore_day, restore_key, resumed_since, with_restore_key)
 from shared.power_bi_client import PowerBIClient
+from shared.power_bi_snapshot import assemble_power_bi_items, fabric_definition
 from shared.power_platform_client import PowerPlatformClient
 from shared.azure_storage import azure_storage_manager, with_item_resource
 from mail_restore import MailRestoreEngine, MODE_OVERWRITE, MODE_SEPARATE
@@ -255,6 +256,29 @@ def _selection_clause(entity, item_ids, folder_paths):
     if exacts:
         clauses.append(entity.folder_path.in_(exacts))
     return or_(*clauses) if clauses else None
+
+
+async def _power_bi_point(session, picked, item_ids, folders):
+    """Use the same typed overlay as Power BI browse, then filter the live rows."""
+    base_id = uuid.UUID(str(picked.extra_data["base_full_snapshot_id"]))
+    base = await session.get(Snapshot, base_id)
+    settled = (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL)
+    if (not base or base.resource_id != picked.resource_id or base.type != "FULL"
+            or base.status not in settled or picked.status not in settled):
+        raise ValueError("Power BI recovery point or its full backup is unavailable")
+    chain = list(await session.scalars(select(Snapshot).where(
+        Snapshot.resource_id == picked.resource_id, Snapshot.status.in_(settled),
+        Snapshot.created_at >= base.created_at, Snapshot.created_at <= picked.created_at,
+    ).order_by(Snapshot.created_at, Snapshot.id)))
+    rows = await session.scalars(select(SnapshotItem).where(
+        SnapshotItem.snapshot_id == any_(bindparam(None, [s.id for s in chain], type_=ARRAY(PGUUID(as_uuid=True))))))
+    live = assemble_power_bi_items(chain, rows, up_to_snapshot_id=str(picked.id))
+    selection = _selection_clause(SnapshotItem, item_ids, folders)
+    if selection is None or not live:
+        return live
+    return list(await session.scalars(select(SnapshotItem).where(
+        SnapshotItem.id == any_(bindparam(None, [r.id for r in live], type_=ARRAY(PGUUID(as_uuid=True)))),
+        selection)))
 
 
 def _archive_unconverted(it) -> bool:
@@ -1843,6 +1867,11 @@ class RestoreWorker:
         point_picked = False
         if picked_rows:
             for picked in picked_rows:
+                if (picked.extra_data or {}).get("base_full_snapshot_id") and picked.extra_data.get("workspace_id"):
+                    point_rows += await _power_bi_point(
+                        session, picked, item_ids, [] if picked.id in superseded else folder_paths)
+                    point_picked = True
+                    continue
                 if (picked.extra_data or {}).get("chat_inventory_format") == 1:
                     self._require_catalogue_restore_point(picked)
                     # A backup whose every chat was unchanged reuses a full backup's rows.
@@ -2350,15 +2379,16 @@ class RestoreWorker:
                 failed_count += len(resource_items)
                 continue
 
-            graph_client = await self.get_graph_client(tenant)
-
             resource_type = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
             target_env_id = spec.get("targetEnvironmentId")
             if resource_type == "POWER_BI":
                 power_bi_result = await self._restore_power_bi_items(session, resource, resource_items, tenant)
+                workload_actions.extend(power_bi_result.get("manual_actions", []))
                 restored_count += power_bi_result.get("restored_count", 0)
                 failed_count += power_bi_result.get("failed_count", 0)
                 continue
+            graph_client = await self.get_graph_client(tenant)
+
             if resource_type == "POWER_APPS":
                 result = await self._restore_power_app_items(session, resource, resource_items, tenant, target_env_id)
                 restored_count += result.get("restored_count", 0)
@@ -2877,11 +2907,11 @@ class RestoreWorker:
         if not tenant:
             raise ValueError("Target tenant not found")
 
-        graph_client = await self.get_graph_client(tenant)
-
         target_resource_type = target_resource.type.value if hasattr(target_resource.type, "value") else str(target_resource.type)
         if target_resource_type == "POWER_BI":
             return await self._restore_power_bi_items(session, target_resource, items, tenant)
+
+        graph_client = await self.get_graph_client(tenant)
 
         target_type = target_resource.type.value if hasattr(target_resource.type, "value") else str(target_resource.type)
         mail_items: List[SnapshotItem] = []
@@ -6006,11 +6036,18 @@ class RestoreWorker:
 
         power_bi_client = self.get_power_bi_client(tenant)
         existing_items = await power_bi_client.list_fabric_items(workspace_id)
-        existing_lookup = {
-            (item.get("type"), item.get("displayName")): item
-            for item in existing_items
-            if item.get("type") and item.get("displayName")
-        }
+        by_id = {}
+        by_name = {}
+        for existing in existing_items:
+            kind, name = existing.get("type"), existing.get("displayName")
+            target = _created_object_id(existing)
+            by_id[target] = kind
+            by_name.setdefault((kind, name), set()).add(target)
+
+        receipts = self._job_receipts()
+        prior = await receipts.load() if receipts is not None and job_resumed() else {}
+        claimed = {}
+        selected_models = {i.external_id for i in items if i.item_type == "POWER_BI_SEMANTIC_MODEL"}
 
         restore_priority = {
             "POWER_BI_DATAFLOW": 10,
@@ -6029,69 +6066,82 @@ class RestoreWorker:
 
         for item in ordered_items:
             metadata = self._get_item_metadata(item)
-            if item.is_deleted:
-                manual_actions.append(f"{item.name}: source artifact is deleted and cannot be replayed directly.")
-                continue
-
-            if not metadata.get("restore_supported"):
-                manual_actions.extend(metadata.get("manual_actions", []) or [f"{item.name}: manual restore required."])
+            if item.is_deleted or not metadata.get("restore_supported"):
+                failed_count += 1
+                manual_actions.extend(metadata.get("manual_actions") or [f"{item.name}: manual restore required."])
                 continue
 
             try:
-                payload = await self._load_snapshot_item_payload(item, "power-bi")
-                definition = payload.get("definition")
-                artifact = payload.get("artifact", {})
-                fabric_item_type = metadata.get("fabric_item_type")
-                display_name = artifact.get("displayName") or artifact.get("name") or item.name
-
-                if not definition or not fabric_item_type:
-                    manual_actions.append(f"{item.name}: definition payload missing, manual restore required.")
+                key = str(item.id)
+                saved = prior.get(key)
+                if saved and (not saved[1] or saved[0] not in ("done", "created")):
+                    raise ValueError("Check the destination for an interrupted create before retrying")
+                if saved and saved[0] == "done":
+                    if item.item_type == "POWER_BI_SEMANTIC_MODEL":
+                        semantic_model_map[item.external_id] = saved[1]
+                    claimed[saved[1]] = item.external_id
+                    restored_count += 1
                     continue
 
-                existing = existing_lookup.get((fabric_item_type, display_name))
-                if existing:
-                    await power_bi_client.update_item_definition(
-                        workspace_id,
-                        existing["id"],
-                        definition,
-                        update_metadata=True,
-                    )
-                    restored_item_id = existing["id"]
+                payload = await self._load_snapshot_item_payload(item, "power-bi")
+                definition = fabric_definition(payload.get("definition"))
+                artifact = payload.get("artifact") or {}
+                kind = metadata.get("fabric_item_type")
+                display_name = artifact.get("displayName") or artifact.get("name") or item.name
+                if not kind or not display_name:
+                    raise ValueError("Missing Fabric item type or display name")
+
+                dataset = artifact.get("datasetId")
+                rebound = None
+                if dataset and item.item_type == "POWER_BI_REPORT":
+                    rebound = semantic_model_map.get(dataset)
+                    if not rebound and dataset not in selected_models and by_id.get(dataset) == "SemanticModel":
+                        rebound = dataset
+                    if not rebound:
+                        raise ValueError("Restore the referenced semantic model before this report")
+                if dataset and item.item_type == "POWER_BI_PAGINATED_REPORT" and (
+                        by_id.get(dataset) != "SemanticModel" or semantic_model_map.get(dataset, dataset) != dataset):
+                    raise ValueError("Paginated reports require manual model rebinding")
+
+                # Prefer the immutable ID, including after a rename. A name
+                # collision alone cannot distinguish two destination items.
+                matches = by_name.get((kind, display_name), set())
+                if saved:
+                    target = saved[1]
+                elif by_id.get(item.external_id) == kind:
+                    target = item.external_id
+                elif len(matches) > 1:
+                    raise ValueError("Multiple destination items match this type and name")
                 else:
+                    target = next(iter(matches), None)
+
+                if target and claimed.get(target, item.external_id) != item.external_id:
+                    raise ValueError("Destination item already matched another source")
+                if not target:
+                    if receipts:
+                        await receipts.mark(key, "pending")
                     created = await power_bi_client.create_item(
-                        workspace_id,
-                        display_name=display_name,
-                        item_type=fabric_item_type,
-                        definition=definition,
-                        description=artifact.get("description"),
-                    )
-                    restored_item_id = created.get("id")
-                    existing_lookup[(fabric_item_type, display_name)] = {
-                        "id": restored_item_id,
-                        "displayName": display_name,
-                        "type": fabric_item_type,
-                    }
-
+                        workspace_id, display_name=display_name, item_type=kind,
+                        definition=definition, description=artifact.get("description"))
+                    target = _created_object_id(created)
+                    if receipts:
+                        await receipts.mark(key, "created", target)
+                    by_name.setdefault((kind, display_name), set()).add(target)
+                    by_id[target] = kind
+                elif not saved:
+                    await power_bi_client.update_item_definition(
+                        workspace_id, target, definition, update_metadata=True)
+                claimed[target] = item.external_id
+                if rebound:
+                    await power_bi_client.rebind_report_in_group(workspace_id, target, rebound)
+                if receipts:
+                    await receipts.mark(key, "done", target)
                 if item.item_type == "POWER_BI_SEMANTIC_MODEL":
-                    semantic_model_map[item.external_id] = restored_item_id
-
-                if item.item_type in ("POWER_BI_REPORT", "POWER_BI_PAGINATED_REPORT"):
-                    original_dataset_id = artifact.get("datasetId")
-                    rebound_dataset_id = semantic_model_map.get(original_dataset_id)
-                    if rebound_dataset_id:
-                        await power_bi_client.rebind_report_in_group(
-                            workspace_id,
-                            restored_item_id,
-                            rebound_dataset_id,
-                        )
-                    else:
-                        manual_actions.append(
-                            f"{display_name}: semantic model rebind required because the referenced dataset was not restored in this run."
-                        )
-
+                    semantic_model_map[item.external_id] = target
                 restored_count += 1
             except Exception as exc:
-                print(f"[{self.worker_id}] Failed to restore Power BI item {item.id}: {exc}")
+                reason = str(exc)[:200] if isinstance(exc, ValueError) else type(exc).__name__
+                manual_actions.append(f"{item.name}: Power BI restore failed ({reason}).")
                 failed_count += 1
 
         if power_bi_client.refresh_token:
@@ -6987,6 +7037,8 @@ class RestoreWorker:
             raise RuntimeError(
                 f"snapshot item blob missing: {container_name}/{item.blob_path}"
             )
+        if resource_type == "power-bi":
+            verify_drive_bytes(item, payload_bytes, item.content_size)
         return json.loads(payload_bytes.decode("utf-8"))
 
     async def _load_snapshot_item_bytes(self, item: SnapshotItem, workload: str) -> Optional[bytes]:

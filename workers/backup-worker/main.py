@@ -4509,6 +4509,7 @@ from shared.power_platform_client import PowerPlatformClient
 from shared.power_bi_snapshot import (
     POWER_BI_INCREMENTAL_STRATEGY_VERSION,
     assemble_power_bi_items,
+    fabric_definition,
     build_power_bi_item_key,
     should_force_power_bi_full_snapshot,
 )
@@ -28528,8 +28529,9 @@ class BackupWorker:
                     artifact,
                 )
                 content_hash = hashlib.sha256(blob_bytes).hexdigest()
-                previous_checksum = getattr(previous_item, "content_checksum", None) if previous_item else None
-                if previous_checksum and previous_checksum == content_hash:
+                previous_summary = getattr(previous_item, "extra_data", None) or {}
+                if (snapshot_type == SnapshotType.INCREMENTAL and not payload["manual_actions"]
+                        and previous_summary.get("payload_checksum") == payload["summary"]["payload_checksum"]):
                     return None
 
                 blob_path = azure_storage_manager.build_blob_path(
@@ -28544,7 +28546,7 @@ class BackupWorker:
 
                 item = SnapshotItem(
                     snapshot_id=snapshot.id,
-                    tenant_id=tenant.id,
+                    tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=artifact["external_id"],
                     item_type=artifact["item_type"],
                     name=artifact["name"],
@@ -28599,7 +28601,7 @@ class BackupWorker:
                 db_items.append(
                     SnapshotItem(
                         snapshot_id=snapshot.id,
-                        tenant_id=tenant.id,
+                        tenant_id=tenant.id, backend_id=snapshot.backend_id,
                         external_id=previous_item.external_id,
                         item_type=previous_item.item_type,
                         name=previous_item.name,
@@ -28609,6 +28611,11 @@ class BackupWorker:
                         is_deleted=True,
                     )
                 )
+
+        if manual_actions:
+            tracking = dict(snapshot.delta_tokens_json or {})
+            tracking["files_failed"] = int(tracking.get("files_failed") or 0) + len(manual_actions)
+            snapshot.delta_tokens_json = tracking
 
         if db_items:
             async with async_session_factory() as item_session:
@@ -28712,7 +28719,7 @@ class BackupWorker:
         try:
             scan_result = await power_bi_client.scan_workspaces([workspace_id])
             workspaces = scan_result.get("workspaces", [])
-            if workspaces:
+            if len(workspaces) == 1 and workspaces[0].get("id") == workspace_id:
                 capabilities["admin_scan_available"] = True
                 capabilities["governance_complete"] = True
                 artifacts.extend(self._power_bi_artifacts_from_scan(workspaces[0]))
@@ -29023,7 +29030,7 @@ class BackupWorker:
                     )
                 )
         except Exception as exc:
-            logger.warning("Failed to list Power BI dataflows for workspace %s: %s", workspace_id, exc)
+            raise RuntimeError("Incomplete Power BI dataflow inventory") from exc
 
         return artifacts
 
@@ -29040,6 +29047,8 @@ class BackupWorker:
         definition_format: Optional[str] = None,
         fabric_item_type: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if not external_id:
+            raise ValueError("Power BI inventory entry missing ID")
         external_id = str(external_id)
         return {
             "item_type": item_type,
@@ -29056,18 +29065,11 @@ class BackupWorker:
         }
 
     def _power_bi_change_token(self, artifact: Dict[str, Any]) -> str:
-        token_parts = [
-            artifact.get("modifiedDateTime") or artifact.get("createdDateTime") or artifact.get("createdDate") or "",
-            artifact.get("modifiedBy") or artifact.get("createdBy") or artifact.get("configuredBy") or "",
-            artifact.get("datasetId") or artifact.get("id") or artifact.get("objectId") or "",
-            artifact.get("name") or artifact.get("displayName") or "",
-            str(len(artifact.get("tiles", []))) if isinstance(artifact.get("tiles"), list) else "",
-            str(len(artifact.get("datasourceUsages", []))) if isinstance(artifact.get("datasourceUsages"), list) else "",
-        ]
-        return "|".join(str(part) for part in token_parts)
+        return hashlib.sha256(json.dumps(artifact, sort_keys=True, default=str).encode()).hexdigest()
 
     def _power_bi_artifact_changed(self, previous_item: Optional[SnapshotItem], artifact: Dict[str, Any]) -> bool:
-        if previous_item is None:
+        # Report layout and model changes can leave all inventory fields unchanged.
+        if previous_item is None or artifact["definition_supported"]:
             return True
         previous_summary = getattr(previous_item, "extra_data", {}) or {}
         return previous_summary.get("change_token") != artifact["change_token"]
@@ -29089,20 +29091,27 @@ class BackupWorker:
                     artifact["external_id"],
                     format=artifact.get("definition_format"),
                 )
+                definition = fabric_definition(definition)
             except Exception as exc:
+                _raise_chat_control_signal(exc)
+                definition = None
                 restore_supported = False
-                manual_actions.append(f"Definition capture unavailable: {exc}")
+                manual_actions.append(f"{artifact['name']}: definition capture unavailable ({type(exc).__name__}).")
 
         payload = {
             "artifact": artifact["artifact"],
             "definition": definition,
-            "capturedAt": datetime.utcnow().isoformat(),
             "restoreSupported": restore_supported,
             "definitionFormat": artifact.get("definition_format"),
             "fabricItemType": artifact.get("fabric_item_type"),
         }
+        # Compare content independently of capture time. Full backups always
+        # write every artifact so they remain independently recoverable.
+        payload_checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+        payload["capturedAt"] = datetime.utcnow().isoformat()
         blob_bytes = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         summary = {
+            "payload_checksum": payload_checksum,
             "workspace_id": workspace_id,
             "change_token": artifact["change_token"],
             "restore_supported": restore_supported,
