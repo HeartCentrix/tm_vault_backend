@@ -828,6 +828,7 @@ ACTIONS = {
     "EXPORT_CANCELLED": "Export cancelled by user",
     "CHAT_EXPORT_CANCELLED": "Chat export cancelled",
     "EXPORT_DOWNLOADED": "Export file downloaded",
+    "EXPORT_DOWNLOAD_FAILED": "Export file download failed",
     "FILE_DOWNLOADED": "Single file downloaded from a snapshot",
     "AZURE_DB_DOWNLOAD": "Azure DB content downloaded (SQL / PostgreSQL)",
     "AZURE_VM_DOWNLOAD": "Azure VM content downloaded (config / volume files)",

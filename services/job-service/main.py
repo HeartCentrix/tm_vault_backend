@@ -3257,25 +3257,11 @@ async def download_export_zip(
     job_id: str,
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(get_current_user_from_token),
+    probe: bool = False,
 ):
-    """Stream the export ZIP back to the user.
-
-    Restore-worker uploads the built ZIP to the `exports` Azure container at
-    `exports/{job_id}/export_{timestamp}.zip` and stores the path in
-    `Job.spec.result.blob_path`. We:
-      1. Look up the job + verify it's COMPLETED/PARTIAL + EXPORT_ZIP-typed
-      2. Download the blob bytes from `exports`
-      3. Stream them back as a ZIP attachment
-
-    Without this, the frontend gets a 404 when it tries to download — what was
-    happening on Recovery exports.
-
-    Authorization (see export_authz): this route had none, and it is the one
-    that actually hands over the bytes — chat-export-worker publishes this URL
-    as `Job.result.signed_url`, so a bare job id was a download token for
-    anyone. The gate runs before the readiness check so probing a foreign job
-    cannot distinguish "not ready" from "not yours"."""
-    from fastapi.responses import StreamingResponse
+    """Authorize before checking readiness. A probe verifies the first read
+    without initiating a full transfer or recording a successful download.
+    """
     job = await db.get(Job, _parse_uuid(job_id, "job_id"))
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -3284,171 +3270,159 @@ async def download_export_zip(
     if status_val not in ("COMPLETED", "PARTIAL"):  # PARTIAL: some items failed, file still served
         raise HTTPException(status_code=409, detail=f"Export not ready (status={status_val})")
 
-    # Worker persists upload metadata in Job.result (not Job.spec).
-    result = job.result or {}
-    output_mode = result.get("output_mode", "zip")
+    from shared.audit import emit_audit_event
 
+    spec = job.spec or {}
+    result = job.result or {}
+    raw = result.get("output_mode") == "raw_single"
+    path = result.get("source_blob_path") if raw else result.get("blob_path") or result.get("blobPath")
+    filename = (result.get("original_name") if raw else (path or "").rsplit("/", 1)[-1])
+    filename = filename or f"export_{job_id}.{'bin' if raw else 'zip'}"
+    items = spec_scope_ids(spec, "item_ids", "itemIds")
+    details = {
+        "filename": filename, "restoreType": spec.get("restore_type") or spec.get("restoreType") or "EXPORT_ZIP",
+        "snapshotIds": spec_scope_ids(spec, "snapshot_ids", "snapshotIds"),
+        "itemIds": items, "itemCount": len(items),
+    }
+    if not raw:
+        details["blobPath"] = path
+    actor = dict(
+        tenant_id=str(job.tenant_id) if job.tenant_id else spec.get("tenantId"),
+        actor_type="USER", actor_id=str(user["id"]) if user.get("id") else None,
+        actor_email=user.get("email"), job_id=str(job.id),
+        resource_id=str(job.resource_id) if job.resource_id else spec.get("resourceId"),
+        resource_type=spec.get("resourceType"),
+    )
+
+    async def record(reason=None, sent=0):
+        await emit_audit_event(
+            action="EXPORT_DOWNLOAD_FAILED" if reason else "EXPORT_DOWNLOADED",
+            outcome="FAILURE" if reason else "SUCCESS", **actor,
+            details={**details, "bytesSent": sent, **({"reason": reason} if reason else {})},
+        )
+
+    try:
+        if not path:
+            raise HTTPException(422, "Export produced no file. Check Activity for failed items.")
+        return await _open_export(result, job.tenant_id, path, filename, raw, probe, details, record)
+    except HTTPException as exc:
+        await record(f"HTTP_{exc.status_code}")
+        raise
+    except Exception:
+        await record("STORAGE_UNAVAILABLE")
+        raise HTTPException(503, "Export storage unavailable. Please retry.") from None
+
+
+async def _open_export(result, tenant_id, path, filename, raw, probe, details, record):
+    from urllib.parse import quote
+    from fastapi.responses import Response
     from shared.azure_storage import azure_storage_manager
-    catalogue_export = result.get("chat_catalogue_format") == 1
-    if catalogue_export:
+
+    catalogue = result.get("chat_catalogue_format") == 1
+    if catalogue:
         from shared.azure_storage import _StoreFacade
         from shared.storage.router import router
         if (not result.get("backend_id") or not result.get("container")
                 or type(result.get("size_bytes")) is not int or result["size_bytes"] < 0):
-            raise HTTPException(status_code=500, detail="Catalogue export descriptor is incomplete")
+            raise HTTPException(500, "Catalogue export descriptor is incomplete")
         shard = _StoreFacade(router.get_store_by_id(str(result["backend_id"])))
+        candidates = [result["container"]]
     else:
         shard = azure_storage_manager.get_default_shard()
+        if raw:
+            if not result.get("source_container"):
+                raise HTTPException(500, "Export source descriptor is incomplete")
+            candidates = [result["source_container"]]
+        else:
+            candidates = [result.get("container")]
+            if tenant_id:
+                candidates.append(azure_storage_manager.get_container_name(str(tenant_id), "exports"))
+            candidates.append("exports")
 
-    # Raw single-file shortcut — OneDrive export v2 writes output_mode='raw_single'
-    # when exactly one file is exported in ORIGINAL format. Skip ZIP wrapper and
-    # stream the source blob bytes directly with the original Content-Type +
-    # filename so the browser saves it as the user expects.
-    if output_mode == "raw_single":
-        src_container = result.get("source_container")
-        src_blob_path = result.get("source_blob_path")
-        if not src_container or not src_blob_path:
-            raise HTTPException(status_code=500, detail="raw_single job missing source blob info")
-        content_type = result.get("content_type") or "application/octet-stream"
-        original_name = result.get("original_name") or f"export_{job_id}.bin"
-        size_bytes = int(result.get("size_bytes") or 0)
-
-        async def _iter_raw():
-            async for chunk in shard.download_blob_stream(src_container, src_blob_path):
-                yield chunk
-
-        raw_headers = {"Content-Disposition": f'attachment; filename="{original_name}"'}
-        if size_bytes:
-            raw_headers["Content-Length"] = str(size_bytes)
-        return StreamingResponse(_iter_raw(), media_type=content_type, headers=raw_headers)
-
-    blob_path = result.get("blob_path") or result.get("blobPath")
-    if not blob_path:
-        # COMPLETED but no file produced — usually means the export ran
-        # but every group failed (e.g. PST converter unavailable). Surface
-        # the real failure reason from result.skipped_groups so the
-        # frontend can render a meaningful message instead of a generic
-        # 500. Client-friendly status is 422 — the job state is consistent
-        # but there's nothing to download.
-        skipped = result.get("skipped_groups") or []
-        first_err = (skipped[0].get("error") if skipped and isinstance(skipped[0], dict) else None) or ""
-        exported = result.get("exported_count", 0)
-        failed = result.get("failed_count", 0)
-        # Truncate long stack traces to keep the response readable.
-        if len(first_err) > 240:
-            first_err = first_err[:240] + "…"
-        detail = (
-            f"Export produced no file (exported={exported}, failed={failed})"
-            + (f". First error: {first_err}" if first_err else "")
-        )
-        raise HTTPException(status_code=422, detail=detail)
-
-    # Reuse the same shard the workers use so credentials line up.
-    # Container naming mirrors backup-worker / restore-worker:
-    # `backup-exports-{tenant_hash}`. Fallbacks: literal "exports" (legacy) and
-    # Job.result.container (if the worker recorded it explicitly).
-    candidate_containers: list = []
-    if result.get("container"):
-        candidate_containers.append(str(result["container"]))
-    if job.tenant_id and not catalogue_export:
-        candidate_containers.append(azure_storage_manager.get_container_name(str(job.tenant_id), "exports"))
-    if not catalogue_export:
-        candidate_containers.append("exports")
-    # dedupe preserving order
-    seen = set(); _uniq = []
-    for c in candidate_containers:
-        if c and c not in seen:
-            seen.add(c); _uniq.append(c)
-    candidate_containers = _uniq
-
-    # Probe with get_blob_properties instead of download_blob: exports are
-    # routed as whales up to HEAVY_EXPORT_THRESHOLD_BYTES (20 GB), and
-    # materializing the ZIP as one bytes object OOM-killed the pod on
-    # multi-GB downloads. The body is streamed chunk-by-chunk below.
-    found_container = None
-    blob_size = 0
-    last_err: Exception | None = None
-    for cand in candidate_containers:
+    unavailable = False
+    for container in dict.fromkeys(filter(None, candidates)):
         try:
-            props = await shard.get_blob_properties(cand, blob_path)
-            if props is not None:
-                found_container = cand
-                # Encrypted stores report ciphertext length but stream plaintext.
-                blob_size = result["size_bytes"] if catalogue_export else int(props.get("size") or 0)
-                print(f"[JOB_SERVICE] export download: found in container={cand}")
+            props = await shard.head_blob(container, path)
+        except Exception:
+            unavailable = True
+            continue
+        if props is not None:
+            break
+    else:
+        if unavailable:
+            raise HTTPException(503, "Export storage unavailable. Please retry.")
+        raise HTTPException(404, "Export file is unavailable.")
+
+    # Catalogue storage properties include encryption overhead. Raw exports
+    # may have no recorded source size, so fall back to the object metadata.
+    size = int(props["size"])
+    if catalogue or (raw and result.get("size_bytes")):
+        size = int(result["size_bytes"])
+    if size < 0 or (not raw and size == 0):
+        raise HTTPException(502, "Invalid export size.")
+    details["byteSize"] = size
+    media = (result.get("content_type") or "application/octet-stream") if raw else "application/zip"
+    safe = "".join(c if 32 <= ord(c) < 127 and c not in ('"', chr(92)) else "_" for c in filename)
+    disposition = f'attachment; filename="{safe}"'
+    if safe != filename:
+        disposition += "; filename*=UTF-8''" + quote(filename, safe="")
+    headers = {"Content-Disposition": disposition, "Cache-Control": "private, no-store"}
+
+    stream = shard.download_blob_stream(container, path)
+    try:
+        first = b""
+        async for chunk in stream:
+            if chunk:
+                first = chunk
                 break
-        except Exception as exc:
-            last_err = exc
-            print(f"[JOB_SERVICE] container={cand} probe failed: {exc}")
-    if found_container is None:
-        if last_err:
-            raise HTTPException(status_code=500, detail=f"Failed to fetch export blob: {last_err}")
-        raise HTTPException(status_code=404, detail=f"Export blob not found in any of: {candidate_containers}")
+        if not first and size:
+            raise HTTPException(404, "Export file is unavailable.")
+        if len(first) > size:
+            raise HTTPException(502, "Export size mismatch.")
+        if probe:
+            await stream.aclose()
+            return Response(headers=headers, media_type=media)
+        headers["Content-Length"] = str(size)
+        return _ExportResponse(stream, first, size, record, media_type=media, headers=headers)
+    except BaseException:
+        await stream.aclose()
+        raise
 
-    # Prime the stream before sending headers so a blob deleted between
-    # the probe and the download still surfaces as 404, not an empty 200.
-    zip_stream = shard.download_blob_stream(found_container, blob_path)
-    try:
-        first_chunk = await zip_stream.__anext__()
-    except StopAsyncIteration:
-        first_chunk = None
-    if first_chunk is None and blob_size > 0:
-        raise HTTPException(status_code=404, detail=f"Export blob vanished from container {found_container}")
 
-    fname = blob_path.rsplit("/", 1)[-1] or f"export_{job_id}.zip"
+class _ExportResponse(StreamingResponse):
+    """Record success only after the final ASGI send. Never buffer the archive."""
 
-    # Audit: EXPORT_DOWNLOADED — records the user actually pulled the built
-    # zip (distinct from EXPORT_TRIGGERED, which only records the request).
-    # Spec carries the original restoreType + items so the audit trail
-    # matches what was queued earlier.
-    try:
-        import httpx as _httpx
-        spec = job.spec or {}
-        # Both spellings: snake from the triggers, camel from the chat router
-        # and from rows the pre-fix build wrote by merging the raw body.
-        audit_snapshot_ids = spec_scope_ids(spec, "snapshot_ids", "snapshotIds")
-        audit_item_ids = spec_scope_ids(spec, "item_ids", "itemIds")
-        async with _httpx.AsyncClient(timeout=5.0) as _c:
-            await _c.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
-                "action": "EXPORT_DOWNLOADED",
-                "tenant_id": str(job.tenant_id) if job.tenant_id else spec.get("tenantId"),
-                "actor_type": "USER",
-                # The route is authenticated now, so the trail can name who
-                # pulled the bytes. Attribution is the compensating control
-                # for generic export jobs, which carry no owner to enforce.
-                "actor_id": str(user.get("id")) if user.get("id") else None,
-                "actor_email": user.get("email"),
-                "resource_id": str(job.resource_id) if job.resource_id else spec.get("resourceId"),
-                "resource_type": spec.get("resourceType"),
-                "outcome": "SUCCESS",
-                "job_id": str(job.id),
-                "details": {
-                    "blobPath": blob_path,
-                    "filename": fname,
-                    "byteSize": blob_size,
-                    "restoreType": spec.get("restore_type") or spec.get("restoreType") or "EXPORT_ZIP",
-                    "snapshotIds": audit_snapshot_ids,
-                    "itemIds": audit_item_ids,
-                    "itemCount": len(audit_item_ids),
-                },
-            })
-    except Exception:
-        pass
+    def __init__(self, stream, first, size, record, **kwargs):
+        self.stream = stream
+        self.sent = 0
+        self.record = record
 
-    async def _iter_zip():
-        if first_chunk:
-            yield first_chunk
-        async for chunk in zip_stream:
-            yield chunk
+        async def chunks():
+            if first:
+                yield first
+                self.sent += len(first)
+            async for chunk in stream:
+                if self.sent + len(chunk) > size:
+                    raise OSError("Export exceeds declared size")
+                yield chunk
+                self.sent += len(chunk)
+            if self.sent != size:
+                raise OSError("Incomplete export stream")
 
-    zip_headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
-    if blob_size:
-        zip_headers["Content-Length"] = str(blob_size)
-    return StreamingResponse(
-        _iter_zip(),
-        media_type="application/zip",
-        headers=zip_headers,
-    )
+        super().__init__(chunks(), **kwargs)
+
+    async def stream_response(self, send):
+        import anyio
+        reason = "TRANSFER_INTERRUPTED"
+        try:
+            await super().stream_response(send)
+            reason = None
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.stream.aclose()
+                finally:
+                    await self.record(reason, self.sent)
 
 
 @app.get("/api/v1/dlq/stats", dependencies=[Depends(require_principal)])
