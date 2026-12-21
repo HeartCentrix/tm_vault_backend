@@ -136,6 +136,12 @@ def validate_policy_payload(request: dict) -> None:
     mode = (get_val("retentionMode", "retention_mode") or "FLAT").upper()
     if mode not in _VALID_RETENTION_MODES:
         raise HTTPException(status_code=422, detail=f"Unknown retentionMode '{mode}'.")
+    if mode == "ITEM_LEVEL":
+        days = get_val("itemRetentionDays", "item_retention_days")
+        if isinstance(days, bool) or not str(days).isdecimal() or int(days) <= 0:
+            raise HTTPException(status_code=422, detail="itemRetentionDays must be a positive integer.")
+        if get_val("itemRetentionBasis", "item_retention_basis", "SNAPSHOT") not in ("SNAPSHOT", "ITEM_DATE"):
+            raise HTTPException(status_code=422, detail="Unknown itemRetentionBasis.")
     if mode == "GFS":
         gfs_counts = [
             get_val("gfsDailyCount", "gfs_daily_count") or 0,

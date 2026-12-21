@@ -8,8 +8,7 @@ Retention modes (SlaPolicy.retention_mode):
   FLAT        — keep snapshots newer than retention_days
                 (fallback: retention_hot_days + retention_cool_days + retention_archive_days)
   GFS         — keep N most recent daily + N weekly + N monthly + N yearly
-  ITEM_LEVEL  — operates per-item (not in this module); snapshots kept indefinitely
-                unless an outer FLAT cutoff is also set
+  ITEM_LEVEL  — expire inventory by source or snapshot date, preserving snapshot headers
   HYBRID      — FLAT for snapshots + item-level pruning inside kept snapshots
                 (item-level pass is TODO; for now behaves like FLAT on snapshots)
 
@@ -84,6 +83,7 @@ from shared.models import (
     SnapshotStatus, SnapshotType, Tenant,
 )
 from shared.config import settings
+from shared.item_retention import expire_items, valid_item_rule
 
 
 def build_retention_audit(snapshot, resource, policy, *, reason: str) -> AuditEvent:
@@ -1304,6 +1304,19 @@ async def _restate_counts(session, snapshot_id):
         {"s": str(snapshot_id)})
 
 
+async def _materialize_overlay(session, heir, doomed_id):
+    before = await _inventory_fingerprint(session, heir)
+    await _copy_base_rows(session, heir, doomed_id)
+    await session.execute(text("DELETE FROM snapshot_overlay_removals WHERE snapshot_id = CAST(:h AS uuid)"),
+                          {"h": str(heir)})
+    await session.execute(text(
+        "UPDATE snapshots SET overlay_base_id = NULL, extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+        "|| jsonb_build_object('overlay_materialised_from', CAST(:d AS text)))::json WHERE id = CAST(:h AS uuid)"),
+        {"h": str(heir), "d": str(doomed_id)})
+    await _assert_inventory_kept(session, heir, before, "overlay materialisation")
+    await _restate_counts(session, heir)
+
+
 async def _rehydrate_overlay_dependents(
     session: AsyncSession,
     doomed_id: uuid.UUID,
@@ -1347,16 +1360,7 @@ async def _rehydrate_overlay_dependents(
     heir = pointer_heir
     if heir is None:
         heir, survivors = survivors[0], survivors[1:]
-        before = await _inventory_fingerprint(session, heir)
-        await _copy_base_rows(session, heir, doomed_id)
-        await session.execute(text("DELETE FROM snapshot_overlay_removals WHERE snapshot_id = CAST(:h AS uuid)"),
-                              {"h": str(heir)})
-        await session.execute(text(
-            "UPDATE snapshots SET overlay_base_id = NULL, extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-            "|| jsonb_build_object('overlay_materialised_from', CAST(:d AS text)))::json WHERE id = CAST(:h AS uuid)"),
-            {"h": str(heir), "d": str(doomed_id)})
-        await _assert_inventory_kept(session, heir, before, "overlay materialisation")
-        await _restate_counts(session, heir)
+        await _materialize_overlay(session, heir, doomed_id)
     for overlay in survivors:
         await _rebase_overlay(session, overlay, doomed_id, heir)
     logger.info("[retention] overlay heir snapshot=%s for doomed base=%s, %d overlay(s) rebased",
@@ -1413,6 +1417,85 @@ async def _iter_tenant_resources(
         if len(ids) < size:
             return
         last_id = ids[-1]
+
+
+async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply):
+    """Lock the inventory as one unit. Even a finished point may supply an
+    in-progress incremental, a pending copy or an overlay in another wave."""
+    if not valid_item_rule(policy):
+        stats["invalid_item_rules"] = stats.get("invalid_item_rules", 0) + 1
+        return
+    if not await _lock_prune_policy(session, resource, policy):
+        stats["deferred_item_resources"] = stats.get("deferred_item_resources", 0) + 1
+        return
+    rows = (await session.execute(text(f"""
+        SELECT s.id, s.overlay_base_id, s.reuse_chain_root_id, s.created_at,
+               COALESCE(s.started_at, s.created_at) AS captured,
+               s.status::text AS state, {_dependent_busy_sql("s")} AS busy,
+               s.extra_data->>'chat_inventory_format' AS catalogue
+          FROM snapshots s WHERE s.resource_id = :rid
+         ORDER BY s.id FOR UPDATE SKIP LOCKED
+    """), {"rid": resource.id})).all()
+    if ({r.id for r in rows} != {s.id for s in snaps}
+            or any(r.busy or r.state not in _TERMINAL_STATUSES for r in rows)):
+        stats["deferred_item_resources"] = stats.get("deferred_item_resources", 0) + 1
+        return
+
+    # Catalogue-backed chat presentations are immutable projections of
+    # version sets. Editing only their projection would break DR verification.
+    if any(r.catalogue == "1" for r in rows):
+        stats["deferred_catalogue_resources"] = stats.get("deferred_catalogue_resources", 0) + 1
+        return
+    cutoff = datetime.utcnow() - timedelta(days=policy.item_retention_days)
+    by_snapshot = policy.item_retention_basis == "SNAPSHOT"
+    # Newer pointers have no inventory of their own. Their physical roots
+    # stay pinned until the last referencing point also ages out.
+    recent = [r for r in rows if r.captured is None or r.captured >= cutoff]
+    pinned = {r.reuse_chain_root_id for r in recent}
+    first_recent = min((r.created_at for r in recent if r.created_at), default=None)
+    options = dict(resource=resource, cutoff=cutoff, by_snapshot=by_snapshot,
+                   first_recent=first_recent, sparse=SPARSE_ITEM_TYPES)
+    plan = {}
+    for row in rows:
+        if row.reuse_chain_root_id or row.state not in _RESTORABLE_STATUSES:
+            continue
+        if by_snapshot and (row.id in pinned or row.captured is None or row.captured >= cutoff):
+            continue
+        count = await expire_items(session, sid=row.id, **options, apply=False)
+        if count:
+            plan[row.id] = count
+            if not apply:
+                logger.info("[retention] DRY-RUN policy=%s snapshot=%s would expire %d items",
+                            policy.id, row.id, count)
+    if not plan:
+        return
+    if not apply:
+        stats["would_expire_items"] = stats.get("would_expire_items", 0) + sum(plan.values())
+        return
+
+    # Split dependent inventories before pruning either side. Otherwise
+    # deleting an override can resurrect the base message, and removing a
+    # base attachment can break a newer message that inherited it.
+    for row in rows:
+        if row.overlay_base_id and (row.id in plan or row.overlay_base_id in plan):
+            await _materialize_overlay(session, row.id, row.overlay_base_id)
+    for sid, expected in plan.items():
+        count = await expire_items(session, sid=sid, **options, apply=True)
+        if count != expected:
+            raise RuntimeError(f"Item retention inventory changed for snapshot {sid}")
+        await _restate_counts(session, sid)
+        session.add(AuditEvent(
+            action="RETENTION_ITEMS_EXPIRED", actor_type="SYSTEM", outcome="SUCCESS",
+            tenant_id=resource.tenant_id, resource_id=resource.id, snapshot_id=sid,
+            resource_type=_enum_val(resource.type), resource_name=resource.display_name,
+            details={"policy_id": str(policy.id), "retention_mode": policy.retention_mode,
+                     "basis": policy.item_retention_basis, "cutoff_utc": cutoff.isoformat(),
+                     "expired_items": count},
+        ))
+        stats["expired_items"] = stats.get("expired_items", 0) + count
+    for row in rows:
+        if row.reuse_chain_root_id in plan:
+            await _restate_counts(session, row.id)
 
 
 async def enforce_retention_for_tenant(
@@ -1499,7 +1582,10 @@ async def enforce_retention_for_tenant(
             keep = _archived_keep_ids(snaps, policy)
         if keep is None:
             mode = (policy.retention_mode or "").upper()
-            if mode == "GFS":
+            if mode == "ITEM_LEVEL":
+                await _enforce_item_rule(session, res, policy, snaps, stats, apply=delete_enabled)
+                keep = {s.id for s in snaps}
+            elif mode == "GFS":
                 keep = _gfs_keep_ids(snaps, policy)
             elif mode == "FLAT":
                 keep = _flat_keep_ids(snaps, policy)
