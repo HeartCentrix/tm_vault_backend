@@ -834,6 +834,13 @@ ACTIONS = {
     "RESTORE_CANCELLED": "Restore cancelled by user",
     "RESTORE_PROVIDER_FINISHED": "Azure operation finished after recovery cancellation",
     "EXPORT_TRIGGERED": "Export job triggered",
+    "EXPORT_RUNNING": "Export preparation started",
+    "EXPORT_FAILED": "Export preparation failed",
+    "CHAT_EXPORT_START": "Chat export requested",
+    "CHAT_EXPORT_RUNNING": "Chat export preparation started",
+    "CHAT_EXPORT_FAILED": "Chat export preparation failed",
+    "CHAT_EXPORT_COMPLETED": "Chat export prepared",
+    "CHAT_EXPORT_FORCE_DELETED": "Chat export deleted by administrator",
     "EXPORT_COMPLETED": "Export completed",
     "EXPORT_CANCELLED": "Export cancelled by user",
     "CHAT_EXPORT_CANCELLED": "Chat export cancelled",
@@ -868,7 +875,7 @@ ACTIONS = {
 # Built-in audit filter presets surfaced to the UI via /audit/presets
 AUDIT_PRESETS = [
     {"key": "chat_exports", "label": "Chat exports",
-     "actions": ["CHAT_EXPORT_START", "CHAT_EXPORT_COMPLETED", "CHAT_EXPORT_CANCELLED",
+     "actions": ["CHAT_EXPORT_START", "CHAT_EXPORT_RUNNING", "CHAT_EXPORT_FAILED", "CHAT_EXPORT_COMPLETED", "CHAT_EXPORT_CANCELLED",
                  "CHAT_EXPORT_DOWNLOADED", "CHAT_EXPORT_FORCE_DELETED"]},
 ]
 
@@ -997,9 +1004,31 @@ _JOB_STATUS_LABELS = {
     JobStatus.FAILED: "Failed",
     JobStatus.CANCELLED: "Canceled",
     JobStatus.PARTIAL: "Partial",
+    JobStatus.PENDING: "In Progress",
+    JobStatus.CANCELLING: "In Progress",
     JobStatus.QUEUED: "In Progress",
     JobStatus.RETRYING: "In Progress",
 }
+
+
+def _job_filters(operation, status):
+    """Filter on the same operation and status that the Activity row displays."""
+    from shared.export_jobs import EXPORT_RESTORE_TYPES
+    filters = []
+    op = operation.upper() if operation else None
+    if op in ("RESTORE", "EXPORT"):
+        mode = func.coalesce(func.json_extract_path_text(Job.spec, "restore_type"),
+                             func.json_extract_path_text(Job.spec, "restoreType"), "")
+        via_restore = mode.in_(sorted(EXPORT_RESTORE_TYPES))
+        if op == "EXPORT":
+            filters.append(or_(Job.type == "EXPORT", and_(Job.type == "RESTORE", via_restore)))
+        else:
+            filters.append(and_(Job.type == "RESTORE", ~via_restore))
+    elif op:
+        filters.append(Job.type == op)
+    if status:
+        filters.append(Job.status.in_([state for state, label in _JOB_STATUS_LABELS.items() if label == status]))
+    return filters
 
 
 def _batch_activity_sources(operation, status):
@@ -1018,13 +1047,13 @@ def _batch_activity_sources(operation, status):
 
 
 def _job_activity_row(job, resource_name, issue=""):
-    from shared.export_jobs import export_availability
+    from shared.export_jobs import activity_operation, export_availability
     cached = _running_job_cache.get(str(job.id), {})
     return {
         **export_availability(job),
         "id": str(job.id),
         "start_time": job.created_at.isoformat() if job.created_at else "",
-        "operation": job.type.value if hasattr(job.type, 'value') else str(job.type),
+        "operation": activity_operation(job),
         "object": resource_name,
         "status": _JOB_STATUS_LABELS.get(job.status, "In Progress"),
         "finish_time": job.completed_at.isoformat() if job.completed_at else "",
@@ -1037,8 +1066,7 @@ def _job_activity_row(job, resource_name, issue=""):
 
 async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, operation, limit, status, resource_types=None):
     """RESTORE/EXPORT rows for the batch feed: one row per Job, as group=job shows them."""
-    types = [operation.upper()] if operation else list(_PER_JOB_ACTIVITY_TYPES)
-    filters = [Job.type.in_(types)]
+    filters = [Job.type.in_(_PER_JOB_ACTIVITY_TYPES), *_job_filters(operation, status)]
     if resource_types:
         filters.append(Job.resource_id.in_(select(Resource.id).where(Resource.type.in_(resource_types))))
     if tenant_id:
@@ -1062,6 +1090,17 @@ async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, opera
         for j in jobs
     ]
     return [r for r in rows if not status or r["status"] == status]
+
+
+async def _discovery_rows(db, tenant_id, service, start_date, end_date, operation, status):
+    if (operation and operation.upper() != "DISCOVERY") or status == "Warning":
+        return [], False
+    stmt = _activity_event_query(
+        DISCOVERY_ACTIVITY_ACTIONS, tenant_id=tenant_id, start_date=start_date, end_date=end_date,
+        limit=ACTIVITY_SCAN_CAP, resource_type=service.upper() if service else None,
+    )
+    events = (await db.execute(stmt)).scalars().all()
+    return _discovery_activity_rows(events, status), len(events) >= ACTIVITY_SCAN_CAP
 
 
 def _activity_event_query(actions, *, tenant_id, start_date, end_date, limit,
@@ -1093,7 +1132,7 @@ M365_DOWNLOAD_ACTIONS = (
 async def _download_rows(db, *, tenant_id, service, start_date, end_date, operation, status):
     """Pair authenticated download events before applying status and pagination."""
     if (operation and operation.upper() != "DOWNLOAD") or status == "Warning":
-        return []
+        return [], False
     actions = {"m365": M365_DOWNLOAD_ACTIONS, "azure": AZURE_DOWNLOAD_ACTIONS}.get(
         service, AZURE_DOWNLOAD_ACTIONS + M365_DOWNLOAD_ACTIONS)
     query = _activity_event_query(
@@ -1131,10 +1170,10 @@ async def _download_rows(db, *, tenant_id, service, start_date, end_date, operat
             "start_time": pair[-1].occurred_at.isoformat(),
             "finish_time": event.occurred_at.isoformat() if label != "In Progress" else "",
         })
-    return rows
+    return rows, len(events) >= 2 * ACTIVITY_SCAN_CAP
 
 
-async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, limit, status):
+async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, limit, status, scan=None):
     from shared.batch_rollup import build_batch_rollup_query, shape_batch_row
 
     items = []
@@ -1147,6 +1186,8 @@ async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, li
         offset=0,
     )
     rows = (await activity_phase("batch_db_including_pool", db.execute(stmt))).all()
+    if scan is not None:
+        scan["backup_capped"] = len(rows) >= limit
     for r in rows:
         row = shape_batch_row(r)
         if status and status != "Warning":
@@ -1199,9 +1240,7 @@ def _warning_activity_row(event):
 
 def _deduplicate_discovery_starts(started_sorted, run_sorted):
     # Collapse duplicate STARTEDs (same key, ≤120s apart, no RUN
-    # between) — see the identical block in list_activities' legacy
-    # branch for the full failure story (orphan STARTED steals the
-    # next run's terminal event; feed wedges at "In Progress").
+    # between) so an orphan start cannot claim the next run’s terminal event.
     _dedup_started: List[AuditEvent] = []
     _last_started_at: Dict[Any, datetime] = {}
     for s in started_sorted:
@@ -1369,6 +1408,8 @@ async def _list_activities_batch(
     fetch_limit = ACTIVITY_SCAN_CAP
     items: List[Dict[str, Any]] = []
     backup_timed_out = False
+    discovery_capped = False
+    scan = {}
 
     async with async_session_factory() as db:
         await db.execute(text(f"SET LOCAL statement_timeout = {int(ACTIVITY_ROLLUP_TIMEOUT_MS)}"))
@@ -1379,7 +1420,7 @@ async def _list_activities_batch(
                 async with db.begin_nested():
                     rows = await _batch_backup_activity_rows(
                         db, tenant_id=tenantId, start_date=start_date,
-                        end_date=end_date, limit=fetch_limit, status=status,
+                        end_date=end_date, limit=fetch_limit, status=status, scan=scan,
                     )
                 items.extend(rows)
             except DBAPIError as exc:
@@ -1403,6 +1444,7 @@ async def _list_activities_batch(
                 resource_type=service_key.upper() if service_key else None,
             )
             events = (await activity_phase("discovery_db_including_pool", db.execute(stmt))).scalars().all()
+            discovery_capped = len(events) >= fetch_limit
             items.extend(_discovery_activity_rows(events, status))
         if include_jobs:
             items.extend(await _batch_job_activity_rows(
@@ -1410,7 +1452,7 @@ async def _list_activities_batch(
                 operation=operation, limit=fetch_limit, status=status, resource_types=service_resource_types,
             ))
 
-        downloads = await _download_rows(
+        downloads, downloads_capped = await _download_rows(
             db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
             operation=operation, status=status,
         )
@@ -1419,7 +1461,7 @@ async def _list_activities_batch(
     items.sort(key=lambda it: it.get("start_time") or "", reverse=True)
     total = len(items)
     # Any source hitting the scan cap means `total` is a floor, not a count.
-    capped = total >= ACTIVITY_SCAN_CAP
+    capped = total >= ACTIVITY_SCAN_CAP or discovery_capped or downloads_capped or scan.get("backup_capped", False)
     start_idx = (page - 1) * size
     page_items = items[start_idx:start_idx + size]
     return {
@@ -1687,14 +1729,6 @@ async def list_activities(
         service_resource_types = _resource_types_for_service(service_key)
         service_type_values = {rt.value if hasattr(rt, "value") else str(rt) for rt in service_resource_types} if service_resource_types else None
 
-        # Build status filter
-        status_map = {
-            "Done": JobStatus.COMPLETED,
-            "In Progress": JobStatus.RUNNING,
-            "Failed": JobStatus.FAILED,
-            "Canceled": JobStatus.CANCELLED,
-            "Partial": JobStatus.PARTIAL,
-        }
         include_job_items = status != "Warning" and (operation or "").upper() != "DOWNLOAD"
         include_warning_items = (not operation or operation.upper() == "BACKUP") and (not status or status == "Warning")
 
@@ -1708,11 +1742,7 @@ async def list_activities(
             filters.append(Job.created_at >= datetime.fromisoformat(start_date))
         if end_date:
             filters.append(Job.created_at <= datetime.fromisoformat(end_date))
-        if operation:
-            op_upper = operation.upper()
-            filters.append(Job.type == op_upper)
-        if status and status in status_map:
-            filters.append(Job.status == status_map[status])
+        filters.extend(_job_filters(operation, status))
         if service_key and service_resource_types:
             # A job shows under the service panel when ANY of:
             #  - Its single resource_id points at a resource of this service.
@@ -1781,57 +1811,17 @@ async def list_activities(
             warning_result = await db.execute(warning_stmt)
             warning_events = warning_result.scalars().all()
 
-        # Discovery events: fetch when no operation filter is set, or when the
-        # user specifically asks for DISCOVERY. Status filter "Failed"/"Done"/
-        # "In Progress" maps to outcomes below.
-        include_discovery_items = (
-            (not operation or operation.upper() == "DISCOVERY")
-            and (not status or status in {"Done", "In Progress", "Failed"})
-        )
-        discovery_events: List[AuditEvent] = []
-        discovery_total = 0
-        if include_discovery_items:
-            discovery_filters = [AuditEvent.action.in_(DISCOVERY_ACTIVITY_ACTIONS)]
-            if tenantId:
-                discovery_filters.append(AuditEvent.tenant_id == uuid.UUID(tenantId))
-            if start_date:
-                discovery_filters.append(AuditEvent.occurred_at >= datetime.fromisoformat(start_date))
-            if end_date:
-                discovery_filters.append(AuditEvent.occurred_at <= datetime.fromisoformat(end_date))
-            # serviceType (m365/azure) maps to the resource_type we store on
-            # discovery events ("M365" or "AZURE").
-            if service_key:
-                discovery_filters.append(AuditEvent.resource_type == service_key.upper())
-            discovery_stmt = (
-                select(AuditEvent)
-                .where(and_(*discovery_filters))
-                .order_by(desc(AuditEvent.occurred_at))
-                .limit(max(size, page * size))
-            )
-            # Count one row per discovery run. Each run emits a STARTED event
-            # (and usually a paired RUN); counting STARTED gives the merged-row
-            # count. Legacy RUN-only events (pre-STARTED emission) under-count
-            # slightly and decay with time. discovery_filters[0] is the
-            # action-in filter; re-apply the rest with an exact action match.
-            discovery_total = (await db.execute(
-                select(func.count()).select_from(AuditEvent).where(
-                    and_(AuditEvent.action == "DISCOVERY_STARTED", *discovery_filters[1:])
-                )
-            )).scalar() or 0
-            discovery_result = await db.execute(discovery_stmt)
-            discovery_events = discovery_result.scalars().all()
-
-        # Map jobs to ActivityItem format
-        status_reverse_map = _JOB_STATUS_LABELS
+        discovery, discovery_capped = await _discovery_rows(db, tenantId, service_key, start_date, end_date, operation, status)
+        discovery_total = len(discovery)
 
         items = []
-        single_jobs = [j for j in jobs if j.resource_id is not None]
-        batch_jobs = [j for j in jobs if j.resource_id is None]
+        single_jobs = [j for j in jobs if j.resource_id is not None or j.type in _PER_JOB_ACTIVITY_TYPES]
+        batch_jobs = [j for j in jobs if j.resource_id is None and j.type not in _PER_JOB_ACTIVITY_TYPES]
 
         issues = await _job_issue_texts(db, single_jobs)
         for job in single_jobs:
             resource_name = "Bulk Operation"
-            resource = await db.get(Resource, job.resource_id)
+            resource = await db.get(Resource, job.resource_id) if job.resource_id else None
             if resource:
                 resource_name = resource.display_name
             items.append(_job_activity_row(job, resource_name, issues.get(str(job.id), "")))
@@ -2016,165 +2006,16 @@ async def list_activities(
                     if rid in name_map:
                         preemptive_names[gk] = name_map[rid]
             items.extend(_group_batch_jobs(
-                legacy_groups, status_reverse_map, group_storage,
+                legacy_groups, _JOB_STATUS_LABELS, group_storage,
                 preemptive_names=preemptive_names,
             ))
         # Per-group collapse reduces the post-pagination total.
         job_total -= max(0, len(batch_jobs) - len(groups))
 
-        for event in warning_events:
-            details = event.details or {}
-            message = details.get("message")
-            if not message:
-                if event.action == "RANSOMWARE_SIGNAL":
-                    anomaly = details.get("anomaly_type") or "Anomaly"
-                    avg_prior = details.get("avg_prior_item_count")
-                    current = details.get("current_item_count")
-                    drop_pct = details.get("drop_pct")
-                    deleted_items = details.get("deleted_item_count")
-                    if anomaly == "ITEM_MASS_DELETION" and deleted_items is not None and avg_prior is not None:
-                        pct = f" ({drop_pct}% of live inventory)" if drop_pct is not None else ""
-                        message = f"Ransomware signal: {deleted_items} items deleted{pct}."
-                    elif anomaly == "ITEM_COUNT_DROP" and avg_prior is not None and current is not None:
-                        pct = f" ({drop_pct}% drop)" if drop_pct is not None else ""
-                        message = f"Ransomware signal: item count dropped from avg {avg_prior} to {current}{pct}."
-                    else:
-                        message = f"Ransomware signal detected ({anomaly})."
-                elif event.action == "BACKUP_SKIPPED_SLA_SCOPE":
-                    message = "Backup skipped because the assigned SLA does not cover this resource type."
-                else:
-                    message = ACTIONS.get(event.action, event.action)
-            items.append({
-                "id": f"audit-{event.id}",
-                "start_time": event.occurred_at.isoformat() if event.occurred_at else "",
-                "operation": "BACKUP",
-                "object": event.resource_name or event.resource_type or "Unknown resource",
-                "status": "Warning",
-                "finish_time": event.occurred_at.isoformat() if event.occurred_at else "",
-                "details": message,
-            })
+        items.extend(_warning_activity_row(event) for event in warning_events)
+        items.extend(discovery)
 
-        # Discovery events: pair each DISCOVERY_STARTED with its matching
-        # DISCOVERY_RUN so a single row shows "In Progress" and then flips to
-        # "Done"/"Failed" in place. Pairing key: (tenant_id, resource_type);
-        # earliest STARTED binds to the earliest later RUN for the same key.
-        started_sorted = sorted(
-            (e for e in discovery_events if e.action == "DISCOVERY_STARTED"),
-            key=lambda e: e.occurred_at or datetime.min,
-        )
-        run_sorted = sorted(
-            (e for e in discovery_events if e.action == "DISCOVERY_RUN"),
-            key=lambda e: e.occurred_at or datetime.min,
-        )
-
-        # Collapse duplicate STARTED events. One logical discovery can emit
-        # two STARTED rows (historically: manual trigger → tenant-service
-        # pre-emit + discovery-worker emit, ~1s apart). Greedy pairing then
-        # binds the run's single terminal event to the first STARTED and the
-        # orphan second STARTED steals the NEXT run's terminal event — every
-        # discovery row after the duplicate shows "In Progress" forever.
-        # Two STARTEDs for the same (tenant, resource_type) within 120s with
-        # no RUN between them are one logical start.
-        deduped_started: List[AuditEvent] = []
-        _last_started_at: Dict[Any, datetime] = {}
-        for s in started_sorted:
-            key = (s.tenant_id, s.resource_type)
-            s_at = s.occurred_at or datetime.min
-            prev_at = _last_started_at.get(key)
-            if prev_at is not None and (s_at - prev_at).total_seconds() <= _DUP_STARTED_WINDOW_S:
-                run_between = any(
-                    (r.tenant_id, r.resource_type) == key
-                    and prev_at <= (r.occurred_at or datetime.min) <= s_at
-                    for r in run_sorted
-                )
-                if not run_between:
-                    _last_started_at[key] = s_at
-                    continue
-            _last_started_at[key] = s_at
-            deduped_started.append(s)
-        started_sorted = deduped_started
-        run_buckets: Dict[Any, List[AuditEvent]] = {}
-        for r in run_sorted:
-            run_buckets.setdefault((r.tenant_id, r.resource_type), []).append(r)
-
-        paired_run_ids: Set[Any] = set()
-        paired: List[Tuple[AuditEvent, Optional[AuditEvent]]] = []
-        for s in started_sorted:
-            bucket = run_buckets.get((s.tenant_id, s.resource_type), [])
-            match: Optional[AuditEvent] = None
-            while bucket:
-                candidate = bucket[0]
-                if (candidate.occurred_at or datetime.min) >= (s.occurred_at or datetime.min) \
-                        and candidate.id not in paired_run_ids:
-                    match = candidate
-                    paired_run_ids.add(candidate.id)
-                    bucket.pop(0)
-                    break
-                bucket.pop(0)
-            paired.append((s, match))
-
-        orphan_runs = [r for r in run_sorted if r.id not in paired_run_ids]
-
-        def _render_discovery_row(
-            started: Optional[AuditEvent],
-            run: Optional[AuditEvent],
-        ) -> Optional[Dict[str, Any]]:
-            anchor = started or run
-            if anchor is None:
-                return None
-            details_src = (run.details if run else started.details) or {}
-            disco_type = details_src.get("type") or anchor.resource_type or "Discovery"
-
-            if run is None:
-                disco_status = "In Progress"
-                detail_text = f"{disco_type} discovery in progress"
-                finish_time = ""
-            else:
-                outcome = (run.outcome or "").upper()
-                if outcome == "SUCCESS":
-                    disco_status = "Done"
-                    found = (run.details or {}).get("resourcesFound")
-                    detail_text = f"{disco_type} discovery completed"
-                    if found is not None:
-                        detail_text += f" — {found} resources"
-                elif outcome == "FAILURE":
-                    disco_status = "Failed"
-                    err = (run.details or {}).get("error") or "unknown error"
-                    detail_text = f"{disco_type} discovery failed: {err}"
-                else:
-                    disco_status = "In Progress"
-                    detail_text = f"{disco_type} discovery"
-                finish_time = run.occurred_at.isoformat() if run.occurred_at else ""
-
-            if status and status != disco_status:
-                return None
-
-            anchor_for_id = run or started
-            start_time = (started.occurred_at if started else run.occurred_at)
-            object_name = (started.resource_name if started else None) \
-                or (run.resource_name if run else None) or disco_type
-
-            return {
-                "id": f"discovery-{anchor_for_id.id}",
-                "start_time": start_time.isoformat() if start_time else "",
-                "operation": "DISCOVERY",
-                "object": object_name,
-                "status": disco_status,
-                "finish_time": finish_time,
-                "details": detail_text,
-            }
-
-        for started, run in paired:
-            row = _render_discovery_row(started, run)
-            if row:
-                items.append(row)
-        # Legacy DISCOVERY_RUN events without a matching STARTED still render.
-        for run in orphan_runs:
-            row = _render_discovery_row(None, run)
-            if row:
-                items.append(row)
-
-        downloads = await _download_rows(
+        downloads, downloads_capped = await _download_rows(
             db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
             operation=operation, status=status,
         )
@@ -2186,6 +2027,7 @@ async def list_activities(
 
         return await _attach_activity_copy_work({
             "items": paginated_items,
+            "total_capped": discovery_capped or downloads_capped,
             "total": total,
             "page": page,
             "size": size,
@@ -2213,15 +2055,17 @@ async def export_activity_csv(
     if group is None:
         group = os.environ.get("ACTIVITY_GROUP_DEFAULT", "batch")
     if group == "batch":
-        data = await _list_activities_batch(
-            tenantId=tenantId, serviceType=serviceType,
+        data = await list_activities(
+            tenantId=tenantId, serviceType=serviceType, group="batch",
             start_date=start_date, end_date=end_date,
             operation=operation, status=status,
-            page=1, size=5000,
+            page=1, size=ACTIVITY_SCAN_CAP,
         )
         if data["backup_rollup_timed_out"]:
             # An export without its backup rows would read as a complete record.
             raise HTTPException(status_code=503, detail="Activity backup rows timed out; retry the export.")
+        if data.get("total_capped") or data.get("has_more"):
+            raise HTTPException(422, "Activity scan limit reached. Narrow the date range and retry.")
         output = io.StringIO()
         writer = SafeCsvWriter(csv.writer(output))
         writer.writerow([
@@ -2253,14 +2097,7 @@ async def export_activity_csv(
             media_type="text/csv",
             headers={"Content-Disposition": "attachment; filename=activities.csv"},
         )
-    status_map = {
-        "Done": JobStatus.COMPLETED,
-        "In Progress": JobStatus.RUNNING,
-        "Failed": JobStatus.FAILED,
-        "Canceled": JobStatus.CANCELLED,
-        "Partial": JobStatus.PARTIAL,
-    }
-
+    from shared.export_jobs import activity_operation
     async with async_session_factory() as db:
         service_key = _parse_service_type(serviceType)
         service_resource_types = _resource_types_for_service(service_key)
@@ -2273,10 +2110,7 @@ async def export_activity_csv(
             filters.append(Job.created_at >= datetime.fromisoformat(start_date))
         if end_date:
             filters.append(Job.created_at <= datetime.fromisoformat(end_date))
-        if operation:
-            filters.append(Job.type == operation.upper())
-        if status and status in status_map:
-            filters.append(Job.status == status_map[status])
+        filters.extend(_job_filters(operation, status))
         if service_key and service_resource_types:
             # Mirror the /activity filter so CSV exports include bulk
             # MANUAL_BATCH jobs whose batched resources belong to this
@@ -2308,7 +2142,7 @@ async def export_activity_csv(
         jobs = []
         if (operation or "").upper() != "DOWNLOAD":
             jobs = (await db.execute(stmt)).scalars().all()
-        downloads = await _download_rows(
+        downloads, downloads_capped = await _download_rows(
             db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
             operation=operation, status=status,
         )
@@ -2324,14 +2158,23 @@ async def export_activity_csv(
             writer.writerow([
                 str(job.id),
                 job.created_at.isoformat() if job.created_at else "",
-                job.type.value if hasattr(job.type, 'value') else str(job.type),
+                activity_operation(job),
                 str(job.resource_id) if job.resource_id else "Bulk",
                 job.status.value if hasattr(job.status, 'value') else str(job.status),
                 job.completed_at.isoformat() if job.completed_at else "",
                 _compute_details(job, issues.get(str(job.id), "")),
             ])
 
-        for row in downloads:
+        events, discovery_capped = await _discovery_rows(db, tenantId, service_key, start_date, end_date, operation, status)
+        if discovery_capped or downloads_capped:
+            raise HTTPException(422, "Activity scan limit reached. Narrow the date range and retry.")
+        if (not operation or operation.upper() == "BACKUP") and (not status or status == "Warning"):
+            stmt = _activity_event_query(
+                WARNING_ACTIVITY_ACTIONS, tenant_id=tenantId, start_date=start_date, end_date=end_date,
+                limit=None, resource_types=svc_types if service_key and service_resource_types else None,
+            )
+            events.extend(_warning_activity_row(event) for event in (await db.execute(stmt)).scalars().all())
+        for row in downloads + events:
             writer.writerow([row[key] for key in (
                 "id", "start_time", "operation", "object", "status", "finish_time", "details"
             )])

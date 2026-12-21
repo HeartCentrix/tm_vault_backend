@@ -37,5 +37,5 @@ def recovery_scope(job, resource, actor=None):
 async def audit_recovery(scope, action, outcome, **extra):
     # Never attach raw request, exception, message or provider result fields.
     fields = {**scope, "details": {**scope["details"], **extra}}
-    actor_type = "USER" if action.endswith(("_TRIGGERED", "_CANCELLED")) else "WORKER"
+    actor_type = "USER" if action.endswith(("_TRIGGERED", "_CANCELLED", "_START")) else "WORKER"
     await emit_audit_event(**fields, actor_type=actor_type, action=action, outcome=outcome)

@@ -47,7 +47,7 @@ async def test_thread_consumer_uploads_encrypted_zip_with_exact_download_route_o
         await db.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
             .values(status=models.SnapshotStatus.COMPLETED))
         parent = await db.scalar(select(models.SnapshotItem).where(models.SnapshotItem.snapshot_id == scope.snapshot_id))
-        spec = {"resourceId": str(scope.resource_id), "snapshotIds": [str(scope.snapshot_id)],
+        spec = {"userId": str(uuid4()), "resourceId": str(scope.resource_id), "snapshotIds": [str(scope.snapshot_id)],
             "itemIds": [str(parent.id)], "exportFormat": "JSON"}
         db.add(models.Job(id=export_id, type=models.JobType.EXPORT, tenant_id=store.tenant,
             status=models.JobStatus.RUNNING, spec=spec))
@@ -122,6 +122,8 @@ async def test_thread_consumer_uploads_encrypted_zip_with_exact_download_route_o
     monkeypatch.setattr(router, "get_store_by_id", exact_store)
     monkeypatch.setattr(thread_consumer, "async_session_factory", store.factory)
     monkeypatch.setattr(thread_consumer, "publish", AsyncMock())
+    audits = AsyncMock()
+    monkeypatch.setattr(thread_consumer, "emit_audit_event", audits)
     monkeypatch.setattr(thread_consumer.settings, "RETRY_DELAY_MS", 1)
     async with store.factory() as db:
         job = await db.get(models.Job, export_id)
@@ -129,6 +131,11 @@ async def test_thread_consumer_uploads_encrypted_zip_with_exact_download_route_o
     async with store.factory() as db:
         job = await db.get(models.Job, export_id)
         result = job.result
+        started, finished = [c.kwargs for c in audits.await_args_list]
+        assert started["action"] == "CHAT_EXPORT_RUNNING" and started["outcome"] == "IN_PROGRESS"
+        assert finished["action"] == ("CHAT_EXPORT_COMPLETED" if runtime_ready else "CHAT_EXPORT_FAILED")
+        assert finished["actor_id"] == spec["userId"] and finished["snapshot_id"] == str(scope.snapshot_id)
+        assert "signed_url" not in str(finished) and job.completed_at
         if not runtime_ready:
             assert job.status == models.JobStatus.FAILED
             assert "configured encryption runtime is unavailable" in result["error"]["message"]
@@ -231,10 +238,11 @@ async def test_cancel_thread_stops_blocked_export_and_audits_once(
     from shared.export_jobs import run_export
 
     jid = uuid4()
+    actor = {"id": str(uuid4()), "email": "operator@example.invalid"}
     status = models.JobStatus.CANCELLING if before_pickup else models.JobStatus.RUNNING
     async with store.factory.begin() as session:
         session.add(models.Job(id=jid, type=models.JobType.EXPORT, status=status, tenant_id=store.tenant,
-                               resource_id=store.resource, spec={"kind": "chat_export_thread"}))
+                               resource_id=store.resource, spec={"kind": "chat_export_thread", "cancelled_by": actor}))
     audits = AsyncMock()
     monkeypatch.setattr(thread_consumer, "publish", AsyncMock())
     monkeypatch.setattr(thread_consumer, "emit_audit_event", audits)
@@ -265,3 +273,5 @@ async def test_cancel_thread_stops_blocked_export_and_audits_once(
         assert job.status == models.JobStatus.CANCELLED and job.completed_at
     audits.assert_awaited_once()
     assert audits.await_args.kwargs["action"] == "CHAT_EXPORT_CANCELLED"
+    assert audits.await_args.kwargs["actor_id"] == actor["id"]
+    assert audits.await_args.kwargs["actor_type"] == "USER"

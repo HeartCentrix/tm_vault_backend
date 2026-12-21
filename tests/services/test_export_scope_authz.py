@@ -186,6 +186,10 @@ def _no_audit_calls(monkeypatch):
     """The trigger handlers fire a best-effort audit POST inside try/except.
     Make it fail instantly instead of doing DNS for audit-service."""
     import httpx
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(_js.settings, "RABBITMQ_ENABLED", True)
+    monkeypatch.setattr(_js.message_bus, "exchange", object())
+    monkeypatch.setattr(_js.message_bus, "publish", AsyncMock())
 
     class _Boom:
         def __init__(self, *a, **k):

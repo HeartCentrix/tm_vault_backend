@@ -1,7 +1,8 @@
 """Export jobs can enter through either the export or the restore API."""
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from shared.models import JobStatus, JobType
+from shared.models import Job, JobStatus, JobType
 
 EXPORT_RESTORE_TYPES = frozenset({"EXPORT_ZIP", "EXPORT_PST", "DOWNLOAD"})
 
@@ -12,6 +13,49 @@ def is_export_job(job):
     return kind == JobType.EXPORT or (
         kind == JobType.RESTORE and spec.get("restore_type") in EXPORT_RESTORE_TYPES
     )
+
+
+def activity_operation(job):
+    """Older restore endpoints store downloads as RESTORE jobs."""
+    kind = getattr(job.type, "value", job.type)
+    spec = getattr(job, "spec", None) or {}
+    if kind == "RESTORE" and (spec.get("restore_type") or spec.get("restoreType")) in EXPORT_RESTORE_TYPES:
+        return "EXPORT"
+    return kind
+
+
+@asynccontextmanager
+async def export_dispatch(db, job, resource, bus):
+    """Record the request before publishing. A lost confirm may follow pickup."""
+    from fastapi import HTTPException
+    from shared.config import settings
+    from shared.m365_recovery import recovery_scope, audit_recovery
+
+    scope = recovery_scope(job, resource)
+    spec = job.spec or {}
+    snapshots = spec.get("snapshot_ids") or spec.get("snapshotIds") or []
+    items = spec.get("item_ids") or spec.get("itemIds") or []
+    chat = spec.get("kind") == "chat_export_thread"
+    await audit_recovery(scope, "CHAT_EXPORT_START" if chat else "EXPORT_TRIGGERED", "IN_PROGRESS",
+                         restoreType=scope["details"]["restore_type"],
+                         snapshotIds=snapshots, itemIds=items,
+                         snapshotCount=len(snapshots), itemCount=len(items))
+    job_id = job.id
+    try:
+        if not settings.RABBITMQ_ENABLED or not bus.exchange:
+            raise RuntimeError("Export queue unavailable")
+        yield
+    except Exception:
+        await db.rollback()
+        current = await db.get(Job, job_id, populate_existing=True, with_for_update=True)
+        if current.status in (JobStatus.PENDING, JobStatus.QUEUED):
+            current.status = JobStatus.FAILED
+            current.completed_at = datetime.utcnow()
+            current.error_message = "Export could not be queued"
+            await db.commit()
+            await audit_recovery(scope, "CHAT_EXPORT_FAILED" if chat else "EXPORT_FAILED", "FAILURE", stage="dispatch")
+            raise HTTPException(503, "Export could not be queued") from None
+        await db.commit()
 
 
 def export_availability(job, *, now=None):

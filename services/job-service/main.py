@@ -27,7 +27,7 @@ from shared.schemas import (
 from shared.message_bus import message_bus, create_backup_message, create_restore_message, AZURE_RESTORE_QUEUE_BY_TYPE
 from shared.azure_recovery import audit_restore
 from shared.m365_recovery import audit_recovery, recovery_scope
-from shared.export_jobs import EXPORT_RESTORE_TYPES
+from shared.export_jobs import EXPORT_RESTORE_TYPES, export_dispatch
 from shared.batch_pending import classify_scope, BatchPendingState
 from shared.audit import emit_backup_triggered, internal_audit_headers
 from shared.job_outcome import job_outcome
@@ -1239,15 +1239,10 @@ async def _cancel_export(db, job, user):
         if await db.scalar(select(Job.status).where(Job.id == job.id)) == JobStatus.CANCELLED:
             return None
         raise HTTPException(409, detail="Export already finished")
-    payload = {
-        "action": "EXPORT_CANCELLED", "outcome": "CANCELLED", "job_id": str(job.id),
-        "tenant_id": str(job.tenant_id), "resource_id": str(job.resource_id) if job.resource_id else None,
-        "actor_type": "USER", "actor_id": str(user["id"]) if user.get("id") else None,
-        "actor_email": user.get("email"), "details": {"restore_type": (job.spec or {}).get("restore_type")},
-    }
+    resource = await db.get(Resource, job.resource_id) if job.resource_id else None
+    scope = recovery_scope(job, resource, user)
     await db.commit()
-    from shared.audit import emit_audit_event
-    await emit_audit_event(**payload)
+    await audit_recovery(scope, "EXPORT_CANCELLED", "CANCELLED")
 
 
 async def _cancel_recovery(db, job, resource, user):
@@ -2803,7 +2798,7 @@ async def trigger_restore(
     if resource_type in AZURE_RESTORE_QUEUE_BY_TYPE or restore_type not in EXPORT_RESTORE_TYPES:
         return await _dispatch_recovery(db, job, resource, spec, resource_type)
 
-    if settings.RABBITMQ_ENABLED:
+    async with export_dispatch(db, job, resource, message_bus):
         restore_message = create_restore_message(
             job_id=str(job.id),
             restore_type=restore_type,
@@ -2853,36 +2848,9 @@ async def trigger_restore(
         queue = restore_message.get("queue") or pick_restore_queue(total_bytes=total_bytes)
         await message_bus.publish(queue, restore_message, priority=restore_message.get("priority", 5))
 
-    # Audit trail — RESTORE_TRIGGERED. Mirrors the BACKUP_TRIGGERED
-    # emission so the audit feed and the activity page have matching
-    # lifecycle entries for restore jobs. Non-blocking: if audit-service
-    # is down we don't fail the restore.
-    try:
-        import httpx as _httpx
-        async with _httpx.AsyncClient(timeout=5.0) as _client:
-            await _client.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
-                "action": "RESTORE_TRIGGERED",
-                "tenant_id": tenant_id,
-                "actor_type": "USER",
-                "actor_id": str(user.get("id")) if user.get("id") else None,
-                "actor_email": user.get("email"),
-                "resource_id": resource_id,
-                "resource_type": resource_type,
-                "outcome": "PENDING",
-                "job_id": str(job.id),
-                "details": {
-                    "restore_type": restore_type,
-                    "snapshot_count": len(snapshot_ids),
-                    "item_count": len(item_ids),
-                    "azure_restore_mode": spec.get("azureRestoreMode"),
-                },
-            })
-    except Exception:
-        pass
-
     return {
         "jobId": str(job.id),
-        "status": "QUEUED",
+        "status": job.status.value,
         "restoreType": restore_type,
         "snapshotCount": len(snapshot_ids),
         "itemCount": len(item_ids),
@@ -2960,6 +2928,7 @@ async def trigger_export(
 
     tenant_id = None
     resource_id = None
+    resource = None
     resource_type = None
     snapshot = None
     if snapshot_ids:
@@ -3013,7 +2982,7 @@ async def trigger_export(
 
     job = Job(
         id=uuid4(),
-        type=JobType.EXPORT,
+        type=JobType.RESTORE if restore_type in ("IN_PLACE", "CROSS_USER", "CROSS_RESOURCE") else JobType.EXPORT,
         tenant_id=UUID(tenant_id) if tenant_id else None,
         resource_id=UUID(resource_id) if resource_id else None,
         status=JobStatus.QUEUED,
@@ -3023,7 +2992,11 @@ async def trigger_export(
     db.add(job)
     await db.commit()  # commit before publish so worker finds job
 
-    if settings.RABBITMQ_ENABLED:
+    if job.type == JobType.RESTORE:
+        await _dispatch_recovery(db, job, resource, spec, resource_type)
+        return {"jobId": str(job.id)}
+
+    async with export_dispatch(db, job, resource, message_bus):
         # Reuse the restore pipeline: restore-worker already has EXPORT_ZIP,
         # EXPORT_PST, and DOWNLOAD handlers routed off its restore queues.
         # Publishing here means the dedicated export.normal queue stays
@@ -3070,39 +3043,6 @@ async def trigger_export(
             include_attachments=bool(spec.get("includeAttachments", True)),
         )
         await message_bus.publish(queue, restore_message, priority=restore_message.get("priority", 5))
-    else:
-        print(f"[JOB_SERVICE] RabbitMQ not enabled, export job {job.id} will stay QUEUED")
-
-    # Audit: EXPORT_TRIGGERED — captures who exported what, when, and which
-    # items/snapshots are in scope so the trail is reconstructable for
-    # compliance review. Non-blocking: if audit-service is down we don't
-    # fail the export itself.
-    try:
-        import httpx as _httpx
-        async with _httpx.AsyncClient(timeout=5.0) as _c:
-            await _c.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
-                "action": "EXPORT_TRIGGERED",
-                "tenant_id": tenant_id,
-                "actor_type": "USER",
-                # The route is authenticated now, so the trail can name who
-                # asked instead of recording an anonymous export.
-                "actor_id": str(user.get("id")) if user.get("id") else None,
-                "actor_email": user.get("email"),
-                "resource_id": resource_id,
-                "resource_type": resource_type,
-                "outcome": "SUCCESS",
-                "job_id": str(job.id),
-                "details": {
-                    "restoreType": restore_type,
-                    "snapshotIds": snapshot_ids,
-                    "itemIds": item_ids,
-                    "itemCount": len(item_ids),
-                    "snapshotCount": len(snapshot_ids),
-                },
-            })
-    except Exception:
-        pass
-
     return {"jobId": str(job.id)}
 
 

@@ -1648,7 +1648,7 @@ class RestoreWorker:
                         if resumed:
                             print(f"[{self.worker_id}] job={job_id} was already {_status_name}: "
                                   f"resuming, items already restored are skipped", flush=True)
-                    if getattr(_existing, "type", None) == JobType.RESTORE and not is_export_job(_existing):
+                    if getattr(_existing, "type", None) in (JobType.RESTORE, JobType.EXPORT):
                         resource = await session.get(Resource, _existing.resource_id) if _existing.resource_id else None
                         scope = recovery_scope(_existing, resource)
                     # Update job status — flip to RUNNING and seed
@@ -1821,9 +1821,9 @@ class RestoreWorker:
                     persist_failed = False
                     try:
                         await session.rollback()
-                        if scope is None and restore_type not in _EXPORT_RESTORE_TYPES:
+                        if scope is None:
                             current = await session.get(Job, job_id)
-                            if getattr(current, "type", None) == JobType.RESTORE:
+                            if getattr(current, "type", None) in (JobType.RESTORE, JobType.EXPORT):
                                 resource = await session.get(Resource, current.resource_id) if current.resource_id else None
                                 scope = recovery_scope(current, resource)
                         fenced = catalogue_operation or isinstance(e, ChatCatalogueIntegrityError)
@@ -7019,9 +7019,12 @@ class RestoreWorker:
             scope = dict(job_id=str(job_id), tenant_id=message.get("tenantId"),
                          resource_id=message.get("resourceId"), resource_type=message.get("resourceType"),
                          details={"restore_type": message.get("restoreType", "IN_PLACE")})
+        exporting = scope["details"]["restore_type"] in _EXPORT_RESTORE_TYPES
+        if exporting:
+            action = action.replace("RESTORE_", "EXPORT_", 1)
         counts = {}
         if result:
-            counts["restored_count"] = result.get("restored_count", result.get("exported_count", 0))
+            counts["exported_count" if exporting else "restored_count"] = result.get("restored_count", result.get("exported_count", 0))
             counts["failed_count"] = result.get("failed_count", 0)
             if result.get("done_with_errors"):
                 counts["done_with_errors"] = True

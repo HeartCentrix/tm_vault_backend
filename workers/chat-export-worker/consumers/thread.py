@@ -22,6 +22,7 @@ from shared.azure_storage import (
 from shared.config import settings
 from shared.export_jobs import run_export
 from shared.audit import emit_audit_event
+from shared.m365_recovery import recovery_scope
 
 from workers.chat_export_worker.progress import publish
 from workers.chat_export_worker.scope import resolve
@@ -137,9 +138,9 @@ async def _settle_cancellation(sess, job_id):
     changed = await _update_job(sess, job_id, status=JobStatus.CANCELLED, completed_at=datetime.utcnow())
     if changed:
         job = await sess.get(Job, UUID(str(job_id)), populate_existing=True)
+        actor = (job.spec or {}).get("cancelled_by") or {}
         await emit_audit_event(action="CHAT_EXPORT_CANCELLED", outcome="CANCELLED",
-                               actor_type="SYSTEM", job_id=str(job_id), tenant_id=str(job.tenant_id),
-                               resource_id=str(job.resource_id) if job.resource_id else None)
+                               actor_type="USER" if actor else "SYSTEM", **recovery_scope(job, None, actor))
     if changed or await _check_cancelled(sess, job_id):
         await publish(job_id, "cancelled", {})
 
@@ -149,14 +150,13 @@ async def consume_thread(message: aio_pika.IncomingMessage) -> None:
         body = json.loads(message.body)
         job_id = body["jobId"]
         log.info("job_started id=%s", job_id)
-        await publish(job_id, "progress", {"stage": "resolving", "percent": 5})
 
         async with async_session_factory() as sess:
             job = (await sess.execute(select(Job).where(Job.id == job_id))).scalar_one()
             if job.status == JobStatus.CANCELLING:
                 await _settle_cancellation(sess, job_id)
                 return
-            if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
+            if job.status not in _ACTIVE_EXPORT_STATUSES:
                 # Terminal already — e.g. a broker redelivery after a crash
                 # that landed between the COMPLETED commit and the ack, or a
                 # job an operator/reclaim already failed. Re-running would
@@ -182,7 +182,17 @@ async def _execute_export_job(sess, job_id, spec, job):
     from shared.chat_catalogue_gc import catalogue_read_pin
     from shared.chat_catalogue import ChatCatalogueIntegrityError
     from shared.models import SnapshotItem
+    fields = recovery_scope(job, None)
+    fields["details"]["restore_type"] = "CHAT_THREAD"
     try:
+        claimed = await sess.execute(update(Job).where(Job.id == job_id, Job.status.in_(_ACTIVE_EXPORT_STATUSES))
+                                     .values(status=JobStatus.RUNNING))
+        await sess.commit()
+        if not claimed.rowcount:
+            await _settle_cancellation(sess, job_id)
+            return
+        await emit_audit_event(action="CHAT_EXPORT_RUNNING", outcome="IN_PROGRESS", actor_type="WORKER", **fields)
+        await publish(job_id, "progress", {"stage": "resolving", "percent": 5})
         snapshot_ids = [UUID(str(value)) for value in spec.get("snapshotIds", [])]
         if not snapshot_ids and spec.get("itemIds"):
             snapshot_ids = list((await sess.scalars(select(SnapshotItem.snapshot_id).where(
@@ -194,7 +204,7 @@ async def _execute_export_job(sess, job_id, spec, job):
             scope = await resolve(sess, resource_id=spec["resourceId"],
                 snapshot_ids=spec.get("snapshotIds") or [], thread_path=spec.get("threadPath"),
                 item_ids=spec.get("itemIds") or [], chat_id=spec.get("chatId"))
-            await _run_pipeline(sess, job_id, spec, scope, job, read_lease=read_lease)
+            await _run_pipeline(sess, job_id, spec, scope, job, read_lease=read_lease, audit_fields=fields)
     except Exception as exc:
         log.exception("job_failed id=%s", job_id)
         await sess.rollback()
@@ -202,15 +212,16 @@ async def _execute_export_job(sess, job_id, spec, job):
             "capture_integrity_error" if isinstance(exc, ChatCatalogueIntegrityError) else "pipeline_error")
         failed = await sess.execute(update(Job).where(Job.id == job_id)
             .where(Job.status.in_(_ACTIVE_EXPORT_STATUSES))
-            .values(status=JobStatus.FAILED, result={"error": {"code": code, "message": str(exc)}}))
+            .values(status=JobStatus.FAILED, completed_at=datetime.utcnow(), result={"error": {"code": code, "message": str(exc)}}))
         await sess.commit()
         if not failed.rowcount:
             await _settle_cancellation(sess, job_id)
             return
+        await emit_audit_event(action="CHAT_EXPORT_FAILED", outcome="FAILURE", actor_type="WORKER", **fields)
         await publish(job_id, "error", {"code": code, "message": str(exc)})
 
 
-async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> None:
+async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None, audit_fields=None) -> None:
     catalogue_export = bool(getattr(scope, "catalogue_snapshot_ids", ()))
     if catalogue_export and read_lease is None:
         from shared.chat_catalogue import ChatCatalogueIntegrityError
@@ -397,6 +408,11 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> N
     if (upd.rowcount or 0) == 0:
         await _settle_cancellation(sess, job_id)
         return
+    if audit_fields:
+        details = {**audit_fields["details"], "exported_count": len(render_messages),
+                   "unavailable_attachment_count": summary.get("unavailable_attachment_count", 0)}
+        await emit_audit_event(action="CHAT_EXPORT_COMPLETED", outcome="SUCCESS", actor_type="WORKER",
+                               **{**audit_fields, "details": details})
     try:
         await publish(
             job_id, "complete",
