@@ -1680,7 +1680,7 @@ class GraphClient:
         from shared.graph_batch import BatchClient
         return await BatchClient(self).batch(requests)
 
-    async def _post(self, url: str, payload: Dict[str, Any], headers: Optional[Dict] = None) -> Dict[str, Any]:
+    async def _post(self, url: str, payload: Dict[str, Any] | bytes, headers: Optional[Dict] = None) -> Dict[str, Any]:
         """Make authenticated POST request"""
         _assert_graph_target(url)
         token = await self._get_token()
@@ -1688,7 +1688,8 @@ class GraphClient:
             req_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
             if headers:
                 req_headers.update(headers)
-            resp = await resend_on_429(lambda: client.post(url, headers=req_headers, json=payload))
+            body = {"content": payload} if isinstance(payload, bytes) else {"json": payload}
+            resp = await resend_on_429(lambda: client.post(url, headers=req_headers, **body))
             resp.raise_for_status()
             return resp.json() if resp.content else {}  # $ref writes answer 204 with no body
 

@@ -1161,7 +1161,7 @@ def _graph_reason(exc) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _created_task_object_id(response) -> str:
+def _created_object_id(response) -> str:
     target = response.get("id") if isinstance(response, dict) else None
     if not isinstance(target, str) or not target.strip():
         raise ValueError("Graph create returned no destination id")
@@ -2376,6 +2376,7 @@ class RestoreWorker:
                 continue
             if resource_type == "ONENOTE":
                 result = await self._restore_onenote_items(session, resource, resource_items, tenant)
+                workload_actions.extend(result.get("manual_actions", []))
                 restored_count += result.get("restored_count", 0)
                 failed_count += result.get("failed_count", 0)
                 continue
@@ -6307,13 +6308,31 @@ class RestoreWorker:
 
         return pages_by_id
 
-    async def _restore_onenote_pages(self, graph_client, user_id, items, sec_id_map, manual_actions):
+    async def _restore_onenote_pages(self, graph_client, user_id, items, sec_id_map, manual_actions, prior, create):
+        from html import escape
+        from shared.onenote_page import page_request
+
+        async def load(row):
+            data = await self._load_snapshot_item_bytes(row, "onenote")
+            if data is not None:
+                verify_drive_bytes(row, data, getattr(row, "content_size", None))
+            return data
+
         restored, failed = 0, 0
+        resources = {}
+        for item in items:
+            if item.item_type == "ONENOTE_RESOURCE":
+                page_id = self._get_item_metadata(item).get("pageId")
+                resources.setdefault(page_id, []).append(item)
+
         for bundle in self._onenote_page_bundles(items).values():
             page_item = bundle.get("page")
             content_item = bundle.get("content")
             if not page_item:
+                failed += 1
+                manual_actions.append(f"{content_item.external_id}: page metadata missing.")
                 continue
+            attached = resources.pop(page_item.external_id, [])
             meta = self._get_item_metadata(page_item)
             raw = meta.get("raw", {})
             title = raw.get("title") or page_item.name or "(Untitled)"
@@ -6324,32 +6343,54 @@ class RestoreWorker:
                 failed += 1
                 continue
 
+            saved = prior.get(str(getattr(page_item, "id", None)))
+            if saved:
+                state, target, _ = saved
+                if state in ("done", "placeholder") and target:
+                    restored += 1
+                    if state == "done":
+                        continue
+                    manual_actions.append(f"{title}: previously restored as a placeholder.")
+                else:
+                    manual_actions.append(f"{title}: check destination for an interrupted page creation.")
+                failed += 1
+                continue
+
             # Build HTML body — prefer the captured content blob, else a title-only placeholder
             html_bytes: Optional[bytes] = None
             if content_item:
                 try:
-                    html_bytes = await self._load_snapshot_item_bytes(content_item, "onenote")
+                    html_bytes = await load(content_item)
                 except Exception as exc:
                     # Object-store read errors are per-page: they must not
                     # unwind into restore_in_place and fail the whole job.
                     manual_actions.append(f"{title}: page content blob unreadable — {str(exc)[:200]}")
                     failed += 1
                     continue
-            if not html_bytes:
-                html_bytes = (f"<html><head><title>{title}</title></head>"
-                              f"<body><h1>{title}</h1><p>(content not captured)</p></body></html>").encode()
+            placeholder = not html_bytes
+            if placeholder:
+                safe_title = escape(title)
+                html_bytes = (f"<html><head><title>{safe_title}</title></head>"
+                              f"<body><h1>{safe_title}</h1><p>(content not captured)</p></body></html>").encode()
                 manual_actions.append(f"{title}: no ONENOTE_PAGE_CONTENT captured; placeholder body used.")
             try:
-                await graph_client._post(
+                body, media_type = await page_request(html_bytes, attached, load)
+                await create(
+                    page_item,
                     f"{graph_client.GRAPH_URL}/users/{user_id}/onenote/sections/{new_sec_id}/pages",
-                    html_bytes,
-                    headers={"Content-Type": "text/html"},
+                    body, headers={"Content-Type": media_type}, placeholder=placeholder,
                 )
                 restored += 1
+                if placeholder:
+                    failed += 1
             except Exception as exc:
                 manual_actions.append(f"{title}: page create failed — {str(exc)[:200]}")
                 failed += 1
 
+        orphaned = sum(map(len, resources.values()))
+        if orphaned:
+            manual_actions.append(f"{orphaned} inline resource(s) skipped: parent page not selected or missing.")
+            failed += orphaned
         return restored, failed
 
     async def _restore_onenote_items(
@@ -6366,19 +6407,33 @@ class RestoreWorker:
           2. Create sections under the new notebooks
           3. Create pages with HTML body (from ONENOTE_PAGE_CONTENT blob) under the new sections
 
-        ONENOTE_RESOURCE items (inline images/attachments) are not auto-restored because
-        Graph returns new resource URLs that don't match the old src attributes in the
-        HTML — a proper fix requires upload-then-rewrite-src which we flag as manual.
-
-        Re-run after a worker restart: nothing to skip. The OneNote API refuses app-only tokens (401 since
-        2025-03-31, live 2026-12-10), so this restore creates nothing. If it ever runs delegated, a re-run
-        makes every page again: match pages by title + createdDateTime since the job then."""
+        Pages with captured images and files use multipart requests. Page failures
+        are counted independently so unaffected pages can still be restored."""
         graph_client = await self.get_graph_client(tenant)
         user_id = target_resource.external_id
         restored, failed = 0, 0
         manual_actions: List[str] = []
         nb_id_map: Dict[str, str] = {}   # old notebook id → new
         sec_id_map: Dict[str, str] = {}  # old section id → new
+
+        receipts = self._job_receipts()
+        prior = await receipts.load() if receipts is not None and job_resumed() else {}
+
+        async def create(item, url, body, headers=None, *, placeholder=False):
+            # A crash after Graph accepts a POST can leave its outcome unknown.
+            # Require reconciliation before issuing another non-idempotent write.
+            key = str(item.id) if receipts is not None else None
+            saved = prior.get(key)
+            if saved:
+                if saved[0] == "done" and saved[1]:
+                    return saved[1]
+                raise ValueError("Interrupted creation. Check destination before retrying.")
+            if key:
+                await receipts.mark(key, "pending")
+            target = _created_object_id(await graph_client._post(url, body, headers=headers))
+            if key:
+                await receipts.mark(key, "placeholder" if placeholder else "done", target)
+            return target
 
         # Pass 1: notebooks
         for item in [i for i in items if i.item_type == "ONENOTE_NOTEBOOK"]:
@@ -6389,11 +6444,11 @@ class RestoreWorker:
                 failed += 1
                 continue
             try:
-                created = await graph_client._post(
+                nb_id_map[item.external_id] = await create(
+                    item,
                     f"{graph_client.GRAPH_URL}/users/{user_id}/onenote/notebooks",
                     {"displayName": display_name},
                 )
-                nb_id_map[item.external_id] = created.get("id")
                 restored += 1
             except Exception as exc:
                 manual_actions.append(f"{display_name} (notebook): create failed — {str(exc)[:200]}")
@@ -6411,11 +6466,11 @@ class RestoreWorker:
                 failed += 1
                 continue
             try:
-                created = await graph_client._post(
+                sec_id_map[item.external_id] = await create(
+                    item,
                     f"{graph_client.GRAPH_URL}/users/{user_id}/onenote/notebooks/{new_nb_id}/sections",
                     {"displayName": display_name},
                 )
-                sec_id_map[item.external_id] = created.get("id")
                 restored += 1
             except Exception as exc:
                 manual_actions.append(f"{display_name} (section): create failed — {str(exc)[:200]}")
@@ -6423,18 +6478,10 @@ class RestoreWorker:
 
         # Pass 3: pages — prefer ONENOTE_PAGE_CONTENT (HTML) over ONENOTE_PAGE (metadata)
         pages_restored, pages_failed = await self._restore_onenote_pages(
-            graph_client, user_id, items, sec_id_map, manual_actions,
+            graph_client, user_id, items, sec_id_map, manual_actions, prior, create,
         )
         restored += pages_restored
         failed += pages_failed
-
-        # Inline resources — currently not auto-restored (see docstring)
-        resource_count = sum(1 for i in items if i.item_type == "ONENOTE_RESOURCE")
-        if resource_count:
-            manual_actions.append(
-                f"{resource_count} inline resource(s) skipped: Graph assigns new URLs on upload "
-                "that don't match stored HTML src attributes. Re-upload via the OneNote UI."
-            )
 
         return {
             "restored_count": restored,
@@ -6558,7 +6605,7 @@ class RestoreWorker:
                     f"{graph_client.GRAPH_URL}/planner/plans",
                     {"owner": group_id, "title": title},
                 )
-                new_id = _created_task_object_id(created)
+                new_id = _created_object_id(created)
                 plan_id_map[item.external_id] = new_id
                 await _receipt(receipts, item, new_id)
                 restored += 1
@@ -6592,7 +6639,7 @@ class RestoreWorker:
             await _receipt(receipts, item, None, "pending")
             try:
                 created = await graph_client._post(f"{graph_client.GRAPH_URL}/planner/buckets", payload)
-                new_id = _created_task_object_id(created)
+                new_id = _created_object_id(created)
                 bucket_id_map[item.external_id] = new_id
                 await _receipt(receipts, item, new_id)
                 restored += 1
@@ -6636,7 +6683,7 @@ class RestoreWorker:
                 created = await graph_client._post(
                     f"{graph_client.GRAPH_URL}/planner/tasks", payload,
                 )
-                new_id = _created_task_object_id(created)
+                new_id = _created_object_id(created)
                 task_id_map[item.external_id] = new_id
                 await _receipt(receipts, item, new_id)
                 restored += 1
@@ -6772,7 +6819,7 @@ class RestoreWorker:
                     f"{graph_client.GRAPH_URL}/users/{user_id}/todo/lists",
                     {"displayName": display_name},
                 )
-                lid = _created_task_object_id(created)
+                lid = _created_object_id(created)
                 list_id_map[item.external_id] = lid
                 await _receipt(receipts, item, lid)
                 restored += 1
@@ -6807,7 +6854,7 @@ class RestoreWorker:
                     f"{graph_client.GRAPH_URL}/users/{user_id}/todo/lists/{new_list_id}/tasks",
                     payload,
                 )
-                new_id = _created_task_object_id(created)
+                new_id = _created_object_id(created)
                 task_id_map[old_list_id, item.external_id] = new_id
                 await _receipt(receipts, item, new_id)
                 restored += 1
@@ -6854,7 +6901,7 @@ class RestoreWorker:
                         f"{graph_client.GRAPH_URL}/users/{user_id}/todo/lists/{new_list_id}/tasks/{new_task_id}/{sub_path}",
                         clean,
                     )
-                    _created_task_object_id(created)
+                    _created_object_id(created)
                     restored += 1
                 except Exception as exc:
                     fail(item, f"{sub_path} for task {new_task_id}", f"create failed — {_graph_reason(exc)}")
