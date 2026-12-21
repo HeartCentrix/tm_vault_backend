@@ -173,10 +173,11 @@ def test_gate_passes_with_full_confirmation():
 
 @pytest.mark.parametrize("days,basis", [(None, "SNAPSHOT"), (0, "ITEM_DATE"), (True, "ITEM_DATE"),
                                        (1.2, "SNAPSHOT"), (30, "BAD")])
-def test_item_cutoff_requires_explicit_positive_days_and_known_basis(days, basis):
+@pytest.mark.parametrize("mode", ["ITEM_LEVEL", "HYBRID"])
+def test_item_cutoff_requires_explicit_positive_days_and_known_basis(days, basis, mode):
     with pytest.raises(HTTPException) as exc:
-        _validate(dict(name="Synthetic", retentionMode="ITEM_LEVEL",
+        _validate(dict(name="Synthetic", retentionMode=mode,
                        itemRetentionDays=days, itemRetentionBasis=basis))
     assert exc.value.status_code == 422
-    _validate(dict(name="Synthetic", retention_mode="ITEM_LEVEL",
+    _validate(dict(name="Synthetic", retention_mode=mode,
                    item_retention_days=30, item_retention_basis="ITEM_DATE"))

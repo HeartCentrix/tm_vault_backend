@@ -10,7 +10,6 @@ Retention modes (SlaPolicy.retention_mode):
   GFS         — keep N most recent daily + N weekly + N monthly + N yearly
   ITEM_LEVEL  — expire inventory by source or snapshot date, preserving snapshot headers
   HYBRID      — FLAT for snapshots + item-level pruning inside kept snapshots
-                (item-level pass is TODO; for now behaves like FLAT on snapshots)
 
 Legal hold + immutability:
   - legal_hold_enabled + (legal_hold_until is NULL or in the future) → skip pruning
@@ -1111,7 +1110,7 @@ async def _rehydrate_reuse_heir(
            AND id != CAST(:did AS UUID)
            AND id <> ALL(CAST(:doomed AS UUID[]))
            AND status::text = 'COMPLETED'
-         ORDER BY COALESCE(started_at, created_at) ASC
+         ORDER BY COALESCE(started_at, created_at) ASC, id
          LIMIT 1
          FOR UPDATE
     """), {
@@ -1419,7 +1418,8 @@ async def _iter_tenant_resources(
         last_id = ids[-1]
 
 
-async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply):
+async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
+                             preview_drops=(), preview_folds=None):
     """Lock the inventory as one unit. Even a finished point may supply an
     in-progress incremental, a pending copy or an overlay in another wave."""
     if not valid_item_rule(policy):
@@ -1441,6 +1441,14 @@ async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply):
         stats["deferred_item_resources"] = stats.get("deferred_item_resources", 0) + 1
         return
 
+    # Preview the surviving inventories without modifying any dependencies.
+    # Execution reads the post-fold rows directly, in the deletion transaction.
+    drops = set(preview_drops)
+    rows = [r for r in rows if r.id not in drops]
+    heirs = {}
+    for row in sorted(rows, key=lambda r: (r.captured or datetime.min, r.id)):
+        if row.reuse_chain_root_id in drops and row.state == "COMPLETED":
+            heirs.setdefault(row.reuse_chain_root_id, row.id)
     # Catalogue-backed chat presentations are immutable projections of
     # version sets. Editing only their projection would break DR verification.
     if any(r.catalogue == "1" for r in rows):
@@ -1451,17 +1459,25 @@ async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply):
     # Newer pointers have no inventory of their own. Their physical roots
     # stay pinned until the last referencing point also ages out.
     recent = [r for r in rows if r.captured is None or r.captured >= cutoff]
-    pinned = {r.reuse_chain_root_id for r in recent}
+    pinned = {heirs.get(r.reuse_chain_root_id, r.reuse_chain_root_id) for r in recent
+              if r.id != heirs.get(r.reuse_chain_root_id)}
     first_recent = min((r.created_at for r in recent if r.created_at), default=None)
     options = dict(resource=resource, cutoff=cutoff, by_snapshot=by_snapshot,
                    first_recent=first_recent, sparse=SPARSE_ITEM_TYPES)
     plan = {}
+    incoming = {}
+    for sid, (keeper, window) in (preview_folds or {}).items():
+        incoming.setdefault(keeper, []).append((sid, window))
     for row in rows:
-        if row.reuse_chain_root_id or row.state not in _RESTORABLE_STATUSES:
+        if row.reuse_chain_root_id and row.id != heirs.get(row.reuse_chain_root_id):
+            continue
+        if row.state not in _RESTORABLE_STATUSES:
             continue
         if by_snapshot and (row.id in pinned or row.captured is None or row.captured >= cutoff):
             continue
         count = await expire_items(session, sid=row.id, **options, apply=False)
+        for source, window in incoming.get(row.id, ()):
+            count += await expire_items(session, sid=source, **options, apply=False, fold_window=window)
         if count:
             plan[row.id] = count
             if not apply:
@@ -1578,6 +1594,7 @@ async def enforce_retention_for_tenant(
         # explicit dropdown for what to keep once the source is gone.
         # SAME falls through to the normal FLAT/GFS rule.
         keep = None
+        hybrid = False
         if _is_archived(res):
             keep = _archived_keep_ids(snaps, policy)
         if keep is None:
@@ -1587,6 +1604,13 @@ async def enforce_retention_for_tenant(
                 keep = {s.id for s in snaps}
             elif mode == "GFS":
                 keep = _gfs_keep_ids(snaps, policy)
+            elif mode == "HYBRID":
+                hybrid = valid_item_rule(policy)
+                if hybrid:
+                    keep = _flat_keep_ids(snaps, policy)
+                else:
+                    stats["invalid_item_rules"] = stats.get("invalid_item_rules", 0) + 1
+                    keep = {s.id for s in snaps}
             elif mode == "FLAT":
                 keep = _flat_keep_ids(snaps, policy)
             else:
@@ -1620,6 +1644,7 @@ async def enforce_retention_for_tenant(
                 res.id, len(skipped),
             )
             to_delete -= in_flight
+        eligible, folds = [], {}
         if _retention_deletes_permitted(delete_enabled, to_delete):
             # P4a: write one forensic AuditEvent per doomed snapshot IN THE SAME
             # transaction as the delete — if the delete/rehydration rolls back,
@@ -1633,7 +1658,7 @@ async def enforce_retention_for_tenant(
             )
         else:
             if to_delete:
-                eligible, _ = await _snapshot_prune_plan(
+                eligible, folds = await _snapshot_prune_plan(
                     session, to_delete, policy_context=(res, policy), preview_repairs=repairs,
                 )
                 stats["would_delete"] = stats.get("would_delete", 0) + len(eligible)
@@ -1644,6 +1669,16 @@ async def enforce_retention_for_tenant(
                         logger.info("[retention] DRY-RUN resource=%s policy=%s would delete snapshot=%s",
                                     res.id, policy.id, sid)
             deleted = 0
+        if hybrid:
+            survivors = snaps
+            if deleted:
+                # Some proposed deletions may have been deferred. Trust the
+                # database and refuse a changed resource set in the item pass.
+                surviving_ids = set(await session.scalars(
+                    select(Snapshot.id).where(Snapshot.resource_id == res.id)))
+                survivors = [s for s in snaps if s.id in surviving_ids]
+            await _enforce_item_rule(session, res, policy, survivors, stats, apply=delete_enabled,
+                                     preview_drops=eligible, preview_folds=folds)
         stats["deleted_snapshots"] += deleted
         stats["kept_snapshots"] += len(snaps) - deleted
 

@@ -32,6 +32,11 @@ WITH inventory AS MATERIALIZED (
            END AS stamp
       FROM snapshot_items_effective(:sid) i
      WHERE i.tenant_id = :tenant AND i.is_deleted IS NOT TRUE
+       AND (CAST(:window AS uuid[]) IS NULL OR (
+           i.snapshot_id = :sid AND i.item_type = ANY(CAST(:sparse AS text[]))
+           AND NOT EXISTS (SELECT 1 FROM snapshot_items later
+                            WHERE later.snapshot_id = ANY(CAST(:window AS uuid[]))
+                              AND later.external_id = i.external_id)))
 ), expired AS (
     SELECT * FROM inventory i
      WHERE i.item_type NOT IN ('EMAIL_ATTACHMENT','ARCHIVE_ATTACHMENT','CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT')
@@ -79,10 +84,11 @@ SELECT (SELECT count(*) FROM markers) + (SELECT count(*) FROM removed)
 """
 
 
-async def expire_items(session, *, sid, resource, cutoff, by_snapshot, first_recent, sparse, apply):
+async def expire_items(session, *, sid, resource, cutoff, by_snapshot, first_recent, sparse, apply,
+                       fold_window=None):
     sql = _CANDIDATES + (_APPLY if apply else "SELECT count(*) FROM candidates")
     return await session.scalar(text(sql), {
         "sid": sid, "tenant": resource.tenant_id, "resource": resource.id,
         "cutoff": cutoff, "by_snapshot": by_snapshot, "first_recent": first_recent,
-        "sparse": list(sparse),
+        "sparse": list(sparse), "window": fold_window,
     })

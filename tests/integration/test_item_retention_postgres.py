@@ -182,3 +182,101 @@ async def test_immutable_catalogue_projection_cannot_be_pruned_in_isolation(db, 
                               .values(extra_data={"chat_inventory_format": 1}))
     assert (await _run(db, monkeypatch))["deferred_catalogue_resources"] == 1
     assert [r[1] for r in await db.effective(sid)] == ["chat-message"]
+
+
+async def _hybrid_chain(db, kind=m.ResourceType.USER_MAIL, basis="ITEM_DATE"):
+    rid = await _resource(db, basis, kind, mode="HYBRID")
+    ids = []
+    for age, count in [(80, 3), (60, 1), (0, 2)]:
+        sid, _ = await db.snapshot(rid, OK, item_count=count)
+        await _age(db, sid, age)
+        ids.append(sid)
+    return ids
+
+
+@pytest.mark.parametrize("basis", ["ITEM_DATE", "SNAPSHOT"])
+async def test_hybrid_keeps_baseline_and_applies_item_rule_only_to_survivors(db, monkeypatch, basis):
+    base, middle, newest = await _hybrid_chain(db, basis=basis)
+    for ext in ("a", "b", "c"):
+        await _mail(db, base, ext, OLD if ext == "a" else NEW)
+    await _mail(db, middle, "d", OLD)
+    await _mail(db, newest, "e", OLD)
+    await _mail(db, newest, "f", NEW)
+    projected = await _run(db, monkeypatch, False)
+    assert projected["would_delete"] == 1
+    assert projected["would_expire_items"] == (2 if basis == "ITEM_DATE" else 3)
+    assert await db.effective(middle)
+    applied = await _run(db, monkeypatch)
+    assert applied["expired_items"] == projected["would_expire_items"]
+    assert applied["deleted_snapshots"] == 1 and applied["kept_snapshots"] == 2
+    assert {r[1] for r in await db.effective(base)} == ({"b", "c"} if basis == "ITEM_DATE" else set())
+    assert {r[1] for r in await db.effective(newest)} == ({"f"} if basis == "ITEM_DATE" else {"e", "f"})
+    async with db.factory() as session:
+        assert set(await session.scalars(select(m.Snapshot.id))) == {base, newest}
+        events = (await session.scalars(select(m.AuditEvent))).all()
+        assert [e.snapshot_id for e in events if e.action == "RETENTION_SNAPSHOT_DELETED"] == [middle]
+        assert all(e.snapshot_id != middle for e in events if e.action == "RETENTION_ITEMS_EXPIRED")
+
+
+async def test_hybrid_previews_sparse_items_that_will_move_to_survivor(db, monkeypatch):
+    base, middle, newest = await _hybrid_chain(db, m.ResourceType.USER_ONEDRIVE)
+    await db.item(base, "unchanged", "ONEDRIVE_FILE", blob="a")
+    for ext in ("moved", "replaced"):
+        await db.item(middle, ext, "ONEDRIVE_FILE", blob=ext, metadata={"source_modified": OLD})
+    await db.item(newest, "replaced", "ONEDRIVE_FILE", blob="new", metadata={"source_modified": NEW})
+    projected = await _run(db, monkeypatch, False)
+    assert projected["would_delete"] == projected["would_expire_items"] == 1
+    assert len(await db.effective(middle)) == 2
+    applied = await _run(db, monkeypatch)
+    assert applied["deleted_snapshots"] == applied["expired_items"] == 1
+    async with db.factory() as session:
+        assert set(await session.scalars(select(m.SnapshotItem.blob_path))) == {"a", "new", None}
+
+
+async def test_hybrid_rejects_invalid_stored_rule_before_snapshot_pruning(db, monkeypatch):
+    ids = await _hybrid_chain(db)
+    async with db.factory.begin() as session:
+        await session.execute(update(m.SlaPolicy).values(item_retention_days=None))
+    stats = await _run(db, monkeypatch)
+    assert stats["invalid_item_rules"] == 1 and stats["kept_snapshots"] == len(ids)
+    assert stats["deleted_snapshots"] == 0
+
+
+async def test_hybrid_item_failure_rolls_back_snapshot_deletion(db, monkeypatch):
+    ids = await _hybrid_chain(db)
+    await _mail(db, ids[1], "middle", OLD)
+    await _mail(db, ids[2], "newest", OLD)
+
+    async def fail(*args):
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setattr(rc, "_restate_counts", fail)
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        await _run(db, monkeypatch)
+    async with db.factory() as session:
+        assert set(await session.scalars(select(m.Snapshot.id))) == set(ids)
+        assert await session.scalar(select(m.AuditEvent.id)) is None
+    assert await db.effective(ids[1]) and await db.effective(ids[2])
+
+
+async def test_hybrid_previews_items_in_promoted_reuse_heir(db, monkeypatch):
+    rid = await _resource(db, mode="HYBRID")
+    base, _ = await db.snapshot(rid, OK, item_count=3)
+    root, _ = await db.snapshot(rid, OK, item_count=2)
+    heir, _ = await db.snapshot(rid, OK, item_count=2, reuse_of_snapshot_id=root, reuse_chain_root_id=root)
+    await _age(db, base, 90)
+    await _age(db, root, 45)
+    await _age(db, heir, 0)
+    for ext in ("a", "b", "c"):
+        await _mail(db, base, ext, NEW)
+    await _mail(db, root, "expired", OLD)
+    await _mail(db, root, "fresh", NEW)
+    projected = await _run(db, monkeypatch, False)
+    assert projected["would_delete"] == projected["would_expire_items"] == 1
+    assert len(await db.effective(heir)) == 2
+    applied = await _run(db, monkeypatch)
+    assert applied["deleted_snapshots"] == applied["expired_items"] == 1
+    assert [r[1] for r in await db.effective(heir)] == ["fresh"]
+    async with db.factory() as session:
+        assert (await session.get(m.Snapshot, heir)).reuse_chain_root_id is None
+        assert await session.get(m.Snapshot, root) is None
