@@ -1244,6 +1244,10 @@ class MailAttachmentResult(NamedTuple):
     skipped_at_backup: bool
 
 
+def _contact_photo_actions(failed: int) -> List[str]:
+    return [f"{failed} restored contact(s) are missing a saved photo. Review the failed items."] if failed else []
+
+
 def _calendar_failure_actions(incomplete_series: int) -> List[str]:
     if not incomplete_series:
         return []
@@ -2320,6 +2324,7 @@ class RestoreWorker:
         total_entra_members_legacy = 0
         mail_attachment_failures = 0
         mail_capture_gaps = 0
+        contact_photo_failures = 0
         incomplete_calendar_series = 0
         sp_list_skips: Counter = Counter()
 
@@ -2487,6 +2492,7 @@ class RestoreWorker:
                 ct_summary = await ct_engine.run(contact_items)
                 restored_count += ct_summary.get("created", 0)
                 failed_count += ct_summary.get("failed", 0)
+                contact_photo_failures += ct_summary.get("photos_failed", 0)
                 for o in ct_summary.get("items", []):
                     if o.get("outcome") == "failed":
                         print(
@@ -2661,7 +2667,8 @@ class RestoreWorker:
                             failed_count += 1
                             incomplete_calendar_series += 1
                     elif item.item_type == "USER_CONTACT":
-                        await self._restore_contact_to_mailbox(graph_client, resource, item)
+                        if await self._restore_contact_to_mailbox(graph_client, resource, item) is False:
+                            contact_photo_failures += 1
                     elif item.item_type == "FILE_VERSION":
                         # Round 1.2 — restore a specific historical version. Delegates
                         # to the per-resource-type uploader; uses the parent file's name
@@ -2718,6 +2725,8 @@ class RestoreWorker:
             total_teams_skipped += teams_skipped
 
         manual_actions = _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps) + _sp_list_skip_actions(sp_list_skips)
+        failed_count += contact_photo_failures
+        manual_actions.extend(_contact_photo_actions(contact_photo_failures))
         manual_actions.extend(_calendar_failure_actions(incomplete_calendar_series))
         if total_entra_skipped:
             manual_actions.append(f"{total_entra_skipped} selected Entra item(s) are download-only. Export them as JSON.")
@@ -2751,6 +2760,39 @@ class RestoreWorker:
             "restore_type": "IN_PLACE",
         }
 
+    async def _restore_target_contacts(self, graph_client, target_resource, items, spec):
+        """Use the same folder, resume and photo handling for either target picker."""
+        target_type = getattr(target_resource.type, "value", target_resource.type)
+        contact_items: List[SnapshotItem] = []
+        if settings.CONTACT_RESTORE_ENGINE_ENABLED and target_type in (
+            "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_CONTACTS", "ENTRA_USER"
+        ):
+            remaining_ct: List[SnapshotItem] = []
+            for it in items:
+                if it.item_type == "USER_CONTACT":
+                    contact_items.append(it)
+                else:
+                    remaining_ct.append(it)
+            items = remaining_ct
+
+        if contact_items:
+            contact_overwrite = bool(spec.get("overwrite"))
+            contact_user_id = _contact_graph_user_id(target_resource)
+            ct_engine = ContactRestoreEngine(
+                graph_client,
+                target_resource,
+                mode=CONTACT_MODE_OVERWRITE if contact_overwrite else CONTACT_MODE_SEPARATE,
+                graph_user_id=contact_user_id,
+                worker_id=self.worker_id,
+                separate_folder_root=spec.get("targetFolder"),
+                global_sem=_contact_global_sem(),
+                per_user_sem=_contact_per_user_sem(contact_user_id),
+                max_retries=settings.CONTACT_RESTORE_MAX_RETRIES,
+            )
+            ct_summary = await ct_engine.run(contact_items)
+            return items, ct_summary
+        return items, {}
+
     async def restore_cross_user(
         self,
         session: AsyncSession,
@@ -2767,6 +2809,7 @@ class RestoreWorker:
         failed_count = 0
         mail_attachment_failures = 0
         mail_capture_gaps = 0
+        contact_photo_failures = 0
         sp_list_skips: Counter = Counter()
 
         # Fetch target resource. Accept either a Resource.id (DB UUID,
@@ -2846,39 +2889,10 @@ class RestoreWorker:
             mail_capture_gaps += mail_summary.get("messages_with_skipped_attachments", 0)
             mail_attachment_failures += mail_summary.get("attachments_failed", 0)
 
-        # Contact cross-user — same batched engine as IN_PLACE. Target
-        # user id resolves through _contact_graph_user_id, which strips
-        # the tier-2 `:contacts` suffix when the UI happens to pick a
-        # USER_CONTACTS row as the destination.
-        contact_items: List[SnapshotItem] = []
-        if settings.CONTACT_RESTORE_ENGINE_ENABLED and target_type in (
-            "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_CONTACTS", "ENTRA_USER"
-        ):
-            remaining_ct: List[SnapshotItem] = []
-            for it in items:
-                if it.item_type == "USER_CONTACT":
-                    contact_items.append(it)
-                else:
-                    remaining_ct.append(it)
-            items = remaining_ct
-
-        if contact_items:
-            contact_overwrite = bool(spec.get("overwrite"))
-            contact_user_id = _contact_graph_user_id(target_resource)
-            ct_engine = ContactRestoreEngine(
-                graph_client,
-                target_resource,
-                mode=CONTACT_MODE_OVERWRITE if contact_overwrite else CONTACT_MODE_SEPARATE,
-                graph_user_id=contact_user_id,
-                worker_id=self.worker_id,
-                separate_folder_root=spec.get("targetFolder"),
-                global_sem=_contact_global_sem(),
-                per_user_sem=_contact_per_user_sem(contact_user_id),
-                max_retries=settings.CONTACT_RESTORE_MAX_RETRIES,
-            )
-            ct_summary = await ct_engine.run(contact_items)
-            restored_count += ct_summary.get("created", 0)
-            failed_count += ct_summary.get("failed", 0)
+        items, contacts = await self._restore_target_contacts(graph_client, target_resource, items, spec)
+        restored_count += contacts.get("created", 0)
+        failed_count += contacts.get("failed", 0)
+        contact_photo_failures += contacts.get("photos_failed", 0)
 
         # OneDrive cross-user v2 — route FILE / ONEDRIVE_FILE items
         # through the streaming engine against the chosen target drive.
@@ -2986,8 +3000,9 @@ class RestoreWorker:
 
         return {
             "restored_count": restored_count,
-            "failed_count": failed_count,
-            "manual_actions": (_mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps)
+            "failed_count": failed_count + contact_photo_failures,
+            "manual_actions": (_contact_photo_actions(contact_photo_failures)
+                               + _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps)
                                + _sp_list_skip_actions(sp_list_skips)
                                + _calendar_failure_actions(incomplete_calendar_series)),
             "restore_type": "CROSS_USER",
@@ -3011,6 +3026,7 @@ class RestoreWorker:
         failed_count = 0
         mail_attachment_failures = 0
         mail_capture_gaps = 0
+        contact_photo_failures = 0
         sp_list_skips: Counter = Counter()
 
         target_resource = await session.get(Resource, uuid.UUID(target_resource_id))
@@ -3022,6 +3038,11 @@ class RestoreWorker:
             raise ValueError("Target tenant not found")
 
         graph_client = await self.get_graph_client(tenant)
+
+        items, contacts = await self._restore_target_contacts(graph_client, target_resource, items, spec)
+        restored_count += contacts.get("created", 0)
+        failed_count += contacts.get("failed", 0)
+        contact_photo_failures += contacts.get("photos_failed", 0)
 
         calendar_target = target_resource.type.value in (
             "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_CALENDAR", "ENTRA_USER")
@@ -3077,8 +3098,9 @@ class RestoreWorker:
 
         return {
             "restored_count": restored_count,
-            "failed_count": failed_count,
-            "manual_actions": (_mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps)
+            "failed_count": failed_count + contact_photo_failures,
+            "manual_actions": (_contact_photo_actions(contact_photo_failures)
+                               + _mail_attachment_failure_actions(mail_attachment_failures, mail_capture_gaps)
                                + _sp_list_skip_actions(sp_list_skips)
                                + _calendar_failure_actions(incomplete_calendar_series)),
             "restore_type": "CROSS_RESOURCE",
@@ -5603,7 +5625,7 @@ class RestoreWorker:
         graph_client: GraphClient,
         resource: Resource,
         contact_item: SnapshotItem,
-    ) -> None:
+    ) -> Optional[bool]:
         """Restore a personal contact into the target user's default contacts folder.
 
         Graph mints a new id on POST, same as events — we don't try to preserve
@@ -5628,7 +5650,10 @@ class RestoreWorker:
         except Exception as e:
             print(f"[{self.worker_id}] contact create failed: {type(e).__name__}: {e}")
             raise
-        await restore_contact_photo(graph_client, user_id, (created or {}).get("id"), contact_item, self.worker_id)
+        photo = await restore_contact_photo(graph_client, user_id, (created or {}).get("id"), contact_item, self.worker_id)
+        if photo is False:
+            item_failed(contact_item.id, contact_item.external_id, contact_item.name, "Contact photo restore failed")
+        return photo
 
     async def _restore_file_version(
         self,

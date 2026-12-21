@@ -63,9 +63,9 @@ def _contacts(monkeypatch, done_keys):
         async def list_contact_folders(self, user_id, **k):
             return [{"id": "folder-1", "displayName": "Restored"}]
 
-        async def list_restore_keys(self, path):
+        async def list_restore_key_ids(self, path):
             listed.append(path)
-            return set(done_keys)
+            return {key: f"contact-{key}" for key in done_keys}
         clean_contact_payload = staticmethod(GraphClient.clean_contact_payload)
     engine = contact_restore.ContactRestoreEngine(
         Graph(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE, graph_user_id="u",
@@ -1107,3 +1107,14 @@ def test_redelivery_never_renames_a_duplicate_when_target_listing_fails(monkeypa
     assert result["created"] == (2 if recovers else 0)
     if not recovers:
         assert all("verify" in item["reason"] for item in result["items"])
+
+
+def test_contact_default_folder_uses_job_creation_minute_on_resume():
+    from datetime import datetime
+    created = datetime.fromisoformat("2026-12-10T05:29:00+05:30")
+    for resumed in (False, True):
+        restore_passes.bind_job(JOB, None, resumed=resumed, created_at=created)
+        engine = contact_restore.ContactRestoreEngine(
+            object(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE,
+            graph_user_id="u", worker_id="t")
+        assert engine._separate_root.endswith("/2026-12-09 23:59")

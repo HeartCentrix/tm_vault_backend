@@ -320,3 +320,27 @@ async def test_room_booking_without_payload_is_failed(handler):
     spec = {"targetUserId": str(target.id), "targetResourceId": str(target.id)}
     result = await getattr(worker, handler)(_caller_session(target), items, {}, spec)
     assert (result["restored_count"], result["failed_count"]) == (0, 2)
+
+
+@pytest.mark.parametrize("handler", ["restore_in_place", "restore_cross_user", "restore_cross_resource"])
+async def test_missing_contact_photo_keeps_contact_and_reports_partial(monkeypatch, handler):
+    target = _resource("USER_CONTACTS", "account:contacts")
+    worker = _caller_worker(target)
+    monkeypatch.setattr(_rw.settings, "CONTACT_RESTORE_ENGINE_ENABLED", True)
+    item = SimpleNamespace(id=uuid.uuid4(), snapshot_id=uuid.uuid4(), item_type="USER_CONTACT",
+                           name="Ada", external_id="c", extra_data={})
+
+    class Engine:
+        def __init__(self, graph, resource, **kwargs):
+            assert kwargs["graph_user_id"] == "account"
+
+        async def run(self, items):
+            assert items == [item]
+            return {"created": 1, "failed": 0, "photos_failed": 1}
+
+    monkeypatch.setattr(_rw, "ContactRestoreEngine", Engine)
+    spec = {"targetUserId": str(target.id), "targetResourceId": str(target.id)}
+    result = await getattr(worker, handler)(_caller_session(target), [item], {}, spec)
+    assert (result["restored_count"], result["failed_count"]) == (1, 1)
+    assert any("photo" in action for action in result["manual_actions"])
+    assert _rw.decide_restore_terminal_status(result["restore_type"], result).status.value == "PARTIAL"
