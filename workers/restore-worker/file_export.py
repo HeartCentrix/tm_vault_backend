@@ -399,8 +399,9 @@ class FileExportOrchestrator:
             dest_shard = per_group[0][1]
 
         all_members = []
-        for _si, _shard, folder_result in per_group:
-            all_members.extend(folder_result.produced_members)
+        for _, source, folder_result in per_group:
+            for member in folder_result.produced_members:
+                all_members.append((*member, source) if len(member) == 3 else member)
 
         zip_blob_path = f"{self.job_id}/export_{int(_time.time())}.zip"
         manifest_bytes = self.manifest.to_json() if self.manifest else b"{}"

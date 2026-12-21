@@ -1063,18 +1063,15 @@ class PstExportOrchestrator:
 
         await self._safe_progress(85)
 
-        # Final ZIP step: stream per-group PSTs from blob → zipstream-ng
-        # → dest blob, never touching /tmp for the archive bytes. Memory
-        # ceiling = block_size (~4MB) on Azure or zip-size on Seaweed.
-        # Reuses the production-tested helper from mail_export so both
-        # backends behave identically here.
+        # Stream uploaded parts and raw members into the final archive.
         from mail_export import stream_zip_to_block_blob
         zip_blob_path = f"pst-exports/{self.job_id}/{self.job_id}.zip"
         total_size = 0
         pst_filenames: list = []
         members: list = []
         for entry in pst_blob_paths:
-            members.append((entry["filename"], self.dest_container, entry["blob_path"]))
+            members.append((entry["filename"], self.dest_container, entry["blob_path"],
+                            self.storage_shard, entry["size"]))
             pst_filenames.append(entry["filename"])
             total_size += int(entry.get("size") or 0)
         # Raw-file members go in the same zip — OneDrive/SharePoint files

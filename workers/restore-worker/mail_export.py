@@ -12,6 +12,8 @@ import os
 import sys
 import time
 import uuid
+import zipfile
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, List, Optional
 
@@ -375,6 +377,107 @@ except ImportError:  # pragma: no cover
     ExportManifestBuilder = None  # type: ignore
 
 
+class _ZipBuffer:
+    """Write-only sink. ZipFile emits data descriptors without seeking."""
+
+    def __init__(self, size):
+        self.size = size
+        self.data = bytearray()
+
+    def write(self, data):
+        self.data.extend(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def drain(self, final=False):
+        offset = 0
+        while len(self.data) - offset >= self.size or (final and offset < len(self.data)):
+            yield bytes(memoryview(self.data)[offset:offset + self.size])
+            offset += self.size
+        if offset:
+            del self.data[:offset]
+
+
+async def _member_bytes(member, default_shard, block_size):
+    if len(member) == 2 or (len(member) == 3 and member[1] == "inline"
+                             and isinstance(member[2], (bytes, bytearray, memoryview))):
+        data = memoryview(member[-1])
+        for i in range(0, len(data), block_size):
+            yield data[i:i + block_size]
+        return
+
+    container, path = member[1:3]
+    shard = member[3] if len(member) >= 4 else default_shard
+    expected_size = member[4] if len(member) == 5 else None
+    source = shard.download_blob_stream(container, path, chunk_size=block_size)
+    received = 0
+    try:
+        async for chunk in source:
+            if chunk:
+                received += len(chunk)
+                data = memoryview(chunk)
+                for i in range(0, len(data), block_size):
+                    yield data[i:i + block_size]
+    finally:
+        if hasattr(source, "aclose"):
+            await source.aclose()
+    if expected_size is not None and received != expected_size:
+        raise IOError(f"ZIP source size mismatch for {member[0]}: expected {expected_size}, got {received}")
+    # Some backends end an iterator normally on 404. Confirm an empty
+    # object exists before recording a successful zero-byte download.
+    if not received:
+        properties = await shard.head_blob(container, path)
+        if properties is None:
+            raise FileNotFoundError(f"Missing ZIP source for {member[0]}")
+        if properties.get("size") != 0:
+            # An authenticated envelope for an empty plaintext file has
+            # a nonzero stored size. Its reader already verified the stream.
+            encrypted = getattr(shard, "head_is_encrypted", None)
+            if encrypted is None or not await encrypted(container, path):
+                raise IOError(f"Empty stream for nonempty ZIP source {member[0]}")
+
+
+async def _zip_chunks(members, source, manifest, block_size):
+    # ZipFile retains central-directory metadata per entry. Payloads are
+    # pulled on demand, including when one inline member exceeds a block.
+    sink = _ZipBuffer(block_size)
+    used = {"_manifest.json"}
+    suffixes = {}
+    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+        for member in members:
+            name = _confine_arcname(member[0].replace("\x00", "_"))
+            if not name or ".." in name.split("/") or name.startswith("/"):
+                raise ValueError("Invalid ZIP member name")
+            base = name.casefold()
+            stem, ext = os.path.splitext(name)
+            while name.casefold() in used:
+                index = suffixes.get(base, 1) + 1
+                suffixes[base] = index
+                name = f"{stem}~{index}{ext}"
+            used.add(name.casefold())
+
+            # A blob's final size is unknown until its last chunk arrives.
+            with archive.open(name, "w", force_zip64=True) as entry:
+                async with aclosing(_member_bytes(member, source, block_size)) as chunks:
+                    async for chunk in chunks:
+                        entry.write(chunk)
+                        for block in sink.drain():
+                            yield block
+            for block in sink.drain():
+                yield block
+
+        with archive.open("_MANIFEST.json", "w", force_zip64=True) as entry:
+            data = memoryview(manifest)
+            for i in range(0, len(data), block_size):
+                entry.write(data[i:i + block_size])
+                for block in sink.drain():
+                    yield block
+    for block in sink.drain(final=True):
+        yield block
+
+
 async def stream_zip_to_block_blob(
     *,
     dest_shard,
@@ -385,96 +488,45 @@ async def stream_zip_to_block_blob(
     manifest_bytes: bytes,
     block_size: int,
 ) -> None:
-    """Build a ZIP64 archive chunk-by-chunk and stream it to object storage.
+    """Stream ZIP64 to staged blocks or multipart storage.
 
-    Memory stays at a few chunks whatever the archive size (a 4.34 GB PST
-    download-all buffered whole on SeaweedFS peaked at 13.5 GiB, sim 2026-12-08):
-
-    * Members are read lazily: zipstream-ng pulls sync iterators, so the ZIP is
-      generated in a thread and each member chunk is fetched from the async
-      ``download_blob_stream`` on the event loop as zipstream asks for it.
-    * **Azure Blob** — each ``block_size`` slice is staged via ``stage_block`` and
-      committed at the end via ``commit_block_list_manual``.
-    * **SeaweedFS / S3** — the ZIP stream feeds ``upload_blob_stream`` (S3
-      multipart, bounded parts); a failed upload raises.
-
-    `members` is a list of tuples in one of three shapes:
-      (arcname, container, blob_path)  — pull bytes from member_source_shard
-      (arcname, bytes_or_bytearray)    — inline bytes (EML / JSON members)
-      (arcname, "inline", bytes)       — tagged inline form
+    Members are (name, bytes), (name, "inline", bytes), or
+    (name, container, path[, source_shard[, plaintext_size]]).
     """
-    import zipstream  # package: zipstream-ng
-
+    if block_size <= 0:
+        raise ValueError("ZIP block_size must be positive")
     kind = (getattr(dest_shard, "kind", None)
-            or getattr(getattr(dest_shard, "_store", None), "kind", None)
-            or "unknown")
-    azure_mode = kind == "azure_blob"
-    print(
-        f"[stream_zip] START dest={dest_blob_path} members={len(members)} "
-        f"block_size={block_size} mode={'azure-stage_block' if azure_mode else 'stream-multipart'}",
-        flush=True,
-    )
-    loop = asyncio.get_running_loop()
-
-    def _lazy(container, path):
-        # Runs in the zip thread; each chunk is fetched on the loop on demand.
-        agen = member_source_shard.download_blob_stream(container, path, chunk_size=block_size)
-        while True:
-            try:
-                yield asyncio.run_coroutine_threadsafe(agen.__anext__(), loop).result()
-            except StopAsyncIteration:
-                return
-
-    zs = zipstream.ZipStream(compress_type=zipstream.ZIP_STORED)
-    for m in members:
-        if len(m) == 2:
-            arcname, data = m[0], [bytes(m[1])]
-        elif len(m) == 3 and m[1] == "inline":
-            arcname, data = m[0], [bytes(m[2])]
+            or getattr(getattr(dest_shard, "_store", None), "kind", None))
+    metadata = {"streamed": "true"}
+    async with aclosing(_zip_chunks(members, member_source_shard, manifest_bytes, block_size)) as stream:
+        if kind == "azure_blob":
+            # Two attempts may stage concurrently under the same job path.
+            prefix = uuid.uuid4().hex[:10]
+            block_ids = []
+            async for block in stream:
+                bid = f"{prefix}{len(block_ids):06x}"
+                await dest_shard.stage_block(dest_container, dest_blob_path, bid, block)
+                block_ids.append(bid)
+            await dest_shard.commit_block_list_manual(
+                dest_container, dest_blob_path, block_ids, metadata=metadata,
+            )
         else:
-            arcname, data = m[0], _lazy(m[1], m[2])
-        arcname = _confine_arcname(arcname)
-        assert arcname and ".." not in arcname.split("/") and not arcname.startswith("/"), (
-            f"unsafe arcname: {arcname!r}"
-        )
-        zs.add(data, arcname=arcname)
-    zs.add([manifest_bytes], arcname="_MANIFEST.json")
+            consumed = False
 
-    async def _zip_bytes():
-        it = iter(zs)
-        while (chunk := await asyncio.to_thread(next, it, None)) is not None:
-            if chunk:
-                yield chunk
+            async def tracked():
+                nonlocal consumed
+                async for chunk in stream:
+                    yield chunk
+                consumed = True
 
-    if azure_mode:
-        block_ids: list = []
-        staged = bytearray()
-
-        async def _stage(n: int):
-            bid = f"blk-{len(block_ids):05d}"
-            await dest_shard.stage_block(dest_container, dest_blob_path, bid, bytes(staged[:n]))
-            del staged[:n]
-            block_ids.append(bid)
-
-        async for chunk in _zip_bytes():
-            staged.extend(chunk)
-            while len(staged) >= block_size:
-                await _stage(block_size)
-        if staged:
-            await _stage(len(staged))
-        print(f"[stream_zip] committing {len(block_ids)} blocks to {dest_blob_path}", flush=True)
-        await dest_shard.commit_block_list_manual(
-            dest_container, dest_blob_path, block_ids,
-            metadata={"streamed": "true"},
-        )
-    else:
-        res = await dest_shard.upload_blob_stream(
-            dest_container, dest_blob_path, _zip_bytes(), 0,
-            metadata={"streamed": "true"},
-        )
-        if not res.get("success"):
-            raise RuntimeError(f"zip upload failed for {dest_blob_path}: {res.get('error')}")
-    print(f"[stream_zip] DONE dest={dest_blob_path}", flush=True)
+            async with aclosing(tracked()) as upload:
+                res = await dest_shard.upload_blob_stream(
+                    dest_container, dest_blob_path, upload, 0, metadata=metadata,
+                )
+            if not res.get("success"):
+                raise RuntimeError(f"zip upload failed for {dest_blob_path}: {res.get('error')}")
+            if not consumed:
+                raise RuntimeError("incomplete ZIP upload: storage stopped reading early")
 
 
 class MailExportOrchestrator:
@@ -488,8 +540,7 @@ class MailExportOrchestrator:
     byte contribution. The legacy shard= kwarg is preserved for single-shard
     callers.
 
-    Final ZIP is built in memory for this task; Task 28 upgrades to streaming
-    into stage_block calls via zipstream-ng."""
+    The final archive streams directly from each source shard."""
 
     def __init__(
         self,
@@ -726,71 +777,29 @@ class MailExportOrchestrator:
         return dict(out)
 
     async def _assemble_zip_multi_shard(self, *, dest_shard, zip_blob_path, per_group, dest_shard_index):
-        """Stream the final ZIP into block staging on dest_shard.
-        Three member sources:
-          - same-shard blob (MBOX folder files on same shard as dest) — direct
-          - cross-shard blob (MBOX from another shard) — server-side-copy first
-          - inline bytes (EML messages built in memory) — no Azure round-trip
-        """
-        inline_members = []           # (arcname, bytes) — EML path
-        same_shard_members = []       # (arcname, container, blob_path) — same-shard MBOX
-        cross_shard_tmp_copies = []   # (arcname, container, tmp_path) — cross-shard MBOX copied locally
-
-        for shard_index, shard, fr in per_group:
-            # EML inline members: no Azure round-trip needed. Arcname already
-            # set by FolderExportTask._run_eml (e.g. "Inbox/subject-id.eml").
-            for arc, eml_bytes in getattr(fr, "produced_inline_members", []) or []:
-                inline_members.append((arc, "inline", eml_bytes))
-
-            # MBOX per-folder blobs (legacy + MBOX format).
-            for blob_path in fr.produced_blobs:
-                arc = blob_path.split(f"{self.job_id}/shard-{shard_index}/", 1)[-1]
-                if "/shard-" not in blob_path:
-                    arc = blob_path.split(f"{self.job_id}/", 1)[-1]
-                if shard_index == dest_shard_index:
-                    same_shard_members.append((arc, self.dest_container, blob_path))
-                else:
-                    # Server-side S3-to-S3 copy (put_block_from_url) — the SAS is
-                    # consumed by the backend, never by a browser, and the copy
-                    # preserves any TMVE envelope byte-for-byte, so signing an
-                    # encrypted blob here is safe (allow_encrypted=True).
-                    try:
-                        sas_src = await shard.get_blob_sas_url(self.dest_container, blob_path, allow_encrypted=True)
-                    except Exception:
-                        sas_src = await shard.get_blob_url(self.dest_container, blob_path, allow_encrypted=True)
-                    tmp_path = f"{self.job_id}/_crosshard/shard-{shard_index}/{arc}"
-                    try:
-                        await dest_shard.put_block_from_url(
-                            self.dest_container, tmp_path, "b01", sas_src
-                        )
-                        await dest_shard.commit_block_list_manual(
-                            self.dest_container, tmp_path, ["b01"]
-                        )
-                        cross_shard_tmp_copies.append((arc, self.dest_container, tmp_path))
-                    except Exception as exc:
-                        print(f"[MailExportOrchestrator] cross-shard copy failed for {blob_path}: {exc}")
-
-        all_members = inline_members + same_shard_members + cross_shard_tmp_copies
-        manifest_bytes = self.manifest.to_json() if self.manifest else b"{}"
-
-        print(f"[MailExportOrchestrator] ZIP member breakdown: inline={len(inline_members)} same_shard={len(same_shard_members)} cross_shard={len(cross_shard_tmp_copies)}", flush=True)
+        """Read each folder from its original shard into the destination ZIP."""
+        members = []
+        cleanup = []
+        for index, shard, result in per_group:
+            members.extend(result.produced_inline_members)
+            for path in result.produced_blobs:
+                arc = path.removeprefix(f"{self.job_id}/").removeprefix(f"shard-{index}/")
+                members.append((arc, self.dest_container, path, shard))
+                cleanup.append((shard, path))
 
         await stream_zip_to_block_blob(
             dest_shard=dest_shard,
             dest_container=self.dest_container,
             dest_blob_path=zip_blob_path,
-            members=all_members,
+            members=members,
             member_source_shard=dest_shard,
-            manifest_bytes=manifest_bytes,
+            manifest_bytes=self.manifest.to_json() if self.manifest else b"{}",
             block_size=self.block_size,
         )
-
-        # Cleanup intermediate per-folder MBOX blobs + cross-shard temp copies.
-        # Inline members have no Azure footprint to clean up. Failures here
-        # are non-fatal — the final ZIP already committed.
-        for _, container, path in same_shard_members + cross_shard_tmp_copies:
+        # Discard intermediates only after committing the full archive.
+        for shard, path in cleanup:
             try:
-                await dest_shard.delete_blob(container, path)
+                await shard.delete_blob(self.dest_container, path)
             except Exception:
                 pass
 
@@ -821,26 +830,8 @@ class MailExportOrchestrator:
     async def _assemble_zip(
         self, zip_blob_path: str, folder_results: List[FolderExportResult]
     ):
-        """Build the final ZIP. Task 28 replaces this with a streaming impl
-        backed by zipstream-ng + stage_block."""
-        import io as _io
-        import zipfile as _zipfile
-
-        zip_buf = _io.BytesIO()
-        with _zipfile.ZipFile(zip_buf, "w", _zipfile.ZIP_STORED, allowZip64=True) as zf:
-            for fr in folder_results:
-                for blob_path in fr.produced_blobs:
-                    content = await self.shard.download_blob(
-                        self.dest_container, blob_path
-                    )
-                    arcname = _confine_arcname(blob_path.split(f"{self.job_id}/", 1)[-1])
-                    assert arcname and ".." not in arcname.split("/") and not arcname.startswith("/"), (
-                        f"unsafe arcname: {arcname!r}"
-                    )
-                    zf.writestr(arcname, content or b"")
-            if self.manifest:
-                zf.writestr("_MANIFEST.json", self.manifest.to_json())
-
-        await self.shard.upload_blob(
-            self.dest_container, zip_blob_path, zip_buf.getvalue()
+        await self._assemble_zip_multi_shard(
+            dest_shard=self.shard, zip_blob_path=zip_blob_path,
+            per_group=[(0, self.shard, fr) for fr in folder_results],
+            dest_shard_index=0,
         )

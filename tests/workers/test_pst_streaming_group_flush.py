@@ -74,7 +74,8 @@ def storage(monkeypatch):
         return {"success": True}
 
     async def archive(*, members, manifest_bytes, **kwargs):
-        state.members = [state.blobs[key] for _, _, key in members]
+        state.members = [state.blobs[member[2]] for member in members]
+        assert all(len(data) == member[4] for data, member in zip(state.members, members))
         state.manifest = json.loads(manifest_bytes)
 
     monkeypatch.setattr(azure_storage, "upload_blob_with_retry_from_file", upload)
