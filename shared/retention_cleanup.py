@@ -70,7 +70,7 @@ the safe direction, but still unowned.
 
 from __future__ import annotations
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 import logging
 import uuid
 
@@ -701,6 +701,7 @@ def _gfs_keep_ids_inner(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uui
 async def _restate_lying_counters(
     session: AsyncSession,
     snapshots: List[Snapshot],
+    *, preview_repairs=None,
 ) -> int:
     """Replace zeroed item_count / bytes_total with the truth from
     snapshot_items, for the rows about to be judged by the keep set.
@@ -774,6 +775,10 @@ async def _restate_lying_counters(
         real = truth.get(str(s.id))
         if not real or real[0] <= 0:
             continue
+        if preview_repairs is not None:
+            # Apply the correction only to this sweep's in-memory selection.
+            session.expunge(s)
+            preview_repairs.add(s.id)
         s.item_count, s.bytes_total = real
         corrected += 1
         # Loud: every one of these was a snapshot retention was about to
@@ -820,45 +825,17 @@ async def _lock_prune_policy(session: AsyncSession, resource: Resource, policy: 
     return current is not None and not _is_on_hold(current)
 
 
-async def _delete_snapshots(
-    session: AsyncSession,
-    snap_ids: Set[uuid.UUID],
-    *,
-    audit_events: Optional[Dict[uuid.UUID, AuditEvent]] = None,
-    policy_context: Optional[Tuple[Resource, SlaPolicy]] = None,
-) -> int:
-    """Delete snapshot rows and their items.
+async def _snapshot_prune_plan(session, snap_ids, *, policy_context=None, preview_repairs=None):
+    """Qualify IDs and sparse fold destinations without changing the inventory.
 
-    Blob cleanup is handled by Azure lifecycle policies / SeaweedFS
-    GC (applied separately) — we just drop the DB rows here. NOTE that
-    on the SeaweedFS/Wasabi backend that is live today neither of those
-    actually reaps: see the LATENT note in this module's docstring.
-
-    In-flight guard, re-asserted here: the caller's guard is read-time
-    only, and the resource's snapshots were SELECTed potentially many
-    seconds earlier (the sweep commits every 100 resources). A worker
-    can claim or re-open one of those rows in between — that is the
-    2026-07-29 race. So the doomed set is re-qualified inside this
-    transaction, FOR UPDATE, against the same predicates
-    _is_protected_in_flight applies plus the live-shard check the
-    stale-sweeper uses (services/backup-scheduler/main.py). Rows that
-    went live are dropped from the batch and logged; retention will
-    revisit them on the next daily pass.
-
-    Reuse-chain safety: if any snapshot in ``snap_ids`` is the chain
-    root for live descendants, we must FIRST rehydrate the rows into
-    the next surviving descendant; otherwise the descendant snapshots
-    would resolve to a dead pointer and lose their inventory. The
-    rehydration step is atomic with the delete via the surrounding
-    session transaction.
-
-    Returns the count of Snapshot rows actually deleted.
+    A preview uses the same guards without locking snapshots. Only its in-memory
+    counter repairs can substitute for stored counters. Execution always rechecks.
     """
     if not snap_ids:
-        return 0
+        return [], {}
     if policy_context and not await _lock_prune_policy(session, *policy_context):
         logger.info("[retention] deferred pruning due to held, busy or changed policy")
-        return 0
+        return [], {}
     rows = (await session.execute(text(f"""
         SELECT id
           FROM snapshots
@@ -893,7 +870,8 @@ async def _delete_snapshots(
            -- one index probe per doomed id on the snapshot_id-leading
            -- btree, and only for ids whose counters read zero.
            AND NOT (
-                 COALESCE(snapshots.item_count, 0) = 0
+                 snapshots.id <> ALL(CAST(:preview_repairs AS UUID[]))
+                 AND COALESCE(snapshots.item_count, 0) = 0
                  AND COALESCE(snapshots.bytes_total, 0) = 0
                  AND EXISTS (
                        SELECT 1
@@ -911,9 +889,10 @@ async def _delete_snapshots(
                          OR {_dependent_busy_sql("d")})
                )
          ORDER BY (overlay_base_id IS NULL), id
-         FOR UPDATE
+         {"FOR UPDATE" if preview_repairs is None else ""}
     """), {
         "ids": [str(x) for x in snap_ids],
+        "preview_repairs": [str(x) for x in (preview_repairs or ())],
         "terminal": sorted(_TERMINAL_STATUSES),
     })).fetchall()
     ids = [r[0] for r in rows]
@@ -928,7 +907,7 @@ async def _delete_snapshots(
             deferred, len(snap_ids),
         )
     if not ids:
-        return 0
+        return [], {}
     doomed = set(ids)
     folds = {}
     for sid in ids:
@@ -942,7 +921,48 @@ async def _delete_snapshots(
                        len(ids) - len(doomed))
         ids = [i for i in ids if i in doomed]
         if not ids:
-            return 0
+            return [], {}
+    return ids, folds
+
+
+async def _delete_snapshots(
+    session: AsyncSession,
+    snap_ids: Set[uuid.UUID],
+    *,
+    audit_events: Optional[Dict[uuid.UUID, AuditEvent]] = None,
+    policy_context: Optional[Tuple[Resource, SlaPolicy]] = None,
+) -> int:
+    """Delete snapshot rows and their items.
+
+    Blob cleanup is handled by Azure lifecycle policies / SeaweedFS
+    GC (applied separately) — we just drop the DB rows here. NOTE that
+    on the SeaweedFS/Wasabi backend that is live today neither of those
+    actually reaps: see the LATENT note in this module's docstring.
+
+    In-flight guard, re-asserted here: the caller's guard is read-time
+    only, and the resource's snapshots were SELECTed potentially many
+    seconds earlier (the sweep commits every 100 resources). A worker
+    can claim or re-open one of those rows in between — that is the
+    2026-07-29 race. So the doomed set is re-qualified inside this
+    transaction, FOR UPDATE, against the same predicates
+    _is_protected_in_flight applies plus the live-shard check the
+    stale-sweeper uses (services/backup-scheduler/main.py). Rows that
+    went live are dropped from the batch and logged; retention will
+    revisit them on the next daily pass.
+
+    Reuse-chain safety: if any snapshot in ``snap_ids`` is the chain
+    root for live descendants, we must FIRST rehydrate the rows into
+    the next surviving descendant; otherwise the descendant snapshots
+    would resolve to a dead pointer and lose their inventory. The
+    rehydration step is atomic with the delete via the surrounding
+    session transaction.
+
+    Returns the count of Snapshot rows actually deleted.
+    """
+    ids, folds = await _snapshot_prune_plan(session, snap_ids, policy_context=policy_context)
+    if not ids:
+        return 0
+    doomed = set(ids)
     # Per-id rehydration sweep BEFORE the bulk delete. Most ids will
     # have no descendants (the common case is full snapshots aging
     # out), so the EXISTS probe short-circuits cheaply. Overlays come
@@ -1392,9 +1412,16 @@ async def _iter_tenant_resources(
         last_id = ids[-1]
 
 
-async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> Dict[str, int]:
+async def enforce_retention_for_tenant(
+    session: AsyncSession, tenant_id: uuid.UUID, *,
+    preview: Optional[Callable[[uuid.UUID, uuid.UUID, uuid.UUID], None]] = None,
+) -> Dict[str, int]:
     """Walk all resources for a tenant, apply each resource's SLA policy,
     delete snapshots outside retention. Returns per-mode stats.
+
+    Passing a preview callback forces dry run even if deletion is enabled.
+    Each eligible snapshot emits (resource_id, policy_id, snapshot_id).
+    Use a dedicated session as this scan commits periodically.
 
     Paged: a 5,000-user M365 tenant has 25,000 resources (5 workloads
     each) and tens of millions of snapshots. Loading the full resource set
@@ -1404,6 +1431,8 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
     to one page of resources plus one resource's snapshots at a time.
     """
     stats = {"checked_resources": 0, "held": 0, "deleted_snapshots": 0, "kept_snapshots": 0}
+
+    delete_enabled = preview is None and settings.RETENTION_DELETE_ENABLED
 
     # Preload all policies for the tenant once — there are O(10) policies
     # per tenant even at scale, so this is cheap and avoids re-querying
@@ -1456,7 +1485,8 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
         # keep set on that is how a FAILED-mid-walk backup loses its bucket
         # and gets hard-deleted with its items. See
         # _restate_lying_counters.
-        await _restate_lying_counters(session, snaps)
+        repairs = None if delete_enabled else set()
+        await _restate_lying_counters(session, snaps, preview_repairs=repairs)
 
         # ARCHIVED resources get a separate branch — operators have an
         # explicit dropdown for what to keep once the source is gone.
@@ -1501,7 +1531,7 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
                 res.id, len(skipped),
             )
             to_delete -= in_flight
-        if _retention_deletes_permitted(settings.RETENTION_DELETE_ENABLED, to_delete):
+        if _retention_deletes_permitted(delete_enabled, to_delete):
             # P4a: write one forensic AuditEvent per doomed snapshot IN THE SAME
             # transaction as the delete — if the delete/rehydration rolls back,
             # so does the audit, so the record never disagrees with reality.
@@ -1514,13 +1544,16 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
             )
         else:
             if to_delete:
-                logger.warning(
-                    "[retention] DRY-RUN (RETENTION_DELETE_ENABLED off): would "
-                    "delete %d snapshot(s) for resource %s — skipping (data-loss "
-                    "safety freeze until durable model is validated)",
-                    len(to_delete), res.id,
+                eligible, _ = await _snapshot_prune_plan(
+                    session, to_delete, policy_context=(res, policy), preview_repairs=repairs,
                 )
-                stats["would_delete"] = stats.get("would_delete", 0) + len(to_delete)
+                stats["would_delete"] = stats.get("would_delete", 0) + len(eligible)
+                for sid in eligible:
+                    if preview is not None:
+                        preview(res.id, policy.id, sid)
+                    else:
+                        logger.info("[retention] DRY-RUN resource=%s policy=%s would delete snapshot=%s",
+                                    res.id, policy.id, sid)
             deleted = 0
         stats["deleted_snapshots"] += deleted
         stats["kept_snapshots"] += len(snaps) - deleted
