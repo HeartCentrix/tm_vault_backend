@@ -2387,6 +2387,7 @@ class RestoreWorker:
                 continue
             if resource_type == "TODO":
                 result = await self._restore_todo_items(session, resource, resource_items, tenant)
+                workload_actions.extend(result.get("manual_actions", []))
                 restored_count += result.get("restored_count", 0)
                 failed_count += result.get("failed_count", 0)
                 continue
@@ -6709,7 +6710,7 @@ class RestoreWorker:
         restored, failed = 0, 0
         manual_actions: List[str] = []
         list_id_map: Dict[str, str] = {}
-        task_id_map: Dict[str, str] = {}
+        task_id_map: Dict[Tuple[str, str], str] = {}
 
         def fail(item, what: str, reason: str) -> None:
             nonlocal failed
@@ -6721,12 +6722,13 @@ class RestoreWorker:
         # Re-run after a worker restart: the lists the first run made are the ones this job receipted
         # (Microsoft renames a 2nd list of the same name: "X" → "X (1)"), else a list with the backed-up
         # name holding only tasks created since the job was queued (a list has no createdDateTime; the
-        # user's own list of that name holds older tasks). Its tasks are matched by title, their
-        # checklist / links by name.
+        # user's own list of that name holds older tasks). Prefer each task's receipt
+        # over title matching, which cannot distinguish renamed tasks or duplicate titles.
         # ponytail: an unreceipted list the first run left empty is made again (an empty duplicate), never a user's.
         receipts = self._job_receipts()
         since = resumed_since()
         receipted: Dict[str, str] = {}
+        done: Dict[str, str] = {}
         made_lists: Dict[Any, List[str]] = {}
         made_tasks: Dict[str, Dict[Any, List[str]]] = {}
         made_task_ids: set = set()
@@ -6734,7 +6736,11 @@ class RestoreWorker:
             names = {(self._get_item_metadata(i).get("raw") or {}).get("displayName") or i.name
                      for i in items if i.item_type == "TODO_LIST"}
             lists = await self._resumed_listing(graph_client, f"/users/{user_id}/todo/lists")
-            receipted = await _receipted(receipts, {lst.get("id") for lst in lists})
+            done = await _receipted(receipts)
+            live = {lst["id"] for lst in lists}
+            receipted = {str(i.id): done[str(i.id)] for i in items
+                         if i.item_type == "TODO_LIST" and done.get(str(i.id)) in live}
+            reserved = set(done.values())
             for lst in lists:
                 ours = lst.get("id") in receipted.values()
                 if ours or (lst.get("displayName") in names and lst.get("wellknownListName") in (None, "none")):
@@ -6742,7 +6748,8 @@ class RestoreWorker:
                     if ours or (tasks and _made_since(tasks, since)):
                         if not ours:
                             made_lists.setdefault(lst["displayName"], []).append(lst["id"])
-                        made_tasks[lst["id"]] = _ids_by(tasks, lambda t: t.get("title"))
+                        made_tasks[lst["id"]] = _ids_by(
+                            [t for t in tasks if t["id"] not in reserved], lambda t: t.get("title"))
 
         # Pass 1: lists
         for item in [i for i in items if i.item_type == "TODO_LIST"]:
@@ -6755,6 +6762,7 @@ class RestoreWorker:
             lid = receipted.get(str(item.id))
             if not lid and made_lists.get(display_name):
                 lid = made_lists[display_name].pop(0)
+                await _receipt(receipts, item, lid)
             if lid:   # the first run's list
                 list_id_map[item.external_id] = lid
                 restored += 1
@@ -6764,8 +6772,9 @@ class RestoreWorker:
                     f"{graph_client.GRAPH_URL}/users/{user_id}/todo/lists",
                     {"displayName": display_name},
                 )
-                list_id_map[item.external_id] = created.get("id")
-                await _receipt(receipts, item, created.get("id"))
+                lid = _created_task_object_id(created)
+                list_id_map[item.external_id] = lid
+                await _receipt(receipts, item, lid)
                 restored += 1
             except Exception as exc:
                 fail(item, f"{display_name} (list)", f"create failed — {_graph_reason(exc)}")
@@ -6784,8 +6793,12 @@ class RestoreWorker:
             for key in ("body", "dueDateTime", "importance", "status", "categories", "reminderDateTime", "startDateTime"):
                 if raw.get(key) is not None:
                     payload[key] = raw[key]
-            if made_tasks.get(new_list_id, {}).get(title):   # the first run made it
-                task_id_map[item.external_id] = new_id = made_tasks[new_list_id][title].pop(0)
+            new_id = done.get(str(item.id)) if new_list_id in receipted.values() else None
+            if not new_id and made_tasks.get(new_list_id, {}).get(title):
+                new_id = made_tasks[new_list_id][title].pop(0)
+                await _receipt(receipts, item, new_id)
+            if new_id:
+                task_id_map[old_list_id, item.external_id] = new_id
                 made_task_ids.add(new_id)
                 restored += 1
                 continue
@@ -6794,7 +6807,9 @@ class RestoreWorker:
                     f"{graph_client.GRAPH_URL}/users/{user_id}/todo/lists/{new_list_id}/tasks",
                     payload,
                 )
-                task_id_map[item.external_id] = created.get("id")
+                new_id = _created_task_object_id(created)
+                task_id_map[old_list_id, item.external_id] = new_id
+                await _receipt(receipts, item, new_id)
                 restored += 1
             except Exception as exc:
                 fail(item, f"{title} (task)", f"create failed — {_graph_reason(exc)}")
@@ -6806,9 +6821,10 @@ class RestoreWorker:
             meta = self._get_item_metadata(item)
             old_task_id = meta.get("taskId")
             old_list_id = meta.get("listId")
-            new_task_id = task_id_map.get(old_task_id)
+            new_task_id = task_id_map.get((old_list_id, old_task_id))
             new_list_id = list_id_map.get(old_list_id)
             if not new_task_id or not new_list_id:
+                fail(item, item.item_type, "parent task or list not restored")
                 continue
             sub_path = "checklistItems" if item.item_type == "TODO_TASK_CHECKLIST" else "linkedResources"
             # Blob stores {"value": [...]} — re-create each entry on the new task
@@ -6817,7 +6833,11 @@ class RestoreWorker:
             except Exception as exc:
                 fail(item, f"{sub_path} for task {new_task_id}", f"payload unreadable — {type(exc).__name__}: {exc}")
                 continue
-            values = (blob.get("value") if isinstance(blob, dict) else None) or []
+            values = blob.get("value") if isinstance(blob, dict) else None
+            if (not isinstance(values, list) or not all(isinstance(entry, dict) for entry in values)
+                    or (meta.get("count") is not None and len(values) != meta["count"])):
+                fail(item, sub_path, "incomplete saved task entries")
+                continue
             entry_key = lambda e: (e.get("displayName"), e.get("webUrl"))   # noqa: E731
             made = _ids_by(await self._resumed_listing(
                 graph_client, f"/users/{user_id}/todo/lists/{new_list_id}/tasks/{new_task_id}/{sub_path}"),
@@ -6830,10 +6850,11 @@ class RestoreWorker:
                 # Strip fields Graph assigns (id, etag, timestamps) so POST accepts the body
                 clean = {k: v for k, v in entry.items() if not k.startswith(("@odata", "createdDateTime", "lastModifiedDateTime")) and k != "id"}
                 try:
-                    await graph_client._post(
+                    created = await graph_client._post(
                         f"{graph_client.GRAPH_URL}/users/{user_id}/todo/lists/{new_list_id}/tasks/{new_task_id}/{sub_path}",
                         clean,
                     )
+                    _created_task_object_id(created)
                     restored += 1
                 except Exception as exc:
                     fail(item, f"{sub_path} for task {new_task_id}", f"create failed — {_graph_reason(exc)}")

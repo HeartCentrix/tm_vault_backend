@@ -884,11 +884,11 @@ def test_todo_failures_land_in_failed_items_with_the_graph_reason():
     assert "quota exceeded" in failed[0]["reason"] and all(f["reason"] for f in failed)
 
 
-def test_todo_restore_receipts_the_list_it_creates():
+def test_todo_restore_receipts_the_list_and_tasks_it_creates():
     rec = _TaskReceipts()
     items = _todo_items()
     _task_run("_restore_todo_items", _TaskGraph({}), items, False, receipts=rec)
-    assert rec.log == [(str(items[0].id), "done", "new1")]
+    assert rec.log == [(str(item.id), "done", f"new{i}") for i, item in enumerate(items[:3], 1)]
 
 
 def test_resumed_todo_run_reuses_the_receipted_list_even_when_microsoft_renamed_it():
@@ -1157,3 +1157,41 @@ def test_planner_requires_creation_ids_and_safe_detail_preconditions(bad):
     assert not graph.patches
     assert (out["restored_count"], out["failed_count"]) == (n, 4 - n)
     assert len(restore_passes.failed_items()) == 4 - n
+
+
+@pytest.mark.parametrize("show_task", [False, True])
+def test_todo_receipt_beats_duplicate_titles_and_lagging_lists(show_task):
+    from datetime import datetime
+    base = "/users/g1/todo/lists"
+    items = _todo_items()
+    items[2].extra_data["raw"]["title"] = "milk"
+    rec = _TaskReceipts({str(items[0].id): ("done", "L", None),
+                         str(items[1].id): ("done", "original", None)})
+    rows = [{"id": "second", "title": "milk"}]
+    if show_task:
+        rows.append({"id": "original", "title": "changed"})
+    graph = _TaskGraph({base: [{"id": "L", "displayName": "renamed"}],
+                        f"{base}/L/tasks": rows,
+                        f"{base}/L/tasks/original/checklistItems": [{"id": "i", "displayName": "organic"}]})
+    out = _task_run("_restore_todo_items", graph, items, datetime(2026, 12, 9), receipts=rec)
+    assert graph.posts == [(f"{base}/L/tasks/original/checklistItems", {"displayName": "2 litres"})]
+    assert (out["restored_count"], out["failed_count"]) == (5, 0)
+
+
+@pytest.mark.parametrize("kind", ["TODO_TASK_CHECKLIST", "TODO_TASK_LINKED"])
+@pytest.mark.parametrize("damage", ["orphan", "malformed", "short", "no_id"])
+def test_todo_incomplete_child_rows_are_named_failures(kind, damage):
+    class Graph(_TaskGraph):
+        async def _post(self, url, payload, headers=None):
+            result = await super()._post(url, payload, headers)
+            return {} if damage == "no_id" and url.endswith("/tasks") else result
+
+    graph = Graph({})
+    items = _todo_items()[:2]
+    child = _row(kind, "t1:child", listId="l1", taskId="missing" if damage == "orphan" else "t1",
+                 count=2 if damage == "short" else 1,
+                 raw={"value": "bad" if damage == "malformed" else [{"displayName": "entry"}]})
+    out = _task_run("_restore_todo_items", graph, [*items, child], False)
+    assert len(graph.posts) == 2
+    assert out["failed_count"] == (2 if damage == "no_id" else 1)
+    assert restore_passes.failed_items()[-1]["external_id"] == child.external_id
