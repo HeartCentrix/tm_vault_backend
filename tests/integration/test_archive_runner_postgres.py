@@ -218,6 +218,67 @@ async def test_a_timed_out_classify_statement_ends_the_turn_with_a_clear_reason(
     assert getattr(caught.value, 'retryable', True) is not False
 
 
+async def test_analyze_waits_out_a_busy_table_instead_of_classifying_on_stale_statistics(store, caplog):
+    """TM 2026-12-19 (user F): ANALYZE archive_item_work lost its 5 s lock wait (55P03; every user's archive
+    starts at :52 and ANALYZEs the same table), was skipped, and classify ran 30 min on 1-row estimates
+    until the statement timeout failed the run. A busy table is waited for (bounded), not skipped."""
+    from sqlalchemy import text
+    resource, snapshot, tenant, fence = await setup(store)
+    ledger = ArchiveCapture(store.factory, fence)
+    async with store.factory() as db:
+        before = await db.scalar(text("SELECT analyze_count FROM pg_stat_user_tables WHERE relname='archive_item_work'"))
+    held = asyncio.Event()
+
+    async def other_analyze():   # another user's ANALYZE holding the table's ShareUpdateExclusiveLock for 7 s
+        async with store.factory.begin() as db:
+            await db.execute(text('LOCK TABLE archive_item_work IN SHARE UPDATE EXCLUSIVE MODE'))
+            held.set()
+            await asyncio.sleep(7)
+    blocker = asyncio.create_task(other_analyze())
+    await held.wait()
+    caplog.set_level('INFO')
+    await ledger._analyze()
+    await blocker
+    assert 'ANALYZE archive_item_work skipped' not in caplog.text
+    for _ in range(50):   # the statistics collector reports asynchronously
+        async with store.factory() as db:
+            after = await db.scalar(text("SELECT analyze_count FROM pg_stat_user_tables WHERE relname='archive_item_work'"))
+        if after > before:
+            break
+        await asyncio.sleep(0.2)
+    assert after > before
+
+
+async def test_a_timed_out_classify_hands_the_turn_back_twice_before_failing(store, monkeypatch):
+    """A classify statement timeout is ours (statistics, load), not the archive's: the provider turn is
+    handed back and retried (each retry ANALYZEs first). Only the third timeout of one backup fails it."""
+    from uuid import uuid4
+    from shared import provider_runtime as runtime
+    monkeypatch.setenv('ARCHIVE_APP_LEASE', 'false')
+    real = ArchiveCapture.classify
+    async def classify(self, *args, **kwargs):
+        monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '0.001')
+        try:
+            return await real(self, *args, **kwargs)
+        finally:
+            monkeypatch.delenv('ARCHIVE_STATEMENT_TIMEOUT_S')
+    monkeypatch.setattr(ArchiveCapture, 'classify', classify)
+    resource, snapshot, tenant, fence = await setup(store)
+    execution = runtime.ProviderExecution(store.factory, SimpleNamespace(work_id=uuid4()))
+    marker = runtime._EXECUTION.set(execution)
+    try:
+        for _ in range(2):
+            with pytest.raises(runtime.ProviderTurnDeferred):
+                await archive.run_archive_backup(Source(count=205), resource, snapshot, tenant, settings=settings(),
+                    archive_fence=fence, capture_factory=store.factory)
+        with pytest.raises(archive.EnumerationFailed, match='archive classify exceeded'):
+            await archive.run_archive_backup(Source(count=205), resource, snapshot, tenant, settings=settings(),
+                archive_fence=fence, capture_factory=store.factory)
+    finally:
+        await runtime._join_provider_tasks(execution)
+        runtime._EXECUTION.reset(marker)
+
+
 async def test_stall_guard_keeps_cancelling_a_run_that_swallowed_its_first_cancel(store, monkeypatch):
     """LIVENESS-AUDIT L11: the guard cancelled once and returned. A swallowed cancel (py3.11 wait_for, as
     in d280200's walker lanes) left the run unguarded, and the next hang lasted forever."""

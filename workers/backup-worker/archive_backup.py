@@ -255,6 +255,24 @@ MAX_EXPORT_HOPS = 2
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 
+async def _hand_back_statement_timeout(factory, snapshot_id, reason, limit=2):
+    """Raise ProviderTurnDeferred for the first ``limit`` statement timeouts of this snapshot in a provider turn
+    (counted in snapshots.extra_data.archive_statement_timeouts); return otherwise."""
+    from sqlalchemy import text
+    from shared.provider_runtime import ProviderDeferred, current_execution, defer_provider
+    if current_execution() is None:
+        return
+    async with factory.begin() as db:
+        count = await db.scalar(text("""UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb)
+            || jsonb_build_object('archive_statement_timeouts',
+                 COALESCE((extra_data::jsonb ->> 'archive_statement_timeouts')::int, 0) + 1))::json
+            WHERE id = :s RETURNING (extra_data::jsonb ->> 'archive_statement_timeouts')::int"""), {'s': snapshot_id})
+    if count is not None and count <= limit:
+        import logging
+        logging.getLogger(__name__).warning('[ARCHIVE] archive_statement_timeout_deferred snapshot_id=%s count=%s reason=%s', snapshot_id, count, reason)
+        defer_provider(ProviderDeferred(None, 60, stage='archive_statement_timeout'))
+
+
 class EnumerationFailed(Exception):
     """A Graph folder/item enumeration or exportItems *transport* call died
     (auth failure, persistent 5xx, throttle-exhaustion, network). Raised so the
@@ -2098,9 +2116,12 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
     except Exception as exc:
         if first_db_sqlstate(exc) != '57014':
             raise
-        # Retryable, whichever step hit the bound (a classify retry ANALYZEs this census first).
-        raise EnumerationFailed(f"{progress['step']} exceeded the {statement_limit_s() / 60:g} min "
-                                'statement limit (ARCHIVE_STATEMENT_TIMEOUT_S)') from exc
+        reason = (f"{progress['step']} exceeded the {statement_limit_s() / 60:g} min "
+                  'statement limit (ARCHIVE_STATEMENT_TIMEOUT_S)')
+        # Ours (statistics, load), never the archive's: a provider turn is handed back and retried (a classify
+        # retry ANALYZEs this census first). The third timeout of one backup fails it, still retryable.
+        await _hand_back_statement_timeout(factory, snapshot.id, reason)
+        raise EnumerationFailed(reason) from exc
     finally:
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)

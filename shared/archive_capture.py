@@ -962,16 +962,24 @@ class ArchiveCapture:
 
     async def _analyze(self):
         """This census's rows postdate the last autovacuum ANALYZE; the classify/overlay plans were made
-        on ~1 row. A sampled ANALYZE is bounded whatever the table size; busy or not
-        permitted, the hash-join plans still hold, so it is skipped."""
+        on ~1 row. A sampled ANALYZE is bounded whatever the table size. A table busy with another
+        ANALYZE (every user's archive starts at the same minute) is waited for up to
+        ARCHIVE_ANALYZE_LOCK_WAIT_S (default 120; autovacuum yields to the waiter): skipped after 5 s,
+        classify ran 30 min on 1-row estimates and failed the run (TM 2026-12-19). Not permitted, or
+        still busy after the wait, it is skipped and logged."""
+        import os
         from shared.db_retry import first_db_sqlstate
         try:
+            wait = max(1.0, float(os.getenv('ARCHIVE_ANALYZE_LOCK_WAIT_S') or 120))
+        except ValueError:
+            wait = 120.0
+        try:
             async with self.factory.begin() as db:
-                await db.execute(text("SET LOCAL lock_timeout = '5s'"))
+                await db.execute(text("SELECT set_config('lock_timeout', :ms, true)"), {'ms': str(int(wait * 1000))})
                 await _bounded(db, self.fence.snapshot_id, 'analyze')
                 await db.execute(text('ANALYZE archive_item_work'))
         except Exception as exc:
-            logger.info('[ARCHIVE] ANALYZE archive_item_work skipped: %s', first_db_sqlstate(exc) or type(exc).__name__)
+            logger.warning('[ARCHIVE] ANALYZE archive_item_work skipped: %s', first_db_sqlstate(exc) or type(exc).__name__)
 
     async def classify(self, prior_id, *, force_full=False, copy_collection=None):
         await self._analyze()
