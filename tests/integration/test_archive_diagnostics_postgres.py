@@ -110,7 +110,9 @@ async def test_archive_unresolved_scopes_include_shape_and_distinct_evidence(sto
                 return await on_page({"value": folders}, url)
             return await super()._get(url, params, on_activity, on_page=on_page)
 
-    source = Reported({f"private-{i}": "short" for i in range(42)})
+    # A complete delta still short ('short') is recorded, not failed (test_archive_tm_gaps_postgres);
+    # a delta cut short ('truncated') leaves these 42 failed.
+    source = Reported({f"private-{i}": "truncated" for i in range(42)})
     with caplog.at_level(logging.WARNING, logger="shared.archive_diagnostics"):
         result, snapshot, _ = await run(store, monkeypatch, source)
     assert result["files_failed"] == 42
@@ -125,7 +127,7 @@ async def test_archive_unresolved_scopes_include_shape_and_distinct_evidence(sto
     assert all(r["hidden"] is True for r in final)
     assert all(r["declared"] == 2 for r in final)
     assert all(r["observed"] == 1 for r in final)
-    assert all(r["delta_reason"] == "incomplete_delta" for r in final)
+    assert all(r["delta_reason"] == "missing_terminal_page" for r in final)
     for line in logs:
         assert "private-" not in line
         assert "https://" not in line
@@ -145,7 +147,7 @@ async def test_archive_gap_logging_precedes_failure_cap_and_records_metadata_ref
     settings = runner.settings()
     settings.ARCHIVE_MAX_FOLDER_FAILURES = 1
     monkeypatch.setattr(runner, "settings", lambda: settings)
-    source = Missing({"a": "short", "b": "short"})
+    source = Missing({"a": "truncated", "b": "truncated"})   # an inconclusive delta: both stay failed
     with pytest.raises(runner.archive.EnumerationFailed, match="failure cap"):
         await run(store, monkeypatch, source)
     events = [json.loads(m.partition(" ")[2]) for m in _events(caplog, "archive_folder_gap")]

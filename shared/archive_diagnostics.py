@@ -51,8 +51,9 @@ def _path_label(row):
     return path
 
 
-def folder_gap(row, stage):
-    """Keep the same folder path as the admin report, encoded on one line."""
+def folder_gap(row, stage, recorded_as=None):
+    """Keep the same folder path as the admin report, encoded on one line. ``recorded_as``: the
+    archive_provider_gaps kind the run records this folder under instead of failing it."""
     evidence = row.evidence or {}
     counts = evidence.get("count_reconciliation") or {}
     error = evidence.get("error") or {}
@@ -83,17 +84,22 @@ def folder_gap(row, stage):
         "missing_reads": evidence.get("missing_reads", 0),
         "http_status": error.get("status"),
         "code": _label(error.get("code")),
+        "inner_code": _label(error.get("inner_code")),
         "request_id": _label(error.get("request_id")),
         "delta_status": delta.get("status"),
+        "delta_code": _label(delta.get("code")),
         "delta_attempts": delta.get("attempts"),
         "delta_outcome": _label(delta.get("outcome")),
         "delta_reason": _label(delta.get("reason")),
     }
     info.update({name: counts.get(name) for name in (
         "original_observed", "original_count", "refreshed_count", "final_count",
-        "metadata_status", "metadata_phase", "metadata_code", "metadata_request_id", "stable")})
+        "metadata_status", "metadata_phase", "metadata_code", "metadata_inner_code", "metadata_request_id",
+        "metadata_error_type", "metadata_validation", "stable")})
     info.update(evidence.get("folder_shape") or {})
     info["error_type"] = _label(error.get("type"))
+    if recorded_as:
+        info["recorded_as"] = _label(recorded_as)
     # Local validation errors are fixed diagnostic strings. Provider exception
     # messages can contain signed URLs, payloads and mailbox addresses.
     message = error.get("message")
@@ -225,7 +231,30 @@ async def _install(db, snapshot_id, phase, pid):
     conn._archive_trace = True
 
 
+def graph_error(error):
+    """HTTP status, Graph error code, inner code and request id of a provider failure. An httpx error's
+    body is parsed for the codes (an HTTPStatusError carries none itself); never the message."""
+    from shared.provider_read import ProviderReadError
+    response = getattr(error, "response", None)
+    parsed = error
+    if not isinstance(error, ProviderReadError) and response is not None:
+        try:
+            parsed = ProviderReadError.from_response(response, "archive")
+        except Exception:
+            parsed = error
+    status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
+    headers = getattr(response, "headers", None) or {}
+    return {"status": status if isinstance(status, int) else None,
+            "code": _label(getattr(parsed, "code", None)), "inner_code": _label(getattr(parsed, "inner_code", None)),
+            "request_id": _label(getattr(error, "request_id", None) or headers.get("request-id")
+                                 or headers.get("SPRequestGuid"))}
+
+
 def provider_details(error):
-    headers = getattr(getattr(error, "response", None), "headers", {})
-    request_id = getattr(error, "request_id", None) or headers.get("request-id") or headers.get("SPRequestGuid")
-    return {"metadata_code": _label(getattr(error, "code", None)), "metadata_request_id": _label(request_id)}
+    """A failed folder count re-read: Microsoft's codes, or which local check rejected the answer."""
+    details = graph_error(error)
+    message = str(error)
+    return {"metadata_code": details["code"], "metadata_inner_code": details["inner_code"],
+            "metadata_request_id": details["request_id"], "metadata_error_type": _label(type(error).__name__),
+            "metadata_validation": message if type(error).__name__ == "ArchivePageError"
+            and re.fullmatch(r"[A-Za-z0-9_., ()/-]{1,200}", message) else None}

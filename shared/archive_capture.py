@@ -689,10 +689,9 @@ class ArchiveCapture:
             row = await self._scope(db, scope)
             row.state, row.gap_kind = 'unresolved', getattr(error, 'stage', 'enumeration_failed')[:64]
             row.error_count += 1
+            from shared.archive_diagnostics import graph_error
             row.evidence = {**(row.evidence or {}), 'error': {
-                'type': type(error).__name__, 'status': getattr(error, 'status_code', getattr(getattr(error, 'response', None), 'status_code', None)),
-                'code': getattr(error, 'code', None), 'request_id': getattr(error, 'request_id', None),
-                'message': str(error)[:500]}}
+                'type': type(error).__name__, **graph_error(error), 'message': str(error)[:500]}}
             if row.evidence['error']['status'] == 404:
                 row.evidence = {**row.evidence, 'missing_reads': row.evidence.get('missing_reads', 0) + 1}
             folder_gap(row, "enumeration")
@@ -748,8 +747,13 @@ class ArchiveCapture:
                 metadata = await read_folder(request)
             name = 'childFolderCount' if scope['phase'] == 'children' else 'totalItemCount'
             count = metadata.get(name) if isinstance(metadata, dict) else None
-            if not isinstance(metadata, dict) or metadata.get('id') != scope['folder_id'] or type(count) is not int or count < 0:
-                raise ArchivePageError('archive folder count proof is invalid')
+            # Which check failed is logged (metadata_validation): TM's count re-reads fail with no HTTP status.
+            if not isinstance(metadata, dict):
+                raise ArchivePageError('count proof is not an object')
+            if metadata.get('id') != scope['folder_id']:
+                raise ArchivePageError('count proof id differs')
+            if type(count) is not int or count < 0:
+                raise ArchivePageError('count proof has no count')
             # A redirected folder response may identify its auxiliary mailbox
             # only through @odata.context. An explicit parent hint takes priority.
             route = (folder_base(metadata, scope['base_url']) if metadata.get('parentMailboxUrl')
@@ -913,8 +917,9 @@ class ArchiveCapture:
             async with self.factory.begin() as db:
                 await self.lock(db)
                 row = await self._scope(db, scope)
+                from shared.archive_diagnostics import graph_error
                 row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'],
-                    'outcome': 'unconfirmed', 'status': status,
+                    'outcome': 'unconfirmed', 'status': status, 'code': graph_error(exc)['code'],
                     'reason': str(exc) if isinstance(exc, ArchivePageError) else type(exc).__name__}}
             return False
 
@@ -1218,6 +1223,28 @@ class ArchiveCapture:
             'WHERE snapshot_id=:sid AND capture_generation=:gen AND ' + _FAILED_SCOPE), {'sid': snapshot_id, 'gen': generation})
         return sorted(tuple(r) for r in rows)
 
+    async def provider_gaps(self, db):
+        """{kind: {count (folders), status, code, reason, paths (3), missing, delta}} of the folders
+        _NOTED_KIND records as Microsoft's: snapshots.extra_data.archive_provider_gaps, shown by the
+        Activity API (archiveProviderGaps) for COMPLETED and PARTIAL runs."""
+        from collections import Counter
+        rows = (await db.execute(text(f'''SELECT * FROM (SELECT {_NOTED_KIND} AS kind, folder_id,
+            COALESCE(display_path,'') AS path, GREATEST(declared_count-observed_count,0) AS missing,
+            evidence->'error'->>'status' AS status, evidence->'error'->>'code' AS code,
+            evidence->'delta_repair'->>'reason' AS delta FROM archive_folder_work
+            WHERE snapshot_id=:sid AND capture_generation=:gen) noted WHERE kind IS NOT NULL ORDER BY kind, path'''),
+            self.params())).all()
+        gaps = {}
+        for kind in dict.fromkeys(r.kind for r in rows):
+            group = [r for r in rows if r.kind == kind]
+            status = Counter(r.status for r in group).most_common(1)[0][0]
+            gaps[kind] = {'count': len({r.folder_id for r in group}), 'reason': _NOTED_REASON[kind],
+                'status': int(status) if status and status.isdigit() else None,
+                'code': Counter(r.code for r in group).most_common(1)[0][0],
+                'paths': list(dict.fromkeys(r.path or '/' for r in group))[:3],
+                **({'missing': sum(r.missing for r in group), 'delta': group[0].delta} if kind != 'archive_folder_gone' else {})}
+        return gaps
+
     async def fail_items(self, ids, kind):
         async with self.factory.begin() as db:
             await self.lock(db)
@@ -1282,7 +1309,7 @@ class ArchiveCapture:
             async with self.factory() as session:
                 await _bounded(session, self.fence.snapshot_id, 'summary')
                 return await self.summary(session, census_only=census_only)
-        folder = (await db.execute(text('''SELECT count(*) FILTER (WHERE phase='root' AND logical_attempts>0) AS locations_walked,
+        folder = (await db.execute(text(f'''SELECT count(*) FILTER (WHERE phase='root' AND logical_attempts>0) AS locations_walked,
             count(*) FILTER (WHERE phase='root') AS locations_planned,
             count(*) FILTER (WHERE state='complete' AND evidence->'delta_repair'->>'outcome'='verified') AS scopes_delta_verified,
             count(*) FILTER (WHERE state='complete' AND terminal_page AND
@@ -1292,18 +1319,18 @@ class ArchiveCapture:
                 evidence->'count_reconciliation' IS NOT NULL AND
                 COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true')) AS scopes_unresolved,
             count(*) FILTER (WHERE not_before>NOW()) AS scopes_deferred,
-            count(*) FILTER (WHERE state<>'complete' OR NOT terminal_page OR
-                (evidence->'count_reconciliation' IS NOT NULL AND
-                    COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true')) AS folders_failed,
+            count(*) FILTER (WHERE {_FAILED_SCOPE}) AS folders_failed,
+            count(*) FILTER (WHERE {_NOTED_KIND} IS NOT NULL) AS folders_noted,
             count(*) AS scopes_planned FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen
             AND phase NOT IN ('receipt','membership') AND state<>'excluded' '''), self.params())).mappings().one()
-        samples = (await db.execute(text('''SELECT phase, COALESCE(gap_kind,'count_reconciliation_pending') AS kind, folder_id, display_path AS path, observed_count, declared_count,
+        samples = (await db.execute(text(f'''SELECT phase, COALESCE(gap_kind,'count_reconciliation_pending') AS kind, folder_id, display_path AS path, observed_count, declared_count,
             evidence->'count_reconciliation'->>'metadata_status' AS metadata_status,
             evidence->'count_reconciliation'->>'metadata_phase' AS metadata_phase,
             evidence->'count_reconciliation'->>'original_observed' AS first_observed
             FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen AND phase NOT IN ('receipt','membership')
             AND (state NOT IN ('complete','excluded') OR (state='complete' AND evidence->'count_reconciliation' IS NOT NULL
-                AND COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true')) ORDER BY scope_key LIMIT 20'''), self.params())).mappings()
+                AND COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true'))
+            AND {_NOTED_KIND} IS NULL ORDER BY scope_key LIMIT 20'''), self.params())).mappings()
         result = {**dict(folder), 'folder_failures': [dict(r) for r in samples]}
         # Shared child work can have observations from multiple parent lists.
         # A restarted parent must not silently erase another list's required child.
@@ -1362,18 +1389,20 @@ class ArchiveCapture:
         return result
 
     async def log_folder_gaps(self, summary):
-        """One streaming read only on a failed census, before any failure cap or publication."""
-        if not summary.get('folders_failed'):
+        """One streaming read only on a census with gaps, before any failure cap or publication. A folder
+        recorded as Microsoft's (_NOTED_KIND) is logged too, with what it is recorded as."""
+        if not summary.get('folders_failed') and not summary.get('folders_noted'):
             return
         try:
             import asyncio
+            from sqlalchemy import literal_column
             async with asyncio.timeout(5), self.factory() as db:
                 await _bounded(db, self.fence.snapshot_id, 'folder_diagnostics')
-                gaps = await db.stream_scalars(select(Folder).where(
+                gaps = await db.stream(select(Folder, literal_column(_NOTED_KIND)).where(
                     Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation,
-                    text(_FAILED_SCOPE)).order_by(Folder.scope_key).execution_options(yield_per=128))
-                async for row in gaps:
-                    folder_gap(row, "post_repair")
+                    text(_GAP_SCOPE)).order_by(Folder.scope_key).execution_options(yield_per=128))
+                async for row, noted in gaps:
+                    folder_gap(row, "post_repair", recorded_as=noted)
             for missing in summary.get("folder_failures", ()):
                 if missing.get("phase") == "membership":
                     logger.warning("[ARCHIVE] archive_membership_gap snapshot_id=%s generation=%s missing=%s",
@@ -1567,10 +1596,19 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     breakdown = await ledger.failure_breakdown(db, summary) if summary['files_failed'] else None
     summary.update(failure_breakdown=breakdown, failure_reason=failure_reason(breakdown) if breakdown else None)
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), **summary}
+    # Recomputed on every gate: re-gating never counts twice, and rows an older build wrote qualify too.
+    gaps = await ledger.provider_gaps(db)
+    extra = {k: v for k, v in (snapshot.extra_data or {}).items() if k != 'archive_provider_gaps'}
+    if gaps:
+        extra['archive_provider_gaps'] = gaps
+    if extra != (snapshot.extra_data or {}):
+        snapshot.extra_data = extra
     # A complete census (every scope settled, every item stored) is a Recovery anchor; a gap run is not
-    # (it drops its failed folders' items), unless it is the archive's first run.
+    # (it drops its failed folders' items), unless it is the archive's first run. A recorded Microsoft
+    # gap is not proof the folder is empty: never replace the prior inventory with what was listed.
     from shared.snapshot_reuse import stamp_origin
-    await stamp_origin(db, snapshot.id, complete=not summary.get('files_failed') and not summary.get('scopes_pending'))
+    await stamp_origin(db, snapshot.id, complete=not summary.get('files_failed') and not summary.get('scopes_pending')
+                       and not gaps)
     return summary
 
 
@@ -1590,9 +1628,35 @@ def failure_reason(breakdown, limit=300):
     return text if len(text) <= limit else text[:limit - 1] + '\u2026'
 
 
-# A folder scope summary() counts as failed; _point_at_prior compares a PARTIAL prior's by (phase, path, gap).
-_FAILED_SCOPE = ("phase NOT IN ('receipt','membership') AND state<>'excluded' AND (state<>'complete' OR NOT terminal_page"
+# SQL: the archive_provider_gaps kind of a folder scope whose gap is Microsoft's answer, repeated within
+# this run, else NULL. Recorded on the snapshot (provider_gaps), not PARTIAL; the folder is still read
+# on every run. Only:
+# - archive_folder_gone: its items/childFolders listing answered 404 on every read (>= 2) of this run;
+# - archive_count_gap / _unverified: both listings (first and restarted) terminal and short, the count
+#   checks done, and Microsoft's own complete folder delta lists no more (incomplete_delta: it re-saw
+#   every listed entry unchanged and found fewer than missing). _unverified: the count re-read failed.
+# A 5xx, throttle, timeout, a failure with no status, a delta still owed or inconclusive (cut short,
+# changed mid-read, another route...) stays a PARTIAL cause.
+_NOTED_KIND = """(CASE WHEN phase NOT IN ('items','children') OR state<>'unresolved' THEN NULL
+    WHEN NOT terminal_page AND COALESCE(gap_kind,'') NOT IN ('count_shortfall','count_metadata_unavailable',
+        'count_changed_during_repair','location_cap','count_reconciliation_exhausted','cursor_restart_exhausted')
+      AND evidence->'error'->>'status'='404' AND COALESCE(evidence->>'missing_reads','0')::int>=2
+      THEN 'archive_folder_gone'
+    WHEN terminal_page AND restart_count>0 AND gap_kind IN ('count_shortfall','count_metadata_unavailable')
+      AND evidence->'count_reconciliation'->>'after_done'='true' AND observed_count<declared_count
+      AND evidence->'delta_repair'->>'outcome'='unconfirmed' AND evidence->'delta_repair'->>'reason'='incomplete_delta'
+      THEN CASE WHEN gap_kind='count_shortfall' THEN 'archive_count_gap' ELSE 'archive_count_unverified' END END)"""
+_NOTED_REASON = {
+    'archive_folder_gone': 'Microsoft answers HTTP 404 to every listing of these folders',
+    'archive_count_gap': 'Microsoft counts more than its listings and its own complete delta return',
+    'archive_count_unverified': 'Microsoft counts more than its listings and its own complete delta return;'
+                                ' the count could not be re-read',
+}
+# A folder scope with a gap; summary() counts it failed unless _NOTED_KIND records it.
+# _point_at_prior compares a PARTIAL prior's failed scopes by (phase, path, gap).
+_GAP_SCOPE = ("phase NOT IN ('receipt','membership') AND state<>'excluded' AND (state<>'complete' OR NOT terminal_page"
     " OR (evidence->'count_reconciliation' IS NOT NULL AND COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true'))")
+_FAILED_SCOPE = _GAP_SCOPE + ' AND ' + _NOTED_KIND + ' IS NULL'
 
 
 # A run is settled once its snapshot has been terminal for :hours with no pending copy or provider work.

@@ -97,10 +97,13 @@ async def test_inconclusive_delta_never_overrides_a_gap_or_leaks_work(store, mon
              'loop', 'first_lost', 'short', 'truncated', '403', 'mixed_failure']
     source = ShortFolders({key: key for key in modes})
     result, snapshot, stats = await run(store, monkeypatch, source)
-    assert result['files_failed'] == len(modes)
+    # 'short' (Microsoft's own complete delta still short) is recorded, not failed; every inconclusive
+    # delta and every other refusal stays a failed folder.
+    assert result['files_failed'] == len(modes) - 1
     assert result['item_count'] == sum(stats['batches']) == len(modes) - 2
     assert source.probes == Counter(modes[:-2])
-    assert snapshot.delta_tokens_json['folders_failed'] == len(modes)
+    assert snapshot.delta_tokens_json['folders_failed'] == len(modes) - 1
+    assert snapshot.delta_tokens_json['folders_noted'] == 1
     async with store.factory() as db:
         row = await db.scalar(select(Folder).where(Folder.snapshot_id == snapshot.id,
             Folder.folder_id == 'truncated', Folder.phase == 'items'))
@@ -161,7 +164,8 @@ async def test_next_partial_has_folder_level_evidence_for_the_whole_report(store
     from test_audit_batch_children_in_progress_postgres import _as as audit
     from shared.models import SnapshotStatus
 
-    source = ShortFolders({f'c{i}': 'short' for i in range(42)})
+    # A delta cut short keeps 42 folders failed ('short', a complete delta still short, is recorded).
+    source = ShortFolders({f'c{i}': 'truncated' for i in range(42)})
     result, snapshot, _ = await run(store, monkeypatch, source)
     assert result['files_failed'] == 42
     monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
@@ -180,7 +184,7 @@ async def test_next_partial_has_folder_level_evidence_for_the_whole_report(store
         assert row['declared'] == 2
         assert row['observed'] == row['first_observed'] == 1
         assert row['delta_outcome'] == 'unconfirmed'
-        assert row['delta_reason'] == 'incomplete_delta'
+        assert row['delta_reason'] == 'missing_terminal_page'
         assert 'folder_id' not in row
         assert 'url' not in row
 
