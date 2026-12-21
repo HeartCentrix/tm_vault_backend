@@ -70,6 +70,9 @@ class PstWriteResult:
     # in the manifest so the UI / audit log doesn't read intentional
     # skips as data-loss failures.
     skipped_count: int = 0
+    # Per output file, record written items and those already counted as
+    # incomplete so a failed upload can be charged exactly once.
+    part_counts: dict = field(default_factory=dict)
 
 
 class PstWriterBase:
@@ -222,8 +225,9 @@ class PstWriterBase:
                 )
                 emitted += 1
                 result.item_count += written
-                if incomplete_messages:
-                    result.failed_count += sum(id(obj) in incomplete_messages for obj in chunk)
+                incomplete = sum(id(obj) in incomplete_messages for obj in chunk)
+                result.failed_count += incomplete
+                result.part_counts[pst_path] = (written, incomplete)
                 result.pst_paths.append(pst_path)
                 logger.info(
                     "[pst_writer] wrote PST %d type=%s items=%d path=%s",
