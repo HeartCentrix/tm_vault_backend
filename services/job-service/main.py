@@ -3328,9 +3328,6 @@ async def download_export_zip(
         raise HTTPException(status_code=404, detail="Job not found")
     await ensure_job_access(db, user, job)
     status_val = job.status.value if hasattr(job.status, "value") else str(job.status)
-    if status_val not in ("COMPLETED", "PARTIAL"):  # PARTIAL: some items failed, file still served
-        raise HTTPException(status_code=409, detail=f"Export not ready (status={status_val})")
-
     from shared.audit import emit_audit_event
 
     spec = job.spec or {}
@@ -3340,9 +3337,16 @@ async def download_export_zip(
     filename = (result.get("original_name") if raw else (path or "").rsplit("/", 1)[-1])
     filename = filename or f"export_{job_id}.{'bin' if raw else 'zip'}"
     items = spec_scope_ids(spec, "item_ids", "itemIds")
+    resource = await db.get(Resource, job.resource_id) if job.resource_id else None
+    snapshots = spec_scope_ids(spec, "snapshot_ids", "snapshotIds")
+    try:
+        snapshot_id = str(UUID(str(snapshots[0]))) if snapshots else None
+    except ValueError:
+        snapshot_id = None
     details = {
+        "download_id": str(uuid4()), "mode": "export", "probe": probe,
         "filename": filename, "restoreType": spec.get("restore_type") or spec.get("restoreType") or "EXPORT_ZIP",
-        "snapshotIds": spec_scope_ids(spec, "snapshot_ids", "snapshotIds"),
+        "snapshotIds": snapshots,
         "itemIds": items, "itemCount": len(items),
     }
     if not raw:
@@ -3352,15 +3356,29 @@ async def download_export_zip(
         actor_type="USER", actor_id=str(user["id"]) if user.get("id") else None,
         actor_email=user.get("email"), job_id=str(job.id),
         resource_id=str(job.resource_id) if job.resource_id else spec.get("resourceId"),
-        resource_type=spec.get("resourceType"),
+        snapshot_id=snapshot_id, resource_name=resource.display_name if resource else "",
+        resource_type=getattr(resource.type, "value", resource.type) if resource else spec.get("resourceType"),
     )
 
     async def record(reason=None, sent=0):
+        if reason == "CLIENT_DISCONNECTED":
+            action, outcome = "EXPORT_DOWNLOAD_CANCELLED", "CANCELLED"
+        elif reason:
+            action, outcome = "EXPORT_DOWNLOAD_FAILED", "FAILURE"
+        else:
+            action, outcome = "EXPORT_DOWNLOADED", "SUCCESS"
         await emit_audit_event(
-            action="EXPORT_DOWNLOAD_FAILED" if reason else "EXPORT_DOWNLOADED",
-            outcome="FAILURE" if reason else "SUCCESS", **actor,
+            action=action, outcome=outcome, **actor,
             details={**details, "bytesSent": sent, **({"reason": reason} if reason else {})},
         )
+
+    if not probe:
+        await emit_audit_event(action="EXPORT_DOWNLOAD_STARTED", outcome="IN_PROGRESS",
+                               **actor, details=dict(details))
+
+    if status_val not in ("COMPLETED", "PARTIAL"):  # PARTIAL: some items failed, file still served
+        await record("NOT_READY")
+        raise HTTPException(status_code=409, detail=f"Export not ready (status={status_val})")
 
     from shared.export_jobs import export_availability
     availability = export_availability(job)
@@ -3374,6 +3392,10 @@ async def download_export_zip(
         if not path:
             raise HTTPException(422, "Export produced no file. Check Activity for failed items.")
         return await _open_export(result, job.tenant_id, path, filename, raw, probe, details, record)
+    except asyncio.CancelledError:
+        if not probe:
+            await record("CLIENT_DISCONNECTED")
+        raise
     except HTTPException as exc:
         await record(f"HTTP_{exc.status_code}")
         raise
@@ -3483,9 +3505,21 @@ class _ExportResponse(StreamingResponse):
     async def stream_response(self, send):
         import anyio
         reason = "TRANSFER_INTERRUPTED"
+
+        async def forward(message):
+            nonlocal reason
+            try:
+                await send(message)
+            except OSError:
+                reason = "CLIENT_DISCONNECTED"
+                raise
+
         try:
-            await super().stream_response(send)
+            await super().stream_response(forward)
             reason = None
+        except asyncio.CancelledError:
+            reason = "CLIENT_DISCONNECTED"
+            raise
         finally:
             with anyio.CancelScope(shield=True):
                 try:

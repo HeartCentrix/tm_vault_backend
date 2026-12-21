@@ -520,7 +520,6 @@ async def _catalogue_blob_response(db, item, *, download):
         properties = await store.get_properties(meta["container"], item.blob_path)
         if properties is None:
             raise HTTPException(404, detail="Captured content is missing from storage")
-        snapshot = await db.get(Snapshot, item.snapshot_id)
         lease.assert_valid()
     except BaseException:
         await close_pin()
@@ -558,12 +557,6 @@ async def _catalogue_blob_response(db, item, *, download):
             # cannot satisfy Content-Length with corrupt captured bytes.
             if pending is not None:
                 yield pending
-            if download:
-                await _emit_download_audit(action="FILE_DOWNLOADED", outcome="SUCCESS",
-                    tenant_id=str(item.tenant_id), resource_id=str(snapshot.resource_id) if snapshot else None,
-                    resource_type=item.item_type, snapshot_id=str(item.snapshot_id),
-                    details={"itemId": str(item.id), "filename": item.name, "byteSize": size,
-                        "sha256": meta["sha256"]})
         finally:
             await close_pin()
     return StreamingResponse(stream(), media_type=media, headers=headers, background=BackgroundTask(close_pin))
@@ -3890,13 +3883,13 @@ async def list_snapshot_chat_groups(
         "hasMore": page * size < int(total or 0)}
 
 
-class _AzureDownload:
+class _SnapshotDownload:
     """One authorized download, from request through the final ASGI send."""
 
-    def __init__(self, resource, snapshot, user, *, download_id=None, **details):
+    def __init__(self, resource, snapshot, user, *, download_id=None, file=False, **details):
         self.resource_type = getattr(resource.type, "value", resource.type)
+        self.file = file
         self.fields = dict(
-            action="AZURE_VM_DOWNLOAD" if self.resource_type == "AZURE_VM" else "AZURE_DB_DOWNLOAD",
             tenant_id=str(resource.tenant_id), resource_id=str(resource.id),
             resource_type=self.resource_type, resource_name=resource.display_name,
             snapshot_id=str(snapshot.id), actor=user,
@@ -3908,7 +3901,16 @@ class _AzureDownload:
     async def emit(self, outcome, **extra):
         import anyio
         with anyio.CancelScope(shield=True):
-            await _emit_download_audit(**self.fields, outcome=outcome, item_count=self.count,
+            if self.file:
+                action = {
+                    "IN_PROGRESS": "FILE_DOWNLOAD_STARTED", "SUCCESS": "FILE_DOWNLOADED",
+                    "CANCELLED": "FILE_DOWNLOAD_CANCELLED", "FAILURE": "FILE_DOWNLOAD_FAILED",
+                }[outcome]
+                if outcome == "SUCCESS":
+                    extra["byteSize"] = extra["bytes_sent"]
+            else:
+                action = "AZURE_VM_DOWNLOAD" if self.resource_type == "AZURE_VM" else "AZURE_DB_DOWNLOAD"
+            await _emit_download_audit(**self.fields, action=action, outcome=outcome, item_count=self.count,
                                        details={**self.details, "failed_count": self.failed, **extra})
 
     async def run(self, build):
@@ -3916,8 +3918,17 @@ class _AzureDownload:
         try:
             response = await build()
             if isinstance(response, dict):
+                if self.file and (response.get("source") == "none" or (
+                        response.get("source") == "metadata" and _is_binary_item(self.details["itemType"])
+                )):
+                    raise HTTPException(502, "Stored file content is unavailable")
                 response = JSONResponse(response)
-            return _AzureTransfer(response, self)
+            response.headers["Cache-Control"] = "private, no-store"
+            if self.file:
+                self.details["contentType"] = response.headers.get("content-type")
+                if response.headers.get("etag"):
+                    self.details["sha256"] = response.headers["etag"].strip('"')
+            return _SnapshotTransfer(response, self)
         except asyncio.CancelledError:
             await self.emit("CANCELLED")
             raise
@@ -3926,7 +3937,7 @@ class _AzureDownload:
             raise
 
 
-class _AzureTransfer(Response):
+class _SnapshotTransfer(Response):
     """Keep cancellation distinct from a server-side read failure."""
 
     def __init__(self, response, audit):
@@ -3954,10 +3965,9 @@ class _AzureTransfer(Response):
                 if not message.get("more_body"):
                     outcome = "PARTIAL" if self.audit.failed else "SUCCESS"
 
-        from starlette.requests import ClientDisconnect
         try:
             await self.response(scope, receive, forward)
-        except (ClientDisconnect, BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+        except asyncio.CancelledError:
             outcome = "CANCELLED"
             raise
         except Exception:
@@ -3965,7 +3975,14 @@ class _AzureTransfer(Response):
             outcome = "CANCELLED" if disconnected else "FAILURE"
             raise
         finally:
-            await self.audit.emit(outcome, bytes_sent=sent)
+            try:
+                # On a failed send Starlette may skip the catalogue pin cleanup.
+                if self.audit.file and outcome != "SUCCESS" and self.response.background:
+                    import anyio
+                    with anyio.CancelScope(shield=True):
+                        await self.response.background()
+            finally:
+                await self.audit.emit(outcome, bytes_sent=sent)
 
 
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/azure-db/export")
@@ -3984,7 +4001,7 @@ async def azure_db_export(
     if not resource or resource.type not in (ResourceType.AZURE_SQL_DB, ResourceType.AZURE_POSTGRESQL,
                                               ResourceType.AZURE_POSTGRESQL_SINGLE):
         raise HTTPException(404, "Azure database snapshot not found")
-    audit = _AzureDownload(resource, snapshot, user, mode="database")
+    audit = _SnapshotDownload(resource, snapshot, user, mode="database")
     return await audit.run(lambda: _build_db_download(snapshot_id, items, item_type, db, audit))
 
 
@@ -4847,6 +4864,11 @@ _DRIVE_FILE_TYPES = frozenset((*ONEDRIVE_ITEM_TYPES, "SHAREPOINT_FILE"))
 _BINARY_ITEM_TYPES = _DRIVE_FILE_TYPES | {"ONENOTE_RESOURCE", "CHAT_HOSTED_CONTENT"}
 
 
+def _is_binary_item(kind):
+    return kind in _BINARY_ITEM_TYPES or (kind or "").endswith("_ATTACHMENT")
+
+
+
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/items/{item_id}/content")
 async def snapshot_item_content(
     snapshot_id: str,
@@ -4855,18 +4877,43 @@ async def snapshot_item_content(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(verified_user),
 ):
-    if download:
-        item = await db.get(SnapshotItem, UUID(item_id))
-        if item and (item.item_type or "").startswith(("AZURE_DB_", "AZURE_VM_")):
-            if item.snapshot_id != UUID(snapshot_id):
-                raise HTTPException(404, "Item not found")
-            snapshot = await db.get(Snapshot, item.snapshot_id)
-            resource = await db.get(Resource, snapshot.resource_id) if snapshot else None
-            if not resource:
-                raise HTTPException(404, "Resource not found")
-            audit = _AzureDownload(resource, snapshot, user, mode="item", kind=item.item_type, item_id=item_id)
-            return await audit.run(lambda: get_item_content(snapshot_id, item_id, True, db, azure_audited=True))
-    return await get_item_content(snapshot_id, item_id, download, db)
+    if not download:
+        return await get_item_content(snapshot_id, item_id, False, db)
+
+    # Resolve membership before attributing a request to a resource. An
+    # incremental point may legitimately read a row from a preceding point.
+    item, read_sid = await _resolve_content_item(db, snapshot_id, item_id)
+    azure = (item.item_type or "").startswith(("AZURE_DB_", "AZURE_VM_"))
+    if azure and item.snapshot_id != UUID(snapshot_id):
+        raise HTTPException(404, "Item not found")
+    snapshot = await db.get(Snapshot, UUID(snapshot_id))
+    resource = await db.get(Resource, snapshot.resource_id) if snapshot else None
+    if not resource:
+        raise HTTPException(404, "Resource not found")
+    if azure:
+        audit = _SnapshotDownload(resource, snapshot, user, mode="item", kind=item.item_type, item_id=item_id)
+    else:
+        audit = _SnapshotDownload(
+            resource, snapshot, user, file=True, mode="file", itemId=str(item.id), itemType=item.item_type,
+            filename=item.name, externalId=item.external_id, folderPath=item.folder_path,
+            blobPath=item.blob_path, parentResource=resource.display_name, sourceSnapshotId=str(item.snapshot_id),
+        )
+    return await audit.run(lambda: get_item_content(snapshot_id, item_id, True, db, resolved=(item, read_sid)))
+
+
+async def _resolve_content_item(db, snapshot_id, item_id):
+    item = await db.get(SnapshotItem, UUID(item_id))
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    read_sid = snapshot_id
+    if not await item_in_snapshot(db, item.id, snapshot_id):
+        if not await item_in_point_union(db, item.id, snapshot_id):
+            raise HTTPException(status_code=404, detail="Item not found")
+        # A row the point's browse shows from another run or the user's other resource: read it with
+        # its own snapshot's context (resource shard / containers; never a chat-catalogue row).
+        read_sid = str(item.snapshot_id)
+    return item, read_sid
 
 
 async def get_item_content(
@@ -4874,7 +4921,7 @@ async def get_item_content(
     item_id: str,
     download: bool = Query(False, description="If true, stream as a file attachment with Content-Disposition"),
     db: AsyncSession = Depends(get_db),
-    *, azure_audited: bool = False,
+    *, resolved=None,
 ):
     """Return the raw content of a snapshot item, reading from blob when present.
 
@@ -4890,17 +4937,7 @@ async def get_item_content(
         matching the backup receipt, including for zero-length files."""
     from fastapi.responses import Response
 
-    item = await db.get(SnapshotItem, UUID(item_id))
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
-
-    read_sid = snapshot_id
-    if not await item_in_snapshot(db, item.id, snapshot_id):
-        if not await item_in_point_union(db, item.id, snapshot_id):
-            raise HTTPException(status_code=404, detail="Item not found")
-        # A row the point's browse shows from another run or the user's other resource: read it with
-        # its own snapshot's context (resource shard / containers; never a chat-catalogue row).
-        read_sid = str(item.snapshot_id)
+    item, read_sid = resolved or await _resolve_content_item(db, snapshot_id, item_id)
     catalogue = await _catalogue_snapshot(db, read_sid)
     if catalogue is not None:
         item = (await materialize_chat_items(db, [item]))[0]
@@ -4922,7 +4959,7 @@ async def get_item_content(
     if _inline_b64 is not None:
         import base64 as _b64
         try:
-            data = _b64.b64decode(_inline_b64, validate=drive_file)
+            data = _b64.b64decode(_inline_b64, validate=drive_file or bool(download and resolved))
             source = "inline"
         except Exception as e:
             if drive_file:
@@ -4938,7 +4975,7 @@ async def get_item_content(
     # (its raw is only Graph metadata) or a blob-only row (attachment, archive item) reads through the
     # router - a file download used to save the metadata JSON, a blob-only row {"source": "none"}.
     _row_raw = _ed_for_inline.get("raw") or _ed_for_inline.get("structured")
-    _binary = item.item_type in _BINARY_ITEM_TYPES or (item.item_type or "").endswith("_ATTACHMENT")
+    _binary = _is_binary_item(item.item_type)
     # An enriched archive row carries preview JSON in raw; its download is still the captured item.
     _archive_download = download and item.item_type == "ARCHIVE_ITEM"
     if data is None and item.blob_path and (azure_storage_manager.shards or _binary or not _row_raw
@@ -4963,6 +5000,8 @@ async def get_item_content(
             verify_drive_bytes(item, data, item.content_size)
         except ValueError as exc:
             raise HTTPException(status_code=502, detail="Stored file failed integrity checks") from exc
+    if download and resolved and data is None and (_binary or item.item_type == "ARCHIVE_ITEM"):
+        raise HTTPException(502, "Stored file content is unavailable")
     if data is not None:
             import json as _json
             meta = item.extra_data or {}
@@ -5028,48 +5067,6 @@ async def get_item_content(
                 ascii_fname = fname.encode("ascii", "replace").decode("ascii").replace('"', "'")
                 headers["Content-Disposition"] = f"attachment; filename=\"{ascii_fname}\"; filename*=UTF-8''{safe}"
 
-            if download and not azure_audited:
-                # Audit: FILE_DOWNLOADED — one row per single-file download
-                # (distinct from bulk EXPORT_DOWNLOADED which bundles many
-                # items into a zip). Details carry enough to reconstruct
-                # what was pulled: item name, size, content-type, blob path,
-                # source folder. Fire-and-forget so a slow audit-service
-                # doesn't delay the actual download bytes.
-                try:
-                    import httpx as _httpx2
-                    # tenant_id lives on Resource, not Snapshot — snapshots
-                    # only link to their Resource. Look both up so the
-                    # audit row has proper scoping (tenant_id is what
-                    # /audit/events filters on).
-                    snap = await db.get(Snapshot, UUID(snapshot_id))
-                    resource = await db.get(Resource, snap.resource_id) if snap and snap.resource_id else None
-                    payload = {
-                        "action": "FILE_DOWNLOADED",
-                        "tenant_id": str(resource.tenant_id) if resource and resource.tenant_id else None,
-                        "actor_type": "USER",
-                        "resource_id": str(snap.resource_id) if snap and snap.resource_id else None,
-                        "resource_type": item.item_type,
-                        "resource_name": item.name,
-                        "outcome": "SUCCESS",
-                        "snapshot_id": snapshot_id,
-                        "details": {
-                            "itemId": str(item.id),
-                            "externalId": item.external_id,
-                            "itemType": item.item_type,
-                            "filename": fname,
-                            "folderPath": item.folder_path,
-                            "contentType": content_type,
-                            "byteSize": len(data),
-                            "blobPath": item.blob_path,
-                            "parentResource": resource.display_name if resource else None,
-                        },
-                    }
-                    async with _httpx2.AsyncClient(timeout=3.0) as _c:
-                        r = await _c.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", json=payload, headers=internal_audit_headers())
-                        if r.status_code >= 300:
-                            print(f"[FILE_DOWNLOADED audit] HTTP {r.status_code}: {r.text[:200]}", flush=True)
-                except Exception as _e:
-                    print(f"[FILE_DOWNLOADED audit] failed: {type(_e).__name__}: {_e}", flush=True)
             return Response(content=data, media_type=content_type, headers=headers)
 
     # Fall back to inline metadata (e.g. email bodies stored directly in extra_data)
@@ -5078,8 +5075,8 @@ async def get_item_content(
     if raw:
         return {"source": "metadata", "content": raw}
 
-    if azure_audited:
-        raise HTTPException(502, "Azure item content unavailable")
+    if download and resolved:
+        raise HTTPException(502, "Item content unavailable")
     return {"source": "none", "content": {}}
 
 
@@ -5298,7 +5295,7 @@ async def azure_item_download_audit(
     outcome = payload.get("outcome", "SUCCESS")
     if outcome not in ("IN_PROGRESS", "SUCCESS", "CANCELLED", "FAILURE", "PARTIAL"):
         raise HTTPException(400, "Invalid download outcome")
-    audit = _AzureDownload(resource, snapshot, user, download_id=download_id,
+    audit = _SnapshotDownload(resource, snapshot, user, download_id=download_id,
                            mode="browser_json", kind=item.item_type, item_id=str(item.id))
     await audit.emit(outcome)
     return {"ok": True}
@@ -5313,9 +5310,7 @@ async def _emit_download_audit(
 ) -> None:
     """Best-effort audit emission for user-triggered downloads.
     Never raises — audit-service downtime shouldn't block the download.
-    Reused by every Azure-flavored download endpoint (Azure DB export,
-    VM volume file / ZIP, VM config JSON) so the Activity + Audit feeds
-    show a consistent row per download."""
+    Used by Microsoft 365 and Azure downloads for both Activity and Audit."""
     try:
         payload = {
             "action": action,
@@ -5853,7 +5848,7 @@ async def azure_vm_volume_download(
     resource = await db.get(Resource, snapshot.resource_id) if snapshot else None
     if not resource or resource.type != ResourceType.AZURE_VM:
         raise HTTPException(404, "VM resource not found")
-    audit = _AzureDownload(resource, snapshot, _admin, volume_item_id=item_id, mode="volume")
+    audit = _SnapshotDownload(resource, snapshot, _admin, volume_item_id=item_id, mode="volume")
     return await audit.run(lambda: _build_volume_download(payload, db, item, resource, audit))
 
 

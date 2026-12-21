@@ -837,6 +837,11 @@ ACTIONS = {
     "CHAT_EXPORT_CANCELLED": "Chat export cancelled",
     "EXPORT_DOWNLOADED": "Export file downloaded",
     "EXPORT_DOWNLOAD_FAILED": "Export file download failed",
+    "EXPORT_DOWNLOAD_STARTED": "Export file download started",
+    "EXPORT_DOWNLOAD_CANCELLED": "Export file download cancelled",
+    "FILE_DOWNLOAD_STARTED": "Snapshot file download started",
+    "FILE_DOWNLOAD_FAILED": "Snapshot file download failed",
+    "FILE_DOWNLOAD_CANCELLED": "Snapshot file download cancelled",
     "FILE_DOWNLOADED": "Single file downloaded from a snapshot",
     "AZURE_DB_DOWNLOAD": "Azure DB download (SQL / PostgreSQL)",
     "AZURE_VM_DOWNLOAD": "Azure VM download (configuration / volume files)",
@@ -1076,12 +1081,21 @@ def _activity_event_query(actions, *, tenant_id, start_date, end_date, limit,
     )
 
 
-async def _azure_download_rows(db, *, tenant_id, service, start_date, end_date, operation, status):
+AZURE_DOWNLOAD_ACTIONS = ("AZURE_DB_DOWNLOAD", "AZURE_VM_DOWNLOAD")
+M365_DOWNLOAD_ACTIONS = (
+    "FILE_DOWNLOAD_STARTED", "FILE_DOWNLOADED", "FILE_DOWNLOAD_FAILED", "FILE_DOWNLOAD_CANCELLED",
+    "EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOADED", "EXPORT_DOWNLOAD_FAILED", "EXPORT_DOWNLOAD_CANCELLED",
+)
+
+
+async def _download_rows(db, *, tenant_id, service, start_date, end_date, operation, status):
     """Pair authenticated download events before applying status and pagination."""
-    if service == "m365" or (operation and operation.upper() != "DOWNLOAD") or status == "Warning":
+    if (operation and operation.upper() != "DOWNLOAD") or status == "Warning":
         return []
+    actions = {"m365": M365_DOWNLOAD_ACTIONS, "azure": AZURE_DOWNLOAD_ACTIONS}.get(
+        service, AZURE_DOWNLOAD_ACTIONS + M365_DOWNLOAD_ACTIONS)
     query = _activity_event_query(
-        ("AZURE_DB_DOWNLOAD", "AZURE_VM_DOWNLOAD"), tenant_id=tenant_id,
+        actions, tenant_id=tenant_id,
         start_date=start_date, end_date=end_date, limit=2 * ACTIVITY_SCAN_CAP,
     )
     events = (await db.execute(query)).scalars().all()
@@ -1089,7 +1103,7 @@ async def _azure_download_rows(db, *, tenant_id, service, start_date, end_date, 
     for event in events:
         details = event.details or {}
         key = (event.tenant_id, event.resource_id, event.snapshot_id, event.actor_id,
-               event.action, details.get("item_id"), details.get("download_id") or str(event.id))
+               event.action.split("_DOWNLOAD")[0], details.get("item_id"), details.get("download_id") or str(event.id))
         grouped.setdefault(key, []).append(event)
     labels = {"IN_PROGRESS": "In Progress", "SUCCESS": "Done", "FAILURE": "Failed",
               "CANCELLED": "Canceled", "PARTIAL": "Partial"}
@@ -1100,15 +1114,17 @@ async def _azure_download_rows(db, *, tenant_id, service, start_date, end_date, 
         if status and status != label:
             continue
         details = event.details or {}
-        kind = details.get("kind") or details.get("mode") or event.resource_type or "Azure"
+        kind = details.get("kind") or details.get("itemType") or details.get("mode") or event.resource_type or "File"
         description = f"{str(kind).replace('_', ' ')} download"
+        if details.get("reason") == "EXPORT_EXPIRED":
+            description += " · export expired"
         if details.get("mode") == "browser_json" and event.outcome == "PARTIAL":
             description += " · saved backup metadata because live details were unavailable"
         if details.get("failed_count"):
             description += f" · {details['failed_count']} unavailable"
         rows.append({
             "id": str(pair[-1].id), "operation": "DOWNLOAD",
-            "object": event.resource_name or event.resource_type or "Azure",
+            "object": details.get("filename") or event.resource_name or event.resource_type or "File",
             "status": label, "details": description,
             "start_time": pair[-1].occurred_at.isoformat(),
             "finish_time": event.occurred_at.isoformat() if label != "In Progress" else "",
@@ -1392,7 +1408,7 @@ async def _list_activities_batch(
                 operation=operation, limit=fetch_limit, status=status, resource_types=service_resource_types,
             ))
 
-        downloads = await _azure_download_rows(
+        downloads = await _download_rows(
             db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
             operation=operation, status=status,
         )
@@ -2156,7 +2172,7 @@ async def list_activities(
             if row:
                 items.append(row)
 
-        downloads = await _azure_download_rows(
+        downloads = await _download_rows(
             db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
             operation=operation, status=status,
         )
@@ -2290,7 +2306,7 @@ async def export_activity_csv(
         jobs = []
         if (operation or "").upper() != "DOWNLOAD":
             jobs = (await db.execute(stmt)).scalars().all()
-        downloads = await _azure_download_rows(
+        downloads = await _download_rows(
             db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
             operation=operation, status=status,
         )

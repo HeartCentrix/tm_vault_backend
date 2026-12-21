@@ -201,7 +201,8 @@ async def test_download_uses_recorded_backend_and_original_resource(drive, retai
     response = await fetch(drive, sid, row)
     assert seen == [(str(drive.backend), str(drive.tenant), str(origin))]
     assert response.status_code == 200 and response.content == DOCX
-    audit, = drive.audits
+    started, audit = drive.audits
+    assert started["action"] == "FILE_DOWNLOAD_STARTED" and started["outcome"] == "IN_PROGRESS"
     assert audit["action"] == "FILE_DOWNLOADED" and audit["outcome"] == "SUCCESS"
     assert audit["tenant_id"] == str(drive.tenant) and audit["details"]["byteSize"] == len(DOCX)
 

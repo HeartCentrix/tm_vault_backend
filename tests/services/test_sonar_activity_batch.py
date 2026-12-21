@@ -76,11 +76,12 @@ def test_warning_messages_preserve_saved_evidence_and_zero_counts(audit, details
 
 
 @pytest.mark.parametrize("operation,status,sources", [
-    (None, None, ["batch", "warning", "discovery", "jobs"]),
+    (None, None, ["batch", "warning", "discovery", "jobs", "download"]),
     ("backup", "Warning", ["warning"]),
     ("discovery", None, ["discovery"]),
-    (None, "Done", ["batch", "discovery", "jobs"]),
+    (None, "Done", ["batch", "discovery", "jobs", "download"]),
     ("RESTORE", None, ["jobs"]),
+    ("DOWNLOAD", None, ["download"]),
 ])
 @pytest.mark.asyncio
 async def test_batch_feed_keeps_source_filters_and_fixed_scan_scope(audit, monkeypatch, operation, status, sources):
@@ -122,6 +123,10 @@ async def test_batch_feed_keeps_source_filters_and_fixed_scan_scope(audit, monke
                 queries.append("jobs")
                 assert params["created_at_1"] == _START
                 assert params["param_1"] == audit.ACTIVITY_SCAN_CAP
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            if set(params["action_1"]) == set(audit.M365_DOWNLOAD_ACTIONS):
+                queries.append("download")
+                assert params["param_1"] == 2 * audit.ACTIVITY_SCAN_CAP
                 return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
             assert params["occurred_at_1"] == _START
             assert params["occurred_at_2"] == _START + timedelta(days=1)

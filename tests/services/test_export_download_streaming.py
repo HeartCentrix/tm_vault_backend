@@ -210,8 +210,8 @@ def test_probe_does_not_download_or_audit_success(client, events):
     assert "attachment" in response.headers["content-disposition"]
     assert events == []
     assert tc.get(url).content == b"".join(CHUNKS)
-    assert [e["action"] for e in events] == ["EXPORT_DOWNLOADED"]
-    assert events[0]["details"]["byteSize"] == sum(map(len, CHUNKS))
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOADED"]
+    assert events[-1]["details"]["byteSize"] == sum(map(len, CHUNKS))
 
 
 @pytest.mark.parametrize("raw", [True, False])
@@ -231,8 +231,8 @@ def test_unreadable_object_fails_before_headers(client, events, monkeypatch, raw
     response = tc.get(f"/api/v1/jobs/export/{job.id}/download")
     assert response.status_code == status
     assert "private storage" not in response.text
-    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_FAILED"]
-    assert events[0]["outcome"] == "FAILURE"
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOAD_FAILED"]
+    assert events[-1]["outcome"] == "FAILURE"
 
 
 @pytest.mark.parametrize("mode", ["short", "extra", "error"])
@@ -249,7 +249,7 @@ async def test_broken_stream_never_audits_success(client, events, monkeypatch, m
 
     monkeypatch.setattr(shard, "download_blob_stream", read)
     response = await _js.download_export_zip(str(job.id), _FakeSession(job), {"id": "actor"})
-    assert events == []
+    assert [e["outcome"] for e in events] == ["IN_PROGRESS"]
     messages = []
 
     async def send(message):
@@ -257,8 +257,8 @@ async def test_broken_stream_never_audits_success(client, events, monkeypatch, m
 
     with pytest.raises(OSError):
         await response.stream_response(send)
-    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_FAILED"]
-    assert events[0]["details"]["bytesSent"] == len(CHUNKS[0])
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOAD_FAILED"]
+    assert events[-1]["details"]["bytesSent"] == len(CHUNKS[0])
     assert all(m.get("more_body", True) for m in messages)
 
 
@@ -272,11 +272,11 @@ def test_empty_raw_file_requires_existing_object(client, events, monkeypatch):
     assert response.status_code == 200 and response.content == b""
     shard.present = False
     assert tc.get(url).status_code == 404
-    assert [e["action"] for e in events] == ["EXPORT_DOWNLOADED", "EXPORT_DOWNLOAD_FAILED"]
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOADED", "EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOAD_FAILED"]
 
 
 @pytest.mark.asyncio
-async def test_send_disconnect_closes_source_and_records_failure(client, events, monkeypatch):
+async def test_send_disconnect_closes_source_and_records_cancel(client, events, monkeypatch):
     _, job, shard = client
     closed = []
 
@@ -296,8 +296,8 @@ async def test_send_disconnect_closes_source_and_records_failure(client, events,
     with pytest.raises(BrokenPipeError):
         await response.stream_response(send)
     assert closed == [True]
-    assert [e["outcome"] for e in events] == ["FAILURE"]
-    assert events[0]["details"]["bytesSent"] == len(CHUNKS[0])
+    assert [e["outcome"] for e in events] == ["IN_PROGRESS", "CANCELLED"]
+    assert events[-1]["details"]["bytesSent"] == len(CHUNKS[0])
 
 
 def test_no_file_excludes_worker_diagnostics_from_response_and_audit(client, events):
@@ -306,7 +306,7 @@ def test_no_file_excludes_worker_diagnostics_from_response_and_audit(client, eve
     response = tc.get(f"/api/v1/jobs/export/{job.id}/download")
     assert response.status_code == 422
     assert "private worker details" not in response.text + str(events)
-    assert [e["outcome"] for e in events] == ["FAILURE"]
+    assert [e["outcome"] for e in events] == ["IN_PROGRESS", "FAILURE"]
 
 
 def test_routed_storage_outage_is_retryable_not_missing(client, events, monkeypatch):
@@ -346,8 +346,8 @@ def test_expired_download_denied_before_storage(client, events, monkeypatch, raw
     response = tc.get(f"/api/v1/jobs/export/{job.id}/download", params={"probe": probe})
     assert response.status_code == 410
     assert response.headers["cache-control"] == "private, no-store"
-    assert events[0]["details"]["reason"] == "EXPORT_EXPIRED"
-    assert events[0]["outcome"] == "FAILURE"
+    assert events[-1]["details"]["reason"] == "EXPORT_EXPIRED"
+    assert events[-1]["outcome"] == "FAILURE"
     assert _js._job_status_body(job)["exportExpired"] is True
     assert _js._build_job_response(job, None).exportExpired is True
     assert job.status in (JobStatus.PARTIAL, JobStatus.COMPLETED)
