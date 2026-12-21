@@ -72,7 +72,7 @@ async def scenario(factory, *, retry_status="RESCUED", shard_message=LOST, unblo
                                       (uuid4(), "Default.rdp", None, unblobbed_size)):
             s.add(models.SnapshotItem(id=iid, snapshot_id=ids["snap"], tenant_id=ids["tenant"], external_id=name,
                 item_type="ONEDRIVE_FILE", name=name, blob_path=blob, content_size=1431,
-                backend_id=ids["backend"], extra_data={"raw": {"size": size}}))
+                backend_id=ids["backend"], extra_data={"raw": {"size": size}, "note": "a\x00b"}))
         s.add(models.OneDriveFileRetry(id=uuid4(), tenant_id=ids["tenant"], resource_id=ids["resource"], snapshot_id=ids["snap"],
             file_external_id="seed_2g.bin", file_name="seed_2g.bin", drive_id="d", file_payload={"id": "seed_2g.bin"},
             attempt_count=1, status=retry_status, rescued_snapshot_item_id=rescued if retry_status == "RESCUED" else None))

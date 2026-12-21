@@ -20,7 +20,7 @@ from sqlalchemy.orm import aliased
 from shared.database import get_db, init_db, close_db, AsyncSession, async_session_factory
 from shared.models import Snapshot, SnapshotItem, Resource, SnapshotType, SnapshotStatus, ResourceType, ResourceStatus, Job, ChatItemVersion, SnapshotChatInventory, ChatCaptureAttempt, ChatThread, ChatThreadMessage, SnapshotChatPresentation
 from shared.chat_catalogue import materialize_chat_items, ChatCatalogueIntegrityError
-from shared.copy_executor import nul_safe_metadata
+from shared.json_projection import BACKFILL_METADATA_SQL, ITEM_METADATA_SQL, readable_json
 from shared.snapshot_reuse import (SnapshotNotFound, chat_rows, items_snapshot_id, items_scope, item_in_snapshot,
                                    item_in_point_union,
                                    CHAT_FAMILY_TYPES, anchor_families, point_params, point_rows_sql,
@@ -62,14 +62,14 @@ async def _backfill_folder_paths():
         # OneDrive / SharePoint files — name is in parentReference.path.
         # Coerce empty path (root items) to "/" so the tree has a sensible
         # bucket instead of a nameless one.
-        """
+        f"""
         UPDATE snapshot_items
         SET folder_path = COALESCE(
             NULLIF(
               CASE
-                WHEN metadata->'raw'->'parentReference'->>'path' LIKE '%:%'
-                THEN split_part(metadata->'raw'->'parentReference'->>'path', ':', 2)
-                ELSE metadata->'raw'->'parentReference'->>'path'
+                WHEN {BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path' LIKE '%:%'
+                THEN split_part({BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path', ':', 2)
+                ELSE {BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path'
               END,
               ''
             ),
@@ -77,23 +77,23 @@ async def _backfill_folder_paths():
         )
         WHERE (folder_path IS NULL OR folder_path = '')
           AND item_type IN ('FILE', 'ONEDRIVE_FILE', 'SHAREPOINT_FILE')
-          AND metadata->'raw'->'parentReference'->>'path' IS NOT NULL
+          AND {BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path' IS NOT NULL
         """,
         # Mail — opaque folder ID groups together at least.
-        """
+        f"""
         UPDATE snapshot_items
-        SET folder_path = 'folder:' || substr(metadata->'raw'->>'parentFolderId', 1, 12)
+        SET folder_path = 'folder:' || substr({BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId', 1, 12)
         WHERE (folder_path IS NULL OR folder_path = '')
           AND item_type = 'EMAIL'
-          AND metadata->'raw'->>'parentFolderId' IS NOT NULL
+          AND {BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId' IS NOT NULL
         """,
         # Contacts — same fallback.
-        """
+        f"""
         UPDATE snapshot_items
-        SET folder_path = 'folder:' || substr(metadata->'raw'->>'parentFolderId', 1, 12)
+        SET folder_path = 'folder:' || substr({BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId', 1, 12)
         WHERE (folder_path IS NULL OR folder_path = '')
           AND item_type IN ('USER_CONTACT', 'CONTACT')
-          AND metadata->'raw'->>'parentFolderId' IS NOT NULL
+          AND {BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId' IS NOT NULL
         """,
     ]
     from shared.database import async_session_factory as _factory
@@ -411,8 +411,8 @@ async def _assert_catalogue_links(db, snapshot, chat_id=None):
         or_(ChatItemVersion.id.is_(None), ChatItemVersion.tenant_id != SI.tenant_id,
             ChatItemVersion.logical_key != SI.external_id,
             ChatItemVersion.item_type != SI.item_type,
-            SI.extra_data["chat_id"].as_string().is_(None),
-            ChatItemVersion.chat_id != SI.extra_data["chat_id"].as_string())).limit(1))
+            readable_json(SI.extra_data)["chat_id"].as_string().is_(None),
+            ChatItemVersion.chat_id != readable_json(SI.extra_data)["chat_id"].as_string())).limit(1))
     if bad is not None:
         raise ChatCatalogueIntegrityError("new-format snapshot link has no owned captured version")
 
@@ -466,7 +466,7 @@ async def _catalogue_groups(db, snapshot, *, offset=0, limit=None):
         func.max(cast(ChatItemVersion.payload["createdDateTime"].as_string(), DateTime(timezone=True))).label("last_message_at"))
         .join(ChatCaptureAttempt, ChatCaptureAttempt.id == SnapshotChatInventory.capture_attempt_id)
         .outerjoin(SI, and_(SI.snapshot_id == SnapshotChatInventory.snapshot_id,
-            SI.extra_data["chat_id"].as_string() == SnapshotChatInventory.chat_id,
+            readable_json(SI.extra_data)["chat_id"].as_string() == SnapshotChatInventory.chat_id,
             SI.item_type.in_(messages)))
         .outerjoin(ChatItemVersion, ChatItemVersion.id == SI.chat_version_id)
         .where(SnapshotChatInventory.snapshot_id == snapshot.id)
@@ -634,7 +634,7 @@ async def _legacy_captured_message_response(db, snapshot, *, page, size, chat_id
         or_(SnapshotItem.tenant_id.is_(None), SnapshotItem.tenant_id == resource.tenant_id))
     if search:
         stmt = stmt.where(or_(ChatThreadMessage.body_content.ilike(literal_contains_pattern(search)),
-            SnapshotItem.extra_data['raw']['body']['content'].as_string().ilike(literal_contains_pattern(search))))
+            readable_json(SnapshotItem.extra_data)['raw']['body']['content'].as_string().ilike(literal_contains_pattern(search))))
     total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     rows = (await db.execute(stmt.order_by(ChatThreadMessage.created_date_time.desc().nullslast(),
         SnapshotItem.created_at.desc(), SnapshotItem.id).offset((page - 1) * size).limit(size))).all()
@@ -2861,8 +2861,8 @@ async def list_snapshot_emails(
         # ->> on a json row holding a \u0000 escape anywhere fails the whole list, hence nul-safe.
         # ponytail: re-validates each winner's json (~3 us/row on 10 KB rows); a stored sort column if it shows.
         sort_sql=(
-            f"COALESCE({_MAIL_META}->'raw'->>'receivedDateTime', "
-            f"{_MAIL_META}->'raw'->>'sentDateTime', "
+            f"COALESCE({ITEM_METADATA_SQL}->'raw'->>'receivedDateTime', "
+            f"{ITEM_METADATA_SQL}->'raw'->>'sentDateTime', "
             "to_char(si.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), '')"
         ),
         sort_dir="DESC", page=page, size=size, point=point,
@@ -2908,9 +2908,6 @@ async def list_snapshot_emails(
     return {"content": [fmt(i) for i in items], "totalElements": total, "totalPages": max(1, (total+size-1)//size), "size": size, "number": page}
 
 
-_MAIL_META = nul_safe_metadata("si")
-
-
 _ARCHIVE_CATEGORY_MATCH = {
     # Which archive items belong under each content tab's "Online Archive"
     # folder, by MAPI class (extra_data.mapi_type) / friendly kind.
@@ -2921,8 +2918,8 @@ _ARCHIVE_CATEGORY_MATCH = {
 
 
 # _ARCHIVE_CATEGORY_MATCH as SQL over the newest row ``si`` of an item.
-_ARCH_MT = "COALESCE(si.metadata->>'mapi_type', '')"
-_ARCH_KIND = "COALESCE(si.metadata->>'kind', '')"
+_ARCH_MT = f"COALESCE({ITEM_METADATA_SQL}->>'mapi_type', '')"
+_ARCH_KIND = f"COALESCE({ITEM_METADATA_SQL}->>'kind', '')"
 _ARCHIVE_CATEGORY_SQL = {
     "mail": f"({_ARCH_MT} LIKE 'IPM.Note%' OR {_ARCH_KIND} = 'Email' OR ({_ARCH_MT} = '' AND {_ARCH_KIND} = ''))",
     "contacts": f"({_ARCH_MT} LIKE 'IPM.Contact%' OR {_ARCH_KIND} = 'Contact')",
@@ -2930,8 +2927,8 @@ _ARCHIVE_CATEGORY_SQL = {
                 f"OR strpos({_ARCH_KIND}, 'Calendar') > 0)",
 }
 # _arch_sort_key as SQL: enriched raw dates, the census' received date, else capture time.
-_ARCHIVE_SORT_SQL = ("COALESCE(NULLIF(si.metadata->'raw'->>'receivedDateTime', ''), "
-                     "NULLIF(si.metadata->'raw'->>'sentDateTime', ''), NULLIF(si.metadata->>'received', ''), "
+_ARCHIVE_SORT_SQL = (f"COALESCE(NULLIF({ITEM_METADATA_SQL}->'raw'->>'receivedDateTime', ''), "
+                     f"NULLIF({ITEM_METADATA_SQL}->'raw'->>'sentDateTime', ''), NULLIF({ITEM_METADATA_SQL}->>'received', ''), "
                      "to_char(si.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), '')")
 
 
@@ -4537,9 +4534,9 @@ async def list_snapshot_onedrive(
     # is_deleted=true) are not restorable files — hidden via
     # exclude_deleted.
     if sort == "created_desc":
-        sort_sql, sort_dir = "COALESCE(si.metadata->'raw'->>'createdDateTime', '')", "DESC"
+        sort_sql, sort_dir = f"COALESCE({ITEM_METADATA_SQL}->'raw'->>'createdDateTime', '')", "DESC"
     elif sort == "modified_desc":
-        sort_sql, sort_dir = "COALESCE(si.metadata->'raw'->>'lastModifiedDateTime', '')", "DESC"
+        sort_sql, sort_dir = f"COALESCE({ITEM_METADATA_SQL}->'raw'->>'lastModifiedDateTime', '')", "DESC"
     else:
         sort_sql, sort_dir = "LOWER(COALESCE(si.name, ''))", "ASC"
 
@@ -4565,9 +4562,9 @@ async def list_snapshot_onedrive(
         # sort to order; "recent" is a convenience filter, not an authority on
         # what exists. Pinned by tests/services/test_onedrive_recency_window.py.
         recency_clauses.append(
-            f"(si.metadata->'raw'->>'{_field}' IS NULL"
-            f" OR si.metadata->'raw'->>'{_field}' = ''"
-            f" OR si.metadata->'raw'->>'{_field}' >= :{_bind})"
+            f"({ITEM_METADATA_SQL}->'raw'->>'{_field}' IS NULL"
+            f" OR {ITEM_METADATA_SQL}->'raw'->>'{_field}' = ''"
+            f" OR {ITEM_METADATA_SQL}->'raw'->>'{_field}' >= :{_bind})"
         )
         recency_params[_bind] = cutoff
 
@@ -5202,7 +5199,7 @@ async def get_item_attachments(
     #     same snapshot).
     filters = [
         SnapshotItem.item_type.in_(["EMAIL_ATTACHMENT", "CHAT_ATTACHMENT", "ARCHIVE_ATTACHMENT"]),
-        func.json_extract_path_text(SnapshotItem.extra_data, "parent_item_id") == parent_msg_id,
+        func.json_extract_path_text(readable_json(SnapshotItem.extra_data), "parent_item_id") == parent_msg_id,
         or_(
             and_(
                 SnapshotItem.item_type.in_(["EMAIL_ATTACHMENT", "ARCHIVE_ATTACHMENT"]),
