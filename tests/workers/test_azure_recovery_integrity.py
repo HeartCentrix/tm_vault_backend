@@ -117,13 +117,15 @@ async def test_worker_propagates_mode_and_terminal_audit(azure, mode, success):
     worker = main.AzureWorkloadWorker()
     worker._audit_restore_event = AsyncMock()
     worker.pg_restore_handler.restore = AsyncMock(return_value={"success": success})
-    job = NS(status=main.JobStatus.QUEUED)
-    resource = NS(tenant_id=azure.tenant.id, display_name="test")
-    session = NS(get=AsyncMock(side_effect=[job, NS(resource_id=uuid4()), resource]),
-                 execute=AsyncMock(return_value=NS(scalar_one_or_none=lambda: azure.tenant)), commit=AsyncMock())
+    sid, rid = uuid4(), uuid4()
+    job = NS(status=main.JobStatus.QUEUED, type=main.JobType.RESTORE, resource_id=rid,
+             tenant_id=azure.tenant.id, spec={"snapshot_ids": [str(sid)], "azureRestoreMode": mode})
+    resource = NS(tenant_id=azure.tenant.id, display_name="test", type="AZURE_POSTGRESQL")
+    session = NS(get=AsyncMock(side_effect=[job, resource, NS(resource_id=rid), azure.tenant, job]),
+                 scalar=AsyncMock(return_value=main.JobStatus.RUNNING), commit=AsyncMock())
     main.async_session_factory = lambda: nullcontext(session)
     await worker.process_restore_message("azure.restore.postgres", {
-        "jobId": str(uuid4()), "snapshotIds": [str(uuid4())], "spec": {"azureRestoreMode": mode}})
+        "jobId": str(uuid4()), "snapshotIds": [str(sid)], "spec": {"azureRestoreMode": mode}})
     if mode == "INVALID":
         worker.pg_restore_handler.restore.assert_not_awaited()
     else:

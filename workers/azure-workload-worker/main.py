@@ -23,8 +23,9 @@ from sqlalchemy import select
 
 from shared.config import settings
 from shared.database import async_session_factory, init_db
-from shared.models import Resource, Tenant, Job, Snapshot, SnapshotStatus, JobStatus
-from shared.message_bus import message_bus
+from shared.models import Resource, Tenant, Job, Snapshot, SnapshotStatus, JobStatus, JobType
+from shared.message_bus import message_bus, AZURE_RESTORE_QUEUE_BY_TYPE
+from shared.azure_recovery import audit_restore
 from shared.azure_storage import azure_storage_manager
 
 from handlers.vm_handler import VmBackupHandler
@@ -121,7 +122,10 @@ class AzureWorkloadWorker:
                 try:
                     body = json.loads(message.body.decode())
                     if is_restore_queue:
-                        await self.process_restore_message(queue_name, body)
+                        await self.process_restore_message(
+                            queue_name, body,
+                            redelivery=bool(message.redelivered or (message.headers or {}).get("x-retry-count")),
+                        )
                     else:
                         await self.process_backup_message(body)
                     await message.ack()
@@ -160,7 +164,7 @@ class AzureWorkloadWorker:
                         logger.exception("[%s] Failed to requeue/reject message from %s",
                                          self.worker_id, queue_name)
 
-    async def process_restore_message(self, queue_name: str, message: Dict[str, Any]):
+    async def process_restore_message(self, queue_name: str, message: Dict[str, Any], *, redelivery=False):
         """Dispatch an Azure restore message to the matching handler.
 
         Expected shape (produced by job-service.create_restore_message):
@@ -169,76 +173,64 @@ class AzureWorkloadWorker:
             spec.azureRestoreParams (pass-through to handler)
         """
         job_id = uuid.UUID(message["jobId"])
-        snapshot_ids = message.get("snapshotIds") or []
-        spec = message.get("spec") or {}
-        restore_params = spec.get("azureRestoreParams") or {}
-        mode = (spec.get("azureRestoreMode") or "").upper()
-        resource_type = (message.get("resourceType") or "").upper()
-
-        if not snapshot_ids:
-            logger.error("[%s] Restore message %s has no snapshotIds, skipping", self.worker_id, job_id)
-            return
-
-        snapshot_id = uuid.UUID(snapshot_ids[0])
-
         async with async_session_factory() as session:
-            job = await session.get(Job, job_id)
-            if not job:
-                logger.warning("[%s] Restore job %s not found", self.worker_id, job_id)
+            job = await session.get(Job, job_id, with_for_update=True)
+            if not job or job.type != JobType.RESTORE:
                 return
-
-            # Drop CANCELLED messages at intake — see backup-worker for
-            # the full reasoning. cancel_job only flips DB state; the
-            # RMQ message can still arrive, and without this check we'd
-            # flip status back to RUNNING and re-run the restore.
-            _status_name = job.status.name if hasattr(job.status, "name") else str(job.status)
-            if _status_name == "CANCELLED":
-                logger.info("[%s] Skipping CANCELLED restore job %s", self.worker_id, job_id)
-                return
-
-            snapshot = await session.get(Snapshot, snapshot_id)
-            if not snapshot:
+            if redelivery and job.status == JobStatus.RUNNING:
+                # The previous delivery was lost after pickup. Replaying a
+                # cloud write with an unknown outcome could apply it twice.
+                resource = await session.get(Resource, job.resource_id) if job.resource_id else None
                 job.status = JobStatus.FAILED
-                job.error_message = f"Snapshot {snapshot_id} not found"
+                job.completed_at = datetime.utcnow()
+                job.error_message = "Worker interrupted. Verify the Azure operation before retrying."
                 await session.commit()
+                await self._audit_restore_event(job=job, resource=resource, action="RESTORE_FAILED",
+                                                outcome="FAILURE", stage="interrupted", provider_may_continue=True)
+                return
+            if job.status not in (JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RETRYING):
                 return
 
-            resource = await session.get(Resource, snapshot.resource_id)
-            if not resource:
+            # Only the persisted authorization scope and parameters may drive
+            # provider calls. A stale delivery must not select another point.
+            spec = job.spec or {}
+            ids = spec.get("snapshot_ids") or []
+            resource = await session.get(Resource, job.resource_id) if job.resource_id else None
+            try:
+                snapshot_id = uuid.UUID(str(ids[0]))
+                if snapshot_id != uuid.UUID(str(message["snapshotIds"][0])):
+                    raise ValueError("Snapshot mismatch")
+            except (KeyError, TypeError, IndexError, ValueError):
+                snapshot_id = None
+            snapshot = await session.get(Snapshot, snapshot_id) if snapshot_id else None
+            tenant = await session.get(Tenant, job.tenant_id) if job.tenant_id else None
+            if (not snapshot or not resource or not tenant or snapshot.resource_id != job.resource_id
+                    or resource.tenant_id != job.tenant_id
+                    or AZURE_RESTORE_QUEUE_BY_TYPE.get(resource.type) != queue_name):
                 job.status = JobStatus.FAILED
-                job.error_message = f"Resource {snapshot.resource_id} not found"
+                job.completed_at = datetime.utcnow()
+                job.error_message = "Azure recovery source or queue is missing or inconsistent"
                 await session.commit()
-                return
-
-            tenant_res = await session.execute(select(Tenant).where(Tenant.id == resource.tenant_id))
-            tenant = tenant_res.scalar_one_or_none()
-            if not tenant:
-                job.status = JobStatus.FAILED
-                job.error_message = f"Tenant {resource.tenant_id} not found"
-                await session.commit()
+                await self._audit_restore_event(job=job, resource=resource, action="RESTORE_FAILED",
+                                                outcome="FAILURE", stage="intake")
                 return
 
             job.status = JobStatus.RUNNING
-            # Initial progress so the Activity bar moves the moment the
-            # worker accepts the message — without this the row sits at
-            # 0% until the handler returns 100%.
             job.progress_pct = 5
             await session.commit()
-
-            logger.info("[%s] Restore start: job=%s resource=%s type=%s mode=%s queue=%s",
-                        self.worker_id, job_id, resource.display_name, resource_type, mode, queue_name)
-
-            # Audit trail — RUNNING transition. Lets the Audit feed
-            # show the moment a worker actually started the restore,
-            # distinct from the QUEUED moment captured by trigger_restore.
-            await self._audit_restore_event(
-                action="RESTORE_RUNNING", outcome="IN_PROGRESS",
-                tenant=tenant, resource=resource, job_id=str(job_id), restore_params=restore_params,
-            )
-
+            await self._audit_restore_event(job=job, resource=resource, action="RESTORE_RUNNING",
+                                            outcome="IN_PROGRESS")
+            # The audit request can take seconds. A cancellation accepted
+            # during that wait must prevent the provider call.
+            state = await session.scalar(select(Job.status).where(Job.id == job_id))
+            await session.commit()
+            if state != JobStatus.RUNNING:
+                if state == JobStatus.CANCELLED:
+                    await self._record_skipped_provider(session, job_id, resource)
+                return
             try:
-                # Pass job_id into the handlers so they can emit live
-                # progress ticks via shared._progress.update_job_pct().
+                restore_params = spec.get("azureRestoreParams") or {}
+                mode = (spec.get("azureRestoreMode") or "").upper()
                 mode = restore_mode(queue_name, mode, restore_params)
                 restore_params = {**restore_params, "job_id": str(job_id), "mode": mode}
 
@@ -268,70 +260,48 @@ class AzureWorkloadWorker:
                 else:
                     result = {"success": False, "error": f"Unknown restore queue {queue_name}"}
 
-                if result.get("success"):
-                    job.status = JobStatus.COMPLETED
-                    job.completed_at = datetime.utcnow()
-                else:
-                    job.status = JobStatus.FAILED
-                    job.error_message = str(result.get("error") or "restore failed")[:1000]
+                if not isinstance(result, dict):
+                    raise ValueError("Invalid provider response")
+            except Exception as exc:
+                logger.error("[%s] Azure recovery %s raised %s", self.worker_id, job_id, type(exc).__name__)
+                result = {"success": False, "error": "Azure recovery handler failed"}
 
-                job.result = result
-                job.progress_pct = 100
+            # A long-running Azure operation may finish after cancellation.
+            # Preserve the cancellation and separately record the cloud result.
+            job = await session.get(Job, job_id, with_for_update=True, populate_existing=True)
+            if not job:
+                return
+            success = bool(result.get("success"))
+            outcome = "SUCCESS" if success else "FAILURE"
+            if job.status == JobStatus.CANCELLED:
+                job.result = {**(job.result or {}), "azure_provider_state": outcome.lower()}
                 await session.commit()
-                logger.info("[%s] Restore %s: job=%s result=%s",
-                            self.worker_id,
-                            "completed" if result.get("success") else "failed",
-                            job_id, result)
+                await self._audit_restore_event(job=job, resource=resource, action="RESTORE_PROVIDER_FINISHED",
+                                                outcome=outcome, after_cancellation=True)
+                return
+            if job.status != JobStatus.RUNNING:
+                return
+            job.status = JobStatus.COMPLETED if success else JobStatus.FAILED
+            job.completed_at = datetime.utcnow()
+            job.error_message = None if success else str(result.get("error") or "restore failed")[:1000]
+            job.result = result
+            job.progress_pct = 100
+            await session.commit()
+            await self._audit_restore_event(
+                job=job, resource=resource, action="RESTORE_COMPLETED" if success else "RESTORE_FAILED",
+                outcome=outcome, stage="handler", tables_restored=result.get("tables_restored"),
+                rows_restored=result.get("rows_restored"),
+            )
 
-                await self._audit_restore_event(
-                    action="RESTORE_COMPLETED" if result.get("success") else "RESTORE_FAILED",
-                    outcome="SUCCESS" if result.get("success") else "FAILURE",
-                    tenant=tenant, resource=resource, job_id=str(job_id),
-                    restore_params=restore_params, result=result,
-                )
+    async def _record_skipped_provider(self, session, job_id, resource):
+        job = await session.get(Job, job_id, with_for_update=True, populate_existing=True)
+        if job and job.status == JobStatus.CANCELLED:
+            job.result = {**(job.result or {}), "azure_provider_state": "skipped"}
+            await session.commit()
+            await self._audit_restore_event(job=job, resource=resource, action="RESTORE_PROVIDER_FINISHED",
+                                            outcome="CANCELLED", provider_started=False)
 
-            except Exception as e:
-                logger.exception("[%s] Restore job %s crashed: %s", self.worker_id, job_id, e)
-                job.status = JobStatus.FAILED
-                job.error_message = str(e)[:1000]
-                job.progress_pct = 100
-                await session.commit()
-                await self._audit_restore_event(
-                    action="RESTORE_FAILED", outcome="FAILURE",
-                    tenant=tenant, resource=resource, job_id=str(job_id),
-                    restore_params=restore_params, result={"error": str(e)[:500]},
-                )
-
-    async def _audit_restore_event(
-        self, *, action: str, outcome: str, tenant, resource, job_id: str,
-        restore_params: Dict, result: Optional[Dict] = None,
-    ) -> None:
-        """Best-effort audit emission for a restore lifecycle event.
-        Audit-service downtime never blocks the restore."""
-        try:
-            import httpx as _httpx
-            from shared.audit import internal_audit_headers
-            from shared.config import settings as _settings
-            payload = {
-                "action": action,
-                "tenant_id": str(tenant.id) if tenant else None,
-                "actor_type": "WORKER",
-                "resource_id": str(resource.id) if resource else None,
-                "resource_type": (resource.type.value if hasattr(resource.type, "value")
-                                  else str(resource.type)) if resource else None,
-                "outcome": outcome,
-                "job_id": job_id,
-                "details": {
-                    "target_server": restore_params.get("target_server_name") or restore_params.get("server"),
-                    "target_database": restore_params.get("target_database_name") or restore_params.get("targetDatabaseName"),
-                    "source_database": restore_params.get("source_database_name") or restore_params.get("sourceDatabase"),
-                    **({"error": str(result.get("error"))[:500]} if result and result.get("error") else {}),
-                },
-            }
-            async with _httpx.AsyncClient(timeout=5.0) as _client:
-                await _client.post(f"{_settings.AUDIT_SERVICE_URL}/api/v1/audit/log", json=payload, headers=internal_audit_headers())
-        except Exception:
-            pass
+    _audit_restore_event = staticmethod(audit_restore)
 
     async def process_backup_message(self, message: Dict[str, Any]):
         """Process a single Azure workload backup message."""

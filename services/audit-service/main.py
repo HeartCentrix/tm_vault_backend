@@ -128,6 +128,13 @@ def _compute_details(job: Job, issue: str = "") -> str:
     if job.status == JobStatus.FAILED:
         return job.error_message or "Failed"
     if job.status == JobStatus.CANCELLED:
+        provider = (job.result or {}).get("azure_provider_state")
+        if provider:
+            return {
+                "skipped": "Cancelled before the Azure operation started.",
+                "success": "Cancelled in TM Vault. Azure reported success.",
+                "failure": "Cancelled in TM Vault. Azure reported failure.",
+            }.get(provider, "Cancelled in TM Vault. Azure may still be running.")
         return "Cancelled"
 
     # RUNNING / PENDING — lead with percentage so the operator sees
@@ -823,6 +830,7 @@ ACTIONS = {
     "RESTORE_COMPLETED": "Restore completed",
     "RESTORE_FAILED": "Restore failed",
     "RESTORE_CANCELLED": "Restore cancelled by user",
+    "RESTORE_PROVIDER_FINISHED": "Azure operation finished after recovery cancellation",
     "EXPORT_TRIGGERED": "Export job triggered",
     "EXPORT_COMPLETED": "Export completed",
     "EXPORT_CANCELLED": "Export cancelled by user",
@@ -1020,10 +1028,12 @@ def _job_activity_row(job, resource_name, issue=""):
     }
 
 
-async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, operation, limit, status):
+async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, operation, limit, status, resource_types=None):
     """RESTORE/EXPORT rows for the batch feed: one row per Job, as group=job shows them."""
     types = [operation.upper()] if operation else list(_PER_JOB_ACTIVITY_TYPES)
     filters = [Job.type.in_(types)]
+    if resource_types:
+        filters.append(Job.resource_id.in_(select(Resource.id).where(Resource.type.in_(resource_types))))
     if tenant_id:
         filters.append(Job.tenant_id == uuid.UUID(tenant_id))
     if start_date:
@@ -1379,7 +1389,7 @@ async def _list_activities_batch(
         if include_jobs:
             items.extend(await _batch_job_activity_rows(
                 db, tenant_id=tenantId, start_date=start_date, end_date=end_date,
-                operation=operation, limit=fetch_limit, status=status,
+                operation=operation, limit=fetch_limit, status=status, resource_types=service_resource_types,
             ))
 
         downloads = await _azure_download_rows(
