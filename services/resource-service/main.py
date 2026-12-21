@@ -484,9 +484,9 @@ async def _auto_bind_new_resource(db: AsyncSession, resource: "Resource") -> Opt
 
 from shared.audit_middleware import AuditMiddleware  # Ops/Data Check 3: mutation-audit backstop
 app = FastAPI(title="Resource Service", version="1.0.0", lifespan=lifespan)
-app.add_middleware(AuditMiddleware, service_name="resource-service")
 from shared.auth_enforcement import AuthMiddleware  # Ops/Data Check 17: verified principal required
 app.add_middleware(AuthMiddleware, service_name="resource-service", require_admin_for_mutations=True, enforce_tenant_scope=True)
+app.add_middleware(AuditMiddleware, service_name="resource-service")
 
 
 USER_LINKED_TYPES = {

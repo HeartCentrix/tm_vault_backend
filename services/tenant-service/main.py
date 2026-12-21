@@ -129,9 +129,9 @@ async def lifespan(app: FastAPI):
 from shared.audit import internal_audit_headers  # Check 17: internal call auth
 from shared.audit_middleware import AuditMiddleware  # Ops/Data Check 3: mutation-audit backstop
 app = FastAPI(title="Tenant Service", version="1.0.0", lifespan=lifespan)
-app.add_middleware(AuditMiddleware, service_name="tenant-service")
 from shared.auth_enforcement import AuthMiddleware  # Ops/Data Check 17: verified principal required
 app.add_middleware(AuthMiddleware, service_name="tenant-service", require_admin_for_mutations=True, enforce_tenant_scope=True)
+app.add_middleware(AuditMiddleware, service_name="tenant-service")
 
 
 @app.get("/health")
@@ -725,6 +725,7 @@ async def update_app_settings_endpoint(
 ):
     """Update the global app settings. Validates time (HH:MM) + timezone."""
     try:
+        before = await get_app_settings(db, for_update=True)
         result = await update_app_settings(
             db, discovery_time=request.discovery_time, timezone=request.timezone,
             job_retry_max=request.job_retry_max,
@@ -733,6 +734,10 @@ async def update_app_settings_endpoint(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     await db.commit()
+    from shared.admin_audit import record
+    fields = sorted(key for key in result if result[key] != before.get(key))
+    if fields:
+        record({"table": "app_settings", "kind": "update", "fields": fields})
     return result
 
 

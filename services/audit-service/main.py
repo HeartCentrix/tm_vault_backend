@@ -2866,6 +2866,13 @@ def _normalize_event(event: dict) -> dict:
     }
 
 
+def _action_filter(action):
+    # Group new admin records while retaining exact HTTP actions for SIEM clients.
+    if action == "ADMIN_CHANGES":
+        return AuditEvent.details["admin_change"]["operation"].as_string().is_not(None)
+    return AuditEvent.action == action
+
+
 @app.get("/api/v1/audit/events", dependencies=[Depends(require_principal)])
 async def list_audit_events(
     tenantId: Optional[str] = Query(None),
@@ -2890,7 +2897,7 @@ async def list_audit_events(
         if tenantId:
             filters.append(AuditEvent.tenant_id == uuid.UUID(tenantId))
         if action:
-            filters.append(AuditEvent.action == action)
+            filters.append(_action_filter(action))
         if outcome:
             filters.append(AuditEvent.outcome == outcome)
         if resourceId:
@@ -3105,6 +3112,8 @@ async def export_audit_csv(
     action: Optional[str] = Query(None),
     from_date: Optional[str] = Query(None),
     to_date: Optional[str] = Query(None),
+    actorType: Optional[str] = None,
+    resourceId: Optional[str] = None,
 ):
     """Export audit log as CSV (defaults to last 30 days if no dates provided)"""
     if not from_date:
@@ -3119,8 +3128,12 @@ async def export_audit_csv(
         ]
         if tenantId:
             filters.append(AuditEvent.tenant_id == uuid.UUID(tenantId))
+        if actorType:
+            filters.append(AuditEvent.actor_type == actorType)
+        if resourceId:
+            filters.append(AuditEvent.resource_id == uuid.UUID(resourceId))
         if action:
-            filters.append(AuditEvent.action == action)
+            filters.append(_action_filter(action))
 
         stmt = select(AuditEvent).where(and_(*filters)).order_by(desc(AuditEvent.occurred_at))
         result = await db.execute(stmt)
