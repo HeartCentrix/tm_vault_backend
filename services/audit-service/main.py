@@ -105,6 +105,8 @@ def _compute_details(job: Job, issue: str = "") -> str:
     final progress bump (→100) lost a race with the status flip, or
     when bytes counters were never populated for that workload.
     """
+    if job.status == JobStatus.CANCELLING:
+        return "Cancellation requested"
     if job.error_message:
         return job.error_message
 
@@ -823,6 +825,8 @@ ACTIONS = {
     "RESTORE_CANCELLED": "Restore cancelled by user",
     "EXPORT_TRIGGERED": "Export job triggered",
     "EXPORT_COMPLETED": "Export completed",
+    "EXPORT_CANCELLED": "Export cancelled by user",
+    "CHAT_EXPORT_CANCELLED": "Chat export cancelled",
     "EXPORT_DOWNLOADED": "Export file downloaded",
     "FILE_DOWNLOADED": "Single file downloaded from a snapshot",
     "AZURE_DB_DOWNLOAD": "Azure DB content downloaded (SQL / PostgreSQL)",

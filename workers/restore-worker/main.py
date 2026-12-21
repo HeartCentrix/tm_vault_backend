@@ -40,6 +40,7 @@ from shared.models import (
 )
 from shared.message_bus import message_bus
 from shared.config import settings
+from shared.export_jobs import EXPORT_RESTORE_TYPES as _EXPORT_RESTORE_TYPES, is_export_job, run_export
 from shared.mail_raw import attachment_parent, attachments_skipped_at_backup, email_blob_reader, export_mail_key, load_mail_raw, raw_in_blob
 from shared.graph_client import GraphClient
 from shared.drive_integrity import verified_drive_stream, verify_drive_bytes
@@ -1117,7 +1118,7 @@ def _event_to_csv_row(event: dict) -> dict:
 # Restore types whose output is a downloadable artifact rather than a
 # write-back into M365. Their success signal is exported_count; for every
 # other type it is restored_count.
-_EXPORT_RESTORE_TYPES = frozenset({"EXPORT_ZIP", "EXPORT_PST", "DOWNLOAD"})
+_EXPORT_CANCEL_INTERVAL = 2.0
 
 
 # List templates whose rows are files: restored through the drive, never POSTed as list items.
@@ -1596,7 +1597,14 @@ class RestoreWorker:
                 pass
 
     async def process_restore_message(self, message: Dict[str, Any]):
-        """Process a single restore job message"""
+        """Stop queued or blocked exports promptly, including while awaiting storage."""
+        if message.get("restoreType") not in _EXPORT_RESTORE_TYPES:
+            return await self._process_restore_message(message)
+        job_id = uuid.UUID(message["jobId"])
+        await run_export(self._process_restore_message(message), lambda: _job_cancelled(job_id),
+                         interval=_EXPORT_CANCEL_INTERVAL)
+
+    async def _process_restore_message(self, message: Dict[str, Any]):
         job_id = uuid.UUID(message["jobId"])
         restore_type = message.get("restoreType", "IN_PLACE")
         spec = message.get("spec", {})
@@ -1776,6 +1784,8 @@ class RestoreWorker:
                             error_message=decision.error_message,
                         )
                         await session.commit()
+                    except CatalogueExportCancelled:
+                        raise
                     except Exception as persist_exc:
                         # The work is done: recording it FAILED would be false. Redeliver
                         # (resume path skips what this run created) to land the real outcome.
@@ -1811,7 +1821,7 @@ class RestoreWorker:
                             persisted = await self.handle_restore_failure(session, job_id, e, catalogue_fenced=True)
                         else:
                             persisted = await self.handle_restore_failure(session, job_id, e)
-                        if fenced and persisted is False:
+                        if persisted is False:
                             return
                         # This commit is what actually lands the FAILED
                         # status + error_message. Without it the mutations
@@ -3067,8 +3077,8 @@ class RestoreWorker:
             async def _do_write():
                 try:
                     async with async_session_factory() as s:
-                        j = await s.get(_Job, _uuid.UUID(job_id))
-                        if j and (j.progress_pct or 0) < pct:  # never backwards (archive conversion ran ahead)
+                        j = await s.get(_Job, _uuid.UUID(job_id), with_for_update=True)
+                        if j and j.status == JobStatus.RUNNING and (j.progress_pct or 0) < pct:  # never backwards (archive conversion ran ahead)
                             j.progress_pct = pct
                             await s.commit()
                 except Exception as exc:
@@ -3092,8 +3102,8 @@ class RestoreWorker:
         async def _checkpoint_save(state: Dict) -> None:
             try:
                 async with async_session_factory() as s:
-                    j = await s.get(_Job, _uuid.UUID(job_id))
-                    if j:
+                    j = await s.get(_Job, _uuid.UUID(job_id), with_for_update=True)
+                    if j and j.status == JobStatus.RUNNING:
                         result = dict(j.result or {})
                         result["pst_checkpoint"] = state
                         j.result = result
@@ -3170,7 +3180,7 @@ class RestoreWorker:
             try:
                 async with async_session_factory() as s:
                     j = await s.get(_Job, _uuid.UUID(job_id))
-                    return bool(j and getattr(j, "status", None) == JobStatus.CANCELLED)
+                    return bool(j and j.status in {JobStatus.CANCELLED, JobStatus.CANCELLING})
             except Exception:
                 return False
 
@@ -5591,8 +5601,8 @@ class RestoreWorker:
         async def _mark(waiting):
             try:
                 async with async_session_factory() as s:
-                    j = await s.get(Job, uuid.UUID(str(job_id)))
-                    if j is not None and (waiting or j.retry_reason == "waiting_export_slot"):
+                    j = await s.get(Job, uuid.UUID(str(job_id)), with_for_update=True)
+                    if j is not None and j.status == JobStatus.RUNNING and (waiting or j.retry_reason == "waiting_export_slot"):
                         j.retry_reason = "waiting_export_slot" if waiting else None
                         await s.commit()
             except Exception as exc:
@@ -5604,8 +5614,8 @@ class RestoreWorker:
         async def _write(pct, done):
             try:
                 async with async_session_factory() as s:
-                    j = await s.get(Job, uuid.UUID(str(job_id)))
-                    if j is not None and (j.progress_pct or 0) < pct:
+                    j = await s.get(Job, uuid.UUID(str(job_id)), with_for_update=True)
+                    if j is not None and j.status == JobStatus.RUNNING and (j.progress_pct or 0) < pct:
                         j.progress_pct = pct
                         j.items_processed = done
                         await s.commit()
@@ -5621,8 +5631,8 @@ class RestoreWorker:
         async def _write(pct):
             try:
                 async with async_session_factory() as s:
-                    j = await s.get(Job, uuid.UUID(str(job_id)))
-                    if j is not None and (j.progress_pct or 0) < pct:
+                    j = await s.get(Job, uuid.UUID(str(job_id)), with_for_update=True)
+                    if j is not None and j.status == JobStatus.RUNNING and (j.progress_pct or 0) < pct:
                         j.progress_pct = pct
                         await s.commit()
             except Exception as exc:
@@ -6921,18 +6931,27 @@ class RestoreWorker:
         error_message: Optional[str] = None,
     ):
         """Update job status"""
-        if result and result.get("chat_inventory_format") == 1 and status in {JobStatus.COMPLETED, JobStatus.PARTIAL, JobStatus.FAILED}:
-            values = {"status": status, "result": result, "completed_at": datetime.utcnow()}
-            if status != JobStatus.FAILED:
-                values["progress_pct"] = 100
+        job = await session.get(Job, job_id)
+        if is_export_job(job) or (result and result.get("chat_inventory_format") == 1):
+            # A cached RUNNING object cannot tell us who won a concurrent
+            # cancellation. Test ownership in the same statement as the write.
+            allowed = [JobStatus.RUNNING, JobStatus.RETRYING]
+            values = {"status": status}
+            if status == JobStatus.RUNNING:
+                allowed.extend([JobStatus.QUEUED, JobStatus.PENDING])
+            else:
+                values["completed_at"] = datetime.utcnow()
+                if status != JobStatus.FAILED:
+                    values["progress_pct"] = 100
+            if result is not None:
+                values["result"] = result
             if error_message:
                 values["error_message"] = error_message
-            changed = await session.execute(update(Job).where(Job.id == job_id,
-                Job.status.in_([JobStatus.RUNNING, JobStatus.RETRYING])).values(**values))
+            changed = await session.execute(update(Job).where(
+                Job.id == job_id, Job.status.in_(allowed)).values(**values))
             if not changed.rowcount:
-                raise CatalogueExportCancelled("catalogue export owner is no longer active")
+                raise CatalogueExportCancelled("export is no longer active")
             return
-        job = await session.get(Job, job_id)
         if job:
             job.status = status
             if status in (JobStatus.COMPLETED, JobStatus.PARTIAL):
@@ -6956,14 +6975,14 @@ class RestoreWorker:
         *, catalogue_fenced=False,
     ):
         """Handle restore job failure"""
-        if catalogue_fenced:
+        job = await session.get(Job, job_id)
+        if catalogue_fenced or is_export_job(job):
             from sqlalchemy import func
             changed = await session.execute(update(Job).where(Job.id == job_id,
                 Job.status.in_([JobStatus.RUNNING, JobStatus.RETRYING])).values(
                     attempts=func.coalesce(Job.attempts, 0) + 1, error_message=str(error),
                     status=JobStatus.FAILED, completed_at=datetime.utcnow()))
             return bool(changed.rowcount)
-        job = await session.get(Job, job_id)
         if job:
             job.attempts += 1
             job.error_message = str(error)

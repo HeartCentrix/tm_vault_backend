@@ -154,6 +154,7 @@ async def test_thread_consumer_uploads_encrypted_zip_with_exact_download_route_o
 
 
 async def run_upload_terminal_race(store, thread_consumer, monkeypatch, status, *, replacement=None, fail_upload=False):
+    monkeypatch.setattr(thread_consumer, "emit_audit_event", AsyncMock())
     import shared.chat_capture_storage as storage_module
     scope, _, _ = await store.capture([message("upload race body")])
     export_id = uuid4()
@@ -221,3 +222,46 @@ async def test_upload_failure_after_cancelling_settles_cancelled_instead_of_fail
         models.JobStatus.CANCELLING, fail_upload=True)
     assert actual == models.JobStatus.CANCELLED and result is None
     assert all(call.args[1] not in {"complete", "error"} for call in events.await_args_list)
+
+
+@pytest.mark.parametrize("before_pickup", [True, False])
+async def test_cancel_thread_stops_blocked_export_and_audits_once(
+        store, thread_consumer, monkeypatch, before_pickup):
+    import asyncio
+    from shared.export_jobs import run_export
+
+    jid = uuid4()
+    status = models.JobStatus.CANCELLING if before_pickup else models.JobStatus.RUNNING
+    async with store.factory.begin() as session:
+        session.add(models.Job(id=jid, type=models.JobType.EXPORT, status=status, tenant_id=store.tenant,
+                               resource_id=store.resource, spec={"kind": "chat_export_thread"}))
+    audits = AsyncMock()
+    monkeypatch.setattr(thread_consumer, "publish", AsyncMock())
+    monkeypatch.setattr(thread_consumer, "emit_audit_event", audits)
+    monkeypatch.setattr(thread_consumer, "async_session_factory", store.factory)
+    monkeypatch.setattr(thread_consumer, "run_export", lambda work, check: run_export(work, check, interval=0.02))
+    stopped = asyncio.Event()
+
+    async def blocked(*args):
+        async with store.factory.begin() as session:
+            await session.execute(update(models.Job).where(models.Job.id == jid).values(
+                status=models.JobStatus.CANCELLING))
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    @asynccontextmanager
+    async def process(**kwargs):
+        yield
+
+    monkeypatch.setattr(thread_consumer, "_execute_export_job", blocked)
+    incoming = SimpleNamespace(body=json.dumps({"jobId": str(jid)}), process=process)
+    await asyncio.wait_for(thread_consumer.consume_thread(incoming), 3)
+    await thread_consumer.consume_thread(incoming)
+    assert stopped.is_set() == (not before_pickup)
+    async with store.factory() as session:
+        job = await session.get(models.Job, jid)
+        assert job.status == models.JobStatus.CANCELLED and job.completed_at
+    audits.assert_awaited_once()
+    assert audits.await_args.kwargs["action"] == "CHAT_EXPORT_CANCELLED"

@@ -9,6 +9,7 @@ import logging
 import os
 import tempfile
 from uuid import UUID
+from datetime import datetime
 import aio_pika
 from sqlalchemy import select, update
 
@@ -19,6 +20,8 @@ from shared.azure_storage import (
     upload_blob_with_retry_from_file,
 )
 from shared.config import settings
+from shared.export_jobs import run_export
+from shared.audit import emit_audit_event
 
 from workers.chat_export_worker.progress import publish
 from workers.chat_export_worker.scope import resolve
@@ -131,7 +134,12 @@ async def _check_cancelled(sess, job_id) -> bool:
 
 async def _settle_cancellation(sess, job_id):
     """A cancellation request may settle; another owner's terminal result may not."""
-    changed = await _update_job(sess, job_id, status=JobStatus.CANCELLED)
+    changed = await _update_job(sess, job_id, status=JobStatus.CANCELLED, completed_at=datetime.utcnow())
+    if changed:
+        job = await sess.get(Job, UUID(str(job_id)), populate_existing=True)
+        await emit_audit_event(action="CHAT_EXPORT_CANCELLED", outcome="CANCELLED",
+                               actor_type="SYSTEM", job_id=str(job_id), tenant_id=str(job.tenant_id),
+                               resource_id=str(job.resource_id) if job.resource_id else None)
     if changed or await _check_cancelled(sess, job_id):
         await publish(job_id, "cancelled", {})
 
@@ -157,7 +165,17 @@ async def consume_thread(message: aio_pika.IncomingMessage) -> None:
                 log.info("job_skipped_terminal id=%s status=%s", job_id, job.status)
                 return
 
-            await _execute_export_job(sess, job_id, job.spec or {}, job)
+            async def cancelled():
+                try:
+                    async with async_session_factory() as check:
+                        return await _check_cancelled(check, job_id)
+                except Exception:
+                    log.warning("export cancellation check failed job=%s", job_id)
+                    return False
+
+            if not await run_export(_execute_export_job(sess, job_id, job.spec or {}, job), cancelled):
+                await sess.rollback()
+                await _settle_cancellation(sess, job_id)
 
 
 async def _execute_export_job(sess, job_id, spec, job):

@@ -1207,14 +1207,55 @@ async def resume_requested_cancels() -> None:
         asyncio.create_task(_finish_cancel(jid))
 
 
-@app.post("/api/v1/jobs/{job_id}/cancel", status_code=204, dependencies=[Depends(require_principal)])
-async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
+async def _cancel_export(db, job, user):
+    """Serialize cancellation against the worker's start and terminal updates."""
+    from sqlalchemy import update
+    from fastapi.responses import JSONResponse
+    from chat_export import KIND, cancel as cancel_chat
+
+    if job.type == JobType.EXPORT and (job.spec or {}).get("kind") == KIND:
+        result = await cancel_chat(str(job.id), user=user, sess=db)
+        if result["status"] == "CANCELLING":
+            return JSONResponse(result, status_code=202)
+        if result["status"] == "CANCELLED":
+            return None
+        raise HTTPException(409, detail="Export already finished")
+
+    await ensure_job_access(db, user, job)
+    active = (JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING, JobStatus.CANCELLING)
+    changed = await db.execute(update(Job).where(
+        Job.id == job.id, Job.type == job.type, Job.tenant_id == job.tenant_id,
+        Job.status.in_(active),
+    ).values(status=JobStatus.CANCELLED, retry_reason=None,
+             completed_at=datetime.now(timezone.utc).replace(tzinfo=None))
+      .execution_options(synchronize_session=False))
+    if not changed.rowcount:
+        if await db.scalar(select(Job.status).where(Job.id == job.id)) == JobStatus.CANCELLED:
+            return None
+        raise HTTPException(409, detail="Export already finished")
+    payload = {
+        "action": "EXPORT_CANCELLED", "outcome": "CANCELLED", "job_id": str(job.id),
+        "tenant_id": str(job.tenant_id), "resource_id": str(job.resource_id) if job.resource_id else None,
+        "actor_type": "USER", "actor_id": str(user["id"]) if user.get("id") else None,
+        "actor_email": user.get("email"), "details": {"restore_type": (job.spec or {}).get("restore_type")},
+    }
+    await db.commit()
+    from shared.audit import emit_audit_event
+    await emit_audit_event(**payload)
+
+
+@app.post("/api/v1/jobs/{job_id}/cancel", status_code=204)
+async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_principal)):
     """Cancel now, or, when a running statement holds the job's rows past CANCEL_LOCK_WAIT_S: mark the job
     CANCELLING (a plain UPDATE, compatible with the writers' KEY SHARE; workers stop at their next parent
     check), answer 202 and finish the cancel in the background once the rows are free. Only that finish makes
     the cancel final, under the same FOR UPDATE as before."""
     from fastapi.responses import Response
     from shared.db_retry import first_db_sqlstate
+    from shared.export_jobs import is_export_job
+    job = (await db.execute(select(Job).where(Job.id == _parse_uuid(job_id, "job_id")))).scalar_one_or_none()
+    if is_export_job(job):
+        return await _cancel_export(db, job, user)
     try:
         await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S)
         return None

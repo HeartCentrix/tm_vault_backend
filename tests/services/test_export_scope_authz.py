@@ -614,3 +614,13 @@ def test_sharepoint_legacy_site_and_file_scopes_stay_bound_to_site():
     tree, single = sess.added
     assert tree.spec["preserveTree"] and tree.spec["exportFormat"] == "ZIP"
     assert not single.spec["preserveTree"] and single.spec["exportFormat"] == "ORIGINAL"
+
+
+def test_generic_export_cancel_requires_access_to_its_source(monkeypatch):
+    parent, chats, snap, _ = _victim_world()
+    job = _export_job(resource=chats)
+    session = _FakeSession(resources=[parent, chats], snapshots=[snap], jobs=[job],
+                           tenants=[_tenant(TENANT_A, ORG_A)])
+    monkeypatch.setitem(_js.app.dependency_overrides, _js.require_principal, lambda: _token())
+    response = _client(session, _token()).post(f"/api/v1/jobs/{job.id}/cancel")
+    assert response.status_code == 403 and job.status == JobStatus.RUNNING
