@@ -250,6 +250,9 @@ class BulkAssignRequest(BaseModel):
     policyId: str
     filter: Optional[BulkAssignFilter] = None
     dryRun: bool = False
+    # Opt-in for clients that confirm the exact expanded selection before writing.
+    guardScope: bool = False
+    expectedScope: Optional[str] = None
 
 
 class BulkUnassignRequest(BaseModel):
