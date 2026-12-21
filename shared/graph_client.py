@@ -6892,7 +6892,9 @@ class GraphClient:
             # Empty path → return the tier root's id by fetching the
             # well-known folder descriptor. Cache on its own key.
             try:
-                resp = await self._get(f"{self.GRAPH_URL}/users/{user_id}/{root_segment}")
+                # Primary mailFolders is a collection. Address its well-known root explicitly.
+                root = "mailFolders/msgfolderroot" if root_segment == "mailFolders" else root_segment
+                resp = await self._get(f"{self.GRAPH_URL}/users/{user_id}/{root}")
                 root_id = resp.get("id") if isinstance(resp, dict) else None
             except Exception as e:
                 if _http_status(e) == 404:   # the tier is not provisioned; a throttle / 5xx reaches the caller
@@ -6931,16 +6933,19 @@ class GraphClient:
                 lookup_url = f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{parent_id}/childFolders"
             # $filter on displayName; Graph matches exactly (case-sensitive).
             safe_name = name.replace("'", "''")
-            list_url = f"{lookup_url}?$filter=displayName eq '{safe_name}'&$top=1"
             try:
-                resp = await self._get(list_url)
+                resp = await self._get(lookup_url, params={
+                    "$filter": f"displayName eq '{safe_name}'", "$top": "1",
+                })
             except Exception as e:
                 if _http_status(e) == 404:   # parent / tier gone; a throttle / 5xx reaches the caller
                     return None
                 raise
-            values = resp.get("value", []) if isinstance(resp, dict) else []
+            values = resp.get("value") if isinstance(resp, dict) else None
+            if not isinstance(values, list):
+                raise ValueError("Malformed mail folder listing")
             if values:
-                parent_id = values[0].get("id")
+                parent_id = values[0].get("id") if isinstance(values[0], dict) else None
             else:
                 # Create under the current parent.
                 if parent_id is None:
@@ -6949,8 +6954,8 @@ class GraphClient:
                     create_url = f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{parent_id}/childFolders"
                 created = await self._post(create_url, {"displayName": name})
                 parent_id = created.get("id") if isinstance(created, dict) else None
-                if parent_id is None:
-                    return None
+            if not isinstance(parent_id, str) or not parent_id:
+                raise ValueError("Mail folder response is missing its id")
             # Cache incremental paths so partial overlaps of future calls
             # get free hits (e.g. /Inbox/A then /Inbox/B).
             partial = "/" + "/".join(segments[: i + 1])
