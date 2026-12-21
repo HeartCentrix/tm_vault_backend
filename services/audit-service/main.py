@@ -830,8 +830,8 @@ ACTIONS = {
     "EXPORT_DOWNLOADED": "Export file downloaded",
     "EXPORT_DOWNLOAD_FAILED": "Export file download failed",
     "FILE_DOWNLOADED": "Single file downloaded from a snapshot",
-    "AZURE_DB_DOWNLOAD": "Azure DB content downloaded (SQL / PostgreSQL)",
-    "AZURE_VM_DOWNLOAD": "Azure VM content downloaded (config / volume files)",
+    "AZURE_DB_DOWNLOAD": "Azure DB download (SQL / PostgreSQL)",
+    "AZURE_VM_DOWNLOAD": "Azure VM download (configuration / volume files)",
     "DISCOVERY_RUN": "Resource discovery executed",
     "TIER2_RESOURCES_DISCOVERED": "Per-user content (Mail/OneDrive/Contacts/Calendar/Chats) discovered",
     "BULK_BACKUP_PENDING_DISCOVERY": "Bulk backup deferred Tier-2 discovery for users without per-content rows",
@@ -1064,6 +1064,46 @@ def _activity_event_query(actions, *, tenant_id, start_date, end_date, limit,
         select(AuditEvent).where(and_(*filters))
         .order_by(desc(AuditEvent.occurred_at)).limit(limit)
     )
+
+
+async def _azure_download_rows(db, *, tenant_id, service, start_date, end_date, operation, status):
+    """Pair authenticated download events before applying status and pagination."""
+    if service == "m365" or (operation and operation.upper() != "DOWNLOAD") or status == "Warning":
+        return []
+    query = _activity_event_query(
+        ("AZURE_DB_DOWNLOAD", "AZURE_VM_DOWNLOAD"), tenant_id=tenant_id,
+        start_date=start_date, end_date=end_date, limit=2 * ACTIVITY_SCAN_CAP,
+    )
+    events = (await db.execute(query)).scalars().all()
+    grouped = {}
+    for event in events:
+        details = event.details or {}
+        key = (event.tenant_id, event.resource_id, event.snapshot_id, event.actor_id,
+               event.action, details.get("item_id"), details.get("download_id") or str(event.id))
+        grouped.setdefault(key, []).append(event)
+    labels = {"IN_PROGRESS": "In Progress", "SUCCESS": "Done", "FAILURE": "Failed",
+              "CANCELLED": "Canceled", "PARTIAL": "Partial"}
+    rows = []
+    for pair in grouped.values():
+        event = next((e for e in pair if e.outcome != "IN_PROGRESS"), pair[0])
+        label = labels.get(event.outcome, "Failed")
+        if status and status != label:
+            continue
+        details = event.details or {}
+        kind = details.get("kind") or details.get("mode") or event.resource_type or "Azure"
+        description = f"{str(kind).replace('_', ' ')} download"
+        if details.get("mode") == "browser_json" and event.outcome == "PARTIAL":
+            description += " · saved backup metadata because live details were unavailable"
+        if details.get("failed_count"):
+            description += f" · {details['failed_count']} unavailable"
+        rows.append({
+            "id": str(pair[-1].id), "operation": "DOWNLOAD",
+            "object": event.resource_name or event.resource_type or "Azure",
+            "status": label, "details": description,
+            "start_time": pair[-1].occurred_at.isoformat(),
+            "finish_time": event.occurred_at.isoformat() if label != "In Progress" else "",
+        })
+    return rows
 
 
 async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, limit, status):
@@ -1342,6 +1382,11 @@ async def _list_activities_batch(
                 operation=operation, limit=fetch_limit, status=status,
             ))
 
+        downloads = await _azure_download_rows(
+            db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
+            operation=operation, status=status,
+        )
+        items.extend(downloads)
     # Merge + sort + paginate.
     items.sort(key=lambda it: it.get("start_time") or "", reverse=True)
     total = len(items)
@@ -1622,7 +1667,7 @@ async def list_activities(
             "Canceled": JobStatus.CANCELLED,
             "Partial": JobStatus.PARTIAL,
         }
-        include_job_items = status != "Warning"
+        include_job_items = status != "Warning" and (operation or "").upper() != "DOWNLOAD"
         include_warning_items = (not operation or operation.upper() == "BACKUP") and (not status or status == "Warning")
 
         stmt = select(Job).select_from(Job).outerjoin(Resource, Job.resource_id == Resource.id).order_by(desc(Job.created_at))
@@ -2101,8 +2146,13 @@ async def list_activities(
             if row:
                 items.append(row)
 
+        downloads = await _azure_download_rows(
+            db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
+            operation=operation, status=status,
+        )
+        items.extend(downloads)
         items.sort(key=lambda item: item["start_time"] or "", reverse=True)
-        total = job_total + warning_total + discovery_total
+        total = job_total + warning_total + discovery_total + len(downloads)
         start_index = (page - 1) * size
         paginated_items = items[start_index:start_index + size]
 
@@ -2227,8 +2277,13 @@ async def export_activity_csv(
         if filters:
             stmt = stmt.where(and_(*filters))
 
-        result = await db.execute(stmt)
-        jobs = result.scalars().all()
+        jobs = []
+        if (operation or "").upper() != "DOWNLOAD":
+            jobs = (await db.execute(stmt)).scalars().all()
+        downloads = await _azure_download_rows(
+            db, tenant_id=tenantId, service=service_key, start_date=start_date, end_date=end_date,
+            operation=operation, status=status,
+        )
 
         output = io.StringIO()
         writer = SafeCsvWriter(csv.writer(output))
@@ -2247,6 +2302,11 @@ async def export_activity_csv(
                 job.completed_at.isoformat() if job.completed_at else "",
                 _compute_details(job, issues.get(str(job.id), "")),
             ])
+
+        for row in downloads:
+            writer.writerow([row[key] for key in (
+                "id", "start_time", "operation", "object", "status", "finish_time", "details"
+            )])
 
         output.seek(0)
         return StreamingResponse(

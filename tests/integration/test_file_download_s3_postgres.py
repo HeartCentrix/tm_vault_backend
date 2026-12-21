@@ -158,7 +158,7 @@ async def test_file_whose_blob_is_missing_is_an_error_never_the_metadata_json(dr
     assert exc.value.status_code == 502
 
 
-async def fetch(drive, sid, row_id):
+async def fetch(drive, sid, row_id, user=None):
     # Exercise FastAPI's actual route, query parsing and response serialization
     # in isolation from authentication and external service startup.
     async def session():
@@ -167,6 +167,7 @@ async def fetch(drive, sid, row_id):
 
     app = drive.api.app
     app.dependency_overrides[drive.api.get_db] = session
+    app.dependency_overrides[drive.api.verified_user] = lambda: user or {"id": str(uuid4())}
     try:
         routes = ExceptionMiddleware(app.router, handlers=app.exception_handlers)
         transport = httpx.ASGITransport(app=routes)
@@ -174,6 +175,7 @@ async def fetch(drive, sid, row_id):
             return await client.get(f"/api/v1/resources/snapshots/{sid}/items/{row_id}/content?download=1")
     finally:
         app.dependency_overrides.pop(drive.api.get_db)
+        app.dependency_overrides.pop(drive.api.verified_user)
 
 
 @pytest.mark.parametrize("retained", [False, True])
