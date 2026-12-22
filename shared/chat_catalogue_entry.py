@@ -1225,12 +1225,14 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                 async with session_factory() as session:
                     rows = {row[0].chat_id: row for row in (await session.execute(_published_query(snapshot_id)
                         .where(SnapshotChatInventory.chat_id == any_(bindparam(None, sorted(left), type_=ARRAY(Text)))))).all()}
-                    closed = set() if execution is None else set((await session.scalars(select(ProviderWorkUnit.unit_key)
+                    unclosed = set() if execution is None else set((await session.scalars(select(ProviderWorkUnit.unit_key)
                         .where(ProviderWorkUnit.work_id == execution.claim.work_id,
-                               ProviderWorkUnit.state.in_(("COMPLETED", "FAILED"))))).all())
+                               ProviderWorkUnit.state.not_in(("COMPLETED", "FAILED"))))).all())
                 for cid in keys:
                     # A unit left open (worker died after publishing) keeps the work from finishing: walk it.
-                    if cid not in rows or (execution is not None and _chat_unit_key(cid) not in closed):
+                    # A chat linked in bulk never had one: walking those cost a user without a feed cursor
+                    # 403 s for 2,661 chats after every hand-back (dev tenant 2026-12-22).
+                    if cid not in rows or _chat_unit_key(cid) in unclosed:
                         continue
                     try:
                         result = _published_result(chat_scope(cid), *rows[cid])
