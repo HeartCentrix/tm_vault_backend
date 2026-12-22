@@ -71,6 +71,32 @@ async def test_long_retry_after_is_preserved_and_no_resource_is_held(monkeypatch
     assert graph.requests == 1 and not graph.active
 
 
+async def test_a_throttled_export_hands_the_provider_turn_back_and_fails_no_item(monkeypatch):
+    """The archive runner settles (ProviderReadError, ValueError, HTTPError) as failed items; a throttle that
+    outlasts this read's short budget must pass it by as the turn's hand-back."""
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from shared import provider_runtime as runtime
+    class Graph:
+        client_id, tenant_id = 'app', 'tenant'
+        async def _get_token(self): return 'synthetic'
+        @asynccontextmanager
+        async def _admit_data_request(self, *args, **kwargs): yield
+        @asynccontextmanager
+        async def _http_session(self):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(429))) as client:
+                yield client
+    async def sleep(delay): pass
+    monkeypatch.setattr('shared.archive_provider.asyncio.sleep', sleep)
+    marker = runtime._EXECUTION.set(runtime.ProviderExecution(None, SimpleNamespace(work_id=uuid4())))
+    try:
+        with pytest.raises(runtime.ProviderTurnDeferred) as raised:
+            await export_items(Graph(), URL, ['one'], timeout=10)
+    finally:
+        runtime._EXECUTION.reset(marker)
+    assert not isinstance(raised.value, Exception)
+
+
 async def test_export_auth_refresh_and_redirects_are_explicit_and_bounded():
     calls = []
     class Graph:
