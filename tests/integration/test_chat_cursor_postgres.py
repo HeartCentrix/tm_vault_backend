@@ -220,7 +220,7 @@ async def test_upgrade_from_old_cursor_restarts_feed_at_partial_prior(store, sou
     source.message_calls.clear()
     upgraded = await store.new_scope()
     assert (await source_adapter.run(upgraded))["outcome"] == "partial"
-    assert feed.rounds[-1] != s0_cursor["link"] and feed.rounds[-1][0] == "since"
+    assert feed.rounds[-1] == ("since", day_ago.replace(tzinfo=timezone.utc))   # when the PARTIAL backup's run began
     assert set(source.message_calls) == {"stuck"}
     assert bulk_linked(await histories(store, upgraded.snapshot_id), partial.snapshot_id) == {"chat-alpha", "chat-1"}
     assert (await delta_cursor(store, old.resource_id))["snapshot_id"] == str(upgraded.snapshot_id)
@@ -472,3 +472,73 @@ async def test_workers_of_both_rules_on_one_run_lose_nothing(store, source_adapt
     rows, published = await point_content(store, last.snapshot_id)
     assert published == {"chat-alpha", "chat-1", "chat-2", "stuck"}
     assert rows == sorted((c, m["id"], m["body"]["content"]) for c in published for m in source.messages[c])
+
+
+async def test_messages_of_a_chat_failing_in_a_partial_run_are_captured_by_the_next(store, source_adapter):
+    """2026-12-01, 12,183 messages lost: a failed run moved its cursor past messages it had not stored. The same trap here:
+    the feed names chat x, x fails in that PARTIAL run, the feed moves on and is silent about x from then on, and x's own
+    newest change is older than its last COMPLETE read, so the direct check calls it unchanged too. It is not COMPLETE
+    in that backup, so the next run reads it."""
+    from shared.chat_capture_graph import ChatGraphError
+    from test_chat_export_fallback_postgres import chat_items
+    source = source_adapter.source
+    feed = log_feed(source)
+    add_chats(source, ["chat-1", "x"])
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await set_status(store, first.snapshot_id, models.SnapshotStatus.COMPLETED)
+
+    source.messages["x"] = [{"id": "m-x2", "body": {"content": "arrived"}, "attachments": []}, *source.messages["x"]]
+    feed.change("x")
+    feed.newest["x"] = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    pages = source.iter_message_pages
+
+    async def failing(chat_id):
+        if chat_id == "x":
+            raise ChatGraphError("Graph capture metadata failed with HTTP 503", status_code=503)
+        async for page in pages(chat_id):
+            yield page
+    source.iter_message_pages = failing
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "partial"
+    await set_status(store, second.snapshot_id, models.SnapshotStatus.PARTIAL)
+    assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(second.snapshot_id)
+
+    source.iter_message_pages = pages
+    source.message_calls.clear()
+    third = await store.new_scope()
+    assert (await source_adapter.run(third))["outcome"] == "complete"
+    assert feed.rounds[-1] == "pos-1" and set(source.message_calls) == {"x"}
+    assert await chat_items(store, third.snapshot_id, "x") == {"m-x", "m-x2"}
+
+
+async def test_a_refused_restart_starts_the_feed_now_and_costs_one_run(store, source_adapter):
+    """Microsoft may refuse a feed that starts hours back. The run then checks every chat itself, and the feed started now
+    is the next run's position: not another refusal in every cycle."""
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+    feed = log_feed(source)
+    add_chats(source, ["chat-1", "chat-2", "stuck"], stuck={"stuck"})
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "partial"
+    await set_status(store, first.snapshot_id, models.SnapshotStatus.PARTIAL)
+    async with store.factory.begin() as session:   # as an old build leaves it: PARTIAL backup, no cursor
+        resource = await session.get(models.Resource, first.resource_id)
+        resource.extra_data = {k: v for k, v in resource.extra_data.items() if k != "chat_delta_cursor"}
+        await session.execute(text("UPDATE snapshots SET created_at = created_at - interval '8 hours'"))
+    answer, hour_ago = source.message_delta, datetime.now(timezone.utc) - timedelta(hours=1)
+
+    async def refused(link, *, since=None):
+        if link is None and since < hour_ago:
+            raise ChatGraphError("Graph capture metadata failed with HTTP 400", status_code=400)
+        return await answer(link, since=since)
+    source.message_delta = refused
+    for number in (1, 2):
+        feed.change(f"chat-{number}")
+        source.message_calls.clear()
+        scope = await store.new_scope()
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        await set_status(store, scope.snapshot_id, models.SnapshotStatus.PARTIAL)
+        assert set(source.message_calls) == {"stuck", f"chat-{number}"}
+        assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(scope.snapshot_id)
+    assert [r if isinstance(r, str) else r[0] for r in feed.rounds[-2:]] == ["since", "pos-1"]

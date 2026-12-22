@@ -762,19 +762,24 @@ async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id
             changed, feed["mode"] = None, "resume_failed:" + type(exc).__name__
     if link is None:
         overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
-        try:
-            fresh, link = await source.message_delta(
-                None, since=anchor - overlap if anchor is not None else since - timedelta(minutes=5))
-            started = "started" if anchor is None else "restarted"
+        # From the newest backup; if Microsoft refuses that, from now: this run then checks every chat itself, and
+        # the next one has a position.
+        starts = [(anchor - overlap, prior)] if anchor is not None else []
+        for start, base in [*starts, (since - timedelta(minutes=5), None)]:
+            try:
+                fresh, link = await source.message_delta(None, since=start)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s status=%s snapshot=%s",
+                                                    resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
+                feed["mode"] = "start_failed:" + type(exc).__name__
+                continue
+            started = "restarted" if base else "started"
             feed["mode"] = started if feed["mode"] == "off" else feed["mode"] + "+" + started
-            if anchor is not None:
+            if base:
                 changed, since_snapshot = fresh, str(prior)
                 logging.getLogger(__name__).info("chat_delta_restarted resource=%s snapshot=%s base=%s stale=%s changed=%s",
                                                  resource_id, snapshot_id, prior, bool(stale), len(fresh))
-        except Exception as exc:
-            logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s status=%s snapshot=%s",
-                                                resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
-            feed["mode"] = "start_failed:" + type(exc).__name__
+            break
     old_pending = pending
     pending = {"snapshot_id": str(snapshot_id), "link": link, "since_snapshot": since_snapshot,
                "changed": sorted(changed) if changed is not None else None,
