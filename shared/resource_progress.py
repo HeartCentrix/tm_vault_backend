@@ -172,6 +172,14 @@ def response(status, path=''):
 
 
 @_safe
+def counted(reply):
+    """``response`` for an httpx reply, once: a client's response hook and our admission may both see it."""
+    if not reply.extensions.get('resource_counted'):
+        reply.extensions['resource_counted'] = True
+        response(reply.status_code, reply.request.url.path)
+
+
+@_safe
 def page(data):
     """One list page read (``value`` rows) — a contacts delta walk shows its count growing."""
     entry = _CURRENT.get()

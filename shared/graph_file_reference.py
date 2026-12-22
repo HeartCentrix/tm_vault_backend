@@ -13,6 +13,31 @@ def share_path(url: str) -> str:
     return f"/shares/u!{token}/driveItem"
 
 
+_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+
+
+def hash_readings(url):
+    """The links a file link with a raw "#" can mean, the likeliest first (at most three; any other link: itself).
+
+    Teams hands out file names with the "#" as typed ("plan a#b.docx"), where a URL would begin an anchor
+    ("plan.docx#page=2"), and nothing in the link tells the two apart: the whole text read as a name ("#" sent as
+    %23), the same without a last anchor, and the text before the first "#". A reading that ends like a file goes
+    first. The file is missing only when Microsoft says so for every reading."""
+    if not isinstance(url, str) or "#" not in url:
+        return [url]
+    parts = url.strip(" ").split("#")
+    if not re.match(r"[a-z]+://[^/?]+/", parts[0], re.I):
+        return parts[:1]   # right behind the host: always an anchor
+    readings = list(dict.fromkeys("%23".join(parts[:n]) for n in (len(parts), len(parts) - 1, 1)))
+    files = {}
+    for reading in readings:
+        path, _, query = reading.partition("?")
+        name = query if path.lower().endswith(".aspx") else path   # a viewer page names its file in the query
+        if _EXTENSION.search(name):
+            files[name] = reading   # the path already names the file: an anchor behind its query is dropped
+    return [*files.values(), *(r for r in reversed(readings) if r not in files.values())]
+
+
 def _guid(value: str) -> str | None:
     if not isinstance(value, str):
         return None

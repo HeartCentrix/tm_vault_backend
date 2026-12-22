@@ -2711,3 +2711,201 @@ async def test_a_400_the_routes_cannot_settle_stays_unresolved_and_names_its_las
     assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
     graph = [p for p in requested if not p.startswith("/v1.0/shares/")]
     assert len(graph) == requests_after_share
+
+
+# Dev tenant 2026-12-22 (B-2): the file "tmv-shape-hash a#b.docx" exists, Microsoft returned its contentUrl with the raw
+# '#', the link was cut there, Graph was asked for ".../tmv-shape-hash%20a", answered 404, and the file was recorded
+# "not found" with no bytes. A '#' can be part of a file or folder name or begin an anchor: both are asked.
+_TEAM = "https://tenant.sharepoint.com/sites/Team/TMV%20Docs/Plans/"
+_HASH_NAME = _TEAM + "plan%20a%23b.docx"
+
+
+def _hash_handler(shares, paths=()):
+    """Graph by asked link: ``shares`` {decoded link: status or driveItem}, ``paths`` {library path: the same};
+    anything else is 404. Folder listings are readable and empty unless ``paths`` says otherwise."""
+    import base64
+    asked, paths = [], dict(paths)
+
+    def answer(result):
+        if isinstance(result, dict):
+            return httpx.Response(200, json=result)
+        return httpx.Response(result, json={"error": {"code": {400: "invalidRequest", 403: "accessDenied", 423: "resourceLocked"}
+                                                          .get(result, "itemNotFound")}})
+
+    def handler(request):
+        path = request.url.path
+        if path.startswith("/v1.0/shares/u!"):
+            token = path.split("/")[3][2:]
+            link = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+            asked.append(link)
+            return answer(shares.get(link, 404))
+        if path == "/v1.0/sites/tenant.sharepoint.com":
+            return answer({"id": "root"})
+        if path == "/v1.0/sites/tenant.sharepoint.com:/sites/Team":
+            return answer({"id": "host,site,web"})
+        if path == "/v1.0/sites/host,site,web/drives":
+            return answer({"value": [{"id": "tmv", "webUrl": "https://tenant.sharepoint.com/sites/Team/TMV%20Docs"}]})
+        assert not request.url.fragment
+        route = path.removeprefix("/v1.0/drives/tmv/root:/")
+        return answer(paths.get(route, {"value": []} if route.endswith("/children") else 404))
+    return handler, asked
+
+
+def _item(name, **kind):
+    return {"id": "item", "name": name, "parentReference": {"driveId": "tmv"}, **(kind or {"file": {}})}
+
+
+@pytest.mark.parametrize("link", [
+    _TEAM + "plan%20a#b.docx",
+    _TEAM + "plan a#b.docx",
+    _TEAM + "plan%20a#b.docx#page=2",
+    "https://teams.microsoft.com/l/file/X?tenantId=t&objectUrl=https%3A%2F%2Ftenant.sharepoint.com%2Fsites%2FTeam%2F"
+    "TMV%2520Docs%2FPlans%2Fplan%2520a%23b.docx&fileType=docx",
+    "https://teams.microsoft.com/l/file/X?tenantId=t&objectUrl=" + _TEAM.replace("%", "%25") + "plan%2520a#b.docx&fileType=docx",
+])
+async def test_a_raw_hash_in_a_file_name_reaches_graph_encoded(source_factory, link):
+    make, *_ = source_factory
+    handler, asked = _hash_handler({_HASH_NAME: _item("plan a#b.docx"), _HASH_NAME.replace("%20a", " a"): _item("plan a#b.docx")})
+    async with make(handler) as source:
+        assert (await source.resolve_file(link))["name"] == "plan a#b.docx"
+    assert "%23b.docx" in asked[-1] and len(asked) <= 2
+
+
+async def test_a_raw_hash_in_a_folder_name_is_found_by_path_when_the_share_is_dead(source_factory):
+    make, *_ = source_factory
+    handler, _ = _hash_handler({_TEAM + "Q%231/plan.docx": 403}, {"Plans/Q#1/plan.docx": _item("plan.docx")})
+    async with make(handler) as source:
+        assert (await source.resolve_file(_TEAM + "Q#1/plan.docx"))["id"] == "item"
+
+
+async def test_a_raw_hash_in_a_viewer_selector_reaches_graph_encoded(source_factory):
+    make, *_ = source_factory
+    page = "https://tenant.sharepoint.com/sites/Team/_layouts/15/stream.aspx?id=/sites/Team/TMV%20Docs/Plans/call%20a"
+    handler, _ = _hash_handler({}, {"Plans/call a#b.mp4": _item("call a#b.mp4")})
+    async with make(handler) as source:
+        assert (await source.resolve_file(page + "#b.mp4"))["name"] == "call a#b.mp4"
+
+
+@pytest.mark.parametrize("anchor", ["#page=3", "#:~:text=x", "#section-2"])
+@pytest.mark.parametrize("link", [LIBRARY_LINK, "https://tenant.sharepoint.com/:w:/s/Team/EaBcDe"])
+async def test_a_document_anchor_still_asks_for_the_document_alone_and_once(source_factory, link, anchor):
+    make, *_ = source_factory
+    handler, asked = _hash_handler({link: _item("Plan v2.docx")})
+    async with make(handler) as source:
+        assert (await source.resolve_file(link + anchor))["id"] == "item"
+    assert asked == [link]
+
+
+@pytest.mark.parametrize("shares,paths,status,settled", [
+    ({}, {}, 404, True),                                                    # neither reading exists
+    ({}, {"Plans/Q#1:/children": 403}, 403, False),                          # the folder with '#' is not readable: unknown
+    ({_TEAM + "Q%231/plan.docx": 400}, {"Plans/Q#1:/children": 403}, 403, False),
+    ({_TEAM + "Q": _item("Q", folder={})}, {}, 404, True),                  # the cut link names a folder, never the file
+    ({_TEAM + "Q%231/plan.docx": 423}, {"Plans/Q#1/plan.docx": 423}, 423, False),
+])
+async def test_a_raw_hash_link_is_not_found_only_when_both_readings_say_so(source_factory, shares, paths, status, settled):
+    from shared.chat_capture import _source_unavailable
+    make, *_ = source_factory
+    handler, asked = _hash_handler(shares, paths)
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(_TEAM + "Q#1/plan.docx")
+    assert caught.value.status_code == status
+    assert _source_unavailable(caught.value, "CHAT_ATTACHMENT") is settled
+    assert asked == [_TEAM + "Q%231/plan.docx"] + ([_TEAM + "Q"] if status != 423 else [])
+
+
+async def test_a_400_on_either_reading_of_a_raw_hash_link_is_never_settled(source_factory):
+    from shared.chat_capture import _source_unavailable
+    make, *_ = source_factory
+    gone = "https://tenant.sharepoint.com/sites/Team/Gone"
+    handler, _ = _hash_handler({gone + "%20Library/a%23b.docx": 400})
+    async with make(handler) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(gone + "%20Library/a#b.docx")
+    assert caught.value.status_code == 400 and not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
+
+
+async def test_a_web_link_with_an_anchor_right_behind_its_host_stays_link_only(source_factory):
+    from shared.chat_capture_graph import EXTERNAL_LINK
+    make, *_ = source_factory
+    async with make(lambda req: pytest.fail("a link outside Microsoft storage was asked")) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file("https://www.example.com#section")
+    assert caught.value.code == EXTERNAL_LINK
+
+
+@pytest.mark.parametrize("url,readings", [
+    ("https://t.sharepoint.com/d/a#b.docx", ["https://t.sharepoint.com/d/a%23b.docx", "https://t.sharepoint.com/d/a"]),
+    ("https://t.sharepoint.com/d/a.docx#page=2", ["https://t.sharepoint.com/d/a.docx", "https://t.sharepoint.com/d/a.docx%23page=2"]),
+    ("https://t.sharepoint.com/d/a#b.docx#page=2", ["https://t.sharepoint.com/d/a%23b.docx", "https://t.sharepoint.com/d/a",
+                                                     "https://t.sharepoint.com/d/a%23b.docx%23page=2"]),
+    ("https://t.sharepoint.com/d/###.docx", ["https://t.sharepoint.com/d/%23%23%23.docx", "https://t.sharepoint.com/d/",
+                                              "https://t.sharepoint.com/d/%23%23"]),
+    ("https://t.sharepoint.com/d/a#b.docx?web=1", ["https://t.sharepoint.com/d/a%23b.docx?web=1", "https://t.sharepoint.com/d/a"]),
+    ("https://t.sharepoint.com/d/a.docx?web=1#page=2", ["https://t.sharepoint.com/d/a.docx?web=1",
+                                                         "https://t.sharepoint.com/d/a.docx?web=1%23page=2"]),
+    ("https://t.sharepoint.com/d/plan.docx#2.docx", ["https://t.sharepoint.com/d/plan.docx%232.docx", "https://t.sharepoint.com/d/plan.docx"]),
+    ("https://t.sharepoint.com/_layouts/15/stream.aspx?id=/d/a.mp4#t=9", ["https://t.sharepoint.com/_layouts/15/stream.aspx?id=/d/a.mp4",
+                                                                          "https://t.sharepoint.com/_layouts/15/stream.aspx?id=/d/a.mp4%23t=9"]),
+    ("https://t.sharepoint.com#x/y.docx", ["https://t.sharepoint.com"]),
+    ("https://t.sharepoint.com/d/a%23b.docx", ["https://t.sharepoint.com/d/a%23b.docx"]),
+    (None, [None]),
+])
+def test_hash_readings_put_the_likely_file_first_and_are_at_most_three(url, readings):
+    from shared.graph_file_reference import hash_readings
+    assert hash_readings(url) == readings
+
+
+@pytest.mark.parametrize("admission", ["false", "true"])
+async def test_every_chat_request_is_counted_once_for_its_resource(source_factory, monkeypatch, admission):
+    """Dev tenant 2026-12-22 (D-1): chat_turns[].requests was 0 on every turn (5,206 direct checks in one of them).
+    Only our admission client fed the counter, and with PROVIDER_SCOPED_ADMISSION_ENABLED off (the default) the
+    chat reader's requests go out without it."""
+    from shared import provider_runtime, resource_progress
+    from shared.graph_rate_limiter import graph_rate_limiter
+    monkeypatch.setenv("PROVIDER_SCOPED_ADMISSION_ENABLED", admission)
+
+    @asynccontextmanager
+    async def admit(context, **kwargs):
+        yield
+
+    async def account(context):
+        pass
+    monkeypatch.setattr(graph_rate_limiter, "admit", admit)
+    monkeypatch.setattr(provider_runtime, "account_provider_attempt", account)
+
+    def handler(request):
+        if request.url.path.endswith("/$value"):
+            return httpx.Response(200, content=b"hosted")
+        if request.url.path.endswith("/gone"):
+            return httpx.Response(404, json={"error": {"code": "NotFound"}})
+        return httpx.Response(200, json={"value": []})
+    make, requests, *_ = source_factory
+    handle = resource_progress.begin_turn(f"d1-{admission}", snapshot="s", type="USER_CHATS")
+    try:
+        async with make(handler) as source:
+            assert [page async for page in source.iter_message_pages("chat")] == [[]]
+            assert await source.latest_message_change("chat") is None
+            assert await source.get_message("chat", "gone") is None
+            async with source.open_hosted("chat", "message", "hosted") as (body, _, _):
+                assert b"".join([chunk async for chunk in body]) == b"hosted"
+        assert sum(r.url.host == "graph.microsoft.com" for r in requests) == 4
+        assert resource_progress.current().requests == 4   # sign-in requests are not Graph requests
+    finally:
+        resource_progress.end_turn(handle)
+
+
+async def test_a_broken_request_counter_never_fails_the_request(source_factory, monkeypatch):
+    from shared import resource_progress
+
+    class Broken:
+        def __getattr__(self, name):
+            raise RuntimeError("diagnostics")
+    token = resource_progress._CURRENT.set(Broken())
+    try:
+        make, *_ = source_factory
+        async with make(lambda request: httpx.Response(200, json={"value": []})) as source:
+            assert await source.latest_message_change("chat") is None
+    finally:
+        resource_progress._CURRENT.reset(token)

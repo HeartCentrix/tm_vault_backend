@@ -469,3 +469,19 @@ def test_sharepoint_assertion_uses_epoch_time_in_non_utc_workers(monkeypatch):
             assert claims["exp"] - claims["nbf"] == 600
     finally:
         time.tzset()
+
+
+async def test_a_hash_in_a_file_name_reaches_sharepoint_encoded(client_factory):
+    """Live 2026-12-22: a raw '#' made the request target invalid (every such library file failed on every run), and
+    GetFileByServerRelativeUrl answers 404 for '%23'. GetFileByServerRelativePath(decodedurl=) returned the file."""
+    urls = []
+
+    def route(request, _):
+        urls.append(str(request.url))
+        return httpx.Response(200, json={"Length": "3"}) if "$value" not in urls[-1] else httpx.Response(200, content=b"abc")
+    async with client_factory(route) as (client, _):
+        assert await client.get_sharepoint_file_metadata_via_rest(HOST, WEB, "/sites/a/it's a#b.docx") == {"Length": "3"}
+        assert await client.download_sharepoint_file_via_rest(HOST, WEB, "/sites/a/it's a#b.docx") == b"abc"
+        await client.get_sharepoint_file_metadata_via_rest(HOST, WEB, "/sites/a/plain.docx")
+    route = WEB + "/_api/web/GetFileByServerRelativePath(decodedurl='/sites/a/it%27%27s%20a%23b.docx')"
+    assert urls == [route, route + "/$value", WEB + "/_api/web/GetFileByServerRelativeUrl('/sites/a/plain.docx')"]

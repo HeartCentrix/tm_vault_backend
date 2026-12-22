@@ -272,7 +272,7 @@ class AdmittedHttpClient:
             raise
 
     async def _response(self, response, context, method):
-        resource_progress.response(response.status_code, response.request.url.path)
+        resource_progress.counted(response)
         key = (self.owner.client_id, method.upper(), str(response.request.url))
         if response.status_code not in (429, 500, 502, 503, 504):
             await _clear_failing(self.limiter, key)

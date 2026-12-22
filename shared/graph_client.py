@@ -7,7 +7,7 @@ import os
 import re
 import httpx
 from shared import chat_trace
-from shared.graph_file_reference import failed_library_link, file_reference_path, matches_file_reference
+from shared.graph_file_reference import failed_library_link, file_reference_path, hash_readings, matches_file_reference
 from shared.graph_ratelimit import parse_retry_after, resend_on_429, retry_wait
 from contextlib import contextmanager, asynccontextmanager, aclosing
 from contextvars import ContextVar
@@ -360,6 +360,15 @@ async def _read_event_files(graph, url):
                     or unquote(target.path) != unquote(origin.path) or target.fragment):
                 raise ProviderReadError("event_attachment_page_origin")
     raise ProviderReadError("missing_event_attachment_page")
+
+
+def _sharepoint_file_url(site_web_url: str, server_relative_url: str) -> str:
+    """REST address of a file. The ...Url route cannot name a file with "#" (raw it cuts the address, as %23 it
+    answers 404); ...Path(decodedurl=) can (live 2026-12-22)."""
+    path = server_relative_url.replace("'", "''")
+    web = f"{site_web_url.rstrip('/')}/_api/web"
+    return (f"{web}/GetFileByServerRelativePath(decodedurl='{quote(path)}')" if "#" in path
+            else f"{web}/GetFileByServerRelativeUrl('{path}')")
 
 
 def _check_binary_response(response):
@@ -4325,8 +4334,7 @@ class GraphClient:
 
     async def get_sharepoint_file_metadata_via_rest(self, hostname: str, site_web_url: str, server_relative_url: str) -> Dict[str, Any]:
         """Read file metadata; absence/denial cannot masquerade as a non-file row."""
-        safe_path = server_relative_url.replace("'", "''")
-        url = f"{site_web_url.rstrip('/')}/_api/web/GetFileByServerRelativeUrl('{safe_path}')"
+        url = _sharepoint_file_url(site_web_url, server_relative_url)
         return await self._sharepoint_rest_json(hostname, url, stage="file_metadata")
 
     async def download_sharepoint_file_via_rest(self, hostname: str, site_web_url: str, server_relative_url: str) -> bytes:
@@ -4352,8 +4360,7 @@ class GraphClient:
         expected_etag: Optional[str] = None,
     ):
         """Retry only before yielding bytes; the caller owns whole-file restarts."""
-        safe_path = server_relative_url.replace("'", "''")
-        url = f"{site_web_url.rstrip('/')}/_api/web/GetFileByServerRelativeUrl('{safe_path}')/$value"
+        url = _sharepoint_file_url(site_web_url, server_relative_url) + "/$value"
         self._assert_sharepoint_target(hostname, url)
         budget = _sharepoint_budget()
         throttle = self._sharepoint_throttle(hostname)
@@ -5497,7 +5504,14 @@ class GraphClient:
         return StrictChatGraphSource(self, principal_id=self.client_id)
 
     async def resolve_share_to_drive_item(self, source_url: str) -> Optional[Dict[str, Any]]:
-        """Resolve a web share or Graph file endpoint separately from downloading its bytes."""
+        """Resolve a web share or Graph file endpoint separately from downloading its bytes. A raw "#" in the
+        link can be part of the file name: every reading is asked before the link counts as unresolved."""
+        for link in hash_readings(source_url):
+            if (item := await self._resolve_share_link(link)) is not None:
+                return item
+        return None
+
+    async def _resolve_share_link(self, source_url: str) -> Optional[Dict[str, Any]]:
         from shared.provider_admission import ProviderDeferred
         from shared.provider_runtime import ProviderBudgetExhausted
 
@@ -5553,7 +5567,7 @@ class GraphClient:
                 out[u] = None
                 continue
             try:
-                path = file_reference_path(u)
+                path = file_reference_path(hash_readings(u)[0])
             except ValueError:
                 out[u] = None
                 continue
@@ -5592,6 +5606,8 @@ class GraphClient:
             if status == 200 and isinstance(body, dict) and body.get("id"):
                 if matches_file_reference(path, body):
                     out[u] = body
+            elif "#" in u:
+                continue   # one reading of the link missed: the single-URL path asks the others
             elif web := failed_library_link(path, status):
                 recoveries.append((u, web, path, resp))
             elif status in (400, 401, 403, 404, 410, 423):

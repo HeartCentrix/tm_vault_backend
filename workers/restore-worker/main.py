@@ -5588,11 +5588,13 @@ class RestoreWorker:
             print(f"[{self.worker_id}] FILE_VERSION {version_item.id} blob not retrievable")
             return
 
+        from urllib.parse import quote
+        upload_name = quote(versioned_name, safe="")   # '#' and '%' in a name are not URL syntax
         resource_type = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
         if resource_type == "ONEDRIVE":
-            url = f"{graph_client.GRAPH_URL}/users/{resource.external_id}/drive/root:/{versioned_name}:/content"
+            url = f"{graph_client.GRAPH_URL}/users/{resource.external_id}/drive/root:/{upload_name}:/content"
         elif resource_type == "SHAREPOINT_SITE":
-            url = f"{graph_client.GRAPH_URL}/sites/{resource.external_id}/drive/root:/{versioned_name}:/content"
+            url = f"{graph_client.GRAPH_URL}/sites/{resource.external_id}/drive/root:/{upload_name}:/content"
         else:
             print(f"[{self.worker_id}] FILE_VERSION restore: unsupported resource type {resource_type}")
             return

@@ -2838,7 +2838,7 @@ async def test_rejected_link_uses_only_same_parent_file_id_and_preserves_metadat
     asked = []
 
     async def malformed(link):
-        return await StrictChatGraphSource.resolve_file(None, link)
+        return await StrictChatGraphSource.resolve_file(StrictChatGraphSource.__new__(StrictChatGraphSource), link)
 
     async def by_id(drive_id, item_id):
         asked.append((drive_id, item_id))
