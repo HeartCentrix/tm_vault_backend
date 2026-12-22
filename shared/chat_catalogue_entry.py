@@ -695,6 +695,11 @@ def _delta_enabled() -> bool:
     return os.getenv("CHAT_DELTA_BULK_LINK", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def _promote_on_partial() -> bool:
+    """Off: the feed cursor moves only when a run is complete, as before."""
+    return os.getenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
 async def _merge_resource_metadata(session, resource_id, add: dict, drop=(), *, expected_pending=None):
     """Merge keys into a resource's metadata in the database (other writers keep theirs)."""
     await session.execute(text("""UPDATE resources SET metadata = ((COALESCE(metadata::jsonb, '{}'::jsonb)
@@ -705,47 +710,71 @@ async def _merge_resource_metadata(session, resource_id, add: dict, drop=(), *, 
          "expected": json.dumps(expected_pending) if expected_pending is not None else None})
 
 
-async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id, principal, since):
+async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id, principal, since, prior=None):
     """This snapshot's round of the principal's chat-message delta feed, recorded on the resource so a
     resumed turn reuses it: (ids of chats changed since the snapshot whose run started the saved
-    cursor, or None when unknown; that snapshot's id). The new cursor is promoted only when this
-    snapshot completes. None when the feed is not used."""
+    cursor, or None when unknown; that snapshot's id). The new cursor is promoted when this snapshot
+    settles with anything published, complete or not: the feed is per user and certifies no chat, and a
+    chat not COMPLETE in the cursor's snapshot is read again (retry_chats). A cursor older than ``prior``
+    (the newest settled backup: an upgrade from a build that promoted only complete runs, or the cursor's
+    backup is gone) is not replayed: a new feed starts at ``prior``'s run start and ``prior`` is the baseline.
+    None when the feed is not used."""
     feed = (chat_trace.TURN.get() or {}).setdefault("feed", {"mode": "off"})
     if not _delta_enabled() or not hasattr(source, "message_delta"):
         return None
     async with session_factory() as session:
         metadata = (await session.get(Resource, resource_id)).extra_data or {}
-        cursor = (metadata.get("chat_delta_cursor") or {}).get("snapshot_id")
+        pending, saved = metadata.get("chat_delta_pending") or {}, metadata.get("chat_delta_cursor") or {}
         try:
-            cursor = await session.scalar(select(Snapshot.created_at).where(Snapshot.id == UUID(cursor))) if cursor else None
+            cursor_at = await session.scalar(select(Snapshot.created_at).where(
+                Snapshot.id == UUID(saved["snapshot_id"]))) if saved.get("snapshot_id") else None
         except ValueError:
-            cursor = None
-        # How old the saved feed position is: its backup's start (TM: the last COMPLETE run, days back).
-        feed["cursor_at"] = cursor.isoformat() if cursor else None
-    pending, saved = metadata.get("chat_delta_pending") or {}, metadata.get("chat_delta_cursor") or {}
+            cursor_at = None
+        # How old the saved feed position is: its backup's start.
+        feed["cursor_at"] = cursor_at.isoformat() if cursor_at else None
+        anchor = stale = None
+        if prior is not None and _promote_on_partial():
+            # Every COMPLETE chat of the prior was read, derived (donor read after its job started) or checked
+            # unchanged after its job started.
+            times = (await session.execute(select(Snapshot.created_at, Snapshot.started_at, Job.created_at)
+                .outerjoin(Job, Job.id == Snapshot.job_id).where(Snapshot.id == prior))).one()
+            anchor = min(t for t in times if t is not None).replace(tzinfo=timezone.utc)
+            stale = saved.get("snapshot_id") != str(prior) and (cursor_at is None or cursor_at < times[0])
     if (pending.get("snapshot_id") == str(snapshot_id) and pending.get("principal") == principal
             and pending.get("scope") == source.permission_scope_hash):
         changed = pending.get("changed")
         feed["mode"] = "pending"
         return (None if changed is None else set(changed)), pending.get("since_snapshot")
-    changed = link = None
-    if saved.get("link") and saved.get("principal") == principal and saved.get("scope") == source.permission_scope_hash:
+    if saved.get("snapshot_id") == str(snapshot_id):
+        # Redelivered after this run's finish promoted its round: a new round from there would move the
+        # checkpoint past edits of chats this run already read. Its chats are all settled.
+        feed["mode"] = "settled"
+        return None
+    changed = link = since_snapshot = None
+    if (saved.get("link") and not stale and saved.get("principal") == principal
+            and saved.get("scope") == source.permission_scope_hash):
         try:
             changed, link = await source.message_delta(saved["link"])
-            feed["mode"] = "resumed"
+            since_snapshot, feed["mode"] = saved.get("snapshot_id"), "resumed"
         except Exception as exc:
             logging.getLogger(__name__).warning("chat_delta_resume_failed resource=%s error=%s status=%s snapshot=%s",
                                                 resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
             changed, feed["mode"] = None, "resume_failed:" + type(exc).__name__
     if link is None:
+        overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
         try:
-            _, link = await source.message_delta(None, since=since - timedelta(minutes=5))
-            feed["mode"] = "started" if feed["mode"] == "off" else feed["mode"] + "+started"
+            fresh, link = await source.message_delta(
+                None, since=anchor - overlap if anchor is not None else since - timedelta(minutes=5))
+            started = "started" if anchor is None else "restarted"
+            feed["mode"] = started if feed["mode"] == "off" else feed["mode"] + "+" + started
+            if anchor is not None:
+                changed, since_snapshot = fresh, str(prior)
+                logging.getLogger(__name__).info("chat_delta_restarted resource=%s snapshot=%s base=%s stale=%s changed=%s",
+                                                 resource_id, snapshot_id, prior, bool(stale), len(fresh))
         except Exception as exc:
             logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s status=%s snapshot=%s",
                                                 resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
             feed["mode"] = "start_failed:" + type(exc).__name__
-    since_snapshot = saved.get("snapshot_id") if changed is not None else None
     old_pending = pending
     pending = {"snapshot_id": str(snapshot_id), "link": link, "since_snapshot": since_snapshot,
                "changed": sorted(changed) if changed is not None else None,
@@ -864,9 +893,10 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             return await catalogue_snapshot_result(session, snapshot_id)
         principal = (resource.extra_data or {}).get("user_id") or resource.external_id
         # Files a build up to 731bba0e lost to a raw "#" in their link are asked for again (hash_link_debt)
-        # until a run this build began completes; a later complete run of an old build re-opens the check.
-        saved = resource.extra_data or {}
-        hash_links = (saved.get("chat_hash_links") or "") != (saved.get("chat_delta_cursor") or {}).get("snapshot_id")
+        # until a run this build began has moved the cursor, complete or not: a chat it left incomplete is read
+        # whole again anyway. A later backup of an old build is not the marked one and re-opens the check.
+        prior = await _prior_snapshot_id(session, snapshot)
+        hash_links = prior is not None and (resource.extra_data or {}).get("chat_hash_links") != str(prior)
         tenant_id, backend_id = resource.tenant_id, snapshot.backend_id
         if partition_id is None:
             # Capture omitted parent tokens ONCE before source work; later
@@ -1129,23 +1159,30 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                     return result
             changed_chats, feed_records, since_snapshot = set(), {}, None
             retry_chats = set()
+            if (snapshot.extra_data or {}).get("chat_reused_prior"):
+                # Delivered again after an earlier turn pointed the whole backup at its unchanged source.
+                completed, keys = completed + len(keys), []
             if partition_id is None and allowed is None:
                 link_source = None
+                delta = await _chat_delta_round(session_factory, source, resource_id=resource_id,
+                    snapshot_id=snapshot_id, principal=principal, since=started, prior=prior)
+                changed, since_snapshot = delta if delta is not None else (None, None)
+                # Each chat's baseline is its COMPLETE publication in the backup this run starts from; a chat
+                # without one there (incomplete, failed, never reached, new) owes a full read. The newest
+                # settled backup counts too (a turn resumed from an older round): an old, clean inventory must
+                # never hide a newer failed capture.
+                bases = {UUID(str(since_snapshot)) if since_snapshot else None, prior} - {None}
                 if not full_backup:
                     async with session_factory() as session:
-                        prior = await _prior_snapshot_id(session, snapshot)
-                        if prior is not None and await session.scalar(select(Snapshot.status).where(
-                                Snapshot.id == prior)) == SnapshotStatus.PARTIAL:
-                            # An old, clean inventory must never hide a newer failed capture.
-                            # This also covers failed chats without any inventory association.
-                            link_source = prior
-                            healthy = await session.scalars(select(SnapshotChatInventory.chat_id).where(
-                                SnapshotChatInventory.snapshot_id == prior,
-                                SnapshotChatInventory.coverage_status == "COMPLETE"))
-                            retry_chats = set(keys).difference(healthy)
-                delta = await _chat_delta_round(session_factory, source, resource_id=resource_id,
-                    snapshot_id=snapshot_id, principal=principal, since=started)
-                changed, since_snapshot = delta if delta is not None else (None, None)
+                        for base in bases:
+                            status = await session.scalar(select(Snapshot.status).where(Snapshot.id == base))
+                            if status is None or status == SnapshotStatus.COMPLETED:
+                                continue
+                            if base == prior and status == SnapshotStatus.PARTIAL:
+                                link_source = prior
+                            retry_chats |= set(keys).difference(await session.scalars(
+                                select(SnapshotChatInventory.chat_id).where(SnapshotChatInventory.snapshot_id == base,
+                                    SnapshotChatInventory.coverage_status == "COMPLETE")))
                 # A fresh round carries each changed chat's records; a resumed turn only their ids.
                 changed_chats = set(changed or ())
                 feed_records = changed if isinstance(changed, dict) else {}
@@ -1438,12 +1475,13 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         complete = not errors and not incomplete and completed == planned
         if partition_id is None and allowed is None and _delta_enabled():
             pending = ((await session.get(Resource, resource_id)).extra_data or {}).get("chat_delta_pending") or {}
+            # Discard only our own candidate. Any run that published chats moves the feed: the next run's
+            # baseline per chat is its COMPLETE publication here, and every other chat is read again
+            # (retry_chats). A run that published nothing keeps the last checkpoint.
             if pending.get("snapshot_id") == str(snapshot_id):
-                # A partial attempt cannot authorize a new delta checkpoint. Keep the
-                # verified cursor even on failure, and never clear another turn's pending round.
                 update = {}
-                turn["cursor_promoted"] = bool(complete and pending.get("link"))
-                if complete and pending.get("link"):
+                turn["cursor_promoted"] = bool((complete or known and _promote_on_partial()) and pending.get("link"))
+                if turn["cursor_promoted"]:
                     update["chat_delta_cursor"] = {
                         "link": pending["link"], "snapshot_id": str(snapshot_id),
                         "principal": pending["principal"], "scope": pending["scope"]}

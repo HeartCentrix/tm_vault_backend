@@ -153,7 +153,7 @@ async def test_kill_switch_and_compaction_copy_every_unchanged_chat_as_before(st
     assert sorted((k, v) for _, k, v in await own_rows(store, second.snapshot_id)) == await expected_rows(store, second.snapshot_id)
 
 
-async def test_per_chat_link_copies_from_an_overlay_source(store, source_adapter, caplog):
+async def test_per_chat_link_copies_from_an_overlay_source(store, source_adapter, caplog, monkeypatch):
     """Without the feed, each unchanged chat links its prior capture one by one; when that capture's
     backup is an overlay, its rows are read through snapshot_items_effective (not re-staged)."""
     from shared.chat_capture_graph import ChatGraphError
@@ -173,7 +173,7 @@ async def test_per_chat_link_copies_from_an_overlay_source(store, source_adapter
         assert (await session.get(models.Snapshot, second.snapshot_id)).overlay_base_id == first.snapshot_id
 
     changed_only(source)
-    feed.append(ChatGraphError("gone", status_code=410))
+    monkeypatch.setenv("CHAT_DELTA_BULK_LINK", "false")   # no feed at all (a failed resume restarts it at the prior)
     third = await store.new_scope()
     caplog.set_level("INFO")
     assert (await source_adapter.run(third))["outcome"] == "complete"
@@ -586,7 +586,7 @@ async def test_zero_link_overlay_is_a_no_op(store, source_adapter, diff_rule, mo
     changed_only(source_adapter.source)
     if case == "kill_switch":
         monkeypatch.setenv("CHAT_OVERLAY_ENABLED", "false")
-    feed.append(ChatGraphError("gone", status_code=410))
+    monkeypatch.setenv("CHAT_DELTA_BULK_LINK", "false")   # nothing links: no feed (a failed resume restarts it)
     second = await store.new_scope()
     assert (await source_adapter.run(second))["outcome"] == "complete"
     if case == "kill_switch":

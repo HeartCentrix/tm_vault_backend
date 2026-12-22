@@ -148,6 +148,40 @@ async def test_change_newer_than_the_feed_is_read_from_the_gap_not_the_whole_cha
     assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)
 
 
+async def test_an_edit_a_partial_backup_holds_is_not_taken_back_by_the_next(store, source_adapter, big_chat):
+    """A user whose runs stay PARTIAL: run 2 finds the edit the feed leaves out by its own check, run 3 gets a new message
+    of the same chat. Run 3 must start from run 2's capture, not from the last COMPLETE run's, which lacks the edit."""
+    from shared.chat_capture_graph import ChatGraphError
+    source, feed, latest = big_chat
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+
+    async def refused(url):
+        raise ChatGraphError("refused", status_code=403)
+    source.resolve_file = refused
+    source.chats.append({"id": "stuck", "topic": "stuck"})
+    source.messages["stuck"] = [{"id": "s1", "body": {"content": "s"}, "attachments": [
+        {"id": "ref", "contentType": "reference", "contentUrl": "https://example.sharepoint.com/sites/x/stuck"}]}]
+
+    async def run(records):
+        feed.queue.append(records)
+        scope = await store.new_scope()
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        async with store.factory.begin() as session:
+            await session.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
+                                  .values(status=models.SnapshotStatus.PARTIAL))
+        return dict(await inventory(store, scope.snapshot_id))
+    latest["at"] = datetime.now(timezone.utc).replace(microsecond=0)
+    source.messages["chat-alpha"][5] = msg(5, body="edited", modified=latest["at"])
+    second = await run([])
+    latest["at"] += timedelta(minutes=1)
+    added = msg(500, modified=latest["at"])
+    source.messages["chat-alpha"].insert(0, added)
+    third = await run([added])
+    assert second.items() <= third.items() and len(third) == len(second) + 1
+
+
 @pytest.mark.parametrize("case", ["probe_newer", "system_event", "removed", "resumed", "kill_switch", "reconcile"])
 async def test_any_doubt_reads_the_whole_chat(store, source_adapter, big_chat, caplog, monkeypatch, case):
     source, feed, latest = big_chat

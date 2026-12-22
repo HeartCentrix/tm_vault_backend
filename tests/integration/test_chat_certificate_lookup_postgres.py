@@ -95,7 +95,7 @@ async def _capture_errors(store, chat):
     return [error for event in history or [] for error in event.get("capture_errors") or ()]
 
 
-async def test_a_user_left_partial_by_the_skipped_lookup_completes_on_the_next_run(store, source_adapter, certificate, microsoft):
+async def test_a_user_left_partial_by_the_skipped_lookup_completes_on_the_next_run(store, source_adapter, certificate, microsoft, monkeypatch):
     from shared.chat_capture_graph import ChatFileLookupIncomplete
     source, storage = source_adapter.source, Files(store.backend)
     source.chats.append({"id": "links", "topic": "Old links"})
@@ -109,6 +109,7 @@ async def test_a_user_left_partial_by_the_skipped_lookup_completes_on_the_next_r
     async with reader("pool-app") as real:
         _over_http(source, real)
         source.recover_first_share = skipped
+        monkeypatch.setenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "false")   # nor did those builds move the cursor
         first, result = await cycle(await legacy_scope(store))
         for _ in range(2):
             assert result["outcome"] == "partial"
@@ -118,6 +119,7 @@ async def test_a_user_left_partial_by_the_skipped_lookup_completes_on_the_next_r
             (name, "sharing_certificate", None, "itemNotFound") for name in ("exists", "deleted", "left")}
         assert await delta_cursor(store, first.resource_id) is None and storage.uploads == []
 
+        monkeypatch.delenv("CHAT_DELTA_PROMOTE_ON_PARTIAL")
         source.recover_first_share = real.recover_first_share      # the upgrade; nothing else changes
         source.message_calls.clear()
         upgraded, result = await cycle()
