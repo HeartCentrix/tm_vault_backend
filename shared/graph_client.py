@@ -301,6 +301,8 @@ _MIME_BULK_ATTEMPTS = 2
 # base64 made one 25 MB attachment's $batch listing fail for minutes (first real tenant 2026-12-06).
 # contentId needs the type cast (plain contentId 400s on microsoft.graph.attachment, probed live).
 ATTACHMENT_METADATA_SELECT = "id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId"
+LINK_SELECT = "".join(f",microsoft.graph.referenceAttachment/{p}"
+                      for p in ("sourceUrl", "providerType", "permission", "isFolder"))   # beta only
 LINK_PROVIDERS = ("other", "oneDriveBusiness", "oneDriveConsumer", "dropbox")
 
 
@@ -314,11 +316,12 @@ def _http_status(exc: BaseException):
 
 
 
-async def _expanded_files(graph, url, parent_id, *, mail=False):
+async def _expanded_files(graph, url, parent_id, *, mail=False, select=None):
     """Read an independent parent route. An empty or truncated fallback cannot clear a refusal."""
     from shared.calendar_attachments import valid_attachment_list
 
-    expand = f"attachments($select={ATTACHMENT_METADATA_SELECT})" if mail else "attachments"
+    select = select or (ATTACHMENT_METADATA_SELECT if mail else None)
+    expand = f"attachments($select={select})" if select else "attachments"
     parent = await graph._get(url, params={"$select": "id,hasAttachments", "$expand": expand})
     files = parent.get("attachments") if isinstance(parent, dict) else None
     if (not files or not valid_attachment_list(files) or parent.get("id") != parent_id
@@ -8025,7 +8028,7 @@ class GraphClient:
         """
         result = await self._get(
             f"{self.GRAPH_URL}/groups/{group_id}/threads/{thread_id}/posts",
-            params={"$top": "999"},
+            params={"$top": "999", "$expand": f"attachments($select={ATTACHMENT_METADATA_SELECT})"},
         )
         all_value = result.get("value", [])
         while "@odata.nextLink" in result:
@@ -8033,6 +8036,22 @@ class GraphClient:
             all_value.extend(result.get("value", []))
         result["value"] = all_value
         return result
+
+    async def list_group_post_attachments(self, group_id: str, thread_id: str, post_id: str, *, content: bool,
+                                          links: bool = False) -> List[Dict[str, Any]]:
+        """Read through the post: its attachment list is closed to application permissions (403). ``content``: with
+        the files' bytes. ``links``: from beta, the only version that gives a link attachment's address."""
+        select = None if content else ATTACHMENT_METADATA_SELECT + (LINK_SELECT if links else "")
+        root = self.GRAPH_URL.replace("/v1.0", "/beta") if links else self.GRAPH_URL
+        return await _expanded_files(self, f"{root}/groups/{quote(group_id, safe='')}/threads/{quote(thread_id, safe='')}"
+                                           f"/posts/{quote(post_id, safe='')}", post_id, select=select)
+
+    async def get_group_post_attachment_content(self, group_id: str, thread_id: str, post_id: str,
+                                                attachment_id: str) -> bytes:
+        """A post attachment's bytes via /$value (an attached mail: the mail as a file)."""
+        return await self._get_bytes_retrying(
+            f"{self.GRAPH_URL}/groups/{quote(group_id, safe='')}/threads/{quote(thread_id, safe='')}"
+            f"/posts/{quote(post_id, safe='')}/attachments/{quote(attachment_id, safe='')}/$value", "graph_group_post_attachment")
 
     # GROUP_MAILBOX conversation restore — same identity-bound problem as
     # calendar / chat: the sender of a group conversation post is a

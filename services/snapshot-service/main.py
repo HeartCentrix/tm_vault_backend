@@ -4849,6 +4849,8 @@ async def get_item_content(
     if data is None and item.blob_path and (azure_storage_manager.shards or _binary or not _row_raw
                                             or _archive_download):
         shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
+        if (item.item_type or "").startswith("GROUP_MAILBOX_"):
+            candidates = ("group-mailbox",)   # a unified group has no entry in the container map
         try:
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
             source = "blob"
@@ -5033,7 +5035,7 @@ async def get_item_attachments(
     _iid = _safe_uuid(item_id)
     if _sid is None or _iid is None:
         return []
-    _requested = _sid
+    _requested = _point = _sid
     _sid = await items_snapshot_id(db, str(_sid))
     parent = await db.get(SnapshotItem, _iid)
     if not parent:
@@ -5105,6 +5107,14 @@ async def get_item_attachments(
             ),
         ),
     ]
+    if parent.item_type == "GROUP_MAILBOX_POST":
+        # Read with the group, up to this point: a later run than the post's may have brought them.
+        point = await db.get(Snapshot, _point)
+        filters = [SnapshotItem.id.in_(select(SnapshotItem.id).join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id).where(
+            SnapshotItem.parent_external_id == parent_msg_id, SnapshotItem.item_type == "GROUP_MAILBOX_ATTACHMENT",
+            Snapshot.resource_id == point.resource_id, Snapshot.created_at <= point.created_at,
+            Snapshot.status.notin_((SnapshotStatus.FAILED, SnapshotStatus.PENDING_DELETION)),
+        ).distinct(SnapshotItem.external_id).order_by(SnapshotItem.external_id, Snapshot.created_at.desc()))]
     rows = (await db.execute(
         select(SnapshotItem).where(*filters).order_by(SnapshotItem.name)
     )).scalars().all()
