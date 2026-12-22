@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, List, Optional
 
 _HERE = os.path.dirname(__file__)
@@ -24,6 +25,14 @@ if os.path.isdir(_SHARED) and _SHARED not in sys.path:
 
 from shared.file_path_sanitize import sanitize_arcname, resolve_arcname_collision  # noqa: E402
 from shared.restore_passes import item_done  # noqa: E402
+
+
+def _container(item, default: str) -> str:
+    """The container the backup wrote the row's object to: group mail has its own, the rest is among the files."""
+    if not str(getattr(item, "item_type", "") or "").startswith("GROUP_MAILBOX_"):
+        return default
+    from shared.azure_storage import azure_storage_manager
+    return azure_storage_manager.get_container_name(str(item.tenant_id), "group-mailbox")
 
 
 @dataclass
@@ -113,6 +122,24 @@ class FileFolderExportTask:
                     )
                 continue
 
+            if getattr(item, "_post_attachments", None) is not None:   # a group post: a mail file
+                from group_post_export import post_file
+                folder = (getattr(item, "folder_path", None) or self.folder_name or "").strip("/")
+                unique = resolve_arcname_collision(
+                    sanitize_arcname(f"{folder}/{name}.eml" if folder else f"{name}.eml", max_len=self.path_max_len,
+                                     replace_chars=self.sanitize_chars), external_id=ext_id, used=used_arcnames)
+
+                def unreadable(names, ext_id=ext_id, name=name):
+                    result.exported_count -= 1
+                    result.failed_items.append({"id": ext_id, "name": name, "folder": self.folder_name, "status": "partial",
+                                                "reason": "attachments not readable: " + ", ".join(names)})
+                result.produced_members.append((unique, partial(post_file, item, unreadable)))
+                result.exported_count += 1
+                if self.manifest:
+                    self.manifest.record_success(item_id=ext_id, name=name, folder=self.folder_name, size_bytes=content_size)
+                continue
+            if getattr(item, "item_type", None) == "GROUP_MAILBOX_THREAD":
+                name += ".json"   # its posts are in a folder of the thread's name: a file of that name cannot be unpacked
             extra = getattr(item, "extra_data", None) or getattr(item, "metadata", None) or {}
             typed_list_row = (
                 getattr(item, "item_type", None) == "SHAREPOINT_LIST_ITEM"
@@ -209,7 +236,7 @@ class FileFolderExportTask:
             )
             unique = resolve_arcname_collision(safe, external_id=ext_id, used=used_arcnames)
 
-            result.produced_members.append((unique, self.source_container, blob_path))
+            result.produced_members.append((unique, _container(item, self.source_container), blob_path))
             result.exported_count += 1
             if self.manifest:
                 self.manifest.record_success(
@@ -304,6 +331,7 @@ class FileExportOrchestrator:
         if (
             self.export_format == "ORIGINAL"
             and len(self.items) == 1
+            and getattr(self.items[0], "_post_attachments", None) is None   # a post is built, not stored, as a file
             and getattr(self.items[0], "blob_path", None)
             and not self.preserve_tree
         ):
@@ -336,7 +364,7 @@ class FileExportOrchestrator:
 
         return {
             "output_mode": "raw_single",
-            "source_container": self.source_container,
+            "source_container": _container(item, self.source_container),
             "source_blob_path": item.blob_path,
             "original_name": name,
             "content_type": content_type,

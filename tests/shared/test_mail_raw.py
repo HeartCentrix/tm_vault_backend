@@ -150,6 +150,7 @@ NOT_EMAIL_BODY = {
     "_write_catalogue_zip_item": "Teams chat catalogue rows",
     "_restore_file_to_sharepoint": "SharePoint rows",
     "_restore_group_thread_to_conversation": "GROUP_MAILBOX_THREAD rows",
+    "with_attachments": "GROUP_MAILBOX_POST rows", "post_file": "GROUP_MAILBOX_POST rows",
     "_restore_event_to_calendar": "CALENDAR_EVENT rows",
     "_replay_event_attachments": "CALENDAR_EVENT rows",
     "_restore_contact_to_mailbox": "CONTACT rows",

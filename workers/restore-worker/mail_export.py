@@ -392,7 +392,8 @@ async def stream_zip_to_block_blob(
     * **SeaweedFS / S3** — the ZIP stream feeds ``upload_blob_stream`` (S3
       multipart, bounded parts); a failed upload raises.
 
-    `members` is a list of tuples in one of three shapes:
+    `members` is a list of tuples in one of these shapes:
+      (arcname, function)              — an async generator function, called when its turn comes
       (arcname, container, blob_path)  — pull bytes from member_source_shard
       (arcname, bytes_or_bytearray)    — inline bytes (EML / JSON members)
       (arcname, "inline", bytes)       — tagged inline form
@@ -411,8 +412,10 @@ async def stream_zip_to_block_blob(
     loop = asyncio.get_running_loop()
 
     def _lazy(container, path):
+        return _pull(member_source_shard.download_blob_stream(container, path, chunk_size=block_size))
+
+    def _pull(agen):
         # Runs in the zip thread; each chunk is fetched on the loop on demand.
-        agen = member_source_shard.download_blob_stream(container, path, chunk_size=block_size)
         while True:
             try:
                 yield asyncio.run_coroutine_threadsafe(agen.__anext__(), loop).result()
@@ -421,7 +424,9 @@ async def stream_zip_to_block_blob(
 
     zs = zipstream.ZipStream(compress_type=zipstream.ZIP_STORED)
     for m in members:
-        if len(m) == 2:
+        if len(m) == 2 and callable(m[1]):
+            arcname, data = m[0], _pull(m[1]())
+        elif len(m) == 2:
             arcname, data = m[0], [bytes(m[1])]
         elif len(m) == 3 and m[1] == "inline":
             arcname, data = m[0], [bytes(m[2])]
