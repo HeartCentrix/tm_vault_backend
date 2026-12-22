@@ -32,6 +32,8 @@ SELECT l.pilot,f.scope_key,f.phase,f.base_url,f.folder_id,f.evidence->>'request_
   f.declared_count,f.observed_count,f.evidence->'folder_shape'->>'folder_type' AS folder_type,
   length(coalesce(f.display_path,''))-length(replace(coalesce(f.display_path,''),'/','')) AS depth,
   substring(f.display_path from '[^/]+$') AS name,
+  (SELECT nullif(p.folder_id,'') FROM archive_folder_work p WHERE p.snapshot_id=f.snapshot_id AND p.capture_generation=f.capture_generation
+     AND p.scope_key=f.parent_scope_key) AS parent_id,
   (SELECT t.external_tenant_id::text FROM tenants t WHERE t.id='{tenant}'::uuid) AS tid,
   (SELECT array_agg(m.folder_id) FROM archive_folder_work m WHERE m.snapshot_id=f.snapshot_id
      AND m.capture_generation=f.capture_generation AND m.parent_scope_key=f.scope_key AND m.phase='membership') AS known
@@ -130,7 +132,7 @@ async def delta(it, base, phase):
     items = phase == "items"
     url = "%s/%s/%s" % (base, it["folder"], "items/delta?$select=id,changeKey,size,type&$top=200" if items else "childFolders/delta?includeHiddenFolders=true")
     known, seen, pages, entries, direct, elsewhere, res = set(it.get("known") or []), set(), 0, 0, 0, 0, {}
-    while url and pages < 30:      # Microsoft serves 10 folders a page here
+    while url and pages < 40:      # Microsoft serves 10 entries a page here, whatever $top says
         res, body = await get(it["tid"], url)
         if res["status"] != 200:
             break
@@ -153,12 +155,12 @@ async def main():
     plan = [(it, "used", it["base"]) for it in ITEMS] + [(it, "listing", it["listing"]) for it in ITEMS if it.get("listing") and it["listing"] != it["base"]]
     listed = []
     # The two reads that decide come first for every folder and route; the longer delta reads use what is left of the limit.
-    for step, it, name, base in [("read", *x) for x in plan] + [("delta", *x) for x in plan]:
+    for step, it, name, base in [("read", *x) for x in plan] + [("children", *x) for x in plan] + [("items", *x) for x in plan]:
         known, others = set(it.get("known") or []), set(EXTRA.get(it["user"]) or [])
         try:
-            if step == "delta":
-                for phase in it["phases"] if (it["key"], name) in listed else ():
-                    out(kind="request", item=it["key"], route=name, what="delta" if phase == "children" else "items_delta", **await delta(it, base, phase))
+            if step != "read":
+                if step in it["phases"] and (it["key"], name) in listed:
+                    out(kind="request", item=it["key"], route=name, what="delta" if step == "children" else "items_delta", **await delta(it, base, step))
             else:
                 res, body = await get(it["tid"], "%s/%s" % (base, it["folder"]))
                 folder = {}
@@ -167,6 +169,7 @@ async def main():
                     folder = {"id_matches": same, "id_differs_only_in_encoding": not same and plain(body.get("id")) == plain(it["folder"]),
                               "returned_id_is_another_folder_of_this_backup": not same and h(body.get("id"))[:16] in others,
                               "name_matches": h(body.get("displayName")) == it["name"] if it.get("name") else None,
+                              "same_parent": h(body.get("parentFolderId")) == it["parent"] if it.get("parent") else None,
                               "names_another_mailbox": other_mailbox(body, base),
                               "child_count_present": type(body.get("childFolderCount")) is int, "item_count_present": type(body.get("totalItemCount")) is int,
                               "child_folder_count": body.get("childFolderCount"), "total_item_count": body.get("totalItemCount")}
@@ -197,7 +200,7 @@ def build(allow, body, sent, extra):
 
 
 def script(picked, others=None):
-    keep = ("key", "user", "phases", "base", "listing", "folder", "tid", "known", "name")
+    keep = ("key", "user", "phases", "base", "listing", "folder", "tid", "known", "name", "parent")
     return build(ALLOW, BODY, [{k: v for k, v in p.items() if k in keep} for p in picked], others or {})
 
 
@@ -229,8 +232,12 @@ def items(mapping, tenant):
         if not (x.get("base_url") and x.get("folder_id") and x.get("tid")):
             continue
         key = (x["base_url"], x["folder_id"])
+        counts, known = {"declared": x.get("declared_count"), "listed": x.get("observed_count")}, [
+            hashlib.sha256(str(k).encode()).hexdigest() for k in x.get("known") or []]
         if key in seen:
             seen[key]["phases"].append(x["phase"])
+            seen[key]["backup"][x["phase"]] = counts
+            seen[key]["known"] += known      # only the children row names the children, and it can come second
             continue
         if len(picked) >= MAX_FOLDERS:
             skipped += 1
@@ -238,7 +245,7 @@ def items(mapping, tenant):
         item = {"key": "f-" + review.anon(x["scope_key"][:16])[:12], "user": x["pilot"], "phases": [x["phase"]],
                 "base": x["base_url"], "listing": x.get("request_base"), "folder": x["folder_id"], "tid": x["tid"],
                 "name": hashlib.sha256(x["name"].encode()).hexdigest() if x.get("name") else None,
-                "known": [hashlib.sha256(str(k).encode()).hexdigest() for k in x.get("known") or []],
+                "known": known, "parent": hashlib.sha256(x["parent_id"].encode()).hexdigest() if x.get("parent_id") else None, "backup": {x["phase"]: counts},
                 "gap": review._label(x.get("gap_kind")), "folder_class": review._label(x.get("folder_type")),
                 "depth": x.get("depth"), "declared": x.get("declared_count"), "listed": x.get("observed_count")}
         seen[key] = item
@@ -268,7 +275,7 @@ def collect(k, names, mapping, tenant):
     others = {x["pilot"]: [hashlib.sha256(str(i).encode()).hexdigest()[:16] for i in (x.get("ids") or [])[:20000]] for x in every["rows"]}
     result = {"folders": len(picked), "folders_skipped_over_cap": skipped, "requests_planned_max": planned, "requests_sent": 0,
               "all_folder_ids": every["status"], "folders_checked": [{k2: v for k2, v in p.items() if k2 in (
-                  "key", "user", "phases", "gap", "folder_class", "depth", "declared", "listed")}
+                  "key", "user", "phases", "gap", "folder_class", "depth", "declared", "listed", "backup")}
                   | {"routes": 2 if p["listing"] and p["listing"] != p["base"] else 1} for p in picked]}
     ran, raw = run(k, names, script(picked, others))
     result.update(ran)
@@ -281,7 +288,7 @@ def collect(k, names, mapping, tenant):
 
 
 SAFE = {"kind", "item", "route", "what", "status", "outcome", "code", "inner_codes", "request_id", "retry_after", "seconds", "over_64_kib",
-        "id_matches", "id_differs_only_in_encoding", "returned_id_is_another_folder_of_this_backup", "name_matches", "names_another_mailbox",
+        "id_matches", "id_differs_only_in_encoding", "returned_id_is_another_folder_of_this_backup", "name_matches", "same_parent", "names_another_mailbox",
         "child_count_present", "item_count_present", "child_folder_count", "total_item_count", "children_listed", "more_pages",
         "children_not_in_backup", "phase", "pages", "finished", "entries", "direct_children", "known_children_missing",
         "children_on_another_mailbox", "requests", "error"}
@@ -327,6 +334,15 @@ def count_check(folder):
     return "answer_too_large" if folder.get("over_64_kib") else "readable_now"   # the backup reads at most 64 KiB here
 
 
+def changed(p, used):
+    """What is different now from what the backup recorded: such a folder may answer in full and still not be the same case."""
+    folder, kids = used.get("folder") or {}, used.get("childFolders") or {}
+    items = ((p.get("backup") or {}).get("items") or {}).get("listed")
+    more = kids.get("children_not_in_backup") if "children" in p["phases"] else 0
+    return [name for name, yes in (("under_another_parent", folder.get("same_parent") is False), ("other_name", folder.get("name_matches") is False),
+                                   ("%s_more_children" % more, more), ("more_items", items is not None and (folder.get("total_item_count") or 0) > items)) if yes]
+
+
 def summarise(picked, reqs):
     """Per folder: what each route answered. 'listing route finds what the used route misses' is the wrong-mailbox case."""
     by = {}
@@ -353,7 +369,7 @@ def summarise(picked, reqs):
                    "folder_gone_at_every_route" if all((v.get("folder") or {}).get("status") == 404 for v in routes.values()) else
                    "inconclusive")
         trim = lambda side: {w: {k: v for k, v in r.items() if k not in ("kind", "item", "route", "what")} for w, r in side.items()}
-        out.append({"folder": p["key"], "user": p["user"], "gap": p.get("gap"), "verdict": verdict, "count_check": count_check(used.get("folder")),
+        out.append({"folder": p["key"], "user": p["user"], "gap": p.get("gap"), "verdict": verdict, "changed": changed(p, used), "count_check": count_check(used.get("folder")),
                     "used": trim(used), "listing": trim(listing)})
     return out
 
@@ -368,9 +384,10 @@ def lines(result):
         d = f["used"].get("delta") or f["used"].get("items_delta") or {}
         first = f["used"].get("folder") or {}
         groups[(f["user"], f.get("gap"), f["count_check"], first.get("status"), first.get("code"), f["verdict"].split(" ")[0],
-                "delta=%s" % ("not read" if not d else "complete" if d.get("finished") else "stopped at %s" % d.get("status")))] += 1
+                "delta=%s" % ("not read" if not d else "complete" if d.get("finished") else "stopped at %s" % d.get("status")),
+                "; since the backup: " + ", ".join(f["changed"]) if f.get("changed") else "")] += 1
     out = ["Archive folder check (--archive-probe): %d folders, %s GET requests%s" % (
         len(result.get("summary") or []), result.get("requests_sent"), ", " + result["stopped"] if result.get("stopped") else "")]
-    for (user, gap, check, status, code, verdict, delta), n in groups.most_common(20):
-        out.append("  User %s: %d x gap=%s, count check: %s (%s %s), %s, %s" % (user, n, gap, check, status, code, verdict, delta))
+    for (user, gap, check, status, code, verdict, delta, since), n in groups.most_common(20):
+        out.append("  User %s: %d x gap=%s, count check: %s (%s %s), %s, %s%s" % (user, n, gap, check, status, code, verdict, delta, since))
     return out

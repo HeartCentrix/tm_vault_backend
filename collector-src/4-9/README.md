@@ -1,4 +1,4 @@
-# TM Vault diagnostics 4-9 build 5 (backend 731bba0 and the diagnostics hotfix)
+# TM Vault diagnostics 4-9 build 5b (backend 731bba0 and the diagnostics hotfix)
 
 ### Run once
 
@@ -25,7 +25,7 @@ most 2 per second, Retry-After honoured, stops at the first 401, ends after 240 
 
 `--no-exec` still skips the reads of `/proc` in every worker pod; it does not switch the two named checks off.
 
-What is new in build 5:
+What is new in build 5 (5b adds, for each archive folder, what changed since the backup):
 - START-HERE opens with a checklist: per user, every reason that keeps chats PARTIAL, with counts, and how it is expected to end.
 - Failing chat links by the container they point into (SitePages, Lists, _layouts, contentstorage, default library, other
   library under an anonymous key, site root), next to the links of the same kind that worked. Locked files by OneDrive.

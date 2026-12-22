@@ -37,7 +37,7 @@ INTERVAL = 60
 LIVE_TAGS = focus.LIVE
 EDITION = "TM-1223-DIAGNOSTICS-E"
 VERSION = "4-9"
-BUILD = "4-9 build 5 (2026-12-23)"
+BUILD = "4-9 build 5b (2026-12-23)"
 
 
 RUN_STARTED = time.monotonic()

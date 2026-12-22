@@ -672,6 +672,37 @@ def check_archive_hypotheses():
     assert any("answers_another_id" in x for x in archive_probe.lines({"status": "ok", "summary": list(by.values())}))
 
 
+def check_archive_folder_changed_since_the_backup():
+    """Seen live on own test folders (2026-12-23): a deleted folder still answers by id under another parent, and a folder's items
+    row can come before its children row. The first page has to say what changed, or 'complete now' reads as nothing wrong."""
+    import hashlib
+    h = lambda v: hashlib.sha256(v.encode()).hexdigest()
+    base = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:A/folders"
+    def row(phase, folder, declared, listed, **more):
+        return {"pilot": "C", "scope_key": phase + folder, "phase": phase, "base_url": base, "folder_id": folder, "request_base": base, "tid": "t",
+                "gap_kind": "count_metadata_unavailable", "declared_count": declared, "observed_count": listed, "name": "Budget", "parent_id": "home", "known": None, **more}
+    old, review.q = review.q, lambda *a: {"status": "ok", "rows": [
+        row("items", "f-moved", 9, 8), row("children", "f-moved", 2, 1, known=["kid-1"]), row("children", "f-still", 2, 2, known=["kid-1", "kid-2"])]}
+    try:
+        picked = archive_probe.items({"C": "11111111-1111-1111-1111-111111111111"}, "t")[1]
+    finally:
+        review.q = old
+    assert [p["phases"] for p in picked] == [["items", "children"], ["children"]] and picked[0]["known"] == [h("kid-1")], picked
+    assert picked[0]["backup"] == {"items": {"declared": 9, "listed": 8}, "children": {"declared": 2, "listed": 1}}
+    graph = FAKE_ARCHIVE.replace('return R(200, {"id": folder, "displayName": "Budget", "childFolderCount": 2 if folder == "f-full" else 5, "totalItemCount": 0})',
+                                 'return R(200, {"id": folder, "displayName": "Jane" if folder == "f-moved" else "Budget", "parentFolderId": "bin" if folder == "f-moved" else "home", '
+                                 '"childFolderCount": 2, "totalItemCount": 11})')
+    assert graph != FAKE_ARCHIVE
+    rows = archive_probe.parse(in_fake_pod(archive_probe.script(picked), graph).stdout)
+    what = [r["what"] for r in rows if r["kind"] == "request"]
+    assert what.index("items_delta") > max(n for n, w in enumerate(what) if w == "delta"), what   # the longest reads last
+    moved, still = archive_probe.summarise(picked, [r for r in rows if r["kind"] == "request"])
+    assert moved["changed"] == ["under_another_parent", "other_name", "1_more_children", "more_items"] and still["changed"] == [], (moved, still)
+    text = "\n".join(archive_probe.lines({"status": "ok", "summary": [moved, still]}))
+    assert "since the backup: under_another_parent, other_name, 1_more_children, more_items" in text, text
+    assert not any(leak in json.dumps(rows) + text for leak in ("Jane", "Budget", "home", "MBX", "kid-1")), rows
+
+
 def check_archive_probe_reads_a_finished_run():
     """An archive run in progress lists hundreds of folders as not complete: they are not gaps and would fill the cap."""
     assert "s.status::text IN ('PARTIAL','COMPLETED')" in archive_probe.ITEMS_SQL and "f.state='unresolved'" in archive_probe.ITEMS_SQL
@@ -716,7 +747,7 @@ CHECKS = (check_new_build, check_old_build, check_lookup_answers, check_same_fil
           check_detectors, check_lookup_on_old_builds, check_throttle_trace, check_teams_size_limit, check_archive_probe,
           check_container_classes, check_link_places, check_locked_sites, check_refused_by_user, check_group_posts, check_checklist, check_settle_follows_the_probe,
           check_fixed_file_is_not_open, check_timeout_is_loud, check_statement_limit, check_link_probe, check_link_probe_stops,
-          check_archive_hypotheses, check_archive_probe_reads_a_finished_run, check_a_check_that_did_not_run_is_named, check_flags)
+          check_archive_hypotheses, check_archive_folder_changed_since_the_backup, check_archive_probe_reads_a_finished_run, check_a_check_that_did_not_run_is_named, check_flags)
 if __name__ == "__main__":
     import traceback
     failed = 0
