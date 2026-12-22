@@ -52,8 +52,9 @@ _CREATED: contextvars.ContextVar = contextvars.ContextVar("restore_created", def
 _FAILED: contextvars.ContextVar = contextvars.ContextVar("restore_failed", default=None)
 FAILED_ITEMS_CAP = 50
 
-# Extended property stamped on every contact / event a restore creates (value restore_key(item)).
-# A resumed run lists the target with it expanded and skips items already there. Never change it.
+# Extended property stamped on every contact / event / mail a restore creates (value restore_key(item)).
+# A resumed run lists the target with it expanded and skips items already there. On a mail it is the last
+# write (sender, dates and every attachment are there). Never change it.
 RESTORE_KEY_PROP = "String {796ecb0b-6b0f-4ab1-aba8-5cef673b224e} Name TMVaultRestoreKey"
 
 

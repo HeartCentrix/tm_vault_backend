@@ -437,7 +437,7 @@ async def _exports(vault, sid):
         async def patch_sender_extended_properties(self, user, mid, **kw):
             sent.append(json.dumps(kw))
 
-        async def patch_original_timestamps(self, user, mid, **kw):
+        async def patch_original_timestamps(self, user, mid, restore_key=None, **kw):   # the key names the row
             sent.append(json.dumps(kw))
 
     target = SimpleNamespace(external_id="user-1", tenant_id=vault.tenant, type=SimpleNamespace(value="MAILBOX"))

@@ -33,7 +33,7 @@ from shared.models import Resource, SnapshotItem
 from shared._graph_retry import _retry_after_seconds
 from shared.provider_read import ProviderReadBudget, ProviderReadError
 from shared.restore_passes import (ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed,
-                                   restore_day, retry_throttled, write_may_have_run)
+                                   restore_day, restore_key, resumed_since, retry_throttled, write_may_have_run)
 
 
 def _utc(iso: Optional[str]) -> datetime:
@@ -43,6 +43,50 @@ def _utc(iso: Optional[str]) -> datetime:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _original_sender(raw: Dict[str, Any]) -> Dict[str, Any]:
+    return (raw.get("from") or raw.get("sender") or {}).get("emailAddress") or {}
+
+
+def _shows_sender(message: Dict[str, Any], ea: Dict[str, Any]) -> bool:
+    """The message Graph answered has the original sender (or the backup has none)."""
+    got = (message.get("from") or {}).get("emailAddress") or {}
+    key = "address" if ea.get("address") else "name"
+    return not ea.get(key) or (got.get(key) or "").lower() == ea[key].lower()
+
+
+def _shows_dates(message: Dict[str, Any], raw: Dict[str, Any]) -> bool:
+    """Graph answers whole seconds."""
+    return all(message.get(k) and _utc(message[k]) == _utc(raw[k]).replace(microsecond=0)
+               for k in ("sentDateTime", "receivedDateTime") if raw.get(k))
+
+
+def _missing_attachments(wanted: List[SnapshotItem], present: List[Dict[str, Any]]) -> Tuple[List[SnapshotItem], int]:
+    """Which backed-up attachments the message does not have, and how many cannot be told. Matched by name
+    and Content-ID; Graph's ``size`` is the content plus up to about 1 KB of properties. Anything present
+    that does not fit (cut short, unknown, one of several with the same name) makes the rest unsure: then
+    nothing is added, so no attachment can end up there twice."""
+    cids = {(p.get("name"), p.get("contentId")) for p in present}
+    groups: Dict[Tuple[str, str], List[SnapshotItem]] = {}
+    for att in wanted:
+        ed = att.extra_data or {}
+        name, cid = att.name or "attachment", (ed.get("content_id") or ed.get("contentId") or "").strip("<>")
+        groups.setdefault((name, cid if (name, cid) in cids else ""), []).append(att)
+    missing, unsure, matched = [], 0, 0
+    for (name, cid), atts in groups.items():
+        here = sorted(p.get("size") or 0 for p in present if (p.get("name"), p.get("contentId") or "") == (name, cid))
+        sizes = sorted(a.content_size or 0 for a in atts)
+        file_like = all("fileattachment" in ((a.extra_data or {}).get("attachment_kind") or "").lower() for a in atts)
+        if not here:
+            missing += atts
+        elif len(here) == len(atts) and (not file_like or all(abs(h - s) <= 4096 for h, s in zip(here, sizes))):
+            matched += len(here)
+        else:
+            unsure += max(1, len(atts) - len(here))
+    if matched < len(present):   # something there is not explained
+        return [], unsure + len(missing)
+    return missing, unsure
 
 
 def _resendable(exc: BaseException, idempotent: bool) -> bool:
@@ -109,6 +153,9 @@ class MailRestoreEngine:
         self._ours: Set[str] = set()   # message ids this job created: never taken for an unconfirmed create
         self._folder_error: Dict[str, str] = {}   # message external_id -> why its folder could not be resolved
         self._unlisted: Dict[str, str] = {}   # folder id -> why its existing messages could not be listed
+        # Resumed job only: what its earlier run left in the folders.
+        self._finished: Dict[str, str] = {}   # restore key -> id of the message that carries it
+        self._unfinished: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}   # (folder id, imid) -> no key
         self._folder_throttle: Dict[BucketKey, Exception] = {}   # bucket whose lookup Microsoft throttled: retry in a later pass
         # Real Graph user id for Microsoft Graph URL construction. Tier 1
         # mailbox rows (MAILBOX/SHARED_MAILBOX/ROOM_MAILBOX) store the
@@ -225,7 +272,8 @@ class MailRestoreEngine:
         that actually resolved, pull its current internetMessageId → graphMessageId map.
 
         Returns `{folder_id: {imid: msg_id}}`. A normal separate-mode run returns an
-        empty dict (no dedup needed)."""
+        empty dict (no dedup needed). A resumed job's own messages are not in it: they are in
+        `_finished` / `_unfinished`."""
         if self.mode != MODE_OVERWRITE and not job_resumed():
             return {}
         out: Dict[str, Dict[str, str]] = {}
@@ -235,13 +283,32 @@ class MailRestoreEngine:
                 continue
             seen.add(fid)
             try:
-                out[fid] = await retry_throttled(lambda: self.graph.list_folder_internet_message_ids(
-                    self.graph_user_id, fid,
-                ))
+                out[fid] = await retry_throttled(
+                    lambda: self._resume_sieve(fid) if job_resumed()
+                    else self.graph.list_folder_internet_message_ids(self.graph_user_id, fid))
             except Exception as e:
                 print(f"[{self.worker_id}] [MAIL-RESTORE] sieve fetch failed for folder {fid}: {type(e).__name__}: {e}")
                 self._unlisted[fid] = f"folder_listing_failed: {type(e).__name__}: {e}"[:300]
         return out
+
+    async def _resume_sieve(self, folder_id: str) -> Dict[str, str]:
+        """The folder's messages, seen by a job that is resumed. With this job's key: finished. Without
+        any key and created since the job was: its earlier run died on it (or an older build, which wrote
+        no key, made it), so restore_one_message checks it. All others, as a run that is not resumed."""
+        since, ours = resumed_since(), restore_key("")
+        others: Dict[str, str] = {}
+        unfinished: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        async for row in self.graph.iter_restored_messages(self.graph_user_id, folder_id):
+            imid, key = row.get("internetMessageId"), row["restoreKey"]
+            if key and key.startswith(ours):
+                self._finished[key] = row["id"]
+            elif imid and not key and (
+                    since is None or _utc(row.get("createdDateTime")) >= since - timedelta(seconds=60)):
+                unfinished.setdefault((folder_id, imid), []).append(row)
+            elif imid:
+                others[imid] = row["id"]
+        self._unfinished.update(unfinished)
+        return others
 
     # Allowlisted fields for the JSON create payload. Graph rejects /
     # overwrites anything outside this set. `conversationId`, `id`,
@@ -332,6 +399,10 @@ class MailRestoreEngine:
         (400, 404, non-HTTP exceptions) are captured in the returned
         ItemOutcome and never propagate.
         """
+        finished = self._finished.get(restore_key(msg_item.id))
+        if finished:   # resumed job: its earlier run completed this mail
+            return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
+                               outcome="created", graph_message_id=finished)
         try:
             if raw_in_blob(msg_item):
                 await with_item_resource(msg_item)
@@ -356,8 +427,12 @@ class MailRestoreEngine:
             return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
                                outcome="failed", reason=self._unlisted[folder_id])
 
+        unfinished = self._unfinished.get((folder_id, imid))
+        if unfinished:   # pop: a second backed-up copy of the same mail gets its own message
+            return await self._complete(msg_item, unfinished.pop(0), raw, attachments)
+
         if self.mode == MODE_SEPARATE and imid and imid in sieve.get(folder_id, {}):
-            # Resumed job: this job's first run already created it in the folder.
+            # Resumed job: the mail is there since before this job, or from another one.
             return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
                                outcome="created", graph_message_id=sieve[folder_id][imid])
 
@@ -414,44 +489,63 @@ class MailRestoreEngine:
                 reason="create_returned_no_id",
             )
 
-        lost = await self.restore_sender_and_dates(self.graph, self.graph_user_id, new_id, raw, self.worker_id)
+        return await self._finish(msg_item, new_id, raw, attachments)
 
-        # Attachments — reuse existing _replay_attachments which handles
-        # fileAttachment / itemAttachment / referenceAttachment and sets
-        # Content-ID for inline images.
-        att_failed = 0
+    async def _complete(self, msg_item: SnapshotItem, message: Dict[str, Any], raw: Dict[str, Any],
+                        attachments: List[SnapshotItem]) -> ItemOutcome:
+        """Resumed job: ``message`` was created for this mail, but nothing says it was finished. Add
+        what it lacks; a message that turns out whole (made by an older build) is left as it is."""
+        missing, unsure = attachments, 0
         if attachments:
-            att_failed = await self._replay_attachments(new_id, attachments)
+            try:
+                missing, unsure = _missing_attachments(attachments, await self._throttled(
+                    lambda: self.graph.list_message_attachments(self.graph_user_id, message["id"]), resend_5xx=True))
+            except Exception as e:
+                print(f"[{self.worker_id}] [MAIL-RESTORE] attachments of a half-restored message could not be "
+                      f"listed: {type(e).__name__}: {e}")
+                missing, unsure = [], len(attachments)
+        if not (missing or unsure) and _shows_sender(message, _original_sender(raw)) and _shows_dates(message, raw):
+            return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
+                               outcome="created", graph_message_id=message["id"])
+        return await self._finish(msg_item, message["id"], raw, missing, unsure)
 
-        moved_id = new_id
-
+    async def _finish(self, msg_item: SnapshotItem, message_id: str, raw: Dict[str, Any],
+                      attachments: List[SnapshotItem], att_failed: int = 0) -> ItemOutcome:
+        """Everything after the create. The restore key goes last, and only when nothing is missing:
+        a resumed job takes a message that has it as done."""
+        # _replay_attachments handles fileAttachment / itemAttachment /
+        # referenceAttachment and sets Content-ID for inline images.
+        att_failed += await self._replay_attachments(message_id, attachments)
+        lost = [f"attachments_failed={att_failed}"] if att_failed else []
+        lost += await self.restore_sender_and_dates(self.graph, self.graph_user_id, message_id, raw, self.worker_id,
+                                                    key=None if lost else restore_key(msg_item.id))
         # Message stays (it exists in the mailbox) but missing attachments,
         # sender or dates make it "partial": run() counts it as created AND
         # failed so the job ends PARTIAL instead of COMPLETED.
-        if att_failed:
-            lost.insert(0, f"attachments_failed={att_failed}")
         return ItemOutcome(
             item_id=str(msg_item.id),
             external_id=msg_item.external_id,
             outcome="partial" if lost else "created",
-            graph_message_id=moved_id,
+            graph_message_id=message_id,
             reason="; ".join(lost) or None,
             attachments_failed=att_failed,
         )
 
     @staticmethod
     async def restore_sender_and_dates(graph, user_id: str, message_id: str, raw: Dict[str, Any],
-                                       worker_id: str = "") -> List[str]:
+                                       worker_id: str = "", key: Optional[str] = None) -> List[str]:
         """Put the original sender and sent/received dates on a message just created: Graph stamps
-        the mailbox owner and server-now on create and ignores the payload's own fields. Returns
-        what could not be restored; the caller must report such a message, never count it clean."""
-        ea = (raw.get("from") or raw.get("sender") or {}).get("emailAddress") or {}
+        the mailbox owner and server-now on create and ignores the payload's own fields. ``key`` (the
+        mail is complete) goes with the dates, unless the sender failed. Returns what could not be
+        restored; the caller must report such a message, never count it clean."""
+        ea = _original_sender(raw)
         lost = []
         for what, patch in (
             ("sender", lambda: graph.patch_sender_extended_properties(
                 user_id, message_id, sender_name=ea.get("name"), sender_address=ea.get("address"))),
             ("dates", lambda: graph.patch_original_timestamps(
-                user_id, message_id, sent_iso=raw.get("sentDateTime"), received_iso=raw.get("receivedDateTime"))),
+                user_id, message_id, sent_iso=raw.get("sentDateTime"), received_iso=raw.get("receivedDateTime"),
+                **({"restore_key": key} if key and not lost else {}))),
         ):
             try:
                 await MailRestoreEngine._throttled(patch, resend_5xx=True)
@@ -766,12 +860,14 @@ class MailRestoreEngine:
             except Exception as e:
                 if not _resendable(e, idempotent=resend_5xx):
                     raise
+                status = getattr(getattr(e, "response", None), "status_code", None)
                 try:
                     delay = budget.retry_delay(ProviderReadError(
-                        "mail_restore", status=getattr(getattr(e, "response", None), "status_code", None),
-                        retry_after=_retry_after_seconds(e)))
+                        "mail_restore", status=status, retry_after=_retry_after_seconds(e)))
                 except ProviderReadError:
                     raise e from None
+                if status == 412:   # it overlapped one short write of Exchange, not load
+                    delay = 0.5 * (budget.attempts + 1)
                 budget.attempts += 1
                 await asyncio.sleep(delay)
 

@@ -37,7 +37,8 @@ def _resource(rtype, external_id="uid-1", extra=None):
 
 
 @pytest.mark.parametrize("rtype", ["MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"])
-async def test_cross_resource_restores_mail_into_every_mailbox_type(rtype):
+async def test_cross_resource_restores_mail_into_every_mailbox_type(rtype, monkeypatch):
+    monkeypatch.setattr(_rw.settings, "MAIL_RESTORE_V2_ENABLED", False)   # the per-message path
     target = _resource(rtype)
     worker = object.__new__(_rw.RestoreWorker)
     worker.worker_id = "w"

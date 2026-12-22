@@ -109,6 +109,7 @@ def waits(monkeypatch):
         monkeypatch.setattr(module, "load_mail_raw", raw)
         monkeypatch.setattr(module, "email_blob_reader", lambda *a, **k: None)
     monkeypatch.setattr(mail_restore.asyncio, "sleep", sleep)
+    monkeypatch.setattr(_rw.settings, "MAIL_RESTORE_V2_ENABLED", False)   # cross_resource: the per-message path
     restore_passes.bind_job("job", None)
     return waited
 
@@ -175,6 +176,13 @@ async def test_refused_patch_is_sent_again_until_the_mail_is_as_it_was(path, ans
     assert exchange.messages == {"new-1": RESTORED}          # one copy, original dates and sender
     assert exchange.patches.count(prop) == sends
     assert (result["restored_count"], result["failed_count"], _status(result)) == (1, 0, "COMPLETED")
+
+
+async def test_a_412_is_not_waited_out_like_a_server_error(waits):
+    """It overlapped one short write of Exchange. Common right after the attachments."""
+    exchange = Exchange({DATES: [412, 412]})
+    assert _status(await _job_result("engine", exchange)) == "COMPLETED"
+    assert waits == [0.5, 1.0]
 
 
 @pytest.mark.parametrize("path", ["engine", "cross_resource"])

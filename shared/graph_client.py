@@ -7074,6 +7074,21 @@ class GraphClient:
             url = resp.get("@odata.nextLink")
         return out
 
+    async def iter_restored_messages(self, user_id: str, folder_id: str) -> AsyncIterator[Dict[str, Any]]:
+        """Every message of the folder with what a resumed restore compares, and ``restoreKey``: the key a
+        restore writes as the last thing on a mail (None: not there). Same pages as
+        list_folder_internet_message_ids; a page that cannot be read raises."""
+        from shared.restore_passes import RESTORE_KEY_PROP
+        async for page in self._iter_pages(
+            f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{folder_id}/messages",
+            params={"$select": "id,internetMessageId,createdDateTime,sentDateTime,receivedDateTime,from",
+                    "$top": "1000",
+                    "$expand": f"singleValueExtendedProperties($filter=id eq '{RESTORE_KEY_PROP}')"},
+        ):
+            for row in page.get("value") or []:
+                props = row.pop("singleValueExtendedProperties", None) or [{}]
+                yield {**row, "restoreKey": props[0].get("value")}
+
     async def find_messages_by_internet_message_id(
         self, user_id: str, folder_id: str, internet_message_id: str,
     ) -> List[Dict[str, Any]]:
@@ -7561,9 +7576,11 @@ class GraphClient:
         message_id: str,
         sent_iso: Optional[str] = None,
         received_iso: Optional[str] = None,
+        restore_key: Optional[str] = None,
     ) -> None:
         """Restore the message's original send / receive timestamps via
-        MAPI extended properties.
+        MAPI extended properties. ``restore_key`` marks the mail as
+        completely restored in the same request.
 
         Graph ignores ``sentDateTime`` / ``receivedDateTime`` on JSON
         create and stamps server-now instead, so the restored mail would
@@ -7591,8 +7608,6 @@ class GraphClient:
 
         sent = _norm(sent_iso)
         recv = _norm(received_iso)
-        if not (sent or recv):
-            return
         props: List[Dict[str, str]] = []
         if sent:
             props.append({"id": "SystemTime 0x0039", "value": sent})
@@ -7600,6 +7615,11 @@ class GraphClient:
         if recv:
             props.append({"id": "SystemTime 0x0E06", "value": recv})
             props.append({"id": "SystemTime 0x3008", "value": recv})
+        if restore_key:
+            from shared.restore_passes import RESTORE_KEY_PROP
+            props.append({"id": RESTORE_KEY_PROP, "value": restore_key})
+        if not props:
+            return
         url = f"{self.GRAPH_URL}/users/{user_id}/messages/{message_id}"
         await self._patch(url, {"singleValueExtendedProperties": props})
 
