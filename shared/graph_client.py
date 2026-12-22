@@ -301,14 +301,7 @@ _MIME_BULK_ATTEMPTS = 2
 # base64 made one 25 MB attachment's $batch listing fail for minutes (first real tenant 2026-12-06).
 # contentId needs the type cast (plain contentId 400s on microsoft.graph.attachment, probed live).
 ATTACHMENT_METADATA_SELECT = "id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId"
-LINK_PROPS = ("sourceUrl", "providerType", "permission", "isFolder")   # of a referenceAttachment, beta only
 LINK_PROVIDERS = ("other", "oneDriveBusiness", "oneDriveConsumer", "dropbox")
-
-
-def lacks_link(attachment: Dict[str, Any]) -> bool:
-    """A listed link attachment without its link (see GraphClient.add_attachment_links)."""
-    return ((attachment.get("@odata.type") or "").endswith("referenceAttachment")
-            and not attachment.get("sourceUrl") and "link" not in attachment)
 
 
 
@@ -1679,14 +1672,14 @@ class GraphClient:
                         else:
                             pages_on_failover = 0
 
-    async def batch(self, requests):
+    async def batch(self, requests, *, beta=False):
         """Convenience: run a Graph $batch through the hardened policy.
 
         See shared.graph_batch.BatchClient for semantics. Paginated
         endpoints (delta, skiptoken, top) are rejected at submission.
         """
         from shared.graph_batch import BatchClient
-        return await BatchClient(self).batch(requests)
+        return await BatchClient(self, beta=beta).batch(requests)
 
     async def _post(self, url: str, payload: Dict[str, Any], headers: Optional[Dict] = None) -> Dict[str, Any]:
         """Make authenticated POST request"""
@@ -4979,37 +4972,6 @@ class GraphClient:
     #                                           no content, just metadata
     # afi.ai captures fileAttachments inline as separate blobs; we mirror that.
 
-    async def list_message_attachments(self, user_id: str, message_id: str) -> List[Dict[str, Any]]:
-        """A mailbox message's attachments (metadata), link attachments with their link."""
-        items = await self._list_message_attachments(user_id, message_id)
-        await self.add_attachment_links(user_id, message_id, items)
-        return items
-
-    async def add_attachment_links(self, user_id: str, message_id: str, attachments: List[Dict[str, Any]]) -> None:
-        """v1.0 lists a link attachment (a OneDrive / SharePoint file) without its link; only beta's
-        referenceAttachment has ``sourceUrl``. Put it into the entry's ``link``: one more request, only for
-        a message that has such an attachment. Beta is not promised to stay, so any failure but a throttle
-        leaves the entry as v1.0 gave it."""
-        links = {a["id"]: a for a in attachments if lacks_link(a)}
-        if not links:
-            return
-        try:
-            async with _mailbox_slot(self.client_id, user_id):
-                result = await self._get(
-                    f"{self.GRAPH_URL.replace('/v1.0', '/beta')}/users/{quote(user_id, safe='')}"
-                    f"/messages/{quote(message_id, safe='')}/attachments",
-                    params={"$top": "100", "$select": ",".join(
-                        ["id", *(f"microsoft.graph.referenceAttachment/{p}" for p in LINK_PROPS)])})
-            for a in result.get("value") or []:
-                if a.get("id") in links and a.get("sourceUrl"):
-                    links[a["id"]]["link"] = {p: a[p] for p in LINK_PROPS if a.get(p) is not None}
-        except Exception as e:
-            from shared.provider_runtime import ProviderBudgetExhausted
-            from shared.restore_passes import is_throttle_failure
-            if is_throttle_failure(e) or isinstance(e, ProviderBudgetExhausted):
-                raise
-            print(f"[GraphClient] link of {len(links)} link attachment(s) not read: {type(e).__name__}")
-
     async def post_link_attachment(self, user_id: str, message_id: str, name: str, source_url: str,
                                    link: Optional[Dict[str, Any]] = None) -> None:
         """Attach a link to a file. v1.0 refuses every referenceAttachment (400 ErrorInvalidProperty, draft or
@@ -5026,7 +4988,7 @@ class GraphClient:
                 "isFolder": bool(link.get("isFolder")),
             })
 
-    async def _list_message_attachments(self, user_id: str, message_id: str) -> List[Dict[str, Any]]:
+    async def list_message_attachments(self, user_id: str, message_id: str) -> List[Dict[str, Any]]:
         """A failed continuation or permission error never means the parent was deleted."""
         parent = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/messages/{quote(message_id, safe='')}"
         url = parent + "/attachments"

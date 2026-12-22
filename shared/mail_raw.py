@@ -30,18 +30,12 @@ def attachment_id_expansion():
     return {"$expand": "attachments($select=id)"}
 
 
-def link_fields(att):
-    """extra_data of a link attachment's row, from the ``link`` GraphClient.add_attachment_links found."""
-    link = dict(att.get("link") or {})
-    return {"source_url": link.pop("sourceUrl"), "link": link} if link.get("sourceUrl") else {}
-
-
 def mail_attachment_fields(att, reused=None):
     """An embedded Outlook item is captured through $value as a MIME file."""
     name = att.get("name") or att["id"]
     kind = att.get("@odata.type") or ""
     if not kind.endswith("itemAttachment"):
-        return kind, name, att.get("contentType"), link_fields(att), reused
+        return kind, name, att.get("contentType"), {}, reused
     if not name.lower().endswith(".eml"):
         name += ".eml"
     # Old snapshots may have stored only an empty JSON object for this ID.

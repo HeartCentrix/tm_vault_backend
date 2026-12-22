@@ -6880,6 +6880,7 @@ class BackupWorker:
             finished = await finish_resume(async_session_factory, workflow_id, owner_id, failed=failed)
         if finished:
             await self._settle_copy_parent(workflow_id)
+            await self._store_attachment_links(snapshot.id)
         return finished
 
     async def _settle_copy_parent(self, workflow_id):
@@ -8371,7 +8372,26 @@ class BackupWorker:
                 },
             )
 
+        await self._store_attachment_links(snapshot.id)
         print(f"[{self.worker_id}] Completed backup for {resource_id}")
+
+    async def _store_attachment_links(self, snapshot_id) -> None:
+        """After a settled mailbox backup: the links Graph v1.0 leaves out of link attachments
+        (shared/attachment_links.py). Never changes the backup's result; what fails is asked for by the next run."""
+        try:
+            async with async_session_factory() as s:
+                resource, tenant = (await s.execute(
+                    select(Resource, Tenant).join(Snapshot, Snapshot.resource_id == Resource.id)
+                    .join(Tenant, Tenant.id == Resource.tenant_id).where(Snapshot.id == snapshot_id))).one()
+            kind = resource.type.value
+            if kind not in ("USER_MAIL", "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX"):
+                return
+            from shared.attachment_links import store_links
+            await store_links(async_session_factory, lambda: self.get_graph_client(tenant, handler_key=kind),
+                              (resource.extra_data or {}).get("user_id") if kind == "USER_MAIL" else resource.external_id,
+                              snapshot_id)
+        except Exception as exc:
+            print(f"[{self.worker_id}] [LINKS] snapshot {snapshot_id}: {type(exc).__name__}: {exc}")
 
     # ==================== Mass Backup (Parallel) ====================
 
@@ -15997,14 +16017,6 @@ class BackupWorker:
                     list_gone.add(mid)   # the paged reader below reads a 404 as no attachments
                 # Incomplete, malformed and failed lists use the full paged reader.
 
-        # These lists are v1.0: a link attachment comes without its link.
-        from shared.graph_client import lacks_link
-        for error in await gather_bounded(
-                [lambda mid=mid, atts=atts: graph_client.add_attachment_links(user_id, mid, atts)
-                 for mid, atts in att_lists_cache.items() if any(map(lacks_link, atts))], 4):
-            if error is not None:   # a throttle: the turn waits it out, as for the lists above
-                raise error
-
         # ── Multi-app concurrent MIME pre-fetch ──────────────────────
         # Identify which messages have body cid: refs not covered by
         # the attachment list, then bulk-fetch their RFC822 MIME via
@@ -21383,6 +21395,7 @@ class BackupWorker:
                     f"parent_job={parent_job_id}: {type(bex).__name__}: {bex}"
                 )
 
+        await self._store_attachment_links(snapshot_id)
         return new_status
 
     async def _process_onedrive_partition_message(
