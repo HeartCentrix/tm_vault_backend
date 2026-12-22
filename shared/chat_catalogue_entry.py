@@ -320,7 +320,37 @@ async def refresh_catalogue_progress(session, scope, sweep=False):
     await session.flush()
 
 
-def _record_source_exclusions(metadata, snapshot_id, unavailable, outcome):
+async def _exclusion_totals(session, snapshot, rows_in, now) -> list[dict]:
+    """Every settled reason of the whole backup with its files and chats, most files first. A closed site (``site``)
+    is asked once per run (closed_sites_answering): since when, and in how many runs, continues the prior backup's."""
+    from shared.chat_catalogue_identity import EXCLUSION_LABEL
+    rows = (await session.execute(text("""
+        SELECT r.key, sum(r.value::bigint), count(*) FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
+          CROSS JOIN LATERAL jsonb_each_text(CASE WHEN jsonb_typeof(CAST(ci.evidence AS jsonb) -> 'unavailable_reasons') = 'object'
+                                             THEN CAST(ci.evidence AS jsonb) -> 'unavailable_reasons' ELSE '{}'::jsonb END) r
+         WHERE sci.snapshot_id = :s GROUP BY r.key ORDER BY 2 DESC, 1"""), {"s": rows_in})).all()
+    totals = [{**{k: v for k, v in zip(EXCLUSION_LABEL, key.split("|")) if v}, "files": int(files), "chats": chats}
+              for key, files, chats in rows]
+    if any("site" in entry for entry in totals):
+        prior = await _prior_snapshot_id(session, snapshot)
+        extra = ((await session.get(Snapshot, prior)).extra_data or {}) if prior else {}
+        before = ((extra.get("chat_catalogue_scopes") or {}).get("resource") or {}).get("source_exclusion_totals") or ()
+        held = {entry["site"]: entry for entry in before if entry.get("site")}
+        for entry in totals:
+            if "site" in entry:
+                known = held.get(entry["site"], {})
+                entry.update(first_seen=known.get("first_seen") or now.isoformat(), last_asked=now.isoformat(),
+                             times_asked=(known.get("times_asked") or 0) + 1)
+    return totals
+
+
+def _record_source_exclusions(metadata, snapshot_id, unavailable, outcome, totals=()):
+    for entry in totals:
+        if "site" in entry:   # an administrator can open it: named, with what Microsoft answered
+            logging.getLogger(__name__).info(
+                "chat_source_held snapshot=%s reason=%s sub_reason=%s status=%s code=%s inner_code=%s site=%s files=%d chats=%d "
+                "first_seen=%s times_asked=%d side=customer_admin backup_fault=false", snapshot_id, *(entry.get(k) for k in (
+                    "reason", "sub_reason", "http_status", "code", "inner_code", "site", "files", "chats", "first_seen", "times_asked")))
     # This count covers the whole snapshot, including reused inventories.
     # Adding per-partition values would count the same attachment repeatedly.
     if unavailable:
@@ -837,7 +867,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         ProviderTurnDeferred, current_execution, other_provider_work_waiting, yield_provider_turn)
     from shared.chat_capture import (capture_changed_only, capture_chat_inventory, capture_from_export, derive_shared_chat,
                                      export_fallback_enabled, reconcile_unchanged_chat, reuse_unchanged_chat,
-                                     SHARED_CAPTURE_BUSY, _EXPORT_EPOCH)
+                                     SHARED_CAPTURE_BUSY, _EXPORT_EPOCH, AskAgain, closed_sites_answering)
     from shared.provider_admission import ProviderDeferred
     from shared.provider_runtime import defer_provider
     from shared.chat_capture_graph import pinned_chat_source, effective_capture_scope_hash
@@ -866,7 +896,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         # Files a build up to 731bba0e lost to a raw "#" in their link are asked for again (hash_link_debt)
         # until a run this build began completes; a later complete run of an old build re-opens the check.
         saved = resource.extra_data or {}
-        hash_links = (saved.get("chat_hash_links") or "") != (saved.get("chat_delta_cursor") or {}).get("snapshot_id")
+        hash_links = AskAgain((saved.get("chat_hash_links") or "") != (saved.get("chat_delta_cursor") or {}).get("snapshot_id"))
         tenant_id, backend_id = resource.tenant_id, snapshot.backend_id
         if partition_id is None:
             # Capture omitted parent tokens ONCE before source work; later
@@ -1043,7 +1073,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                         kept = dict(scope=scope, session_factory=session_factory, scope_filter_hash=filters[cid][1],
                                     folder_path=chat_folder(chats[cid], principal), frozen=True)
                         previous = (hash_links and await reconcile_unchanged_chat(source=source, storage=storage,
-                            hash_links=True, **kept)) or await reuse_unchanged_chat(graph_client=source, **kept)
+                            hash_links=hash_links, **kept)) or await reuse_unchanged_chat(graph_client=source, **kept)
                         via = via or (previous and "reused")
                     if previous is None and cid not in windows_read:
                         windows_read.add(cid)
@@ -1143,6 +1173,9 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                                 SnapshotChatInventory.snapshot_id == prior,
                                 SnapshotChatInventory.coverage_status == "COMPLETE"))
                             retry_chats = set(keys).difference(healthy)
+                    if prior is not None and hasattr(source, "site_opened"):
+                        hash_links = hash_links._replace(sites=await closed_sites_answering(
+                            session_factory, source, prior, job_id or snapshot_id, tenant_id))
                 delta = await _chat_delta_round(session_factory, source, resource_id=resource_id,
                     snapshot_id=snapshot_id, principal=principal, since=started)
                 changed, since_snapshot = delta if delta is not None else (None, None)
@@ -1189,7 +1222,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                     from shared.snapshot_reuse import items_snapshot_id
                     async with session_factory() as session:
                         rows_in = await items_snapshot_id(session, link_source)
-                    owed = await hash_link_debt(session_factory, snapshot_id=rows_in)
+                    owed = await hash_link_debt(session_factory, hash_links, snapshot_id=rows_in)
                     unchanged = [cid for cid in unchanged if cid not in owed]   # they take the per-chat path
                 if unchanged and link_source and not full_backup:
                     from shared.chat_capture import link_unchanged_chats
@@ -1423,13 +1456,13 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
     await cancel_check()
     finished = datetime.now(timezone.utc)
     still_owed = False
-    if hash_links and not errors and not incomplete:
+    if hash_links.links and not errors and not incomplete:
         # Files the heal could not ask for (an outage): the next runs try again, three in all.
         from shared.chat_capture import hash_link_debt
         from shared.snapshot_reuse import items_snapshot_id
         async with session_factory() as session:
             rows_in = await items_snapshot_id(session, snapshot_id)
-        still_owed = bool(await hash_link_debt(session_factory, snapshot_id=rows_in))
+        still_owed = bool(await hash_link_debt(session_factory, AskAgain(), snapshot_id=rows_in))
     async def finish(session):
         snapshot = await lock_chat_catalogue_snapshot(session, snapshot_id=snapshot_id,
             snapshot_lease_token=snapshot_lease_token, partition_id=partition_id,
@@ -1467,7 +1500,10 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         # extra_data.failure_reason (UI/API): which chats are incomplete and why, then resource-level problems.
         summary = [incomplete_summary(incomplete, planned)] if incomplete else []
         reason = "; ".join([*summary, *dict.fromkeys(errors)])[:300] or None
-        unavailable = await source_unavailable_items(session, snapshot_id)
+        # An unchanged backup may point at an earlier one and own no rows: its files without bytes are that one's.
+        from shared.snapshot_reuse import items_snapshot_id
+        rows_in = await items_snapshot_id(session, snapshot_id)
+        unavailable = await source_unavailable_items(session, rows_in)
         # Which chats hold the settled refusals and why (publish_inventory's per-inventory reasons); the
         # first 50 chats, the count above covers all. Inventories from before the reasons were kept have none.
         excluded = [] if not unavailable else [{"chat_id": cid, "reasons": reasons, "names": names or []}
@@ -1475,7 +1511,8 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                 SELECT sci.chat_id, CAST(ci.evidence AS jsonb) -> 'unavailable_reasons', CAST(ci.evidence AS jsonb) -> 'unavailable_names'
                   FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
                  WHERE sci.snapshot_id = :s AND CAST(ci.evidence AS jsonb) -> 'unavailable_reasons' IS NOT NULL
-                 ORDER BY sci.chat_id LIMIT 50"""), {"s": snapshot_id})).all()]
+                 ORDER BY sci.chat_id LIMIT 50"""), {"s": rows_in})).all()]
+        totals = await _exclusion_totals(session, snapshot, rows_in, finished) if unavailable else []
         fallback = sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
             cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all()))
@@ -1483,7 +1520,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         metadata_before = snapshot.extra_data or {}
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
-            "source_exclusion_chats": excluded,
+            "source_exclusion_chats": excluded, "source_exclusion_totals": totals,
             # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
             # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
             "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid]} for cid in sorted(incomplete)],
@@ -1506,7 +1543,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             "failure_reason": reason}
         metadata = dict(snapshot.extra_data or {})
         metadata["chat_catalogue_scopes"] = {**metadata.get("chat_catalogue_scopes", {}), key: record}
-        _record_source_exclusions(metadata, snapshot_id, unavailable, outcome)
+        _record_source_exclusions(metadata, snapshot_id, unavailable, outcome, totals)
         metadata["catalogue_uploaded_bytes"] = result["uploaded_bytes"]
         snapshot.extra_data = metadata
         await session.flush()

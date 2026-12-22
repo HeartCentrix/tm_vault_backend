@@ -751,7 +751,7 @@ async def test_locked_share_is_not_lost_or_reported_deleted(source_factory, site
         with pytest.raises(ChatGraphError) as raised:
             await source.resolve_file(DEAD_LINK)
     assert raised.value.status_code == 423
-    assert len(requested) == (4 if site_status == 200 else 2)
+    assert len(requested) == {200: 4, 423: 3, 404: 2}[site_status]   # 423: the directory is asked for the OneDrive's owner
 
 
 async def test_locked_share_respects_retry_after_before_an_alternate_request(source_factory):

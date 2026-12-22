@@ -29,6 +29,17 @@ A direct link (a library path) whose file is no longer there is looked up by the
 
 A file an earlier backup stored is read by its stored drive and item ID. When Graph answers 404 for them, the file may have moved to another library of the same site: the ID in the stored eTag is asked for in every library of that site, whatever the link looks like. Neither lookup needs a certificate. That the ID stays the same after such a move is not proven live: the certificate application may not move files.
 
+Some links have no file behind them that Microsoft would serve. Each is recorded with its own reason, on a proof and never on the shape of the address:
+
+| Microsoft's answer to the link | Proof | Recorded as |
+|---|---|---|
+| 400 `invalidRequest` | The site's page library holds the page, or the same link answers `/shares/{link}/list` with a list that has no drive, or `/shares/{link}/site` with that very address | `sharepoint_page`, `sharepoint_list`, `sharepoint_site` |
+| 403 for `/contentstorage/...` | The container answers 403 as a site. Only apps an administrator [granted access to it](https://learn.microsoft.com/en-us/powershell/module/microsoft.online.sharepoint.powershell/set-spoapplicationpermission) may open it | `loop_component` |
+| 423 | The whole site answers 423, and the directory says the OneDrive's owner is deleted, unknown, disabled or [without a licence](https://learn.microsoft.com/en-us/sharepoint/unlicensed-onedrive-accounts) | `onedrive_owner_left` at once |
+| 423 | The whole site answers 423, the owner is active or the directory did not answer | `onedrive_locked` / `site_locked` after 48 hours |
+
+Any other or missing answer leaves the file open. A closed OneDrive, site or container is asked once per run, for all users together; when it answers again, the messages with its files are read again.
+
 The worker uses Microsoft's [GetSharingLinkData guidance](https://learn.microsoft.com/en-us/sharepoint/dev/spfx/shorter-share-link-format) and checks the result against [Graph SharePoint IDs](https://learn.microsoft.com/en-us/graph/api/resources/sharepointids?view=graph-rest-1.0). The implementation leaves the opaque share token intact. It extracts no undocumented ID from the token. The standard Graph sharing calls could not identify the eight revoked references in this experiment. The additional metadata call uses SharePoint REST with the application's existing certificate.
 
 ## What the real APIs returned

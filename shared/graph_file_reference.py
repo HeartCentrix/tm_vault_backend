@@ -198,7 +198,7 @@ def library_target(parsed) -> tuple[list[str], str | None]:
         parts, guid = _viewer_target(parts[:-3], parsed.query, _VIEWER_KEYS)
     elif len(parts) < 4:
         return [], None
-    if parts[0].lower() not in ("personal", "sites", "teams"):
+    if parts[0].lower() not in ("personal", "sites", "teams", "contentstorage"):   # the last: SharePoint Embedded
         return [], None
     if any(part in ("", ".", "..") or re.search(r"[/\\\x00-\x1f\x7f]", part) for part in parts):
         raise ValueError("invalid library path")

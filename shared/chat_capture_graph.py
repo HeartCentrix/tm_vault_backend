@@ -11,7 +11,7 @@ import re
 import base64
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import copy
-from datetime import timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -130,6 +130,21 @@ class GraphFileNotListed(ChatGraphError):
         super().__init__("File absent from readable Graph folder", status_code=path.status_code)
         self.code, self.request_id = path.code, getattr(path, "request_id", None)
         self.share_status, self.share_code = share.status_code, share.code
+
+
+class GraphSourceRefused(ChatGraphError):
+    """Microsoft's answer is about more than this file, and proven: the link opens a page, list or site
+    (``sharepoint_*``), or the whole place that holds the file is closed (``site``, asked again every run).
+    ``settled``: recorded on this run; otherwise only after ``_repeated_refusal``'s 48 hours."""
+
+    def __init__(self, reason, answer, *, site=None, sub_reason=None, owner=None, settled=True):
+        super().__init__("No file is served for this link: " + reason, status_code=answer.status_code)
+        self.code, self.request_id = getattr(answer, "code", None), getattr(answer, "request_id", None)
+        self.inner_code = getattr(answer, "inner_code", None)
+        self.reason, self.site, self.sub_reason, self.owner, self.settled = reason, site, sub_reason, owner, settled
+
+    def __copy__(self):
+        return GraphSourceRefused(self.reason, self, site=self.site, sub_reason=self.sub_reason, owner=self.owner, settled=self.settled)
 
 
 class ChatContentInterrupted(ChatGraphError):
@@ -552,6 +567,8 @@ class StrictChatGraphSource:
         self._share_sites: dict[str, dict] = {}
         self._owner_sites: dict[tuple[str, str], list[dict]] = {}
         self._site_drives: dict[tuple, dict | ChatGraphError] = {}
+        self._page_libraries: set[str] = set()
+        self._deleted_users: list[dict] | None = None
         self._downloads = asyncio.Semaphore(_DOWNLOAD_SLOTS)
 
     async def _context(self) -> str:
@@ -900,8 +917,8 @@ class StrictChatGraphSource:
                     # Diagnostics name the link as Microsoft gave it, not our reading of it.
                     exc.target_diagnostics["url_fingerprint"] = hashlib.sha256(
                         source_url.strip(" ").encode("utf-8", "surrogatepass")).hexdigest()
-                if exc.status_code == 423 or getattr(exc, "retry_after", None):
-                    raise   # this reading's file exists, or Microsoft asks to wait
+                if exc.status_code == 423 or getattr(exc, "retry_after", None) or isinstance(exc, GraphSourceRefused):
+                    raise   # this reading's file or address exists, or Microsoft asks to wait
                 if failure is None or (_absent(failure) and not _absent(exc)):
                     failure = exc
             else:
@@ -1159,6 +1176,8 @@ class StrictChatGraphSource:
             raise _route_end(error, "viewer_selector") from None
         if error.status_code == 404 and not segments:
             raise error
+        if error.status_code == 423 and not segments:
+            segments = sharing_site(parsed) or []   # which file is locked is unknown, but not in which site
         # A 423 already establishes a lock. Do not infer a foreign tenant
         # from an additional host probe or convert this lock to a missing file.
         if error.status_code != 423 and await self._foreign_host(parsed.hostname):
@@ -1168,7 +1187,108 @@ class StrictChatGraphSource:
         try:
             return await self._resolve_by_path(parsed, segments, guid, error)
         except ChatGraphError as failure:
+            if failure is error and _reference_denied(error) and error.status_code == 400 and not is_sharing_link(parsed):
+                await self._refuse_page(source_url, error)
             raise failure.after_alternate(error) from None
+
+    async def _refuse_page(self, source_url, error):
+        """400 for a link: the address exists but holds no file, or our request was wrong. Proof is Microsoft's own
+        answer to the same link: a list of the site without a drive, its page library, or the site itself."""
+        source_url = source_url.rstrip("/")
+        if not urlsplit(source_url).path and self._foreign_hosts.get(urlsplit(source_url).hostname) is False:
+            raise GraphSourceRefused("sharepoint_site", error)   # _foreign_host just read the root site
+        share = self._client.GRAPH_URL + _share_path(source_url).removesuffix("/driveItem")
+        reason = None
+        try:
+            found = await self._json(share + "/list", params={"$select": "webUrl,list", "$expand": "drive($select=id)"})
+            listed = found.get("list")
+            template = listed.get("template") if isinstance(listed, dict) else None
+            if template == "webPageLibrary":
+                reason = "sharepoint_page"
+            elif template and not found.get("drive"):
+                reason = "sharepoint_list"
+        except ChatGraphError as exc:
+            if getattr(exc, "retry_after", None) or exc.status_code not in (400, 403, 404):
+                raise
+            if exc.status_code == 400:
+                try:
+                    site = await self._json(share + "/site", params={"$select": "webUrl"})
+                except ChatGraphError as failure:
+                    if getattr(failure, "retry_after", None) or failure.status_code not in (400, 403, 404):
+                        raise
+                else:   # /site also names the site around any other address
+                    path = lambda url: unquote(urlsplit(url).path).rstrip("/").lower()
+                    if path(site.get("webUrl") or "") == path(source_url):
+                        reason = "sharepoint_site"
+        if reason:
+            raise GraphSourceRefused(reason, error)
+
+    async def _closed_site(self, parsed, segments, exc):
+        """The whole site refuses us, or None: it is locked (423), or it is another app's container (SharePoint
+        Embedded: only apps an administrator granted access may open it, live 2026-12-22: 403 on every route)."""
+        site = f"https://{parsed.hostname}/" + "/".join(quote(part, safe="") for part in segments[:2])
+        area = segments[0].lower() if segments else None
+        if getattr(exc, "retry_after", None):
+            return None
+        if exc.status_code == 403 and area == "contentstorage" and getattr(exc, "code", None) == "accessDenied":
+            return GraphSourceRefused("loop_component", exc, site=site)
+        if exc.status_code != 423:
+            return None
+        if area != "personal":
+            return GraphSourceRefused("site_locked", exc, site=site, settled=False)
+        try:
+            state, owner = await self._onedrive_owner(segments[1])
+        except ChatGraphError:
+            state = owner = None   # the directory was not readable: nothing is known about the owner
+        reason = "onedrive_owner_left" if state else "onedrive_locked"
+        return GraphSourceRefused(reason, exc, site=site, sub_reason=state, owner=owner, settled=bool(state))
+
+    async def _onedrive_owner(self, personal):
+        """(why the owner is gone or None, sign-in name or None) of ``/personal/<personal>``: the sign-in name with every
+        special character as "_". The address only leads to the account; the directory's answer is the proof."""
+        fold = lambda name: re.sub(r"[^a-z0-9]", "_", str(name).lower())
+        start = re.match(r"[a-z0-9]*", personal.lower())[0]
+        if not start:
+            return None, None
+        async for page in self._pages("/users", params={"$filter": f"startsWith(userPrincipalName,'{start}')",
+                "$select": "id,userPrincipalName,accountEnabled,assignedPlans", "$top": "999"}):
+            for user in page:
+                name = user.get("userPrincipalName")
+                if fold(name) != fold(personal):
+                    continue
+                plans = user.get("assignedPlans")
+                if user.get("accountEnabled") is False:
+                    return "disabled", name
+                if isinstance(plans, list) and not any(plan.get("service") == "SharePoint" and
+                        plan.get("capabilityStatus") in ("Enabled", "Warning") for plan in plans if isinstance(plan, dict)):
+                    return "unlicensed", name
+                return None, name
+        if self._deleted_users is None:
+            try:
+                self._deleted_users = [user async for page in self._pages("/directory/deletedItems/microsoft.graph.user",
+                    params={"$select": "id,userPrincipalName", "$top": "999"}) for user in page]
+            except ChatGraphError as exc:
+                if getattr(exc, "retry_after", None) or exc.status_code not in (400, 403, 404):
+                    raise
+                self._deleted_users = []   # not readable for this app; the account is missing either way
+        for user in self._deleted_users:   # Microsoft puts the id in front of a deleted user's sign-in name
+            name = re.sub("^" + str(user.get("id")).replace("-", ""), "", str(user.get("userPrincipalName")), flags=re.I)
+            if fold(name) == fold(personal):
+                return "deleted", name
+        return "no_account", None
+
+    async def site_opened(self, site: str):
+        """One request for a site recorded as closed: None while Microsoft still refuses it, else the time it
+        answered (also when it is gone: its files get a new answer). Any other failure is raised: unknown."""
+        parsed = urlsplit(site)
+        try:
+            await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:{parsed.path}", params={"$select": "id"})
+        except ChatGraphError as exc:
+            if exc.status_code in (403, 423) and not getattr(exc, "retry_after", None):
+                return None
+            if exc.status_code != 404:
+                raise
+        return datetime.now(timezone.utc)
 
     async def _foreign_host(self, host) -> bool:
         """Graph answers /sites/{host} with 400 invalidRequest for any host outside the app's
@@ -1199,13 +1319,21 @@ class StrictChatGraphSource:
                 site = verified_site or await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
                 libraries = {}
                 async for page in self._pages(f"/sites/{_component(site.get('id'))}/drives",
-                                              params={"$select": "id,webUrl"}):
+                                              params={"$select": "id,webUrl,system"}):   # system: also hidden ones
                     for drive in page:
                         location = urlsplit(drive.get("webUrl") or "")
                         if location.hostname == parsed.hostname:
                             path = tuple(unquote(part).lower() for part in location.path.split("/") if part)
+                            if path[-1:] == ("sitepages",):
+                                self._page_libraries.add(drive["id"])
+                            elif "system" in drive:
+                                continue
                             libraries[path] = drive["id"]
             except ChatGraphError as exc:
+                closed = await self._closed_site(parsed, segments, exc)
+                if closed is not None:
+                    self._site_drives[key] = closed
+                    raise copy(closed) from None
                 if exc.status_code not in (403, 404) or getattr(exc, "retry_after", None):
                     raise  # Preserve throttling/outage instead of reporting a missing share.
                 if site is not None and exc.status_code == 404:
@@ -1219,7 +1347,7 @@ class StrictChatGraphSource:
                 self._site_drives[key] = libraries
         drives = self._site_drives[key]
         if isinstance(drives, ChatGraphError):
-            if drives.status_code == 404 or denied.status_code == 404:
+            if drives.status_code == 404 or denied.status_code == 404 or isinstance(drives, GraphSourceRefused):
                 raise copy(drives)
             raise _route_end(denied, "library_list")
         if guid:
@@ -1227,7 +1355,10 @@ class StrictChatGraphSource:
         for size in range(len(segments) - 1, 2, -1):
             drive = drives.get(tuple(part.lower() for part in segments[:size]))   # SharePoint paths ignore case
             if isinstance(drive, str) and drive:
-                return await self._library_file(drive, segments[size:], denied)
+                item = await self._library_file(drive, segments[size:], denied)
+                if drive in self._page_libraries:
+                    raise GraphSourceRefused("sharepoint_page", denied)
+                return item
         if denied.status_code == 404:
             raise ChatFileLookupIncomplete("library_match", denied)
         raise _route_end(denied, "library_match")
@@ -1237,7 +1368,7 @@ class StrictChatGraphSource:
         prefix = tuple(part.lower() for part in site)
         failure = None
         for path, drive in drives.items():
-            if path[:len(prefix)] != prefix or not isinstance(drive, str) or not drive:
+            if path[:len(prefix)] != prefix or not isinstance(drive, str) or not drive or drive in self._page_libraries:
                 continue
             route = item_metadata_path("/drives/" + quote(drive, safe="!"), guid)
             try:

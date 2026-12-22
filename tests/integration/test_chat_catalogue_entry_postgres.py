@@ -1279,8 +1279,11 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
     async with store.factory() as db:
         issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT status, extra_data FROM snapshots WHERE id=:s) ps"),
                                 {"s": settled.snapshot_id})
-    assert snapshot_issue_details(issue, None)["chatSourceExclusions"] == {
-        "metadataOnlyItems": 1, "fileBytesCaptured": False, "chats": [{"chatId": "locked", "name": "Locked file",
+    shown = snapshot_issue_details(issue, None)["chatSourceExclusions"]
+    assert "at least two days" in shown["reasons"][0].pop("text")
+    assert shown == {
+        "metadataOnlyItems": 1, "fileBytesCaptured": False, "reasonsTotal": 1, "reasons": [{"reason": "repeated_refusal",
+            "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "files": 1, "chats": 1}], "chats": [{"chatId": "locked", "name": "Locked file",
             "reasons": [{"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "count": 1}],
             "examples": ["locked.docx"]}], "chatsTotal": 1}
     assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(settled.snapshot_id)

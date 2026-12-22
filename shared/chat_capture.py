@@ -18,6 +18,7 @@ import sqlite3
 import tempfile
 import time
 from types import SimpleNamespace
+from typing import NamedTuple
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
@@ -34,7 +35,8 @@ from shared.chat_catalogue_identity import (
 )
 from shared.chat_capture_graph import (
     EXTERNAL_LINK, EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged,
-    ChatFileLookupIncomplete, ChatGraphError, GraphContentDenied, GraphFileNotListed, MALWARE_DETECTED, StrictChatGraphSource,
+    ChatFileLookupIncomplete, ChatGraphError, GraphContentDenied, GraphFileNotListed, GraphSourceRefused, MALWARE_DETECTED,
+    StrictChatGraphSource,
     effective_capture_scope_hash, pinned_chat_source,
 )
 from shared.graph_file_reference import hash_readings
@@ -73,6 +75,10 @@ def _file_exclusion(error, url=None):
     if code in (EXTERNAL_LINK, EXTERNAL_TENANT_FILE):
         return {"reason": reason}   # never asked of Graph / another tenant's: no answer of ours to record
     evidence = {"reason": reason, "http_status": error.status_code, "code": _identifier(code)}
+    if isinstance(error, GraphSourceRefused):
+        return {**evidence, "reason": error.reason, **{field: value for field, value in (
+            ("inner_code", _identifier(error.inner_code)), ("sub_reason", error.sub_reason), ("site", error.site),
+            ("owner", error.owner)) if value}}
     if isinstance(error, GraphContentDenied):
         evidence.update(reason="app_content_denied", routes=["drive_item_content", "share_content"])
     if isinstance(error, GraphFileNotListed):
@@ -309,7 +315,7 @@ class ChatObservationLedger:
         elif settled and kind == "CHAT_ATTACHMENT":
             evidence = _file_exclusion(error, child.get("contentUrl"))
             code = evidence.get("code")
-            if code not in ("accessDenied", "invalidRequest", MALWARE_DETECTED, "itemNotFound", "notFound", None):
+            if code not in ("accessDenied", "invalidRequest", "notAllowed", MALWARE_DETECTED, "itemNotFound", "notFound", None):
                 code = "other"
             self.exclusions[evidence["reason"], evidence.get("http_status"), code] += 1
             if evidence["reason"] == "external_reference":
@@ -624,7 +630,9 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     """Evidence for a documented refusal when Microsoft refused this attachment with the same status
     (a 423 without Retry-After: locked) on PROVIDER_PERSISTENT_RUNS consecutive runs of this resource
     (default 3, this one included; 0 = off) spanning PROVIDER_PERSISTENT_HOURS (default 48), else None.
-    The runs are earlier attempts' persisted capture_errors, newest first; a run without this failure
+    Already recorded so in this member's last capture of the chat: still so. A run that had no reason to read the
+    chat asked nothing, and must not open the 48 hours anew at the next full read. Otherwise
+    the runs are earlier attempts' persisted capture_errors, newest first; a run without this failure
     (a success, another answer) ends the streak. Keyed on the attachment's Graph id, which is stable for
     files. Our own or transient failures (no HTTP status, 429, 5xx, 401/403) never qualify, nor does a 400:
     that says our request was malformed until a well-formed request is proven refused."""
@@ -646,20 +654,35 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
             and e.get("parent_graph_id") == parent_id and e.get("status_code") == status
             for e in event.get("capture_errors") or ()) for event in history or ())
 
+    earlier = (ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
+               ChatCaptureAttempt.resource_id == scope.resource_id, ChatCaptureAttempt.snapshot_id != scope.snapshot_id,
+               ChatCaptureAttempt.state.in_(("PUBLISHED", "PARTIAL")))
+
     async def find(session):
-        return (await session.execute(select(ChatCaptureAttempt.snapshot_id, ChatCaptureAttempt.created_at,
-                ChatCaptureAttempt.evidence_history).where(
-            ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
-            ChatCaptureAttempt.resource_id == scope.resource_id, ChatCaptureAttempt.snapshot_id != scope.snapshot_id,
-            ChatCaptureAttempt.state.in_(("PUBLISHED", "PARTIAL")))
+        last = (await session.execute(select(ChatCaptureAttempt.staged_inventory_id).where(*earlier)
+                .order_by(ChatCaptureAttempt.created_at.desc()).limit(1))).scalar()
+        recorded = await session.scalar(select(ChatItemVersion.payload).join(
+            ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
+            ChatInventoryItem.inventory_id == last, ChatInventoryItem.logical_key == qualified_chat_item_key(
+                scope.chat_id, "CHAT_ATTACHMENT", graph_id, parent_id)))
+        return recorded, (await session.execute(select(ChatCaptureAttempt.snapshot_id, ChatCaptureAttempt.created_at,
+                ChatCaptureAttempt.evidence_history).where(*earlier)
             .order_by(ChatCaptureAttempt.created_at.desc()).limit(100))).all()
+    if isinstance(error, GraphSourceRefused):
+        evidence = _file_exclusion(error)
+    else:
+        inner = _identifier(getattr(error, "inner_code", None))
+        evidence = {"reason": "repeated_refusal", "http_status": status, "code": _identifier(getattr(error, "code", None)),
+                    **({"inner_code": inner} if inner else {})}
     try:
-        rows = await run_catalogue_transaction(factory, find)
+        recorded, rows = await run_catalogue_transaction(factory, find)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.warning("chat_refusal_history_unreadable chat=%s error=%s", scope.chat_id, type(exc).__name__)
         return None   # stays unresolved: read again next run
+    if ((recorded or {}).get(SOURCE_EXCLUSION_FIELD) or {}).get("http_status") == status:
+        return evidence
     seen, streak, first = set(), 1, None
     for snapshot_id, created, history in rows:
         if snapshot_id in seen:
@@ -672,7 +695,7 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
         return None
     logger.info("chat_refusal_persistent chat=%s status=%s code=%s runs=%s since=%s", scope.chat_id, status,
                 _identifier(getattr(error, "code", None)), streak, first.isoformat(timespec="seconds"))
-    return {"reason": "repeated_refusal", "http_status": status, "code": _identifier(getattr(error, "code", None))}
+    return evidence
 
 
 def _transient(error):
@@ -684,9 +707,10 @@ def _transient(error):
 
 async def _kept_record(factory, scope, graph_id, parent_id, error):
     """The exclusion a file already has when asking for it again proved nothing (``lookup_failed``: it was not found
-    either), or None: not settled before, or the last backup has its bytes. Asking again may only improve a record: an
-    unreadable link form or a refused lookup is no news, so the record stands, marked ``asked_again`` with the answer,
-    and hash_link_debt does not name it any more. A transient failure leaves it as it is, still owed."""
+    either), or None: not settled before, or the last backup has its bytes. Asking again may only improve a record: a
+    closed site (GraphSourceRefused) is Microsoft's newer answer and replaces it; an unreadable link form or a refused
+    lookup is no news, so the record stands, marked ``asked_again`` with the answer, and hash_link_debt does not name
+    it any more. A transient failure leaves it as it is, still owed."""
     if not getattr(error, "lookup_failed", False):
         return None
 
@@ -701,6 +725,8 @@ async def _kept_record(factory, scope, graph_id, parent_id, error):
     row = await run_catalogue_transaction(factory, find)
     if row is None or row.object_id is not None or (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True:
         return None
+    if isinstance(error, GraphSourceRefused):
+        return _file_exclusion(error)
     record = dict(row.payload.get(SOURCE_EXCLUSION_FIELD) or {})
     if not _transient(error) and "asked_again" not in record and "link_readings" not in record:
         details = getattr(error, "target_diagnostics", None) or {}
@@ -719,7 +745,8 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
         code = getattr(exc, "code", None)
         can_lookup = (isinstance(exc, ChatFileLookupIncomplete) or code == UNTRUSTED_TARGET
                       or exc.can_check_locked_file or exc.status_code in (400, 403, 404))
-        if code == EXTERNAL_TENANT_FILE or not can_lookup or getattr(exc, "retry_after", None):
+        if (code == EXTERNAL_TENANT_FILE or not can_lookup or getattr(exc, "retry_after", None)
+                or isinstance(exc, GraphSourceRefused)):
             raise
         known = await _known_file(factory, scope, graph_id, parent_id)
         if known is None:
@@ -913,6 +940,8 @@ def _source_unavailable(exc, kind=None, graph_id=None) -> bool:
     """See ``source_unavailable``: only Graph errors qualify."""
     if isinstance(exc, (GraphFileNotListed, GraphContentDenied)):
         return kind == "CHAT_ATTACHMENT"
+    if isinstance(exc, GraphSourceRefused):
+        return kind == "CHAT_ATTACHMENT" and exc.settled
     if getattr(exc, "retry_after", None):
         return False
     return isinstance(exc, ChatGraphError) and source_unavailable(
@@ -1606,6 +1635,15 @@ async def _changes_already_read(session_factory, candidates) -> set:
     return await run_catalogue_transaction(session_factory, find)
 
 
+class AskAgain(NamedTuple):
+    """The files recorded without bytes that this run asks for again."""
+    links: bool = True   # recorded missing on their link alone by a build up to 731bba0e
+    sites: tuple = ()    # recorded with a closed site (GraphSourceRefused.site) that answers again
+
+    def __bool__(self):
+        return bool(self.links or self.sites)
+
+
 _HASH_LINK_DEBT = f"""
     SELECT DISTINCT ci.chat_id, v.parent_graph_id
       FROM chat_inventories ci
@@ -1615,34 +1653,50 @@ _HASH_LINK_DEBT = f"""
              AND object_id IS NULL OFFSET 0) v
       JOIN chat_inventory_items ii ON ii.inventory_id = ci.id AND ii.logical_key = v.logical_key AND ii.version_id = v.id
      WHERE ci.id IN ({{inventories}}) AND COALESCE((ci.evidence ->> 'unavailable_item_count')::bigint, 1) > 0
-       AND (v.payload ->> 'contentUrl' LIKE '%#%'
-            OR v.graph_id ~* '^[0-9a-f]{{{{8}}}}(-[0-9a-f]{{{{4}}}}){{{{3}}}}-[0-9a-f]{{{{12}}}}$')
        AND v.payload ->> '{SOURCE_UNAVAILABLE_FIELD}' = 'true'
-       AND COALESCE(v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'reason', 'not_found') IN ('not_found', 'not_listed')
-       AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL
-       AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' -> 'asked_again' IS NULL"""
+       AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' -> 'asked_again' IS NULL
+       AND (v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'site' = ANY(CAST(:sites AS text[])) OR :links
+            AND (v.payload ->> 'contentUrl' LIKE '%#%'
+                 OR v.graph_id ~* '^[0-9a-f]{{{{8}}}}(-[0-9a-f]{{{{4}}}}){{{{3}}}}-[0-9a-f]{{{{12}}}}$')
+            AND COALESCE(v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'reason', 'not_found') IN ('not_found', 'not_listed')
+            AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL)"""
 
 
-async def hash_link_debt(session_factory, *, inventory_id=None, snapshot_id=None) -> dict:
+async def hash_link_debt(session_factory, again, *, inventory_id=None, snapshot_id=None) -> dict:
     """{chat id: message ids} of files a build up to 731bba0e recorded missing on their link alone (cut at a raw "#",
     or never looked for by the file's own id), in one inventory or in every chat of a backup. Asked for again once:
     the new record has the bytes or link_readings. One index range per chat that has any file without bytes, and
-    only until a run begun by this build completes (chat_hash_links)."""
+    only until a run begun by this build completes (chat_hash_links). ``again``: also the files of closed sites that
+    answer again (AskAgain.sites), whenever one does."""
     chosen = ":id" if inventory_id else "SELECT inventory_id FROM snapshot_chat_inventories WHERE snapshot_id = :id"
     debt = {}
 
     async def find(session):
-        return (await session.execute(text(_HASH_LINK_DEBT.format(inventories=chosen)),
-                                      {"id": inventory_id or snapshot_id})).all()
+        return (await session.execute(text(_HASH_LINK_DEBT.format(inventories=chosen)), {
+            "id": inventory_id or snapshot_id, "links": again.links, "sites": list(again.sites)})).all()
     for chat_id, message_id in await run_catalogue_transaction(session_factory, find):
         debt.setdefault(chat_id, set()).add(message_id)
     return debt
 
 
-async def _hash_link_messages(session_factory, source, scope, inventory_id, known=()):
+async def closed_sites_answering(session_factory, source, prior_snapshot_id, run_key, tenant_id) -> tuple:
+    """The sites the prior backup recorded files as closed with (source_exclusion_totals) that Microsoft serves again:
+    unlocked, reactivated, access granted, or gone. One request per site and run, shared by every user's backup."""
+    from shared.models import Snapshot
+    async with session_factory() as session:
+        extra = (await session.get(Snapshot, prior_snapshot_id)).extra_data or {}
+    totals = ((extra.get("chat_catalogue_scopes") or {}).get("resource") or {}).get("source_exclusion_totals") or ()
+    sites = sorted({entry["site"] for entry in totals if entry.get("site")})
+    if not sites:
+        return ()
+    answers = await _shared_latest_changes(run_key, tenant_id, sites, source.site_opened)
+    return tuple(site for site in sites if answers[site])
+
+
+async def _hash_link_messages(session_factory, source, scope, inventory_id, again, known=()):
     """(messages holding such files, read one by one; ids Microsoft no longer has), or None: so many that
     reading the chat is cheaper. ``known``: messages the caller re-reads anyway."""
-    debt = (await hash_link_debt(session_factory, inventory_id=inventory_id)).get(scope.chat_id, set()) - set(known)
+    debt = (await hash_link_debt(session_factory, again, inventory_id=inventory_id)).get(scope.chat_id, set()) - set(known)
     if len(debt) > 50:   # 1 request/s per message, as in _reconcile_slice
         return None
     found = {message_id: await source.get_message(scope.chat_id, message_id) for message_id in sorted(debt)}
@@ -1677,7 +1731,7 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     if observed is None or full is None or (not frozen and _reconcile_due(
             scope.chat_id, full, _sweep_state(attempt)[0], datetime.now(timezone.utc))):
         return None
-    if hash_links and await hash_link_debt(session_factory, inventory_id=inventory_id):
+    if hash_links and await hash_link_debt(session_factory, hash_links, inventory_id=inventory_id):
         return None
     latest = None
     try:
@@ -1838,7 +1892,7 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     records, removed = [record for _, record in newest.values()], set()
     if hash_links:
         try:
-            owed = await _hash_link_messages(session_factory, source, scope, inventory.id, newest)
+            owed = await _hash_link_messages(session_factory, source, scope, inventory.id, hash_links, newest)
         except ChatGraphError as exc:
             logger.info("chat_hash_link_postponed chat=%s status=%s", scope.chat_id, getattr(exc, "status_code", None))
             owed = [], set()   # still owed; the change itself is captured
@@ -2222,7 +2276,7 @@ async def reconcile_unchanged_chat(*, scope, source, storage, session_factory, f
     if observed is None or full is None or _recorded_filter(attempt) != scope_filter_hash:
         return None
     due = not frozen and _reconcile_due(scope.chat_id, full, cursor, checked_at)
-    if not due and not (hash_links and await hash_link_debt(session_factory, inventory_id=inventory.id)):
+    if not due and not (hash_links and await hash_link_debt(session_factory, hash_links, inventory_id=inventory.id)):
         return None
     try:
         latest = None if frozen else await source.latest_message_change(scope.chat_id)
@@ -2238,7 +2292,7 @@ async def reconcile_unchanged_chat(*, scope, source, storage, session_factory, f
         stands = functools.partial(reuse_unchanged_chat, scope=scope, graph_client=source, session_factory=session_factory,
             folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, frozen=frozen)
         try:
-            owed = await _hash_link_messages(session_factory, source, scope, inventory.id) if hash_links else ([], set())
+            owed = await _hash_link_messages(session_factory, source, scope, inventory.id, hash_links) if hash_links else ([], set())
         except ChatGraphError as exc:
             logger.info("chat_hash_link_postponed chat=%s status=%s", scope.chat_id, getattr(exc, "status_code", None))
             if not due:

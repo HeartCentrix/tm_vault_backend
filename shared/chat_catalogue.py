@@ -33,7 +33,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from shared import chat_trace
 from shared.database import _EFFECTIVE_ITEMS
 from shared.chat_catalogue_identity import (
-    SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD,
+    EXCLUSION_LABEL, SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD,
     CaptureEvidence, CaptureLease, CaptureResult, CapturedChatItem, InventoryDigest,
     ChatCaptureScope, ChatContentDescriptor, StageResult,
     _digest, _payload, authentication_context_fingerprint,
@@ -779,12 +779,13 @@ async def _staged(session, inventory, scope):
         flag = item.payload.get(SOURCE_UNAVAILABLE_FIELD) if isinstance(item.payload, Mapping) else None
         if version.object_id is None and (flag is True or flag == "true"):
             unavailable_item_count += 1
-            # Why, for the customer's view of the backup: reason|HTTP status|code -> count, a few file names.
+            # Why, for the customer's view of the backup: EXCLUSION_LABEL's fields -> count, a few file names.
             info = item.payload.get(SOURCE_EXCLUSION_FIELD)
             info = info if isinstance(info, Mapping) else {}
             url = item.payload.get("contentUrl")
             host = (chat_trace.url_shape(url) or "").partition(":")[0] if url else ""
-            why = "|".join([*(str(info.get(k) or "") for k in ("reason", "http_status", "code")), host])
+            why = "|".join(str({**info, "host": host}.get(k) or "") for k in EXCLUSION_LABEL).rstrip("|")
+            why += "|" * (3 - why.count("|"))   # the first four fields always, the others when known
             unavailable_reasons[why] = unavailable_reasons.get(why, 0) + 1
             if len(unavailable_names) < 5 and isinstance(item.payload.get("name"), str):
                 unavailable_names.append(item.payload["name"][:200])

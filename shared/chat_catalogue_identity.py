@@ -447,6 +447,11 @@ class StageResult:
 SOURCE_UNAVAILABLE_FIELD = "chat_catalogue_source_unavailable"
 SOURCE_EXCLUSION_FIELD = "chat_catalogue_source_exclusion"
 
+# One text per kind of exclusion, "|" between the fields, in the per-chat counts (unavailable_reasons).
+EXCLUSION_LABEL = ("reason", "http_status", "code", "host", "sub_reason", "inner_code", "site", "owner")
+
+_CLOSED = ("so Microsoft serves no file from it to anyone. {} Every backup asks once whether it is open again and "
+           "then saves the file by itself.")
 _EXCLUSION_REASONS = {
     "external_reference": "Microsoft Graph could not resolve this web reference as a file.",
     "external_tenant": "The reference targets a site outside this app's accessible tenant.",
@@ -455,8 +460,34 @@ _EXCLUSION_REASONS = {
     "app_content_denied": "The app read the file metadata. Graph denied both the drive and share downloads for this app.",
     "not_listed": "Graph refused the share and path. The app could read the folder but the file was not listed.",
     "no_reference_url": "Microsoft listed this file reference without a link to the file.",
+    "sharepoint_page": "The link opens a SharePoint page, not a file. The link is kept; pages belong to the backup of their site.",
+    "sharepoint_list": "The link opens a SharePoint list, not a file. The link is kept; lists belong to the backup of their site.",
+    "sharepoint_site": "The link opens a SharePoint site, not a file. The link is kept.",
+    "loop_component": "This Loop component is not backed up. It is stored in a Loop workspace container, and Microsoft requires a "
+                      "tenant administrator to grant the backup app guest access to Loop containers before any app can read it.",
+    "onedrive_owner_left": "The OneDrive that holds this file is locked and its owner {}, " + _CLOSED.format(
+        "An administrator can restore or license the account, or reactivate the OneDrive."),
+    "onedrive_locked": "The OneDrive that holds this file is locked or archived, " + _CLOSED.format(
+        "An administrator can unlock or reactivate it."),
+    "site_locked": "The SharePoint site that holds this file is locked or archived, " + _CLOSED.format(
+        "An administrator can unlock or reactivate it."),
     "repeated_refusal": "Microsoft refused this file the same way on every backup for at least two days. It is read again whenever the chat is.",
 }
+
+
+_OWNER_LEFT = {"deleted": "was deleted from the directory", "no_account": "has no account in the directory any more",
+               "disabled": "has a disabled account", "unlicensed": "has no licence with OneDrive"}
+
+
+def exclusion_text(info) -> str:
+    """The sentence a customer reads for a recorded exclusion, "" for an unknown one."""
+    reason = info.get("reason")
+    if not isinstance(reason, str) or reason not in _EXCLUSION_REASONS:
+        return ""
+    if reason == "not_found" and info.get("link_readings"):   # asked for by its own id too, in every library of the site
+        return "The file is not at the linked location (deleted, or moved to another site)."
+    text = _EXCLUSION_REASONS[reason]
+    return text.format(_OWNER_LEFT.get(info.get("sub_reason"), "has left")) if reason == "onedrive_owner_left" else text
 
 
 def source_reference_url(payload):
@@ -486,16 +517,13 @@ def _exclusion_note(payload):
     info = payload.get(SOURCE_EXCLUSION_FIELD)
     if not isinstance(info, Mapping):
         return ""
-    reason = info.get("reason")
-    if not isinstance(reason, str) or reason not in _EXCLUSION_REASONS:
+    text = exclusion_text(info)
+    if not text:
         return ""
     status, code = info.get("http_status"), info.get("code")
     detail = f" HTTP {status}" if type(status) is int and 400 <= status <= 599 else ""
     if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", code):
         detail += f" {code}"
-    text = _EXCLUSION_REASONS[reason]
-    if reason == "not_found" and info.get("link_readings"):   # asked for by its own id too, in every library of the site
-        text = "The file is not at the linked location (deleted, or moved to another site)."
     return f"{text}{detail}\n"
 
 
