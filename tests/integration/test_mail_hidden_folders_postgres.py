@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
@@ -30,11 +31,12 @@ ROOT = "root"
 
 class Mailbox(GraphClient):
     """One mailbox. ``folders``: id -> [name, parent, hidden, {message id: subject}]; a change to a folder's
-    messages shows in its saved cursor's next answer. ``reads``: per folder 'full' (no cursor) or 'delta'."""
+    messages shows in its saved cursor's next answer. ``reads``: per folder 'full' (no cursor) or 'delta'.
+    ``answers``: folder -> the errors its next message reads get, each (HTTP status, code); the last one stays."""
 
     def __init__(self):
         super().__init__(client_id="app", client_secret="s", tenant_id="t")
-        self.folders, self.served, self.reads = {}, {}, []
+        self.folders, self.served, self.reads, self.answers = {}, {}, [], {}
 
     def leased_clients(self, user_id):
         return [self]
@@ -63,6 +65,12 @@ class Mailbox(GraphClient):
         now = dict(self.folders[fid][3])
         saved = "cursor=" in url
         self.reads.append((fid, "delta" if saved else "full"))
+        answers = self.answers.get(fid)
+        answer = answers and (answers.pop(0) if len(answers) > 1 else answers[0])
+        if answer:
+            request = httpx.Request("GET", url)
+            raise httpx.HTTPStatusError(str(answer[0]), request=request, response=httpx.Response(
+                answer[0], json={"error": {"code": answer[1], "message": "no"}}, request=request))
         before, select = self.served[url.split("cursor=")[1]] if saved else ({}, params.get("$select"))
         token = f"{fid}-{len(self.served)}"
         self.served[token] = now, select   # a cursor keeps the fields it was made with
@@ -116,7 +124,7 @@ async def mailbox(store, worker_module, monkeypatch):
             shards.append(message)
     monkeypatch.setattr(mod.message_bus, "publish", publish)
 
-    async def run():
+    async def run(older_handler=False):
         """One backup run -> status, stored mails per folder path, folders read this run, API details."""
         scope = await store.new_scope()
         async with store.factory.begin() as db:
@@ -124,7 +132,14 @@ async def mailbox(store, worker_module, monkeypatch):
             job_id = snap.job_id
             await db.delete(snap)
         graph.reads.clear()
-        await worker._process_single_backup(job_id, {"jobId": str(job_id)}, str(scope.resource_id))
+        if older_handler:   # shared mailboxes when the per-resource fan-out is switched off
+            async with store.factory() as db:
+                resource = await db.get(models.Resource, scope.resource_id)
+                tenant = await db.get(models.Tenant, resource.tenant_id)
+            worker._owned_elsewhere = AsyncMock(return_value=True)   # its calendar is backed up by the account
+            await worker._backup_mailboxes_parallel([resource], graph, tenant, {"jobId": str(job_id)}, job_id)
+        else:
+            await worker._process_single_backup(job_id, {"jobId": str(job_id)}, str(scope.resource_id))
         while shards:
             await worker._process_mail_partition_message(shards.pop(0))
         async with store.factory() as db:
@@ -229,3 +244,97 @@ async def test_a_shared_mailbox_upgraded_from_the_old_build_gains_its_hidden_fol
     assert upgraded.status == "COMPLETED" and upgraded.stored == {**VISIBLE, **HIDDEN}
     assert {f for f, how in upgraded.reads.items() if how == "full"} == {"hid", "deep", "ch"}
     assert upgraded.details["mailSourceExclusions"][0]["paths"] == ["/Conversation History/Team Chat"]
+
+
+REFUSED = (403, "ErrorAccessDenied")
+
+
+async def _upgraded_with(mailbox, store, kind="USER_MAIL"):
+    """The old build's state, then hidden folders appear: one Microsoft lists, plus Teams' copies."""
+    graph, run = mailbox
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE resources SET type = CAST(:k AS resourcetype)"), {"k": kind})
+    assert (await run()).stored == VISIBLE
+    add_hidden(graph)
+    graph.put("ch", "Conversation History")
+    graph.put("tc", "Team Chat", "ch", hidden=True, mails=["t1", "t2", "t3"])
+    return graph, run
+
+
+@pytest.mark.parametrize("kind", ["USER_MAIL", "split", "SHARED_MAILBOX"])
+async def test_a_hidden_folder_microsoft_refuses_is_named_and_the_run_stays_completed(mailbox, store, worker_module, monkeypatch, kind):
+    """The customer's mail is COMPLETED today: a folder never backed up before must not turn it PARTIAL for ever."""
+    graph, run = await _upgraded_with(mailbox, store, "USER_MAIL" if kind == "split" else kind)
+    if kind == "split":
+        monkeypatch.setattr(worker_module.settings, "MAIL_PARTITION_MIN_ITEMS", 1)
+    graph.answers["hid"] = [REFUSED]
+    for _ in range(2):   # asked again every run
+        done = await run()
+        assert done.status == "COMPLETED" and "hid" in done.reads and "hid" not in done.tokens
+        assert done.stored == {**VISIBLE, "/TM6-Hidden/Deep": 1}
+        rows = {row["kind"]: row for row in done.details["mailSourceExclusions"]}
+        assert rows["teams_compliance_copies"]["missing"] == 3
+        assert rows["hidden_folder_refused_403"] == {
+            "kind": "hidden_folder_refused_403", "reason": "Microsoft refuses to read this hidden folder; asked again next run",
+            "folders": 1, "httpStatus": 403, "code": "ErrorAccessDenied", "missing": 4, "paths": ["/TM6-Hidden"]}
+    del graph.answers["hid"]
+    healed = await run()
+    assert healed.status == "COMPLETED" and healed.stored == {**VISIBLE, **HIDDEN}
+    assert [row["kind"] for row in healed.details["mailSourceExclusions"]] == ["teams_compliance_copies"]
+
+
+async def test_a_refused_hidden_folder_keeps_the_mails_stored_before(mailbox, store):
+    graph, run = await _upgraded_with(mailbox, store)
+    assert (await run()).stored == {**VISIBLE, **HIDDEN}
+    graph.folders["hid"][3]["h5"] = "late"
+    graph.answers["hid"] = [REFUSED]
+    refused = await run()
+    assert refused.status == "COMPLETED" and refused.stored == {**VISIBLE, **HIDDEN}
+    del graph.answers["hid"]
+    healed = await run()
+    assert healed.reads["hid"] == "delta" and healed.stored == {**VISIBLE, **HIDDEN, "/TM6-Hidden": 5}
+
+
+@pytest.mark.parametrize("kind", ["USER_MAIL", "SHARED_MAILBOX"])
+@pytest.mark.parametrize("answers", [
+    [(500, "ErrorInternalServerError")], [(429, "TooManyRequests")], [(401, "InvalidAuthenticationToken")],
+    [REFUSED, None],                          # refused once, readable when asked again
+    [REFUSED, (404, "ErrorItemNotFound")],    # two different answers
+], ids=["server-error", "throttle", "expired-sign-in", "once", "two-answers"])
+async def test_an_answer_that_is_not_a_steady_refusal_stays_a_gap(mailbox, store, kind, answers):
+    graph, run = await _upgraded_with(mailbox, store, kind)
+    graph.answers["hid"] = list(answers)
+    failed = await run()
+    assert failed.status == "PARTIAL"
+    assert [row["kind"] for row in failed.details["mailSourceExclusions"]] == ["teams_compliance_copies"]
+
+
+async def test_a_dead_cursor_of_a_readable_hidden_folder_is_not_a_refusal(mailbox, store):
+    graph, run = await _upgraded_with(mailbox, store)
+    await run()
+    graph.folders["hid"][3]["h5"] = "late"
+    graph.folders["inbox"][3]["i4"] = "new mail"
+    graph.answers["hid"] = [(400, "ErrorInvalidIdMalformed"), None]
+    failed = await run()
+    assert failed.status == "PARTIAL"
+    assert [row["kind"] for row in failed.details["mailSourceExclusions"]] == ["teams_compliance_copies"]
+
+
+@pytest.mark.parametrize("kind", ["USER_MAIL", "SHARED_MAILBOX"])
+async def test_a_refused_visible_folder_stays_a_gap(mailbox, store, kind):
+    graph, run = await _upgraded_with(mailbox, store, kind)
+    graph.folders["sub"][3]["p3"] = "new"
+    graph.answers["sub"] = [REFUSED]
+    failed = await run()
+    assert failed.status == "PARTIAL"
+    assert [row["kind"] for row in failed.details["mailSourceExclusions"]] == ["teams_compliance_copies"]
+
+
+async def test_the_older_shared_mailbox_handler_names_it_too(mailbox, store):
+    """There a quiet run whose only failed folder is the refused one was FAILED ("0 items persisted")."""
+    graph, run = await _upgraded_with(mailbox, store, "SHARED_MAILBOX")
+    await run()
+    graph.answers["hid"] = [REFUSED]
+    done = await run(older_handler=True)
+    assert done.status == "COMPLETED"
+    assert "hidden_folder_refused_403" in {row["kind"] for row in done.details["mailSourceExclusions"]}

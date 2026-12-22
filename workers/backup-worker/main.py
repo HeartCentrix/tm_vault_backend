@@ -4085,6 +4085,19 @@ def mailbox_parallel_folders(raw: Optional[str], default: int = 8, ceiling: int 
     return max(1, min(ceiling, value))
 
 
+def steady_refusal(exc: BaseException) -> Optional[Tuple[int, Optional[str]]]:
+    """(HTTP status, Microsoft's code) of a 4xx that waiting does not cure: not an expired sign-in (401), a
+    timeout (408), an expired cursor (410) or a throttle (429). None for anything else."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if not isinstance(status, int) or not 400 <= status < 500 or status in (401, 408, 410, 429):
+        return None
+    try:
+        return status, response.json()["error"]["code"]
+    except Exception:
+        return status, None
+
+
 def tier1_is_resync_gone(exc: BaseException) -> bool:
     """True when Graph rejected a saved messages/delta cursor with 410 /
     resyncRequired (the token expired); the Tier-1 drain then evicts it and
@@ -8997,7 +9010,7 @@ class BackupWorker:
                     except Exception as e:
                         print(f"[{self.worker_id}] [USER_MAIL] folder tree fetch failed for {user_id}: {e}")
                         folder_tree_full = {}
-                    await self._note_mail_exclusions(snapshot, folder_tree_full)
+                    await self._note_mail_exclusions(snapshot, getattr(folder_tree_full, "excluded", None))
                     # The tree reader turns 403/404 into {}: a user without a mailbox is no failure.
                     if not folder_tree_full and await self._note_no_mailbox(graph_client, user_id, snapshot, "USER_MAIL"):
                         return []
@@ -9115,6 +9128,7 @@ class BackupWorker:
                     # they never ran) keep a stale fingerprint so the next
                     # run re-drains them.
                     _mail_folders_drained_ok: Set = set()
+                    _mail_folders_refused: Set = set()   # hidden folders Microsoft refuses: named, not failures
                     # Token keys whose SAVED deltaLink Graph rejected with
                     # 410 resyncRequired this run. They must be DELETED, not
                     # merely "not advanced": a poisoned cursor that survives
@@ -9801,6 +9815,11 @@ class BackupWorker:
                                         f"the bootstrap delta URL"
                                     )
                                     continue
+                                if fid and _pages_read[0] == 0 and await self._refused_hidden_folder(
+                                        graph_client, user_id, snapshot, folder_tree_full, fid, e):
+                                    _mail_folders_refused.add(fid)
+                                    mail_progress["folders_done"] += 1
+                                    return []
                                 print(
                                     f"[{self.worker_id}] [USER_MAIL] folder "
                                     f"{fid_disp} drain failed: "
@@ -10136,6 +10155,7 @@ class BackupWorker:
                             drained_ok_fids=_mail_folders_drained_ok,
                         )
                     )
+                    _mail_folders_missing -= _mail_folders_refused
                     _mail_ok_token_keys = {
                         (f or "__all__") for f in _mail_folders_drained_ok
                     }
@@ -10310,7 +10330,7 @@ class BackupWorker:
                         # Recovery anchor when every planned folder drained and persisted (or it is
                         # the mailbox's first run).
                         await _stamp_snapshot_origin(snapshot.id, complete=mail_origin_complete(
-                            planned_fids=mail_folder_ids, folders_missing=_mail_folders_missing,
+                            planned_fids=mail_folder_ids, folders_missing=_mail_folders_missing | _mail_folders_refused,
                             existing_tokens=mail_existing_tokens, streaming=_mail_streaming_enabled,
                         ))
 
@@ -10415,6 +10435,7 @@ class BackupWorker:
                         planned=len(mail_folder_ids),
                         drained_ok=len(_mail_folders_drained_ok),
                         failed=len(_mail_folders_missing),
+                        suppressed=len(_mail_folders_refused),
                         items_persisted=_mail_items_persisted,
                         unit="folder",
                     )
@@ -19161,17 +19182,60 @@ class BackupWorker:
             snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), "no_mailbox": reason}
         return True
 
-    async def _note_mail_exclusions(self, snapshot, folder_tree) -> None:
-        """Name the mailbox folders the tree left out on purpose (graph_client.MailFolderTree.excluded) in
-        snapshots.extra_data.mail_source_exclusions, shown by the Activity API as mailSourceExclusions."""
-        left_out = getattr(folder_tree, "excluded", None)
-        if left_out and snapshot is not None:
-            note = {"mail_source_exclusions": {"teams_compliance_copies": {
-                "count": len(left_out), "reason": "Teams' own copies of chat messages; chats are backed up as chats",
-                "missing": sum(f["items"] for f in left_out), "paths": [f["path"] for f in left_out]}}}
-            await self._patch_snapshot_extra_data(snapshot.id, note)
-            # The terminal write persists the in-memory extra_data, not row-only keys.
-            snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
+    async def _note_mail_exclusions(self, snapshot, folders, kind="teams_compliance_copies",
+                                    reason="Teams' own copies of chat messages; chats are backed up as chats", **answer) -> bool:
+        """Name mailbox ``folders`` ([{path, items}], each counted once) that are not in this snapshot under ``kind`` in
+        snapshots.extra_data.mail_source_exclusions, shown by the Activity API as mailSourceExclusions. ``answer``:
+        Microsoft's status / code. False: not recorded. The row is locked: shards of one mailbox add to one note."""
+        if not folders or snapshot is None:
+            return False
+        try:
+            async with async_session_factory() as s:
+                from shared.copy_workflow import verify_copy_resume
+                if not await verify_copy_resume(s):
+                    raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before cursor write")
+                raw = await s.scalar(text("SELECT extra_data::jsonb->'mail_source_exclusions' FROM snapshots "
+                                          "WHERE id = :sid FOR NO KEY UPDATE"), {"sid": str(snapshot.id)})
+                noted = (json.loads(raw) if isinstance(raw, str) else raw) or {}
+                entry = noted.get(kind) or {"count": 0, "missing": 0, "paths": []}
+                new = [f for f in folders if f["path"] not in entry["paths"]]
+                note = {"mail_source_exclusions": {**noted, kind: {
+                    **entry, **answer, "reason": reason, "count": entry["count"] + len(new),
+                    "missing": entry["missing"] + sum(f["items"] for f in new), "paths": entry["paths"] + [f["path"] for f in new]}}}
+                await s.execute(text("UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+                                     "|| CAST(:note AS jsonb))::json WHERE id = :sid"), {"sid": str(snapshot.id), "note": json.dumps(note)})
+                await s.commit()
+        except Exception as exc:
+            print(f"[{self.worker_id}] mail exclusions not recorded on snapshot {snapshot.id}: {type(exc).__name__}: {exc}")
+            return False
+        # The terminal write persists the in-memory extra_data, not row-only keys.
+        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
+        return True
+
+    async def _refused_hidden_folder(self, graph_client, user_id, snapshot, folder_tree, fid, exc) -> bool:
+        """True, and named in the snapshot's details, when Microsoft refuses to read a hidden folder: ``exc``, and the
+        same answer when the folder is asked again from its start (so a dead cursor is not a refusal). Such a folder was
+        never backed up before hidden folders were read, so it does not make the run PARTIAL; the next run asks again."""
+        entry, refused = (folder_tree or {}).get(fid), steady_refusal(exc)
+        path = entry.get("path") if isinstance(entry, dict) else entry
+        hidden = getattr(folder_tree, "hidden", {})
+        if refused is None or path not in hidden:
+            return False
+        try:
+            async for _ in graph_client._iter_pages(
+                f"{graph_client.GRAPH_URL}/users/{user_id}/mailFolders/{fid}/messages/delta",
+                params=mail_delta_initial_params("id"), headers=mail_delta_request_headers(),
+            ):
+                break
+            return False
+        except Exception as again:
+            if steady_refusal(again) != refused:
+                return False
+        print(f"[{self.worker_id}] hidden mail folder {path!r} of {user_id}: Microsoft refuses it "
+              f"({refused[0]} {refused[1]}), noted; asked again next run")
+        return await self._note_mail_exclusions(
+            snapshot, [{"path": path, "items": hidden[path]}], f"hidden_folder_refused_{refused[0]}",
+            "Microsoft refuses to read this hidden folder; asked again next run", status=refused[0], code=refused[1])
 
     async def _patch_snapshot_extra_data(
         self, snapshot_id: uuid.UUID, patch: Dict[str, Any],
@@ -26439,7 +26503,7 @@ class BackupWorker:
                             f"(no silent empty-mailbox finalize)"
                         )
                         raise
-                    await self._note_mail_exclusions(snapshot, folder_tree)
+                    await self._note_mail_exclusions(snapshot, getattr(folder_tree, "excluded", None))
                     if not folder_tree:
                         # get_mail_folder_tree swallows 403/404 silently — common
                         # on shared and room mailboxes whose tenant policy blocks
@@ -26681,6 +26745,10 @@ class BackupWorker:
                                     if "@odata.deltaLink" in page:
                                         delta_out = page["@odata.deltaLink"]
                         except Exception as e:
+                            if fid and not folder_msgs and await self._refused_hidden_folder(
+                                    graph_client, resource.external_id, snapshot, folder_tree, fid, e):
+                                totals["folders_done"] += 1
+                                return
                             fid_disp = fid[:8] if fid else "__all__"
                             totals["drain_failures"] = totals.get("drain_failures", 0) + 1
                             print(
@@ -30696,6 +30764,8 @@ class BackupWorker:
                     f"[{self.worker_id}]   [TIER1-MAIL] folder {fid[:8]} drain "
                     f"failed: {type(exc).__name__}: {exc}"
                 )
+                if pages == 0:
+                    result["error"] = exc
                 return result
             result.update(messages=msgs, tombstoned=tomb, delta_token=token, ok=True, count=count)
             return result
@@ -30863,7 +30933,7 @@ class BackupWorker:
             print(f"[{self.worker_id}]   [TIER1-MAIL] folder tree empty — non-incremental full scan this run")
             return await self._backup_mailbox_fullwalk(graph_client, resource, snapshot, tenant, message)
 
-        await self._note_mail_exclusions(snapshot, primary_tree)
+        await self._note_mail_exclusions(snapshot, getattr(primary_tree, "excluded", None))
         force_full = is_force_full_backup_message(message)
         # Load the saved cursors even on force-full: they are handed to the
         # eviction arm below so a forced bootstrap that FAILS does not leave a
@@ -30944,6 +31014,9 @@ class BackupWorker:
             res = await self._drain_tier1_folder_delta(
                 graph_client, user_id, f, saved.get(f), on_page=lambda msgs, f=f: _store_page(f, msgs),
                 on_cursor=lambda link, f=f, **kw: _record_page(f, link, **kw), resume=part_read.get(f))
+            if res.get("error") is not None:
+                res["refused"] = await self._refused_hidden_folder(
+                    graph_client, user_id, snapshot, primary_tree, f, res["error"])
             resource_progress.progress("mail folders", advance=1, total=len(to_drain))
             # Recorded the moment this folder is stored, so a turn killed while other folders are
             # still being read resumes past it (not after the whole mailbox was read).
@@ -30984,6 +31057,7 @@ class BackupWorker:
         evicted: Set[str] = set()
         bootstrapped: Set[str] = set()
         failed: List[str] = []
+        refused: List[str] = []   # hidden folders Microsoft refuses: named, not failures
         for fid, res in zip(fids, drains):
             if not saved.get(fid):
                 bootstrapped.add(fid)
@@ -30994,7 +31068,7 @@ class BackupWorker:
                 evicted.add(fid)
                 bootstrapped.add(fid)
             if not res.get("ok"):
-                failed.append(fid)
+                (refused if res.get("refused") else failed).append(fid)
                 continue
             ok_keys.add(fid)
             if res.get("delta_token"):
@@ -31232,7 +31306,7 @@ class BackupWorker:
             # incomplete point would become a Recovery anchor.
             snapshot.extra_data = {**(snapshot.extra_data or {}), "mail_secondary_gap": True}
             await self._patch_snapshot_extra_data(snapshot.id, {"mail_secondary_gap": True})
-        if not saved and not failed:
+        if not saved and not failed and not refused:
             # Every folder was bootstrapped AND everything succeeded → this
             # snapshot is a complete enumeration; type it FULL so retention's
             # anchor logic protects it. Any failure leaves INCREMENTAL.
@@ -31240,7 +31314,7 @@ class BackupWorker:
         if not saved or not keep_fids:
             # Nothing carried (no cursor, or every primary folder re-read in full): a Recovery anchor
             # when complete (or the mailbox's first run).
-            await _stamp_snapshot_origin(snapshot.id, complete=not failed and not secondary_gap)
+            await _stamp_snapshot_origin(snapshot.id, complete=not failed and not refused and not secondary_gap)
 
         from shared.copy_workflow import DeferredCopy
         if isinstance(carried, DeferredCopy):
