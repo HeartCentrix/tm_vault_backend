@@ -8997,6 +8997,7 @@ class BackupWorker:
                     except Exception as e:
                         print(f"[{self.worker_id}] [USER_MAIL] folder tree fetch failed for {user_id}: {e}")
                         folder_tree_full = {}
+                    await self._note_mail_exclusions(snapshot, folder_tree_full)
                     # The tree reader turns 403/404 into {}: a user without a mailbox is no failure.
                     if not folder_tree_full and await self._note_no_mailbox(graph_client, user_id, snapshot, "USER_MAIL"):
                         return []
@@ -19160,6 +19161,18 @@ class BackupWorker:
             snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), "no_mailbox": reason}
         return True
 
+    async def _note_mail_exclusions(self, snapshot, folder_tree) -> None:
+        """Name the mailbox folders the tree left out on purpose (graph_client.MailFolderTree.excluded) in
+        snapshots.extra_data.mail_source_exclusions, shown by the Activity API as mailSourceExclusions."""
+        left_out = getattr(folder_tree, "excluded", None)
+        if left_out and snapshot is not None:
+            note = {"mail_source_exclusions": {"teams_compliance_copies": {
+                "count": len(left_out), "reason": "Teams' own copies of chat messages; chats are backed up as chats",
+                "missing": sum(f["items"] for f in left_out), "paths": [f["path"] for f in left_out]}}}
+            await self._patch_snapshot_extra_data(snapshot.id, note)
+            # The terminal write persists the in-memory extra_data, not row-only keys.
+            snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
+
     async def _patch_snapshot_extra_data(
         self, snapshot_id: uuid.UUID, patch: Dict[str, Any],
     ) -> bool:
@@ -26426,6 +26439,7 @@ class BackupWorker:
                             f"(no silent empty-mailbox finalize)"
                         )
                         raise
+                    await self._note_mail_exclusions(snapshot, folder_tree)
                     if not folder_tree:
                         # get_mail_folder_tree swallows 403/404 silently — common
                         # on shared and room mailboxes whose tenant policy blocks
@@ -30849,6 +30863,7 @@ class BackupWorker:
             print(f"[{self.worker_id}]   [TIER1-MAIL] folder tree empty — non-incremental full scan this run")
             return await self._backup_mailbox_fullwalk(graph_client, resource, snapshot, tenant, message)
 
+        await self._note_mail_exclusions(snapshot, primary_tree)
         force_full = is_force_full_backup_message(message)
         # Load the saved cursors even on force-full: they are handed to the
         # eviction arm below so a forced bootstrap that FAILS does not leave a

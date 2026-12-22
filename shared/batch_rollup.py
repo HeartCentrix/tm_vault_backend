@@ -350,15 +350,17 @@ SNAPSHOT_ISSUE_SQL = (
     "'source_exclusions', ps.extra_data->'chat_source_exclusions', "
     "'archive', ps.extra_data::jsonb->'archive_failure_breakdown', "
     "'archive_provider_gaps', ps.extra_data::jsonb->'archive_provider_gaps', "
+    "'mail_source_exclusions', ps.extra_data::jsonb->'mail_source_exclusions', "
     "'chats', (SELECT jsonb_agg(jsonb_build_object('incomplete', v->'incomplete_chats', "
     "'incomplete_count', v->'incomplete_chat_count', 'inaccessible', v->'inaccessible_chats', "
     "'fallback', v->'export_fallback_chats', 'excluded', v->'source_exclusion_chats', 'names', v->'chat_names')) "
     "FROM jsonb_each(CASE WHEN jsonb_typeof(ps.extra_data::jsonb->'chat_catalogue_scopes') = 'object' "
     "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) "
     "WHEN ps.status::text = 'COMPLETED' AND (ps.extra_data->'chat_source_exclusions' IS NOT NULL "
-    "OR ps.extra_data->'archive_provider_gaps' IS NOT NULL) "
+    "OR ps.extra_data->'archive_provider_gaps' IS NOT NULL OR ps.extra_data->'mail_source_exclusions' IS NOT NULL) "
     "THEN jsonb_build_object('source_exclusions', ps.extra_data->'chat_source_exclusions', "
     "'archive_provider_gaps', ps.extra_data::jsonb->'archive_provider_gaps', "
+    "'mail_source_exclusions', ps.extra_data::jsonb->'mail_source_exclusions', "
     "'chats', (SELECT jsonb_agg(jsonb_build_object('excluded', v->'source_exclusion_chats', 'names', v->'chat_names')) "
     "FROM jsonb_each(CASE WHEN jsonb_typeof(ps.extra_data::jsonb->'chat_catalogue_scopes') = 'object' "
     "THEN ps.extra_data::jsonb->'chat_catalogue_scopes' END) AS sc(k, v))) END")
@@ -422,6 +424,7 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, An
 
     archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
     10 folder groups). archiveProviderGaps: archive folders recorded as Microsoft's, any status.
+    mailSourceExclusions: mailbox folders left out on purpose (Teams' copies of chats), same row form, any status.
     chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when the run recorded them. chatSourceExclusions counts published metadata without file bytes.
     attachmentsSkipped counts missing mail attachments by reason for any status.
     """
@@ -436,14 +439,15 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, An
     archive = issue.get("archive")
     if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
         out["archiveGaps"] = archive
-    noted = issue.get("archive_provider_gaps")
-    if isinstance(noted, dict) and noted:
-        # Archive folders Microsoft lists as gone or counts but never lists, the same on every read:
-        # recorded (the run is not PARTIAL for them), read again next run (ArchiveCapture.provider_gaps).
-        out["archiveProviderGaps"] = [{"kind": kind, "reason": g.get("reason"), "folders": g.get("count"),
-                                       "httpStatus": g.get("status"), "code": g.get("code"),
-                                       "missing": g.get("missing"), "paths": g.get("paths") or []}
-                                      for kind, g in sorted(noted.items()) if isinstance(g, dict)]
+    # Archive folders Microsoft lists as gone or counts but never lists, the same on every read:
+    # recorded (the run is not PARTIAL for them), read again next run (ArchiveCapture.provider_gaps).
+    for key, shown in (("archive_provider_gaps", "archiveProviderGaps"), ("mail_source_exclusions", "mailSourceExclusions")):
+        noted = issue.get(key)
+        if isinstance(noted, dict) and noted:
+            out[shown] = [{"kind": kind, "reason": g.get("reason"), "folders": g.get("count"),
+                           "httpStatus": g.get("status"), "code": g.get("code"),
+                           "missing": g.get("missing"), "paths": g.get("paths") or []}
+                          for kind, g in sorted(noted.items()) if isinstance(g, dict)]
     _chat_gaps(issue, out)
     if isinstance(attachments_skipped, dict):
         skipped = {k: v for k, v in attachments_skipped.items() if isinstance(v, int) and v > 0}

@@ -8,8 +8,10 @@ and as the fallback whenever the listing cannot be trusted."""
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from shared.graph_client import GraphClient
 
@@ -30,8 +32,8 @@ def _patch(monkeypatch, pages, *, walk=None, seen=None):
         (seen if seen is not None else []).append((url, dict(params or {}), dict(headers or {})))
         if isinstance(pages, Exception):
             raise pages
-        for p in pages:
-            yield {"value": p}
+        for p in pages:   # as measured: hidden folders come only when asked for
+            yield {"value": [f for f in p if not f.get("isHidden") or (params or {}).get("includeHiddenFolders") == "true"]}
 
     async def fake_get(self, url, params=None, **kw):
         if "/beta/" in url:
@@ -62,9 +64,118 @@ def test_path_only_entries_without_stats(monkeypatch):
     assert asyncio.run(_client().get_mail_folder_tree("u1")) == {"inbox": "/Inbox", "a": "/Inbox/A"}
 
 
-def test_hidden_folders_and_their_subtrees_stay_out_like_the_walk(monkeypatch):
-    _patch(monkeypatch, [[_folder("inbox", "Inbox"), _folder("h", "Hidden", hidden=True), _folder("hc", "Child", "h")]])
-    assert asyncio.run(_client().get_mail_folder_tree("u1")) == {"inbox": "/Inbox"}
+def test_hidden_folders_and_their_subtrees_are_in_the_tree(monkeypatch):
+    # Dev tenant 2026-12-22: 620 and 1,606 mails in a hidden folder, 0 stored, both runs COMPLETED.
+    _patch(monkeypatch, [[_folder("inbox", "Inbox"), _folder("h", "Hidden", hidden=True, total=620),
+                          _folder("hc", "Child", "h", total=5)]])
+    tree = asyncio.run(_client().get_mail_folder_tree("u1", with_stats=True))
+    assert {k: (v["path"], v["totalItemCount"]) for k, v in tree.items()} == {
+        "inbox": ("/Inbox", 0), "h": ("/Hidden", 620), "hc": ("/Hidden/Child", 5)}
+    assert not tree.excluded
+
+
+def _walk_get(folders, seen):
+    """/mailFolders and /childFolders as Microsoft documents them: hidden ones only with includeHiddenFolders=true."""
+    async def get(self, url, params=None, **kw):
+        params = dict(params or {})
+        seen.append((url, params))
+        if "/beta/" in url:
+            return {"value": [{"id": "h", "sizeInBytes": 777}] if params.get("includeHiddenFolders") == "true" else []}
+        parent = url.split("/mailFolders/")[1].split("/")[0] if url.endswith("/childFolders") else ROOT
+        return {"value": [dict(f, childFolderCount=sum(c["parentFolderId"] == f["id"] for c in folders))
+                          for f in folders if f["parentFolderId"] == parent
+                          and (not f["isHidden"] or params.get("includeHiddenFolders") == "true")]}
+    return get
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_the_walk_lists_hidden_folders_too(monkeypatch, batch):
+    """The fallback (listing refused, e.g. 403 ErrorQuotaExceeded on a full mailbox) must not lose them again."""
+    from shared.graph_batch import BatchClient
+    folders, seen = [_folder("inbox", "Inbox"), _folder("h", "Hidden", hidden=True, total=620),
+                     _folder("hc", "Child", "h", hidden=True, total=5)], []
+    get = _walk_get(folders, seen)
+
+    async def no_listing(self, user_id, with_stats):
+        return None
+
+    async def batched(self, reqs):
+        if not batch:
+            raise RuntimeError("batch down")
+        out = {}
+        for r in reqs:
+            url, _, query = r.url.partition("?")
+            out[r.id] = SimpleNamespace(status=200, body=await get(None, url, dict(q.split("=", 1) for q in query.split("&"))))
+        return out
+    monkeypatch.setattr(GraphClient, "_mail_folder_tree_delta", no_listing)
+    monkeypatch.setattr(GraphClient, "_get", get)
+    monkeypatch.setattr(BatchClient, "batch", batched)
+    tree = asyncio.run(_client().get_mail_folder_tree("u1", with_stats=True))
+    assert {k: (v["path"], v["totalItemCount"]) for k, v in tree.items()} == {
+        "inbox": ("/Inbox", 0), "h": ("/Hidden", 620), "hc": ("/Hidden/Child", 5)}
+    assert tree["h"]["sizeInBytes"] == 777   # the size that catches count-neutral changes, as for visible folders
+
+
+TEAMS = [_folder("inbox", "Inbox"), _folder("ch", "Conversation History"),
+         _folder("tc", "Team Chat", "ch", hidden=True, total=300), _folder("sub", "Sub", "tc", total=9),
+         _folder("tmd", "TeamsMessagesData", hidden=True, total=126),
+         _folder("mine", "Team Chat", "inbox", hidden=True, total=2), _folder("vis", "TeamsMessagesData", "inbox", total=1)]
+TEAMS_TREE = {"inbox": "/Inbox", "ch": "/Conversation History", "mine": "/Inbox/Team Chat", "vis": "/Inbox/TeamsMessagesData"}
+TEAMS_LEFT_OUT = {"/Conversation History/Team Chat": 300, "/TeamsMessagesData": 126}
+
+
+def test_teams_compliance_copies_are_left_out_and_named(monkeypatch):
+    _patch(monkeypatch, [TEAMS])
+    tree = asyncio.run(_client().get_mail_folder_tree("u1"))
+    assert tree == TEAMS_TREE
+    assert {f["path"]: f["items"] for f in tree.excluded} == TEAMS_LEFT_OUT
+
+
+def test_the_walk_leaves_out_and_names_them_too(monkeypatch):
+    from shared.graph_batch import BatchClient
+
+    async def no_listing(self, user_id, with_stats):
+        return None
+
+    async def down(self, reqs):
+        raise RuntimeError("batch down")
+    monkeypatch.setattr(GraphClient, "_mail_folder_tree_delta", no_listing)
+    monkeypatch.setattr(GraphClient, "_get", _walk_get(TEAMS, []))
+    monkeypatch.setattr(BatchClient, "batch", down)
+    tree = asyncio.run(_client().get_mail_folder_tree("u1", with_stats=True))
+    assert {k: v["path"] for k, v in tree.items()} == TEAMS_TREE
+    assert {f["path"]: f["items"] for f in tree.excluded} == TEAMS_LEFT_OUT
+
+
+@pytest.mark.parametrize("root", ["archive", "recoverableitemsroot"])
+def test_secondary_roots_are_listed_as_before(monkeypatch, root):
+    seen = []
+
+    async def get(self, url, params=None, **kw):
+        seen.append((url, dict(params or {})))
+        return {"id": "r", "displayName": "Root", "childFolderCount": 1} if url.endswith(root) else {"value": []}
+    monkeypatch.setattr(GraphClient, "_get", get)
+    from shared.graph_batch import BatchClient
+
+    async def down(self, reqs):
+        seen.extend((r.url, {}) for r in reqs)
+        raise RuntimeError("batch down")
+    monkeypatch.setattr(BatchClient, "batch", down)
+    asyncio.run(_client().get_mail_folder_tree("u1", well_known_root=root))
+    assert len(seen) == 3 and not any("includeHiddenFolders" in u or "includeHiddenFolders" in p for u, p in seen)
+
+
+def test_restore_into_the_original_path_finds_a_hidden_folder(monkeypatch):
+    """Without includeHiddenFolders the lookup answers [] for an existing hidden folder (dev tenant
+    2026-12-22): the restore would go on to create a folder of a name that is taken."""
+    async def get(self, url, params=None, **kw):
+        return {"value": [{"id": "h"}] if "includeHiddenFolders=true" in url else []}
+
+    async def post(self, url, body, **kw):
+        raise AssertionError("the folder exists")
+    monkeypatch.setattr(GraphClient, "_get", get)
+    monkeypatch.setattr(GraphClient, "_post", post)
+    assert asyncio.run(_client().ensure_mail_folder_path("u1", "primary", "/TM6-Hidden/Child")) == "h"
 
 
 def test_an_unresolvable_parent_falls_back_to_the_walk(monkeypatch):
