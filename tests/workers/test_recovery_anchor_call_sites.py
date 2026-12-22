@@ -29,7 +29,7 @@ def test_tier1_persists_the_secondary_gap_in_the_row_not_only_in_memory():
 
 def test_tier1_origin_covers_no_cursor_and_every_folder_reread_and_never_a_gap():
     body = _method_src("_backup_mailbox_delta")
-    i = body.index("await _stamp_snapshot_origin(snapshot.id, complete=not failed and not secondary_gap)")
+    i = body.index("await _stamp_snapshot_origin(snapshot.id, complete=not failed and not refused and not secondary_gap)")
     assert body.rfind("if not saved or not keep_fids:", 0, i) > body.rfind("\n        if ", 0, i) - 1
 
 

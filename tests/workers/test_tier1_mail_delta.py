@@ -259,7 +259,7 @@ def test_persist_failures_hold_back_cursors():
 
 
 def test_full_type_only_when_nothing_failed():
-    assert "if not saved and not failed:" in _method_src("_backup_mailbox_delta")
+    assert "if not saved and not failed and not refused:" in _method_src("_backup_mailbox_delta")
 
 
 def test_force_full_evicts_every_stale_cursor():
