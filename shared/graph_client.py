@@ -389,6 +389,27 @@ def _graph_error_trailer(body: bytes) -> bool:
     return isinstance(inner, dict) and bool(inner.get("request-id") and inner.get("date"))
 
 
+# Teams keeps its own copies of chat messages in these hidden folders for eDiscovery ("aren't designed to be directly
+# accessible to users or administrators", learn.microsoft.com/purview/retention-policies-teams). They are not mail and
+# the chats are backed up as chats. A translated folder name does not match and is backed up: a copy too many, no loss.
+_TEAMS_COPY_FOLDERS = {"/TeamsMessagesData", "/Conversation History/Team Chat"}   # since 2020, and before
+
+
+class MailFolderTree(dict):
+    """folder id -> path (or stats). ``excluded``: the service folders left out with their subfolders, [{path, items}],
+    for the caller to name in the snapshot's details."""
+
+    def __init__(self):
+        super().__init__()
+        self.excluded: List[Dict[str, Any]] = []
+
+    def leaves_out(self, folder: Dict[str, Any], path: str) -> bool:
+        if not folder.get("isHidden") or path not in _TEAMS_COPY_FOLDERS:
+            return False
+        self.excluded.append({"path": path, "items": int(folder.get("totalItemCount") or 0)})
+        return True
+
+
 class GraphClient:
     """Client for Microsoft Graph API calls with multi-app support"""
 
@@ -6483,6 +6504,9 @@ class GraphClient:
     ):
         """Return a flat map: folder_id → full path like "/Inbox/Subfolder".
 
+        Hidden folders of the primary mailbox are in the map like any other; only Teams' own copies
+        of chat messages are left out, listed in ``.excluded`` (MailFolderTree).
+
         If well_known_root is provided (e.g., 'archive', 'recoverableitemsroot'),
         starts the walk at that special folder instead of the primary mailbox.
         Returns empty dict if the root folder doesn't exist (no archive license,
@@ -6515,7 +6539,9 @@ class GraphClient:
         yields conservative "drain everything" behavior instead of
         all-zero fingerprints that would wrongly SKIP every folder.
         """
-        sel_base = "id,displayName,childFolderCount"
+        sel_base = "id,displayName,childFolderCount,isHidden"
+        # Microsoft leaves hidden folders out of these listings unless asked.
+        hidden_too = {} if well_known_root else {"includeHiddenFolders": "true"}
         sel_stats = (
             sel_base + ",totalItemCount,unreadItemCount"
             if with_stats else sel_base
@@ -6559,13 +6585,13 @@ class GraphClient:
         else:
             top = await _fetch_roots(
                 f"{self.GRAPH_URL}/users/{user_id}/mailFolders",
-                {"$top": "200"},
+                {"$top": "200", **hidden_too},
             )
             if top is None:
                 return {}
             roots = top.get("value", []) or []
 
-        tree: Dict[str, Any] = {}
+        tree = MailFolderTree()
 
         def _entry(folder: Dict[str, Any], path: str) -> Any:
             if not with_stats or stats_degraded:
@@ -6602,16 +6628,19 @@ class GraphClient:
                 try:
                     resp = await self._get(
                         f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{fid}/childFolders",
-                        params={"$top": "200", "$select": sel_stats},
+                        params={"$top": "200", "$select": sel_stats, **hidden_too},
                     )
                 except httpx.HTTPStatusError as e:
                     if e.response.status_code in (403, 404):
                         return []
                     raise
-                children = resp.get("value", []) or []
-                for c in children:
+                children = []
+                for c in resp.get("value", []) or []:
                     name = c.get("displayName") or "(unnamed)"
                     cpath = f"{base}/{name}"
+                    if tree.leaves_out(c, cpath):
+                        continue
+                    children.append(c)
                     cid = c.get("id")
                     if cid:
                         tree[cid] = _entry(c, cpath)
@@ -6650,7 +6679,8 @@ class GraphClient:
                 reqs.append(_BR(
                     id=rid,
                     method="GET",
-                    url=f"/users/{user_id}/mailFolders/{pid}/childFolders?$top=200&$select={sel_stats}",
+                    url=f"/users/{user_id}/mailFolders/{pid}/childFolders?$top=200&$select={sel_stats}"
+                        + "".join(f"&{k}={v}" for k, v in hidden_too.items()),
                 ))
 
             try:
@@ -6673,6 +6703,8 @@ class GraphClient:
                 for c in children:
                     name = c.get("displayName") or "(unnamed)"
                     cpath = f"{base}/{name}"
+                    if tree.leaves_out(c, cpath):
+                        continue
                     cid = c.get("id")
                     if cid:
                         tree[cid] = _entry(c, cpath)
@@ -6688,6 +6720,8 @@ class GraphClient:
             rid = r.get("id")
             rname = r.get("displayName") or "(unnamed)"
             rpath = f"/{rname}"
+            if tree.leaves_out(r, rpath):
+                continue
             if rid:
                 tree[rid] = _entry(r, rpath)
                 parent_paths[rid] = rpath
@@ -6724,7 +6758,7 @@ class GraphClient:
         try:
             beta = await self._get(
                 f"{self.GRAPH_URL.replace('/v1.0', '/beta')}/users/{user_id}/mailFolders",
-                params={"$top": "200", "$select": "id,sizeInBytes"},
+                params={"$top": "200", "$select": "id,sizeInBytes", "includeHiddenFolders": "true"},
             )
             for f in beta.get("value", []) or []:
                 fid = f.get("id")
@@ -6738,14 +6772,15 @@ class GraphClient:
     async def _mail_folder_tree_delta(self, user_id: str, with_stats: bool) -> Optional[Dict[str, Any]]:
         """The primary mailbox tree (same shape as the walk) from one paged mailFolders/delta
         listing, or None when it cannot be trusted (request failed, or a folder's parent chain does
-        not reach the one root): the caller then walks. Hidden folders and their subtrees are left
-        out, as the walk's /mailFolders and /childFolders listings leave them out."""
-        select = "id,displayName,parentFolderId,isHidden" + (",totalItemCount,unreadItemCount" if with_stats else "")
+        not reach the one root): the caller then walks. includeHiddenFolders is documented for the
+        plain listings only; the delta honours it too (measured 2026-12-22: same folders as the walk)."""
+        select = "id,displayName,parentFolderId,isHidden,totalItemCount,unreadItemCount"
         rows: Dict[str, Dict[str, Any]] = {}
         try:
             async for page in self._iter_pages(
                     f"{self.GRAPH_URL}/users/{user_id}/mailFolders/delta",
-                    params={"$select": select}, headers={"Prefer": "odata.maxpagesize=999"}):
+                    params={"$select": select, "includeHiddenFolders": "true"},
+                    headers={"Prefer": "odata.maxpagesize=999"}):
                 for f in page.get("value", []) or []:
                     if f.get("id") and not f.get("@removed"):
                         rows[f["id"]] = f
@@ -6758,7 +6793,8 @@ class GraphClient:
                 print(f"[GraphClient] folder listing for {user_id} has {len(roots)} roots; walking the tree")
             return None
         root = roots.pop()
-        paths: Dict[str, Optional[str]] = {}   # fid -> path; None = hidden (itself or an ancestor)
+        tree = MailFolderTree()
+        paths: Dict[str, Optional[str]] = {}   # fid -> path; None = left out (itself or an ancestor)
 
         def resolve(fid: str) -> Optional[str]:
             chain = []
@@ -6770,11 +6806,12 @@ class GraphClient:
             base = paths[fid] if fid != root else ""
             for cid in reversed(chain):
                 f = rows[cid]
-                base = None if base is None or f.get("isHidden") else f"{base}/{f.get('displayName') or '(unnamed)'}"
+                if base is not None:
+                    base = f"{base}/{f.get('displayName') or '(unnamed)'}"
+                    base = None if tree.leaves_out(f, base) else base
                 paths[cid] = base
             return base
 
-        tree: Dict[str, Any] = {}
         try:
             for fid, f in rows.items():
                 path = paths[fid] if fid in paths else resolve(fid)
@@ -6916,6 +6953,8 @@ class GraphClient:
         # concrete parent_id, both tiers use the same /mailFolders/{id}/
         # childFolders endpoint.
         is_primary_root = tier == "primary" or tier not in self._MAIL_TIER_ROOTS
+        # An existing hidden folder is not in the answer unless asked for: its mails would not go back into it.
+        hidden_too = "&includeHiddenFolders=true" if is_primary_root else ""
         if is_primary_root:
             root_list_path = f"/users/{user_id}/{root_segment}"
             root_create_path = f"/users/{user_id}/{root_segment}"
@@ -6931,7 +6970,7 @@ class GraphClient:
                 lookup_url = f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{parent_id}/childFolders"
             # $filter on displayName; Graph matches exactly (case-sensitive).
             safe_name = name.replace("'", "''")
-            list_url = f"{lookup_url}?$filter=displayName eq '{safe_name}'&$top=1"
+            list_url = f"{lookup_url}?$filter=displayName eq '{safe_name}'&$top=1{hidden_too}"
             try:
                 resp = await self._get(list_url)
             except Exception as e:

@@ -207,4 +207,4 @@ def test_plain_walk_unchanged(monkeypatch):
     tree = _run_tree(monkeypatch, fake_get)  # with_stats=False
     assert tree["f-inbox"] == "/Inbox"
     for params in calls:
-        assert params.get("$select") == "id,displayName,childFolderCount"
+        assert params.get("$select") == "id,displayName,childFolderCount,isHidden"
