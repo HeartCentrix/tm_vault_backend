@@ -1890,9 +1890,10 @@ def archive_source_visibility(graph_client):
 async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, worker_id, force_full,
                                settings, fence, copy_capture, factory=None, persist_batch=None):
     from shared.archive_capture import ArchiveCapture, ArchiveConflict, archive_final_gate, canonical_base
-    from shared.archive_provider import export_items, export_items_spooled, export_base, ArchiveExportOversize
+    from shared.archive_provider import export_items, export_items_spooled, export_base, item_error, ArchiveExportOversize
     from shared.provider_read import ProviderReadError
-    from shared.provider_runtime import provider_transfer_scope
+    from shared.provider_admission import ProviderDeferred
+    from shared.provider_runtime import current_execution, defer_provider, provider_transfer_scope
     from shared.copy_workflow import seal_current_copy
     if factory is None:
         from shared.database import async_session_factory
@@ -2029,7 +2030,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                     await ledger.fail_items(ids, 'invalid_export_identity')
                     return {}
                 entries[entry['itemId']] = entry
-            pairs, redirects = [], {}
+            pairs, redirects, errors = [], {}, []
             for row in chunk:
                 entry = entries.get(row['external_id'])
                 if entry is None:
@@ -2048,12 +2049,14 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                     if target:
                         redirects.setdefault(target, []).append(row)
                     else:
-                        await ledger.fail_items([row['external_id']], 'export_item_error')
+                        errors.append((row, *item_error(err)))
                     continue
                 item = {'id': row['external_id'], 'changeKey': row['change_key'], 'type': row['item_type'],
                     '_folder_id': row['folder_id'], '_folder_path': row['display_path'],
                     '_mailbox_id': row['location'].split('/mailboxes/', 1)[1].split('/folders')[0]}
                 pairs.append((item, entry))
+            if errors:
+                await ledger.item_errors(errors)
             if pairs:
                 receipts = await persist_batch(pairs)
                 if not isinstance(receipts, list):
@@ -2075,14 +2078,23 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                 for values in routes.values():
                     await process(values)
 
-        tasks = [asyncio.create_task(export_worker()) for _ in range(max(1, settings.ARCHIVE_EXPORT_CONCURRENCY))]
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        while True:
+            tasks = [asyncio.create_task(export_worker()) for _ in range(max(1, settings.ARCHIVE_EXPORT_CONCURRENCY))]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            # Nothing else is left: the items Exchange was too busy for, off the provider slot while they wait.
+            due, wait = await ledger.retry_busy()
+            if not due and wait is None:
+                break
+            if not due and current_execution() is not None:
+                defer_provider(ProviderDeferred(None, max(1.0, wait), stage='archive_item_busy'))
+            mark_progress()
+            await asyncio.sleep(0 if due else wait)
         if guard_error:
             raise guard_error[0]
         mark_progress('archive finalize')

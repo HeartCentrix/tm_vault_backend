@@ -305,3 +305,29 @@ async def test_truncated_export_body_is_retried_within_the_bounded_budget(monkey
     with pytest.raises(ProviderReadError) as raised:
         async with export_items_spooled(graph(99),URL,['big'],timeout=10): pass
     assert raised.value.stage == 'archive_export_truncated' and len(calls) == 4
+
+
+@pytest.mark.parametrize('code, busy', [
+    # documented EWS names (never provoked live): learn.microsoft.com/exchange/client-developer/web-service-reference/responsecode
+    ('ErrorServerBusy', True), ('ErrorInsufficientResources', True), ('ErrorMailboxStoreUnavailable', True),
+    ('ErrorTimeoutExpired', True), ('ErrorExceededConnectionCount', True), ('ErrorInternalServerTransientError', True),
+    ('ErrorBatchProcessingStopped', True), ('ErrorMailboxMoveInProgress', True), ('ErrorConnectionFailed', True),
+    ('ErrorADUnavailable', True), ('ServerBusy', True), ('Microsoft.Exchange.Data.Storage.ServerBusyException', True),
+    # seen live on other Exchange routes
+    ('ApplicationThrottled', True), ('ErrorTooManyObjectsOpened', True), ('TooManyRequests', True),
+    # seen live on exportItems
+    ('ItemNotFound', False), ('Microsoft.M365.Core.IdSerialization.InvalidIdMalformedException', False),
+    ('System.ArgumentException', False),
+    ('ErrorItemCorrupt', False), ('ErrorInternalServerError', False), ('ErrorAccessDenied', False),
+    ('ErrorInvalidIdTooManyAttachmentLevels', False), ('ErrorFreeBusyGenerationFailed', False), (None, False),
+])
+def test_an_items_error_code_says_later_or_no(code, busy):
+    from shared.archive_provider import item_error
+    assert item_error({'code': code, 'message': 'x'}) == (code, None, busy)
+    assert item_error({'code': 'generic', 'innerError': {'code': code}}) == ('generic', code, busy)
+
+
+def test_an_items_error_never_carries_its_message_or_an_unsafe_code():
+    from shared.archive_provider import item_error
+    assert item_error({'code': 'has spaces and a subject', 'message': 'subject'}) == (None, None, False)
+    assert item_error('text') == item_error(None) == (None, None, False)
