@@ -1422,6 +1422,14 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         errors.append(f"chat source enumeration did not complete ({type(exc).__name__})")
     await cancel_check()
     finished = datetime.now(timezone.utc)
+    still_owed = False
+    if hash_links and not errors and not incomplete:
+        # Files the heal could not ask for (an outage): the next runs try again, three in all.
+        from shared.chat_capture import hash_link_debt
+        from shared.snapshot_reuse import items_snapshot_id
+        async with session_factory() as session:
+            rows_in = await items_snapshot_id(session, snapshot_id)
+        still_owed = bool(await hash_link_debt(session_factory, snapshot_id=rows_in))
     async def finish(session):
         snapshot = await lock_chat_catalogue_snapshot(session, snapshot_id=snapshot_id,
             snapshot_lease_token=snapshot_lease_token, partition_id=partition_id,
@@ -1437,7 +1445,8 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             .where(SnapshotChatInventory.snapshot_id == snapshot_id)) or 0
         complete = not errors and not incomplete and completed == planned
         if partition_id is None and allowed is None and _delta_enabled():
-            pending = ((await session.get(Resource, resource_id)).extra_data or {}).get("chat_delta_pending") or {}
+            saved = (await session.get(Resource, resource_id)).extra_data or {}
+            pending, heal_runs = saved.get("chat_delta_pending") or {}, int(saved.get("chat_hash_link_runs") or 0) + 1
             if pending.get("snapshot_id") == str(snapshot_id):
                 # A partial attempt cannot authorize a new delta checkpoint. Keep the
                 # verified cursor even on failure, and never clear another turn's pending round.
@@ -1447,10 +1456,12 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                     update["chat_delta_cursor"] = {
                         "link": pending["link"], "snapshot_id": str(snapshot_id),
                         "principal": pending["principal"], "scope": pending["scope"]}
-                    if pending.get("hash_links"):
+                    if pending.get("hash_links") and still_owed and heal_runs < 3:
+                        update["chat_hash_link_runs"] = heal_runs
+                    elif pending.get("hash_links"):
                         update["chat_hash_links"] = str(snapshot_id)
-                await _merge_resource_metadata(session, resource_id, update, drop=("chat_delta_pending",),
-                                               expected_pending=pending)
+                await _merge_resource_metadata(session, resource_id, update, drop=(
+                    "chat_delta_pending", *(["chat_hash_link_runs"] if "chat_hash_links" in update else [])), expected_pending=pending)
         outcome = "complete" if complete else ("partial" if known or result["item_count"] else "failed")
         turn.update(incomplete=len(incomplete), refused=len(refused), outcome=outcome)
         # extra_data.failure_reason (UI/API): which chats are incomplete and why, then resource-level problems.

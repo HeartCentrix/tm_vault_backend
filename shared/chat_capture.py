@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 from collections import Counter, OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
@@ -286,8 +287,8 @@ class ChatObservationLedger:
                        frames, details, self._label())
 
     def record_binary_failure(self, observation, kind, child, parent_id, error, stats, pending, repeated=None):
-        """Only a settled source absence may replace a required binary with metadata. ``repeated``:
-        evidence from ``_repeated_refusal`` that Microsoft answered the same way on earlier runs."""
+        """Only a settled source absence may replace a required binary with metadata. ``repeated``: evidence that
+        Microsoft answered the same way on earlier runs (``_repeated_refusal``), or the record that stands (``_kept_record``)."""
         graph_id = child["id"]
         settled = _source_unavailable(error, kind, graph_id)
         if isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child):
@@ -299,12 +300,12 @@ class ChatObservationLedger:
         if no_url:
             settled, evidence = True, {"reason": "no_reference_url"}
             self.exclusions["no_reference_url", None, None] += 1
-        elif repeated:
+        elif repeated is not None:
             settled, evidence = True, repeated
-            self.exclusions[evidence["reason"], evidence["http_status"], evidence["code"]] += 1
+            self.exclusions[evidence.get("reason"), evidence.get("http_status"), evidence.get("code")] += 1
             # Still recorded as this run's failure: the next run counts it, a success ends the streak.
             self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"),
-                         url=child.get("contentUrl"), name=child.get("name"), settled_as=evidence["reason"])
+                         url=child.get("contentUrl"), name=child.get("name"), settled_as=evidence.get("reason") or "kept")
         elif settled and kind == "CHAT_ATTACHMENT":
             evidence = _file_exclusion(error, child.get("contentUrl"))
             code = evidence.get("code")
@@ -674,6 +675,41 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     return {"reason": "repeated_refusal", "http_status": status, "code": _identifier(getattr(error, "code", None))}
 
 
+def _transient(error):
+    """Nobody answered: throttled, a server error (also of a lookup on the way), no connection."""
+    details = getattr(error, "target_diagnostics", None) or {}
+    status = error.status_code if error.status_code is not None else details.get("lookup_status")
+    return bool(getattr(error, "retry_after", None)) or status == 429 or (status or 0) >= 500 or (status is None and not details)
+
+
+async def _kept_record(factory, scope, graph_id, parent_id, error):
+    """The exclusion a file already has when asking for it again proved nothing (``lookup_failed``: it was not found
+    either), or None: not settled before, or the last backup has its bytes. Asking again may only improve a record: an
+    unreadable link form or a refused lookup is no news, so the record stands, marked ``asked_again`` with the answer,
+    and hash_link_debt does not name it any more. A transient failure leaves it as it is, still owed."""
+    if not getattr(error, "lookup_failed", False):
+        return None
+
+    async def find(session):   # the record of the newest backup that has the file
+        return (await session.execute(select(ChatItemVersion.payload, ChatItemVersion.object_id)
+            .outerjoin(ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id)
+            .outerjoin(SnapshotChatInventory, SnapshotChatInventory.inventory_id == ChatInventoryItem.inventory_id).where(
+            ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
+            ChatItemVersion.item_type == "CHAT_ATTACHMENT", func.md5(ChatItemVersion.graph_id) == hashlib.md5(graph_id.encode()).hexdigest(),
+            ChatItemVersion.graph_id == graph_id, ChatItemVersion.parent_graph_id == parent_id).group_by(ChatItemVersion.id)
+            .order_by(func.greatest(ChatItemVersion.created_at, func.max(SnapshotChatInventory.finished_at)).desc()).limit(1))).first()
+    row = await run_catalogue_transaction(factory, find)
+    if row is None or row.object_id is not None or (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True:
+        return None
+    record = dict(row.payload.get(SOURCE_EXCLUSION_FIELD) or {})
+    if not _transient(error) and "asked_again" not in record and "link_readings" not in record:
+        details = getattr(error, "target_diagnostics", None) or {}
+        record["asked_again"] = {field: value for field, value in (
+            ("stage", details.get("lookup_stage") or details.get("rejection_rule")), ("lookup_status", details.get("lookup_status")),
+            ("http_status", error.status_code), ("code", _identifier(getattr(error, "code", None)))) if value is not None}
+    return record
+
+
 async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload):
     """Resolve the current reference first. A rejected or stale link can still have
     a verified drive/item ID for this exact tenant, chat, message and attachment."""
@@ -708,7 +744,11 @@ async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
                   graph_id, parent_id, payload, stage, file_versions=None, hosted_marker=None, file_inflight=None,
                   deferred=None):
     file = item_type == "CHAT_ATTACHMENT"
-    raw = await _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload) if file else None
+    try:
+        raw = await _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload) if file else None
+    except ChatGraphError as exc:
+        exc.lookup_failed = True   # nothing is known about the file: see _kept_record
+        raise
     payload = dict(payload)
     if file and isinstance(raw.get("file"), dict) and isinstance(raw["file"].get("mimeType"), str):
         payload["captured_content_type"] = raw["file"]["mimeType"]
@@ -989,6 +1029,8 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
                 raise
             except Exception as exc:
                 repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc) if kind == "CHAT_ATTACHMENT" else None
+                if repeated is None and kind == "CHAT_ATTACHMENT" and not _source_unavailable(exc, kind, child["id"]):
+                    repeated = await _kept_record(factory, scope, child["id"], identifier, exc)
                 settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)
                 trace["end"] = "metadata_only" if settled else "unresolved"
                 shape(child, "settled" if settled else "unresolved")
@@ -1577,7 +1619,8 @@ _HASH_LINK_DEBT = f"""
             OR v.graph_id ~* '^[0-9a-f]{{{{8}}}}(-[0-9a-f]{{{{4}}}}){{{{3}}}}-[0-9a-f]{{{{12}}}}$')
        AND v.payload ->> '{SOURCE_UNAVAILABLE_FIELD}' = 'true'
        AND COALESCE(v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'reason', 'not_found') IN ('not_found', 'not_listed')
-       AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL"""
+       AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL
+       AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' -> 'asked_again' IS NULL"""
 
 
 async def hash_link_debt(session_factory, *, inventory_id=None, snapshot_id=None) -> dict:
@@ -1797,7 +1840,8 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
         try:
             owed = await _hash_link_messages(session_factory, source, scope, inventory.id, newest)
         except ChatGraphError as exc:
-            return fallback(f"hash_link_failed_{getattr(exc, 'status_code', None)}")
+            logger.info("chat_hash_link_postponed chat=%s status=%s", scope.chat_id, getattr(exc, "status_code", None))
+            owed = [], set()   # still owed; the change itself is captured
         if owed is None:
             return fallback("hash_link_many")
         records, removed = [*records, *owed[0]], owed[1]
@@ -2190,10 +2234,16 @@ async def reconcile_unchanged_chat(*, scope, source, storage, session_factory, f
     provenance = {"reconciled_from_attempt": str(attempt.id), "source_observed_at": observed.isoformat(),
                   "latest_message_change": latest.isoformat() if latest else None}
     async with capture_budget():
+        # What the chat already has stands when asking again fails: its files stay owed, its status stays COMPLETE.
+        stands = functools.partial(reuse_unchanged_chat, scope=scope, graph_client=source, session_factory=session_factory,
+            folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, frozen=frozen)
         try:
             owed = await _hash_link_messages(session_factory, source, scope, inventory.id) if hash_links else ([], set())
-        except ChatGraphError:
-            owed = None
+        except ChatGraphError as exc:
+            logger.info("chat_hash_link_postponed chat=%s status=%s", scope.chat_id, getattr(exc, "status_code", None))
+            if not due:
+                return await stands()
+            owed = [], set()
         if owed is None or (frozen and owed[1]):
             return None   # a former member keeps what they have, also when the message or the chat is gone
         if due:
@@ -2208,6 +2258,9 @@ async def reconcile_unchanged_chat(*, scope, source, storage, session_factory, f
                             "hash_link_messages": len(owed[0])},
                 folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash,
                 label="chat_hash_link_capture")
+            if result is None:
+                logger.info("chat_hash_link_postponed chat=%s reason=%s", scope.chat_id, reason)
+                return await stands()
     if result is None:
         logger.info("chat_reconcile_fallback chat=%s reason=%s", scope.chat_id, reason)
     return result
