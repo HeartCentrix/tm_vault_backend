@@ -2,6 +2,7 @@
 opaque sharing links each, every run, no feed cursor), over the build's own resolver; only the HTTP edge is replaced."""
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
 import importlib.util
 from pathlib import Path
@@ -14,6 +15,7 @@ from shared import models
 from test_chat_capture_postgres import Storage
 from test_chat_catalogue_entry_postgres import api, delta_cursor, delta_source, legacy_scope, source_adapter
 from test_chat_catalogue_postgres import store
+from test_chat_changed_only_postgres import msg
 
 _spec = importlib.util.spec_from_file_location(
     "certificate_lookup_edge", Path(__file__).parents[1] / "shared" / "test_chat_certificate_lookup.py")
@@ -162,3 +164,68 @@ async def test_without_any_certificate_the_run_says_so_until_one_is_configured(s
         certificate(True)
         assert (await cycle())[1]["outcome"] == "complete"
         assert list(storage.objects.values()) == [b"bytes"]
+
+
+async def _files(store, scope, storage):
+    """{attachment id: (stored bytes or None, exclusion, current name if it changed)} of the backup's chat "links"."""
+    from shared.snapshot_reuse import items_snapshot_id
+    async with store.factory() as session:
+        held_by = await items_snapshot_id(session, scope.snapshot_id)
+        rows = (await session.execute(select(models.ChatItemVersion.graph_id, models.ChatItemVersion.payload, models.ChatItemVersion.content)
+            .join(models.ChatInventoryItem, models.ChatInventoryItem.version_id == models.ChatItemVersion.id)
+            .join(models.SnapshotChatInventory, models.SnapshotChatInventory.inventory_id == models.ChatInventoryItem.inventory_id)
+            .where(models.SnapshotChatInventory.snapshot_id == held_by, models.SnapshotChatInventory.chat_id == "links",
+                   models.ChatItemVersion.item_type == "CHAT_ATTACHMENT"))).all()
+    return {graph_id: (content and storage.objects[(content["container"], content["path"])],
+                       payload.get("chat_catalogue_source_exclusion"), payload.get("captured_name")) for graph_id, payload, content in rows}
+
+
+async def test_files_an_older_build_recorded_missing_are_asked_for_once_more(store, source_adapter, certificate, microsoft, monkeypatch):
+    """A Loop link (two-letter type) and a file renamed since it was sent: settled "not found" without asking, in a
+    COMPLETE chat no later run looks at. After the upgrade only their message is read, once; both are stored."""
+    from shared import chat_capture
+    loop, renamed, gone = "a" * 8 + _edge.GUID[8:], _edge.GUID, DELETED
+    direct = f"https://{_edge.HOST}/personal/owner/Documents/"
+    links = {loop: ("plan.xlsx", f"https://{_edge.HOST}/:fl:/g/personal/owner/EXISTS"),
+             renamed: ("old plan.xlsx", direct + "old%20plan.xlsx"), gone: ("gone.xlsx", direct + "gone.xlsx")}
+    source, storage, single = source_adapter.source, Files(store.backend), []
+    source.chats.append({"id": "links", "topic": "Old links"})
+    source.messages["links"] = [{**msg(n), "chatId": "links"} for n in (1, 2, 3)]
+    source.messages["links"][1]["attachments"] = [
+        {"id": identity, "contentType": "reference", "contentUrl": url, "name": name} for identity, (name, url) in links.items()]
+
+    async def get_message(chat_id, message_id):
+        single.append((chat_id, message_id))
+        return deepcopy(next(m for m in source.messages[chat_id] if m["id"] == message_id))
+    source.get_message = get_message
+    feed, rounds = [], []
+    delta_source(source, feed, rounds, [], latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    cycle = _backup(store, source, storage, rounds, feed)
+    missing = {"reason": "not_found", "http_status": 404, "code": "itemNotFound"}
+    async with reader("pool-app") as real:
+        _over_http(source, real)
+
+        async def unasked(link, file_id, error):
+            raise error
+        exclusion = chat_capture._file_exclusion
+        with monkeypatch.context() as old:     # 731bba0e: the 404 of the link is the verdict, and nothing marks it
+            old.setattr(source, "recover_first_share", unasked)
+            old.setattr(chat_capture, "_file_exclusion",
+                        lambda *a: {k: v for k, v in exclusion(*a).items() if k != "link_readings"})
+            before, result = await cycle(await legacy_scope(store))
+        assert result["outcome"] == "complete"
+        assert await _files(store, before, storage) == {identity: (None, missing, None) for identity in links}
+        async with store.factory.begin() as session:
+            await session.execute(text("UPDATE resources SET metadata = (metadata::jsonb - 'chat_hash_links')::json"))
+
+        source.message_calls.clear()
+        healed, result = await cycle()
+        assert result["outcome"] == "complete", result
+        assert source.message_calls == [] and single == [("links", source.messages["links"][1]["id"])]
+        assert await _files(store, healed, storage) == {loop: (b"bytes", None, None), renamed: (b"bytes", None, "plan.xlsx"),
+                                                        gone: (None, {**missing, "link_readings": 1}, None)}
+        assert await _files(store, before, storage) == {identity: (None, missing, None) for identity in links}
+
+        microsoft.requests.clear()
+        _, result = await cycle()
+        assert result["outcome"] == "complete" and len(single) == 1 and microsoft.requests == [] and source.message_calls == []

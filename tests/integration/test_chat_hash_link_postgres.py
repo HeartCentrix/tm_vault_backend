@@ -77,7 +77,8 @@ def tenant(store, source_adapter, monkeypatch):
             if old:   # 731bba0e: the link cut at its first '#', and the evidence it stored
                 exclusion = chat_capture._file_exclusion
                 patch.setattr(chat_capture_graph, "hash_readings", lambda url: [url and url.partition("#")[0]], raising=False)
-                patch.setattr(chat_capture, "_file_exclusion", lambda error, url=None: exclusion(error))
+                patch.setattr(chat_capture, "_file_exclusion", lambda error, url=None: {
+                    k: v for k, v in exclusion(error).items() if k != "link_readings"})
             result = await api().run_chat_catalogue_resource(resource_id=scope.resource_id, snapshot_id=scope.snapshot_id,
                 writer_enabled=True, graph_client=object(), session_factory=store.factory, storage=state.storage, **changes)
         async with store.factory.begin() as session:
@@ -109,13 +110,14 @@ def tenant(store, source_adapter, monkeypatch):
     return state
 
 
-NOT_FOUND = {"reason": "not_found", "http_status": 404, "code": "itemNotFound"}
+NOT_FOUND = {"reason": "not_found", "http_status": 404, "code": "itemNotFound"}   # as the old build wrote it
+MISSING = {**NOT_FOUND, "link_readings": 1}
 
 
 async def test_fresh_build_stores_a_file_whose_name_holds_a_hash(store, tenant):
     scope, result = await tenant.run(await legacy_scope(store))
     assert result["outcome"] == "complete"
-    assert await tenant.stored(scope) == {"plan a#b.docx": (b"DOC", None), "gone.docx": (None, NOT_FOUND)}
+    assert await tenant.stored(scope) == {"plan a#b.docx": (b"DOC", None), "gone.docx": (None, MISSING)}
     assert "plan%20a" not in tenant.asked and await tenant.gate(scope) == str(scope.snapshot_id)
 
 
@@ -131,7 +133,7 @@ async def test_upgrade_asks_once_for_a_file_the_old_build_lost_without_reading_t
     tenant.feed.queue.extend([[], [], []])
     healed, result = await tenant.run()
     assert result["outcome"] == "complete", result
-    assert await tenant.stored(healed) == {"plan a#b.docx": (b"DOC", None), "gone.docx": (None, NOT_FOUND)}
+    assert await tenant.stored(healed) == {"plan a#b.docx": (b"DOC", None), "gone.docx": (None, MISSING)}
     assert source.message_calls == [] and tenant.single == [("chat-alpha", "m2")]   # one message, no page of any chat
     assert "gone%20too.docx" not in tenant.asked
     assert await tenant.stored(old) == {"plan a#b.docx": (None, NOT_FOUND), "gone.docx": (None, NOT_FOUND)}
@@ -156,7 +158,7 @@ async def test_a_file_both_readings_miss_is_settled_and_not_asked_again(store, t
         {"id": "att", "contentType": "reference", "contentUrl": denied, "name": "denied.docx"}]}]
     tenant.denied.add(denied)
     tenant.feed.queue.extend([[]] * 3)
-    want = {"plan a#b.docx": (b"DOC", None), "gone.docx": (None, NOT_FOUND),
+    want = {"plan a#b.docx": (b"DOC", None), "gone.docx": (None, MISSING),
             "lost #1.docx": (None, {**NOT_FOUND, "link_readings": 2})}
     for run in range(3):
         tenant.asked.clear()
@@ -197,7 +199,7 @@ async def test_a_former_members_copy_is_healed_without_reading_the_chat_or_kept(
     scope, result = await tenant.run()
     assert result["outcome"] == "complete" and source.message_calls == [] and tenant.single == [("chat-alpha", "m2")]
     assert await tenant.stored(scope) == {"plan a#b.docx": (None, NOT_FOUND) if gone else (b"DOC", None),
-                                          "gone.docx": (None, NOT_FOUND)}
+                                          "gone.docx": (None, NOT_FOUND if gone else MISSING)}
 
 
 async def test_a_message_deleted_since_is_dropped_like_in_the_weekly_check(store, tenant):

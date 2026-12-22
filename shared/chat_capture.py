@@ -64,8 +64,8 @@ def message_references_hosted_content(message) -> bool:
 
 def _file_exclusion(error, url=None):
     """Stable evidence for a saved reference. Never persist a response body or signed URL. ``link_readings``
-    marks a missing file whose link holds a raw "#" and was read both ways; without it, it is asked for again
-    (hash_link_debt)."""
+    (how many ways the link was read) marks a missing file asked for under its link and under its own id; without
+    it, it is asked for again (hash_link_debt)."""
     code = getattr(error, "code", None)
     reason = {EXTERNAL_LINK: "external_reference", EXTERNAL_TENANT_FILE: "external_tenant",
               MALWARE_DETECTED: "malware"}.get(code, "not_found")
@@ -76,9 +76,8 @@ def _file_exclusion(error, url=None):
         evidence.update(reason="app_content_denied", routes=["drive_item_content", "share_content"])
     if isinstance(error, GraphFileNotListed):
         evidence.update(reason="not_listed", share_status=error.share_status, share_code=error.share_code)
-    readings = len(hash_readings(url))
-    if readings > 1 and evidence["reason"] in ("not_found", "not_listed"):
-        evidence["link_readings"] = readings
+    if evidence["reason"] in ("not_found", "not_listed"):
+        evidence["link_readings"] = len(hash_readings(url))
     return evidence
 
 
@@ -688,8 +687,10 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
             raise
         known = await _known_file(factory, scope, graph_id, parent_id)
         if known is None:
-            if isinstance(source_client, StrictChatGraphSource):
-                return await source_client.recover_first_share(payload.get("contentUrl"), payload.get("name"), exc)
+            # Not a type test: an incremental reads the feed's messages through a wrapper (_FeedMessages), and a type
+            # test sent every new file of a changed chat past this lookup, its 404 recorded as "not found".
+            if hasattr(source_client, "recover_first_share"):
+                return await source_client.recover_first_share(payload.get("contentUrl"), graph_id, exc)
             raise
         try:
             return await source_client.refresh_file(*known)
@@ -705,6 +706,8 @@ async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
     payload = dict(payload)
     if file and isinstance(raw.get("file"), dict) and isinstance(raw["file"].get("mimeType"), str):
         payload["captured_content_type"] = raw["file"]["mimeType"]
+    if file and isinstance(raw.get("name"), str) and raw["name"] != payload.get("name"):
+        payload["captured_name"] = raw["name"]   # renamed since it was sent; ``name`` stays what the chat shows
     source = _file_source(raw) if file else dict(source_drive_id=None, source_item_id=None, source_etag=hosted_marker, source_ctag=None)
     cache_key = tuple(source.items()) if file and (source['source_etag'] or source['source_ctag']) else None
     # The same exact file version attached to several messages downloads once, also when
@@ -1559,21 +1562,23 @@ _HASH_LINK_DEBT = f"""
     SELECT DISTINCT ci.chat_id, v.parent_graph_id
       FROM chat_inventories ci
       CROSS JOIN LATERAL (
-          SELECT id, logical_key, parent_graph_id, payload FROM chat_item_versions
+          SELECT id, logical_key, graph_id, parent_graph_id, payload FROM chat_item_versions
            WHERE tenant_id = ci.tenant_id AND chat_id = ci.chat_id AND item_type = 'CHAT_ATTACHMENT'
              AND object_id IS NULL OFFSET 0) v
       JOIN chat_inventory_items ii ON ii.inventory_id = ci.id AND ii.logical_key = v.logical_key AND ii.version_id = v.id
      WHERE ci.id IN ({{inventories}}) AND COALESCE((ci.evidence ->> 'unavailable_item_count')::bigint, 1) > 0
-       AND v.payload ->> 'contentUrl' LIKE '%#%' AND v.payload ->> '{SOURCE_UNAVAILABLE_FIELD}' = 'true'
+       AND (v.payload ->> 'contentUrl' LIKE '%#%'
+            OR v.graph_id ~* '^[0-9a-f]{{{{8}}}}(-[0-9a-f]{{{{4}}}}){{{{3}}}}-[0-9a-f]{{{{12}}}}$')
+       AND v.payload ->> '{SOURCE_UNAVAILABLE_FIELD}' = 'true'
        AND COALESCE(v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'reason', 'not_found') IN ('not_found', 'not_listed')
        AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL"""
 
 
 async def hash_link_debt(session_factory, *, inventory_id=None, snapshot_id=None) -> dict:
-    """{chat id: message ids} of files with a raw "#" in their link that a build up to 731bba0e recorded missing
-    after asking for the link cut at the "#", in one inventory or in every chat of a backup. Asked for again once:
-    the new record has the bytes or says both readings were asked. One index range per chat that has any
-    file without bytes, and only until a run begun by this build completes (chat_hash_links)."""
+    """{chat id: message ids} of files a build up to 731bba0e recorded missing on their link alone (cut at a raw "#",
+    or never looked for by the file's own id), in one inventory or in every chat of a backup. Asked for again once:
+    the new record has the bytes or link_readings. One index range per chat that has any file without bytes, and
+    only until a run begun by this build completes (chat_hash_links)."""
     chosen = ":id" if inventory_id else "SELECT inventory_id FROM snapshot_chat_inventories WHERE snapshot_id = :id"
     debt = {}
 

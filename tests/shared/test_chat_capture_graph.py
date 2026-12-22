@@ -2483,7 +2483,7 @@ async def test_first_share_recovery_uses_provider_file_id(
 
 @pytest.mark.parametrize("condition", [
     "no_cert", "foreign", "wrong_origin", "not_share", "not_file", "invalid_guid",
-    "name", "tenant", "site", "web", "link_refused", "throttle", "denied", "lock",
+    "tenant", "site", "web", "link_refused", "throttle", "denied", "lock",
     "retry_after", "unrelated", "duplicate", "unknown_host", "traversal", "file_refused", "policy",
 ])
 async def test_first_share_ambiguity_never_publishes_a_file(
@@ -2530,7 +2530,7 @@ async def test_first_share_ambiguity_never_publishes_a_file(
         if condition in ("tenant", "site", "web"):
             actual[condition + "Id"] = "wrong"
         return httpx.Response(200, json={
-            "id": "real", "name": "other" if condition == "name" else "file", "file": {}, "eTag": "v1",
+            "id": "real", "name": "file", "file": {}, "eTag": "v1",
             "parentReference": {"driveId": "drive"}, "listItem": {"sharepointIds": actual}})
 
     monkeypatch.setenv("SHAREPOINT_CLIENT_ID", "app")
@@ -2539,14 +2539,14 @@ async def test_first_share_ambiguity_never_publishes_a_file(
         sp = AsyncMock(return_value="sp-token")
         monkeypatch.setattr(source._client, "_get_sharepoint_token", sp)
         with pytest.raises(ChatGraphError) as err, chat_trace.reference("snap", "chat", "p", "a", link):
-            await source.recover_first_share(link, "file", original)
+            await source.recover_first_share(link, "attachment", original)
     if condition == "file_refused":
         assert err.value.status_code == 403 and err.value.code == "accessDenied"
-    elif condition in {"denied", "lock", "retry_after", "unrelated", "duplicate", "unknown_host", "traversal", "policy"}:
+    elif condition in {"denied", "lock", "retry_after", "unrelated", "policy"}:
         assert err.value is original
     else:
         assert isinstance(err.value, ChatFileLookupIncomplete)
-    if condition in {"foreign", "wrong_origin", "no_cert"} or err.value is original:
+    if condition in {"foreign", "wrong_origin", "no_cert", "duplicate", "unknown_host", "traversal"} or err.value is original:
         sp.assert_not_awaited()
     else:
         sp.assert_awaited_once()

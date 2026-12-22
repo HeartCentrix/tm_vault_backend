@@ -38,6 +38,9 @@ def hash_readings(url):
     return [*files.values(), *(r for r in reversed(readings) if r not in files.values())]
 
 
+_LINK_TYPE = r":[^/:]+:"   # the document type in /:x:/, /:fl:/ ...; whatever stands there
+
+
 def _guid(value: str) -> str | None:
     if not isinstance(value, str):
         return None
@@ -176,7 +179,7 @@ _VIEWER_KEYS = {"sourcedoc", "uniqueid", "id"}
 def library_target(parsed) -> tuple[list[str], str | None]:
     """Resolve recognized SharePoint viewer references to a library path or a scoped GUID."""
     parts = [unquote(part, errors="strict") for part in parsed.path.split("/") if part]
-    if len(parts) > 2 and re.fullmatch(r":[a-zA-Z]:", parts[0]) and parts[1].lower() == "r":
+    if len(parts) > 2 and re.fullmatch(_LINK_TYPE, parts[0]) and parts[1].lower() == "r":
         parts = parts[2:]
     path = [part.lower() for part in parts]
     guid = None
@@ -202,29 +205,37 @@ def library_target(parsed) -> tuple[list[str], str | None]:
     return parts, guid
 
 
+def is_sharing_link(parsed) -> bool:
+    """An opaque SharePoint sharing link: a token, no file path (``/:x:/r/`` carries an ordinary library path)."""
+    path = parsed.path.lower()
+    return (parsed.hostname or "").endswith((".sharepoint.com", ".sharepoint.us")) and (
+        path.endswith("/_layouts/15/guestaccess.aspx") or re.match(f"/{_LINK_TYPE}/(?!r/)", path) is not None)
+
+
 def sharing_site(parsed) -> list[str] | None:
-    """Candidate site only. Never derive document identity from an opaque sharing token."""
+    """Path of the site an opaque sharing link names ([]: the root site), None when it cannot be read.
+
+    Read by its shape, ``/:<type>:/<area>/<site path>/<token>``: SharePoint ignores the type (live 2026-12-22), so a
+    new one must not hide the site. After ``/p/`` stands the owner's short name or their whole site name.
+    Candidate site only. Never derive document identity from an opaque sharing token."""
     if not re.fullmatch(r"[a-z0-9-]+[.]sharepoint[.](?:com|us)", parsed.hostname or ""):
         return None
     parts = parsed.path.split("/")[1:]
     shares = [v for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() == "share"]
-    if len(parts) == 5 and parts[2:] == ["_layouts", "15", "guestaccess.aspx"] and len(shares) == 1:
-        area, site = parts[:2]
-        token = shares[0]
-    elif parts and re.fullmatch(r":[a-z]:", parts[0]) and not shares:
-        if len(parts) == 4 and parts[1] in ("s", "p", "t"):
-            area = {"s": "sites", "p": "personal", "t": "teams"}[parts[1]]
-            site, token = parts[2:]
-        elif len(parts) == 5 and parts[1] == "g":
-            area, site, token = parts[2:]
-        else:
+    if [part.lower() for part in parts[-3:]] == ["_layouts", "15", "guestaccess.aspx"] and len(shares) == 1:
+        site, token = parts[:-3], shares[0]
+    elif len(parts) > 2 and re.fullmatch(_LINK_TYPE, parts[0]) and not shares:
+        area = {"g": [], "s": ["sites"], "p": ["personal"], "t": ["teams"]}.get(parts[1].lower())
+        if area is None:
             return None
+        site, token = area + parts[2:-1], parts[-1]
     else:
         return None
-    if (area in {"personal", "sites", "teams"} and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,190}", site)
-            and re.fullmatch(r"[a-zA-Z0-9_-]{1,2048}", token)):
-        return [area, site]
-    return None
+    if (site and (len(site) < 2 or site[0].lower() not in {"personal", "sites", "teams"})
+            or not all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,190}", part) for part in site)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,2048}", token)):
+        return None
+    return site
 
 
 def sharing_guid(data: dict) -> str | None:
