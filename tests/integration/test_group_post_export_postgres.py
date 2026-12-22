@@ -79,6 +79,8 @@ async def group(store, rw, monkeypatch):  # noqa: F811
 
     async def row(snapshot, key, item_type, name, content=None, parent=None, **meta):
         path = f"{snapshot}/{key}" if content is not None else None
+        if item_type == "GROUP_MAILBOX_POST":   # the name posts had before names were bounded
+            path = f"{snapshot}/group_post_{'t' * 108}_{key * 76}"
         if path:
             blobs.objects[container, path] = content
         item = uuid4()

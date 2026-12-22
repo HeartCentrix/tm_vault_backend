@@ -989,8 +989,13 @@ class AzureStorageManager:
         """
         Build versioned blob path for organized storage.
         Format: {tenant_id}/{resource_type}/{resource_id}/{snapshot_id}/{timestamp}/{item_id}
+
+        SeaweedFS refuses a name over 255 bytes, and two Graph ids together are longer: such a name keeps its start
+        and ends in its hash. A stored object is found by the path its row records, never by building it again.
         """
         ts = timestamp or datetime.utcnow().strftime("%Y%m%dT%H%M%S")
+        if len(str(item_id).encode()) > 255:
+            item_id = f"{item_id[:32]}_{hashlib.sha256(item_id.encode()).hexdigest()}"
         return f"{tenant_id}/{resource_id}/{snapshot_id}/{ts}/{item_id}"
 
 
