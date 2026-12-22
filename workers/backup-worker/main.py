@@ -3011,6 +3011,50 @@ def no_mailbox_reason(exc: BaseException) -> Optional[str]:
     return "No Exchange Online mailbox (Microsoft 404 MailboxNotEnabledForRESTAPI)"
 
 
+def with_exclusions(snapshot_id, resource_id, status, extra) -> tuple:
+    """(``extra`` with what the settling run left out per side and reason, for the Activity list; the one log line that
+    says so, None when nothing was). Never fails the settle."""
+    try:
+        from shared.batch_rollup import left_out_counts
+        from shared.exclusion_side import SIDES, by_side, summary_sentence, top_reason
+        kept = {k: v for k, v in (extra or {}).items() if k != "exclusions"}
+        status = getattr(status, "value", str(status))
+        counts = left_out_counts(status, kept)
+        if not counts:
+            return kept, None
+        side, unit, reason, n = top_reason(counts)
+        sides = by_side(counts)
+        return {**kept, "exclusions": counts}, (
+            f"backup_exclusions snapshot={snapshot_id} resource={resource_id} status={status} side={side} reason={reason} count={n} "
+            f"unit={unit} " + " ".join(f"{s}={sides.get(s, 0)}" for s in SIDES) + f" text={summary_sentence(counts)!r}")
+    except Exception as exc:
+        return extra, f"backup_exclusions snapshot={snapshot_id} not counted: {type(exc).__name__}: {exc}"
+
+
+def name_mail_folders(lost: Dict[str, int]) -> str:
+    """The folders ``lost`` ({path: Microsoft's item count}) for a reason, largest first: "/Sent Items (holds 19,012
+    items), /Old (holds 3 items), /New +2 more"."""
+    paths = sorted(lost, key=lambda p: (-lost[p], p))
+    return ", ".join(f"{p} (holds {lost[p]:,} items)" if lost[p] else p for p in paths[:3]) + (
+        f" +{len(paths) - 3} more" if len(paths) > 3 else "")
+
+
+def mail_folder_gaps(lost: Dict[str, int]) -> Dict[str, Any]:
+    """snapshots.extra_data.mail_folder_gaps: the folders a run did not read completely, largest first."""
+    paths = sorted(lost, key=lambda p: (-lost[p], p))
+    return {"mail_folder_gaps": {"mail_folder_not_read": {
+        "count": len(paths), "paths": paths[:3], "reason": "Not read completely by this run; the next run reads them again"}}} if lost else {}
+
+
+def lost_mail_folders_reason(lost: Dict[str, int], stamped: Optional[str]) -> str:
+    """The reason of a mailbox read in parts: all parts' lost folders. ``stamped`` is what the last part wrote; it is
+    kept when it says something else than its own share of these folders."""
+    reason = f"{len(lost)} mail folder(s) not read completely \u2014 {name_mail_folders(lost)}"
+    if stamped and not re.search(r"folder drain\(s\) failed|folder\(s\) did not run", stamped):
+        reason += f"; {stamped}"
+    return reason[:300]
+
+
 def evaluate_drain_honesty(
     *,
     planned: int,
@@ -10176,6 +10220,10 @@ class BackupWorker:
                         )
                     )
                     _mail_folders_missing -= _mail_folders_refused
+                    _mail_items_in = getattr(folder_tree_full, "items_in", {})
+                    _mail_lost = {
+                        _p: _mail_items_in.get(_p, 0) for _p in (
+                            folder_tree.get(_f) or (_f[:8] if _f else "__all__") for _f in _mail_folders_missing)}
                     _mail_ok_token_keys = {
                         (f or "__all__") for f in _mail_folders_drained_ok
                     }
@@ -10236,6 +10284,7 @@ class BackupWorker:
                                 resumed_any=bool(mail_existing_tokens),
                                 all_folders_fallback=_cf_fallback,
                                 drained_keys=sorted(_mail_ok_token_keys),
+                                lost_folders=_mail_lost,
                             )
                         except Exception as _rec_err:
                             # Without recorded inputs the union carry would
@@ -10459,32 +10508,15 @@ class BackupWorker:
                         items_persisted=_mail_items_persisted,
                         unit="folder",
                     )
-                    # Name the folders. The bare counter ("1 of 1 folder
-                    # drain(s) failed") is the ONLY thing an operator sees on
-                    # a PARTIAL snapshot, and on a 48-folder mailbox it
+                    # Name the folders, largest first. The bare counter ("1 of 1
+                    # folder drain(s) failed") is the ONLY thing an operator
+                    # sees on a PARTIAL snapshot, and on a 48-folder mailbox it
                     # identifies nothing — the 2026-08-11 /Inbox/Tickets/Halo
                     # expired-cursor incident went unnoticed for two runs for
-                    # exactly this reason. Paths come from `folder_tree`,
-                    # already in hand; sorted so the string is stable across
-                    # runs (set iteration order is not) and capped at 3 + a
-                    # count so the 300-char degraded_reason column still
-                    # holds the counter.
-                    if _mail_reason and _mail_folders_missing:
-                        _missing_paths = sorted(
-                            (
-                                folder_tree.get(_f)
-                                or (_f[:8] if _f else "__all__")
-                            )
-                            for _f in _mail_folders_missing
-                        )
-                        _mail_reason = (
-                            f"{_mail_reason} — "
-                            f"{', '.join(_missing_paths[:3])}"
-                            + (
-                                f" +{len(_missing_paths) - 3} more"
-                                if len(_missing_paths) > 3 else ""
-                            )
-                        )
+                    # exactly this reason. Capped at 3 + a count so the
+                    # 300-char degraded_reason still holds the counter.
+                    if _mail_reason and _mail_lost:
+                        _mail_reason = f"{_mail_reason} — {name_mail_folders(_mail_lost)}"
                     if _mail_status is SnapshotStatus.FAILED:
                         print(
                             f"[{self.worker_id}] [USER_MAIL] "
@@ -10507,7 +10539,7 @@ class BackupWorker:
                         # committed in between — i.e. loses a "content is
                         # missing" signal.
                         await self._stamp_snapshot_degraded(
-                            snapshot.id, _mail_reason,
+                            snapshot.id, _mail_reason, mail_folder_gaps(_mail_lost),
                         )
 
                     # When streaming persist ran per-folder inline, reduce
@@ -19321,13 +19353,14 @@ class BackupWorker:
         return gap
 
     async def _stamp_snapshot_degraded(
-        self, snapshot_id: uuid.UUID, reason: str,
+        self, snapshot_id: uuid.UUID, reason: str, more: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Record "this run finished knowing content is missing" so BOTH
-        finalize sites settle PARTIAL instead of COMPLETED."""
+        finalize sites settle PARTIAL instead of COMPLETED. ``more``: other
+        extra_data keys of the same write."""
         return await self._patch_snapshot_extra_data(
             snapshot_id,
-            {SNAPSHOT_DEGRADED_REASON_KEY: str(reason)[:300]},
+            {SNAPSHOT_DEGRADED_REASON_KEY: str(reason)[:300], **(more or {})},
         )
 
     async def _record_enumeration_failure(
@@ -19548,6 +19581,9 @@ class BackupWorker:
                 **(snap.extra_data or {}),
                 "failure_reason": _degraded_reason,
             }
+        snap.extra_data, _left_out = with_exclusions(snap.id, resource.id, snap.status, snap.extra_data)
+        if _left_out:
+            print(f"[{self.worker_id}] {_left_out}")
         snap.completed_at = datetime.utcnow()
         if snap.started_at:
             snap.duration_secs = int(
@@ -20082,6 +20118,7 @@ class BackupWorker:
         resumed_any: bool,
         all_folders_fallback: bool = False,
         drained_keys: Optional[Sequence[str]] = None,
+        lost_folders: Optional[Dict[str, int]] = None,
     ) -> None:
         """Stash one USER_MAIL shard's carry-forward inputs on its
         snapshot_partitions row (payload->'carry_forward') so the winning
@@ -20092,6 +20129,8 @@ class BackupWorker:
         ``all_folders_fallback`` True = this shard took the non-delta
         all-messages scan (folder tree unavailable) — tombstones unknown, a
         union carry would resurrect deletions, so the finalizer refuses.
+        ``lost_folders`` = {path: items} this shard did not read completely:
+        the finalizer's reason names the largest of all shards.
         ``drained_keys`` = cursor keys this shard advanced (so a refused /
         failed union carry can rewind them). Tombstone lists are capped
         (MAIL_CARRY_TOMBSTONE_CAP, default 20000) to bound payload growth; a
@@ -20114,6 +20153,7 @@ class BackupWorker:
                 "resumed_any": bool(resumed_any),
                 "all_folders_fallback": bool(all_folders_fallback),
                 "drained_keys": sorted({str(k) for k in (drained_keys or []) if k}),
+                "lost_folders": lost_folders or {},
             }
         }
         async with async_session_factory() as s:
@@ -21142,7 +21182,11 @@ class BackupWorker:
                           )) AS enum_incomplete,
                           COUNT(*) FILTER (WHERE status IN ('QUEUED','IN_PROGRESS')) AS pending,
                           (array_agg(failure_state::jsonb ->> 'message' ORDER BY partition_index)
-                             FILTER (WHERE status = 'FAILED'))[1] AS first_error
+                             FILTER (WHERE status = 'FAILED'))[1] AS first_error,
+                          (SELECT jsonb_object_agg(l.path, l.items) FROM snapshot_partitions m, jsonb_each(CASE
+                              WHEN jsonb_typeof(m.payload::jsonb #> '{carry_forward,lost_folders}') = 'object'
+                              THEN m.payload::jsonb #> '{carry_forward,lost_folders}' END) AS l(path, items)
+                            WHERE m.snapshot_id = :sid) AS lost_folders
                           FROM snapshot_partitions
                          WHERE snapshot_id = :sid
                         """
@@ -21214,6 +21258,14 @@ class BackupWorker:
                             **(snap.extra_data or {}),
                             SNAPSHOT_DEGRADED_REASON_KEY: _pf_degraded,
                         }
+                _lost_folders = getattr(derived_row, "lost_folders", None)
+                if isinstance(_lost_folders, str):
+                    _lost_folders = json.loads(_lost_folders)
+                if _pf_degraded and isinstance(_lost_folders, dict) and _lost_folders:
+                    # Each shard wrote its own folders over the last one's.
+                    _pf_degraded = lost_mail_folders_reason(_lost_folders, _pf_degraded)
+                    snap.extra_data = {**(snap.extra_data or {}), SNAPSHOT_DEGRADED_REASON_KEY: _pf_degraded,
+                                       **mail_folder_gaps(_lost_folders)}
                 if _pf_degraded and snap.status == SnapshotStatus.COMPLETED:
                     snap.status = SnapshotStatus.PARTIAL
                     new_status = SnapshotStatus.PARTIAL.value
@@ -21245,7 +21297,10 @@ class BackupWorker:
                     snap.duration_secs = int(
                         (snap.completed_at - snap.started_at).total_seconds()
                     )
+                snap.extra_data, _left_out = with_exclusions(snap.id, snap.resource_id, snap.status, snap.extra_data)
                 await session.commit()
+                if _left_out:
+                    print(f"[{self.worker_id}] {_left_out}")
                 if not catalogue_format and (snap.status == SnapshotStatus.FAILED or (
                     snap.extra_data or {}
                 ).get("cancelled_at")):
@@ -31293,8 +31348,10 @@ class BackupWorker:
             if carry_failed:
                 bits.append("carry-forward of prior mail rows failed; inventory incomplete, cursors held")
             if drain_failed or persist_failed_fids:
-                _first_fid = (drain_failed or sorted(persist_failed_fids))[0]
-                bits.append(f"first: {primary_tree.get(_first_fid) or _first_fid}")
+                _items_in = getattr(primary_tree, "items_in", {})
+                _lost = {primary_tree.get(f) or f: _items_in.get(primary_tree.get(f), 0)
+                         for f in {*drain_failed, *persist_failed_fids}}
+                bits.append(name_mail_folders(_lost))
             reason = "; ".join(bits)[:300]
             # DB stamp for observers AND in-memory stamps for complete_snapshot
             # (it derives status from the object it was handed, and
@@ -31311,6 +31368,7 @@ class BackupWorker:
                 **(snapshot.extra_data or {}),
                 SNAPSHOT_DEGRADED_REASON_KEY: reason,
                 "failure_reason": reason,
+                **mail_folder_gaps(_lost if drain_failed or persist_failed_fids else {}),
                 **({"mail_carry_forward_failed": True} if carry_failed else {}),
             }
             if not ok_keys and fresh_count == 0 and carried == 0 and not secondary_stats.get("carried_secondary"):
@@ -35201,6 +35259,7 @@ class BackupWorker:
         # refresh inside the retry loop would raise before the fresh
         # session gets a chance.
         _sid = snapshot.id
+        _resource_id = getattr(snapshot, "resource_id", None)
         _intended = snapshot.status
         _token = getattr(snapshot, "lease_token", None)
         _vals = {
@@ -35327,6 +35386,8 @@ class BackupWorker:
                         if _marker in row_extra and _marker not in merged_extra:
                             merged_extra[_marker] = row_extra[_marker]
                     values = dict(_vals, extra_data=merged_extra)
+                values["extra_data"], _left_out = with_exclusions(
+                    _sid, _resource_id, _intended, values["extra_data"])
 
                 res = await s.execute(
                     sa_update(Snapshot)
@@ -35338,6 +35399,8 @@ class BackupWorker:
                 )
                 await s.commit()
                 if res.rowcount:
+                    if _left_out:
+                        print(f"[{self.worker_id}] {_left_out}")
                     return True
                 print(
                     f"[{self.worker_id}] terminal write SKIPPED for snapshot "

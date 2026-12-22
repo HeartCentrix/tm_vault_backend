@@ -18,7 +18,6 @@ import uuid
 
 from sqlalchemy import text
 
-from shared.chat_catalogue_identity import EXCLUSION_EXAMPLES
 from shared.graph_client import ATTACHMENT_METADATA_SELECT
 from shared.provider_admission import ProviderDeferred
 from shared.provider_runtime import ProviderBudgetExhausted
@@ -44,7 +43,7 @@ class PostAttachments:
         self.factory, self.graph, self.group_id, self.resource_id, self.row = factory, graph, group_id, resource_id, row
         self.store, self.persist, self.small_max = store, persist, small_max
         self.stored = self.bytes = self.left = 0
-        self.refused, self.refused_by_status, self.started, self.heal_began = [], {}, now(), None
+        self.refused, self.started, self.heal_began = [], now(), None
 
     def may_heal(self):
         if self.heal_began is None:
@@ -129,10 +128,7 @@ class PostAttachments:
                 if refused not in (403, 404, 410):
                     raise
                 meta = {"refused": refused}
-                self.refused.append(name)
-                answer = self.refused_by_status.setdefault(str(refused), {"count": 0, "names": []})
-                answer["count"] += 1
-                answer["names"] += [name] * (len(answer["names"]) < EXCLUSION_EXAMPLES)
+                self.refused.append(f"{name} (HTTP {refused})")
         if content is not None:
             digest = hashlib.sha256(content).hexdigest()
             path = await self.store("group_att_" + hashlib.sha1(f"{post}_{att['id']}".encode()).hexdigest(), content)
@@ -147,6 +143,5 @@ class PostAttachments:
 
     def note(self):
         """For the snapshot: what this run did, {} when nothing."""
-        done = {"stored": self.stored, "refused": self.refused[:50], "left": self.left,
-                **({"refused_by_status": self.refused_by_status} if self.refused else {})}
+        done = {"stored": self.stored, "refused": self.refused[:50], "refused_count": len(self.refused), "left": self.left}
         return {"group_post_attachments": done} if any(done.values()) else {}

@@ -171,12 +171,15 @@ async def test_partial_drilldown_shows_folder_and_chat_breakdown(store, monkeypa
                                     extra_data={"mail_attachments_skipped": {"message_gone": 3}}))
     monkeypatch.setattr(_as, "async_session_factory", store.factory)
     children = {c["type"]: c for r in (await _as.get_batch_children(batch_id))["resources"] for c in r.get("children") or []}
-    assert children["USER_ARCHIVE"]["archiveGaps"] == breakdown
+    archive = children["USER_ARCHIVE"]["archiveGaps"]
+    assert [g.pop("side") for g in archive["items"] + archive["folders"]] == ["backup", "backup", "microsoft"]   # the 404
+    assert archive == breakdown
     chats = children["USER_CHATS"]["chatGaps"]
     assert chats["incompleteCount"] == ISSUE_LIST_CAP + 6 and chats["incompleteTotal"] == ISSUE_LIST_CAP + 6
     assert len(chats["incomplete"]) == ISSUE_LIST_CAP
-    assert chats["incomplete"][0] == {"chatId": "c000", "name": "Ana, Bo", "reason": "attachments unresolved"}
-    assert chats["exportFallback"] == [{"chatId": "f1", "name": "Standup", "reason": None}]
+    first = chats["incomplete"][0]
+    assert first.pop("text") and first == {"chatId": "c000", "name": "Ana, Bo", "reason": "attachments unresolved", "side": "backup"}
+    assert chats["exportFallback"] == [{"chatId": "f1", "name": "Standup", "reason": None, "side": "none"}]
     assert chats["inaccessibleTotal"] == 0 and "not-sent" not in str(chats)
     assert (chats["externalTenantTotal"], chats["externalTenant"][0]["chatId"]) == (1, "x1")
     assert "archiveGaps" not in children["USER_CHATS"] and "chatGaps" not in children["USER_ARCHIVE"]

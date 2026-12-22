@@ -1,12 +1,16 @@
 """What a run left out, and why, from the stored snapshot to the Activity API's answer (PostgreSQL, real endpoints)."""
+import json
+import pathlib
+import sys
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
 
 from shared import models
-from shared.batch_rollup import ISSUE_LIST_CAP, SNAPSHOT_ISSUE_SQL, snapshot_issue_details
+from shared.batch_rollup import ISSUE_LIST_CAP, SNAPSHOT_ISSUE_SQL, _issue_of, left_out_counts, snapshot_issue_details
 from test_audit_batch_children_in_progress_postgres import _as
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "shared"))
 from test_chat_catalogue_entry_postgres import legacy_scope, source_adapter   # noqa: F401
 from test_chat_catalogue_postgres import store   # noqa: F401
 
@@ -52,7 +56,7 @@ SCOPES = {"chat_catalogue_scopes": {"resource": {
 async def test_refused_and_external_chats_are_sent_whatever_the_result(store, monkeypatch, state):
     chats = (await _drilldown(store, monkeypatch, {T.USER_CHATS: (state, SCOPES)}))[T.USER_CHATS]
     gaps = chats["chatGaps"]
-    assert gaps["inaccessible"] == [{"chatId": "r1", "name": "Refused", "reason": "refused (403 Forbidden)"}]
+    assert gaps["inaccessible"] == [{"chatId": "r1", "name": "Refused", "reason": "refused (403 Forbidden)", "side": "microsoft"}]
     assert gaps["exportFallbackTotal"] == 1 and gaps["incompleteCount"] == 0
     assert (gaps["externalTenantTotal"], len(gaps["externalTenant"])) == (ISSUE_LIST_CAP + 20, ISSUE_LIST_CAP)
     assert gaps["externalTenant"][0]["name"] == "Vendor"
@@ -64,8 +68,7 @@ async def test_every_recorded_note_reaches_the_drilldown_of_a_completed_run(stor
         T.USER_CONTACTS: (S.COMPLETED, {"no_mailbox": "No Exchange Online mailbox (Microsoft 404 MailboxNotEnabledForRESTAPI)"}),
         T.USER_ARCHIVE: (S.COMPLETED, {"archive_folder_diagnostics": {"folders": [], "total": 0, "items": [
             {"kind": "export_item_error:ItemNotFound", "code": "ItemNotFound", "inner_code": None, "items": 7, "waited_s": 0.0}]}}),
-        T.M365_GROUP: (S.COMPLETED, {"group_post_attachments": {"stored": 1, "left": 0, "refused": ["a.pdf"],
-                                                               "refused_by_status": {"404": {"count": 1, "names": ["a.pdf"]}}}}),
+        T.M365_GROUP: (S.COMPLETED, {"group_post_attachments": {"stored": 1, "left": 0, "refused": ["a.pdf (HTTP 404)"], "refused_count": 1}}),
         T.USER_CALENDAR: (S.COMPLETED, {}),
     })
     assert [r["kind"] for r in shown[T.USER_MAIL]["attachmentLinks"]] == ["link_kept", "link_refused_403"]
@@ -74,6 +77,29 @@ async def test_every_recorded_note_reaches_the_drilldown_of_a_completed_run(stor
     assert shown[T.M365_GROUP]["groupPostAttachments"][0]["examples"] == ["a.pdf"]
     assert not {"attachmentLinks", "noMailbox", "archiveItemErrors", "groupPostAttachments", "chatGaps",
                 "chatSourceExclusions"} & set(shown[T.USER_CALENDAR])
+
+
+@pytest.mark.parametrize("state", ["COMPLETED", "PARTIAL", "FAILED"])
+async def test_the_worker_counts_what_the_drilldown_shows(store, state):
+    """The worker settles from the document in memory, the API reads it with SQL: one projection, written twice."""
+    from test_run_exclusions import EVERYTHING, SKIPPED
+    documents = [EVERYTHING, SCOPES, {}, {"chat_catalogue_scopes": {"a": None, "b": {"external_tenant_chats": "x"}}, "archive_folder_diagnostics": []},
+                 {"chat_catalogue_scopes": {"a": {"external_tenant_chats": ["x"] * 60}, "b": {"incomplete_chats": [{"chat_id": "1"}]}}}]
+    for extra in documents:
+        async with store.factory() as db:
+            issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT CAST(:s AS text) AS status, CAST(:x AS json) AS extra_data) ps"),
+                                    {"s": state, "x": json.dumps(extra)})
+        assert snapshot_issue_details(issue, SKIPPED) == snapshot_issue_details(_issue_of(state, extra), SKIPPED)
+
+
+async def test_microsofts_full_answers_are_handed_on_unchanged_at_any_status(store, monkeypatch):
+    from test_run_exclusions import ERROR
+    for state in (S.IN_PROGRESS, S.COMPLETED, S.PARTIAL, S.FAILED):
+        noted = {"mail_source_exclusions": {"hidden_folder_refused_403": {"count": 1, "providerError": ERROR["id"]}}}
+        mail = (await _drilldown(store, monkeypatch, {T.USER_MAIL: (state, {"provider_errors": [ERROR, {"count": 3}], **noted})}))[T.USER_MAIL]
+        assert mail["providerErrors"] == [ERROR, {"count": 3}]
+        if state != S.IN_PROGRESS:
+            assert mail["mailSourceExclusions"][0]["providerError"] == ERROR   # stored as its id
 
 
 async def test_a_running_resource_says_nothing_yet(store, monkeypatch):
@@ -112,8 +138,13 @@ async def test_the_chat_backup_records_true_counts_and_names_per_reason(store, s
     assert {r["reason"]: r["examples"] for r in zz["reasons"]} == {"external_reference": ["web-zz"], "not_found": ["gone.docx"]}
 
 
-LEFT_OUT = {T.USER_CHATS: (S.COMPLETED, SCOPES), T.USER_MAIL: (S.COMPLETED, {"mail_attachments_skipped": {"source_gone_404": 2}}),
-            T.USER_CONTACTS: (S.COMPLETED, {"no_mailbox": "No Exchange Online mailbox"}),
+def _settled(extra):
+    """As the worker stores it when the run settles."""
+    return {**extra, "exclusions": left_out_counts("COMPLETED", extra)}
+
+
+LEFT_OUT = {T.USER_CHATS: (S.COMPLETED, _settled(SCOPES)), T.USER_MAIL: (S.COMPLETED, _settled({"mail_attachments_skipped": {"mime_refused_403": 2}})),
+            T.USER_CONTACTS: (S.COMPLETED, _settled({"no_mailbox": "No Exchange Online mailbox (Microsoft 404 MailboxNotEnabledForRESTAPI)"})),
             T.USER_CALENDAR: (S.COMPLETED, {"attachment_links": {"stored": 3, "left": 1}, "chat_catalogue_scopes": {
                 "resource": {"inaccessible_chats": [], "external_tenant_chats": []}}})}   # nothing missing
 NOTHING = {T.USER_CHATS: (S.COMPLETED, {}), T.USER_MAIL: (S.COMPLETED, {"mail_source_exclusions": {}, "chat_source_exclusions": 0})}
@@ -144,6 +175,10 @@ async def test_the_activity_row_says_how_many_backups_left_something_out(store, 
             await _batch_row(store, batch, tenant_id)
     monkeypatch.setattr(_as.settings, "BATCH_ROW_REDESIGN_ENABLED", view == "with batch rows")
     rows = await _list(store, monkeypatch, tenant_id, group="job" if view == "per job" else "batch")
+    assert rows[left_out]["exclusionSides"] == {"microsoft": 73, "tenant": 1}   # added up over the run's workloads
+    assert rows[left_out]["exclusionUnits"] == {"microsoft": {"chat": 71, "mail": 2}, "tenant": {"workload": 1}}
+    assert rows[left_out]["exclusionSummary"].startswith("Missing or incomplete in this backup: 71 chats and 2 mails refused or limited by Microsoft")
+    assert not {"exclusionSides", "exclusionSummary"} & set(rows[nothing])
     assert {b: (rows[b]["status"], rows[b]["hasExclusions"], rows[b]["exclusionCount"]) for b in (left_out, nothing)} == {
         left_out: ("Done", True, 3), nothing: ("Done", False, 0)}
 

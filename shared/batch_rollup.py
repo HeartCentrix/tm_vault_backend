@@ -23,12 +23,16 @@ See docs/superpowers/specs/2026-05-15-activity-batch-rollup-design.md.
 """
 from __future__ import annotations
 
+import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 from shared.chat_catalogue_identity import EXCLUSION_EXAMPLES, EXCLUSION_LABEL, exclusion_text
 from shared.copy_workflow import pending_copy_sql
+from shared.exclusion_side import (BACKUP, UNCLASSIFIED, by_side, by_unit, chat_gap_side, chat_gap_text, count_key, exclusion_side,
+                                   reason_label, status_in, summary_sentence, with_full_answers)
 
 from sqlalchemy import text
 
@@ -349,12 +353,12 @@ SNAPSHOT_REASON_SQL = ("COALESCE(ps.extra_data->>'failure_reason', ps.extra_data
 # left out. Only the needed keys leave the database, of another organization's chats the first 50; the document is
 # parsed once (OFFSET 0 keeps the subquery from being inlined into every use of x).
 SNAPSHOT_ISSUE_SQL = (
-    "CASE WHEN ps.status::text IN ('COMPLETED','PARTIAL','FAILED') THEN (SELECT jsonb_build_object("
+    "CASE WHEN ps.status::text IN ('COMPLETED','PARTIAL','FAILED') THEN (SELECT jsonb_build_object('status', ps.status::text, "
     "'archive', CASE WHEN ps.status::text <> 'COMPLETED' THEN x->'archive_failure_breakdown' END, "
     "'source_exclusions', x->'chat_source_exclusions', 'archive_provider_gaps', x->'archive_provider_gaps', "
     "'mail_source_exclusions', x->'mail_source_exclusions', 'archive_items', x->'archive_folder_diagnostics'->'items', "
     "'attachment_links', x->'attachment_links', 'group_post_attachments', x->'group_post_attachments', "
-    "'no_mailbox', x->'no_mailbox', 'chats', (SELECT jsonb_agg(jsonb_build_object("
+    "'no_mailbox', x->'no_mailbox', 'mail_folder_gaps', x->'mail_folder_gaps', 'chats', (SELECT jsonb_agg(jsonb_build_object("
     "'incomplete', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chats' END, "
     "'incomplete_count', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chat_count' END, "
     "'inaccessible', v->'inaccessible_chats', 'fallback', v->'export_fallback_chats', "
@@ -364,6 +368,31 @@ SNAPSHOT_ISSUE_SQL = (
     "'excluded_totals', v->'source_exclusion_totals', 'names', v->'chat_names')) "
     "FROM jsonb_each(CASE WHEN jsonb_typeof(x->'chat_catalogue_scopes') = 'object' "
     "THEN x->'chat_catalogue_scopes' END) AS sc(k, v))) FROM (SELECT ps.extra_data::jsonb AS x OFFSET 0) e) END")
+
+
+def _issue_of(status: str, extra: Dict[str, Any]) -> Dict[str, Any]:
+    """SNAPSHOT_ISSUE_SQL for a document in memory: the worker, settling its snapshot."""
+    owed = status != "COMPLETED"
+    scopes = extra.get("chat_catalogue_scopes")
+    chats = []
+    for v in scopes.values() if isinstance(scopes, dict) else ():
+        v = v if isinstance(v, dict) else {}
+        external = v.get("external_tenant_chats")
+        external = external if isinstance(external, list) else [external]   # as jsonpath reads it
+        chats.append({
+            "incomplete": v.get("incomplete_chats") if owed else None,
+            "incomplete_count": v.get("incomplete_chat_count") if owed else None,
+            "inaccessible": v.get("inaccessible_chats"), "fallback": v.get("export_fallback_chats"),
+            "external": external[:50], "external_count": len(external),
+            "excluded": v.get("source_exclusion_chats"), "excluded_count": v.get("source_exclusion_chat_count"),
+            "excluded_totals": v.get("source_exclusion_totals"), "names": v.get("chat_names")})
+    diagnostics = extra.get("archive_folder_diagnostics")
+    return {"status": status, "archive": extra.get("archive_failure_breakdown") if owed else None,
+            "source_exclusions": extra.get("chat_source_exclusions"),
+            "archive_items": diagnostics.get("items") if isinstance(diagnostics, dict) else None, "chats": chats or None,
+            **{key: extra.get(key) for key in ("archive_provider_gaps", "mail_source_exclusions", "attachment_links",
+                                               "group_post_attachments", "no_mailbox", "mail_folder_gaps")}}
+
 
 def left_out_sql(doc: str) -> str:
     """SQL predicate on a snapshot's extra_data (jsonb ``doc``): the drilldown lists something that is not in this
@@ -377,11 +406,17 @@ def left_out_sql(doc: str) -> str:
         || exists(@.chat_catalogue_scopes.*.external_tenant_chats[*]))', '{{}}', true)"""
 
 
+def added_up_sql(source: str, note: str) -> str:
+    """SQL: the {"side|unit|reason": how many} objects ``note`` of ``source`` rows added up into one (left_out_counts)."""
+    return f"""(SELECT jsonb_object_agg(why, n) FROM (SELECT why, SUM(many::bigint) FILTER (WHERE many ~ '^[0-9]{{1,15}}$') AS n
+            FROM {source}, jsonb_each_text({note}) AS e(why, many) GROUP BY why) added WHERE n > 0)"""
+
+
 ISSUE_LIST_CAP = 50
 _EXTERNAL_CHAT = "Hosted by another organization; Microsoft lets only that organization's apps read it"
 
 
-def _append_chat_scope(scope, lists):
+def _append_chat_scope(scope, lists, counts):
     names = scope.get("names") if isinstance(scope.get("names"), dict) else {}
     entries = {
         "incomplete": scope.get("incomplete") or [],
@@ -390,21 +425,36 @@ def _append_chat_scope(scope, lists):
         "exportFallback": [{"chat_id": c} for c in scope.get("fallback") or [] if isinstance(c, str)],
         "externalTenant": [{"chat_id": c, "reason": _EXTERNAL_CHAT} for c in scope.get("external") or [] if isinstance(c, str)],
     }
+    reasons = {"inaccessible": "chat_refused", "exportFallback": "chat_export", "externalTenant": "chat_external"}
+    sides: Counter = Counter()
     for key, rows in entries.items():
-        lists[key] += [{"chatId": r.get("chat_id"), "name": names.get(r.get("chat_id")), "reason": r.get("reason")}
-                       for r in rows if isinstance(r, dict)]
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            side = exclusion_side(reasons.get(key))
+            if key == "incomplete":
+                side = chat_gap_side(r.get("reason"), bool(r.get("providerError")))
+                sides[side] += 1
+            lists[key].append({"chatId": r.get("chat_id"), "name": names.get(r.get("chat_id")), "reason": r.get("reason"), "side": side,
+                               **({"text": chat_gap_text(side)} if key == "incomplete" else {}), **_provider_error(r)})
     count, external = scope.get("incomplete_count"), scope.get("external_count")
-    return (count if isinstance(count, int) else len(entries["incomplete"]),
-            external if isinstance(external, int) and entries["externalTenant"] else 0)
+    count = count if isinstance(count, int) else len(entries["incomplete"])
+    external = external if isinstance(external, int) and entries["externalTenant"] else 0
+    sides[BACKUP] += max(0, count - sides.total())   # counted, not listed
+    for side, n in sides.items():
+        counts[count_key(side, "chat_incomplete")] += n
+    for key, n in (("inaccessible", len(entries["inaccessible"])), ("externalTenant", external)):
+        counts[count_key(exclusion_side(reasons[key]), reasons[key])] += n
+    return count, external
 
 
-def _chat_gaps(issue, out):
+def _chat_gaps(issue, out, counts):
     lists: Dict[str, list] = {"incomplete": [], "inaccessible": [], "exportFallback": [], "externalTenant": []}
     incomplete_count = external_count = 0
     for scope in issue.get("chats") or ():
         if not isinstance(scope, dict):
             continue
-        incomplete, external = _append_chat_scope(scope, lists)
+        incomplete, external = _append_chat_scope(scope, lists, counts)
         incomplete_count, external_count = incomplete_count + incomplete, external_count + external
     if incomplete_count or any(lists.values()):
         chat_gaps: Dict[str, Any] = {"incompleteCount": incomplete_count}
@@ -412,6 +462,11 @@ def _chat_gaps(issue, out):
             chat_gaps[key + "Total"] = external_count if key == "externalTenant" else len(rows)
             chat_gaps[key] = rows[:ISSUE_LIST_CAP]
         out["chatGaps"] = chat_gaps
+
+
+def _provider_error(entry):
+    """The id of Microsoft's full answer, as stored with a failure (with_full_answers puts the record in its place)."""
+    return {"providerError": entry["providerError"]} if entry.get("providerError") else {}
 
 
 _SHOWN_AS = {"first_seen": "firstSeenAt", "last_asked": "lastAskedAt"}
@@ -423,14 +478,16 @@ def _cause(info):
     shown = {_SHOWN_AS.get(k) or re.sub(r"_(\w)", lambda m: m[1].upper(), k): v for k, v in info.items()
              if isinstance(v, (str, int, float)) and v != ""}
     status = str(info.get("http_status") or "")
-    return {"reason": None, "code": None, "host": None, **shown, "httpStatus": int(status) if status.isdigit() else None}
+    status = int(status) if status.isdigit() else None
+    return {"reason": None, "code": None, "host": None, **shown, "httpStatus": status,
+            "side": exclusion_side(info.get("reason"), status, info.get("code")), **_provider_error(info)}
 
 
 def _label(info):
     return tuple(str(info.get(field) or "") for field in EXCLUSION_LABEL)
 
 
-def _excluded_files(issue):
+def _excluded_files(issue, counts):
     """Chat files Microsoft would not serve (settled, metadata kept), from the snapshot's chat scopes. Each part of a
     split backup describes the whole backup, so equal entries of two parts are one.
 
@@ -438,7 +495,7 @@ def _excluded_files(issue):
     chatsTotal: how many there are (chatsTotalAtLeast: an older build stopped counting at 50).
     reasons: the same over the whole backup, most files first, each with its sentence (``text``; a reason this build
     does not know has none) and its first chats as examples."""
-    held, totals, counts, cut = {}, {}, [], False
+    held, totals, known, cut = {}, {}, [], False
     for scope in issue.get("chats") or ():
         if not isinstance(scope, dict) or not isinstance(scope.get("excluded") or [], list):
             continue
@@ -446,7 +503,7 @@ def _excluded_files(issue):
         entries = [e for e in scope.get("excluded") or [] if isinstance(e, dict) and isinstance(e.get("reasons"), dict)]
         held.update({e.get("chat_id"): (names.get(e.get("chat_id")), e) for e in entries})
         if isinstance(scope.get("excluded_count"), int):
-            counts.append(scope["excluded_count"])
+            known.append(scope["excluded_count"])
         else:
             cut = cut or len(entries) >= ISSUE_LIST_CAP
         for entry in scope.get("excluded_totals") or ():
@@ -465,10 +522,15 @@ def _excluded_files(issue):
             by_reason.setdefault(_label(info), []).append(
                 {"chatId": cid, "name": name, "count": count, "files": named.get(why, [])})
         chats.append({"chatId": cid, "name": name, "reasons": reasons, "examples": files})
-    count, unknown = max([len(chats), *counts]), cut and not counts
+    count, unknown = max([len(chats), *known]), cut and not known
     if not totals and count == len(chats) and not unknown:   # an older backup, every chat of it listed
         totals = {label: {**dict(zip(EXCLUSION_LABEL, label)), "files": sum(c["count"] for c in rows), "chats": len(rows)}
                   for label, rows in by_reason.items()}
+    explained = [(_cause(entry), entry.get("files") or 0) for entry in totals.values()] or [
+        (cause, cause["count"]) for chat in chats for cause in chat["reasons"]]
+    for cause, files in explained:
+        counts[count_key(cause["side"], cause["reason"] or "unlisted", "file" if cause["side"] == UNCLASSIFIED else None)] += files
+    counts[count_key(UNCLASSIFIED, "unlisted")] += max(0, issue["source_exclusions"] - sum(files for _, files in explained))
     causes = [{**({"text": exclusion_text(entry)} if exclusion_text(entry) else {}), **_cause(entry),
                "examples": by_reason.get(label, [])[:EXCLUSION_EXAMPLES]}
               for label, entry in sorted(totals.items(), key=lambda t: -(t[1].get("files") or 0))]
@@ -477,10 +539,12 @@ def _excluded_files(issue):
             **({"chatsTotalAtLeast": True} if unknown else {})}
 
 
-def _noted(kind, reason, count, *, missing=None, status=None, code=None, paths=(), examples=(), **more):
-    """One row of what a run recorded as not in the backup: how many, Microsoft's answer, how many are missing."""
-    return {"kind": kind, "reason": reason, "count": count, "httpStatus": status, "code": code, "missing": missing,
-            "paths": list(paths), "examples": list(examples), **more}
+def _noted(kind, reason, count, *, missing=None, status=None, code=None, paths=(), examples=(), owed=False, **more):
+    """One row of what a run recorded as not in the backup: how many, whose side it is on, Microsoft's answer, how
+    many are missing."""
+    status = status or status_in(kind)
+    return {"kind": kind, "side": exclusion_side(kind, status, code, owed=owed), "reason": reason, "count": count,
+            "httpStatus": status, "code": code, "missing": missing, "paths": list(paths), "examples": list(examples), **more}
 
 
 def _link_rows(links):
@@ -493,22 +557,28 @@ def _link_rows(links):
             continue
         kind, reason = known.get(why) or ("link_" + re.sub(r"\W+", "_", why),
             "Microsoft gave no address for these link attachments; their names are kept")
-        status = re.search(r" (\d{3})$", why)
-        rows.append(_noted(kind, reason, count, missing=0 if why == "stored" else count, status=int(status[1]) if status else None))
+        rows.append(_noted(kind, reason, count, missing=0 if why == "stored" else count))
     return sorted(rows, key=lambda r: r["kind"])
 
 
 def _group_post_rows(note):
-    """shared/group_post_attachments.note(); an older build kept only the first 50 names, no answers."""
+    """shared/group_post_attachments.note(): the first 50 refused names, "name (HTTP 403)" (older builds: the name)."""
     if not isinstance(note, dict):
         return []
-    refused, left = note.get("refused_by_status") or {}, note.get("left")
-    if not refused and note.get("refused"):
-        refused = {"": {"count": len(note["refused"]), "names": note["refused"][:EXCLUSION_EXAMPLES]}}
-    return [_noted("group_attachment_refused" + f"_{status}" * bool(status), "Microsoft refused these attachments of group posts, or "
-                   "no longer has them; their names are kept", answer["count"], missing=answer["count"],
-                   status=int(status) if status.isdigit() else None, examples=answer["names"])
-            for status, answer in sorted(refused.items())] + (
+    names, left = [n for n in note.get("refused") or () if isinstance(n, str)], note.get("left")
+    by_status: Dict[Optional[int], list] = {}
+    for name in names:
+        answer = re.fullmatch(r"(.*) \(HTTP (\d{3})\)", name, re.S)
+        by_status.setdefault(int(answer[2]) if answer else None, []).append(answer[1] if answer else name)
+    known = {status: len(found) for status, found in by_status.items()}
+    total = note.get("refused_count")
+    if isinstance(total, int) and total > len(names):   # beyond the list: of the one answer there is, else of none
+        status = next(iter(known)) if len(known) == 1 else None
+        known[status] = known.get(status, 0) + total - len(names)
+    return [_noted("group_attachment_refused" + (f"_{status}" if status else ""), "Microsoft refused these parts of group posts, or "
+                   "no longer has them; their names are kept", count, missing=count,
+                   examples=by_status.get(status, [])[:EXCLUSION_EXAMPLES])
+            for status, count in sorted(known.items(), key=lambda k: k[0] or 0)] + (
         [_noted("group_attachments_left", "Older conversations whose attachments are not read yet; the next runs carry on", left)]
         if type(left) is int and left > 0 else [])
 
@@ -527,10 +597,21 @@ def _archive_item_rows(items, breakdown):
                for g in (breakdown.get("items") if isinstance(breakdown, dict) else None) or ()}
     return [_noted(i.get("kind"), "Microsoft answered these archive items with an error of their own; every run asks for them again",
                    i.get("items"), missing=i.get("items"), code=i.get("code"), innerCode=i.get("inner_code"),
-                   paths=folders.get(i.get("kind"), ())) for i in items or () if isinstance(i, dict)]
+                   paths=folders.get(i.get("kind"), ()), **_provider_error(i)) for i in items or () if isinstance(i, dict)]
 
 
-def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, Any]:
+def _archive_gaps(breakdown, counts):
+    """ArchiveCapture.failure_breakdown as stored, each entry with its side: ours unless Microsoft refused the read."""
+    def sided(entry, unit, status=None):
+        side = exclusion_side(entry.get("kind"), status, owed=True, answered=bool(entry.get("providerError")))
+        counts[count_key(side, entry.get("kind"), unit)] += entry.get("count") or 0
+        return {**entry, "side": side}
+    status = lambda f: int(f["status"]) if str(f.get("status") or "").isdigit() else None
+    return {**breakdown, "items": [sided(g, "item") for g in breakdown.get("items") or () if isinstance(g, dict)],
+            "folders": [sided(g, "folder", status(g)) for g in breakdown.get("folders") or () if isinstance(g, dict)]}
+
+
+def snapshot_issue_details(issue: Any, attachments_skipped: Any, provider_errors: Any = None) -> Dict[str, Any]:
     """Drilldown fields from SNAPSHOT_ISSUE_SQL, including completed runs with exclusions.
 
     archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
@@ -539,35 +620,82 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any) -> Dict[str, An
     archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status.
     chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when the run recorded them; refused chats and
     chats of another organization on any status. chatSourceExclusions counts published metadata without file bytes
-    (_excluded_files). attachmentsSkipped counts missing mail attachments by reason for any status.
+    (_excluded_files). attachmentsSkipped counts missing mail attachments by reason for any status;
+    attachmentsSkippedReasons is the same as rows of _noted.
+
+    providerErrors: Microsoft's full answers of the run (``provider_errors``, extra_data's list of shared/provider_error), as
+    stored, any status.
+
+    Every entry says whose side it is on (``side``, shared/exclusion_side) and hands on Microsoft's full answer where the
+    run kept one for it (providerError, stored as the record's id). exclusionSides / exclusionUnits count them, exclusionSummary is the sentence.
     """
+    counts: Counter = Counter()
+    out = _issue_details(issue if isinstance(issue, dict) else {}, attachments_skipped, counts)
+    return {**with_full_answers(out, provider_errors), **run_summary(+counts),
+            **({"providerErrors": provider_errors} if provider_errors else {})}
+
+
+def exclusion_counts(stored) -> Dict[str, int]:
+    """extra_data.exclusions as read back (jsonb: a dict, or its text on a raw connection)."""
+    stored = json.loads(stored) if isinstance(stored, str) else stored
+    return {k: int(v) for k, v in stored.items()} if isinstance(stored, dict) else {}
+
+
+def run_summary(counts) -> Dict[str, Any]:
+    """The run-level keys of {count_key: how many}: entries per side, the same per unit, and the sentence."""
+    return {"exclusionSides": by_side(counts), "exclusionUnits": by_unit(counts),
+            "exclusionSummary": summary_sentence(counts)} if counts else {}
+
+
+def left_out_counts(status: str, extra: Dict[str, Any]) -> Dict[str, int]:
+    """{"side|unit|reason": how many} of a settling snapshot, most first: stored as extra_data.exclusions, so that the
+    Activity list can add it up without reading anything else."""
+    counts: Counter = Counter()
+    _issue_details(_issue_of(status, extra), extra.get("mail_attachments_skipped"), counts)
+    return dict((+counts).most_common(ISSUE_LIST_CAP))
+
+
+def _issue_details(issue, attachments_skipped, counts):
     out: Dict[str, Any] = {}
-    issue = issue if isinstance(issue, dict) else {}
     excluded = issue.get("source_exclusions")
     if type(excluded) is int and excluded > 0:
-        out["chatSourceExclusions"] = {"metadataOnlyItems": excluded, "fileBytesCaptured": False, **_excluded_files(issue)}
+        out["chatSourceExclusions"] = {"metadataOnlyItems": excluded, "fileBytesCaptured": False, **_excluded_files(issue, counts)}
     archive = issue.get("archive")
     if isinstance(archive, dict) and (archive.get("items") or archive.get("folders")):
-        out["archiveGaps"] = archive
+        out["archiveGaps"] = _archive_gaps(archive, counts)
     # Archive folders Microsoft lists as gone or counts but never lists, the same on every read:
     # recorded (the run is not PARTIAL for them), read again next run (ArchiveCapture.provider_gaps).
     for key, shown in (("archive_provider_gaps", "archiveProviderGaps"), ("mail_source_exclusions", "mailSourceExclusions")):
         noted = issue.get(key)
         if isinstance(noted, dict) and noted:
-            out[shown] = [{"kind": kind, "reason": g.get("reason"), "folders": g.get("count"),
-                           "httpStatus": g.get("status"), "code": g.get("code"),
-                           "missing": g.get("missing"), "paths": g.get("paths") or []}
+            out[shown] = [{"kind": kind, "side": exclusion_side(kind, g.get("status"), g.get("code")), "reason": g.get("reason"),
+                           "folders": g.get("count"), "httpStatus": g.get("status"), "code": g.get("code"),
+                           "missing": g.get("missing"), "paths": g.get("paths") or [], **_provider_error(g)}
                           for kind, g in sorted(noted.items()) if isinstance(g, dict)]
-    out.update({shown: rows for shown, rows in (
+            for row in out[shown]:
+                counts[count_key(row["side"], row["kind"], "folder")] += row["folders"] or 0
+    skipped = {k: v for k, v in attachments_skipped.items() if isinstance(v, int) and v > 0} \
+        if isinstance(attachments_skipped, dict) else {}
+    lost = issue.get("mail_folder_gaps")
+    noted_rows = {shown: rows for shown, rows in (
         ("archiveItemErrors", _archive_item_rows(issue.get("archive_items"), archive)),
+        ("mailFolderGaps", [_noted(kind, g.get("reason"), g.get("count"), paths=g.get("paths") or (), **_provider_error(g))
+                            for kind, g in lost.items() if isinstance(g, dict)] if isinstance(lost, dict) else []),
+        ("attachmentsSkippedReasons", [_noted(why, reason_label(why), n, missing=n) for why, n in sorted(skipped.items())]),
         ("attachmentLinks", _link_rows(issue.get("attachment_links"))),
         ("groupPostAttachments", _group_post_rows(issue.get("group_post_attachments"))),
-        ("noMailbox", _no_mailbox_rows(issue.get("no_mailbox")))) if rows})
-    _chat_gaps(issue, out)
-    if isinstance(attachments_skipped, dict):
-        skipped = {k: v for k, v in attachments_skipped.items() if isinstance(v, int) and v > 0}
-        if skipped:
-            out["attachmentsSkipped"] = skipped
+        ("noMailbox", _no_mailbox_rows(issue.get("no_mailbox")))) if rows}
+    out.update(noted_rows)
+    in_gaps = {g.get("kind") for g in (out.get("archiveGaps") or {}).get("items", ())}
+    for row in [row for rows in noted_rows.values() for row in rows]:
+        if row["kind"] not in in_gaps:   # the same items, counted above
+            counts[count_key(row["side"], row["kind"])] += row["count"] or 0
+    _chat_gaps(issue, out, counts)
+    if skipped:
+        out["attachmentsSkipped"] = skipped
+    if issue.get("status") in ("PARTIAL", "FAILED") and not any(
+            key in out for key in ("archiveGaps", "mailFolderGaps")) and not (out.get("chatGaps") or {}).get("incompleteCount"):
+        counts[count_key(BACKUP, "run_incomplete")] += 1   # its reason is all there is
     return out
 
 
@@ -932,7 +1060,11 @@ def build_batch_rollup_query(
             COUNT(DISTINCT s.resource_id) FILTER (
                 WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED')
                   AND {left_out_sql('e.doc')}
-            )                                                       AS exclusion_count
+            )                                                       AS exclusion_count,
+            ARRAY_AGG(e.doc->'exclusions') FILTER (
+                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                  AND jsonb_typeof(e.doc->'exclusions') = 'object'
+            )                                                       AS exclusion_notes
         FROM batches b
         LEFT JOIN snapshots s ON s.job_id = ANY(b.job_ids)
         LEFT JOIN LATERAL (SELECT s.extra_data::jsonb AS doc OFFSET 0) e ON TRUE
@@ -1319,6 +1451,7 @@ def build_batch_rollup_query(
         COALESCE(sr.snap_failed, 0)         AS snap_failed,
         COALESCE(sr.snap_pending, 0)        AS snap_pending,
         COALESCE(sr.exclusion_count, 0)     AS exclusion_count,
+        {added_up_sql('unnest(sr.exclusion_notes) AS noted(note)', 'note')} AS exclusions,
         COALESCE(pr.parts_pending, 0)       AS parts_pending,
         COALESCE(pr.capture_is_onedrive, FALSE) AS capture_is_onedrive,
         COALESCE(pr.capture_progress_known, FALSE) AS capture_progress_known,
@@ -1572,6 +1705,7 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         # Backups (one per user and workload) of this run whose drilldown lists something left out.
         "hasExclusions":  left_out > 0,
         "exclusionCount": left_out,
+        **run_summary(exclusion_counts(getattr(row, "exclusions", None))),
         "progress_pct": progress_pct,
         "cancellable":  cancellable,
     }

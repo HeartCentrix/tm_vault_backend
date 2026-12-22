@@ -1280,7 +1280,7 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
         issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT status, extra_data FROM snapshots WHERE id=:s) ps"),
                                 {"s": settled.snapshot_id})
     shown = snapshot_issue_details(issue, None)["chatSourceExclusions"]
-    cause = {"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "host": "sharepoint"}
+    cause = {"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "side": "microsoft"}
     (whole,) = shown.pop("reasons")
     assert whole.pop("text") and whole == {**cause, "files": 1, "chats": 1, "examples": [
         {"chatId": "locked", "name": "Locked file", "count": 1, "files": ["locked.docx"]}]}

@@ -164,7 +164,7 @@ async def _seed_feed(seed):
 # are ignored; C is keyed by its job id; D waits on Tier-2 discovery.
 _ZERO = dict(any_cancelled=False, any_preemptive=False, single_resource_name=None, single_resource_type=None,
              entra_user_name=None, snap_done=0, snap_failed=0, snap_partial=0, snap_pending=0, snap_skipped=0,
-             parts_pending=0, missing_t2=0, skipped_no_license=0, discovery_pending=False, exclusion_count=0,
+             parts_pending=0, missing_t2=0, skipped_no_license=0, discovery_pending=False, exclusion_count=0, exclusions=None,
              capture_is_onedrive=False, capture_progress_known=False,
              capture_expected_bytes=0, capture_expected_files=0, capture_bytes=0, capture_files=0)
 LOCKED_ROWS = {

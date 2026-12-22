@@ -653,11 +653,17 @@ def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0, sour
 
 
 def incomplete_summary(reasons: dict, planned: int) -> str:
-    """"3 of 612 chats incomplete: 2 attachments unresolved, 1 changed during capture" from {chat id: reason}."""
+    """"3 of 612 chats incomplete: 8 attachments unresolved, 1 changed during capture" from {chat id: reason}: a part that
+    says how many ("attachments unresolved: 8 (...)") counts those, any other its chats."""
     import re
     from collections import Counter
-    labels = Counter(label for reason in reasons.values() for label in dict.fromkeys(
-        re.split(r"[:(]", part, 1)[0].strip() for part in (reason or _GENERIC_INCOMPLETE).split("; ")))
+    labels = Counter()
+    for reason in reasons.values():
+        parts = {}
+        for part in (reason or _GENERIC_INCOMPLETE).split("; "):
+            label, many = re.fullmatch(r"([^:(]*)(?:: (\d+)\b)?.*", part, re.S).groups()
+            parts.setdefault(label.strip(), int(many or 1))
+        labels.update(parts)
     return f"{len(reasons)} of {planned} chats incomplete: " + ", ".join(f"{n} {label}" for label, n in labels.most_common())
 
 
