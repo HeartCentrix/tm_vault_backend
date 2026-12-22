@@ -941,9 +941,9 @@ class StrictChatGraphSource:
                 site = await self._json(f"{self._client.GRAPH_URL}/sites/{host}:{path}",
                                         params={"$select": "id,webUrl,sharepointIds"})
             except ChatGraphError as exc:
-                if exc.status_code == 404 and not getattr(exc, "retry_after", None):
-                    raise ChatFileLookupIncomplete("sharing_site", exc) from None
-                raise
+                if error.status_code == 400 and exc.status_code == 404 and not getattr(exc, "retry_after", None):
+                    raise ChatFileLookupIncomplete("sharing_site", exc) from None   # a 400 may be our request
+                raise   # a 404 is the verdict: the link's own site is gone
             ids = site.get("sharepointIds")
             if (not isinstance(ids, dict) or not site.get("id") or not ids.get("siteId") or not ids.get("webId")
                     or str(ids.get("tenantId")).lower() != str(self._initial_tenant).lower()
@@ -974,14 +974,17 @@ class StrictChatGraphSource:
         if not isinstance(name, str) or not name:
             raise ChatFileLookupIncomplete("sharing_name", error)
         await self._context()
-        client = self._client
-        if client._sharepoint_app_id() != self._initial_app or not client._load_sharepoint_cert():
-            raise ChatFileLookupIncomplete("sharing_certificate", error)
         host = parsed.hostname
         site = await self._verified_share_site(host, "/" + "/".join(segments), error)
+        if not self._client._load_sharepoint_cert():
+            # No app holds a certificate: nobody asked where the file is, and it may well exist (dev tenant
+            # 2026-12-22: 16 of 16 did). Never a verdict; the reason names what is missing.
+            failure = ChatFileLookupIncomplete("sharing_certificate", error)
+            failure.code = "sharePointCertificateNotConfigured"
+            raise failure
         origin = site["webUrl"].rstrip("/")
         try:
-            result = await client._sharepoint_rest_json(
+            result = await self._sharepoint_lookup_client()._sharepoint_rest_json(
                 host, origin + "/_api/web/GetSharingLinkData(@url)",
                 params={"@url": "'" + link.replace("'", "''") + "'"}, stage="sharing_link",
                 budget=_sharepoint_quick_budget, timeout=20)
@@ -990,16 +993,22 @@ class StrictChatGraphSource:
             failure.retry_after = exc.retry_after
             raise failure from None
         except httpx.HTTPError:
-            raise ChatFileLookupIncomplete("sharing_auth", error) from None
+            failure = ChatFileLookupIncomplete("sharing_auth", error)
+            failure.code = "sharePointTokenUnavailable"   # ours: the certificate is not accepted for its app
+            raise failure from None
         await self._context()
         guid = sharing_guid(result)
         if not guid:
             raise ChatFileLookupIncomplete("sharing_identity", error)
+        # SharePoint names a deleted file too. Graph's 404 for that id in every library of the site is then the
+        # file's verdict, as a 404 path is for a direct library link, whether the share answered 403 or 404.
+        absent = ChatGraphError("shared file absent from every library of its site", status_code=404)
+        absent.code = "itemNotFound"
         try:
-            item = await self._resolve_by_path(parsed, segments, guid, error, verified_site=site)
+            item = await self._resolve_by_path(parsed, segments, guid, absent, verified_site=site)
         except ChatGraphError as exc:
-            if exc.status_code == 404 and not getattr(exc, "retry_after", None):
-                raise ChatFileLookupIncomplete("sharing_document", exc) from None
+            if error.status_code == 400 and exc.status_code == 404 and not getattr(exc, "retry_after", None):
+                raise ChatFileLookupIncomplete("sharing_document", exc) from None   # a 400 may be our request
             raise
         listed = item.get("listItem")
         ids = listed.get("sharepointIds") if isinstance(listed, dict) else None
@@ -1010,6 +1019,19 @@ class StrictChatGraphSource:
             raise ChatFileLookupIncomplete("sharing_identity", error)
         self._file_identity(item)
         return item
+
+    def _sharepoint_lookup_client(self):
+        """SharePoint REST takes only the certificate app's token. A chat pinned to another pool app still
+        asks for the sharing-link metadata (file GUID) as that app, in this job's tenant only, admitted and
+        paced under that app's SharePoint key. Every Graph read, the file's included, stays on the pinned app."""
+        app = self._client._sharepoint_app_id()
+        if app == self._initial_app:
+            return self._client
+        lookup = getattr(self, "_sp_lookup", None)
+        if lookup is None:
+            # No Graph secret: this client only ever mints the certificate's SharePoint token.
+            lookup = self._sp_lookup = _PinnedGraphClient(app, None, self._initial_tenant)
+        return lookup
 
     async def recover_library_share(self, web: str, response: httpx.Response) -> dict | None:
         """Reuse a failed single or batch response without issuing the same share GET again."""
@@ -1409,3 +1431,5 @@ async def pinned_chat_source(base_client: GraphClient, *, principal_id: str):
         source._closed = True
         source._resource_buckets.clear()
         await client.aclose()
+        if getattr(source, "_sp_lookup", None) is not None:
+            await source._sp_lookup.aclose()

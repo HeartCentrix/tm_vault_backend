@@ -2482,7 +2482,7 @@ async def test_first_share_recovery_uses_provider_file_id(
 
 
 @pytest.mark.parametrize("condition", [
-    "wrong_app", "no_cert", "foreign", "wrong_origin", "not_share", "not_file", "invalid_guid",
+    "no_cert", "foreign", "wrong_origin", "not_share", "not_file", "invalid_guid",
     "name", "tenant", "site", "web", "link_refused", "throttle", "denied", "lock",
     "retry_after", "unrelated", "duplicate", "unknown_host", "traversal", "file_refused", "policy",
 ])
@@ -2533,7 +2533,7 @@ async def test_first_share_ambiguity_never_publishes_a_file(
             "id": "real", "name": "other" if condition == "name" else "file", "file": {}, "eTag": "v1",
             "parentReference": {"driveId": "drive"}, "listItem": {"sharepointIds": actual}})
 
-    monkeypatch.setenv("SHAREPOINT_CLIENT_ID", "different" if condition == "wrong_app" else "app")
+    monkeypatch.setenv("SHAREPOINT_CLIENT_ID", "app")
     async with make(serve) as source:
         monkeypatch.setattr(source._client, "_load_sharepoint_cert", lambda: None if condition == "no_cert" else (b"a", b"b"))
         sp = AsyncMock(return_value="sp-token")
@@ -2546,7 +2546,7 @@ async def test_first_share_ambiguity_never_publishes_a_file(
         assert err.value is original
     else:
         assert isinstance(err.value, ChatFileLookupIncomplete)
-    if condition in {"foreign", "wrong_origin", "wrong_app", "no_cert"} or err.value is original:
+    if condition in {"foreign", "wrong_origin", "no_cert"} or err.value is original:
         sp.assert_not_awaited()
     else:
         sp.assert_awaited_once()

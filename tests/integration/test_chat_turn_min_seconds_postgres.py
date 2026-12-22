@@ -6,6 +6,7 @@ resume re-claimed the turn and re-listed every chat, so 10 users finished
 ~3 chats per minute on 20 replicas. A turn now yields only after
 ``CHAT_TURN_MIN_SECONDS`` of its own work.
 """
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -117,6 +118,44 @@ async def test_resumed_turn_does_not_walk_published_chats_again(store, source_ad
         per_turn.setdefault(turn, []).append(cid)
     assert len(per_turn) == 6  # one chat per turn: it really resumed
     assert all(len(cids) <= 2 for cids in per_turn.values()), per_turn  # the new chat + one replay
+
+
+async def test_resumed_turn_of_a_user_without_a_cursor_does_not_walk_its_linked_chats_again(store, source_adapter, monkeypatch):
+    """Dev tenant 2026-12-22 (P-1): a user whose last backup was PARTIAL has no feed cursor; its unchanged chats are
+    linked in bulk, which opens no provider unit. The turn after a hand-back took "no closed unit" for "died after
+    publishing" and walked every linked chat one by one (2,661 chats: 403 s), refreshing progress for each."""
+    source = source_adapter.source
+    clean, broken = list("abcde"), ["y", "z"]
+    source.chats = [{"id": c} for c in clean + broken]
+    source.latest_change = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    fine = source.iter_message_pages
+
+    async def pages(chat_id):
+        if chat_id in broken:
+            raise RuntimeError("message listing failed")
+        async for page in fine(chat_id):
+            yield page
+    source.iter_message_pages = pages
+    prior = await store.new_scope()
+    assert (await source_adapter.run(prior))["outcome"] == "partial"
+    async with store.factory.begin() as db:
+        (await db.get(models.Snapshot, prior.snapshot_id)).status = models.SnapshotStatus.PARTIAL
+    source.iter_message_pages = fine
+    source.message_calls.clear()
+
+    scope = await store.new_scope()
+    async with store.factory.begin() as db:
+        await work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0)
+    result, refreshed = await _turns_until_done(store, source_adapter, scope, monkeypatch)
+    assert result.get("outcome") == "complete", result
+    assert max(turn for turn, _ in refreshed) >= 1   # it really handed back and resumed
+    assert set(source.message_calls) == set(broken)   # the clean chats were linked, not read
+    assert [entry for entry in refreshed if entry[1] in clean] == []
+    async with store.factory() as db:
+        states = dict((await db.execute(select(models.SnapshotChatInventory.chat_id, models.SnapshotChatInventory.coverage_status)
+            .where(models.SnapshotChatInventory.snapshot_id == scope.snapshot_id))).all())
+        assert states == dict.fromkeys(clean + broken, "COMPLETE")
+        assert (await db.scalar(select(models.ProviderWork.state))) == "COMPLETED"
 
 
 async def test_resumed_turn_still_walks_a_published_chat_whose_unit_never_closed(store, source_adapter, monkeypatch):
