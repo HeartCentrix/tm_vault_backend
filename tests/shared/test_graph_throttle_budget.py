@@ -7,6 +7,7 @@ to another app and skipped the sleep: 509 requests and "14,400 s" of budget in 9
 Runs the real walkers, policy and app pool on a virtual clock; only the HTTP transport is faked.
 """
 import asyncio
+import json
 import os
 import selectors
 import time
@@ -20,6 +21,7 @@ import pytest
 
 from shared import multi_app_manager as mam
 from shared.config import settings
+from shared.graph_batch import BatchClient, BatchRequest
 from shared.graph_client import GraphClient
 from shared.graph_ratelimit import GraphRetryExhaustedError
 
@@ -36,7 +38,24 @@ async def _get(client, url):
     return (await client._get_hardened(url))["value"]
 
 
-ROUTES = pytest.mark.parametrize("read", [_walk, _get])
+async def _post(client, url):
+    return (await client._post_json(url, {"itemIds": ["a"]}))["value"]
+
+
+async def _image(client, url):
+    stream, _type, _size = await client.get_hosted_content("c1", "m1", "h1")
+    return json.loads(b"".join([part async for part in stream]))["value"]
+
+
+async def _batch(client, url):
+    reply = (await BatchClient(client).batch([BatchRequest(id="a", method="GET", url="/users/u1/messages/m1")]))["a"]
+    if reply.status != 200:
+        raise GraphRetryExhaustedError(f"sub-request given up: {reply.status}")
+    return reply.body["value"]
+
+
+GAVE_UP = (GraphRetryExhaustedError, httpx.HTTPStatusError)
+ROUTES = pytest.mark.parametrize("read", [_walk, _get, _post, _image])
 
 
 @pytest.fixture
@@ -74,7 +93,13 @@ def graph(monkeypatch):
             app = request.headers["Authorization"].removeprefix("Bearer ")
             at = time.monotonic() - start
             requests.append((at, app))
-            return answer(at, app)
+            assert len(requests) < 5000, "hot loop"
+            reply = answer(at, app)
+            if request.url.path.endswith("/$batch") and reply.status_code != 502:
+                sub = {"id": "a", "status": reply.status_code, "headers": dict(reply.headers),
+                       "body": reply.json() if reply.content else {}}
+                return httpx.Response(200, json={"responses": [sub]})
+            return reply
 
         async def go():
             client = GraphClient("app-0", "s", "t")
@@ -84,7 +109,7 @@ def graph(monkeypatch):
                 client._get_shared_http = shared_http
                 try:
                     return await read(client, url)
-                except GraphRetryExhaustedError as exc:
+                except GAVE_UP as exc:
                     return exc
 
         loop = asyncio.SelectorEventLoop(Selector())
@@ -117,7 +142,7 @@ def test_mailbox_refused_to_every_app_is_waited_out_not_given_up(graph, read, po
 @ROUTES
 def test_endless_429_is_given_up_only_after_the_cap_was_really_waited(graph, read):
     result, requests = graph(read, 20, lambda at, app: httpx.Response(429))
-    assert isinstance(result, GraphRetryExhaustedError)
+    assert isinstance(result, GAVE_UP)
     waited = requests[-1][0]
     assert CAP - LONGEST_STEP - 60 <= waited <= CAP + 60
 
@@ -137,3 +162,39 @@ def test_retry_after_from_every_app_is_waited_in_full(graph, read):
         httpx.Response(429, headers={"Retry-After": "90"}) if at < 80 else httpx.Response(200, json=PAGE)))
     assert result == [{"id": "m1"}]
     assert len(requests) == 4 and 90 <= _waits(requests)[-1] <= 95
+
+
+def _busiest_minute(requests):
+    return max(sum(1 for t, _ in requests if at <= t < at + 60) for at, _ in requests)
+
+
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "30"}])
+@pytest.mark.parametrize("pool", [1, 20])
+def test_batch_sub_request_outlives_a_mailbox_wide_throttle(graph, pool, headers):
+    result, requests = graph(_batch, pool, lambda at, app: (
+        httpx.Response(429, headers=headers) if at < 600 else httpx.Response(200, json=PAGE)))
+    assert result == [{"id": "m1"}]
+    assert _busiest_minute(requests) <= pool + 6 and len(requests) <= pool + 40
+
+
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "30"}])
+def test_batch_gives_up_only_after_the_cap_was_really_waited(graph, headers):
+    result, requests = graph(_batch, 20, lambda at, app: httpx.Response(429, headers=headers))
+    assert isinstance(result, GAVE_UP)
+    assert CAP - 60 <= requests[-1][0] <= CAP + 900      # then its usual last attempts
+
+
+@pytest.mark.parametrize("read", [_walk, _get])
+def test_gateway_errors_back_off_and_end_at_the_cap(graph, read):
+    """Single GET sent 502/504 to decide(), which has no rule for them: about two requests a second, no end."""
+    result, requests = graph(read, 20, lambda at, app: (
+        httpx.Response(502) if at < 300 else httpx.Response(200, json=PAGE)))
+    assert result == [{"id": "m1"}] and _busiest_minute(requests) <= 10
+    result, requests = graph(read, 20, lambda at, app: httpx.Response(504))
+    assert isinstance(result, GAVE_UP) and CAP - 60 <= requests[-1][0] <= CAP * 1.1
+
+
+@pytest.mark.parametrize("read", [_post, _image])
+def test_other_errors_keep_their_few_attempts(graph, read):
+    result, requests = graph(read, 1, lambda at, app: httpx.Response(504))
+    assert isinstance(result, GAVE_UP) and len(requests) in (5, 6)
