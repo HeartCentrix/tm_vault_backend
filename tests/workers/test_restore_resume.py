@@ -162,12 +162,12 @@ def _mail(monkeypatch, new_id="new-id"):
     async def ensure(user, tier, path):
         return "folder-1"
 
-    async def list_imids(user, folder):
+    async def in_folder(user, folder):
         listed.append(folder)
-        return {"<m0@x>": "existing-0"}
+        yield {"id": "existing-0", "internetMessageId": "<m0@x>", "restoreKey": None}
     graph = SimpleNamespace(json_create_non_draft_message=create, patch_sender_extended_properties=ok,
                             patch_original_timestamps=ok, ensure_mail_folder_path=ensure,
-                            list_folder_internet_message_ids=list_imids)
+                            iter_restored_messages=in_folder)
     engine = mail_restore.MailRestoreEngine(graph, SimpleNamespace(external_id="u", tenant_id="t"),
                                             mail_restore.MODE_SEPARATE, separate_folder_root="Restored")
     items = [SimpleNamespace(id=f"i{i}", external_id=f"m{i}", item_type="EMAIL", folder_path="/Inbox",

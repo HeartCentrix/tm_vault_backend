@@ -2981,6 +2981,13 @@ class RestoreWorker:
         if not tenant:
             raise ValueError("Target tenant not found")
 
+        if settings.MAIL_RESTORE_V2_ENABLED and target_resource.type.value in (
+                "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"):
+            # Mail goes through the engine, as for CROSS_USER: a resumed job completes it instead of creating
+            # every mail again, and it lands in a folder of the target (the backed-up parentFolderId is the
+            # source mailbox's: Exchange answers 404 for it anywhere else).
+            return {**await self.restore_cross_user(session, items, message, spec), "restore_type": "CROSS_RESOURCE"}
+
         graph_client = await self.get_graph_client(tenant)
 
         passes = ThrottlePasses(items)
