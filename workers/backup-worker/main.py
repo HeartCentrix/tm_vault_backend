@@ -15997,6 +15997,14 @@ class BackupWorker:
                     list_gone.add(mid)   # the paged reader below reads a 404 as no attachments
                 # Incomplete, malformed and failed lists use the full paged reader.
 
+        # These lists are v1.0: a link attachment comes without its link.
+        from shared.graph_client import lacks_link
+        for error in await gather_bounded(
+                [lambda mid=mid, atts=atts: graph_client.add_attachment_links(user_id, mid, atts)
+                 for mid, atts in att_lists_cache.items() if any(map(lacks_link, atts))], 4):
+            if error is not None:   # a throttle: the turn waits it out, as for the lists above
+                raise error
+
         # ── Multi-app concurrent MIME pre-fetch ──────────────────────
         # Identify which messages have body cid: refs not covered by
         # the attachment list, then bulk-fetch their RFC822 MIME via
