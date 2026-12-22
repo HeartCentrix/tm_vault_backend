@@ -1218,7 +1218,10 @@ class GraphClient:
                     continue
 
                 if resp.status_code in (429, 502, 503, 504):
-                    action = policy.decide(
+                    # decide() has no rule for a gateway error: no wait and no cap, so a persistent 502 was
+                    # re-sent about twice a second for ever. Transient ladder and cap, as in the page walker.
+                    gateway = resp.status_code in (502, 504)
+                    action = policy.decide_transient_error() if gateway else policy.decide(
                         status_code=resp.status_code,
                         retry_after=resp.headers.get("Retry-After"),
                     )
@@ -1252,8 +1255,10 @@ class GraphClient:
                     # `_get` is a single-URL call (not paginated); the
                     # next iteration of this while-loop just retries
                     # next_url with the swapped token.
-                    refused.add(current_app)
-                    new_token, new_app = await self._try_migrate_app(refused)
+                    new_token = new_app = None
+                    if not gateway:   # its wait is charged up front: never skip it
+                        refused.add(current_app)
+                        new_token, new_app = await self._try_migrate_app(refused)
                     if new_token and new_app:
                         token = new_token
                         current_app = new_app
