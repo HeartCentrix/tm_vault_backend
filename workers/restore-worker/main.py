@@ -3747,8 +3747,10 @@ class RestoreWorker:
         _FILE_V2_TYPES = {
             "FILE", "ONEDRIVE_FILE", "SHAREPOINT_FILE", "FILE_VERSION",
             "SHAREPOINT_LIST_ITEM",
-            "GROUP_MAILBOX_THREAD", "GROUP_MAILBOX_POST",
+            "GROUP_MAILBOX_THREAD", "GROUP_MAILBOX_POST", "GROUP_MAILBOX_ATTACHMENT",
         }
+        from group_post_export import with_attachments
+        items = await with_attachments(session, items)
         _file_items = [it for it in items if getattr(it, "item_type", None) in _FILE_V2_TYPES]
         if (
             _mail_export_settings.EXPORT_ONEDRIVE_V2_ENABLED
