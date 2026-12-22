@@ -2308,7 +2308,7 @@ async def test_inconclusive_404_still_tries_saved_id_and_does_not_settle(source_
         return handler(request)
 
     async def known(*args):
-        return "tmv", "known"
+        return "tmv", "known", None
 
     async with make(serve) as source:
         with pytest.raises(ChatGraphError) as caught:

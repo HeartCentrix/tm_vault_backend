@@ -424,3 +424,14 @@ def test_evidence_note_redacts_historical_credentials_and_distinguishes_unavaila
     assert source_unavailable_note({**meta, "resolved": True}) is None
     for bad in ("javascript:bad", "https://[bad", "https://host:bad", "https://host/\r\n", "https://a\\b"):
         assert "Source link" not in source_unavailable_note({**meta, "content_url": bad})
+
+
+def test_a_missing_files_note_says_what_was_looked_for():
+    """``link_readings``: asked for under its link and by its own id in the whole site. Older rows asked for the link only."""
+    from shared.chat_catalogue_identity import source_unavailable_note
+    exclusion = {"reason": "not_found", "http_status": 404, "code": "itemNotFound"}
+    meta = {"name": "plan.xlsx", "chat_catalogue_source_unavailable": True, "chat_catalogue_source_exclusion": exclusion}
+    assert "returned no file at the requested location. HTTP 404 itemNotFound" in source_unavailable_note(meta)
+    exclusion["link_readings"] = 1
+    note = source_unavailable_note(meta)
+    assert "The file is not at the linked location (deleted, or moved to another site). HTTP 404 itemNotFound" in note
