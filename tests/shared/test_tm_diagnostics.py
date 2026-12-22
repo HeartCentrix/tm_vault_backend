@@ -63,6 +63,19 @@ def test_attachment_failure_records_content_type_and_link_facts():
     assert "a.docx" not in str(detail) and "/sites/T" not in str(detail)
 
 
+def test_files_still_open_are_kept_before_settled_ones_when_the_cap_is_reached():
+    """The next runs count the answers to open files (_repeated_refusal); a settled file has its record."""
+    from shared.chat_capture_graph import ChatFileLookupIncomplete
+    with ledger_module().ChatObservationLedger(scope()) as ledger:
+        for n in range(60):
+            ledger.failure(0, "CHAT_ATTACHMENT", fail(400), f"settled-{n}", "m", settled_as="repeated_refusal")
+        for n in range(30):
+            ledger.failure(0, "CHAT_ATTACHMENT", fail(None, code="untrustedTarget"), f"card-{n}", "m")
+        ledger.failure(0, "CHAT_ATTACHMENT", fail(400), "open", "m")
+        ledger.failure(0, "CHAT_ATTACHMENT", ChatFileLookupIncomplete("sharing_form", fail(404, code="itemNotFound")), "looked-up", "m")
+        assert [d["graph_id"] for d in ledger.failure_details()[:2]] == ["open", "looked-up"]
+
+
 def test_http_failures_are_kept_before_local_rejections_when_the_cap_is_reached():
     """TM 731bba0e kept the first 50 failures per attempt: 2,392 card rejections per chat could crowd
     out the 400/423 rows the next cycle's evidence and the 423 streak depend on."""

@@ -479,6 +479,10 @@ _OWNER_LEFT = {"deleted": "was deleted from the directory", "no_account": "has n
                "disabled": "has a disabled account", "unlicensed": "has no licence with OneDrive"}
 
 
+# What Microsoft calls a refusal of the file; the same answer with any other status proves no cause (a 400 may be our request).
+_REFUSED = ("403", "404", "410", "413", "423", "451")
+
+
 def exclusion_text(info) -> str:
     """The sentence a customer reads for a recorded exclusion, "" for an unknown one."""
     reason = info.get("reason")
@@ -486,6 +490,9 @@ def exclusion_text(info) -> str:
         return ""
     if reason == "not_found" and info.get("link_readings"):   # asked for by its own id too, in every library of the site
         return "The file is not at the linked location (deleted, or moved to another site)."
+    if reason == "repeated_refusal" and str(info.get("http_status")) not in _REFUSED:
+        return ("Microsoft gave the same answer on every backup for at least two days; the cause is not proven. "
+                "The file is read again whenever the chat is.")
     text = _EXCLUSION_REASONS[reason]
     return text.format(_OWNER_LEFT.get(info.get("sub_reason"), "has left")) if reason == "onedrive_owner_left" else text
 

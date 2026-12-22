@@ -284,8 +284,10 @@ async def test_a_settled_file_nobody_can_judge_keeps_its_record_and_its_user_sta
 
 async def test_the_weekly_or_full_read_keeps_that_record_too(store, tenant):
     await settled_before(store, tenant, UNREADABLE)
-    for _ in range(2):   # also when the mark is already there: the same row, no new version
+    for _ in range(4):   # also when the mark is already there, and when the same answer came for days: the same row
         scope, result = await tenant.run(full_backup=True)
+        async with store.factory.begin() as session:
+            await session.execute(text("UPDATE chat_capture_attempts SET created_at = created_at - interval '49 hours'"))
         assert result["outcome"] == "complete", result["failure_reason"]
         assert await tenant.stored(scope) == {"lost.txt": (None, {**NOT_FOUND, "asked_again": KEPT[0][1]})}
 

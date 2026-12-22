@@ -296,9 +296,7 @@ class ChatObservationLedger:
         """Only a settled source absence may replace a required binary with metadata. ``repeated``: evidence that
         Microsoft answered the same way on earlier runs (``_repeated_refusal``), or the record that stands (``_kept_record``)."""
         graph_id = child["id"]
-        settled = _source_unavailable(error, kind, graph_id)
-        if isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child):
-            settled = False
+        settled = _settles_now(error, kind, child)
         # Microsoft listed a file reference with no link (and no earlier capture knows its file): nothing to fetch.
         no_url = (kind == "CHAT_ATTACHMENT" and getattr(error, "code", None) == UNTRUSTED_TARGET
                   and (getattr(error, "target_diagnostics", None) or {}).get("rejection_rule") == "missing_url")
@@ -348,14 +346,15 @@ class ChatObservationLedger:
         return self.db.execute("SELECT 1 FROM expected WHERE pass=0 AND key=? AND required=0", (key,)).fetchone() is not None
 
     def failure_details(self, limit=50):
-        """The first ``limit`` failures, those Microsoft answered (an HTTP status) first: the next run's
-        refusal streak and the diagnostics need them, and local rejections can number thousands."""
+        """The first ``limit`` failures, files still open and answered by Microsoft first: the next run's refusal
+        streak and the diagnostics need them, and settled files and local rejections can number thousands."""
         names = ("observation", "phase", "error_type", "status_code", "graph_id", "parent_graph_id",
                  "provider_code", "provider_inner_code", "provider_request_id")
         extra = ("content_type", "link", "settled_as")
         return [dict(zip(names, row)) | {k: v for k, v in zip(extra, row[10:13]) if v is not None}
                 | (json.loads(row[9]) if row[9] else {})
-                for row in self.db.execute("SELECT * FROM failures ORDER BY status IS NULL, rowid LIMIT ?", (limit,))]
+                for row in self.db.execute("SELECT * FROM failures ORDER BY settled_as IS NOT NULL, "
+                    "status IS NULL AND COALESCE(target_diagnostics, '') NOT LIKE '%\"lookup_status\": 4%', rowid LIMIT ?", (limit,))]
 
     def failure_summary(self, kept=50, groups=30):
         """Every failure of the attempt, grouped (failure_details keeps only ``kept`` rows): {total, kept,
@@ -626,18 +625,37 @@ async def _known_file(factory, scope, graph_id, parent_id):
     return (*known, content.get("source_etag")) if all(isinstance(part, str) and part for part in known) else None
 
 
+def _definite_answer(status, details, code):
+    """The status Microsoft answered for a file or for the lookup that ended the search, or None: nobody answered (no
+    status, a throttle, a server error, an expired sign-in), or our certificate is missing or not accepted."""
+    if status == 423:
+        return status   # locked, wherever the search went after it
+    answers = [value for value in (status, (details or {}).get("lookup_status")) if type(value) is int]
+    if (not answers or code in ("sharePointCertificateNotConfigured", "sharePointTokenUnavailable")
+            or any(not 400 <= value < 500 or value in (401, 408, 425, 429) for value in answers)):
+        return None
+    return answers[0]
+
+
+def _settles_now(error, kind, child):
+    """This answer alone is a verdict on the file. One that says to look elsewhere needs the link to go with it."""
+    return _source_unavailable(error, kind, child["id"]) and not (
+        isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child))
+
+
 async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
-    """Evidence for a documented refusal when Microsoft refused this attachment with the same status
-    (a 423 without Retry-After: locked) on PROVIDER_PERSISTENT_RUNS consecutive runs of this resource
-    (default 3, this one included; 0 = off) spanning PROVIDER_PERSISTENT_HOURS (default 48), else None.
+    """Evidence that Microsoft gave this attachment the same definite answer (_definite_answer: a 4xx without
+    Retry-After, whatever it means) on PROVIDER_PERSISTENT_RUNS consecutive runs of this resource (default 3, this one
+    included; 0 = off) spanning PROVIDER_PERSISTENT_HOURS (default 48), else None. One file nobody can resolve must not
+    keep a user PARTIAL for ever; the record names the answer, not a cause, and the file is asked for on every read.
     Already recorded so in this member's last capture of the chat: still so. A run that had no reason to read the
     chat asked nothing, and must not open the 48 hours anew at the next full read. Otherwise
     the runs are earlier attempts' persisted capture_errors, newest first; a run without this failure
-    (a success, another answer) ends the streak. Keyed on the attachment's Graph id, which is stable for
-    files. Our own or transient failures (no HTTP status, 429, 5xx, 401/403) never qualify, nor does a 400:
-    that says our request was malformed until a well-formed request is proven refused."""
-    status = getattr(error, "status_code", None)
-    if not isinstance(error, ChatGraphError) or status != 423 or getattr(error, "retry_after", None):
+    (a success, another status or code) ends the streak. Keyed on the attachment's Graph id, which is stable for
+    files. A record with a reason of its own stands (_kept_record)."""
+    code = _identifier(getattr(error, "code", None))
+    status = _definite_answer(getattr(error, "status_code", None), getattr(error, "target_diagnostics", None), code)
+    if not isinstance(error, ChatGraphError) or status is None or getattr(error, "retry_after", None):
         return None
     try:
         runs, hours = int(os.getenv("PROVIDER_PERSISTENT_RUNS") or 3), float(os.getenv("PROVIDER_PERSISTENT_HOURS") or 48)
@@ -651,7 +669,8 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     def failed(history):
         return any(isinstance(event, dict) and any(
             isinstance(e, dict) and e.get("phase") == "CHAT_ATTACHMENT" and e.get("graph_id") in ids
-            and e.get("parent_graph_id") == parent_id and e.get("status_code") == status
+            and e.get("parent_graph_id") == parent_id and e.get("provider_code") in (None, code)
+            and _definite_answer(e.get("status_code"), e, e.get("provider_code")) == status
             for e in event.get("capture_errors") or ()) for event in history or ())
 
     earlier = (ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
@@ -672,7 +691,7 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
         evidence = _file_exclusion(error)
     else:
         inner = _identifier(getattr(error, "inner_code", None))
-        evidence = {"reason": "repeated_refusal", "http_status": status, "code": _identifier(getattr(error, "code", None)),
+        evidence = {"reason": "repeated_refusal", "http_status": status, "code": code,
                     **({"inner_code": inner} if inner else {})}
     try:
         recorded, rows = await run_catalogue_transaction(factory, find)
@@ -681,8 +700,11 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     except Exception as exc:
         logger.warning("chat_refusal_history_unreadable chat=%s error=%s", scope.chat_id, type(exc).__name__)
         return None   # stays unresolved: read again next run
-    if ((recorded or {}).get(SOURCE_EXCLUSION_FIELD) or {}).get("http_status") == status:
+    held = (recorded or {}).get(SOURCE_EXCLUSION_FIELD) or {}
+    if held.get("http_status") == status and (status == 423 or held.get("reason") == "repeated_refusal"):
         return evidence
+    if held and status != 423 and getattr(error, "lookup_failed", False):
+        return None
     seen, streak, first = set(), 1, None
     for snapshot_id, created, history in rows:
         if snapshot_id in seen:
@@ -693,8 +715,7 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
         streak, first = streak + 1, created
     if streak < runs or first is None or datetime.now(timezone.utc) - first < timedelta(hours=hours):
         return None
-    logger.info("chat_refusal_persistent chat=%s status=%s code=%s runs=%s since=%s", scope.chat_id, status,
-                _identifier(getattr(error, "code", None)), streak, first.isoformat(timespec="seconds"))
+    logger.info("chat_refusal_persistent chat=%s status=%s code=%s runs=%s since=%s", scope.chat_id, status, code, streak, first.isoformat(timespec="seconds"))
     return evidence
 
 
@@ -1057,9 +1078,11 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             except _STOPS_CAPTURE:
                 raise
             except Exception as exc:
-                repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc) if kind == "CHAT_ATTACHMENT" else None
-                if repeated is None and kind == "CHAT_ATTACHMENT" and not _source_unavailable(exc, kind, child["id"]):
-                    repeated = await _kept_record(factory, scope, child["id"], identifier, exc)
+                repeated = None
+                if kind == "CHAT_ATTACHMENT" and not _settles_now(exc, kind, child):
+                    repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc)
+                    if repeated is None:
+                        repeated = await _kept_record(factory, scope, child["id"], identifier, exc)
                 settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)
                 trace["end"] = "metadata_only" if settled else "unresolved"
                 shape(child, "settled" if settled else "unresolved")

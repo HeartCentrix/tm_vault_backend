@@ -1221,7 +1221,10 @@ async def test_pending_replaced_during_settlement_preserves_new_round(store, sou
         assert meta.get("chat_delta_pending") == replacement and "chat_delta_cursor" not in meta
 
 
-async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_refusals_completes(store, source_adapter):
+@pytest.mark.parametrize("status,code,says", [
+    (423, "notAllowed", "Microsoft refused this file the same way on every backup for at least two days"),
+    (400, "invalidRequest", "Microsoft gave the same answer on every backup for at least two days; the cause is not proven")])
+async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_refusals_completes(store, source_adapter, status, code, says):
     """TM 2026-12-21: every chat run of all 6 pilots ended PARTIAL ("attachments unresolved"): non-file
     attachments without a URL (rotating ids) and the same 423/400 attachments every cycle. Then the delta
     cursor never moved and those chats were re-read every cycle. Once settled: COMPLETE, the cursor
@@ -1248,8 +1251,8 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
     source.iter_message_pages = pages
 
     async def locked(url):
-        error = ChatGraphError("Graph capture metadata failed with HTTP 423", status_code=423)
-        error.code, error.inner_code, error.request_id, error.retry_after = "notAllowed", None, None, None
+        error = ChatGraphError(f"Graph capture metadata failed with HTTP {status}", status_code=status)
+        error.code, error.inner_code, error.request_id, error.retry_after = code, None, None, None
         raise error
     source.resolve_file = locked
     feed, rounds, checks = [], [], []
@@ -1268,7 +1271,7 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
     first, result = await cycle(await legacy_scope(store))
     assert result["outcome"] == "partial" and "attachments unresolved" in result["failure_reason"]
     for _ in range(2):
-        assert (await cycle())[1]["outcome"] == "partial"   # 423 within 48 h: not yet settled
+        assert (await cycle())[1]["outcome"] == "partial"   # within 48 h: not yet settled
     assert await delta_cursor(store, first.resource_id) is None
     async with store.factory.begin() as session:
         await session.execute(text("UPDATE chat_capture_attempts SET created_at = created_at - interval '49 hours'"))
@@ -1280,11 +1283,11 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
         issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT status, extra_data FROM snapshots WHERE id=:s) ps"),
                                 {"s": settled.snapshot_id})
     shown = snapshot_issue_details(issue, None)["chatSourceExclusions"]
-    assert "at least two days" in shown["reasons"][0].pop("text")
+    assert says in shown["reasons"][0].pop("text")
     assert shown == {
         "metadataOnlyItems": 1, "fileBytesCaptured": False, "reasonsTotal": 1, "reasons": [{"reason": "repeated_refusal",
-            "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "files": 1, "chats": 1}], "chats": [{"chatId": "locked", "name": "Locked file",
-            "reasons": [{"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "count": 1}],
+            "httpStatus": status, "code": code, "host": "sharepoint", "files": 1, "chats": 1}], "chats": [{"chatId": "locked", "name": "Locked file",
+            "reasons": [{"reason": "repeated_refusal", "httpStatus": status, "code": code, "host": "sharepoint", "count": 1}],
             "examples": ["locked.docx"]}], "chatsTotal": 1}
     assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(settled.snapshot_id)
     source.message_calls.clear()

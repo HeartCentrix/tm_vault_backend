@@ -17,7 +17,7 @@ os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 import pytest
 from sqlalchemy import func, select, text
 
-from shared.models import ChatBlobObject, ChatCaptureAttempt, ChatInventory, ChatItemVersion, SnapshotChatInventory, SnapshotItem
+from shared.models import ChatBlobObject, ChatCaptureAttempt, ChatInventory, ChatInventoryItem, ChatItemVersion, SnapshotChatInventory, SnapshotItem
 from shared.storage.base import BlobInfo, BlobProps
 
 
@@ -754,15 +754,18 @@ async def test_reference_without_url_settles_as_documented_refusal(store, adapte
     assert "without a link" in source_unavailable_note(version.payload)
 
 
-def _refuse_file(adapters, status, code):
+def _refuse_file(adapters, status, code, *, retry_after=None, lookup=None):
+    """Every read of the file's link answers this. ``lookup``: (stage, status) where looking for the file itself ended."""
     from shared.chat_capture_graph import ChatGraphError
-    original = adapters.source.resolve_file
-    adapters.source.refusing = True
+    original = getattr(adapters.source, "answering", None) or adapters.source.resolve_file
+    adapters.source.answering, adapters.source.refusing = original, True
 
     async def resolve(url):
         if adapters.source.refusing:
             error = ChatGraphError(f"Graph capture metadata failed with HTTP {status}", status_code=status)
-            error.code, error.inner_code, error.request_id, error.retry_after = code, None, None, None
+            error.code, error.inner_code, error.request_id, error.retry_after = code, None, None, retry_after
+            if lookup:
+                error.target_diagnostics = dict(zip(("lookup_stage", "lookup_status"), lookup))
             raise error
         return await original(url)
     adapters.source.resolve_file = resolve
@@ -774,10 +777,10 @@ async def _age_attempts(store, hours):
                               {"h": hours})
 
 
-@pytest.mark.parametrize("status,code", [(423, "notAllowed")])
+@pytest.mark.parametrize("status,code", [(423, "notAllowed"), (400, "invalidRequest"), (403, "accessDenied"), (415, "notSupported")])
 async def test_repeated_microsoft_refusal_settles_after_two_days(store, adapters, status, code, caplog):
-    """TM 2026-12-21: 8 locked (423 notAllowed) attachments failed the same way every cycle and kept users
-    PARTIAL. Locked for 3 runs over 48 h, it is a documented refusal."""
+    """TM 2026-12-21: 8 locked (423 notAllowed) and ~30 other (400 invalidRequest) attachments failed the same way
+    every cycle and kept users PARTIAL. The same answer on 3 runs over 48 h settles, whatever it means."""
     from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD, SOURCE_EXCLUSION_FIELD, source_unavailable_note
     adapters.source.messages = [message(attached=True)]
     _refuse_file(adapters, status, code)
@@ -800,15 +803,94 @@ async def test_repeated_microsoft_refusal_settles_after_two_days(store, adapters
     assert next_run.outcome == "complete"
 
 
-async def test_a_400_is_never_settled_as_microsofts(store, adapters):
-    """HTTP 400 says our request was malformed until proven otherwise (TM: ~30 attachments answer
-    /shares/{id}/driveItem 400 invalidRequest every cycle; the URL shapes are not yet known)."""
+async def _recorded(store):
+    """What the newest backup that has the file holds of it: (exclusion, stored bytes?)."""
+    from shared.chat_catalogue_identity import SOURCE_EXCLUSION_FIELD
+    async with store.factory() as session:
+        version = (await session.scalars(select(ChatItemVersion).join(ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id)
+            .join(SnapshotChatInventory, SnapshotChatInventory.inventory_id == ChatInventoryItem.inventory_id)
+            .where(ChatItemVersion.item_type == "CHAT_ATTACHMENT").order_by(SnapshotChatInventory.finished_at.desc()).limit(1))).first()
+    return version and (version.payload.get(SOURCE_EXCLUSION_FIELD), version.object_id is not None)
+
+
+async def test_a_lookup_that_ends_in_the_same_answer_settles_too(store, adapters):
+    """Dev tenant 2026-12-22: a sharing link we cannot take apart, answered 404 itemNotFound; the error has no status of its own."""
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, None, "itemNotFound", lookup=("sharing_form", 404))
+    for _ in range(2):
+        assert (await run_capture(store, adapters))[1].outcome == "partial"
+    await _age_attempts(store, 49)
+    assert (await run_capture(store, adapters))[1].outcome == "complete"
+    assert await _recorded(store) == ({"reason": "repeated_refusal", "http_status": 404, "code": "itemNotFound"}, False)
+
+
+@pytest.mark.parametrize("runs,hours", [(2, 49), (4, 47)])
+async def test_two_runs_or_less_than_two_days_settle_nothing(store, adapters, runs, hours):
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, 400, "invalidRequest")
+    for _ in range(runs - 1):
+        await run_capture(store, adapters)
+    await _age_attempts(store, hours)
+    assert (await run_capture(store, adapters))[1].outcome == "partial"
+
+
+@pytest.mark.parametrize("last", [(403, "accessDenied"), (400, "badArgument")])
+async def test_another_answer_ends_the_streak(store, adapters, last):
     adapters.source.messages = [message(attached=True)]
     _refuse_file(adapters, 400, "invalidRequest")
     for _ in range(3):
         await run_capture(store, adapters)
     await _age_attempts(store, 49)
+    _refuse_file(adapters, *last)
     assert (await run_capture(store, adapters))[1].outcome == "partial"
+
+
+@pytest.mark.parametrize("answer", [
+    dict(status=None, code=None), dict(status=401, code="unauthenticated"), dict(status=408, code=None), dict(status=425, code=None),
+    dict(status=429, code="activityLimitReached"), dict(status=500, code="generalException"), dict(status=503, code="serviceNotAvailable"),
+    dict(status=423, code="notAllowed", retry_after=60),
+    dict(status=403, code="accessDenied", lookup=("library_list", 503)),   # nobody answered where the file is
+    # our certificate is missing or not accepted: the file may well exist
+    dict(status=None, code="sharePointCertificateNotConfigured", lookup=("sharing_certificate", 404)),
+    dict(status=None, code="sharePointTokenUnavailable", lookup=("sharing_auth", 404))])
+async def test_what_is_no_answer_of_microsofts_never_settles(store, adapters, answer):
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, **answer)
+    for _ in range(3):
+        await run_capture(store, adapters)
+    await _age_attempts(store, 49)
+    assert (await run_capture(store, adapters))[1].outcome == "partial"
+
+
+async def test_the_runs_of_an_older_build_count(store, adapters):
+    """Upgrade: 731bba0e kept every failed file's status and code in the attempt, so the first run settles."""
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, 400, "invalidRequest")
+    for _ in range(2):
+        await run_capture(store, adapters)
+    kept = ("observation", "phase", "error_type", "status_code", "graph_id", "parent_graph_id", "provider_code",
+            "provider_inner_code", "provider_request_id")
+    async with store.factory.begin() as session:
+        for attempt in (await session.scalars(select(ChatCaptureAttempt))).all():
+            attempt.evidence_history = [{"capture_errors": [{k: e[k] for k in kept} for e in entry["capture_errors"]]}
+                                        for entry in attempt.evidence_history if "capture_errors" in entry]
+            assert attempt.evidence_history
+    await _age_attempts(store, 49)
+    assert (await run_capture(store, adapters))[1].outcome == "complete"
+
+
+async def test_a_settled_answer_gives_way_to_the_file(store, adapters):
+    adapters.source.messages = [message(attached=True)]
+    _refuse_file(adapters, 400, "invalidRequest")
+    for _ in range(2):
+        await run_capture(store, adapters)
+    await _age_attempts(store, 49)
+    assert (await run_capture(store, adapters))[1].outcome == "complete"
+    assert await _recorded(store) == ({"reason": "repeated_refusal", "http_status": 400, "code": "invalidRequest"}, False)
+    adapters.source.refusing = False
+    adapters.source.messages = [message("edited", attached=True)]   # read again: the chat changed
+    assert (await run_capture(store, adapters))[1].outcome == "complete"
+    assert await _recorded(store) == (None, True)
 
 
 def _scripted_graph_resolver(asked):
@@ -853,9 +935,9 @@ async def test_a_chat_whose_only_leftovers_are_links_outside_any_drive_completes
     assert all(p["chat_catalogue_source_exclusion"] == {"reason": "external_reference"} for p in payloads)
 
 
-async def test_a_well_formed_sharepoint_link_answering_400_stays_unresolved_and_visible(store, adapters):
-    """The same chat with one SharePoint link Microsoft answers 400 (its library is gone): PARTIAL every
-    run, never settled, and the attempt keeps Microsoft's codes, the link class and the route that ended it."""
+async def test_a_well_formed_sharepoint_link_answering_400_settles_after_two_days_and_stays_visible(store, adapters):
+    """The same chat with one SharePoint link Microsoft answers 400 (its library is gone): PARTIAL for two days,
+    then settled; the attempt keeps Microsoft's codes, the link class and the route that ended it."""
     card = message(attached=True)
     card["attachments"] = [dict(card["attachments"][0], id="web", contentUrl="https://forms.office.com/r/AbC"),
                            dict(card["attachments"][0], id="file", name="a.docx",
@@ -869,8 +951,9 @@ async def test_a_well_formed_sharepoint_link_answering_400_stays_unresolved_and_
         assert result.failure_reason == "attachments unresolved: 1 (400 invalidRequest)"
     await _age_attempts(store, 49)
     scope, result = await run_capture(store, adapters)
-    assert result.outcome == "partial"
-    attempt, _ = await _attempt_and_association(store, scope)
+    assert result.outcome == "complete"
+    async with store.factory() as session:
+        attempt = await session.scalar(select(ChatCaptureAttempt).where(ChatCaptureAttempt.snapshot_id == scope.snapshot_id))
     errors = [e for entry in attempt.evidence_history or [] for e in entry.get("capture_errors") or ()]
     assert errors and all(e["graph_id"] == "file" for e in errors)
     assert {(e["status_code"], e["provider_code"], e["provider_inner_code"], e["provider_request_id"],
