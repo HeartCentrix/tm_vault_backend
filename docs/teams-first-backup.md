@@ -23,7 +23,7 @@ flowchart TD
     K --> L[Restore and compare SHA-256]
 ```
 
-The lookup starts only after an eligible share failure and a miss in the prior capture catalogue. It requires a SharePoint certificate for the pinned application. The worker checks the tenant, site and web through Graph before requesting link metadata. It never creates or redeems a permission. The normal Graph file read must succeed independently. A candidate must be a local file with a matching document GUID, tenant, site, web, drive and filename plus a list ID and ETag. A name alone never selects a file.
+The lookup starts only after an eligible share failure and a miss in the prior capture catalogue. It requires the SharePoint certificate that one application of the pool holds: the link question goes out as that application whichever one reads the chat, and every Graph read stays on the reader. The worker checks the tenant, site and web through Graph before requesting link metadata. It never creates or redeems a permission. The normal Graph file read must succeed independently. A candidate must be a local file with a matching document GUID, tenant, site, web, drive and filename plus a list ID and ETag. A name alone never selects a file.
 
 The worker uses Microsoft's [GetSharingLinkData guidance](https://learn.microsoft.com/en-us/sharepoint/dev/spfx/shorter-share-link-format) and checks the result against [Graph SharePoint IDs](https://learn.microsoft.com/en-us/graph/api/resources/sharepointids?view=graph-rest-1.0). The implementation leaves the opaque share token intact. It extracts no undocumented ID from the token. The standard Graph sharing calls could not identify the eight revoked references in this experiment. The additional metadata call uses SharePoint REST with the application's existing certificate.
 
@@ -78,7 +78,8 @@ Each run checked the effective snapshot, advanced cursor, stored object hashes, 
 
 - Scope is the normal Teams chat catalogue writer. Previously excluded files need re-evaluation. This change does not rewrite old snapshots or trigger a tenant rescan.
 - Eligible failures include a missing item, invalid share request or denied share grant. A file access refusal, lock, policy restriction or active Retry-After still matters. The new lookup never selects by attachment ID or filename alone.
-- SharePoint certificate authentication must be available for the pinned application. A different pooled application cannot borrow that identity. A missing certificate, mismatched name, ambiguous identity or inconclusive lookup leaves the reference unresolved. The worker records the lookup stage in diagnostic evidence.
+- SharePoint certificate authentication must be configured (`SHAREPOINT_CERT_PEM_B64`, on the application named by `SHAREPOINT_CLIENT_ID` or `MICROSOFT_CLIENT_ID`). Without it the reference stays unresolved and the chat's reason reads `sharePointCertificateNotConfigured`: the file may exist, so it is never recorded as missing.
+- A 404 for the link's own site, or for the named document in every library of that site, records the file as `not_found`. After a share refused with 400 it stays unresolved. A mismatched name, ambiguous identity or inconclusive lookup also leaves the reference unresolved. The worker records the lookup stage in diagnostic evidence.
 - The dev certificate request failed under IST with AADSTS700024. The host interpreted naive UTC time as local time, shifting the assertion by 19,800 seconds. The worker now uses epoch time. Both live worker runs passed under IST.
 - Genuine short links, external tenants, renamed documents, other policies and original customer references still need corresponding evidence. The historical 400 and 404 totals cannot be attributed to this cause from these tests.
 
