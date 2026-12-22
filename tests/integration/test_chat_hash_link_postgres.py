@@ -6,7 +6,7 @@ from __future__ import annotations
 import base64
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -145,9 +145,22 @@ async def test_upgrade_asks_once_for_a_file_the_old_build_lost_without_reading_t
     assert (await tenant.stored(after))["plan a#b.docx"] == (b"DOC", None)
 
 
-async def test_a_file_both_readings_miss_is_settled_and_not_asked_again(store, tenant):
-    """Another chat keeps the user's runs PARTIAL, so the cursor stays on the old backup: each run compares with the
-    old build's rows, and must neither ask again nor bring the old row back."""
+@pytest.fixture
+def debt(monkeypatch):
+    """Every look-up of such files in the database (one per turn, plus one per chat on the per-chat path)."""
+    from shared import chat_capture
+    real, asked = chat_capture.hash_link_debt, []
+
+    async def counted(session_factory, **which):
+        asked.append(which)
+        return await real(session_factory, **which)
+    monkeypatch.setattr(chat_capture, "hash_link_debt", counted)
+    return asked
+
+
+async def test_a_file_both_readings_miss_is_settled_and_not_asked_again(store, tenant, debt):
+    """Another chat keeps the user's runs PARTIAL. The first run of this build asks for the old build's files and closes
+    the check, though it is PARTIAL; the next runs look for nothing and must not bring the old row back."""
     source = tenant.source
     source.messages["chat-alpha"].append(with_file(msg(4), "lost #1.docx"))
     await tenant.run(await legacy_scope(store), old=True)
@@ -161,9 +174,10 @@ async def test_a_file_both_readings_miss_is_settled_and_not_asked_again(store, t
     want = {"plan a#b.docx": (b"DOC", None), "gone.docx": (None, MISSING),
             "lost #1.docx": (None, {**NOT_FOUND, "link_readings": 2})}
     for run in range(3):
-        tenant.asked.clear()
+        tenant.asked.clear(), debt.clear()
         scope, result = await tenant.run()
-        assert result["outcome"] == "partial" and await tenant.gate(scope) is None
+        assert result["outcome"] == "partial" and await tenant.gate(scope) == str(scope.snapshot_id)
+        assert bool(debt) is (run == 0)
         assert await tenant.stored(scope) == want
         assert ("lost%20%231.docx" in tenant.asked and "lost%20" in tenant.asked) is (run == 0)
         assert "chat-alpha" not in source.message_calls and sorted(tenant.single) == [("chat-alpha", "m2"), ("chat-alpha", "m4")]
@@ -233,3 +247,46 @@ async def test_a_run_the_old_build_began_does_not_close_the_check(store, tenant)
     tenant.feed.queue.append([])
     following, _ = await tenant.run()
     assert await tenant.gate(following) == str(following.snapshot_id)
+
+
+async def test_a_fresh_user_who_is_always_partial_never_looks_for_old_files(store, tenant, debt):
+    denied = DOCS.replace("/sites/T/", "/sites/U/") + "denied.docx"
+    tenant.source.messages["chat-alpha"].append({**msg(4), "attachments": [
+        {"id": "att", "contentType": "reference", "contentUrl": denied, "name": "denied.docx"}]})
+    tenant.denied.add(denied)
+    tenant.feed.queue.append([])
+    for scope in (await legacy_scope(store), None):
+        scope, result = await tenant.run(scope)
+        assert result["outcome"] == "partial" and debt == [] and await tenant.gate(scope) == str(scope.snapshot_id)
+
+
+async def test_a_partial_backup_of_an_old_build_re_opens_the_check(store, tenant):
+    """Rolled back for one run and forward again: the old build lost a file, its run stayed PARTIAL and so moved neither
+    the cursor nor the marker. The next run starts from that backup's chats and must look."""
+    source = tenant.source
+    source.chats.append({"id": "stuck", "topic": "Stuck"})
+    denied = DOCS.replace("/sites/T/", "/sites/U/") + "denied.docx"
+    source.messages["stuck"] = [{**msg(6), "chatId": "stuck", "attachments": [
+        {"id": "att", "contentType": "reference", "contentUrl": denied, "name": "denied.docx"}]}]
+    tenant.denied.add(denied)
+    source.messages["chat-alpha"][1] = msg(2)
+    ours, result = await tenant.run(await legacy_scope(store))
+    assert result["outcome"] == "partial"
+
+    async def metadata(value=None):
+        async with store.factory.begin() as session:
+            resource = await session.get(models.Resource, ours.resource_id)
+            if value is not None:
+                resource.extra_data = value
+            return dict(resource.extra_data)
+    before = await metadata()
+    tenant.changed_at = datetime.now(timezone.utc).replace(microsecond=0)
+    changed = with_file(msg(2, modified=tenant.changed_at), "plan a#b.docx")
+    source.messages["chat-alpha"][1] = changed
+    tenant.feed.queue.append([changed])
+    theirs, result = await tenant.run(old=True)
+    assert result["outcome"] == "partial" and (await tenant.stored(theirs))["plan a#b.docx"] == (None, NOT_FOUND)
+    await metadata(before)   # 731bba0e keeps both on a PARTIAL run
+    tenant.feed.queue.append([])
+    healed, _ = await tenant.run()
+    assert (await tenant.stored(healed))["plan a#b.docx"] == (b"DOC", None)

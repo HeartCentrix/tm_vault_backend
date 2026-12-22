@@ -1724,9 +1724,8 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     None (the caller reads the whole chat) on any doubt: records it cannot place, no prior capture
     there with the same scope/principal/authentication/observation version, the weekly
     CHAT_INCREMENTAL_RECONCILE_HOURS full check due without a sliced listing (CHAT_RECONCILE_SLICE_PAGES=0;
-    otherwise one slice of it rides along, reconcile_unchanged_chat), the one-request check showing a change
-    newer than the newest record (the feed alone once missed an edit, Railway 2026-11-05), or a capture that
-    does not verify complete."""
+    otherwise one slice of it rides along, reconcile_unchanged_chat), the chat's own list of its changes
+    refused, too long or with a row that cannot be placed, or a capture that does not verify complete."""
     def fallback(reason):
         logger.info("chat_changed_only_fallback chat=%s reason=%s", scope.chat_id, reason)
         return None
@@ -1766,30 +1765,29 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     if observed is None or full is None or (sweeping and not _sliceable(source)):
         return fallback("reconcile_due")
     checked_at = datetime.now(timezone.utc)
+    # The feed resumed by its token never names an edit, delete or reaction of a message older than the feed
+    # (measured 2026-12-22), and the user may keep chatting during the run: everything modified since this
+    # capture was read comes from the chat's own list, newest first (one request per 50), instead of the whole
+    # chat (Railway 2026-11-06: a ~4,000-message 1:1 was re-read page by page for 3+ minutes). Never more
+    # pages than the chat itself has, 100 at most in memory.
+    pages = int(os.getenv("CHAT_CHANGED_ONLY_GAP_PAGES", "4"))
+    if pages <= 0 or not hasattr(source, "messages_modified_after"):
+        return fallback("changes_not_listed")
+    overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
     try:
-        latest = await source.latest_message_change(scope.chat_id)
+        listed = await source.messages_modified_after(scope.chat_id, observed - overlap,
+            max_pages=min(100, max(pages, (inventory.item_count or 0) // 50)))
     except ChatGraphError as exc:
-        return fallback(f"check_failed_{getattr(exc, 'status_code', None)}")
-    fed = max(modified for modified, _ in newest.values())
-    if latest is not None and latest > fed:
-        # A change newer than the feed's newest record (the feed missed an edit, or the user kept
-        # chatting during the run): list just that gap, newest first, instead of the whole chat
-        # (Railway 2026-11-06: a ~4,000-message 1:1 was re-read page by page for 3+ minutes).
-        pages = int(os.getenv("CHAT_CHANGED_ONLY_GAP_PAGES", "4"))
-        gap = None
-        if pages > 0 and hasattr(source, "messages_modified_after"):
-            try:
-                gap = await source.messages_modified_after(scope.chat_id, fed, max_pages=pages)
-            except ChatGraphError as exc:
-                return fallback(f"gap_failed_{getattr(exc, 'status_code', None)}")
-        if gap is None:
-            return fallback("check_newer_than_feed")
-        newest, reason = _feed_messages(scope.chat_id, [*records, *gap])
-        if newest is None:
-            return fallback(reason)
-        logger.info("chat_changed_only_gap chat=%s gap_messages=%s", scope.chat_id, len(gap))
-    if latest is None or latest > max(modified for modified, _ in newest.values()):
-        return fallback("check_newer_than_feed")
+        return fallback(f"changes_failed_{getattr(exc, 'status_code', None)}")
+    if listed is None:
+        return fallback("changes_too_many")
+    from shared.chat_catalogue_entry import _graph_time
+    for record in listed:   # as a full read lists them, system events (calls...) included
+        identifier, modified = record.get("id"), _graph_time(record.get("lastModifiedDateTime"))
+        if not isinstance(identifier, str) or not identifier or record.get("replyToId"):
+            return fallback("unplaced_record")
+        if identifier not in newest or modified >= newest[identifier][0]:
+            newest[identifier] = (modified, record)
 
     label = "chat_changed_only_capture"
     records, removed = [record for _, record in newest.values()], set()
