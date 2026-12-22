@@ -190,11 +190,11 @@ asyncio.run(main())
 '''
 
 
-def build(allow, body, sent, extra):
+def build(allow, body, sent, extra, requests=MAX_REQUESTS, seconds=WALL):
     """A complete in-pod script: the shared bounded GET, one allow list, one body."""
     text = PRELUDE + body
     for mark, value in (("__ITEMS__", repr(json.dumps(sent))), ("__EXTRA__", repr(json.dumps(extra))), ("__ALLOW__", repr(allow)),
-                        ("__MAX__", str(MAX_REQUESTS)), ("__WALL__", str(WALL))):
+                        ("__MAX__", str(int(requests))), ("__WALL__", str(int(seconds)))):
         text = text.replace(mark, value, 1)
     return text
 
@@ -204,14 +204,14 @@ def script(picked, others=None):
     return build(ALLOW, BODY, [{k: v for k, v in p.items() if k in keep} for p in picked], others or {})
 
 
-def run(k, names, text):
+def run(k, names, text, seconds=WALL):
     """The script in the first backup-worker pod that has the product's modules. Returns (result part, raw output)."""
     tried = []
     for pod in sorted(names)[:6]:
         first = time.time()
         try:
             p = workers.subprocess.run(k + ["-n", NS, "exec", "-i", pod, "-c", "backup-worker", "--", "python", "-"],
-                                       input=text.encode(), capture_output=True, timeout=WALL + 40)
+                                       input=text.encode(), capture_output=True, timeout=seconds + 40)
             raw, rc = p.stdout, p.returncode
         except workers.subprocess.TimeoutExpired as exc:
             raw, rc = exc.stdout or b"", "TimeoutExpired"

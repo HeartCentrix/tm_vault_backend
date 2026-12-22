@@ -223,6 +223,7 @@ def collect(k, names, tenant):
     if result["status"] == "ok":
         rows = parse(raw)
         result.update(rows=rows, **summarise(picked, rows), requests_sent=next((x["requests"] for x in rows if x.get("kind") == "done"), None),
+                      seconds=next((x.get("seconds") for x in rows if x.get("kind") == "done"), None),
                       stopped=next((x.get("status") for x in rows if x.get("kind") == "limit"), None))
     return result
 

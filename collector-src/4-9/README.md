@@ -1,4 +1,4 @@
-# TM Vault diagnostics 4-9 build 5b (backend 731bba0 and the diagnostics hotfix)
+# TM Vault diagnostics 4-9 build 5c (backend 731bba0 and the diagnostics hotfix)
 
 ### Run once
 
@@ -22,14 +22,18 @@ most 2 per second, Retry-After honoured, stops at the first 401, ends after 240 
 - `--link-probe`: chat file links that failed, at most 10 addresses per kind of failure. The request the backup makes; whether
   the link opens a SharePoint page, list or site instead of a file; for a locked OneDrive, whether its owner's account exists, is enabled
   and has a SharePoint plan (reads the directory by the sign-in name in the address, and the deleted users if the app may).
+  With what is left of its 200 requests and 240 s it then asks about chats Microsoft refuses to read: whose chat it is, and whether it
+  holds a message. **This reads Microsoft's chat list entry of those chats, including the preview of the last message; the preview is
+  only classified (no message, a user message, a system event, deleted) in the pod's memory, and no message text is kept or shown.**
+  For a small sample it repeats the read the backup makes. Add `--no-chat-probe` to leave this part out, or use `--chat-probe` alone.
 
 `--no-exec` still skips the reads of `/proc` in every worker pod; it does not switch the two named checks off.
 
-What is new in build 5 (5b adds, for each archive folder, what changed since the backup):
+What is new in build 5 (5c adds the refused chats; 5b adds, for each archive folder, what changed since the backup):
 - START-HERE opens with a checklist: per user, every reason that keeps chats PARTIAL, with counts, and how it is expected to end.
 - Failing chat links by the container they point into (SitePages, Lists, _layouts, contentstorage, default library, other
   library under an anonymous key, site root), next to the links of the same kind that worked. Locked files by OneDrive.
-- Refused chats per user, with how many the user's Teams export answered. Group threads, posts and attachments stored per run, and
+- Refused chats per user: the complete count of the newest finished run, by kind, and whether the user's Teams export answered. Group threads, posts and attachments stored per run, and
   the kind of storage in use.
 - The heaviest database reads may take up to 60 s each (5 minutes together) instead of 5 s. They stay read-only, with a 100 ms
   lock limit, one connection and no parallel workers. If one still times out, START-HERE says so in its second line.

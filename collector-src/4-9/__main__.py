@@ -37,7 +37,7 @@ INTERVAL = 60
 LIVE_TAGS = focus.LIVE
 EDITION = "TM-1223-DIAGNOSTICS-E"
 VERSION = "4-9"
-BUILD = "4-9 build 5b (2026-12-23)"
+BUILD = "4-9 build 5c (2026-12-23)"
 
 
 RUN_STARTED = time.monotonic()
@@ -774,13 +774,18 @@ Starting in 5 seconds. Press Ctrl-C now to skip these checks (or run with --read
 """
 
 
+def wants_chats(args):
+    return args.link_probe if args.chat_probe is None else args.chat_probe
+
+
 def active(args, data, k, names, crashed):
     """The non-read-only steps, after all passive evidence is in memory. Any failure here keeps the ZIP."""
     steps = {"stack_dump": "off" if args.read_only or args.no_stack_dump else "planned",
              "graph_probe": "off" if args.read_only or not args.probe else "planned",
-             # Explicit opt-in, asked for by name: these two run with --read-only too. GET requests only.
+             # Explicit opt-in, asked for by name: these run with --read-only too. GET requests only. The refused-chat check belongs to
+             # --link-probe and shares its allowance of 200 requests and 240 s.
              "archive_probe": "planned" if args.archive_probe else "off",
-             "link_probe": "planned" if args.link_probe else "off"}
+             "link_probe": "planned" if args.link_probe else "off", "chat_probe": "planned" if wants_chats(args) else "off"}
     record = data["active_steps"] = {"requested": dict(steps)}
     if "planned" not in steps.values():
         record["summary"] = "Read-only run (active checks off)."
@@ -807,6 +812,16 @@ def active(args, data, k, names, crashed):
         probe_text += (" 4. Chat link check (--link-probe): makes at most %d read-only Microsoft Graph requests (GET) with TM Vault's\n"
                        "    existing app access, for %d chat file links Microsoft refused: the backup's own lookup, whether the link opens a\n"
                        "    page, list or site, and for a locked OneDrive whether its owner's account is still active.\n" % (planned, len(picked)))
+    if steps["chat_probe"] == "planned":
+        import chat_probe
+        try:
+            chats, most = chat_probe.plan()
+        except Exception:
+            chats, most = 0, 200
+        probe_text += (" 5. Refused-chat check (%s): for %d chats Microsoft refuses to read, the user's own chat list entry with its\n"
+                       "    last message (only yes/no is kept, no text), and for a small sample the read the backup makes. GET requests, at most %d%s.\n"
+                       % ("part of --link-probe, off with --no-chat-probe" if steps["link_probe"] == "planned" else "--chat-probe", chats, min(200, most),
+                          "; checks 4 and 5\n    together at most 200 in 240 s, the chats that are left over are counted as not asked" if steps["link_probe"] == "planned" else ""))
     dump = (" 1. Stack dump: sends SIGUSR1 to the verified backup-worker main process in each backup-worker pod (kubectl exec).\n"
             "    The worker keeps running and prints its asyncio task stacks to its own log; read twice, 20 s apart.\n"
             if steps["stack_dump"] == "planned" else "")
@@ -839,14 +854,24 @@ def active(args, data, k, names, crashed):
         record["archive_probe"] = {"status": ap.get("status"), "pod": ap.get("pod"), "requests": ap.get("requests_sent"),
                                    "folders": ap.get("folders"), "first_utc": ap.get("first_utc"), "last_utc": ap.get("last_utc")}
         ran.append("archive folder check (%s, %s GET requests)" % (ap.get("status"), ap.get("requests_sent")))
+    spent, began = 0, time.monotonic()
     if steps["link_probe"] == "planned":
         import link_probe
         data["link_probe"] = guarded("link_probe", link_probe.collect, k, names, review.PILOTS[1], errors=crashed)
         lp = data["link_probe"]
         record["link_probe"] = {key: lp.get(key) for key in ("status", "pod", "addresses", "first_utc", "last_utc")} | {"requests": lp.get("requests_sent")}
         ran.append("chat link check (%s, %s GET requests)" % (lp.get("status"), lp.get("requests_sent")))
+        # Not reported (cut off, crashed): count the most it may have sent.
+        spent = planned if lp.get("requests_sent") is None else lp["requests_sent"]
+        began -= lp.get("seconds") or 0
+    if steps["chat_probe"] == "planned":
+        import chat_probe
+        data["chat_probe"] = guarded("chat_probe", chat_probe.collect, k, names, *review.PILOTS, 200 - spent, round(240 - (time.monotonic() - began)), errors=crashed)
+        cp = data["chat_probe"]
+        record["chat_probe"] = {key: cp.get(key) for key in ("status", "pod", "requests_allowed", "first_utc", "last_utc")} | {"requests": cp.get("requests_sent")}
+        ran.append("refused-chat check (%s, %s GET requests)" % (cp.get("status"), cp.get("requests_sent")))
     signals = (record.get("stack_dump") or {}).get("signals_sent")
-    acted = signals or any((record.get(step) or {}).get("requests") for step in ("graph_probe", "archive_probe", "link_probe"))
+    acted = signals or any((record.get(step) or {}).get("requests") for step in ("graph_probe", "archive_probe", "link_probe", "chat_probe"))
     record["summary"] = ("NOT strictly read-only: active checks ran: " if signals else
                          "Nothing was changed; Microsoft was asked with GET requests only: " if acted else
                          "Read-only in effect (active checks could not act): ") + "; ".join(ran) + "."
@@ -889,8 +914,8 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         for key in ("review_pods", "review_storage", "review_pooler"):
             data[key] = {"status": "no_kubectl_context"}
         data["active_steps"] = {"summary": "Read-only run (no Kubernetes context, active checks not possible)."}
-    for name in ("archive_probe", "link_probe"):
-        if getattr(args, name) and name not in data:   # asked for, but no kubectl context or stopped by the operator: say so on the first page
+    for name, asked in (("archive_probe", args.archive_probe), ("link_probe", args.link_probe), ("chat_probe", wants_chats(args))):
+        if asked and name not in data:   # asked for, but no kubectl context or stopped by the operator: say so on the first page
             data[name] = {"status": "not_run", "why": data["active_steps"].get("summary")}
     if "review_database" in data:
         data["review_database"]["activity_2"] = guarded("activity_2", review.activity, errors=crashed)
@@ -912,14 +937,12 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         lines[5:5] = facts.verdict_lines(db_facts, ((data.get("review_database") or {}).get("pilot_runs") or {}).get("rows")) + [""]
     except Exception as exc:
         lines[5:5] = ["Per-user verdict unavailable (" + type(exc).__name__ + "). See db_facts.json.", ""]
-    try:
-        import archive_probe
-        import link_probe
-        for step in (link_probe, archive_probe):
-            if step.__name__ in data:
-                lines[5:5] = step.lines(data[step.__name__]) + [""]
-    except Exception as exc:
-        lines[5:5] = ["Check results unavailable (" + type(exc).__name__ + "). See link_probe.json and archive_probe.json.", ""]
+    for name in ("chat_probe", "link_probe", "archive_probe"):
+        if name in data:   # one unreadable result never hides another
+            try:
+                lines[5:5] = __import__(name).lines(data[name]) + [""]
+            except Exception as exc:
+                lines[5:5] = ["Check result unavailable (" + type(exc).__name__ + "). See " + name + ".json.", ""]
     try:
         db_facts["checklist"] = facts.checklist(db_facts, data.get("link_probe"))
         lines[5:5] = facts.checklist_lines(db_facts["checklist"]) + [""]
@@ -932,7 +955,7 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
     members = {"START-HERE.txt": "\n".join(lines).encode()}
     review_files = ("db_facts", "review_database", "review_logs", "review_pods", "review_storage", "review_pooler",
                     "review_log_top_up", "review_coverage", "verdicts", "stack_dump", "graph_probe", "archive_probe",
-                    "link_probe", "kubernetes_events")
+                    "link_probe", "chat_probe", "kubernetes_events")
     for key in review_files + INCIDENT_FILES:
         value = data.pop(key, {"status": "not_collected"})
         try:
@@ -991,6 +1014,10 @@ if __name__ == "__main__":
                              "requests (GET) with TM Vault's existing app access, from one backup-worker pod, to ask why Microsoft "
                              "refuses chat file links that failed: up to 10 addresses per kind of failure. Only status, Graph codes, "
                              "request ids, yes/no answers and counts are kept")
+    parser.add_argument("--chat-probe", action="store_true", default=None,
+                        help="The refused-chat check alone. It is part of --link-probe and shares its 200 requests: for chats Microsoft "
+                             "refuses to read, whose chat it is and whether Microsoft lists a last message (yes/no only, no text is kept)")
+    parser.add_argument("--no-chat-probe", dest="chat_probe", action="store_false", help="Leave the refused-chat check out of --link-probe")
     parser.add_argument("--probe", dest="probe", action="store_true", help=argparse.SUPPRESS)
     parser.set_defaults(probe=True)  # proven on the real 731bba0-equivalent image against dev-tenant failures
     parser.add_argument(

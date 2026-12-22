@@ -33,6 +33,7 @@ LINK = re.compile(r"([a-z0-9.-]{0,253}|other)\|(share-link|personal|sites|teams|
 FLAGS = {"h": "not_http", "q": "has_query", "f": "has_fragment", "p": "has_percent_encoding", "b": "broken_percent_encoding",
          "d": "double_encoded", "s": "has_space_or_control_char", "n": "has_non_ascii", "x": "has_special_chars"}
 PROBE = []   # failing links with their address, for link_probe only: never part of any output
+REFUSED_NOW = None   # {user: {chat id: (how the run recorded it, what the Teams export gave)}}, for chat_probe only: never part of any output
 HASH16 = re.compile(r"[0-9a-f]{16}")
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:[+-]\d\d:\d\d|Z)?")
 
@@ -375,6 +376,9 @@ def analyse(snaps, failures, shapes, refused, folders, sizing, tenant_rows, vers
     out["open_chats"] = open_chats(chat_snaps, failures, places)
     out["C_chat_cycles"], feed = cycles([r for r in snaps or [] if r["kind"] == "USER_CHATS"])
     out["B_refused_chats"] = refused_chats(refused, chat_snaps)
+    global REFUSED_NOW
+    REFUSED_NOW = {user: chats for user, (chats, _) in refused_record(chat_snaps).items() if chats} if any(
+        (r.get("chat_scope") or {}).get("planned") is not None for r in newest_finished(chat_snaps).values()) else None
     out["D_feed"] = feed
     out["E_archive"] = archive([r for r in snaps or [] if r["kind"] == "USER_ARCHIVE"], folders)
     out["G_sizing"] = sizing_facts(snaps, sizing, tenant_rows)
@@ -720,6 +724,22 @@ def _hours(a, b):
         return None
 
 
+def refused_record(chat_snaps):
+    """{user: ({chat id: (record, export)}, chats read through the export)} from the record of each newest finished run. Only this counts every
+    refused chat: one listed under another organization is settled before an attempt is saved."""
+    out = {}
+    for user, r in newest_finished(chat_snaps).items():
+        sc, chats = r.get("chat_scope") or {}, {}
+        ids = lambda rows: [x.get("chat_id") for x in rows or [] if isinstance(x, dict) and x.get("chat_id")]
+        nothing = {*(sc.get("export_empty") or []), *ids(sc.get("inaccessible"))}
+        for record, listed in (("keeps_run_partial", ids(x for x in sc.get("incomplete") or [] if isinstance(x, dict) and re.search(
+                                   r"message enumeration incomplete \([^)]*\b(403|404|410)\b", x.get("reason") or ""))),
+                               ("export_empty", ids(sc.get("inaccessible"))), ("other_organization", sc.get("external") or [])):
+            chats.update({c: (record, "nothing" if c in nothing else "not_recorded") for c in listed})
+        out[user] = chats, len(sc.get("export_fallback") or [])
+    return out
+
+
 def refused_chats(refused, chat_snaps):
     if refused is None:
         return {"status": "query_failed"}
@@ -754,18 +774,22 @@ def refused_chats(refused, chat_snaps):
                      "last_seen": x.get("last_seen"), "request_ids": [y for y in (rid(v) for v in x.get("request_ids") or []) if y],
                      "last_successful_direct_read": x.get("last_direct_read"),
                      "export_rows_last_turn": info.get("export_rows", NOT_RECORDED)})
-    by_user = {}
+    by_user, record = {}, refused_record(chat_snaps)
     for user, r in newest_finished(chat_snaps).items():
+        kinds = Counter(how for how, _ in record[user][0].values())
         mine, sc = [x for x in rows if user in x["users_tried"]], r.get("chat_scope") or {}
         asked = Counter()
         for x in mine:
             asked[x["chat"]] += num(x["cycles"]) or 0
-        by_user[user] = {"refused_chats": len(asked), "backups_that_asked_each_chat": {"min": min(asked.values(), default=0), "max": max(asked.values(), default=0)},
+        by_user[user] = {"newest_run_record": {"refused": sum(kinds.values()), **{k: kinds[k] for k in ("other_organization", "export_empty", "keeps_run_partial")},
+                                               "read_through_teams_export": record[user][1]},
+                         "refused_chats": len(asked), "backups_that_asked_each_chat": {"min": min(asked.values(), default=0), "max": max(asked.values(), default=0)},
                          "answers": dict(Counter("%s %s/%s" % (x["status"], x["code"], x["inner_code"]) for x in mine).most_common()),
                          "newest_run_read_through_teams_export": len(sc.get("export_fallback") or []),
                          "newest_run_teams_export_empty": len({*(sc.get("export_empty") or []), *(
                              x.get("chat_id") for x in sc.get("inaccessible") or [] if isinstance(x, dict))})}
     return {"chats": rows[:1000], "distinct": len(rows), "by_user": by_user,
+            "note": "newest_run_record is complete for that run; refused_chats, chats and answers come from saved attempts and miss chats of other organizations",
             "by_answer": dict(Counter("%s %s/%s %s" % (r["status"], r["code"], r["inner_code"], r["hosted"]) for r in rows).most_common()),
             "by_chat_type": dict(Counter(r["chat_type"] for r in rows).most_common()), "export_sweeps": sweeps[:500]}
 
@@ -1039,8 +1063,13 @@ def verdict_lines(f, pilot_runs):
             for k, n in ref[user].most_common(4):
                 lines.append("           refused chat %s: %d chats" % (k, n))
             swept = ((f.get("B_refused_chats") or {}).get("by_user") or {}).get(user) or {}
+            whole = swept.get("newest_run_record") or {}
+            if whole.get("refused") or whole.get("read_through_teams_export"):
+                lines.append("           refused chats in the newest finished run: %d (complete, from the run's record) = %d other organization + %d not listed as other "
+                             "organization, Teams export empty + %d keeping the run PARTIAL; %d more read through the Teams export" % (
+                                 whole["refused"], whole["other_organization"], whole["export_empty"], whole["keeps_run_partial"], whole["read_through_teams_export"]))
             if swept.get("refused_chats"):
-                lines.append("           refused chats: %d, each asked in %d to %d backups of the window; newest run, through the user's Teams export: "
+                lines.append("           refused chats with a saved attempt: %d, each asked in %d to %d backups of the window; newest run, through the user's Teams export: "
                              "%d returned messages, %d empty" % (swept["refused_chats"], *swept["backups_that_asked_each_chat"].values(),
                                                                  swept["newest_run_read_through_teams_export"], swept["newest_run_teams_export_empty"]))
         runs = arch.get(user) or []

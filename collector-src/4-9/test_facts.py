@@ -387,7 +387,8 @@ def check_refused_by_user():
                for n in (1, 2, 3)]
     f = customer_facts(refused=refused)
     b = f["B_refused_chats"]["by_user"]["C"]
-    assert "refused chats: 3, each asked in 3 to 9 backups of the window" in "\n".join(facts.verdict_lines(f, []))
+    assert "refused chats with a saved attempt: 3, each asked in 3 to 9 backups of the window" in "\n".join(facts.verdict_lines(f, []))
+    assert b.pop("newest_run_record")["refused"] == 0
     assert b == {"refused_chats": 3, "backups_that_asked_each_chat": {"min": 3, "max": 9}, "answers": {"403 Forbidden/InsufficientPrivileges": 3},
                  "newest_run_read_through_teams_export": 1, "newest_run_teams_export_empty": 2}, b
 
@@ -708,6 +709,134 @@ def check_archive_probe_reads_a_finished_run():
     assert "s.status::text IN ('PARTIAL','COMPLETED')" in archive_probe.ITEMS_SQL and "f.state='unresolved'" in archive_probe.ITEMS_SQL
 
 
+HOME = "aaaaaaaa-0000-0000-0000-000000000001"
+
+
+def refused_snaps():
+    """The newest finished runs of D and E as both 731bba0e and the next build record them; another-organization chats have no attempt row."""
+    listed = lambda *ids: ["19:secret%s@thread.v2" % i for i in ids]
+    base = {"kind": "USER_CHATS", "run_type": "INCREMENTAL", "wall_s": 9, "status": "PARTIAL", "created_at": "2026-12-22T09:00:00", "started_at": "2026-12-22T09:00:00"}
+    return [dict(base, pilot="D", sid="d-1", chat_scope={"planned": 50, "external": listed("ox", "o1", "o2", "o3", "o4", "o5"), "export_empty": listed("ox", "o1", "o2", "o3", "o4", "o5", "h1", "h2"),
+                 "inaccessible": [{"chat_id": listed(i)[0], "reason": "Microsoft refused access; its Teams export shows no messages to this user"} for i in ("h1", "h2")],
+                 "export_fallback": listed("r1"), "incomplete": [
+                     {"chat_id": listed("p1")[0], "reason": "message enumeration incomplete (403 Forbidden \u00d71)"},
+                     {"chat_id": listed("p2")[0], "reason": "attachments unresolved: 1 (403 accessDenied \u00d71)"}]}),
+            dict(base, pilot="E", sid="e-1", chat_scope={"planned": 9, "external": listed("ox"), "export_empty": [], "inaccessible": [], "incomplete": []}),
+            dict(base, pilot="F", sid="f-1", status="COMPLETED", chat_scope={"planned": 9})]
+
+
+def check_refused_record():
+    """A chat of another organization that Microsoft refuses has no saved attempt: only the run's own record counts all."""
+    f = facts.analyse(refused_snaps(), [], [], [{"chat_id": "19:secretp1@thread.v2", "status": "403", "code": "Forbidden", "pilots": ["D"], "cycles": 2}],
+                      [], [], [], None, dict(OK, queries={}))
+    d = f["B_refused_chats"]["by_user"]["D"]
+    assert d["newest_run_record"] == {"refused": 9, "other_organization": 6, "export_empty": 2, "keeps_run_partial": 1, "read_through_teams_export": 1}, d
+    assert d["refused_chats"] == 1 and f["B_refused_chats"]["by_user"]["F"]["newest_run_record"]["refused"] == 0
+    assert set(facts.REFUSED_NOW) == {"D", "E"} and facts.REFUSED_NOW["D"]["19:secreth1@thread.v2"] == ("export_empty", "nothing")
+    assert facts.REFUSED_NOW["E"]["19:secretox@thread.v2"] == ("other_organization", "not_recorded")
+    text = "\n".join(facts.verdict_lines(f, []))
+    assert "refused chats in the newest finished run: 9 (complete, from the run's record) = 6 other organization + 2 not listed as other organization, Teams export empty + 1 keeping the run PARTIAL; 1 more read through the Teams export" in text, text
+    assert "secret" not in json.dumps(f, default=str) + text
+
+
+FAKE_CHATS = """
+import json, base64, urllib.parse
+CALLS = []
+class R:
+    def __init__(self, status, body):
+        self.status_code, self._body, self.headers, self.content = status, body, {"request-id": "12345678-aaaa-bbbb-cccc-1234567890ab"}, b"x"
+    def json(self): return self._body
+def err(status, code, inner, message): return R(status, {"error": {"code": code, "message": message, "innerError": {"code": inner} if inner else {}}})
+class ReadTimeout(Exception): pass
+def last(kind, **more): return {"id": "1", "messageType": kind, "body": {"content": "SecretBody of Jane"}, "from": {"user": {"displayName": "Jane"}}, **more}
+OTHER, HOME = "bbbbbbbb-0000-0000-0000-000000000002", "AAAAAAAA-0000-0000-0000-000000000001"
+CHATS = {"o1": (OTHER, "meeting", None), "ox": (OTHER, "meeting", last("message")), "o2": (OTHER, "oneOnOne", last("unknownFutureValue")), "o3": (None, "unknownFutureValue", last("message")),
+         "o4": (OTHER, "group", last("message", isDeleted=True)), "h1": (HOME, "group", None), "h2": (HOME, "SecretType", last("message")), "p1": (HOME, "meeting", None)}
+class Http:
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+    async def request(self, method, url, headers=None, timeout=None):
+        assert method == "GET"
+        CALLS.append(url)
+        path = urllib.parse.unquote(url.split("graph.microsoft.com/v1.0", 1)[1])
+        name = path.split("19:secret")[1].split("@")[0]
+        if name == "o5": raise ReadTimeout("SecretBody of Jane")
+        tenant, kind, preview = CHATS[name]
+        if path.startswith("/users/"):
+            assert path.endswith("?$select=id,chatType,tenantId&$expand=lastMessagePreview")
+            return R(200, {"id": "19:secret" + name, "chatType": kind, "tenantId": tenant, "lastMessagePreview": preview})
+        if path.endswith("/messages?$top=1"):
+            return err(403, "Forbidden", "1", "Tenant Id mismatch for Jane" if name == "ox" else "InsufficientPrivileges")
+        return err(404, "NotFound", None, "Chat with Id '19:secret' could not be found") if tenant is None else R(200, {"id": "x"})
+class GraphClient:
+    def __init__(self, *a): pass
+    async def _get_token(self): return "token"
+    def _http_session(self): return Http()
+"""
+
+
+def picked_chats():
+    import chat_probe
+    facts.analyse(refused_snaps(), [], [], [], [], [], [], None, dict(OK, queries={}))
+    return [dict(x, uid="user-" + x["user"], tid=HOME) for x in chat_probe.pick(facts.REFUSED_NOW)]
+
+
+def check_chat_probe_order():
+    """The unexplained chats (not another organization's) first, then evenly over users; a chat two users share is asked once."""
+    picked = picked_chats()
+    assert [p["record"] for p in picked[:3]] == ["keeps_run_partial", "export_empty", "export_empty"] and len(picked) == 9, picked
+    shared = next(p for p in picked if "secretox" in p["chat"])
+    assert sorted(shared["users"]) == [("D", "nothing"), ("E", "not_recorded")], shared
+    many = {u: {"19:%s-%d" % (u, n): ("other_organization", "nothing") for n in range(300)} for u in "AB"}
+    import chat_probe
+    assert [p["user"] for p in chat_probe.pick(many)[:4]] == ["A", "B", "A", "B"]
+
+
+def check_chat_probe():
+    """In-pod: whose chat it is, whether Microsoft lists a last message, and the direct answer of a small sample. The preview holds
+    message text: it is classified in memory and nothing of it comes back."""
+    import chat_probe
+    picked = [dict(p, sample=True) for p in picked_chats()]
+    p = in_fake_pod(chat_probe.script(picked, 200, 240), FAKE_CHATS)
+    rows = chat_probe.parse(p.stdout)
+    assert rows and rows[-1]["kind"] == "done", (rows, p.stderr[-800:])
+    out = chat_probe.summarise(picked, rows)
+    table = {(r["user"], r["host"], r["chat_type"], r["last_message"], r["export"]): r["chats"] for r in out["table"]}
+    assert table == {("D", "other_organization", "meeting", "none", "nothing"): 1, ("D", "other_organization", "meeting", "user_message", "nothing"): 1,
+                     ("E", "other_organization", "meeting", "user_message", "not_recorded"): 1, ("D", "other_organization", "oneOnOne", "system_event", "nothing"): 1,
+                     ("D", "no_organization_listed", "unknownFutureValue", "user_message", "nothing"): 1, ("D", "other_organization", "group", "deleted_message", "nothing"): 1,
+                     ("D", "not_shown", None, "not_shown", "nothing"): 1, ("D", "this_organization", "group", "none", "nothing"): 1,
+                     ("D", "this_organization", "other", "user_message", "nothing"): 1, ("D", "this_organization", "meeting", "none", "not_recorded"): 1}, table
+    direct = {(r["host"], r["what"], r["status"], r["code"], r["inner_code"], r["message_class"]) for r in out["direct"]}
+    assert ("other_organization", "messages", 403, "Forbidden", "1", "tenant_id_mismatch") in direct, direct
+    assert ("no_organization_listed", "chat", 404, "NotFound", None, "could_not_be_found") in direct, direct
+    text = "\n".join(chat_probe.lines(dict(out, status="ok", requests_sent=20)))
+    assert "User D: 9 refused chats, asked 9" in text and "this organization 3 (2 no message, 1 a user message the export did not return)" in text, text
+    assert "the backup's read, repeated for a sample" in text and "this organization 403 Forbidden/1 insufficient_privileges x3" in text, text
+    raw = p.stdout.decode() + p.stderr.decode() + json.dumps(rows) + json.dumps(out) + text
+    assert not any(leak in raw for leak in ("Secret", "secret", "Jane", "19:", "user-D", "aaaaaaaa", "bbbbbbbb")), raw
+
+
+def check_chat_probe_budget():
+    """It gets what the link check left: never more requests, and the rest is counted as not asked."""
+    import chat_probe
+    picked = picked_chats()
+    rows = chat_probe.parse(in_fake_pod(chat_probe.script(picked, 3, 240), FAKE_CHATS).stdout)
+    assert sum(r["kind"] == "request" for r in rows) == 3 and rows[-1]["requests"] == 3, rows
+    text = "\n".join(chat_probe.lines(dict(chat_probe.summarise(picked, rows), status="ok", requests_sent=3)))
+    assert "User E: 1 refused chats, asked 0, 1 not asked" in text, text
+
+
+def check_chat_probe_says_when_not_done():
+    import chat_probe
+    bare = [dict(x, chat_scope={"planned": None}) for x in refused_snaps()]     # e.g. a run split into parts: no record is not "none refused"
+    facts.analyse(bare, [], [], [], [], [], [], None, dict(OK, queries={}))
+    assert chat_probe.collect(["kubectl"], {}, {}, "t", 200, 240)["status"] == "run_record_missing"
+    for result in ({"status": "collector_error"}, {"status": "exec_no"}, {"status": "not_run"}):
+        assert chat_probe.lines(result) == ["Refused-chat check: refused-chat check not done: " + result["status"]]
+    assert chat_probe.lines({"status": "no_refused_chat"}) == ["Refused-chat check: no refused chat in the newest finished runs, nothing asked"]
+
+
 def check_a_check_that_did_not_run_is_named():
     import link_probe
     for probe, flag in ((archive_probe, "--archive-probe"), (link_probe, "--link-probe")):
@@ -724,30 +853,44 @@ def check_flags():
     main = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(main)
     ran = []
-    keep = archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep
+    import chat_probe
+    keep = archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep, chat_probe.collect, chat_probe.plan
+    budgets = []
+    def chats(k, names, mapping, tenant, requests, seconds):
+        budgets.append((requests, seconds))
+        ran.append("chat")
+        if requests == 160:
+            raise RuntimeError("Jane")
+        return {"status": "ok", "requests_sent": 5}
+    chat_probe.collect, chat_probe.plan = chats, lambda: (7, 7)
     archive_probe.collect = lambda *a: ran.append("archive") or {"status": "ok", "requests_sent": 1}
-    link_probe.collect = lambda *a: ran.append("link") or {"status": "ok", "requests_sent": 1}
+    link_probe.collect = lambda *a: ran.append("link") or {"status": "ok", "requests_sent": 40, "seconds": 30.0}
     archive_probe.plan, link_probe.plan, main.time.sleep = (lambda *a: ("ok", [], 0, 0)), (lambda: ([], 0)), (lambda s: None)
     def go(**flags):
         ran.clear()
-        args = SimpleNamespace(**{"read_only": True, "no_stack_dump": False, "probe": True, "archive_probe": False, "link_probe": False, **flags})
+        args = SimpleNamespace(**{"read_only": True, "no_stack_dump": False, "probe": True, "archive_probe": False, "link_probe": False, "chat_probe": None, **flags})
         data = {}
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             main.active(args, data, ["kubectl"], {}, [])
         return list(ran), data["active_steps"], printed.getvalue()
     try:
-        assert go()[0] == [] and go(archive_probe=True, link_probe=True)[0] == ["archive", "link"]
+        assert go()[0] == [] and go(archive_probe=True, link_probe=True)[0] == ["archive", "link", "chat"]
+        assert budgets == [(160, 210)], budgets           # link and chat questions share one allowance of 200 requests and 240 s
+        assert go(chat_probe=True)[0] == ["chat"] and budgets[-1] == (200, 240)
         ran_, steps, printed = go(link_probe=True)
-        assert ran_ == ["link"] and "--link-probe" in printed and "Stack dump" not in printed and "NOT strictly read-only" not in steps["summary"], steps
+        assert ran_ == ["link", "chat"] and "last message" in printed and "at most 200" in printed and "collector_error" in steps["summary"], (steps, printed)
+        ran_, steps, printed = go(link_probe=True, chat_probe=False)
+        assert ran_ == ["link"] and "last message" not in printed and "--link-probe" in printed and "Stack dump" not in printed and "NOT strictly read-only" not in steps["summary"], steps
     finally:
-        archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep = keep
+        archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep, chat_probe.collect, chat_probe.plan = keep
 
 
 CHECKS = (check_new_build, check_old_build, check_lookup_answers, check_same_file_counted_once, check_archive_record_wording,
           check_detectors, check_lookup_on_old_builds, check_throttle_trace, check_teams_size_limit, check_archive_probe,
           check_container_classes, check_link_places, check_locked_sites, check_refused_by_user, check_group_posts, check_checklist, check_settle_follows_the_probe,
           check_fixed_file_is_not_open, check_timeout_is_loud, check_statement_limit, check_link_probe, check_link_probe_stops,
-          check_archive_hypotheses, check_archive_folder_changed_since_the_backup, check_archive_probe_reads_a_finished_run, check_a_check_that_did_not_run_is_named, check_flags)
+          check_archive_hypotheses, check_archive_folder_changed_since_the_backup, check_archive_probe_reads_a_finished_run, check_a_check_that_did_not_run_is_named,
+          check_refused_record, check_chat_probe_order, check_chat_probe, check_chat_probe_budget, check_chat_probe_says_when_not_done, check_flags)
 if __name__ == "__main__":
     import traceback
     failed = 0
@@ -757,5 +900,5 @@ if __name__ == "__main__":
             print("ok", fn.__name__)
         except Exception:
             failed += 1
-            print("FAILED", fn.__name__, traceback.format_exc().strip().splitlines()[-1][:300])
+            print("FAILED", fn.__name__, traceback.format_exc()[-900:] if "-v" in sys.argv else traceback.format_exc().strip().splitlines()[-1][:300])
     sys.exit(bool(failed))
