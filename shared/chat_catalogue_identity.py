@@ -493,7 +493,10 @@ def _exclusion_note(payload):
     detail = f" HTTP {status}" if type(status) is int and 400 <= status <= 599 else ""
     if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", code):
         detail += f" {code}"
-    return f"{_EXCLUSION_REASONS[reason]}{detail}\n"
+    text = _EXCLUSION_REASONS[reason]
+    if reason == "not_found" and info.get("link_readings"):   # asked for by its own id too, in every library of the site
+        text = "The file is not at the linked location (deleted, or moved to another site)."
+    return f"{text}{detail}\n"
 
 
 def source_unavailable_note(payload):

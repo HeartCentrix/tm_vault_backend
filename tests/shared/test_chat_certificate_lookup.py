@@ -20,6 +20,7 @@ from shared.chat_capture_graph import ChatFileLookupIncomplete, ChatGraphError
 from shared.graph_client import GraphClient
 
 GUID = "f0b1017d-0a72-4b35-9b61-f2fd53615edd"
+ETAG = '"{%s},3"' % GUID.upper()     # as Graph writes a file's eTag: its own id and a version
 HOST = "tenant-my.sharepoint.com"
 LINK = f"https://{HOST}/:x:/g/personal/owner/OPAQUE"
 _pinned = chat_capture_graph.pinned_chat_source   # the entry tests replace the module's
@@ -32,6 +33,7 @@ class Microsoft:
     def __init__(self):
         self.share, self.site, self.link, self.file, self.login = 404, 200, 200, 200, 200
         self.name, self.owners = "plan.xlsx", {}    # {user id: (sign-in name, personal site or None)}
+        self.library, self.item, self.old_drive = "drive", "real", 200    # where the file is now; its first library
         self.requests = []
 
     def __call__(self, request):
@@ -75,12 +77,18 @@ class Microsoft:
         if path.startswith("/v1.0/drives/drive/root"):    # the path a direct link spells: nothing is there any more
             self.requests.append(("path", path))
             return httpx.Response(200, json={"value": []}) if path.endswith("/children") else refused(404)
-        if path == "/v1.0/sites/site/drives":
-            return httpx.Response(200, json={"value": [{"id": "drive", "webUrl": f"https://{HOST}/personal/owner/Documents"}]})
-        assert path in (f"/v1.0/drives/drive/items/{GUID}", "/v1.0/drives/drive/items/real")   # found, then re-read by its id
+        if path in ("/v1.0/sites/site/drives", f"/v1.0/sites/{HOST},s,w/drives"):   # both are documented ids of the site
+            return httpx.Response(200, json={"value": [{"id": "drive", "webUrl": f"https://{HOST}/personal/owner/Documents"}] + (
+                [{"id": self.library, "webUrl": f"https://{HOST}/personal/owner/Archive"}] if self.library != "drive" else [])})
+        if path == "/v1.0/drives/drive":
+            assert request.url.params["$select"] == "sharePointIds"
+            return refused(self.old_drive) if self.old_drive != 200 else httpx.Response(200, json={
+                "sharePointIds": {**ids, "siteUrl": f"https://{HOST}/personal/owner"}})
         self.requests.append(("file", who))
+        if path not in (f"/v1.0/drives/{self.library}/items/{GUID}", f"/v1.0/drives/{self.library}/items/{self.item}"):
+            return refused(404)   # an item id belongs to its library
         return refused(self.file) if self.file != 200 else httpx.Response(200, json={
-            "id": "real", "name": self.name, "file": {}, "eTag": "v1", "size": 5, "parentReference": {"driveId": "drive"},
+            "id": self.item, "name": self.name, "file": {}, "eTag": ETAG, "size": 5, "parentReference": {"driveId": self.library},
             "@microsoft.graph.downloadUrl": f"https://{HOST}/download",
             "listItem": {"sharepointIds": dict(ids, listId="l", listItemUniqueId=GUID)}})
 
@@ -281,3 +289,49 @@ async def test_a_direct_links_file_is_missing_only_when_its_id_is_too(monkeypatc
     with pytest.raises(ChatGraphError) as caught:
         await resolve(monkeypatch, link=DIRECT, attachment=attachment)
     assert chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT") is settled
+
+
+async def resolve_known(monkeypatch, link=DIRECT, etag=ETAG):
+    """A file an earlier backup stored: drive item "real" of the library "drive"."""
+    async def earlier_capture(*args):
+        return "drive", "real", etag
+    monkeypatch.setattr(chat_capture, "_known_file", earlier_capture)
+    async with reader() as source:
+        return await chat_capture._resolve_attachment(None, None, source, "att", "m", {"contentUrl": link, "name": "plan.xlsx"})
+
+
+@pytest.mark.parametrize("link", [DIRECT, LINK, SHORT])
+async def test_a_stored_file_moved_to_another_library_of_its_site_is_found_by_its_own_id(monkeypatch, microsoft, link):
+    """The stored item id belongs to the library the file left, so it answers 404 after the move. Whatever the link
+    looks like, the stored eTag carries the file's own id. No certificate and no owner lookup is needed."""
+    microsoft.library, microsoft.item = "archive", "moved"
+    item = await resolve_known(monkeypatch, link)
+    assert (item["parentReference"]["driveId"], item["id"]) == ("archive", "moved")
+    assert not {"sharing link", "owner"} & {what for what, _ in microsoft.requests}
+
+
+async def test_a_stored_file_is_found_after_its_first_library_was_deleted(monkeypatch, microsoft):
+    """The library cannot name its site any more, the link still does."""
+    microsoft.library, microsoft.item, microsoft.old_drive = "archive", "moved", 404
+    for link in (DIRECT, LINK):
+        assert (await resolve_known(monkeypatch, link))["id"] == "moved"
+
+
+@pytest.mark.parametrize("change,settled", [
+    (dict(file=404, library="archive"), True),       # in no library of the site: deleted, or in another site
+    (dict(old_drive=404, site=404, library="archive"), True),   # its library and its site are gone
+    (dict(old_drive=403, library="archive"), False), (dict(file=403, library="archive"), False),   # not answered
+])
+async def test_a_stored_file_is_missing_only_when_no_library_of_its_site_has_it(monkeypatch, microsoft, change, settled):
+    for name, value in change.items():
+        setattr(microsoft, name, value)
+    with pytest.raises(ChatGraphError) as caught:
+        await resolve_known(monkeypatch)
+    assert chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT") is settled
+
+
+async def test_a_stored_file_without_its_own_id_is_judged_by_its_stored_item_id_as_before(monkeypatch, microsoft):
+    microsoft.library = "archive"
+    with pytest.raises(ChatGraphError) as caught:
+        await resolve_known(monkeypatch, etag="v1")
+    assert caught.value.status_code == 404

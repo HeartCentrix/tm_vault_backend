@@ -606,7 +606,7 @@ def _hosted_marker(message):
 
 
 async def _known_file(factory, scope, graph_id, parent_id):
-    """(drive id, item id) an earlier capture of this attachment downloaded, or None."""
+    """(drive id, item id, eTag) an earlier capture of this attachment downloaded, or None."""
     async def find(session):
         return (await session.execute(select(ChatItemVersion.content).where(
             ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
@@ -616,7 +616,7 @@ async def _known_file(factory, scope, graph_id, parent_id):
             .order_by(ChatItemVersion.created_at.desc()).limit(1))).scalar()
     content = await run_catalogue_transaction(factory, find)
     known = (content.get("source_drive_id"), content.get("source_item_id")) if isinstance(content, dict) else (None,)
-    return known if all(isinstance(part, str) and part for part in known) else None
+    return (*known, content.get("source_etag")) if all(isinstance(part, str) and part for part in known) else None
 
 
 async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
@@ -692,8 +692,14 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
             if hasattr(source_client, "recover_first_share"):
                 return await source_client.recover_first_share(payload.get("contentUrl"), graph_id, exc)
             raise
+        drive_id, item_id, etag = known
         try:
-            return await source_client.refresh_file(*known)
+            try:
+                return await source_client.refresh_file(drive_id, item_id)
+            except ChatGraphError as gone:
+                if gone.status_code != 404 or getattr(gone, "retry_after", None):
+                    raise
+                return await source_client.find_stored_file(payload.get("contentUrl"), drive_id, etag, gone)
         except ChatGraphError as failure:
             raise failure.after_alternate(exc) from None
 

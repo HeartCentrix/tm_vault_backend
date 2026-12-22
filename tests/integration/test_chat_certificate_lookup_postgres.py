@@ -63,7 +63,7 @@ class Files(Storage):
 
 def _over_http(source, real):
     """The fake chat listing, with every file question answered by the build's own source."""
-    for name in ("resolve_file", "recover_first_share", "refresh_file", "open_file"):
+    for name in ("resolve_file", "recover_first_share", "refresh_file", "find_stored_file", "open_file"):
         setattr(source, name, getattr(real, name))
 
 
@@ -75,12 +75,12 @@ def _links(*names):
 
 
 def _backup(store, source, storage, rounds, feed):
-    async def cycle(scope=None):
+    async def cycle(scope=None, **changes):
         scope = scope or await store.new_scope()
         if rounds:
             feed.append(set())
         result = await api().run_chat_catalogue_resource(resource_id=scope.resource_id, snapshot_id=scope.snapshot_id,
-            writer_enabled=True, graph_client=object(), session_factory=store.factory, storage=storage, concurrency=1)
+            writer_enabled=True, graph_client=object(), session_factory=store.factory, storage=storage, concurrency=1, **changes)
         async with store.factory.begin() as session:
             (await session.get(models.Snapshot, scope.snapshot_id)).status = (
                 models.SnapshotStatus.COMPLETED if result["outcome"] == "complete" else models.SnapshotStatus.PARTIAL)
@@ -229,3 +229,23 @@ async def test_files_an_older_build_recorded_missing_are_asked_for_once_more(sto
         microsoft.requests.clear()
         _, result = await cycle()
         assert result["outcome"] == "complete" and len(single) == 1 and microsoft.requests == [] and source.message_calls == []
+
+
+async def test_a_file_moved_to_another_library_after_a_backup_stays_in_the_next_one(store, source_adapter, certificate, microsoft):
+    source, storage = source_adapter.source, Files(store.backend)
+    source.chats = [{"id": "links", "topic": "Links"}]
+    source.messages["links"] = [{**msg(1), "chatId": "links", "attachments": [
+        {"id": "sent", "contentType": "reference", "name": "plan.xlsx", "contentUrl": f"https://{_edge.HOST}/:x:/g/personal/owner/EXISTS"}]}]
+    feed, rounds = [], []
+    delta_source(source, feed, rounds, [], latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    cycle = _backup(store, source, storage, rounds, feed)
+    async with reader("pool-app") as real:
+        _over_http(source, real)
+        first, result = await cycle(await legacy_scope(store))
+        assert result["outcome"] == "complete" and await _files(store, first, storage) == {"sent": (b"bytes", None, None)}
+        certificate(False)      # the stored id is enough
+        microsoft.library, microsoft.item = "archive", "moved"
+        real._site_drives.clear()     # each run has its own source
+        moved, result = await cycle(full_backup=True)
+        assert result["outcome"] == "complete" and await _files(store, moved, storage) == {"sent": (b"bytes", None, None)}
+        assert len(storage.uploads) == 1      # the same bytes are not stored twice

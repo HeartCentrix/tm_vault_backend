@@ -981,18 +981,50 @@ class StrictChatGraphSource:
         return self._owner_sites.get((host, fold(short_name)), [])
 
     async def _moved_file(self, parsed, file_id, error):
-        """A direct link spells a path, which a rename or a move inside the site breaks. Teams' attachment id is the
-        file's own id (chatMessage docs: the GUID in the driveItem's eTag) and survives both. Missing only when neither
-        is there; a question Microsoft did not answer leaves it open."""
+        """A direct link spells a path, which a rename or a move inside the site breaks. Its attachment id in Teams is the
+        file's own id (chatMessage docs: the GUID in the driveItem's eTag), so every library of the site is asked for it.
+        Missing only when neither is there; a question Microsoft did not answer leaves it open."""
         try:
             segments, _ = library_target(parsed)
         except ValueError:
             segments = []
+        segments = segments or sharing_site(parsed)
         guid = _guid(file_id)
         if not segments or not guid:
             raise error
         try:
             return await self._resolve_by_path(parsed, segments[:2], guid, _absent_file())
+        except ChatGraphError as exc:
+            if exc.status_code == 404 and not getattr(exc, "retry_after", None):
+                raise error from None
+            raise
+
+    async def find_stored_file(self, link, drive_id, etag, error: ChatGraphError) -> dict:
+        """An earlier backup stored the file, and Graph answers 404 for the item id it had (``error``). An item id
+        belongs to its library, so a move to another library of the site ends it. The stored eTag carries the file's
+        own id: ask every library of the site for that one. No certificate needed, whatever the link looks like."""
+        guid = _guid(etag.strip('"').partition(",")[0]) if isinstance(etag, str) else None
+        if not guid:
+            raise error
+        try:
+            library = await self._json(f"{self._client.GRAPH_URL}/drives/{_component(drive_id)}",
+                                       params={"$select": "sharePointIds"})
+        except ChatGraphError as exc:
+            if exc.status_code != 404 or getattr(exc, "retry_after", None):
+                raise
+            library = {}   # deleted after the move, or with its site: the link still names the site
+        ids = library.get("sharePointIds") or {}
+        site = urlsplit(ids.get("siteUrl") or "")
+        if not site.hostname:
+            try:
+                parsed = urlsplit(_target(link, stage="reference"))
+            except ChatGraphError:
+                raise error from None
+            return await self._moved_file(parsed, guid, error)
+        try:
+            return await self._resolve_by_path(
+                site, [unquote(part) for part in site.path.split("/") if part], guid, _absent_file(),
+                verified_site={"id": f"{site.hostname},{ids.get('siteId')},{ids.get('webId')}"})
         except ChatGraphError as exc:
             if exc.status_code == 404 and not getattr(exc, "retry_after", None):
                 raise error from None

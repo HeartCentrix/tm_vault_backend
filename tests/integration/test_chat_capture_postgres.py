@@ -100,6 +100,9 @@ class Source:
         return {"id": "file", "parentReference": {"driveId": "drive"}, "eTag": self.etag,
                 "cTag": self.ctag, "size": len(self.data), "file": {"hashes": {"quickXorHash": _qxh(self.data)}}}
 
+    async def find_stored_file(self, link, drive_id, etag, error):
+        raise error
+
     async def refresh_file(self, drive_id, item_id):
         return await self.resolve_file("unused")
 
