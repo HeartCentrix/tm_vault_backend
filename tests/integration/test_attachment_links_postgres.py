@@ -1,6 +1,7 @@
 """Link attachments (a OneDrive / SharePoint file attached as a link) get their link after the run.
 
-Graph v1.0 lists them without the link. A settled run asks beta once for each, 20 mails per request.
+Graph v1.0 lists them without the link. Every backup made before knew only their name; the first run after the
+upgrade asks beta once for each, 20 mails per request, and later runs ask nothing.
 """
 import asyncio
 from datetime import timedelta
@@ -87,6 +88,49 @@ async def _ask(db, graph, sid):
     return await attachment_links.store_links(db.factory, graph.client, "u", sid)
 
 
+async def test_an_unchanged_mailbox_gets_the_links_older_builds_did_not_store(db):  # noqa: F811
+    rid = await db.resource()
+    base = await _run(db, rid)
+    await _link(db, base, "a")
+    await _link(db, base, "a", 2)
+    await _link(db, base, "b")
+    await db.item(base, "b::9", "EMAIL_ATTACHMENT", parent="b", blob="stored",
+                  metadata={"attachment_kind": "#microsoft.graph.fileAttachment"})
+    now = await _run(db, rid, reuse_of_snapshot_id=base, reuse_chain_root_id=base)
+    graph = Graph()
+    await _ask(db, graph, now)
+    assert [sorted(p) for p in graph.posts] == [["/users/u/messages/a/attachments", "/users/u/messages/b/attachments"]]
+    rows = await _rows(db, base)      # shared rows: the restore points of before have the links too
+    assert {k: m["source_url"] for k, m in rows.items() if k != "b::9"} == {
+        "a::1": URL + "a/1", "a::2": URL + "a/2", "b::1": URL + "b/1"}
+    assert rows["a::1"]["link"] == {"providerType": "oneDriveBusiness", "permission": "view", "isFolder": False}
+    assert rows["a::1"]["attachment_kind"] == KIND and rows["b::9"] == {"attachment_kind": "#microsoft.graph.fileAttachment"}
+    assert (await _note(db, now))["attachment_links"] == {"stored": 3, "left": 0}
+    # every later run: no request, not even a client
+    later = Graph()
+    await _ask(db, later, now)
+    await _ask(db, later, await _run(db, rid, reuse_of_snapshot_id=base, reuse_chain_root_id=base))
+    assert (later.posts, later.made) == ([], 0)
+
+
+async def test_a_changed_mailbox_asks_for_its_new_mail_and_for_the_rows_of_its_base(db):  # noqa: F811
+    rid = await db.resource()
+    base = await _run(db, rid)
+    await db.item(base, "old")
+    await _link(db, base, "old")
+    now = await _run(db, rid, overlay_base_id=base)
+    await _link(db, now, "new")
+    graph = Graph()
+    await _ask(db, graph, now)
+    assert len(graph.posts) == 1 and {m["source_url"] for m in (await _rows(db, now)).values()} == {URL + "old/1", URL + "new/1"}
+    assert (await _rows(db, base))["old::1"]["source_url"]
+    after = await _run(db, rid, overlay_base_id=base)
+    await _link(db, after, "newer")
+    graph = Graph()
+    await _ask(db, graph, after)
+    assert graph.posts == [["/users/u/messages/newer/attachments"]]
+
+
 async def test_a_fresh_build_without_link_attachments_makes_no_request(db):  # noqa: F811
     sid = await _run(db, await db.resource())
     await db.item(sid, "m")
@@ -122,6 +166,19 @@ async def test_a_server_error_is_asked_again_by_the_next_runs_but_not_for_ever(d
     for _ in range(10):
         await _ask(db, graph, sid)
     assert len(graph.posts) == 5 and (await _rows(db, sid))["bad::1"]["link_asked"] == "failed 500"
+
+
+async def test_a_run_asks_no_longer_than_it_took_and_the_next_one_carries_on(db):  # noqa: F811
+    rid = await db.resource()
+    base = await _run(db, rid)
+    for i in range(45):
+        await _link(db, base, f"m{i:02}")
+    graph, left = Graph(), []
+    for _ in range(4):
+        sid = await _run(db, rid, seconds=0, reuse_of_snapshot_id=base, reuse_chain_root_id=base)
+        await _ask(db, graph, sid)
+        left.append(((await _note(db, sid)).get("attachment_links") or {}).get("left"))
+    assert [len(p) for p in graph.posts] == [20, 20, 5] and left == [25, 5, 0, None]
 
 
 @pytest.mark.parametrize("error", [RuntimeError("no connection"), "deferred", "hangs", "partial"])

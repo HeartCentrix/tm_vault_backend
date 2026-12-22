@@ -2,17 +2,23 @@
 
 Graph v1.0 lists such an attachment without its link; only beta's referenceAttachment has ``sourceUrl``, and a
 $batch is v1.0 or beta as a whole. So a run stores the row as v1.0 gave it, never waiting for beta, and once
-settled asks beta for every row of it without a link. One request per mail, 20 to a $batch, one $batch at a time:
-Exchange works on 4 requests of a mailbox at once whatever their number.
+settled asks beta for every row its restore point shows without a link: its own, and those older builds stored
+(their full base snapshot is the one an unchanged mailbox points at and an overlay rests on). One request per
+mail, 20 to a $batch, one $batch at a time: Exchange works on 4 requests of a mailbox at once whatever their number.
 
-A row is written in place, only while it is as it was read. Definite answers are kept (``link_asked``: mail gone,
-refused, no link), so nothing is asked for twice.
+A row is written in place, under its own snapshot, only while it is as it was read (as
+shared/mail_inline_attachments.py does): restore points that share it get the link too, and an unchanged mailbox
+stays a pointer. Definite answers are kept (``link_asked``: mail gone, refused, no link), so nothing is asked for
+twice, and a snapshot with nothing left to ask is marked and never scanned again.
+
+Bound: a run asks no longer than it took itself, at least one $batch; the next run carries on.
 """
 from __future__ import annotations
 
 import asyncio
 from collections import Counter
 import json
+import time
 
 from sqlalchemy import text
 
@@ -20,10 +26,11 @@ from shared.copy_executor import nul_safe_metadata
 from shared.graph_batch import BatchReadError, BatchRequest
 from shared.provider_runtime import ProviderTurnDeferred
 
+ASKED_KEY = "attachment_links_asked"
 PARENTS = {"EMAIL_ATTACHMENT": "messages"}
 LINK_PROPS = ("providerType", "permission", "isFolder")
 SELECT = ",".join(["id", *(f"microsoft.graph.referenceAttachment/{p}" for p in ("sourceUrl", *LINK_PROPS))])
-POST_TIMEOUT_S = 60.0   # one $batch POST's own timeout: a throttled one may wait no longer than that
+POST_TIMEOUT_S = 60.0   # one $batch POST's own timeout: a throttled one may wait no longer than that or the run
 
 
 def _answer(meta, attachment_id, answer, max_tries):
@@ -50,27 +57,35 @@ async def store_links(factory, client, mailbox, snapshot_id):
     from shared.config import settings
     m = nul_safe_metadata("a")
     async with factory() as session:
+        shown = (await session.execute(text(f"""
+            SELECT s.id, EXTRACT(EPOCH FROM t.completed_at - t.started_at)::float AS took FROM snapshots t
+            JOIN snapshots r ON r.id = COALESCE(t.reuse_chain_root_id, t.reuse_of_snapshot_id, t.id)
+            JOIN snapshots s ON s.id IN (r.id, r.overlay_base_id)
+            WHERE t.id = CAST(:t AS uuid) AND t.status::text IN ('COMPLETED', 'PARTIAL')
+              AND COALESCE(s.extra_data->>'{ASKED_KEY}', '') <> 'true'"""), {"t": str(snapshot_id)})).all()
+        if not shown:
+            return
         rows = (await session.execute(text(f"""
             SELECT a.id, a.snapshot_id, a.item_type::text AS type, a.external_id, a.metadata::text AS old
-            FROM snapshot_items a JOIN snapshots s ON s.id = a.snapshot_id
-            WHERE a.snapshot_id = CAST(:t AS uuid) AND s.status::text IN ('COMPLETED', 'PARTIAL')
+            FROM snapshot_items a WHERE a.snapshot_id = ANY(CAST(:sids AS uuid[]))
               AND a.item_type::text = ANY(CAST(:types AS text[])) AND a.blob_path IS NULL
               AND {m}->>'attachment_kind' LIKE '%referenceAttachment'
               AND COALESCE({m}->>'source_url', '') = '' AND {m}->>'link_asked' IS NULL
             ORDER BY COALESCE(({m}->>'link_tries')::int, 0), a.id"""),
-            {"t": str(snapshot_id), "types": list(PARENTS)})).all()
-    if not rows:
-        return
+            {"sids": [str(s.id) for s in shown], "types": list(PARENTS)})).all()
     mails = {}
     for row in rows:
         mails.setdefault((PARENTS[row.type], row.external_id.partition("::")[0]), []).append(row)
-    todo, counts, graph, ended = list(mails.items()), Counter(), await client(), False
-    while todo and not ended:
+    todo, counts, graph = list(mails.items()), Counter(), None
+    started, budget, ended = time.monotonic(), shown[0].took or 0.0, False
+    while todo and not ended and (graph is None or time.monotonic() - started < budget):
+        graph = graph or await client()
         part, todo = todo[:settings.GRAPH_BATCH_MAX_SIZE], todo[settings.GRAPH_BATCH_MAX_SIZE:]
         try:
             answers = await asyncio.wait_for(graph.batch([
                 BatchRequest(id=str(i), method="GET", url=f"/users/{mailbox}/{kind}/{mid}/attachments?$select={SELECT}")
-                for i, ((kind, mid), _) in enumerate(part)], beta=True), POST_TIMEOUT_S)
+                for i, ((kind, mid), _) in enumerate(part)], beta=True),
+                max(POST_TIMEOUT_S, budget - (time.monotonic() - started)))
         except (Exception, ProviderTurnDeferred) as exc:   # throttled, or no connection: the next run carries on
             print(f"[LINKS] snapshot {snapshot_id}: asking stopped, {type(exc).__name__}")
             answers, ended = exc.responses if isinstance(exc, BatchReadError) else {}, True
@@ -90,7 +105,12 @@ async def store_links(factory, client, mailbox, snapshot_id):
                     "WHERE snapshot_id = :sid AND id = :id AND metadata::text = :old"), changes)
     left = len(rows) - counts.total()
     async with factory.begin() as session:
-        await session.execute(text("UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                                   "|| CAST(:x AS jsonb))::json WHERE id = CAST(:t AS uuid)"),
-                              {"t": str(snapshot_id), "x": json.dumps({"attachment_links": {**counts, "left": left}})})
-    print(f"[LINKS] snapshot {snapshot_id}: link attachments {dict(counts)}, {left} left")
+        merge = text("UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+                     "|| CAST(:x AS jsonb))::json WHERE id = ANY(CAST(:ids AS uuid[]))")
+        if rows:
+            await session.execute(merge, {"ids": [str(snapshot_id)],
+                                          "x": json.dumps({"attachment_links": {**counts, "left": left}})})
+        if not left:
+            await session.execute(merge, {"ids": [str(s.id) for s in shown], "x": json.dumps({ASKED_KEY: True})})
+    if rows:
+        print(f"[LINKS] snapshot {snapshot_id}: link attachments {dict(counts)}, {left} left for the next run")
