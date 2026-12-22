@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ SENT, RECEIVED = "2021-03-01T10:20:30Z", "2021-03-01T10:21:40Z"
 FIELDS = {"SystemTime 0x0E06": "receivedDateTime", "SystemTime 0x0039": "sentDateTime"}
 KEY = restore_passes.RESTORE_KEY_PROP
 MB = 1024 * 1024
+LINK_PROPS = ("sourceUrl", "providerType", "permission", "isFolder")
 
 
 def _iso(when):
@@ -85,7 +87,10 @@ class Exchange:
         if request.method == "GET" and path.endswith("/attachments"):
             if self.list_refused:
                 return httpx.Response(403, json={"error": {"code": "ErrorAccessDenied"}})
-            return httpx.Response(200, json={"value": self.messages[parts[-2]]["attachments"]})
+            shown = self.messages[parts[-2]]["attachments"]
+            if parts[1] == "v1.0":   # v1.0 has no such properties
+                shown = [{k: v for k, v in a.items() if k not in LINK_PROPS} for a in shown]
+            return httpx.Response(200, json={"value": shown})
         if request.method == "GET":
             return self.listing(request)
         if request.method == "PUT":
@@ -96,8 +101,14 @@ class Exchange:
             self.uploads[url.rsplit("/", 1)[1]] = [parts[-3], body["AttachmentItem"], 0]
             return httpx.Response(200, json={"uploadUrl": url})
         if path.endswith("/attachments"):
-            if body["name"] in self.refuse:
+            link = body["@odata.type"].endswith("referenceAttachment")
+            # As measured live: v1.0 refuses every link, beta one without providerType or isFolder.
+            if body["name"] in self.refuse or link and (parts[1] == "v1.0" or {"providerType", "isFolder"} - set(body)):
                 return httpx.Response(400, json={"error": {"code": "ErrorInvalidProperty"}})
+            if link:
+                self.messages[parts[-2]]["attachments"].append(
+                    {"id": uuid.uuid4().hex, "size": 576, "isInline": True, **body})
+                return httpx.Response(201, json={"id": "a"})
             size = len(base64.b64decode(body["contentBytes"]))
             self.attach(parts[-2], body["name"], size, body.get("contentId"))
             return httpx.Response(201, json={"id": "a"})
@@ -383,3 +394,123 @@ async def test_mail_to_another_mailbox_by_cross_resource_resumes_like_any_other(
     assert (result["restored_count"], result["failed_count"], result["restore_type"]) == (1, 0, "CROSS_RESOURCE")
     (message,) = exchange.messages.values()
     _whole(message, items[0])
+
+
+# ── link attachments (OneDrive / SharePoint files attached as a link) ──
+
+URL = "https://contoso-my.sharepoint.com/:w:/g/personal/ann/" + "E" * 400 + "?e=x&web=1"
+IN_BODY = f'<p>see <a href="{URL.replace("&", "&amp;")}"><img src="i.png">&nbsp;<b>plan v2.docx</b></a></p>'
+
+
+def _link(url=URL, name="plan v2.docx", **link):
+    """As the backup stores it. Before link_fields the row had no link at all: v1.0 never returned it."""
+    return SimpleNamespace(id=uuid.uuid4(), external_id=f"m1::{name}", item_type="EMAIL_ATTACHMENT", name=name,
+                           content_size=576, blob_path=None, tenant_id="t-1", extra_data={
+                               "parent_item_id": "m1", "attachment_kind": "#microsoft.graph.referenceAttachment",
+                               "resolved": False, "source_url": url, **({"link": link} if link else {})})
+
+
+@pytest.fixture
+def body(monkeypatch):
+    def put(html, kind="html"):
+        async def raw(item, reader):
+            return {**RAW, "body": {"contentType": kind, "content": html}}
+        monkeypatch.setattr(mail_restore, "load_mail_raw", raw)
+    return put
+
+
+async def test_a_link_attachment_is_restored_as_the_link_it_was():
+    link = {"providerType": "oneDriveBusiness", "permission": "organizationEdit", "isFolder": True}
+    exchange, items = Exchange(), [_mail(), _link(**link)]
+    summary = await _run(exchange, items)
+    assert (*_counts(summary), summary["links_in_body"]) == (1, 0, 0, 0)
+    (att,) = exchange.messages["msg-1"]["attachments"]
+    assert (att["name"], att["sourceUrl"]) == ("plan v2.docx", URL) and {k: att[k] for k in link} == link
+    assert exchange.messages["msg-1"]["key"] == restore_passes.restore_key(items[0].id)
+
+
+@pytest.mark.parametrize("url", [None, URL], ids=["older-backup", "refused"])
+async def test_a_link_that_cannot_be_recreated_but_is_in_the_text_is_counted_not_failed(url, body):
+    """The user still has the link. The count survives a resume, and nothing is tried again."""
+    body(IN_BODY)
+    exchange, items = Exchange(), [_mail(), _link(url)]
+    exchange.refuse = {"plan v2.docx"}
+    summary = await _run(exchange, items)
+    assert (*_counts(summary), summary["links_in_body"]) == (1, 0, 0, 1)
+    assert restore_passes.failed_items() == [] and exchange.messages["msg-1"]["attachments"] == []
+    summary = await _run(exchange, items, resumed=True)
+    assert (*_counts(summary), summary["links_in_body"]) == (1, 0, 0, 1)
+    assert exchange.log == ["GET messages"]
+
+
+@pytest.mark.parametrize("html,kind", [
+    ("<p>x</p>", "html"),
+    ("<p>plan v2.docx</p>", "html"),                                        # the name alone is no link
+    ('<a href="https://x/other">my plan v2.docx.bak</a>', "html"),          # another file
+    ('<a href="mailto:ann@x.com">plan v2.docx</a>', "html"),
+    ("plan v2.docx", "text"),
+])
+@pytest.mark.parametrize("url", [None, URL], ids=["older-backup", "refused"])
+async def test_a_link_that_is_nowhere_is_reported_with_its_address(html, kind, url, body):
+    body(html, kind)
+    exchange, items = Exchange(), [_mail(), _link(url)]
+    exchange.refuse = {"plan v2.docx"}
+    summary = await _run(exchange, items)
+    assert (*_counts(summary), summary["links_in_body"]) == (1, 0, 1, 0)
+    named = {f["name"]: f for f in restore_passes.failed_items() if f["name"]}["plan v2.docx"]
+    assert named.get("link") == url and "link" in named["reason"]           # the whole address, not cut
+    assert exchange.messages["msg-1"]["key"] is None
+
+
+async def test_the_address_itself_in_a_plain_text_mail_counts_as_in_the_text(body):
+    body(f"Hello\nplan v2.docx<{URL}>", "text")
+    exchange, items = Exchange(), [_mail(), _link()]
+    exchange.refuse = {"plan v2.docx"}
+    assert (await _run(exchange, items))["links_in_body"] == 1
+
+
+@pytest.mark.parametrize("html", ["<a " * 300_000, '<a href="https://x">' * 50_000, '<a href="https://x">' + "<" * 900_000])
+async def test_a_hostile_mail_body_does_not_hold_the_worker(html, body):
+    """Was a regular expression that never came back: the body is whatever a sender wrote."""
+    body(html)
+    started = time.monotonic()
+    assert _counts(await _run(Exchange(), [_mail(), _link(None)])) == (1, 0, 1)
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+async def test_a_worker_that_dies_around_a_link_attachment_leaves_it_once(n, when):
+    files = (("a.txt", 1, None),)
+    exchange, items = Exchange(), [_mail(), _att(*files[0]), _link()]
+    await _dies(exchange, items, n, when)
+    assert _counts(await _run(exchange, items, resumed=True)) == (1, 0, 0)
+    (message,) = exchange.messages.values()
+    assert sorted(a["name"] for a in message["attachments"]) == ["a.txt", "plan v2.docx"]
+    assert (message["sentDateTime"], message["receivedDateTime"]) == (SENT, RECEIVED)
+
+
+async def test_the_job_says_how_many_links_are_only_in_the_text(monkeypatch, body):
+    body(IN_BODY)
+    target = SimpleNamespace(id=uuid.uuid4(), type=SimpleNamespace(value="MAILBOX"), external_id="user-1", extra_data={},
+                             tenant_id=uuid.uuid4(), status="ACTIVE")
+    exchange, worker = Exchange(), object.__new__(_rw.RestoreWorker)
+    worker.worker_id = "w"
+
+    async def client(tenant):
+        return _graph(exchange)
+
+    async def get(model, key):
+        return target
+
+    async def execute(stmt):
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: target, all=lambda: []))
+
+    async def as_they_are(mails):
+        return mails
+    worker.get_graph_client, worker._with_email_attachments = client, as_they_are
+    restore_passes.bind_job(JOB, None)
+    result = await worker.restore_cross_user(SimpleNamespace(get=get, execute=execute), [_mail(), _link(None)], {},
+                                             {"targetUserId": str(target.id), "targetFolder": "/R"})
+    assert _rw.decide_restore_terminal_status(result["restore_type"], result).status.value == "COMPLETED"
+    assert [a for a in result["manual_actions"] if a.startswith("1 link attachment(s)")], result["manual_actions"]
