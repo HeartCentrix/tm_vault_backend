@@ -264,7 +264,7 @@ async def test_hosted_image_the_export_names_is_recorded_missing_not_a_failed_ch
     shown = details["chatSourceExclusions"]
     assert shown["metadataOnlyItems"] == 1 and shown["fileBytesCaptured"] is False
     assert [c["chatId"] for c in shown["chats"]] == ["x-tenant"] and sum(r["count"] for r in shown["chats"][0]["reasons"]) == 1
-    assert "chatGaps" not in details
+    assert [c["chatId"] for c in details["chatGaps"]["exportFallback"]] == ["x-tenant"] and not details["chatGaps"]["inaccessible"]
 
 
 async def test_upgrade_tries_chats_an_older_backup_listed_hosted_elsewhere(store, source_adapter, monkeypatch):

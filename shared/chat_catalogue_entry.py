@@ -1457,14 +1457,20 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         summary = [incomplete_summary(incomplete, planned)] if incomplete else []
         reason = "; ".join([*summary, *dict.fromkeys(errors)])[:300] or None
         unavailable = await source_unavailable_items(session, snapshot_id)
-        # Which chats hold the settled refusals and why (publish_inventory's per-inventory reasons); the
-        # first 50 chats, the count above covers all. Inventories from before the reasons were kept have none.
-        excluded = [] if not unavailable else [{"chat_id": cid, "reasons": reasons, "names": names or []}
-            for cid, reasons, names in (await session.execute(text("""
-                SELECT sci.chat_id, CAST(ci.evidence AS jsonb) -> 'unavailable_reasons', CAST(ci.evidence AS jsonb) -> 'unavailable_names'
+        # Which chats hold the settled refusals and why (publish_inventory's per-inventory reasons): 50 chats, the
+        # first chat of every reason before the second of any, and how many there are. Inventories from before the
+        # reasons were kept have none, from before the names were kept per reason only ``names``.
+        with_refusals = [] if not unavailable else (await session.execute(text("""
+            WITH held AS (SELECT sci.chat_id, CAST(ci.evidence AS jsonb) AS e
                   FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
-                 WHERE sci.snapshot_id = :s AND CAST(ci.evidence AS jsonb) -> 'unavailable_reasons' IS NOT NULL
-                 ORDER BY sci.chat_id LIMIT 50"""), {"s": snapshot_id})).all()]
+                 WHERE sci.snapshot_id = :s AND jsonb_typeof(CAST(ci.evidence AS jsonb) -> 'unavailable_reasons') = 'object'),
+            nth AS (SELECT chat_id, row_number() OVER (PARTITION BY why ORDER BY chat_id) AS n
+                      FROM held, jsonb_object_keys(e -> 'unavailable_reasons') AS why)
+            SELECT chat_id, e -> 'unavailable_reasons', e -> 'unavailable_names', e -> 'unavailable_examples', count(*) OVER ()
+              FROM held JOIN (SELECT chat_id, min(n) AS n FROM nth GROUP BY 1) first USING (chat_id)
+             ORDER BY n, chat_id LIMIT 50"""), {"s": snapshot_id})).all()
+        excluded = [{"chat_id": cid, "reasons": reasons, "names": names or [], **({"examples": examples} if examples else {})}
+                    for cid, reasons, names, examples, _ in with_refusals]
         fallback = sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
             cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all()))
@@ -1472,7 +1478,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         metadata_before = snapshot.extra_data or {}
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
-            "source_exclusion_chats": excluded,
+            "source_exclusion_chats": excluded, "source_exclusion_chat_count": with_refusals[0][4] if with_refusals else 0,
             # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
             # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
             "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid]} for cid in sorted(incomplete)],
@@ -1489,7 +1495,8 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             "inaccessible_chat_count": len(inaccessible),
             # Display names of the chats listed above (the Activity drilldown shows names, not Graph ids).
             "chat_names": {cid: chat_folder(chats[cid], principal).removeprefix("chats/")
-                           for cid in {*incomplete, *inaccessible, *fallback, *(e["chat_id"] for e in excluded)} if cid in chats},
+                           for cid in {*incomplete, *inaccessible, *fallback, *sorted(external)[:50],
+                                       *(e["chat_id"] for e in excluded)} if cid in chats},
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}

@@ -35,7 +35,7 @@ from shared.database import async_session_factory, Base
 from shared.db_retry import first_db_sqlstate
 from shared.models import AuditEvent, Resource, Tenant, Organization, Job, JobStatus, SlaPolicy, ResourceType
 from shared.config import settings
-from shared.batch_rollup import SNAPSHOT_ISSUE_SQL, SNAPSHOT_REASON_SQL, job_issues_sql, snapshot_issue_details
+from shared.batch_rollup import SNAPSHOT_ISSUE_SQL, SNAPSHOT_REASON_SQL, job_issues_sql, left_out_sql, snapshot_issue_details
 from shared.job_outcome import job_outcome
 from shared.graph_client import GraphClient
 from shared.multi_app_manager import multi_app_manager
@@ -1895,6 +1895,12 @@ async def list_activities(
                      FROM batch_pending_users bpu
                     WHERE bpu.batch_id = b.id
                       AND bpu.state = 'WAITING_DISCOVERY')          AS waiting_discovery_count,
+                  (SELECT COUNT(DISTINCT s.resource_id)
+                     FROM snapshots s
+                     JOIN jobs j ON j.id = s.job_id
+                    WHERE COALESCE(j.spec::jsonb->>'batch_id','') = b.id::text
+                      AND s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                      AND """ + left_out_sql("s.extra_data::jsonb") + """) AS exclusion_count,
                   iss.issue_count, iss.issue_name, iss.issue_reason
                 FROM backup_batches b
                 LEFT JOIN LATERAL (""" + job_issues_sql(

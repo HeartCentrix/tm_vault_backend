@@ -76,6 +76,7 @@ async def test_a_refused_attachment_is_named_and_not_asked_for_again(group):  # 
     assert rows["p1::big"].blob_path and rows["p1::closed"].blob_path is None
     assert rows["p1::closed"].extra_data["refused"] == 403 and rows["p1::closed"].name == "closed.png"
     assert group.extra["group_post_attachments"]["refused"] == ["closed.png"] and not group.partial
+    assert group.extra["group_post_attachments"]["refused_by_status"] == {"403": {"count": 1, "names": ["closed.png"]}}
     graph.asked.clear()
     assert await group.run(graph) == {} and graph.asked == []
 

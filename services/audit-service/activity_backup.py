@@ -100,6 +100,7 @@ def shape_activity_row(row) -> Dict[str, Any]:
       - job_ids (list[uuid|str])
       - waiting_discovery_count (int)
       - total_scope_count (int)
+      - exclusion_count (int — backups of the run that left something out)
     """
     scope_count = int(row.total_scope_count or 0)
     user_label = scope_label(scope_count, getattr(row, "scope_types", None))
@@ -157,6 +158,8 @@ def shape_activity_row(row) -> Dict[str, Any]:
         "progressPct": progress_pct,
         "bytesDone": bytes_done,
         "bytesExpected": bytes_expected,
+        "hasExclusions": bool(getattr(row, "exclusion_count", 0)),
+        "exclusionCount": int(getattr(row, "exclusion_count", 0) or 0),
     }
 
 
@@ -223,6 +226,8 @@ def merge_backup_batch_rows(
                 "phase",
                 "counts",
                 "warnings",
+                "hasExclusions",
+                "exclusionCount",
                 "cancellable",
                 "data_backed_up",
                 "total_data",

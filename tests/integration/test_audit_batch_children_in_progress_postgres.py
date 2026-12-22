@@ -163,7 +163,7 @@ async def test_partial_drilldown_shows_folder_and_chat_breakdown(store, monkeypa
                                         "p1": {"incomplete_chats": many, "incomplete_chat_count": len(many),
                                                "inaccessible_chats": [], "export_fallback_chats": ["f1"],
                                                "chat_names": {"c000": "Ana, Bo", "f1": "Standup"},
-                                               "external_tenant_chats": ["not-sent"]},
+                                               "external_tenant_chats": ["x1"], "selection_sha256": "not-sent"},
                                         "p2": {"incomplete_chats": [{"chat_id": "z", "reason": "changed during capture"}],
                                                "incomplete_chat_count": 1}}}))
         session.add(models.Snapshot(resource_id=mail_id, job_id=job_id, backend_id=scope.backend_id,
@@ -178,6 +178,7 @@ async def test_partial_drilldown_shows_folder_and_chat_breakdown(store, monkeypa
     assert chats["incomplete"][0] == {"chatId": "c000", "name": "Ana, Bo", "reason": "attachments unresolved"}
     assert chats["exportFallback"] == [{"chatId": "f1", "name": "Standup", "reason": None}]
     assert chats["inaccessibleTotal"] == 0 and "not-sent" not in str(chats)
+    assert (chats["externalTenantTotal"], chats["externalTenant"][0]["chatId"]) == (1, "x1")
     assert "archiveGaps" not in children["USER_CHATS"] and "chatGaps" not in children["USER_ARCHIVE"]
     assert children["USER_MAIL"]["attachmentsSkipped"] == {"message_gone": 3} and "reason" not in children["USER_MAIL"]
 
