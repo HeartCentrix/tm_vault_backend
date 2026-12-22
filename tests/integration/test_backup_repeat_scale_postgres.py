@@ -7,7 +7,7 @@ import os
 from time import monotonic
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from shared import models
 from shared.archive_capture import archive_final_gate
@@ -22,7 +22,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.skipif(
 
 @pytest.mark.timeout(900)
 async def test_teams_two_repeats_with_one_denied_attachment(store, source_adapter, monkeypatch):
-    """The 6,444 verified chats are eligible outside their weekly full check. One remains unresolved."""
+    """The 6,444 verified chats are eligible outside their weekly full check. One remains unresolved: only it is read
+    again, although the feed moves on with every PARTIAL run (a chat's baseline is its own COMPLETE publication there)."""
     monkeypatch.setenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "168")
     source = source_adapter.source
     feed, rounds, checks = [], [], []
@@ -56,6 +57,7 @@ async def test_teams_two_repeats_with_one_denied_attachment(store, source_adapte
     source.chats.append({"id": "failed", "topic": "unresolved"})
     source.messages["failed"] = [{"id": "new", "body": {"content": "test"}, "attachments": [
         {"id": "file", "contentType": "reference", "contentUrl": "https://test.sharepoint.com/sites/a/file.pdf"}]}]
+    link = (await delta_cursor(store, first.resource_id))["link"]
     for repeat in (1, 2):
         feed.append(set())
         source.message_calls.clear()
@@ -72,10 +74,19 @@ async def test_teams_two_repeats_with_one_denied_attachment(store, source_adapte
             history = await db.scalars(select(models.ChatCaptureAttempt.evidence_history).where(
                 models.ChatCaptureAttempt.snapshot_id == scope.snapshot_id))
             linked = sum("delta_unchanged_since_snapshot" in str(row) for row in history)
+            # Refused on fewer than 3 runs, all within 48 h: open. Its answer is kept for the next run's count.
+            (denied,) = (await db.scalars(select(models.ChatCaptureAttempt.evidence_history).where(
+                models.ChatCaptureAttempt.snapshot_id == scope.snapshot_id, models.ChatCaptureAttempt.chat_id == "failed"))).all()
+            errors = [e for entry in denied for e in entry.get("capture_errors") or ()]
+            assert errors and {(e["graph_id"], e["status_code"], e.get("settled_as")) for e in errors} == {("file", 403, None)}
+            assert not await db.scalar(select(func.count()).select_from(models.ChatItemVersion).where(
+                models.ChatItemVersion.chat_id == "failed", models.ChatItemVersion.item_type == "CHAT_ATTACHMENT"))
             (await db.get(models.Snapshot, scope.snapshot_id)).status = models.SnapshotStatus.PARTIAL
         print(dict(repeat=repeat, seconds=round(elapsed, 3), probes=len(checks), linked=linked))
         saved = await delta_cursor(store, first.resource_id)
-        assert linked == 6444 and saved and saved["snapshot_id"] == str(first.snapshot_id)
+        assert linked == 6444 and saved["snapshot_id"] == str(scope.snapshot_id)
+        assert rounds[-1] == link != saved["link"]   # resumed where the run before stopped
+        link = saved["link"]
 
 
 @pytest.mark.parametrize("count,copies", [(55404, 55403), (145963, 257)])
