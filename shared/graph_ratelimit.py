@@ -401,6 +401,8 @@ class RateLimitPolicy:
             walker = self._throttle_walker
             walker.settle()
             parsed = parse_retry_after(retry_after)
+            if parsed is not None:
+                parsed = max(parsed, 1.0)   # Retry-After 0 would never spend the budget
             wait = walker.ask(parsed)
             exhausted = walker.cumulative_wait() + wait >= self._cumulative_cap
             if parsed is not None:

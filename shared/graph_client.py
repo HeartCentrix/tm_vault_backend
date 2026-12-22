@@ -783,6 +783,28 @@ class GraphClient:
             )
             return None, None
     
+    async def _outwait_throttle(self, policy, refused: Set[str], app_id: str, resp, url: str):
+        """A single request got 429/503 on ``app_id``: move to an app that has not refused it yet, else wait the
+        policy's backoff or Retry-After (at most 120 s a time) and go back to this client's own app.
+        Returns (token, app_id) to resend with, or None once the cumulative wait cap was really waited: a
+        throttle spends waited time, never tries."""
+        from shared.multi_app_manager import multi_app_manager
+        hint = parse_retry_after(resp.headers.get("Retry-After"))
+        action = policy.decide(status_code=resp.status_code,
+                               retry_after=None if hint is None else f"{min(hint, 120.0):.0f}")
+        if action.exhausted:
+            return None
+        wait = min(action.sleep_seconds, 120.0)
+        multi_app_manager.mark_throttled(app_id, int(wait), status_code=resp.status_code, resource=url)
+        refused.add(app_id)
+        token, new_app = await self._try_migrate_app(refused)
+        if token and new_app:
+            return token, new_app
+        print(f"[GraphClient] {resp.status_code} on {url[:100]} — throttled, sleeping {wait:.0f}s ({action.reason})")
+        resource_progress.throttled(wait)
+        await asyncio.sleep(wait)
+        return await self._get_token(), self.client_id
+
     @property
     def _policy(self) -> RateLimitPolicy:
         """Lazy per-client RateLimitPolicy; rebuilt if settings change."""
@@ -842,10 +864,9 @@ class GraphClient:
         to ``_get`` (added for Graph Mailbox Import/Export exportItems, which
         is POST-only).
 
-        Mirrors ``_get_legacy``'s hardening: bearer token, 429 Retry-After
-        with multi-app migration (immediate retry on a healthy app rather
-        than burning Retry-After on a throttled one), and transient-timeout
-        retry with backoff. ``raise_for_status`` is called so non-2xx —
+        A 429/503 is waited out like ``_get_hardened``'s (_outwait_throttle: another app first, then real
+        waits up to the cumulative cap); 502/504 and transport errors get max_retries
+        with backoff. ``raise_for_status`` is called so non-2xx —
         including the autoexpanded-archive ``ErrorArchiveFolderMovedPermanently``
         redirect — surfaces as an ``httpx.HTTPStatusError`` for the caller to
         inspect/reissue.
@@ -860,6 +881,8 @@ class GraphClient:
         current_app_id = self.client_id
         max_retries = 5
         retry_count = 0
+        policy = self._policy.for_operation()
+        refused: Set[str] = set()   # apps that answered this request 429/503
 
         from shared.graph_rate_limiter import graph_rate_limiter
         while True:
@@ -874,7 +897,14 @@ class GraphClient:
                         url, headers=headers, json=body, timeout=timeout,
                     )
 
-                    if resp.status_code in (429, 502, 503, 504):  # MS retryable trio + 502 (gateway transients; 2026-07-29 archive pilot)
+                    if resp.status_code in (429, 503):
+                        resend = await self._outwait_throttle(policy, refused, current_app_id, resp, url)
+                        if resend is not None:
+                            token, current_app_id = resend
+                            continue
+                        resp.raise_for_status()
+
+                    if resp.status_code in (502, 504):  # gateway transients (2026-07-29 archive pilot)
                         # CLAMPED, never the raw header. This sleep runs
                         # INSIDE archive_backup's export semaphore
                         # (ARCHIVE_EXPORT_CONCURRENCY, prod=4), so honoring a
