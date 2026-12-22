@@ -34397,7 +34397,16 @@ class BackupWorker:
         existing_ed = dict(resource.extra_data or {})
         watermark = existing_ed.get("group_mailbox_watermark")
 
-        threads = await graph_client.get_group_threads(group_id)
+        def _http(why):
+            from shared.graph_client import _http_status
+            return why if isinstance(why, int) else _http_status(why) if isinstance(why, BaseException) else None
+
+        try:
+            threads = await graph_client.get_group_threads(group_id)
+        except Exception as exc:   # the callers log it and go on: the run must not say it is complete
+            if _http(exc) not in (403, 404, 410):
+                await self._stamp_snapshot_degraded(snapshot.id, f"group mailbox not read: {type(exc).__name__}")
+            raise
         thread_list = threads.get("value", []) or []
 
         def _thread_stamp(t: Dict[str, Any]) -> str:
@@ -34423,15 +34432,18 @@ class BackupWorker:
             resource.display_name, watermark or "(none)",
         )
 
-        # Compute next watermark = max stamp across the whole thread
-        # list (including ones we skipped) — so if all threads are
-        # already archived we still advance past any old cursor.
-        next_watermark = max(
-            (_thread_stamp(t) for t in thread_list), default=watermark,
-        ) or watermark
-
         totals = {"items": 0, "bytes": 0}
         totals_lock = asyncio.Lock()
+        # Threads not read whole. Refused (gone, or no access) stays so; any other is read again by the next run.
+        failed: Dict[str, str] = {}
+        refused: Dict[str, int] = {}
+
+        def _thread_failed(tid: str, why) -> None:
+            status = _http(why)
+            if status in (403, 404, 410):
+                refused[tid] = status
+            else:
+                failed[tid] = f"HTTP {status}" if status else why if isinstance(why, str) else type(why).__name__
 
         async def _bulk_persist(rows: List[Dict[str, Any]]) -> None:
             if not rows:
@@ -34489,6 +34501,9 @@ class BackupWorker:
                 return_exceptions=True,
             )
             kept = [row for row, ok in zip(thread_rows, upload_results) if ok is True]
+            for row, ok in zip(thread_rows, upload_results):
+                if ok is not True:
+                    _thread_failed(row["external_id"], "thread upload failed")
             await _bulk_persist(kept)
             totals["items"] += len(kept)
             totals["bytes"] += thread_bytes_total
@@ -34546,21 +34561,13 @@ class BackupWorker:
                             )
                             class _R: status = 200; body = resp_body  # noqa: E701,E702
                             return tid, _R()
-                        except httpx.HTTPStatusError as exc:
-                            if exc.response.status_code == 404:
-                                return tid, None
+                        except Exception as exc:
                             logger.warning(
                                 "[%s] [GROUP_MAILBOX] posts fallback "
                                 "failed for %s: %s",
                                 self.worker_id, tid, exc,
                             )
-                            return tid, None
-                        except Exception as exc:
-                            logger.warning(
-                                "[%s] [GROUP_MAILBOX] posts fallback "
-                                "task raised for %s: %s",
-                                self.worker_id, tid, exc,
-                            )
+                            _thread_failed(tid, exc)
                             return tid, None
 
                 _fb_results = await asyncio.gather(
@@ -34578,10 +34585,21 @@ class BackupWorker:
             post_idx: List[int] = []
             batch_bytes = 0
 
+            for tid in {r.id for r in reqs} - set(responses) - set(failed) - set(refused):
+                _thread_failed(tid, "posts not read")
             for tid, resp in responses.items():
-                if resp is None or getattr(resp, "status", 200) != 200:
+                if resp is None:
+                    continue
+                if getattr(resp, "status", 200) != 200:
+                    _thread_failed(tid, resp.status)
                     continue
                 body = getattr(resp, "body", None) or {}
+                if body.get("@odata.nextLink"):   # more posts than one page: read the thread by itself
+                    try:
+                        body = await graph_client.get_group_thread_posts(group_id, tid)
+                    except Exception as exc:
+                        _thread_failed(tid, exc)
+                        continue
                 posts = body.get("value", []) or []
                 topic = thread_topics.get(tid, "")
                 conv = thread_convs.get(tid)
@@ -34640,6 +34658,8 @@ class BackupWorker:
                 if isinstance(res, dict) and res.get("success"):
                     kept_rows.append(row)
                     kept_bytes += len(b)
+                else:
+                    _thread_failed(row["extra_data"]["threadId"], "post upload failed")
             await _bulk_persist(kept_rows)
             async with totals_lock:
                 totals["items"] += len(kept_rows)
@@ -34656,15 +34676,26 @@ class BackupWorker:
 
         async def _run_batch(b: List[Dict[str, Any]]) -> None:
             async with batch_sem:
-                await _process_batch(b)
+                try:
+                    await _process_batch(b)
+                except Exception as exc:
+                    for t in b:
+                        _thread_failed(t.get("id"), exc)
 
-        await asyncio.gather(
-            *[_run_batch(b) for b in batches], return_exceptions=True,
-        )
+        await asyncio.gather(*[_run_batch(b) for b in batches])
 
-        # Advance the watermark so next run processes only fresh
-        # activity. Written even on 0-new-item runs so a quiet group
-        # doesn't re-enumerate forever.
+        if refused:
+            logger.warning("[%s] [GROUP_MAILBOX] %s: Microsoft refused %s thread(s): %s", self.worker_id,
+                           resource.display_name, len(refused), dict(list(refused.items())[:20]))
+        if failed:
+            await self._stamp_snapshot_degraded(
+                snapshot.id, f"group mailbox: {len(failed)} thread(s) not read whole, read again next run: "
+                             f"{next(iter(failed.values()))}")
+        # Next run reads what is newer than this. Up to the oldest thread that failed, never past it; written even
+        # on 0-new-item runs so a quiet group doesn't re-enumerate forever.
+        oldest_failed = min((_thread_stamp(t) for t in active_threads if t.get("id") in failed), default=None)
+        next_watermark = max((s for s in map(_thread_stamp, thread_list) if oldest_failed is None or s < oldest_failed),
+                             default=watermark) or watermark
         if next_watermark and next_watermark != watermark:
             try:
                 async with async_session_factory() as _s:
