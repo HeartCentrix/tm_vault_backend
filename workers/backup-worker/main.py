@@ -23,6 +23,7 @@ import functools
 import json
 import re
 import signal
+import sys
 import uuid
 import hashlib
 import logging
@@ -50,7 +51,7 @@ except ImportError:
 
 
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
-from shared import resource_progress  # noqa: E402
+from shared import provider_error, resource_progress  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
 
 # This worker logs via print(); shared.* modules log via logging. Without a
@@ -383,14 +384,14 @@ async def _mail_attachment_parents_done(snapshot_id, ids=()) -> set:
         return {r for r in rows if r} | await messages_attachments_skipped(session, snapshot_id, ids)
 
 
-async def _mark_mail_attachments_skipped(snapshot_id, label, skipped) -> None:
+async def _mark_mail_attachments_skipped(snapshot_id, label, skipped, errors=None) -> None:
     """``skipped``: {message id: why} for messages that ended with no attachment row for good. Marked so
     no later turn queues them again (Taylor Morrison 03: 69 deleted messages 404ed on every turn for two
-    days). Their bodies are stored: a warning, not a PARTIAL."""
+    days). Their bodies are stored: a warning, not a PARTIAL. ``errors``: {message id: provider_error record id}."""
     from shared.mail_turn_resume import skip_message_attachments
     try:
         async with async_session_factory() as session:
-            counts = await skip_message_attachments(session, snapshot_id, skipped)
+            counts = await skip_message_attachments(session, snapshot_id, skipped, **({"errors": errors} if errors else {}))
             await session.commit()
     except Exception as exc:
         # Without a durable marker, a resumed turn can retry the same message
@@ -3011,6 +3012,50 @@ def no_mailbox_reason(exc: BaseException) -> Optional[str]:
     return "No Exchange Online mailbox (Microsoft 404 MailboxNotEnabledForRESTAPI)"
 
 
+def with_exclusions(snapshot_id, resource_id, status, extra) -> tuple:
+    """(``extra`` with what the settling run left out per side and reason, for the Activity list; the one log line that
+    says so, None when nothing was). Never fails the settle."""
+    try:
+        from shared.batch_rollup import left_out_counts
+        from shared.exclusion_side import SIDES, by_side, summary_sentence, top_reason
+        kept = {k: v for k, v in (extra or {}).items() if k != "exclusions"}
+        status = getattr(status, "value", str(status))
+        counts = left_out_counts(status, kept)
+        if not counts:
+            return kept, None
+        side, unit, reason, n = top_reason(counts)
+        sides = by_side(counts)
+        return {**kept, "exclusions": counts}, (
+            f"backup_exclusions snapshot={snapshot_id} resource={resource_id} status={status} side={side} reason={reason} count={n} "
+            f"unit={unit} " + " ".join(f"{s}={sides.get(s, 0)}" for s in SIDES) + f" text={summary_sentence(counts)!r}")
+    except Exception as exc:
+        return extra, f"backup_exclusions snapshot={snapshot_id} not counted: {type(exc).__name__}: {exc}"
+
+
+def name_mail_folders(lost: Dict[str, int]) -> str:
+    """The folders ``lost`` ({path: Microsoft's item count}) for a reason, largest first: "/Sent Items (holds 19,012
+    items), /Old (holds 3 items), /New +2 more"."""
+    paths = sorted(lost, key=lambda p: (-lost[p], p))
+    return ", ".join(f"{p} (holds {lost[p]:,} items)" if lost[p] else p for p in paths[:3]) + (
+        f" +{len(paths) - 3} more" if len(paths) > 3 else "")
+
+
+def mail_folder_gaps(lost: Dict[str, int]) -> Dict[str, Any]:
+    """snapshots.extra_data.mail_folder_gaps: the folders a run did not read completely, largest first."""
+    paths = sorted(lost, key=lambda p: (-lost[p], p))
+    return {"mail_folder_gaps": {"mail_folder_not_read": {
+        "count": len(paths), "paths": paths[:3], "reason": "Not read completely by this run; the next run reads them again"}}} if lost else {}
+
+
+def lost_mail_folders_reason(lost: Dict[str, int], stamped: Optional[str]) -> str:
+    """The reason of a mailbox read in parts: all parts' lost folders. ``stamped`` is what the last part wrote; it is
+    kept when it says something else than its own share of these folders."""
+    reason = f"{len(lost)} mail folder(s) not read completely \u2014 {name_mail_folders(lost)}"
+    if stamped and not re.search(r"folder drain\(s\) failed|folder\(s\) did not run", stamped):
+        reason += f"; {stamped}"
+    return reason[:300]
+
+
 def evaluate_drain_honesty(
     *,
     planned: int,
@@ -4905,6 +4950,7 @@ async def _backup_contacts_for_user(
             except Exception as exc:
                 from shared import resource_progress
                 resource_progress.error(f"contact fetch failed: {type(exc).__name__}")
+                provider_error.note(exc, "contacts")
                 logger.warning("Contact fetch failed on %s: %s %s", next_url, exc, resource_progress.label())
                 break
             all_rows.extend(page_data.get("value", []) or [])
@@ -4943,6 +4989,7 @@ async def _backup_contacts_for_user(
             except Exception as exc:
                 from shared import resource_progress
                 resource_progress.error(f"contact delta fetch failed: {type(exc).__name__}")
+                provider_error.note(exc, "contacts_delta")
                 logger.warning("Contact delta fetch failed: %s %s", type(exc).__name__, resource_progress.label())
                 # On error we deliberately DO NOT update new_deltas[key]
                 # — the caller will fall back to prior_deltas (or full
@@ -5887,6 +5934,7 @@ def _settle_mail_attachment_results(messages, results, failed_out):
         if isinstance(result, BaseException):
             # Mail shares the same cancellation, lease and provider controls as chat.
             _raise_chat_control_signal(result)
+            provider_error.note(result, "mail_attachments", item=message.get("id"))
             failures.add(str(message.get("id") or "unknown"))
             continue
         items, added = result
@@ -10176,6 +10224,10 @@ class BackupWorker:
                         )
                     )
                     _mail_folders_missing -= _mail_folders_refused
+                    _mail_items_in = getattr(folder_tree_full, "items_in", {})
+                    _mail_lost = {
+                        _p: _mail_items_in.get(_p, 0) for _p in (
+                            folder_tree.get(_f) or (_f[:8] if _f else "__all__") for _f in _mail_folders_missing)}
                     _mail_ok_token_keys = {
                         (f or "__all__") for f in _mail_folders_drained_ok
                     }
@@ -10236,6 +10288,7 @@ class BackupWorker:
                                 resumed_any=bool(mail_existing_tokens),
                                 all_folders_fallback=_cf_fallback,
                                 drained_keys=sorted(_mail_ok_token_keys),
+                                lost_folders=_mail_lost,
                             )
                         except Exception as _rec_err:
                             # Without recorded inputs the union carry would
@@ -10459,32 +10512,15 @@ class BackupWorker:
                         items_persisted=_mail_items_persisted,
                         unit="folder",
                     )
-                    # Name the folders. The bare counter ("1 of 1 folder
-                    # drain(s) failed") is the ONLY thing an operator sees on
-                    # a PARTIAL snapshot, and on a 48-folder mailbox it
+                    # Name the folders, largest first. The bare counter ("1 of 1
+                    # folder drain(s) failed") is the ONLY thing an operator
+                    # sees on a PARTIAL snapshot, and on a 48-folder mailbox it
                     # identifies nothing — the 2026-08-11 /Inbox/Tickets/Halo
                     # expired-cursor incident went unnoticed for two runs for
-                    # exactly this reason. Paths come from `folder_tree`,
-                    # already in hand; sorted so the string is stable across
-                    # runs (set iteration order is not) and capped at 3 + a
-                    # count so the 300-char degraded_reason column still
-                    # holds the counter.
-                    if _mail_reason and _mail_folders_missing:
-                        _missing_paths = sorted(
-                            (
-                                folder_tree.get(_f)
-                                or (_f[:8] if _f else "__all__")
-                            )
-                            for _f in _mail_folders_missing
-                        )
-                        _mail_reason = (
-                            f"{_mail_reason} — "
-                            f"{', '.join(_missing_paths[:3])}"
-                            + (
-                                f" +{len(_missing_paths) - 3} more"
-                                if len(_missing_paths) > 3 else ""
-                            )
-                        )
+                    # exactly this reason. Capped at 3 + a count so the
+                    # 300-char degraded_reason still holds the counter.
+                    if _mail_reason and _mail_lost:
+                        _mail_reason = f"{_mail_reason} — {name_mail_folders(_mail_lost)}"
                     if _mail_status is SnapshotStatus.FAILED:
                         print(
                             f"[{self.worker_id}] [USER_MAIL] "
@@ -10507,7 +10543,7 @@ class BackupWorker:
                         # committed in between — i.e. loses a "content is
                         # missing" signal.
                         await self._stamp_snapshot_degraded(
-                            snapshot.id, _mail_reason,
+                            snapshot.id, _mail_reason, mail_folder_gaps(_mail_lost),
                         )
 
                     # When streaming persist ran per-folder inline, reduce
@@ -15930,6 +15966,7 @@ class BackupWorker:
         # {message id: why} for messages that end with no attachment row for good (the message was deleted
         # since it was listed, or its cid: images are in no MIME part): marked so no turn queues them again.
         skipped: Dict[str, str] = {}
+        skip_errors: Dict[str, Optional[str]] = {}   # provider_error records of the messages refused for no proven reason
         list_gone: set = set()
         from shared.graph_batch import BatchReadError, BatchRequest
         msg_ids = [m.get("id") for m in messages_with_attachments if m.get("id")]
@@ -16384,6 +16421,8 @@ class BackupWorker:
                                     skip_why = "source_gone_404"
                                 elif _code in (400, 403):
                                     skip_why = f"mime_refused_{_code}"
+                                if _code not in (403, 404, 410):
+                                    skip_errors[msg_id] = provider_error.note(e, "mail_mime", item=msg_id)
 
                     if mime_bytes is not None:
                         skip_why = "cid_not_in_mime"   # only if no part below matches
@@ -16532,7 +16571,9 @@ class BackupWorker:
             [(lambda m=m: _one_message(m)) for m in messages_with_attachments], max(1, sem_concurrency),
         )
         if skipped:   # before a pause too: the resumed turn must not fetch them again
-            await _mark_mail_attachments_skipped(snapshot.id, resource.display_name or resource.id, skipped)
+            noted = {m: skip_errors[m] for m, why in skipped.items() if why.startswith("mime_refused") and skip_errors.get(m)}
+            await _mark_mail_attachments_skipped(snapshot.id, resource.display_name or resource.id, skipped,
+                                                 **({"errors": noted} if noted else {}))
         _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
         _errors = [r for r in results if isinstance(r, BaseException)]
         if _errors and all(isinstance(r, _pauses) for r in _errors):
@@ -19240,6 +19281,7 @@ class BackupWorker:
         path = entry.get("path") if isinstance(entry, dict) else entry
         hidden = getattr(folder_tree, "hidden", {})
         if refused is None or path not in hidden:
+            provider_error.note(exc, "mail_folder", snapshot=snapshot.id, folder=fid)
             return False
         try:
             async for _ in graph_client._iter_pages(
@@ -19253,9 +19295,11 @@ class BackupWorker:
                 return False
         print(f"[{self.worker_id}] hidden mail folder {path!r} of {user_id}: Microsoft refuses it "
               f"({refused[0]} {refused[1]}), noted; asked again next run")
+        noted = provider_error.note(exc, "mail_hidden_folder", snapshot=snapshot.id, folder=fid) if refused[0] != 403 else None
         return await self._note_mail_exclusions(
             snapshot, [{"path": path, "items": hidden[path]}], f"hidden_folder_refused_{refused[0]}",
-            "Microsoft refuses to read this hidden folder; asked again next run", status=refused[0], code=refused[1])
+            "Microsoft refuses to read this hidden folder; asked again next run", status=refused[0], code=refused[1],
+            **provider_error.ref(noted))
 
     async def _patch_snapshot_extra_data(
         self, snapshot_id: uuid.UUID, patch: Dict[str, Any],
@@ -19321,13 +19365,15 @@ class BackupWorker:
         return gap
 
     async def _stamp_snapshot_degraded(
-        self, snapshot_id: uuid.UUID, reason: str,
+        self, snapshot_id: uuid.UUID, reason: str, more: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Record "this run finished knowing content is missing" so BOTH
-        finalize sites settle PARTIAL instead of COMPLETED."""
+        finalize sites settle PARTIAL instead of COMPLETED. ``more``: other
+        extra_data keys of the same write."""
+        provider_error.note(sys.exc_info()[1], "degraded", snapshot=snapshot_id)   # the caller's error, if it handles one
         return await self._patch_snapshot_extra_data(
             snapshot_id,
-            {SNAPSHOT_DEGRADED_REASON_KEY: str(reason)[:300]},
+            {SNAPSHOT_DEGRADED_REASON_KEY: str(reason)[:300], **(more or {})},
         )
 
     async def _record_enumeration_failure(
@@ -19548,6 +19594,9 @@ class BackupWorker:
                 **(snap.extra_data or {}),
                 "failure_reason": _degraded_reason,
             }
+        snap.extra_data, _left_out = with_exclusions(snap.id, resource.id, snap.status, snap.extra_data)
+        if _left_out:
+            print(f"[{self.worker_id}] {_left_out}")
         snap.completed_at = datetime.utcnow()
         if snap.started_at:
             snap.duration_secs = int(
@@ -20082,6 +20131,7 @@ class BackupWorker:
         resumed_any: bool,
         all_folders_fallback: bool = False,
         drained_keys: Optional[Sequence[str]] = None,
+        lost_folders: Optional[Dict[str, int]] = None,
     ) -> None:
         """Stash one USER_MAIL shard's carry-forward inputs on its
         snapshot_partitions row (payload->'carry_forward') so the winning
@@ -20092,6 +20142,8 @@ class BackupWorker:
         ``all_folders_fallback`` True = this shard took the non-delta
         all-messages scan (folder tree unavailable) — tombstones unknown, a
         union carry would resurrect deletions, so the finalizer refuses.
+        ``lost_folders`` = {path: items} this shard did not read completely:
+        the finalizer's reason names the largest of all shards.
         ``drained_keys`` = cursor keys this shard advanced (so a refused /
         failed union carry can rewind them). Tombstone lists are capped
         (MAIL_CARRY_TOMBSTONE_CAP, default 20000) to bound payload growth; a
@@ -20114,6 +20166,7 @@ class BackupWorker:
                 "resumed_any": bool(resumed_any),
                 "all_folders_fallback": bool(all_folders_fallback),
                 "drained_keys": sorted({str(k) for k in (drained_keys or []) if k}),
+                "lost_folders": lost_folders or {},
             }
         }
         async with async_session_factory() as s:
@@ -21142,7 +21195,11 @@ class BackupWorker:
                           )) AS enum_incomplete,
                           COUNT(*) FILTER (WHERE status IN ('QUEUED','IN_PROGRESS')) AS pending,
                           (array_agg(failure_state::jsonb ->> 'message' ORDER BY partition_index)
-                             FILTER (WHERE status = 'FAILED'))[1] AS first_error
+                             FILTER (WHERE status = 'FAILED'))[1] AS first_error,
+                          (SELECT jsonb_object_agg(l.path, l.items) FROM snapshot_partitions m, jsonb_each(CASE
+                              WHEN jsonb_typeof(m.payload::jsonb #> '{carry_forward,lost_folders}') = 'object'
+                              THEN m.payload::jsonb #> '{carry_forward,lost_folders}' END) AS l(path, items)
+                            WHERE m.snapshot_id = :sid) AS lost_folders
                           FROM snapshot_partitions
                          WHERE snapshot_id = :sid
                         """
@@ -21214,6 +21271,14 @@ class BackupWorker:
                             **(snap.extra_data or {}),
                             SNAPSHOT_DEGRADED_REASON_KEY: _pf_degraded,
                         }
+                _lost_folders = getattr(derived_row, "lost_folders", None)
+                if isinstance(_lost_folders, str):
+                    _lost_folders = json.loads(_lost_folders)
+                if _pf_degraded and isinstance(_lost_folders, dict) and _lost_folders:
+                    # Each shard wrote its own folders over the last one's.
+                    _pf_degraded = lost_mail_folders_reason(_lost_folders, _pf_degraded)
+                    snap.extra_data = {**(snap.extra_data or {}), SNAPSHOT_DEGRADED_REASON_KEY: _pf_degraded,
+                                       **mail_folder_gaps(_lost_folders)}
                 if _pf_degraded and snap.status == SnapshotStatus.COMPLETED:
                     snap.status = SnapshotStatus.PARTIAL
                     new_status = SnapshotStatus.PARTIAL.value
@@ -21245,7 +21310,10 @@ class BackupWorker:
                     snap.duration_secs = int(
                         (snap.completed_at - snap.started_at).total_seconds()
                     )
+                snap.extra_data, _left_out = with_exclusions(snap.id, snap.resource_id, snap.status, snap.extra_data)
                 await session.commit()
+                if _left_out:
+                    print(f"[{self.worker_id}] {_left_out}")
                 if not catalogue_format and (snap.status == SnapshotStatus.FAILED or (
                     snap.extra_data or {}
                 ).get("cancelled_at")):
@@ -24398,6 +24466,10 @@ class BackupWorker:
             return
         try:
             err_class = _classify_onedrive_file_error(err_text)
+            noted = None
+            if err_class in ("unknown", "auth_expired") or _extract_http_status(err_text or "") == 423:
+                # The error the caller handles, if it does. Throttled, dropped, changed and gone files are classified.
+                noted = provider_error.note(sys.exc_info()[1], "onedrive_file", snapshot=snapshot.id, drive=drive_id, item=file_id)
             status_val = (
                 "FAILED_PERMANENT" if err_class == "permanent" else "PENDING"
             )
@@ -24422,7 +24494,7 @@ class BackupWorker:
                 "file_external_id": file_id,
                 "file_name": file_payload.get("name") or "?",
                 "drive_id": drive_id,
-                "file_payload": file_payload,
+                "file_payload": {**file_payload, **provider_error.ref(noted)},
                 "attempt_count": 0,
                 "last_error": (err_text or "")[:1000],
                 "last_error_class": err_class,
@@ -24593,6 +24665,7 @@ class BackupWorker:
             resource = await session.get(Resource, row.resource_id)
             tenant = await session.get(Tenant, row.tenant_id)
             file_payload = dict(row.file_payload or {})
+            file_payload.pop(provider_error.REF, None)   # about the failure, not the file
             drive_id = row.drive_id
         if resource is None or tenant is None or not file_payload:
             await self._release_onedrive_retry(retry_id=retry_id, attempt=attempt,
@@ -25244,6 +25317,7 @@ class BackupWorker:
             # Transient exhaustion (429 storm / 5xx) — a real, downloadable
             # file we couldn't reach. MUST surface as a failure, never as
             # "skipped_not_downloadable" success.
+            provider_error.note(e, "sharepoint_file", snapshot=getattr(snapshot, "id", None), drive=drive_id, item=file_id)
             return {"success": False, "size": 0, "method": "failed",
                     "item_id": file_id, "file_name": file_name,
                     "reason": f"download url fetch exhausted: {e}"}
@@ -25256,6 +25330,7 @@ class BackupWorker:
                 return {"success": True, "size": 0, "method": "skipped_not_downloadable",
                         "item_id": file_id, "file_name": file_name,
                         "reason": str(e)}
+            provider_error.note(e, "sharepoint_file", snapshot=getattr(snapshot, "id", None), drive=drive_id, item=file_id)
             return {"success": False, "size": 0, "method": "failed",
                     "item_id": file_id, "file_name": file_name,
                     "reason": f"no download url: {e}"}
@@ -25309,6 +25384,7 @@ class BackupWorker:
                         "item_id": file_id, "file_name": file_name, "reason": MALWARE_SKIP_REASON}
             print(f"[{self.worker_id}] FILE FAIL {file_name} ({file_size_hint} bytes): "
                   f"{type(e).__name__}: {e}")
+            provider_error.note(e, "sharepoint_file", snapshot=getattr(snapshot, "id", None), drive=drive_id, item=file_id)
             return {"success": False, "size": 0, "method": "failed",
                     "item_id": file_id, "file_name": file_name,
                     "reason": f"{type(e).__name__}: {e}"}
@@ -27620,6 +27696,8 @@ class BackupWorker:
             status = _http_status(exc)
             if status in (403, 404):
                 refusals[status] = refusals.get(status, 0) + 1
+            else:
+                provider_error.note(exc, "event_attachments", snapshot=snapshot.id, item=event_id)
             failed.add(event_id)
 
         async def process_one_event(ev: Dict[str, Any]) -> Tuple[List[dict], int]:
@@ -29392,6 +29470,7 @@ class BackupWorker:
                 except Exception as e:
                     _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Task details failed for {task_id}: {e}")
+                    provider_error.note(e, "planner", snapshot=snapshot.id, item=task_id)
                     return _items, _bytes, _failed
 
                 if details:
@@ -29441,6 +29520,7 @@ class BackupWorker:
                     buckets = []
                     _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Buckets list failed for plan {plan_id}: {e}")
+                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
                 for bucket in buckets:
                     bucket_id = bucket.get("id")
                     bb = json.dumps(bucket).encode()
@@ -29464,6 +29544,7 @@ class BackupWorker:
                 except Exception as e:
                     _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Tasks list failed for plan {plan_id}: {e}")
+                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
                     return _items, _bytes, _failed
 
                 _task_list = tasks.get("value", []) or []
@@ -29557,6 +29638,7 @@ class BackupWorker:
                 except Exception as e:
                     files_failed += 1
                     print(f"[{self.worker_id}]   [TODO] {kind} fetch failed for task {task_id}: {e}")
+                    provider_error.note(e, "todo", snapshot=snapshot.id, item=task_id)
                     continue
                 values = payload.get("value", []) if isinstance(payload, dict) else []
                 if not values:
@@ -29606,6 +29688,7 @@ class BackupWorker:
             except Exception as e:
                 files_failed += 1
                 print(f"[{self.worker_id}]   [TODO] Tasks fetch failed for list {list_id}: {e}")
+                provider_error.note(e, "todo", snapshot=snapshot.id, item=list_id)
                 return local_items, local_bytes
 
             for task in tasks.get("value", []):
@@ -29717,6 +29800,7 @@ class BackupWorker:
             except Exception as e:
                 files_failed += 1
                 print(f"[{self.worker_id}]   [ONENOTE] Page content fetch failed for {pg_id}: {e}")
+                provider_error.note(e, "onenote", snapshot=snapshot.id, item=pg_id)
 
             if html:
                 hh = hashlib.sha256(html).hexdigest()
@@ -29769,6 +29853,7 @@ class BackupWorker:
                                 return (None, 0, False)
                             except Exception as e:
                                 print(f"[{self.worker_id}]   [ONENOTE] Resource fetch failed for {u}: {e}")
+                                provider_error.note(e, "onenote", snapshot=snapshot.id, item=pg_id)
                                 return (None, 0, True)
 
                     if urls:
@@ -31293,8 +31378,10 @@ class BackupWorker:
             if carry_failed:
                 bits.append("carry-forward of prior mail rows failed; inventory incomplete, cursors held")
             if drain_failed or persist_failed_fids:
-                _first_fid = (drain_failed or sorted(persist_failed_fids))[0]
-                bits.append(f"first: {primary_tree.get(_first_fid) or _first_fid}")
+                _items_in = getattr(primary_tree, "items_in", {})
+                _lost = {primary_tree.get(f) or f: _items_in.get(primary_tree.get(f), 0)
+                         for f in {*drain_failed, *persist_failed_fids}}
+                bits.append(name_mail_folders(_lost))
             reason = "; ".join(bits)[:300]
             # DB stamp for observers AND in-memory stamps for complete_snapshot
             # (it derives status from the object it was handed, and
@@ -31311,6 +31398,7 @@ class BackupWorker:
                 **(snapshot.extra_data or {}),
                 SNAPSHOT_DEGRADED_REASON_KEY: reason,
                 "failure_reason": reason,
+                **mail_folder_gaps(_lost if drain_failed or persist_failed_fids else {}),
                 **({"mail_carry_forward_failed": True} if carry_failed else {}),
             }
             if not ok_keys and fresh_count == 0 and carried == 0 and not secondary_stats.get("carried_secondary"):
@@ -32186,6 +32274,7 @@ class BackupWorker:
                 # successfully streamed items.
                 stats["enum_fail"] = stats.get("enum_fail", 0) + 1
                 logger.warning("SharePoint drive producer %s failed: %s", site_label, exc)
+                provider_error.note(exc, "sharepoint_drives", snapshot=snapshot.id, sharepoint_site=site_id)
                 print(f"[{self.worker_id}]   [SP_DRIVES] {site_label}: ENUMERATION "
                       f"INCOMPLETE ({type(exc).__name__}: {exc}) — snapshot will "
                       f"finalize PARTIAL, cursors held")
@@ -32211,6 +32300,7 @@ class BackupWorker:
                 # must not pass as a complete snapshot.
                 stats["enum_fail"] = stats.get("enum_fail", 0) + 1
                 logger.warning("Failed to fetch lists for site %s: %s", site_id, exc)
+                provider_error.note(exc, "sharepoint_lists", snapshot=snapshot.id, sharepoint_site=site_id)
                 print(f"[{self.worker_id}]   [SP_LISTS] {site_label}: ENUMERATION "
                       f"INCOMPLETE ({type(exc).__name__}: {exc}) — snapshot will "
                       f"finalize PARTIAL, cursors held")
@@ -32508,6 +32598,7 @@ class BackupWorker:
                     stats["rest_enum_fail"] = stats.get("rest_enum_fail", 0) + 1
                     sp_lists_incomplete.add((site_id, lst_id))
                     logger.warning("SP REST stream failed for list %s/%s: %s", site_label, display, exc)
+                    provider_error.note(exc, "sharepoint_list_items", snapshot=snapshot.id, sharepoint_site=site_id, item=lst_id)
 
         # --- Consumers ----------------------------------------------------
         # Shared across consumers: rolling per-file timing so the logs
@@ -32525,6 +32616,7 @@ class BackupWorker:
                 stats["drive_fail"] += 1
                 stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
                 resource_progress.error(f"sharepoint file failed: {type(exc).__name__}")
+                provider_error.note(exc, "sharepoint_file", drive=item.get("_drive_id"), item=item.get("id"))
                 print(f"[{self.worker_id}]   [SP_FILE FAIL] {item.get('name','?')}: "
                       f"{type(exc).__name__}: {exc}")
                 return
@@ -32580,6 +32672,7 @@ class BackupWorker:
             except Exception as exc:
                 stats["rest_fail"] += 1
                 work["failed"] = True
+                provider_error.note(exc, "sharepoint_list_item", snapshot=snapshot.id, sharepoint_site=work.get("site_id"), item=work.get("lst_id"))
                 print(f"[{self.worker_id}]   [SP_LIST_ITEM FAIL] "
                       f"{work.get('site_label','?')}/{work.get('list_display','?')}: "
                       f"{type(exc).__name__}: {exc}")
@@ -34473,7 +34566,9 @@ class BackupWorker:
           * Bulk pg insert per chunk instead of N `add_all` commits.
         """
         from shared.graph_batch import BatchRequest
-        from shared.group_post_attachments import LISTED, PostAttachments, take_listed
+        from shared.group_post_attachments import LISTED, PostAttachments, refused_for_good, take_listed
+        from shared.provider_admission import ProviderDeferred
+        from shared.provider_runtime import ProviderBudgetExhausted
         import re as _re
 
         group_id = resource.external_id
@@ -34490,13 +34585,21 @@ class BackupWorker:
 
         def _http(why):
             from shared.graph_client import _http_status
-            return why if isinstance(why, int) else _http_status(why) if isinstance(why, BaseException) else None
+            return why if isinstance(why, int) else _http_status(why) if isinstance(why, BaseException) else getattr(why, "status", None)
+
+        async def _partial(reason: str) -> None:
+            # On the row, and in the copy complete_snapshot takes the status from.
+            snapshot.extra_data = {**(snapshot.extra_data or {}), SNAPSHOT_DEGRADED_REASON_KEY: reason[:300]}
+            await self._stamp_snapshot_degraded(snapshot.id, reason)
 
         try:
             threads = await graph_client.get_group_threads(group_id)
         except Exception as exc:   # the callers log it and go on: the run must not say it is complete
-            if _http(exc) not in (403, 404, 410):
-                await self._stamp_snapshot_degraded(snapshot.id, f"group mailbox not read: {type(exc).__name__}")
+            if refused_for_good(_http(exc)):
+                await self._patch_snapshot_extra_data(snapshot.id, {"group_post_attachments": {
+                    "stored": 0, "refused": [f"all group posts (HTTP {_http(exc)})"], "left": 0}})
+            else:
+                await _partial(f"group mailbox not read: {type(exc).__name__}")
             raise
         thread_list = threads.get("value", []) or []
 
@@ -34525,16 +34628,22 @@ class BackupWorker:
 
         totals = {"items": 0, "bytes": 0}
         totals_lock = asyncio.Lock()
-        # Threads not read whole. Refused (gone, or no access) stays so; any other is read again by the next run.
+        # Threads not read whole. Refused for good: named in the note, the run is complete. Any other: PARTIAL, and
+        # the next run reads it again.
         failed: Dict[str, str] = {}
         refused: Dict[str, int] = {}
 
         def _thread_failed(tid: str, why) -> None:
             status = _http(why)
-            if status in (403, 404, 410):
+            if refused_for_good(status):
+                if tid not in refused:
+                    atts.refused.append(f"thread '{thread_topics.get(tid) or tid}' (HTTP {status})")
                 refused[tid] = status
             else:
                 failed[tid] = f"HTTP {status}" if status else why if isinstance(why, str) else type(why).__name__
+                if not isinstance(why, (str, int)):
+                    provider_error.note(why, "group_thread", snapshot=snapshot.id, thread=tid,
+                                        request=("GET", f"/groups/{group_id}/threads/{tid}/posts"))
 
         async def _bulk_persist(rows: List[Dict[str, Any]]) -> None:
             if not rows:
@@ -34620,7 +34729,7 @@ class BackupWorker:
 
         BATCH = 20
 
-        async def _process_batch(batch_threads: List[Dict[str, Any]]) -> None:
+        async def _process_batch(batch_threads: List[Dict[str, Any]], have=frozenset()) -> None:
             reqs = [
                 BatchRequest(
                     id=t["id"], method="GET",
@@ -34694,7 +34803,7 @@ class BackupWorker:
                 if resp is None:
                     continue
                 if getattr(resp, "status", 200) != 200:
-                    _thread_failed(tid, resp.status)
+                    _thread_failed(tid, resp)
                     continue
                 body = getattr(resp, "body", None) or {}
                 if body.get("@odata.nextLink"):   # more posts than one page: read the thread by itself
@@ -34708,6 +34817,8 @@ class BackupWorker:
                 conv = thread_convs.get(tid)
                 for post in posts:
                     post_id = post.get("id") or str(uuid.uuid4())
+                    if post_id in have:
+                        continue
                     att_jobs.append((tid, post_id, f"group-mailbox/threads/{topic or tid}"[:255], take_listed(post)))
                     if not post.get("subject") and topic:
                         post["subject"] = topic
@@ -34791,13 +34902,9 @@ class BackupWorker:
 
         await asyncio.gather(*[_run_batch(b) for b in batches])
 
-        if refused:
-            logger.warning("[%s] [GROUP_MAILBOX] %s: Microsoft refused %s thread(s): %s", self.worker_id,
-                           resource.display_name, len(refused), dict(list(refused.items())[:20]))
         if failed:
-            await self._stamp_snapshot_degraded(
-                snapshot.id, f"group mailbox: {len(failed)} thread(s) not read whole, read again next run: "
-                             f"{next(iter(failed.values()))}")
+            await _partial(f"group mailbox: {len(failed)} thread(s) not read whole, read again next run: "
+                           f"{next(iter(failed.values()))}")
         # Next run reads what is newer than this. Up to the oldest thread that failed, never past it; written even
         # on 0-new-item runs so a quiet group doesn't re-enumerate forever.
         oldest_failed = min((_thread_stamp(t) for t in active_threads if t.get("id") in failed), default=None)
@@ -34825,31 +34932,40 @@ class BackupWorker:
         began_with = caught_up
         while older and atts.may_heal():
             part, older = older[:BATCH], older[BATCH:]
+            failed.clear()
+            post_missing = False   # known to be missing, and still not stored: PARTIAL. The rest is a tracked backlog.
             try:
                 listed = await graph_client.batch([BatchRequest(
                     id=t["id"], method="GET", url=f"/groups/{group_id}/threads/{t['id']}/posts?$select=id&{LISTED}") for t in part])
                 posts = {}
                 for t in part:
                     answer = listed.get(t["id"])
-                    if answer is not None and answer.status in (403, 404, 410):
-                        continue
                     if answer is None or answer.status != 200:
-                        raise RuntimeError(f"posts HTTP {getattr(answer, 'status', None)}")
+                        _thread_failed(t["id"], getattr(answer, "status", None) or "posts not read")
+                        continue
                     body = answer.body or {}
                     if body.get("@odata.nextLink"):
-                        body = await graph_client.get_group_thread_posts(group_id, t["id"])
+                        try:
+                            body = await graph_client.get_group_thread_posts(group_id, t["id"])
+                        except Exception as exc:
+                            _thread_failed(t["id"], exc)
+                            continue
                     posts[t["id"]] = body.get("value") or []
                 have = await atts.stored_posts([p["id"] for ps in posts.values() for p in ps])
                 lost = [t for t in part if any(p["id"] not in have for p in posts.get(t["id"], []))]
-                errors = await atts.save(await atts.missing([
-                    (tid, p["id"], f"group-mailbox/threads/{thread_topics.get(tid) or tid}"[:255], take_listed(p))
-                    for tid, ps in posts.items() for p in ps if p["id"] in have]))
+                for tid, exc in (await atts.save(await atts.missing([
+                        (tid, p["id"], f"group-mailbox/threads/{thread_topics.get(tid) or tid}"[:255], take_listed(p))
+                        for tid, ps in posts.items() for p in ps if p["id"] in have]))).items():
+                    _thread_failed(tid, exc)
                 if lost:
-                    failed.clear()
-                    await _process_batch(lost)
-                if failed or any(_http(e) not in (403, 404, 410) for e in errors.values()):
-                    raise RuntimeError(next(iter({**failed, **{k: type(e).__name__ for k, e in errors.items()}}.values())))
+                    post_missing, before = True, dict(failed)
+                    await _process_batch(lost, have)
+                    post_missing = failed != before
+                if failed:
+                    raise RuntimeError(next(iter(failed.values())))
             except Exception as exc:
+                if post_missing and not isinstance(exc, (ProviderDeferred, ProviderBudgetExhausted)):
+                    await _partial(f"group mailbox: older posts not caught up, read again next run: {exc or type(exc).__name__}")
                 logger.warning("[%s] [GROUP_MAILBOX] %s: older posts not caught up, the next run carries on: %s: %s",
                                self.worker_id, resource.display_name, type(exc).__name__, exc)
                 older = part + older
@@ -35201,6 +35317,7 @@ class BackupWorker:
         # refresh inside the retry loop would raise before the fresh
         # session gets a chance.
         _sid = snapshot.id
+        _resource_id = getattr(snapshot, "resource_id", None)
         _intended = snapshot.status
         _token = getattr(snapshot, "lease_token", None)
         _vals = {
@@ -35322,11 +35439,13 @@ class BackupWorker:
                         SNAPSHOT_DEGRADED_REASON_KEY, "failure_reason",
                         "mail_carry_forward_failed", "mail_delta_only",
                         "mail_union_carry_claimed", "mail_carry_forward_pending",
-                        "mail_rewind_keys",
+                        "mail_rewind_keys", "group_post_attachments",
                     ):
                         if _marker in row_extra and _marker not in merged_extra:
                             merged_extra[_marker] = row_extra[_marker]
                     values = dict(_vals, extra_data=merged_extra)
+                values["extra_data"], _left_out = with_exclusions(
+                    _sid, _resource_id, _intended, values["extra_data"])
 
                 res = await s.execute(
                     sa_update(Snapshot)
@@ -35338,6 +35457,8 @@ class BackupWorker:
                 )
                 await s.commit()
                 if res.rowcount:
+                    if _left_out:
+                        print(f"[{self.worker_id}] {_left_out}")
                     return True
                 print(
                     f"[{self.worker_id}] terminal write SKIPPED for snapshot "

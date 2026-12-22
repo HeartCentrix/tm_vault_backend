@@ -962,7 +962,9 @@ async def test_delta_feed_failure_falls_back_to_checking_each_chat(store, source
     assert (await delta_cursor(store, first.resource_id))["link"] == "link-3"
 
 
-async def test_a_run_that_is_not_complete_does_not_advance_the_delta_cursor(store, source_adapter):
+async def test_a_partial_run_advances_the_delta_cursor(store, source_adapter):
+    """TM 2026-12-21: a chat that never completes froze the per-user cursor, so every run replayed the feed
+    from the last complete one. The feed moves; the failed chat owes its own re-read (next test)."""
     from shared.chat_capture_graph import ChatGraphError
     source = source_adapter.source
     feed, rounds, checks = [], [], []
@@ -978,8 +980,10 @@ async def test_a_run_that_is_not_complete_does_not_advance_the_delta_cursor(stor
             yield page
     source.iter_message_pages = denied
     feed.append(set())
-    assert (await source_adapter.run(await store.new_scope()))["outcome"] == "partial"
-    assert (await delta_cursor(store, first.resource_id))["link"] == "link-1"
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "partial"
+    assert (await delta_cursor(store, first.resource_id)) == {"link": "link-2", "snapshot_id": str(second.snapshot_id),
+        "principal": source.principal_id, "scope": source.permission_scope_hash}
 
 
 async def test_delta_run_skips_known_hosted_elsewhere_chats_and_already_linked_chats(store, source_adapter, monkeypatch):
@@ -1005,6 +1009,8 @@ async def test_delta_run_skips_known_hosted_elsewhere_chats_and_already_linked_c
     first = await legacy_scope(store)
     await source_adapter.run(first)
     assert checks == ["external-meeting"]
+    async with store.factory.begin() as session:   # the worker's settle
+        (await session.get(models.Snapshot, first.snapshot_id)).status = models.SnapshotStatus.COMPLETED
     second = await store.new_scope()
     assert (await source_adapter.run(second))["outcome"] == "complete"
     assert checks.count("external-meeting") == 1
@@ -1023,10 +1029,9 @@ async def test_delta_run_skips_known_hosted_elsewhere_chats_and_already_linked_c
     assert walked == [] and checks.count("external-meeting") == 1
 
 
-async def test_partial_run_preserves_last_verified_delta_cursor_even_with_old_flag(store, source_adapter, monkeypatch):
-    """Refusals never authorize a new checkpoint. Retry from the first clean baseline."""
+async def test_partial_run_is_the_baseline_of_its_complete_chats_and_its_failed_chat_is_read_again(store, source_adapter):
+    """A refused chat certifies nothing: it is read again. The chats complete in the partial run link from it."""
     from shared.chat_capture_graph import ChatGraphError
-    monkeypatch.setenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "true")
     source = source_adapter.source
     feed, rounds, checks = [], [], []
     delta_source(source, feed, rounds, checks, latest_at=datetime(2020, 1, 1, tzinfo=timezone.utc))
@@ -1044,19 +1049,19 @@ async def test_partial_run_preserves_last_verified_delta_cursor_even_with_old_fl
     feed.append(set())
     second = await store.new_scope()
     assert (await source_adapter.run(second))["outcome"] == "partial"
-    assert await delta_cursor(store, first.resource_id) == {"link": "link-1", "snapshot_id": str(first.snapshot_id),
+    assert await delta_cursor(store, first.resource_id) == {"link": "link-2", "snapshot_id": str(second.snapshot_id),
         "principal": source.principal_id, "scope": source.permission_scope_hash}
 
     source.iter_message_pages = original
     feed.append(set())
     third = await store.new_scope()
     assert (await source_adapter.run(third))["outcome"] == "complete"
-    assert rounds[-1] == "link-1"
+    assert rounds[-1] == "link-2"
     async with store.factory() as session:
         history = dict((await session.execute(select(models.ChatCaptureAttempt.chat_id, models.ChatCaptureAttempt.evidence_history)
             .where(models.ChatCaptureAttempt.snapshot_id == third.snapshot_id,
                    models.ChatCaptureAttempt.state == "PUBLISHED"))).all())
-    assert {h.get("delta_unchanged_since_snapshot") for h in history["chat-alpha"]} >= {str(first.snapshot_id)}
+    assert {h.get("delta_unchanged_since_snapshot") for h in history["chat-alpha"]} >= {str(second.snapshot_id)}
     assert "delta_unchanged_since_snapshot" not in str(history["chat-denied"])
     links, rows = await chat_state(store, third.snapshot_id)
     assert {chat for chat, _ in links} == {"chat-alpha", "chat-denied"} and len(rows) == 2
@@ -1097,7 +1102,10 @@ async def test_partial_snapshot_summarises_which_chats_are_incomplete_and_why(st
     assert result["failure_reason"] == "1 of 2 chats incomplete: 1 message enumeration incomplete"
     async with store.factory() as session:
         record = (await session.get(models.Snapshot, scope.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
-    assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)"}]
+    from shared import provider_error
+    [noted] = provider_error.noted(scope.snapshot_id)
+    assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)",
+                                           "providerError": noted["id"]}]
     assert record["incomplete_chat_count"] == 1 and record["failure_reason"] == result["failure_reason"]
     assert record["chat_names"] == {"broken": "Broken"}  # the Activity drilldown names the chat
 
@@ -1118,7 +1126,7 @@ async def test_first_partial_bulk_rechecks_healthy_chats_and_retries_unresolved_
     source.resolve_file = refused
     first = await legacy_scope(store)
     assert (await source_adapter.run(first))["outcome"] == "partial"
-    assert await delta_cursor(store, first.resource_id) is None
+    assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(first.snapshot_id)
     async with store.factory.begin() as session:
         (await session.get(models.Snapshot, first.snapshot_id)).status = models.SnapshotStatus.PARTIAL
     source.message_calls.clear()
@@ -1127,7 +1135,7 @@ async def test_first_partial_bulk_rechecks_healthy_chats_and_retries_unresolved_
     result = await source_adapter.run(second)
     assert result["outcome"] == "partial" and "attachments unresolved" in result["failure_reason"]
     assert set(source.message_calls) == {"retry"} and checks.count("chat-alpha") == 1
-    assert await delta_cursor(store, first.resource_id) is None
+    assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(second.snapshot_id)
     async with store.factory() as session:
         history = dict((await session.execute(select(models.ChatCaptureAttempt.chat_id,
             models.ChatCaptureAttempt.evidence_history).where(
@@ -1162,7 +1170,7 @@ async def test_silent_delta_retries_last_partial_even_if_an_older_clean_version_
         result = await source_adapter.run(point, full_backup=full)
         assert result["outcome"] == "partial"
         assert "chat-alpha" in source.message_calls
-        assert (await delta_cursor(store, point.resource_id))["snapshot_id"] == str(first.snapshot_id)
+        assert (await delta_cursor(store, point.resource_id))["snapshot_id"] == str(point.snapshot_id)
         async with store.factory.begin() as db:
             (await db.get(models.Snapshot, point.snapshot_id)).status = models.SnapshotStatus.PARTIAL
 
@@ -1226,9 +1234,8 @@ async def test_pending_replaced_during_settlement_preserves_new_round(store, sou
     (400, "invalidRequest", "Microsoft gave the same answer on every backup for at least two days; the cause is not proven")])
 async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_refusals_completes(store, source_adapter, status, code, says):
     """TM 2026-12-21: every chat run of all 6 pilots ended PARTIAL ("attachments unresolved"): non-file
-    attachments without a URL (rotating ids) and the same 423/400 attachments every cycle. Then the delta
-    cursor never moved and those chats were re-read every cycle. Once settled: COMPLETE, the cursor
-    advances, and the next cycle does not read those chats again."""
+    attachments without a URL (rotating ids) and the same 423/400 attachments every cycle, so those chats
+    were re-read every cycle. Once settled: COMPLETE, and the next cycle does not read those chats again."""
     from sqlalchemy import text
     from shared.chat_capture_graph import ChatGraphError
     source = source_adapter.source
@@ -1271,8 +1278,9 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
     first, result = await cycle(await legacy_scope(store))
     assert result["outcome"] == "partial" and "attachments unresolved" in result["failure_reason"]
     for _ in range(2):
-        assert (await cycle())[1]["outcome"] == "partial"   # within 48 h: not yet settled
-    assert await delta_cursor(store, first.resource_id) is None
+        partial, result = await cycle()
+        assert result["outcome"] == "partial"   # within 48 h: not yet settled
+        assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(partial.snapshot_id)
     async with store.factory.begin() as session:
         await session.execute(text("UPDATE chat_capture_attempts SET created_at = created_at - interval '49 hours'"))
     settled, result = await cycle()
@@ -1283,12 +1291,14 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
         issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT status, extra_data FROM snapshots WHERE id=:s) ps"),
                                 {"s": settled.snapshot_id})
     shown = snapshot_issue_details(issue, None)["chatSourceExclusions"]
-    assert says in shown["reasons"][0].pop("text")
+    cause = {"reason": "repeated_refusal", "httpStatus": status, "code": code, "host": "sharepoint",
+             "side": "microsoft" if status == 423 else "unclassified"}
+    (whole,) = shown.pop("reasons")
+    assert says in whole.pop("text") and whole == {**cause, "files": 1, "chats": 1, "examples": [
+        {"chatId": "locked", "name": "Locked file", "count": 1, "files": ["locked.docx"]}]}
     assert shown == {
-        "metadataOnlyItems": 1, "fileBytesCaptured": False, "reasonsTotal": 1, "reasons": [{"reason": "repeated_refusal",
-            "httpStatus": status, "code": code, "host": "sharepoint", "files": 1, "chats": 1}], "chats": [{"chatId": "locked", "name": "Locked file",
-            "reasons": [{"reason": "repeated_refusal", "httpStatus": status, "code": code, "host": "sharepoint", "count": 1}],
-            "examples": ["locked.docx"]}], "chatsTotal": 1}
+        "metadataOnlyItems": 1, "fileBytesCaptured": False, "reasonsTotal": 1, "chats": [{"chatId": "locked", "name": "Locked file",
+            "reasons": [{**cause, "count": 1, "examples": ["locked.docx"]}], "examples": ["locked.docx"]}], "chatsTotal": 1}
     assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(settled.snapshot_id)
     source.message_calls.clear()
     following, result = await cycle()

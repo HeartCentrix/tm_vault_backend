@@ -94,6 +94,7 @@ class ChatGraphError(RuntimeError):
         result = cls(f"Graph capture {stage} failed with HTTP {safe.status_code}", status_code=safe.status_code)
         result.code, result.inner_code, result.request_id = safe.code, safe.inner_code, safe.request_id
         result.retry_after = safe.retry_after
+        result.answer = response   # for provider_error: the whole answer, should nobody classify it
         return result
 
 
@@ -104,6 +105,7 @@ class ChatFileLookupIncomplete(ChatGraphError):
         super().__init__("Graph file reference could not be verified")
         self.code = getattr(error, "code", None)
         self.request_id = getattr(error, "request_id", None)
+        self.answer = getattr(error, "answer", None)
         self.target_diagnostics = {"lookup_stage": stage, "lookup_status": error.status_code}
 
 
@@ -1482,7 +1484,7 @@ class StrictChatGraphSource:
                                     error_bytes.clear()
                                     break
                             safe_response = httpx.Response(response.status_code,
-                                headers=response.headers, content=bytes(error_bytes))
+                                headers=response.headers, content=bytes(error_bytes), request=response.request)
                             failure = ChatGraphError.from_response(safe_response, stage="content")
                             failure.graph_response = graph
                             raise failure

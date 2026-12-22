@@ -112,7 +112,7 @@ async def test_edit_new_and_deleted_message_read_only_from_the_feed(store, sourc
     second = await store.new_scope()
     result = await source_adapter.run(second)
     assert result["outcome"] == "complete", result["failure_reason"]
-    assert latest["calls"] == 1
+    assert latest["calls"] == 0 and source.topup_calls == ("chat-alpha",)   # one request: its changes, newest first
     assert source.message_calls[reads:] == []                       # no page of the chat was read
     assert source.hosted_calls[hosted:] == [("chat-alpha", "m40")]  # only the edited message's images
     assert "chat_changed_only_capture chat=chat-alpha changed=2 deleted=1 reused=" in caplog.text
@@ -146,6 +146,65 @@ async def test_change_newer_than_the_feed_is_read_from_the_gap_not_the_whole_cha
     assert "chat_changed_only_capture chat=chat-alpha changed=2 deleted=0 reused=" in caplog.text
     await settle(store, second.snapshot_id)
     assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)
+
+
+async def test_what_the_feed_leaves_out_beside_a_newer_message_is_captured(store, source_adapter, big_chat, caplog):
+    """Measured 2026-12-22: a feed resumed by its token never names an edit of a message older than the feed. Here it
+    names only the newer message, which is also the chat's newest change, so nothing else shows the edit."""
+    source, feed, latest = big_chat
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+
+    now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=1)
+    added = msg(500, modified=now + timedelta(seconds=2))
+    source.messages["chat-alpha"][5] = msg(5, body="edited", modified=now)
+    source.messages["chat-alpha"][:0] = [added, {**msg(499, modified=now + timedelta(seconds=1)),
+        "messageType": "systemEventMessage", "eventDetail": {"@odata.type": "#microsoft.graph.callEndedEventMessageDetail"}}]
+    feed.queue.append([added])
+    latest["at"] = now + timedelta(seconds=2)
+    reads = len(source.message_calls)
+    caplog.set_level("INFO")
+    second = await store.new_scope()
+    assert (await source_adapter.run(second))["outcome"] == "complete"
+    assert source.message_calls[reads:] == []   # still no page of the whole chat
+    assert "chat_changed_only_capture chat=chat-alpha changed=3 deleted=0 reused=" in caplog.text
+    await settle(store, second.snapshot_id)
+    assert await inventory(store, second.snapshot_id) == await full_reference(store, source_adapter)
+
+
+async def test_an_edit_a_partial_backup_holds_is_not_taken_back_by_the_next(store, source_adapter, big_chat):
+    """A user whose runs stay PARTIAL: run 2 finds the edit the feed leaves out by its own check, run 3 gets a new message
+    of the same chat. Run 3 must start from run 2's capture, not from the last COMPLETE run's, which lacks the edit."""
+    from shared.chat_capture_graph import ChatGraphError
+    source, feed, latest = big_chat
+    first = await legacy_scope(store)
+    assert (await source_adapter.run(first))["outcome"] == "complete"
+    await settle(store, first.snapshot_id)
+
+    async def refused(url):
+        raise ChatGraphError("refused", status_code=403)
+    source.resolve_file = refused
+    source.chats.append({"id": "stuck", "topic": "stuck"})
+    source.messages["stuck"] = [{"id": "s1", "body": {"content": "s"}, "attachments": [
+        {"id": "ref", "contentType": "reference", "contentUrl": "https://example.sharepoint.com/sites/x/stuck"}]}]
+
+    async def run(records):
+        feed.queue.append(records)
+        scope = await store.new_scope()
+        assert (await source_adapter.run(scope))["outcome"] == "partial"
+        async with store.factory.begin() as session:
+            await session.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
+                                  .values(status=models.SnapshotStatus.PARTIAL))
+        return dict(await inventory(store, scope.snapshot_id))
+    latest["at"] = datetime.now(timezone.utc).replace(microsecond=0)
+    source.messages["chat-alpha"][5] = msg(5, body="edited", modified=latest["at"])
+    second = await run([])
+    latest["at"] += timedelta(minutes=1)
+    added = msg(500, modified=latest["at"])
+    source.messages["chat-alpha"].insert(0, added)
+    third = await run([added])
+    assert second.items() <= third.items() and len(third) == len(second) + 1
 
 
 @pytest.mark.parametrize("case", ["probe_newer", "system_event", "removed", "resumed", "kill_switch", "reconcile"])

@@ -139,12 +139,13 @@ async def test_a_user_stuck_on_page_locked_and_loop_links_completes_and_gets_the
     reasons = {r["reason"]: r for r in shown["reasons"]}
     locked = reasons["onedrive_owner_left"]
     assert locked.pop("firstSeenAt") == locked.pop("lastAskedAt") and "OneDrive" in locked.pop("text")
-    assert locked == {"reason": "onedrive_owner_left", "subReason": "no_account", "httpStatus": 423, "code": "notAllowed",
+    assert locked.pop("examples") == [{"chatId": "links", "name": "Links", "count": 1, "files": ["plan.pdf"]}]
+    assert locked == {"side": "tenant", "reason": "onedrive_owner_left", "subReason": "no_account", "httpStatus": 423, "code": "notAllowed",
                       "innerCode": "resourceLocked", "host": "sharepoint_my", "site": JANE, "files": 1, "chats": 1, "timesAsked": 1}
-    assert {k: v for k, v in reasons["sharepoint_page"].items() if k != "text"} == {
-        "reason": "sharepoint_page", "httpStatus": 400, "code": "invalidRequest", "host": "sharepoint", "files": 1, "chats": 1}
+    assert {k: v for k, v in reasons["sharepoint_page"].items() if k not in ("text", "examples")} == {
+        "side": "none", "reason": "sharepoint_page", "httpStatus": 400, "code": "invalidRequest", "host": "sharepoint", "files": 1, "chats": 1}
     line, = [r.getMessage() for r in caplog.records if "chat_source_held" in r.getMessage() and "onedrive_owner_left" in r.getMessage()]
-    for part in ("status=423", "code=notAllowed", "inner_code=resourceLocked", f"site={JANE}", "sub_reason=no_account", "files=1", "times_asked=1"):
+    for part in ("status=423", "code=notAllowed", "inner_code=resourceLocked", f"site={JANE}", "sub_reason=no_account", "files=1", "times_asked=1", "side=tenant"):
         assert part in line
 
     # Still locked: one question per locked place, no chat, message or file is read, and the count goes on.

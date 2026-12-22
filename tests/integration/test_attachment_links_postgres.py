@@ -15,7 +15,7 @@ from sqlalchemy import text
 
 from test_chat_catalogue_postgres import store  # noqa: F401 (fixture)
 from tests.integration.test_mail_overlay_postgres import _worker_module, db  # noqa: F401 (fixture)
-from shared import attachment_links
+from shared import attachment_links, provider_error
 from shared.database import SNAPSHOT_ITEMS_EFFECTIVE_FUNCTION
 from shared.graph_batch import BatchReadError, BatchResponse
 import shared.models as models
@@ -165,7 +165,10 @@ async def test_a_server_error_is_asked_again_by_the_next_runs_but_not_for_ever(d
     assert (await _note(db, sid))["attachment_links"] == {"stored": 1, "left": 1}
     for _ in range(10):
         await _ask(db, graph, sid)
-    assert len(graph.posts) == 5 and (await _rows(db, sid))["bad::1"]["link_asked"] == "failed 500"
+    row = (await _rows(db, sid))["bad::1"]
+    assert len(graph.posts) == 5 and row["link_asked"] == "failed 500"
+    [noted] = provider_error.noted(sid)   # the row points to Microsoft's answer
+    assert row["providerError"] == noted["id"] and noted["status"] == 500
 
 
 async def test_a_run_asks_no_longer_than_it_took_and_the_next_one_carries_on(db):  # noqa: F811

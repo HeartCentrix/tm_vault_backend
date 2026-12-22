@@ -149,7 +149,7 @@ async def mailbox(store, worker_module, monkeypatch):
             tokens = dict((await db.execute(select(models.MailFolderDelta.folder_id, models.MailFolderDelta.delta_token))).all())
             issue = (await db.execute(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM snapshots ps WHERE ps.id = :s"), {"s": snap.id})).scalar()
         return SimpleNamespace(status=snap.status.value, stored=dict(Counter(p for p, _ in rows)), ids=sorted(i for _, i in rows),
-                               reads=dict(graph.reads), tokens=tokens, details=snapshot_issue_details(issue, None))
+                               reads=dict(graph.reads), tokens=tokens, details=snapshot_issue_details(issue, None), extra=snap.extra_data)
     return graph, run
 
 
@@ -226,7 +226,7 @@ async def test_teams_compliance_copies_stay_out_and_are_named_in_the_snapshot_de
         done = await run()
         assert done.status == "COMPLETED" and done.stored == VISIBLE
         assert done.details["mailSourceExclusions"] == [{
-            "kind": "teams_compliance_copies", "reason": "Teams' own copies of chat messages; chats are backed up as chats",
+            "kind": "teams_compliance_copies", "side": "none", "reason": "Teams' own copies of chat messages; chats are backed up as chats",
             "folders": 1, "httpStatus": None, "code": None, "missing": 3, "paths": ["/Conversation History/Team Chat"]}]
 
 
@@ -262,12 +262,14 @@ async def _upgraded_with(mailbox, store, kind="USER_MAIL"):
 
 
 @pytest.mark.parametrize("kind", ["USER_MAIL", "split", "SHARED_MAILBOX"])
-async def test_a_hidden_folder_microsoft_refuses_is_named_and_the_run_stays_completed(mailbox, store, worker_module, monkeypatch, kind):
+async def test_a_hidden_folder_microsoft_refuses_is_named_and_the_run_stays_completed(
+        mailbox, store, worker_module, monkeypatch, capsys, kind):
     """The customer's mail is COMPLETED today: a folder never backed up before must not turn it PARTIAL for ever."""
     graph, run = await _upgraded_with(mailbox, store, "USER_MAIL" if kind == "split" else kind)
     if kind == "split":
         monkeypatch.setattr(worker_module.settings, "MAIL_PARTITION_MIN_ITEMS", 1)
     graph.answers["hid"] = [REFUSED]
+    capsys.readouterr()
     for _ in range(2):   # asked again every run
         done = await run()
         assert done.status == "COMPLETED" and "hid" in done.reads and "hid" not in done.tokens
@@ -275,8 +277,13 @@ async def test_a_hidden_folder_microsoft_refuses_is_named_and_the_run_stays_comp
         rows = {row["kind"]: row for row in done.details["mailSourceExclusions"]}
         assert rows["teams_compliance_copies"]["missing"] == 3
         assert rows["hidden_folder_refused_403"] == {
-            "kind": "hidden_folder_refused_403", "reason": "Microsoft refuses to read this hidden folder; asked again next run",
+            "kind": "hidden_folder_refused_403", "side": "microsoft", "reason": "Microsoft refuses to read this hidden folder; asked again next run",
             "folders": 1, "httpStatus": 403, "code": "ErrorAccessDenied", "missing": 4, "paths": ["/TM6-Hidden"]}
+        # Counted when the run settled, on each of the three ways a mailbox settles, as the drilldown counts it.
+        assert done.extra["exclusions"] == {"microsoft|folder|hidden_folder_refused_403": 1, "none|folder|teams_compliance_copies": 1}
+        assert done.details["exclusionSides"] == {"microsoft": 1, "none": 1}
+        (line,) = [l for l in capsys.readouterr().out.splitlines() if "backup_exclusions" in l]
+        assert "status=COMPLETED side=microsoft reason=hidden_folder_refused_403 count=1" in line
     del graph.answers["hid"]
     healed = await run()
     assert healed.status == "COMPLETED" and healed.stored == {**VISIBLE, **HIDDEN}
@@ -338,3 +345,29 @@ async def test_the_older_shared_mailbox_handler_names_it_too(mailbox, store):
     done = await run(older_handler=True)
     assert done.status == "COMPLETED"
     assert "hidden_folder_refused_403" in {row["kind"] for row in done.details["mailSourceExclusions"]}
+
+
+@pytest.mark.parametrize("kind", ["USER_MAIL", "split", "SHARED_MAILBOX"])
+async def test_the_reason_names_the_largest_folder_the_run_lost(mailbox, store, worker_module, monkeypatch, kind):
+    """Live 2026-12-22: a split mailbox lost /Sent Items (19k mails) and two small folders; the reason named the two
+    small ones, whose shard wrote last."""
+    graph, run = mailbox
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE resources SET type = CAST(:k AS resourcetype)"), {"k": "USER_MAIL" if kind == "split" else kind})
+    graph.put("sent", "Sent Items", mails=[f"s{i}" for i in range(40)])
+    for fid in "abcd":
+        graph.put(fid, f"A small one {fid}", mails=[fid + "1"])
+    if kind == "split":
+        monkeypatch.setattr(worker_module.settings, "MAIL_PARTITION_MIN_ITEMS", 1)
+    graph.answers = {fid: [(500, "ErrorInternalServerError")] for fid in ("sent", "a", "b", "c", "d")}
+    failed = await run()
+    assert failed.status == "PARTIAL"
+    reason = failed.extra["failure_reason"]
+    assert reason.index("/Sent Items (holds 40 items)") < reason.index("/A small one a") and "+2 more" in reason, reason
+    (row,) = failed.details["mailFolderGaps"]
+    assert (row["count"], row["paths"][0], row["side"]) == (5, "/Sent Items", "backup")
+    assert failed.extra["exclusions"] == {"backup|folder|mail_folder_not_read": 5}
+    graph.answers.clear()
+    healed = await run()
+    assert healed.status == "COMPLETED" and healed.stored["/Sent Items"] == 40
+    assert "mailFolderGaps" not in healed.details and "exclusions" not in healed.extra

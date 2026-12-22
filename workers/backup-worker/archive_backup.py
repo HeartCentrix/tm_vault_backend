@@ -63,6 +63,7 @@ from urllib.parse import urlsplit
 # (@odata.context origins, error.message redirects) must never re-anchor a
 # credentialed request off-host. Reuse the single allow-list the
 # credential-attaching helpers enforce in shared.graph_client.
+from shared import provider_error
 from shared.graph_client import _assert_graph_target as _assert_graph_target
 
 
@@ -2019,7 +2020,8 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                     for target, rows in redirects.items():
                         await process(rows, target, hops + 1)
             except (ProviderReadError, ValueError, httpx.HTTPError) as exc:
-                await ledger.fail_items(ids, getattr(exc, 'stage', 'export_failed'))
+                await ledger.fail_items(ids, getattr(exc, 'stage', 'export_failed'), provider_error.note(
+                    exc, 'archive_export', snapshot=snapshot.id, request=('POST', url)))
 
         async def persist_response(chunk, response, url, hops):
             ids = [row['external_id'] for row in chunk]
@@ -2049,7 +2051,9 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                     if target:
                         redirects.setdefault(target, []).append(row)
                     else:
-                        errors.append((row, *item_error(err)))
+                        code, inner, later = item_error(err)
+                        errors.append((row, code, inner, later, None if later else provider_error.note(
+                            err, 'archive_export_item', snapshot=snapshot.id, request=('POST', url), item=row['external_id'])))
                     continue
                 item = {'id': row['external_id'], 'changeKey': row['change_key'], 'type': row['item_type'],
                     '_folder_id': row['folder_id'], '_folder_path': row['display_path'],

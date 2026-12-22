@@ -1,6 +1,7 @@
 """Each incremental retries unresolved mail once without resetting folder cursors."""
 
 import pytest
+from sqlalchemy import select
 
 from shared import models
 from shared.mail_turn_resume import skip_message_attachments
@@ -129,6 +130,25 @@ async def test_missing_then_readable_does_not_loop_or_reopen_after_success(db, m
             (await session.get(models.Snapshot, retry)).status = COMPLETE
     clean, _ = await db.snapshot(rid)
     assert await plan(db, monkeypatch, bw, clean) == {}
+
+
+async def test_a_refusal_without_a_proven_cause_points_to_microsofts_answer_until_it_is_asked_again(db, monkeypatch, bw):
+    rid = await db.resource()
+    target, _ = await db.snapshot(rid)
+    await message(db, target)
+    await message(db, target, "gone")
+    async with db.factory.begin() as session:
+        assert await skip_message_attachments(session, target, {"miss": "mime_refused_400", "gone": "source_gone_404"},
+                                              {"miss": "0123456789ab"}) == {"mime_refused_400": 1, "source_gone_404": 1}
+        (await session.get(models.Snapshot, target)).status = COMPLETE
+    async with db.factory() as session:
+        held = {i.external_id: i.extra_data for i in await session.scalars(select(models.SnapshotItem).where(
+            models.SnapshotItem.snapshot_id == target))}
+    assert held["miss"]["providerError"] == "0123456789ab" and "providerError" not in held["gone"]
+    later, _ = await db.snapshot(rid)
+    assert set(await plan(db, monkeypatch, bw, later)) == {"miss", "gone"}
+    claimed = await stage(db, later)
+    assert set(claimed) == {"miss", "gone"} and not any("providerError" in meta for meta in claimed.values())
 
 
 async def test_current_skip_queued_once_without_changing_current_turn(db, monkeypatch, bw):

@@ -18,6 +18,8 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
+from shared.exclusion_side import UNCLASSIFIED, exclusion_side
+
 
 _CHILD_TYPES = {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"}
 # Only worker-owned root fields; underscore-prefixed Graph extensions are data.
@@ -446,8 +448,10 @@ class StageResult:
 # metadata, not a missing required binary: PARTIAL is reserved for our own failures.
 SOURCE_UNAVAILABLE_FIELD = "chat_catalogue_source_unavailable"
 SOURCE_EXCLUSION_FIELD = "chat_catalogue_source_exclusion"
-
-# One text per kind of exclusion, "|" between the fields, in the per-chat counts (unavailable_reasons).
+# File names (and chats) shown per reason of an exclusion; the counts beside them are complete.
+EXCLUSION_EXAMPLES = 5
+# One text per kind of exclusion, "|" between the fields, in the per-chat counts (unavailable_reasons). A build before
+# the page-link fix stored the first four only; a shorter key just lacks the others.
 EXCLUSION_LABEL = ("reason", "http_status", "code", "host", "sub_reason", "inner_code", "site", "owner")
 
 _CLOSED = ("so Microsoft serves no file from it to anyone. {} Every backup asks once whether it is open again and "
@@ -479,10 +483,6 @@ _OWNER_LEFT = {"deleted": "was deleted from the directory", "no_account": "has n
                "disabled": "has a disabled account", "unlicensed": "has no licence with OneDrive"}
 
 
-# What Microsoft calls a refusal of the file; the same answer with any other status proves no cause (a 400 may be our request).
-_REFUSED = ("403", "404", "410", "413", "423", "451")
-
-
 def exclusion_text(info) -> str:
     """The sentence a customer reads for a recorded exclusion, "" for an unknown one."""
     reason = info.get("reason")
@@ -490,7 +490,8 @@ def exclusion_text(info) -> str:
         return ""
     if reason == "not_found" and info.get("link_readings"):   # asked for by its own id too, in every library of the site
         return "The file is not at the linked location (deleted, or moved to another site)."
-    if reason == "repeated_refusal" and str(info.get("http_status")) not in _REFUSED:
+    status = str(info.get("http_status") or "")
+    if reason == "repeated_refusal" and exclusion_side(reason, int(status) if status.isdigit() else None) == UNCLASSIFIED:
         return ("Microsoft gave the same answer on every backup for at least two days; the cause is not proven. "
                 "The file is read again whenever the chat is.")
     text = _EXCLUSION_REASONS[reason]

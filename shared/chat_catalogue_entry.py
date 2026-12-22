@@ -19,11 +19,12 @@ from shared.chat_catalogue import (_ACTIVE, RESUMABLE, incomplete_summary, ChatC
 from shared.chat_catalogue_identity import CaptureResult, ChatCaptureScope, authentication_context_fingerprint
 from shared.copy_executor import newest_first
 from shared.db_retry import run_catalogue_transaction
+from shared.exclusion_side import exclusion_side
 from shared.models import (ChatCaptureAttempt, ProviderWork, ChatInventory, Job, JobStatus,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
-from shared import chat_trace, resource_progress
+from shared import chat_trace, provider_error, resource_progress
 
 
 class ChatCatalogueAdoptionError(RuntimeError):
@@ -349,8 +350,9 @@ def _record_source_exclusions(metadata, snapshot_id, unavailable, outcome, total
         if "site" in entry:   # an administrator can open it: named, with what Microsoft answered
             logging.getLogger(__name__).info(
                 "chat_source_held snapshot=%s reason=%s sub_reason=%s status=%s code=%s inner_code=%s site=%s files=%d chats=%d "
-                "first_seen=%s times_asked=%d side=customer_admin backup_fault=false", snapshot_id, *(entry.get(k) for k in (
-                    "reason", "sub_reason", "http_status", "code", "inner_code", "site", "files", "chats", "first_seen", "times_asked")))
+                "first_seen=%s times_asked=%d side=%s", snapshot_id, *(entry.get(k) for k in (
+                    "reason", "sub_reason", "http_status", "code", "inner_code", "site", "files", "chats", "first_seen", "times_asked")),
+                exclusion_side(entry.get("reason"), int(entry.get("http_status") or 0), entry.get("code")))
     # This count covers the whole snapshot, including reused inventories.
     # Adding per-partition values would count the same attachment repeatedly.
     if unavailable:
@@ -725,6 +727,11 @@ def _delta_enabled() -> bool:
     return os.getenv("CHAT_DELTA_BULK_LINK", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def _promote_on_partial() -> bool:
+    """Off: the feed cursor moves only when a run is complete, as before."""
+    return os.getenv("CHAT_DELTA_PROMOTE_ON_PARTIAL", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
 async def _merge_resource_metadata(session, resource_id, add: dict, drop=(), *, expected_pending=None):
     """Merge keys into a resource's metadata in the database (other writers keep theirs)."""
     await session.execute(text("""UPDATE resources SET metadata = ((COALESCE(metadata::jsonb, '{}'::jsonb)
@@ -735,47 +742,76 @@ async def _merge_resource_metadata(session, resource_id, add: dict, drop=(), *, 
          "expected": json.dumps(expected_pending) if expected_pending is not None else None})
 
 
-async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id, principal, since):
+async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id, principal, since, prior=None):
     """This snapshot's round of the principal's chat-message delta feed, recorded on the resource so a
     resumed turn reuses it: (ids of chats changed since the snapshot whose run started the saved
-    cursor, or None when unknown; that snapshot's id). The new cursor is promoted only when this
-    snapshot completes. None when the feed is not used."""
+    cursor, or None when unknown; that snapshot's id). The new cursor is promoted when this snapshot
+    settles with anything published, complete or not: the feed is per user and certifies no chat, and a
+    chat not COMPLETE in the cursor's snapshot is read again (retry_chats). A cursor older than ``prior``
+    (the newest settled backup: an upgrade from a build that promoted only complete runs, or the cursor's
+    backup is gone) is not replayed: a new feed starts at ``prior``'s run start and ``prior`` is the baseline.
+    None when the feed is not used."""
     feed = (chat_trace.TURN.get() or {}).setdefault("feed", {"mode": "off"})
     if not _delta_enabled() or not hasattr(source, "message_delta"):
         return None
     async with session_factory() as session:
         metadata = (await session.get(Resource, resource_id)).extra_data or {}
-        cursor = (metadata.get("chat_delta_cursor") or {}).get("snapshot_id")
+        pending, saved = metadata.get("chat_delta_pending") or {}, metadata.get("chat_delta_cursor") or {}
         try:
-            cursor = await session.scalar(select(Snapshot.created_at).where(Snapshot.id == UUID(cursor))) if cursor else None
+            cursor_at = await session.scalar(select(Snapshot.created_at).where(
+                Snapshot.id == UUID(saved["snapshot_id"]))) if saved.get("snapshot_id") else None
         except ValueError:
-            cursor = None
-        # How old the saved feed position is: its backup's start (TM: the last COMPLETE run, days back).
-        feed["cursor_at"] = cursor.isoformat() if cursor else None
-    pending, saved = metadata.get("chat_delta_pending") or {}, metadata.get("chat_delta_cursor") or {}
+            cursor_at = None
+        # How old the saved feed position is: its backup's start.
+        feed["cursor_at"] = cursor_at.isoformat() if cursor_at else None
+        anchor = stale = None
+        if prior is not None and _promote_on_partial():
+            # Every COMPLETE chat of the prior was read, derived (donor read after its job started) or checked
+            # unchanged after its job started.
+            times = (await session.execute(select(Snapshot.created_at, Snapshot.started_at, Job.created_at)
+                .outerjoin(Job, Job.id == Snapshot.job_id).where(Snapshot.id == prior))).one()
+            anchor = min(t for t in times if t is not None).replace(tzinfo=timezone.utc)
+            stale = saved.get("snapshot_id") != str(prior) and (cursor_at is None or cursor_at < times[0])
     if (pending.get("snapshot_id") == str(snapshot_id) and pending.get("principal") == principal
             and pending.get("scope") == source.permission_scope_hash):
         changed = pending.get("changed")
         feed["mode"] = "pending"
         return (None if changed is None else set(changed)), pending.get("since_snapshot")
-    changed = link = None
-    if saved.get("link") and saved.get("principal") == principal and saved.get("scope") == source.permission_scope_hash:
+    if saved.get("snapshot_id") == str(snapshot_id):
+        # Redelivered after this run's finish promoted its round: a new round from there would move the
+        # checkpoint past edits of chats this run already read. Its chats are all settled.
+        feed["mode"] = "settled"
+        return None
+    changed = link = since_snapshot = None
+    if (saved.get("link") and not stale and saved.get("principal") == principal
+            and saved.get("scope") == source.permission_scope_hash):
         try:
             changed, link = await source.message_delta(saved["link"])
-            feed["mode"] = "resumed"
+            since_snapshot, feed["mode"] = saved.get("snapshot_id"), "resumed"
         except Exception as exc:
             logging.getLogger(__name__).warning("chat_delta_resume_failed resource=%s error=%s status=%s snapshot=%s",
                                                 resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
             changed, feed["mode"] = None, "resume_failed:" + type(exc).__name__
     if link is None:
-        try:
-            _, link = await source.message_delta(None, since=since - timedelta(minutes=5))
-            feed["mode"] = "started" if feed["mode"] == "off" else feed["mode"] + "+started"
-        except Exception as exc:
-            logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s status=%s snapshot=%s",
-                                                resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
-            feed["mode"] = "start_failed:" + type(exc).__name__
-    since_snapshot = saved.get("snapshot_id") if changed is not None else None
+        overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
+        # From the newest backup; if Microsoft refuses that, from now: this run then checks every chat itself, and
+        # the next one has a position.
+        starts = [(anchor - overlap, prior)] if anchor is not None else []
+        for start, base in [*starts, (since - timedelta(minutes=5), None)]:
+            try:
+                fresh, link = await source.message_delta(None, since=start)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("chat_delta_start_failed resource=%s error=%s status=%s snapshot=%s",
+                                                    resource_id, type(exc).__name__, getattr(exc, "status_code", None), snapshot_id)
+                feed["mode"] = "start_failed:" + type(exc).__name__
+                continue
+            started = "restarted" if base else "started"
+            feed["mode"] = started if feed["mode"] == "off" else feed["mode"] + "+" + started
+            if base:
+                changed, since_snapshot = fresh, str(prior)
+                logging.getLogger(__name__).info("chat_delta_restarted resource=%s snapshot=%s base=%s stale=%s changed=%s",
+                                                 resource_id, snapshot_id, prior, bool(stale), len(fresh))
+            break
     old_pending = pending
     pending = {"snapshot_id": str(snapshot_id), "link": link, "since_snapshot": since_snapshot,
                "changed": sorted(changed) if changed is not None else None,
@@ -894,9 +930,11 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             return await catalogue_snapshot_result(session, snapshot_id)
         principal = (resource.extra_data or {}).get("user_id") or resource.external_id
         # Files a build up to 731bba0e lost to a raw "#" in their link are asked for again (hash_link_debt)
-        # until a run this build began completes; a later complete run of an old build re-opens the check.
-        saved = resource.extra_data or {}
-        hash_links = AskAgain((saved.get("chat_hash_links") or "") != (saved.get("chat_delta_cursor") or {}).get("snapshot_id"))
+        # until a run this build began has moved the cursor, complete or not: a chat it left incomplete is read
+        # whole again anyway. Files nobody answered for (still_owed) keep it open for this user, three runs in all.
+        # A later backup of an old build is not the marked one and re-opens the check.
+        prior = await _prior_snapshot_id(session, snapshot)
+        hash_links = AskAgain(prior is not None and (resource.extra_data or {}).get("chat_hash_links") != str(prior))
         tenant_id, backend_id = resource.tenant_id, snapshot.backend_id
         if partition_id is None:
             # Capture omitted parent tokens ONCE before source work; later
@@ -946,6 +984,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
     # errors: resource-level problems; incomplete: {chat id: why that chat is not complete}.
     errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], {}
+    stopped = {}   # {chat id: provider_error record of the exception that ended its capture}
     inaccessible = {}   # refused, and the user's whole Teams export holds nothing of it: named, not PARTIAL
     chats = {}   # the run's chat listing; names the chats the summary lists
     # Chats Microsoft refused directly this turn (403/404/410), captured after the loop from one export sweep.
@@ -1159,26 +1198,33 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                     return result
             changed_chats, feed_records, since_snapshot = set(), {}, None
             retry_chats = set()
+            if (snapshot.extra_data or {}).get("chat_reused_prior"):
+                # Delivered again after an earlier turn pointed the whole backup at its unchanged source.
+                completed, keys = completed + len(keys), []
             if partition_id is None and allowed is None:
                 link_source = None
+                delta = await _chat_delta_round(session_factory, source, resource_id=resource_id,
+                    snapshot_id=snapshot_id, principal=principal, since=started, prior=prior)
+                changed, since_snapshot = delta if delta is not None else (None, None)
+                # Each chat's baseline is its COMPLETE publication in the backup this run starts from; a chat
+                # without one there (incomplete, failed, never reached, new) owes a full read. The newest
+                # settled backup counts too (a turn resumed from an older round): an old, clean inventory must
+                # never hide a newer failed capture.
+                bases = {UUID(str(since_snapshot)) if since_snapshot else None, prior} - {None}
                 if not full_backup:
                     async with session_factory() as session:
-                        prior = await _prior_snapshot_id(session, snapshot)
-                        if prior is not None and await session.scalar(select(Snapshot.status).where(
-                                Snapshot.id == prior)) == SnapshotStatus.PARTIAL:
-                            # An old, clean inventory must never hide a newer failed capture.
-                            # This also covers failed chats without any inventory association.
-                            link_source = prior
-                            healthy = await session.scalars(select(SnapshotChatInventory.chat_id).where(
-                                SnapshotChatInventory.snapshot_id == prior,
-                                SnapshotChatInventory.coverage_status == "COMPLETE"))
-                            retry_chats = set(keys).difference(healthy)
+                        for base in bases:
+                            status = await session.scalar(select(Snapshot.status).where(Snapshot.id == base))
+                            if status is None or status == SnapshotStatus.COMPLETED:
+                                continue
+                            if base == prior and status == SnapshotStatus.PARTIAL:
+                                link_source = prior
+                            retry_chats |= set(keys).difference(await session.scalars(
+                                select(SnapshotChatInventory.chat_id).where(SnapshotChatInventory.snapshot_id == base,
+                                    SnapshotChatInventory.coverage_status == "COMPLETE")))
                     if prior is not None and hasattr(source, "site_opened"):
                         hash_links = hash_links._replace(sites=await closed_sites_answering(
                             session_factory, source, prior, job_id or snapshot_id, tenant_id))
-                delta = await _chat_delta_round(session_factory, source, resource_id=resource_id,
-                    snapshot_id=snapshot_id, principal=principal, since=started)
-                changed, since_snapshot = delta if delta is not None else (None, None)
                 # A fresh round carries each changed chat's records; a resumed turn only their ids.
                 changed_chats = set(changed or ())
                 feed_records = changed if isinstance(changed, dict) else {}
@@ -1349,6 +1395,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                                     raise ChatCatalogueWorkLeaseMoved("another live capture owns this chat; deferring finalization")
                     if isinstance(result, BaseException):
                         incomplete[cid] = f"chat capture did not complete ({type(result).__name__})"
+                        stopped[cid] = provider_error.note(result, "chat", snapshot=snapshot_id, chat=cid)
                     elif result.outcome == "complete":
                         completed += 1
                     elif _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result):
@@ -1456,13 +1503,14 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
     await cancel_check()
     finished = datetime.now(timezone.utc)
     still_owed = False
-    if hash_links.links and not errors and not incomplete:
-        # Files the heal could not ask for (an outage): the next runs try again, three in all.
+    if hash_links.links and partition_id is None and allowed is None:
+        # Files of this backup's complete chats the heal could not ask for (an outage): the next runs try again,
+        # three in all, also for a user who stays PARTIAL. An incomplete chat is read whole next time anyway.
         from shared.chat_capture import hash_link_debt
         from shared.snapshot_reuse import items_snapshot_id
         async with session_factory() as session:
             rows_in = await items_snapshot_id(session, snapshot_id)
-        still_owed = bool(await hash_link_debt(session_factory, AskAgain(), snapshot_id=rows_in))
+        still_owed = bool((await hash_link_debt(session_factory, AskAgain(), snapshot_id=rows_in)).keys() - incomplete.keys())
     async def finish(session):
         snapshot = await lock_chat_catalogue_snapshot(session, snapshot_id=snapshot_id,
             snapshot_lease_token=snapshot_lease_token, partition_id=partition_id,
@@ -1480,12 +1528,13 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         if partition_id is None and allowed is None and _delta_enabled():
             saved = (await session.get(Resource, resource_id)).extra_data or {}
             pending, heal_runs = saved.get("chat_delta_pending") or {}, int(saved.get("chat_hash_link_runs") or 0) + 1
+            # Discard only our own candidate. Any run that published chats moves the feed: the next run's
+            # baseline per chat is its COMPLETE publication here, and every other chat is read again
+            # (retry_chats). A run that published nothing keeps the last checkpoint.
             if pending.get("snapshot_id") == str(snapshot_id):
-                # A partial attempt cannot authorize a new delta checkpoint. Keep the
-                # verified cursor even on failure, and never clear another turn's pending round.
                 update = {}
-                turn["cursor_promoted"] = bool(complete and pending.get("link"))
-                if complete and pending.get("link"):
+                turn["cursor_promoted"] = bool((complete or known and _promote_on_partial()) and pending.get("link"))
+                if turn["cursor_promoted"]:
                     update["chat_delta_cursor"] = {
                         "link": pending["link"], "snapshot_id": str(snapshot_id),
                         "principal": pending["principal"], "scope": pending["scope"]}
@@ -1504,26 +1553,40 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         from shared.snapshot_reuse import items_snapshot_id
         rows_in = await items_snapshot_id(session, snapshot_id)
         unavailable = await source_unavailable_items(session, rows_in)
-        # Which chats hold the settled refusals and why (publish_inventory's per-inventory reasons); the
-        # first 50 chats, the count above covers all. Inventories from before the reasons were kept have none.
-        excluded = [] if not unavailable else [{"chat_id": cid, "reasons": reasons, "names": names or []}
-            for cid, reasons, names in (await session.execute(text("""
-                SELECT sci.chat_id, CAST(ci.evidence AS jsonb) -> 'unavailable_reasons', CAST(ci.evidence AS jsonb) -> 'unavailable_names'
+        # Which chats hold the settled refusals and why (publish_inventory's per-inventory reasons): 50 chats, the
+        # first chat of every reason before the second of any, and how many there are. Inventories from before the
+        # reasons were kept have none, from before the names were kept per reason only ``names``.
+        with_refusals = [] if not unavailable else (await session.execute(text("""
+            WITH held AS (SELECT sci.chat_id, CAST(ci.evidence AS jsonb) AS e
                   FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
-                 WHERE sci.snapshot_id = :s AND CAST(ci.evidence AS jsonb) -> 'unavailable_reasons' IS NOT NULL
-                 ORDER BY sci.chat_id LIMIT 50"""), {"s": rows_in})).all()]
+                 WHERE sci.snapshot_id = :s AND jsonb_typeof(CAST(ci.evidence AS jsonb) -> 'unavailable_reasons') = 'object'),
+            nth AS (SELECT chat_id, row_number() OVER (PARTITION BY why ORDER BY chat_id) AS n
+                      FROM held, jsonb_object_keys(e -> 'unavailable_reasons') AS why)
+            SELECT chat_id, e -> 'unavailable_reasons', e -> 'unavailable_names', e -> 'unavailable_examples', count(*) OVER ()
+              FROM held JOIN (SELECT chat_id, min(n) AS n FROM nth GROUP BY 1) first USING (chat_id)
+             ORDER BY n, chat_id LIMIT 50"""), {"s": rows_in})).all()
+        excluded = [{"chat_id": cid, "reasons": reasons, "names": names or [], **({"examples": examples} if examples else {})}
+                    for cid, reasons, names, examples, _ in with_refusals]
         totals = await _exclusion_totals(session, snapshot, rows_in, finished) if unavailable else []
         fallback = sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
             cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all()))
+        # Microsoft's answer behind the first 50 (as many as the Activity API lists), from each chat's last attempt.
+        noted = {cid: next((e[provider_error.REF] for entry in history or [] if isinstance(entry, dict)
+                            for e in entry.get("capture_errors") or [] if isinstance(e, dict) and e.get(provider_error.REF)), None)
+                 for cid, history in (await session.execute(select(ChatCaptureAttempt.chat_id, ChatCaptureAttempt.evidence_history).where(
+                     ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.chat_id.in_(sorted(incomplete)[:50]))
+                     .order_by(ChatCaptureAttempt.generation))).all()} if incomplete else {}
         key = str(partition_id) if partition_id is not None else "resource"
         metadata_before = snapshot.extra_data or {}
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
-            "source_exclusion_chats": excluded, "source_exclusion_totals": totals,
+            "source_exclusion_chats": excluded, "source_exclusion_chat_count": with_refusals[0][4] if with_refusals else 0,
+            "source_exclusion_totals": totals,
             # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
             # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
-            "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid]} for cid in sorted(incomplete)],
+            "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid], **provider_error.ref(noted.get(cid) or stopped.get(cid))}
+                                 for cid in sorted(incomplete)],
             "incomplete_chat_count": len(incomplete),
             # Captured from the user's Teams export (Microsoft refused the direct read): partial fidelity.
             "export_fallback_chats": fallback,
@@ -1537,7 +1600,8 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             "inaccessible_chat_count": len(inaccessible),
             # Display names of the chats listed above (the Activity drilldown shows names, not Graph ids).
             "chat_names": {cid: chat_folder(chats[cid], principal).removeprefix("chats/")
-                           for cid in {*incomplete, *inaccessible, *fallback, *(e["chat_id"] for e in excluded)} if cid in chats},
+                           for cid in {*incomplete, *inaccessible, *fallback, *sorted(external)[:50],
+                                       *(e["chat_id"] for e in excluded)} if cid in chats},
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}

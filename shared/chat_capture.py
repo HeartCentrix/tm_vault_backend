@@ -26,7 +26,7 @@ from sqlalchemy import Text, and_, any_, bindparam, delete, exists, func, or_, s
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
-from shared import chat_catalogue as catalogue, chat_trace, resource_progress
+from shared import chat_catalogue as catalogue, chat_trace, provider_error, resource_progress
 from shared.chat_catalogue_identity import (
     SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD, source_reference_url,
     CaptureEvidence, CaptureResult, CapturedChatItem, ChatContentDescriptor,
@@ -112,7 +112,7 @@ class ChatObservationLedger:
                         "graph_id TEXT, parent_graph_id TEXT, file_payload TEXT, PRIMARY KEY(pass,key))")
         self.db.execute("CREATE TABLE expected (pass INTEGER, key TEXT, required INTEGER, evidence TEXT, PRIMARY KEY(pass,key))")
         self.db.execute("CREATE TABLE failures (pass INTEGER, phase TEXT, error_type TEXT, status INTEGER, graph_id TEXT, parent_graph_id TEXT, provider_code TEXT, provider_inner_code TEXT, provider_request_id TEXT, target_diagnostics TEXT, "
-                        "content_type TEXT, link TEXT, settled_as TEXT, rule TEXT)")
+                        "content_type TEXT, link TEXT, settled_as TEXT, rule TEXT, provider_error TEXT)")
         self.shapes = Counter()   # attachment class x outcome of the first pass (attachment_shapes)
         self.db.execute("CREATE TABLE source_messages (pass INTEGER, message_id TEXT, source_sha256 TEXT NOT NULL, created TEXT, "
                         "PRIMARY KEY(pass,message_id))")
@@ -273,13 +273,17 @@ class ChatObservationLedger:
                 graph_id = _identifier(graph_id) or "sha256:" + hashlib.sha256(graph_id.encode()).hexdigest()
                 details += f" attachment_id={graph_id}"
         attachment = phase == "CHAT_ATTACHMENT"
-        self.db.execute("INSERT INTO failures VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        # "repeated_refusal" settles without a proven cause: its full answer is kept like an open file's.
+        noted = None if settled_as not in (None, "repeated_refusal") else provider_error.note(
+            error, phase.lower(), snapshot=getattr(self.scope, "snapshot_id", None), chat=getattr(self.scope, "chat_id", None),
+            item=graph_id, parent=parent_id)
+        self.db.execute("INSERT INTO failures VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (observation, phase, type(error).__name__, status, graph_id, parent_id,
              _identifier(getattr(error, "code", None)), _identifier(getattr(error, "inner_code", None)),
              _identifier(getattr(error, "request_id", None)), json.dumps(target) if target else None,
              _content_type_label(content_type) if attachment else None,
              chat_trace.link_key(url, name) if attachment else None, settled_as,
-             chat_trace.label((target or {}).get("rejection_rule"))))
+             chat_trace.label((target or {}).get("rejection_rule")), noted))
         # ChatGraphError messages are fixed adapter strings (no URLs); other exception text is not logged.
         reason = str(error)[:80] if isinstance(error, ChatGraphError) and status is None else None
         # An unexpected error's frames (file:line:function only, never its text) locate the bug.
@@ -352,7 +356,7 @@ class ChatObservationLedger:
                  "provider_code", "provider_inner_code", "provider_request_id")
         extra = ("content_type", "link", "settled_as")
         return [dict(zip(names, row)) | {k: v for k, v in zip(extra, row[10:13]) if v is not None}
-                | (json.loads(row[9]) if row[9] else {})
+                | (json.loads(row[9]) if row[9] else {}) | provider_error.ref(row[14])
                 for row in self.db.execute("SELECT * FROM failures ORDER BY settled_as IS NOT NULL, "
                     "status IS NULL AND COALESCE(target_diagnostics, '') NOT LIKE '%\"lookup_status\": 4%', rowid LIMIT ?", (limit,))]
 
@@ -1844,9 +1848,8 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     None (the caller reads the whole chat) on any doubt: records it cannot place, no prior capture
     there with the same scope/principal/authentication/observation version, the weekly
     CHAT_INCREMENTAL_RECONCILE_HOURS full check due without a sliced listing (CHAT_RECONCILE_SLICE_PAGES=0;
-    otherwise one slice of it rides along, reconcile_unchanged_chat), the one-request check showing a change
-    newer than the newest record (the feed alone once missed an edit, Railway 2026-11-05), or a capture that
-    does not verify complete."""
+    otherwise one slice of it rides along, reconcile_unchanged_chat), the chat's own list of its changes
+    refused, too long or with a row that cannot be placed, or a capture that does not verify complete."""
     def fallback(reason):
         logger.info("chat_changed_only_fallback chat=%s reason=%s", scope.chat_id, reason)
         return None
@@ -1886,30 +1889,29 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     if observed is None or full is None or (sweeping and not _sliceable(source)):
         return fallback("reconcile_due")
     checked_at = datetime.now(timezone.utc)
+    # The feed resumed by its token never names an edit, delete or reaction of a message older than the feed
+    # (measured 2026-12-22), and the user may keep chatting during the run: everything modified since this
+    # capture was read comes from the chat's own list, newest first (one request per 50), instead of the whole
+    # chat (Railway 2026-11-06: a ~4,000-message 1:1 was re-read page by page for 3+ minutes). Never more
+    # pages than the chat itself has, 100 at most in memory.
+    pages = int(os.getenv("CHAT_CHANGED_ONLY_GAP_PAGES", "4"))
+    if pages <= 0 or not hasattr(source, "messages_modified_after"):
+        return fallback("changes_not_listed")
+    overlap = timedelta(minutes=float(os.getenv("CHAT_INCREMENTAL_OVERLAP_MIN", "15")))
     try:
-        latest = await source.latest_message_change(scope.chat_id)
+        listed = await source.messages_modified_after(scope.chat_id, observed - overlap,
+            max_pages=min(100, max(pages, (inventory.item_count or 0) // 50)))
     except ChatGraphError as exc:
-        return fallback(f"check_failed_{getattr(exc, 'status_code', None)}")
-    fed = max(modified for modified, _ in newest.values())
-    if latest is not None and latest > fed:
-        # A change newer than the feed's newest record (the feed missed an edit, or the user kept
-        # chatting during the run): list just that gap, newest first, instead of the whole chat
-        # (Railway 2026-11-06: a ~4,000-message 1:1 was re-read page by page for 3+ minutes).
-        pages = int(os.getenv("CHAT_CHANGED_ONLY_GAP_PAGES", "4"))
-        gap = None
-        if pages > 0 and hasattr(source, "messages_modified_after"):
-            try:
-                gap = await source.messages_modified_after(scope.chat_id, fed, max_pages=pages)
-            except ChatGraphError as exc:
-                return fallback(f"gap_failed_{getattr(exc, 'status_code', None)}")
-        if gap is None:
-            return fallback("check_newer_than_feed")
-        newest, reason = _feed_messages(scope.chat_id, [*records, *gap])
-        if newest is None:
-            return fallback(reason)
-        logger.info("chat_changed_only_gap chat=%s gap_messages=%s", scope.chat_id, len(gap))
-    if latest is None or latest > max(modified for modified, _ in newest.values()):
-        return fallback("check_newer_than_feed")
+        return fallback(f"changes_failed_{getattr(exc, 'status_code', None)}")
+    if listed is None:
+        return fallback("changes_too_many")
+    from shared.chat_catalogue_entry import _graph_time
+    for record in listed:   # as a full read lists them, system events (calls...) included
+        identifier, modified = record.get("id"), _graph_time(record.get("lastModifiedDateTime"))
+        if not isinstance(identifier, str) or not identifier or record.get("replyToId"):
+            return fallback("unplaced_record")
+        if identifier not in newest or modified >= newest[identifier][0]:
+            newest[identifier] = (modified, record)
 
     label = "chat_changed_only_capture"
     records, removed = [record for _, record in newest.values()], set()
