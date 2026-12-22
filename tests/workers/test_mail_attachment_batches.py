@@ -804,3 +804,26 @@ async def test_an_attached_email_that_cannot_be_read_is_a_gap(capture):
     items, _ = await run_capture(capture, graph, ["m"])
     assert items[0].extra_data["resolved"] is False
     assert capture[-1]["_mail_attachment_gap"](items) == 1
+
+
+async def test_a_batch_listed_link_attachment_is_stored_with_its_link_and_not_downloaded(capture):
+    """The batch lists with v1.0, which has no link. The linked file belongs to a drive: it is not copied here."""
+    ref = {"id": "r", "@odata.type": "#microsoft.graph.referenceAttachment", "name": "plan.docx", "size": 576}
+    graph = Graph([{"m": response("m", [ref, attachment("a")]), "n": response("n", [attachment("b")])}])
+    asked = []
+
+    async def add_links(user_id, message_id, attachments):
+        asked.append(message_id)
+        for a in attachments:
+            if a["id"] == "r":
+                a["link"] = {"sourceUrl": "https://x/plan.docx", "providerType": "oneDriveBusiness"}
+
+    async def fetch(url):
+        raise AssertionError("downloaded the linked file")
+    graph.add_attachment_links, graph.fetch_shared_url_content = add_links, fetch
+    items, _ = await run_capture(capture, graph, ["m", "n"])
+    row = next(i for i in items if i.external_id == "m::r")
+    assert row.extra_data["source_url"] == "https://x/plan.docx"
+    assert row.extra_data["link"] == {"providerType": "oneDriveBusiness"} and not row.extra_data["resolved"]
+    assert asked == ["m"] and len(items) == 3
+

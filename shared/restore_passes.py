@@ -88,11 +88,12 @@ def resumed_since() -> Optional[datetime]:
     return since if since.tzinfo else since.replace(tzinfo=timezone.utc)
 
 
-def item_failed(item_id, external_id, name, reason) -> None:
+def item_failed(item_id, external_id, name, reason, link=None) -> None:
+    """``link``: where the user still finds the item (a link attachment's address), never cut."""
     failed = _FAILED.get()
     if failed is not None and len(failed) < FAILED_ITEMS_CAP:
         failed.append({"item_id": str(item_id), "external_id": external_id, "name": name,
-                       "reason": str(reason or "")[:300]})
+                       "reason": str(reason or "")[:300], **({"link": link} if link else {})})
 
 
 def failed_items() -> list:

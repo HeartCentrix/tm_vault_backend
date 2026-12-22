@@ -1230,6 +1230,12 @@ def _mail_attachment_failure_actions(n: int) -> List[str]:
             "restored without them and counted as failed."] if n else []
 
 
+def _links_in_body_actions(n: int) -> List[str]:
+    """Not a failure: the user has the link. But the attachment entry is gone, so it is said."""
+    return [f"{n} link attachment(s) could not be recreated as attachments; their links are in the text of "
+            "the restored mails."] if n else []
+
+
 def decide_restore_terminal_status(restore_type: str, result: Dict) -> RestoreOutcome:
     """Map a handler's result counts onto the job's terminal state.
 
@@ -2287,6 +2293,7 @@ class RestoreWorker:
         total_entra_members_not_captured = 0
         total_entra_members_legacy = 0
         mail_attachment_failures = 0
+        links_in_body = 0
         incomplete_calendar_series = 0
         sp_list_skips: Counter = Counter()
 
@@ -2408,6 +2415,7 @@ class RestoreWorker:
                     f"skipped={mail_summary.get('skipped',0)}",
                     flush=True,
                 )
+                links_in_body += mail_summary.get("links_in_body", 0)
                 if mail_summary.get("attachments_failed"):
                     mail_attachment_failures += mail_summary["attachments_failed"]
                 for o in mail_summary.get("items", []):
@@ -2694,7 +2702,8 @@ class RestoreWorker:
 
             total_teams_skipped += teams_skipped
 
-        manual_actions = _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips)
+        manual_actions = _mail_attachment_failure_actions(mail_attachment_failures) + _links_in_body_actions(
+            links_in_body) + _sp_list_skip_actions(sp_list_skips)
         if incomplete_calendar_series:
             manual_actions.append(
                 f"Cancellation replay was incomplete for {incomplete_calendar_series} restored calendar "
@@ -2747,6 +2756,7 @@ class RestoreWorker:
         restored_count = 0
         failed_count = 0
         mail_attachment_failures = 0
+        links_in_body = 0
         sp_list_skips: Counter = Counter()
 
         # Fetch target resource. Accept either a Resource.id (DB UUID,
@@ -2824,6 +2834,7 @@ class RestoreWorker:
             restored_count += mail_summary["created"] + mail_summary["updated"]
             failed_count += mail_summary["failed"]
             mail_attachment_failures += mail_summary.get("attachments_failed", 0)
+            links_in_body += mail_summary.get("links_in_body", 0)
 
         # Contact cross-user — same batched engine as IN_PLACE. Target
         # user id resolves through _contact_graph_user_id, which strips
@@ -2950,7 +2961,8 @@ class RestoreWorker:
         return {
             "restored_count": restored_count,
             "failed_count": failed_count,
-            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures) + _sp_list_skip_actions(sp_list_skips),
+            "manual_actions": _mail_attachment_failure_actions(mail_attachment_failures) + _links_in_body_actions(
+                links_in_body) + _sp_list_skip_actions(sp_list_skips),
             "restore_type": "CROSS_USER",
             "target_resource_id": target_user_id,
         }
@@ -4443,14 +4455,8 @@ class RestoreWorker:
                     if not source_url:
                         att_failed += 1
                         continue
-                    await graph_client.post_small_attachment(user_id, new_id, {
-                        "@odata.type": "#microsoft.graph.referenceAttachment",
-                        "name": att.name or "attachment",
-                        "sourceUrl": source_url,
-                        "providerType": "other",
-                        "permission": "view",
-                        "isFolder": False,
-                    })
+                    await graph_client.post_link_attachment(
+                        user_id, new_id, att.name or "attachment", source_url, ed.get("link"))
                 else:
                     import base64 as _b64
                     att_payload = {

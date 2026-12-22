@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -89,6 +91,27 @@ def _missing_attachments(wanted: List[SnapshotItem], present: List[Dict[str, Any
     return missing, unsure
 
 
+def _is_link(att: SnapshotItem) -> bool:
+    return "referenceattachment" in ((att.extra_data or {}).get("attachment_kind") or "").lower()
+
+
+def _link_in_body(raw: Dict[str, Any], name: str, url: Optional[str]) -> bool:
+    """The mail's own text leads to the attached link: it has the address, or a web link shown under
+    exactly the attachment's name. The name alone is not enough. A body is untrusted and can be
+    megabytes: every step is linear in its size."""
+    text = html.unescape((raw.get("body") or {}).get("content") or "")
+    if url and url in text:
+        return True
+    named = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", re.I)
+    for anchor in re.split(r"<a\s", text, flags=re.I)[1:]:
+        tag, _, rest = anchor.partition(">")
+        label = re.split(r"</a", rest[:2000], maxsplit=1, flags=re.I)[0]
+        if (re.search(r"\bhref\s*=\s*[\"']?https?://", tag, re.I)
+                and named.search(re.sub(r"<[^>]*>", " ", label))):
+            return True
+    return False
+
+
 def _resendable(exc: BaseException, idempotent: bool) -> bool:
     """May this Graph write be sent again? 429 and 412 did not run, so always. 412: Exchange writes a new
     message itself in the first seconds after its create and refuses a write that overlaps its own
@@ -97,6 +120,8 @@ def _resendable(exc: BaseException, idempotent: bool) -> bool:
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return status in (412, 429) or (idempotent and write_may_have_run(exc))
 
+
+_LINKS_IN_BODY = "|links_in_body="   # after the restore key of a mail that has some: a resumed job counts them too
 
 # ----- Mode enum-ish ---------------------------------------------------
 
@@ -126,6 +151,7 @@ class ItemOutcome:
     attachments_failed: int = 0
     graph_message_id: Optional[str] = None
     reason: Optional[str] = None
+    links_in_body: int = 0   # link attachments not recreated: their link is in the mail's text
 
 
 # ----- Engine ----------------------------------------------------------
@@ -154,7 +180,7 @@ class MailRestoreEngine:
         self._folder_error: Dict[str, str] = {}   # message external_id -> why its folder could not be resolved
         self._unlisted: Dict[str, str] = {}   # folder id -> why its existing messages could not be listed
         # Resumed job only: what its earlier run left in the folders.
-        self._finished: Dict[str, str] = {}   # restore key -> id of the message that carries it
+        self._finished: Dict[str, Tuple[str, int]] = {}   # restore key -> (message id, its links_in_body)
         self._unfinished: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}   # (folder id, imid) -> no key
         self._folder_throttle: Dict[BucketKey, Exception] = {}   # bucket whose lookup Microsoft throttled: retry in a later pass
         # Real Graph user id for Microsoft Graph URL construction. Tier 1
@@ -301,7 +327,8 @@ class MailRestoreEngine:
         async for row in self.graph.iter_restored_messages(self.graph_user_id, folder_id):
             imid, key = row.get("internetMessageId"), row["restoreKey"]
             if key and key.startswith(ours):
-                self._finished[key] = row["id"]
+                key, _, links = key.partition(_LINKS_IN_BODY)
+                self._finished[key] = (row["id"], int(links or 0))
             elif imid and not key and (
                     since is None or _utc(row.get("createdDateTime")) >= since - timedelta(seconds=60)):
                 unfinished.setdefault((folder_id, imid), []).append(row)
@@ -402,7 +429,7 @@ class MailRestoreEngine:
         finished = self._finished.get(restore_key(msg_item.id))
         if finished:   # resumed job: its earlier run completed this mail
             return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
-                               outcome="created", graph_message_id=finished)
+                               outcome="created", graph_message_id=finished[0], links_in_body=finished[1])
         try:
             if raw_in_blob(msg_item):
                 await with_item_resource(msg_item)
@@ -513,12 +540,16 @@ class MailRestoreEngine:
                       attachments: List[SnapshotItem], att_failed: int = 0) -> ItemOutcome:
         """Everything after the create. The restore key goes last, and only when nothing is missing:
         a resumed job takes a message that has it as done."""
-        # _replay_attachments handles fileAttachment / itemAttachment /
-        # referenceAttachment and sets Content-ID for inline images.
-        att_failed += await self._replay_attachments(message_id, attachments)
+        # _replay_attachments handles fileAttachment / itemAttachment and
+        # sets Content-ID for inline images.
+        links = [a for a in attachments if _is_link(a)]
+        links_failed, links_in_body = await self._restore_links(message_id, raw, links)
+        att_failed += links_failed + await self._replay_attachments(
+            message_id, [a for a in attachments if not _is_link(a)])
+        key = restore_key(msg_item.id) + (f"{_LINKS_IN_BODY}{links_in_body}" if links_in_body else "")
         lost = [f"attachments_failed={att_failed}"] if att_failed else []
         lost += await self.restore_sender_and_dates(self.graph, self.graph_user_id, message_id, raw, self.worker_id,
-                                                    key=None if lost else restore_key(msg_item.id))
+                                                    key=None if lost else key)
         # Message stays (it exists in the mailbox) but missing attachments,
         # sender or dates make it "partial": run() counts it as created AND
         # failed so the job ends PARTIAL instead of COMPLETED.
@@ -526,6 +557,7 @@ class MailRestoreEngine:
             item_id=str(msg_item.id),
             external_id=msg_item.external_id,
             outcome="partial" if lost else "created",
+            links_in_body=links_in_body,
             graph_message_id=message_id,
             reason="; ".join(lost) or None,
             attachments_failed=att_failed,
@@ -816,29 +848,36 @@ class MailRestoreEngine:
                             "item": inner,
                         },
                     ))
-                elif "referenceattachment" in kind:
-                    source_url = ed.get("source_url")
-                    if not source_url:
-                        failed += 1
-                        continue
-                    await self._throttled(lambda: self.graph.post_small_attachment(
-                        self.graph_user_id,
-                        new_message_id,
-                        {
-                            "@odata.type": "#microsoft.graph.referenceAttachment",
-                            "name": name,
-                            "sourceUrl": source_url,
-                            "providerType": "other",
-                            "permission": "view",
-                            "isFolder": False,
-                        },
-                    ))
                 else:
                     failed += 1
             except Exception as e:
                 print(f"[{self.worker_id}] [MAIL-RESTORE] attachment {name} failed: {type(e).__name__}: {e}")
                 failed += 1
         return failed
+
+    async def _restore_links(self, message_id: str, raw: Dict[str, Any], links: List[SnapshotItem]) -> Tuple[int, int]:
+        """Recreate link attachments. Returns (failed, in body): one that cannot be recreated (Microsoft
+        refuses it, or an older backup has no address) is failed and named with its address, unless the
+        mail's text has the link anyway."""
+        failed = in_body = 0
+        for att in links:
+            ed, name = att.extra_data or {}, att.name or "attachment"
+            url, why = ed.get("source_url"), "the backup has no address for it"
+            if url:
+                try:
+                    await self._throttled(lambda: self.graph.post_link_attachment(
+                        self.graph_user_id, message_id, name, url, ed.get("link")))
+                    continue
+                except Exception as e:
+                    print(f"[{self.worker_id}] [MAIL-RESTORE] link attachment failed: {type(e).__name__}: {e}")
+                    status = getattr(getattr(e, "response", None), "status_code", None)
+                    why = f"HTTP {status}" if status else type(e).__name__
+            if _link_in_body(raw, name, url):
+                in_body += 1
+            else:
+                failed += 1
+                item_failed(att.id, att.external_id, name, f"link_attachment_not_restored: {why}", link=url)
+        return failed, in_body
 
     async def _read_attachment_blob(self, att: SnapshotItem) -> Optional[bytes]:
         from mail_fetch import mailbox_attachment_bytes
@@ -929,10 +968,11 @@ class MailRestoreEngine:
                     item_done()
 
         summary = {"created": 0, "updated": 0, "skipped": 0, "failed": 0,
-                   "partial": 0, "attachments_failed": 0}
+                   "partial": 0, "attachments_failed": 0, "links_in_body": 0}
         for o in outcomes:
             summary[o.outcome] = summary.get(o.outcome, 0) + 1
             summary["attachments_failed"] += o.attachments_failed
+            summary["links_in_body"] += o.links_in_body
             if o.outcome in ("failed", "partial"):
                 item_failed(o.item_id, o.external_id, None, o.reason)
         # A partial message was created (kept) but lost attachments: it is in
