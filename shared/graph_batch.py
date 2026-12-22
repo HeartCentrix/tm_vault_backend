@@ -31,11 +31,13 @@ This module exposes two entry points:
 from __future__ import annotations
 
 import asyncio
+import random
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import httpx
 
+from shared import resource_progress
 from shared.graph_ratelimit import (
     GraphRetryExhaustedError, parse_retry_after,
 )
@@ -124,7 +126,7 @@ class BatchClient:
         self, chunk: List[BatchRequest], *, attempts: int = 0,
     ) -> Dict[str, BatchResponse]:
         from shared.config import settings as s
-        from shared.multi_app_manager import multi_app_manager
+        from shared.multi_app_manager import _mailbox_route, multi_app_manager
         pending = list(chunk)
         collected: Dict[str, BatchResponse] = {}
         # Track which app's token is being used for this chunk's lifetime.
@@ -139,6 +141,24 @@ class BatchClient:
         # Last non-200 status per sub-request, so exhaustion reports what
         # actually happened instead of a synthetic 429.
         last_status: Dict[str, int] = {}
+        held_s = 0.0
+        backoff = 2.0   # no Retry-After: jittered 2, 4 .. 30 s
+        refused = set()   # apps that answered this chunk with a throttle
+
+        async def hold(retry_after, free):
+            """Wait Retry-After, else the next backoff step. A ``free`` round spends no attempt while the time
+            really waited stays within the cumulative wait cap."""
+            nonlocal held_s, backoff, attempts
+            wait = retry_after
+            if not wait:
+                wait = backoff * random.uniform(1.0, 1.5)
+                backoff = min(30.0, backoff * 2)
+            if free and held_s + wait <= s.GRAPH_MAX_CUMULATIVE_WAIT_SECONDS:
+                held_s += wait
+                attempts -= 1
+            resource_progress.throttled(wait)
+            await asyncio.sleep(wait)
+
         while pending and attempts < s.GRAPH_MAX_RETRIES + 1:
             attempts += 1
             try:
@@ -181,6 +201,8 @@ class BatchClient:
             by_id = {r.id: r for r in pending}
             any_throttle = False
             any_auth = False
+            throttled = False       # a real throttle (429/503), not only gateway errors
+            mailbox_busy = False    # a 429 without Retry-After on a mailbox route
             # (status, url) of the worst sub: any 429 wins (app-wide); a
             # 5xx-only round is scoped to its resource (see mark_throttled).
             mark_as = (429, None)
@@ -199,7 +221,10 @@ class BatchClient:
                     if not any_throttle or resp.status == 429:
                         mark_as = (resp.status, by_id[resp.id].url)
                     any_throttle = True
-                    ra = parse_retry_after(resp.headers.get("Retry-After"))
+                    throttled = throttled or resp.status in (429, 503)
+                    ra = parse_retry_after(httpx.Headers(resp.headers).get("Retry-After"))
+                    if resp.status == 429 and ra is None and _mailbox_route(by_id[resp.id].url):
+                        mailbox_busy = True
                     if ra is not None:
                         max_retry_after = max(max_retry_after, ra)
                     failed.append(by_id[resp.id])
@@ -224,6 +249,14 @@ class BatchClient:
                     if not any_throttle:
                         # Pure auth expiry — no cooldown needed.
                         continue
+                # A throttle round is never a failure: it spends no attempt while the time really waited stays
+                # within the cumulative wait cap. Six quick answers on six apps gave up a mailbox-wide 429 in
+                # seconds. Gateway-only rounds (502/504) keep their attempts.
+                free = throttled and not any_auth
+                if mailbox_busy and not max_retry_after and not any_auth:
+                    # Exchange's per-mailbox concurrency: every app meets the same mailbox, so no move.
+                    await hold(0.0, free)
+                    continue
                 # Mark the current app throttled (per-app accounting)
                 # then attempt migration. The "any other healthy app"
                 # case is the common one with 20 apps registered.
@@ -231,8 +264,11 @@ class BatchClient:
                     current_app_id, int(max(max_retry_after, 1.0)),
                     status_code=mark_as[0], resource=mark_as[1],
                 )
-                new_token, new_app = await self._gc._try_migrate_app(current_app_id)
+                refused.add(current_app_id)
+                new_token, new_app = await self._gc._try_migrate_app(refused)
                 if new_token and new_app:
+                    if free:
+                        attempts -= 1   # at most once per app of the pool
                     current_token = new_token
                     current_app_id = new_app
                     # No sleep — retry immediately on the new app's
@@ -240,7 +276,7 @@ class BatchClient:
                     continue
                 # Fallback: all other apps throttled too OR single-app
                 # deployment. Honor Retry-After.
-                await asyncio.sleep(max(max_retry_after, 1.0))
+                await hold(max_retry_after, free)
             else:
                 if any_throttle is False and current_app_id != self._gc.client_id:
                     # Migrated mid-chunk and the new app served clean —

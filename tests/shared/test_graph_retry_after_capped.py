@@ -39,6 +39,7 @@ import asyncio
 import os
 import pathlib
 import re
+import time
 
 import httpx
 import pytest
@@ -133,11 +134,13 @@ def test_post_json_sleep_is_capped_and_logged(monkeypatch, capsys):
     )
 
     slept: list[float] = []
+    real = time.monotonic
 
     async def _fake_sleep(secs):
         slept.append(float(secs))
 
     monkeypatch.setattr(gc.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(time, "monotonic", lambda: real() + sum(slept))   # the wait budget is real time
 
     loop = asyncio.new_event_loop()
     try:
@@ -158,8 +161,8 @@ def test_post_json_sleep_is_capped_and_logged(monkeypatch, capsys):
         f"uncapped Retry-After honored verbatim: slept {max(slept)}s "
         f"(this is the 2026-08-12 archive wedge)"
     )
-    # The whole retry budget must not exceed a bounded wall-clock.
-    assert sum(slept) <= 5 * 120.0
+    # A throttle is waited out, but only up to the cumulative wait cap.
+    assert 14400 - 240 <= sum(slept) <= 14400
 
     out = capsys.readouterr().out
     assert "Retry-After" in out or "throttl" in out.lower(), (
@@ -230,7 +233,7 @@ def test_hardened_get_throttle_sleep_is_clamped():
     unbroken multi-hour sleep inside _get_hardened's 429 branch, longer
     than the archive stall guard's 5,400s window (false stall abort). The
     sleep and mark_throttled's ban floor must use the clamped value; the
-    raw value still charges the cumulative budget inside policy.decide."""
+    budget is charged with the time really waited (BackoffWalker.settle)."""
     idx = _SRC.find("async def _get_hardened(")
     assert idx != -1
     blk = _SRC[idx: _SRC.find("\n    async def ", idx + 10)]

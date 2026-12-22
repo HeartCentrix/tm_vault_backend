@@ -713,7 +713,7 @@ class GraphClient:
         raise RuntimeError(f"Could not acquire token after 3 attempts: {last_exc}")
 
     async def _try_migrate_app(
-        self, throttled_app_id: str,
+        self, throttled_app_id: Union[str, Set[str]],
     ) -> Tuple[Optional[str], Optional[str]]:
         """Pick a healthy alternate app and fetch a fresh token for it.
 
@@ -730,6 +730,8 @@ class GraphClient:
         Args:
             throttled_app_id: the client_id whose request just hit 429/503.
                 Used to ensure we don't migrate back to the same app.
+                A set: every app that refused this request since its last success. Once that is the whole
+                pool (Exchange limits a mailbox for all apps together), no app is left and the caller waits.
 
         Returns:
             (token, new_app_id) — caller uses this token in retry's
@@ -754,8 +756,9 @@ class GraphClient:
         # throttle state; it returns the chosen AppRegistry even when all
         # apps are throttled (least-loaded fallback) so we double-check
         # is_throttled + client_id distinct here.
-        pick = multi_app_manager.get_next_app()
-        if not pick or pick.tenant_id != self.tenant_id or pick.client_id == throttled_app_id or pick.is_throttled:
+        refused = {throttled_app_id} if isinstance(throttled_app_id, str) else throttled_app_id
+        pick = multi_app_manager.get_next_app(refused=refused)
+        if not pick or pick.tenant_id != self.tenant_id or pick.client_id in refused or pick.is_throttled:
             return None, None
         try:
             async with self._http_session() as client:
@@ -780,6 +783,28 @@ class GraphClient:
             )
             return None, None
     
+    async def _outwait_throttle(self, policy, refused: Set[str], app_id: str, resp, url: str):
+        """A single request got 429/503 on ``app_id``: move to an app that has not refused it yet, else wait the
+        policy's backoff or Retry-After (at most 120 s a time) and go back to this client's own app.
+        Returns (token, app_id) to resend with, or None once the cumulative wait cap was really waited: a
+        throttle spends waited time, never tries."""
+        from shared.multi_app_manager import multi_app_manager
+        hint = parse_retry_after(resp.headers.get("Retry-After"))
+        action = policy.decide(status_code=resp.status_code,
+                               retry_after=None if hint is None else f"{min(hint, 120.0):.0f}")
+        if action.exhausted:
+            return None
+        wait = min(action.sleep_seconds, 120.0)
+        multi_app_manager.mark_throttled(app_id, int(wait), status_code=resp.status_code, resource=url)
+        refused.add(app_id)
+        token, new_app = await self._try_migrate_app(refused)
+        if token and new_app:
+            return token, new_app
+        print(f"[GraphClient] {resp.status_code} on {url[:100]} — throttled, sleeping {wait:.0f}s ({action.reason})")
+        resource_progress.throttled(wait)
+        await asyncio.sleep(wait)
+        return await self._get_token(), self.client_id
+
     @property
     def _policy(self) -> RateLimitPolicy:
         """Lazy per-client RateLimitPolicy; rebuilt if settings change."""
@@ -839,10 +864,9 @@ class GraphClient:
         to ``_get`` (added for Graph Mailbox Import/Export exportItems, which
         is POST-only).
 
-        Mirrors ``_get_legacy``'s hardening: bearer token, 429 Retry-After
-        with multi-app migration (immediate retry on a healthy app rather
-        than burning Retry-After on a throttled one), and transient-timeout
-        retry with backoff. ``raise_for_status`` is called so non-2xx —
+        A 429/503 is waited out like ``_get_hardened``'s (_outwait_throttle: another app first, then real
+        waits up to the cumulative cap); 502/504 and transport errors get max_retries
+        with backoff. ``raise_for_status`` is called so non-2xx —
         including the autoexpanded-archive ``ErrorArchiveFolderMovedPermanently``
         redirect — surfaces as an ``httpx.HTTPStatusError`` for the caller to
         inspect/reissue.
@@ -857,6 +881,8 @@ class GraphClient:
         current_app_id = self.client_id
         max_retries = 5
         retry_count = 0
+        policy = self._policy.for_operation()
+        refused: Set[str] = set()   # apps that answered this request 429/503
 
         from shared.graph_rate_limiter import graph_rate_limiter
         while True:
@@ -871,7 +897,14 @@ class GraphClient:
                         url, headers=headers, json=body, timeout=timeout,
                     )
 
-                    if resp.status_code in (429, 502, 503, 504):  # MS retryable trio + 502 (gateway transients; 2026-07-29 archive pilot)
+                    if resp.status_code in (429, 503):
+                        resend = await self._outwait_throttle(policy, refused, current_app_id, resp, url)
+                        if resend is not None:
+                            token, current_app_id = resend
+                            continue
+                        resp.raise_for_status()
+
+                    if resp.status_code in (502, 504):  # gateway transients (2026-07-29 archive pilot)
                         # CLAMPED, never the raw header. This sleep runs
                         # INSIDE archive_backup's export semaphore
                         # (ARCHIVE_EXPORT_CONCURRENCY, prod=4), so honoring a
@@ -1134,6 +1167,8 @@ class GraphClient:
         # consult is free until a refresh is actually due.
         token: Optional[str] = None
         migrated = False      # riding a 429-swapped alternate-app token
+        current_app = self.client_id
+        refused: Set[str] = set()   # apps that answered this page 429/5xx
         auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
         all_items: List[Dict[str, Any]] = []
         observed_count = 0
@@ -1183,7 +1218,10 @@ class GraphClient:
                     continue
 
                 if resp.status_code in (429, 502, 503, 504):
-                    action = policy.decide(
+                    # decide() has no rule for a gateway error: no wait and no cap, so a persistent 502 was
+                    # re-sent about twice a second for ever. Transient ladder and cap, as in the page walker.
+                    gateway = resp.status_code in (502, 504)
+                    action = policy.decide_transient_error() if gateway else policy.decide(
                         status_code=resp.status_code,
                         retry_after=resp.headers.get("Retry-After"),
                     )
@@ -1200,9 +1238,9 @@ class GraphClient:
                     # hostile Retry-After produced one unbroken multi-hour
                     # sleep here — longer than the archive stall guard's
                     # 5,400s window, converting an honest throttle into a
-                    # false stall abort. The uncapped value still charges
-                    # the cumulative budget inside policy.decide, so a
-                    # hostile endless-throttle exhausts honestly; the clamp
+                    # false stall abort. The budget is charged with the
+                    # time really waited (policy.decide), so an endless
+                    # throttle still exhausts; the clamp
                     # also bounds mark_throttled's ban FLOOR (an uncapped
                     # floor banned all 6 apps for hours and defeated
                     # migration).
@@ -1217,9 +1255,13 @@ class GraphClient:
                     # `_get` is a single-URL call (not paginated); the
                     # next iteration of this while-loop just retries
                     # next_url with the swapped token.
-                    new_token, _new_app = await self._try_migrate_app(self.client_id)
-                    if new_token:
+                    new_token = new_app = None
+                    if not gateway:   # its wait is charged up front: never skip it
+                        refused.add(current_app)
+                        new_token, new_app = await self._try_migrate_app(refused)
+                    if new_token and new_app:
                         token = new_token
+                        current_app = new_app
                         migrated = True
                         print(
                             f"[GraphClient/hardened] {resp.status_code} on "
@@ -1244,6 +1286,7 @@ class GraphClient:
                     # one fresh mint and retry this same page.
                     auth_retries += 1
                     migrated = False
+                    current_app = self.client_id
                     self._access_token = None
                     await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                     continue
@@ -1251,6 +1294,7 @@ class GraphClient:
                 _raise_page_status(resp, seen_pages)
                 policy.reset_on_success()
                 _activity()  # one successful page fetched
+                refused.clear()
                 auth_retries = 0  # re-arm the 401 retries for the next page
                 # Adaptive circuit-breaker feedback for the hardened path.
                 try:
@@ -1503,6 +1547,7 @@ class GraphClient:
         policy = self._policy.for_operation()
         original_app = self.client_id
         current_app = original_app
+        refused: Set[str] = set()   # apps that answered this page 429/503
         pages_on_failover = 0
         needs_consistency = bool(params and params.get("$count") == "true")
         next_url: Optional[str] = url
@@ -1607,7 +1652,8 @@ class GraphClient:
                     # so the retry still hit the throttled app's
                     # tenant-wide cap; this version actually swaps the
                     # token used for the next request.
-                    new_token, new_app = await self._try_migrate_app(current_app)
+                    refused.add(current_app)
+                    new_token, new_app = await self._try_migrate_app(refused)
                     if new_token and new_app:
                         token = new_token
                         current_app = new_app
@@ -1620,6 +1666,7 @@ class GraphClient:
                         # Skip the Retry-After sleep and the post-
                         # throttle brake; the new app needs no cooldown.
                         continue
+                    resource_progress.throttled(action.sleep_seconds)
                     await asyncio.sleep(action.sleep_seconds)
                     if s.GRAPH_POST_THROTTLE_BRAKE_MS > 0:
                         await asyncio.sleep(
@@ -1640,6 +1687,7 @@ class GraphClient:
 
                 _raise_page_status(resp, seen_pages)
                 policy.reset_on_success()
+                refused.clear()
                 auth_retries = 0  # re-arm the 401 retries for the next page
                 # Adaptive circuit-breaker feedback (hardened stream path).
                 try:
@@ -5329,8 +5377,8 @@ class GraphClient:
 
         Returns: (async_iter_bytes, content_type, content_length).
 
-        Retry contract: 429/503 honor Retry-After (capped at 120s),
-        refresh token between attempts, mark the app throttled. Stream
+        Retry contract: 429/503 are waited out within the cumulative wait
+        cap and spend no attempt (_outwait_throttle). Stream
         + client contexts are torn down between attempts and rebuilt
         fresh on retry (httpx stream cannot be replayed). Permanent
         4xx (400/401/403/404/410/423) raise immediately. Without this
@@ -5351,16 +5399,15 @@ class GraphClient:
         # inline image. With HTTP/2 on (GRAPHCLIENT_HTTP2=true) multiple
         # HC streams now multiplex on the same connection.
         #
-        # Item A-followup (2026-05-17): on 429/503, try to migrate to a
-        # healthy app's token BEFORE sleeping Retry-After. Without this,
-        # all 5 retries hit the same throttled app and one transient
-        # 429-storm on app X drops one inline image. With 20 apps and
-        # the BatchClient pattern (see _send_chunk_with_retry), one
-        # app's 429 should swap to another app's bucket immediately.
-        # Caught in prod: "hc interleave failed msg=17751087 chat=19:6d29d:
-        # HTTPStatusError: throttled after 5 attempts".
+        # A 429/503 moves to another app, then waits; it never spends one of
+        # the 5 attempts. Caught in prod: "hc interleave failed msg=17751087
+        # chat=19:6d29d: HTTPStatusError: throttled after 5 attempts".
         current_app_id: str = self.client_id
-        for attempt in range(max_attempts):
+        policy = self._policy.for_operation()
+        refused: Set[str] = set()   # apps that answered this request 429/503
+        attempt = -1
+        while attempt < max_attempts - 1:
+            attempt += 1
             client = await self._get_shared_http()
             client_cm = None  # shared client must NOT be closed per-request
             stream_cm = None
@@ -5370,34 +5417,20 @@ class GraphClient:
                     "GET", url, headers={"Authorization": f"Bearer {token}"},
                 )
                 resp = await stream_cm.__aenter__()
-                # 429/503: tear down stream + client, honor Retry-After, retry.
+                # 429/503: tear down stream + client, wait it out, retry.
                 if resp.status_code in (429, 503):
-                    retry_after = _parse_retry_after(resp, default=30.0, cap=120.0)
-                    try:
-                        from shared.multi_app_manager import multi_app_manager
-                        multi_app_manager.mark_throttled(
-                            current_app_id, int(retry_after), status_code=resp.status_code, resource=url,
-                        )
-                    except Exception:
-                        pass
                     await stream_cm.__aexit__(None, None, None)
                     if client_cm is not None:
                         await client_cm.__aexit__(None, None, None)
-                    if attempt < max_attempts - 1:
-                        # Try app migration FIRST — no sleep needed if we
-                        # find a healthy alt. Matches BatchClient retry.
-                        new_token, new_app = await self._try_migrate_app(current_app_id)
-                        if new_token and new_app:
-                            token = new_token
-                            current_app_id = new_app
-                            continue
-                        # No healthy app available → fall back to sleep.
-                        await asyncio.sleep(retry_after)
-                        token = await self._get_token()
+                    resend = await self._outwait_throttle(policy, refused, current_app_id, resp, url)
+                    if resend is not None:
+                        token, current_app_id = resend
+                        attempt -= 1
                         continue
                     # Surface the throttle to the caller after exhausting.
+                    attempt = max_attempts - 1   # the handler below must not retry it
                     raise httpx.HTTPStatusError(
-                        f"throttled after {max_attempts} attempts",
+                        "throttled past the cumulative wait cap",
                         request=resp.request, response=resp,
                     )
                 resp.raise_for_status()
