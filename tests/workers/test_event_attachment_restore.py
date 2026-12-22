@@ -120,6 +120,42 @@ def test_every_attachment_that_did_not_reach_the_event_is_a_named_failed_item():
     assert "itemAttachment" in failed["mail.eml"]
 
 
+def test_a_link_attachment_comes_back_as_a_link_once_or_is_named_with_the_reason():
+    main = _worker_module()
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id = "test"
+    kind = "#microsoft.graph.referenceAttachment"
+    there, new, old, refused = [_att(n, blob=False, kind=kind) for n in ("there.docx", "new.docx", "old.docx", "refused.docx")]
+    for row in (there, new, refused):
+        row.extra_data.update(source_url=f"https://x/{row.name}", link={"providerType": "oneDriveBusiness"})
+    event = SimpleNamespace(id=uuid.uuid4(), snapshot_id=uuid.uuid4(), external_id="ev1", name="E",
+                            extra_data={"raw": {"id": "ev1"}})
+    posted = []
+
+    class Session:
+        async def execute(self, stmt):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [there, new, old, refused]))
+
+    class Graph:
+        async def list_event_attachments(self, user_id, event_id):
+            return [{"id": "x", "@odata.type": kind, "name": "there.docx"}]
+
+        async def post_link_attachment(self, user_id, event_id, name, url, link=None, *, parent="messages"):
+            if name == "refused.docx":
+                raise RuntimeError("400 not allowed")
+            posted.append((user_id, event_id, name, url, link, parent))
+    restore_passes.bind_job("job-1", None)
+    try:
+        failures = asyncio.run(worker._replay_event_attachments(Session(), Graph(), "u", event, "new-ev", check_existing=True))
+        failed = {f["name"]: f for f in restore_passes.failed_items()}
+    finally:
+        restore_passes.bind_job(None, None)
+    assert posted == [("u", "new-ev", "new.docx", "https://x/new.docx", {"providerType": "oneDriveBusiness"}, "events")]
+    assert failures == 2 and set(failed) == {"old.docx", "refused.docx"}
+    assert "no address" in failed["old.docx"]["reason"]
+    assert "400" in failed["refused.docx"]["reason"] and failed["refused.docx"]["link"] == "https://x/refused.docx"
+
+
 def test_an_event_attachment_of_3_mb_or_more_goes_through_an_upload_session():
     """One POST takes an attachment under 3 MB; a larger one needs
     https://learn.microsoft.com/en-us/graph/api/attachment-createuploadsession (events supported,

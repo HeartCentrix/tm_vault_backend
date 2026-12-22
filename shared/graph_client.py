@@ -4973,13 +4973,13 @@ class GraphClient:
     # afi.ai captures fileAttachments inline as separate blobs; we mirror that.
 
     async def post_link_attachment(self, user_id: str, message_id: str, name: str, source_url: str,
-                                   link: Optional[Dict[str, Any]] = None) -> None:
+                                   link: Optional[Dict[str, Any]] = None, *, parent: str = "messages") -> None:
         """Attach a link to a file. v1.0 refuses every referenceAttachment (400 ErrorInvalidProperty, draft or
         not); beta takes it app-only and needs providerType and isFolder."""
         link = link or {}
         provider = link.get("providerType")
         await self._post(
-            f"{self.GRAPH_URL.replace('/v1.0', '/beta')}/users/{user_id}/messages/{message_id}/attachments", {
+            f"{self.GRAPH_URL.replace('/v1.0', '/beta')}/users/{user_id}/{parent}/{message_id}/attachments", {
                 "@odata.type": "#microsoft.graph.referenceAttachment",
                 "name": name,
                 "sourceUrl": source_url,

@@ -27,7 +27,7 @@ from shared.graph_batch import BatchReadError, BatchRequest
 from shared.provider_runtime import ProviderTurnDeferred
 
 ASKED_KEY = "attachment_links_asked"
-PARENTS = {"EMAIL_ATTACHMENT": "messages"}
+PARENTS = {"EMAIL_ATTACHMENT": "messages", "EVENT_ATTACHMENT": "events"}
 LINK_PROPS = ("providerType", "permission", "isFolder")
 SELECT = ",".join(["id", *(f"microsoft.graph.referenceAttachment/{p}" for p in ("sourceUrl", *LINK_PROPS))])
 POST_TIMEOUT_S = 60.0   # one $batch POST's own timeout: a throttled one may wait no longer than that or the run
