@@ -2,11 +2,13 @@
 from __future__ import annotations
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import re
 import shutil
 import tempfile
+
+import httpx
 
 from shared.provider_read import ProviderReadError
 
@@ -57,12 +59,17 @@ async def ordered_ranges(client, url, total, *, segment_size, concurrency, chunk
                         raise RangeProofUnavailable()
                 if response.status_code != 206:
                     code = None
+                    if response.status_code >= 400:
+                        with suppress(httpx.HTTPError):   # small; it explains the refusal (provider_error)
+                            await response.aread()
                     if response.status_code == 403:   # malwareDetected is a skip, accessDenied a failure
                         try:
                             code = (json.loads(await response.aread()).get('error') or {}).get('code')
                         except Exception:
                             pass
-                    raise ProviderReadError('range_request_failed', status=response.status_code, code=code)
+                    error = ProviderReadError('range_request_failed', status=response.status_code, code=code)
+                    error.answer = response
+                    raise error
                 validate_range(response, lo, total, end=hi, etag=version)
                 version = version or strong_etag(response)
                 received, space_check = 0, 0

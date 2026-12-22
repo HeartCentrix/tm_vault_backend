@@ -22,6 +22,7 @@ import time
 
 from sqlalchemy import text
 
+from shared import provider_error
 from shared.copy_executor import nul_safe_metadata
 from shared.graph_batch import BatchReadError, BatchRequest
 from shared.provider_runtime import ProviderTurnDeferred
@@ -90,11 +91,15 @@ async def store_links(factory, client, mailbox, snapshot_id):
             print(f"[LINKS] snapshot {snapshot_id}: asking stopped, {type(exc).__name__}")
             answers, ended = exc.responses if isinstance(exc, BatchReadError) else {}, True
         changes = []
-        for i, (_, atts) in enumerate(part):
+        for i, ((kind, mid), atts) in enumerate(part):
             for row in atts:
                 meta = json.loads(row.old)
                 got = _answer(meta, row.external_id.partition("::")[2], answers.get(str(i)), settings.GRAPH_MAX_RETRIES)
                 if got:
+                    if (got[1] or "").startswith(("refused", "failed")) and got[1] != "refused 403":
+                        got[0].update(provider_error.ref(provider_error.note(
+                            answers[str(i)], "attachment_link", snapshot=snapshot_id, item=row.external_id,
+                            request=("GET", f"/beta/users/{mailbox}/{kind}/{mid}/attachments"))))
                     changes.append({"id": row.id, "sid": row.snapshot_id, "old": row.old,
                                     "new": json.dumps({**meta, **got[0]})})
                     counts.update([got[1]] if got[1] else [])

@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from shared import provider_error
 from shared.graph_batch import BatchClient, BatchRequest
 from shared.provider_read import ProviderReadError
 from shared.restore_passes import ThrottlePasses, item_done, item_failed, job_resumed, restore_key, with_restore_key, retry_throttled
@@ -411,6 +412,7 @@ class ContactRestoreEngine:
             self._record_failure(
                 t,
                 f"status={resp.status} body={_resp_snippet(resp.body)}",
+                provider_error.note(resp, "restore_contact", item=t.item_id, request=("POST", reqs[int(sub_id)].url)),
             )
 
         # Photos go on after the create, under the same mailbox gates.
@@ -460,9 +462,9 @@ class ContactRestoreEngine:
             )
         )
 
-    def _record_failure(self, t: _ContactTask, reason: str) -> None:
+    def _record_failure(self, t: _ContactTask, reason: str, error: Optional[str] = None) -> None:
         item_done()
-        item_failed(t.item_id, t.external_id, t.display_name, reason)
+        item_failed(t.item_id, t.external_id, t.display_name, reason, error=error)
         self._stats.failed += 1
         self._stats.items.append(
             _Outcome(

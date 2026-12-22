@@ -31,6 +31,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from shared import provider_error
 from shared.audit import internal_audit_headers
 from shared.csv_safe import SafeDictWriter  # Check 17: CSV formula-injection
 from shared.database import async_session_factory
@@ -1646,6 +1647,8 @@ class RestoreWorker:
                     # serves a partial export file as before.
                     if failed_items() and isinstance(result, dict):
                         result["failed_items"] = failed_items()   # the first FAILED_ITEMS_CAP, named
+                    if provider_error.noted(job_id) and isinstance(result, dict):
+                        result[provider_error.KEY] = provider_error.noted(job_id)
                     decision = decide_restore_terminal_status(restore_type, result)
                     # Surface the counts + partial flag on the persisted
                     # result (job.result) so the UI / audit row can tell a
@@ -4474,6 +4477,7 @@ class RestoreWorker:
                     await graph_client.post_small_attachment(user_id, new_id, att_payload)
             except Exception as e:
                 print(f"[{self.worker_id}] attachment replay failed {att.name}: {type(e).__name__}: {e}")
+                provider_error.note(e, "restore_mail_attachment", item=getattr(att, "id", None))
                 att_failed += 1
         return att_failed
 

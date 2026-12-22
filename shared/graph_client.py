@@ -1267,7 +1267,7 @@ class GraphClient:
                     )
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
-                            f"cumulative cap hit on {next_url}: {action.reason}"
+                            f"cumulative cap hit on {next_url}: {action.reason}", answer=resp
                         )
                     _activity()  # throttled-but-answered round-trip = liveness
                     # CLAMPED, never the policy's verbatim Retry-After. This
@@ -1664,7 +1664,7 @@ class GraphClient:
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
                             f"transient cap hit on {next_url}: "
-                            f"HTTP {resp.status_code}"
+                            f"HTTP {resp.status_code}", answer=resp
                         )
                     print(f"[GraphClient/hardened iter] HTTP "
                           f"{resp.status_code} on {next_url[:80]}; "
@@ -1679,7 +1679,7 @@ class GraphClient:
                     )
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
-                            f"cumulative cap hit on {next_url}: {action.reason}"
+                            f"cumulative cap hit on {next_url}: {action.reason}", answer=resp
                         )
                     multi_app_manager.mark_throttled(
                         current_app, int(action.sleep_seconds), status_code=resp.status_code, resource=next_url,

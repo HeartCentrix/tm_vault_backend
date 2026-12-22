@@ -1102,7 +1102,10 @@ async def test_partial_snapshot_summarises_which_chats_are_incomplete_and_why(st
     assert result["failure_reason"] == "1 of 2 chats incomplete: 1 message enumeration incomplete"
     async with store.factory() as session:
         record = (await session.get(models.Snapshot, scope.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
-    assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)"}]
+    from shared import provider_error
+    [noted] = provider_error.noted(scope.snapshot_id)
+    assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)",
+                                           "providerError": noted["id"]}]
     assert record["incomplete_chat_count"] == 1 and record["failure_reason"] == result["failure_reason"]
     assert record["chat_names"] == {"broken": "Broken"}  # the Activity drilldown names the chat
 
