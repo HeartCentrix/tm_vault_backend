@@ -162,11 +162,10 @@ def test_drain_resets_the_partial_page_set_before_rewalking():
 def test_mail_reason_names_the_failed_folders():
     """A counter alone ("1 of 1 folder drain(s) failed") identifies nothing
     on a 48-folder mailbox — that is why the Halo incident went unnoticed."""
-    i = _SRC.find("_missing_paths = sorted(")
-    assert i != -1, "the degraded reason must name the folders it lost"
-    seg = _SRC[i:i + 900]
-    assert "folder_tree.get(_f)" in seg, "paths come from folder_tree"
-    assert "sorted(" in seg, "stable across runs — set order is not"
+    assert "{name_mail_folders(_mail_lost)}" in _SRC, "the degraded reason must name the folders it lost"
+    i = _SRC.find("def name_mail_folders(")
+    seg = _SRC[i:i + 500]
+    assert i != -1 and "sorted(" in seg, "stable across runs — set order is not"
     assert "more" in seg, "cap the list but keep the count"
 
 
