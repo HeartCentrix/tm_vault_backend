@@ -1,6 +1,7 @@
 """A fake Graph with group threads, and the real group backup on a real database (fixture ``group``)."""
 import base64
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import unquote
 
 import httpx
@@ -94,7 +95,8 @@ class Moody(Graph):
 
 @pytest.fixture
 async def group(store, bw, monkeypatch):  # noqa: F811
-    objects, state = {}, SimpleNamespace(notes=[])
+    # SeaweedFS takes a name of 255 bytes, S3 and Wasabi a key of 1,024
+    objects, state = {}, SimpleNamespace(longest_name=255, refuse_upload="\0")
 
     async def read(container, path):
         return objects.get(path)
@@ -104,6 +106,8 @@ async def group(store, bw, monkeypatch):  # noqa: F811
 
     async def upload(container, path, body, shard, **k):
         assert container.startswith("backup-group-mailbox")
+        if len(path.rsplit("/", 1)[-1].encode()) > state.longest_name or state.refuse_upload in path:
+            return {"success": False, "error": "KeyTooLongError"}
         objects[path] = body
         return {"success": True}
     monkeypatch.setattr(bw, "async_session_factory", store.factory)
@@ -112,6 +116,7 @@ async def group(store, bw, monkeypatch):  # noqa: F811
     monkeypatch.setattr(bw, "upload_blob_with_retry", upload)
     worker = bw.BackupWorker.__new__(bw.BackupWorker)
     worker.worker_id = "test"
+    worker.flush_version_rows, worker._check_snapshot_anomaly = AsyncMock(return_value=0), AsyncMock()
     async with store.factory.begin() as s:
         for ddl in _NOTIFY_TRIGGER_STATEMENTS:   # production fills a row's backend with a trigger where the writer does not
             if "default_snapshot_backend_id" in ddl or "_default_backend ON" in ddl:
@@ -123,15 +128,23 @@ async def group(store, bw, monkeypatch):  # noqa: F811
 
     async def run(graph):
         scope = await store.new_scope()
+        async with store.factory.begin() as s:
+            (await s.get(models.Snapshot, scope.snapshot_id)).extra_data = {}   # the store's are chat snapshots
         async with store.factory() as s:
             snap, res = await s.get(models.Snapshot, scope.snapshot_id), await s.get(models.Resource, store.resource)
-        count, size = await worker.backup_group_mailbox_content(res, tenant, snap, graph)
+        try:
+            count, size = await worker.backup_group_mailbox_content(res, tenant, snap, graph)
+        except httpx.HTTPStatusError:   # both callers log it and carry on with the group's other parts
+            count = size = 0
+        async with store.factory() as s:   # as the product ends a run: with the snapshot it held from the start
+            await worker.complete_snapshot(s, snap, {"item_count": count, "bytes_added": size})
         async with store.factory.begin() as s:
-            rows = (await s.scalars(select(models.SnapshotItem).where(models.SnapshotItem.snapshot_id == snap.id))).all()
-            snap = await s.get(models.Snapshot, snap.id)
+            rows = (await s.scalars(select(models.SnapshotItem).where(models.SnapshotItem.snapshot_id == scope.snapshot_id))).all()
+            snap = await s.get(models.Snapshot, scope.snapshot_id)
             state.extra = dict(snap.extra_data or {})
-            state.partial = bool(state.extra.get(bw.SNAPSHOT_DEGRADED_REASON_KEY))
-            snap.status = models.SnapshotStatus.PARTIAL if state.partial else models.SnapshotStatus.COMPLETED
+            assert snap.status in (models.SnapshotStatus.PARTIAL, models.SnapshotStatus.COMPLETED)
+            state.partial = snap.status == models.SnapshotStatus.PARTIAL
+            state.refused = (state.extra.get("group_post_attachments") or {}).get("refused", [])
             (await s.get(models.Job, snap.job_id)).status = models.JobStatus.COMPLETED
         assert (count, size) == (len(rows), sum(r.content_size for r in rows if r.blob_path))
         state.files = {r.external_id: r for r in rows if r.item_type == "GROUP_MAILBOX_ATTACHMENT"}
