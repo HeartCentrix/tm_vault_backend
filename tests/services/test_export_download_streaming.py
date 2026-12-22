@@ -10,7 +10,7 @@ concurrent request; retries reproduced the kill loop.
 
 Contract pinned here:
   - The handler never calls shard.download_blob for the ZIP branch — it
-    probes with get_blob_properties and serves via download_blob_stream.
+    probes with head_blob and serves via download_blob_stream.
   - The streamed body is byte-identical to the blob, chunk boundaries
     preserved end-to-end.
   - Content-Length comes from the blob properties.
@@ -23,6 +23,7 @@ import os
 import pathlib
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 os.environ.setdefault("JWT_SECRET", "unit-test-only-not-a-real-secret")
@@ -71,10 +72,10 @@ class _FakeShard:
     async def download_blob(self, container, blob_path):
         raise AssertionError(
             "download_blob buffers the whole ZIP in memory — the download "
-            "endpoint must use get_blob_properties + download_blob_stream"
+            "endpoint must use head_blob + download_blob_stream"
         )
 
-    async def get_blob_properties(self, container, blob_path):
+    async def head_blob(self, container, blob_path):
         if self.present and container == "exports" and blob_path == BLOB_PATH:
             return {"name": blob_path, "size": sum(len(c) for c in CHUNKS)}
         return None
@@ -101,6 +102,7 @@ def _export_job():
         resource_id=None,
         type=JobType.EXPORT,
         status=JobStatus.COMPLETED,
+        completed_at=datetime.now(timezone.utc).replace(tzinfo=None),
         spec={"restore_type": "EXPORT_ZIP", "snapshot_ids": [], "item_ids": []},
         result={"blob_path": BLOB_PATH, "container": "exports"},
     )
@@ -130,9 +132,10 @@ def client(monkeypatch):
     _js.app.dependency_overrides.clear()
 
 
-def test_zip_download_streams_without_buffering(client):
+@pytest.mark.parametrize("prefix", ["jobs/export", "exports"])
+def test_zip_download_streams_without_buffering(client, prefix):
     tc, job, shard = client
-    r = tc.get(f"/api/v1/jobs/export/{job.id}/download")
+    r = tc.get(f"/api/v1/{prefix}/{job.id}/download")
     assert r.status_code == 200
     assert r.content == b"".join(CHUNKS)
     assert r.headers["content-length"] == str(sum(len(c) for c in CHUNKS))
@@ -186,3 +189,206 @@ def test_catalogue_export_missing_descriptor_does_not_fall_back_to_active_backen
     response = tc.get(f"/api/v1/jobs/export/{job.id}/download")
     assert response.status_code == 500
     assert shard.stream_calls == []
+
+
+@pytest.fixture
+def events(monkeypatch):
+    from shared import audit
+    recorded = []
+
+    async def capture(**fields):
+        recorded.append(fields)
+
+    monkeypatch.setattr(audit, "emit_audit_event", capture)
+    return recorded
+
+
+def test_probe_does_not_download_or_audit_success(client, events):
+    tc, job, shard = client
+    url = f"/api/v1/jobs/export/{job.id}/download"
+    response = tc.get(url + "?probe=true")
+    assert response.status_code == 200 and response.content == b""
+    assert "attachment" in response.headers["content-disposition"]
+    assert events == []
+    assert tc.get(url).content == b"".join(CHUNKS)
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOADED"]
+    assert events[-1]["details"]["byteSize"] == sum(map(len, CHUNKS))
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("failure,status", [("missing", 404), ("offline", 503)])
+def test_unreadable_object_fails_before_headers(client, events, monkeypatch, raw, failure, status):
+    tc, job, shard = client
+    if raw:
+        job.result.update(output_mode="raw_single", source_container="exports",
+                          source_blob_path=BLOB_PATH, size_bytes=50)
+
+    async def read(*args):
+        if failure == "offline":
+            raise OSError("private storage details")
+        yield b""
+
+    monkeypatch.setattr(shard, "download_blob_stream", read)
+    response = tc.get(f"/api/v1/jobs/export/{job.id}/download")
+    assert response.status_code == status
+    assert "private storage" not in response.text
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOAD_FAILED"]
+    assert events[-1]["outcome"] == "FAILURE"
+
+
+@pytest.mark.parametrize("mode", ["short", "extra", "error"])
+@pytest.mark.asyncio
+async def test_broken_stream_never_audits_success(client, events, monkeypatch, mode):
+    _, job, shard = client
+
+    async def read(*args):
+        yield CHUNKS[0]
+        if mode == "extra":
+            yield b"x" * 100
+        if mode == "error":
+            raise OSError("private storage details")
+
+    monkeypatch.setattr(shard, "download_blob_stream", read)
+    response = await _js.download_export_zip(str(job.id), _FakeSession(job), {"id": "actor"})
+    assert [e["outcome"] for e in events] == ["IN_PROGRESS"]
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    with pytest.raises(OSError):
+        await response.stream_response(send)
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOAD_FAILED"]
+    assert events[-1]["details"]["bytesSent"] == len(CHUNKS[0])
+    assert all(m.get("more_body", True) for m in messages)
+
+
+def test_empty_raw_file_requires_existing_object(client, events, monkeypatch):
+    tc, job, shard = client
+    job.result.update(output_mode="raw_single", source_container="exports",
+                      source_blob_path=BLOB_PATH, size_bytes=0)
+    monkeypatch.setattr(sys.modules[__name__], "CHUNKS", [])
+    url = f"/api/v1/jobs/export/{job.id}/download"
+    response = tc.get(url)
+    assert response.status_code == 200 and response.content == b""
+    shard.present = False
+    assert tc.get(url).status_code == 404
+    assert [e["action"] for e in events] == ["EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOADED", "EXPORT_DOWNLOAD_STARTED", "EXPORT_DOWNLOAD_FAILED"]
+
+
+@pytest.mark.asyncio
+async def test_send_disconnect_closes_source_and_records_cancel(client, events, monkeypatch):
+    _, job, shard = client
+    closed = []
+
+    async def read(*args):
+        try:
+            for chunk in CHUNKS:
+                yield chunk
+        finally:
+            closed.append(True)
+
+    async def send(message):
+        if message.get("body") == CHUNKS[1]:
+            raise BrokenPipeError()
+
+    monkeypatch.setattr(shard, "download_blob_stream", read)
+    response = await _js.download_export_zip(str(job.id), _FakeSession(job), {"id": "actor"})
+    with pytest.raises(BrokenPipeError):
+        await response.stream_response(send)
+    assert closed == [True]
+    assert [e["outcome"] for e in events] == ["IN_PROGRESS", "CANCELLED"]
+    assert events[-1]["details"]["bytesSent"] == len(CHUNKS[0])
+
+
+def test_no_file_excludes_worker_diagnostics_from_response_and_audit(client, events):
+    tc, job, _ = client
+    job.result = {"skipped_groups": [{"error": "private worker details"}]}
+    response = tc.get(f"/api/v1/jobs/export/{job.id}/download")
+    assert response.status_code == 422
+    assert "private worker details" not in response.text + str(events)
+    assert [e["outcome"] for e in events] == ["IN_PROGRESS", "FAILURE"]
+
+
+def test_routed_storage_outage_is_retryable_not_missing(client, events, monkeypatch):
+    from shared.storage.azure_blob import AzureBlobStore
+    from types import SimpleNamespace
+
+    tc, job, _ = client
+
+    async def outage(*args):
+        raise OSError("private storage error")
+
+    async def legacy(*args):
+        return None
+
+    store = AzureBlobStore.__new__(AzureBlobStore)
+    store._default = SimpleNamespace(head_blob=outage, get_blob_properties=legacy)
+    facade = azure_storage._StoreFacade(store)
+    monkeypatch.setattr(azure_storage.azure_storage_manager, "get_default_shard", lambda: facade)
+    response = tc.get(f"/api/v1/jobs/export/{job.id}/download?probe=true")
+    assert response.status_code == 503
+    assert "private storage error" not in response.text
+    assert [e["outcome"] for e in events] == ["FAILURE"]
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("probe", [False, True])
+def test_expired_download_denied_before_storage(client, events, monkeypatch, raw, probe):
+    tc, job, _ = client
+    job.completed_at -= timedelta(days=1)
+    job.updated_at = datetime.now(timezone.utc)
+    if raw:
+        job.type = JobType.RESTORE
+        job.status = JobStatus.PARTIAL
+        job.result.update(output_mode="raw_single", source_container="source", source_blob_path="original")
+    monkeypatch.setattr(azure_storage.azure_storage_manager, "get_default_shard",
+                        lambda: pytest.fail("expired export touched storage"))
+    response = tc.get(f"/api/v1/jobs/export/{job.id}/download", params={"probe": probe})
+    assert response.status_code == 410
+    assert response.headers["cache-control"] == "private, no-store"
+    assert events[-1]["details"]["reason"] == "EXPORT_EXPIRED"
+    assert events[-1]["outcome"] == "FAILURE"
+    assert _js._job_status_body(job)["exportExpired"] is True
+    assert _js._build_job_response(job, None).exportExpired is True
+    assert job.status in (JobStatus.PARTIAL, JobStatus.COMPLETED)
+
+
+def test_expiry_boundary_and_legacy_timestamps():
+    from shared.export_jobs import export_availability
+    job = _export_job()
+    end = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    job.completed_at = end.replace(tzinfo=None) - timedelta(days=1)
+    assert export_availability(job, now=end - timedelta(microseconds=1))["exportExpired"] is False
+    assert export_availability(job, now=end) == {
+        "exportExpired": True, "exportExpiresAt": "2026-01-02T00:00:00+00:00"}
+    job.completed_at = None
+    job.created_at = end - timedelta(days=2)
+    job.updated_at = end - timedelta(hours=3)
+    assert export_availability(job, now=end)["exportExpired"] is False
+    job.updated_at = None
+    assert export_availability(job, now=end)["exportExpired"] is True
+    job.created_at = None
+    assert export_availability(job, now=end)["exportExpired"] is True
+    job.status = JobStatus.RUNNING
+    assert export_availability(job, now=end) == {}
+    job.status = JobStatus.COMPLETED
+    job.type = JobType.RESTORE
+    job.spec = {"restoreType": "EXPORT_PST"}
+    assert export_availability(job, now=end)["exportExpired"] is True
+    job.type = JobType.BACKUP
+    assert export_availability(job, now=end) == {}
+
+
+def test_chat_status_hides_expired_link(monkeypatch):
+    from chat_export import _job_snapshot, KIND
+    from shared.config import settings
+    job = _export_job()
+    job.spec = {"kind": KIND}
+    job.result["signed_url"] = "private-link"
+    job.completed_at -= timedelta(hours=3)
+    assert _job_snapshot(job)["download"]["url"] == "private-link"
+    monkeypatch.setattr(settings, "chat_export_blob_ttl_hours", 2)
+    data = _job_snapshot(job)
+    assert "download" not in data and data["exportExpired"]
+    assert data["status"] == "COMPLETED" and "summary" in data

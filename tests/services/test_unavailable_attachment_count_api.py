@@ -49,3 +49,16 @@ def test_chat_export_status_and_sse_carry_the_count():
     assert out["download"]["unavailableAttachmentCount"] == 4
     sse = (ROOT / "workers/chat-export-worker/consumers/thread.py").read_text()
     assert '"unavailableAttachmentCount": summary.get("unavailable_attachment_count", 0)' in sse
+
+
+def test_expired_activity_preserves_completion():
+    from datetime import datetime
+    from shared.models import JobType, JobStatus
+    row = _helper("services/audit-service/main.py", "_job_activity_row", _running_job_cache={},
+                  _JOB_STATUS_LABELS={JobStatus.COMPLETED: "Done"}, _compute_details=lambda job, issue: "Completed")
+    job = _job({"blob_path": "file.zip"}, status=JobStatus.COMPLETED)
+    job.type = JobType.EXPORT
+    job.completed_at = datetime(2001, 1, 1)
+    data = row(job, "Mailbox")
+    assert data["status"] == "Done"
+    assert data["exportExpired"] and data["exportExpiresAt"].startswith("2001-01-02")

@@ -652,3 +652,20 @@ def test_a_genuinely_empty_batch_is_unaffected():
     """No snapshots at all still follows the retention-pruned arm."""
     r = _r(snap_total=0, any_job_completed=True)
     assert derive_batch_status(r) == ("Done", None)
+
+
+def test_a_run_whose_backups_are_good_stays_done():
+    """Decision D2, as on master: a failed attempt that was repeated, or backups retention deleted, add no warning."""
+    assert derive_batch_status(_r(any_job_completed=True, any_job_failed=True, failed_jobs=1, snap_total=3, snap_done=3)) == ("Done", None)
+    assert derive_batch_status(_r(any_job_completed=True, partial_jobs=2)) == ("Done", None)
+
+
+def test_terminal_warning_counts_survive_pruning_without_double_counting(monkeypatch):
+    from shared import batch_rollup
+    monkeypatch.setattr(batch_rollup, "WARN_FROM_JOBS", True)   # decision D2, the dev-ak side
+    repeated = _r(any_job_completed=True, any_job_failed=True, failed_jobs=1, snap_total=3, snap_done=3)
+    assert derive_batch_status(repeated) == ("Done", None)
+    mixed = _r(any_job_completed=True, any_job_failed=True, failed_jobs=1, partial_jobs=2)
+    assert derive_batch_status(mixed) == ("Done", {"partial": 2, "failed": 1})
+    retained = _r(any_job_completed=True, partial_jobs=1, snap_total=4, snap_done=1, snap_partial=3)
+    assert derive_batch_status(retained) == ("Done", {"partial": 3, "failed": 0})

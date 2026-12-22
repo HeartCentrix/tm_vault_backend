@@ -219,6 +219,7 @@ async def test_archive_items_staging_could_not_convert_count_as_failed_next_to_c
     class _Orch:
         def __init__(self, **kw):
             seen["items"] = kw["items"]
+            seen["manifest"] = kw["manifest"]
 
         async def run(self):
             return {"exported_count": len(seen["items"]), "failed_count": 0, "blob_path": "x.zip"}
@@ -234,3 +235,76 @@ async def test_archive_items_staging_could_not_convert_count_as_failed_next_to_c
         {"jobId": str(uuid.uuid4()), "snapshotIds": [str(archive.sid)]}, {"exportFormat": "MBOX"})
     assert [it.external_id for it in seen["items"]] == ["AAMk-1"]
     assert (res["exported_count"], res["failed_count"]) == (1, 1)
+    import json
+    failed, = json.loads(seen["manifest"].to_json())["items"]
+    assert failed["id"] == gone.external_id and failed["error_class"] == "ArchiveConversionFailed"
+
+
+async def test_mixed_mail_selection_fetches_missing_siblings_only(archive, monkeypatch):
+    import mail_export
+
+    selected = SimpleNamespace(item_type="ARCHIVE_ATTACHMENT", external_id="a1",
+                               extra_data={"parent_item_id": archive.item.external_id})
+    mail = SimpleNamespace(item_type="EMAIL", external_id="m2", extra_data={"raw": {"subject": "two"}},
+                           tenant_id=archive.item.tenant_id)
+    child = SimpleNamespace(item_type="EMAIL_ATTACHMENT", external_id="a2", extra_data={"parent_item_id": "m2"})
+
+    async def siblings(*args, **kwargs):
+        yield [selected, child]
+
+    seen = []
+
+    class Capture:
+        def __init__(self, **kwargs):
+            seen.extend(kwargs["items"])
+
+        async def run(self):
+            return {"exported_count": 2, "failed_count": 0, "blob_path": "output.zip"}
+
+    monkeypatch.setattr(archive.worker, "stream_snapshot_items_by_group", siblings)
+    monkeypatch.setattr(mail_export, "MailExportOrchestrator", Capture)
+    await archive.worker.export_as_zip(
+        _Session(archive.db), [archive.item, selected, mail],
+        {"jobId": str(uuid.uuid4()), "snapshotIds": [str(archive.sid)]}, {"exportFormat": "EML"})
+    assert [it._email_attachment_items for it in seen] == [[selected], [child]]
+
+
+@pytest.mark.parametrize("fmt", ["EML", "MBOX"])
+async def test_mixed_download_keeps_mail_format_contacts_and_calendar(archive, monkeypatch, fmt):
+    import io
+    import json
+    import zipfile
+
+    store = archive.store
+    output = bytearray()
+
+    async def upload(container, key, stream, *args, **kwargs):
+        async for chunk in stream:
+            output.extend(chunk)
+        return {"success": True}
+
+    async def no_attachments(*args, **kwargs):
+        return
+        yield
+
+    monkeypatch.setattr(store, "upload_blob_stream", upload, raising=False)
+    monkeypatch.setattr(azure_storage_manager, "get_shard_by_index", lambda i: store)
+    monkeypatch.setattr(archive.worker, "stream_snapshot_items_by_group", no_attachments)
+    extras = [
+        SnapshotItem(id=uuid.uuid4(), snapshot_id=archive.sid, tenant_id=archive.item.tenant_id,
+                     item_type=kind, external_id=key, name=key, folder_path=folder, extra_data={"raw": data})
+        for kind, key, folder, data in [
+            ("USER_CONTACT", "Ann", "Friends", {"displayName": "Ann"}),
+            ("CALENDAR_EVENT", "event1", "Calendar", {"subject": "Meeting"}),
+        ]
+    ]
+    result = await archive.worker.export_as_zip(
+        _Session(archive.db), [archive.item, *extras],
+        {"jobId": str(uuid.uuid4()), "snapshotIds": [str(archive.sid)]}, {"exportFormat": fmt})
+    assert (result["exported_count"], result["failed_count"]) == (3, 0)
+    with zipfile.ZipFile(io.BytesIO(output)) as z:
+        mail, = [name for name in z.namelist() if name.endswith("." + fmt.lower())]
+        assert b"Board pack" in z.read(mail)
+        assert b"FN:Ann" in z.read("contacts/Friends/Ann.vcf")
+        assert json.loads(z.read("calendar/event1.json"))["subject"] == "Meeting"
+        assert json.loads(z.read("_MANIFEST.json")) == result["manifest"]

@@ -22,9 +22,12 @@ putting the worker dir on sys.path (same trick the worker itself uses).
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 _WORKER_DIR = pathlib.Path(__file__).resolve().parents[2] / "workers" / "restore-worker"
 if str(_WORKER_DIR) not in sys.path:
@@ -34,11 +37,12 @@ import pst_export  # noqa: E402
 
 
 class _FakeWriteResult:
-    def __init__(self, item_count):
+    def __init__(self, item_count, path):
         self.item_count = item_count
         self.failed_count = 0
         self.skipped_count = 0
-        self.pst_paths = []  # no PSTs on disk → upload loop is a no-op
+        self.pst_paths = [path]
+        self.part_counts = {path: (item_count, 0)}
 
 
 class _RecordingWriter:
@@ -51,7 +55,32 @@ class _RecordingWriter:
         type(self).calls.append(
             (group.pst_filename, [it.external_id for it in group.items])
         )
-        return _FakeWriteResult(len(group.items))
+        path = workdir / group.pst_filename
+        path.write_text(json.dumps([i.external_id for i in group.items]))
+        return _FakeWriteResult(len(group.items), path)
+
+
+@pytest.fixture(autouse=True)
+def storage(monkeypatch):
+    import mail_export
+    from shared import azure_storage
+
+    state = SimpleNamespace(blobs={}, members=[], failures=[], manifest=None)
+
+    async def upload(*, blob_path, file_path, **kwargs):
+        if state.failures and state.failures.pop(0):
+            return {"success": False, "error": "simulated upload failure"}
+        state.blobs[blob_path] = pathlib.Path(file_path).read_bytes()
+        return {"success": True}
+
+    async def archive(*, members, manifest_bytes, **kwargs):
+        state.members = [state.blobs[member[2]] for member in members]
+        assert all(len(data) == member[4] for data, member in zip(state.members, members))
+        state.manifest = json.loads(manifest_bytes)
+
+    monkeypatch.setattr(azure_storage, "upload_blob_with_retry_from_file", upload)
+    monkeypatch.setattr(mail_export, "stream_zip_to_block_blob", archive)
+    return state
 
 
 def _mk_item(i: int):
@@ -202,3 +231,194 @@ def test_split_threshold_defaults_to_20_gb_and_is_configurable(monkeypatch, tmp_
     assert _mk_orchestrator([], [], tmp_path).split_gb == 20.0
     monkeypatch.setenv("PST_SPLIT_GB", "50")
     assert _mk_orchestrator([], [], tmp_path).split_gb == 50.0
+
+
+def _resume(items, tmp_path, cp):
+    async def load():
+        return json.loads(json.dumps(cp))
+
+    orch = _mk_orchestrator(items, [], tmp_path)
+    orch.checkpoint_loader = load
+    return asyncio.run(orch.run())
+
+
+@pytest.mark.parametrize("count", [6, 7])
+def test_crash_resume_uses_whole_groups_and_restores_counts(monkeypatch, tmp_path, storage, count):
+    monkeypatch.setenv("PST_GROUP_FLUSH_AT", "3")
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    monkeypatch.setattr(_RecordingWriter, "calls", [])
+    items = [_mk_item(i) for i in range(count)]
+    checkpoints = []
+    asyncio.run(_mk_orchestrator(items, checkpoints, tmp_path).run())
+    for cp in [checkpoints[0], checkpoints[-1]]:
+        _RecordingWriter.calls.clear()
+        result = _resume(items, tmp_path, cp)
+        assert [i for part in storage.members for i in json.loads(part)] == [i.external_id for i in items]
+        assert result["item_counts_by_type"] == storage.manifest["item_counts_by_type"] == {"EMAIL": count}
+        assert result["items_processed"] == count
+        if cp is checkpoints[-1]:
+            assert not _RecordingWriter.calls
+
+
+def test_early_upload_failure_keeps_group_retryable(monkeypatch, tmp_path, storage):
+    monkeypatch.setenv("PST_GROUP_FLUSH_AT", "2")
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    items = [_mk_item(i) for i in range(5)]
+    checkpoints = []
+    storage.failures = [True]
+    result = asyncio.run(_mk_orchestrator(items, checkpoints, tmp_path).run())
+    assert result["status"] == "done_with_errors"
+    assert result["item_counts_by_type"] == {"EMAIL": 3}
+    assert result["failed_counts_by_type"] == {"EMAIL": 2}
+    assert not checkpoints[-1]["completed_keys"]
+    result = _resume(items, tmp_path, checkpoints[-1])
+    assert result["status"] == "done"
+    assert [i for part in storage.members for i in json.loads(part)] == [i.external_id for i in items]
+
+
+def test_multipart_mailboxes_with_same_label_do_not_overwrite(monkeypatch, tmp_path, storage):
+    monkeypatch.setenv("PST_GROUP_FLUSH_AT", "2")
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    items = [_mk_item(i) for i in range(6)]
+    for i in items[3:]:
+        i.snapshot_id = "snap0001-also"
+    checkpoints = []
+    result = asyncio.run(_mk_orchestrator(items, checkpoints, tmp_path).run())
+    assert len(set(result["pst_files"])) == 4
+    for cp in checkpoints[-2:]:
+        result = _resume(items, tmp_path, cp)
+        assert sorted(i for part in storage.members for i in json.loads(part)) == [i.external_id for i in items]
+        assert result["item_counts_by_type"] == {"EMAIL": 6}
+
+
+def test_real_converter_split_retry_and_readback(monkeypatch, tmp_path, storage, pst_convert):
+    from tests.workers.test_pstwriter_scale import _msg, _read, _walk
+
+    monkeypatch.setenv("PSTWRITER_CLI", pst_convert)
+    monkeypatch.setenv("PST_GROUP_FLUSH_AT", "5")
+    items = [_mk_item(i) for i in range(12)]
+    for i, item in enumerate(items):
+        item.extra_data = {"raw": _msg(i, "Inbox")}
+    checkpoints = []
+    orch = _mk_orchestrator(items, checkpoints, tmp_path)
+    orch.split_gb = 10000 / 1024**3  # two messages per writer part
+    storage.failures = [False, True]
+    result = asyncio.run(orch.run())
+    assert result["status"] == "done_with_errors"
+    assert result["failed_counts_by_type"] == {"EMAIL": 2}
+    assert result["item_counts_by_type"] == {"EMAIL": 10}
+    assert result["pst_count"] == 6
+    result = _resume(items, tmp_path, checkpoints[-1])
+    assert result["status"] == "done"
+    assert result["pst_count"] == 3
+    subjects = []
+    for i, data in enumerate(storage.members):
+        path = tmp_path / f"download-{i}.pst"
+        path.write_bytes(data)
+        f = _read(path)
+        try:
+            subjects.extend(msg.subject for _, msg in _walk(f.root_folder))
+        finally:
+            f.close()
+    assert sorted(subjects) == sorted(item.extra_data["raw"]["subject"] for item in items)
+
+
+def test_legacy_checkpoint_rebuilds_ambiguous_parts(monkeypatch, tmp_path, storage):
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    items = [_mk_item(i) for i in range(3)]
+    old = {"completed_keys": [["snap0001", "EMAIL"]],
+           "pst_blobs": [{"filename": "partial.pst", "blob_path": "stale"}]}
+    result = _resume(items, tmp_path, old)
+    assert result["status"] == "done"
+    assert json.loads(storage.members[0]) == [i.external_id for i in items]
+
+
+def test_estimated_size_includes_attachments_before_flushing(monkeypatch, tmp_path):
+    monkeypatch.setenv("PST_GROUP_FLUSH_BYTES", "100")
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    monkeypatch.setattr(_RecordingWriter, "calls", [])
+    items = [_mk_item(i) for i in range(4)]
+    orch = _mk_orchestrator(items, [], tmp_path)
+    # An oversized item must travel by itself, with its attachment intact.
+    for item, size in zip(items, [40, 70, 130, 10]):
+        item.content_size = 10
+        orch.attachment_index[item.external_id] = [SimpleNamespace(content_size=size)]
+    result = asyncio.run(orch.run())
+    assert result["item_counts_by_type"] == {"EMAIL": 4}
+    assert [len(ids) for _, ids in _RecordingWriter.calls] == [1, 1, 1, 1]
+
+
+def test_series_folds_across_batches_and_flush_boundaries(monkeypatch, tmp_path, storage, pst_convert):
+    from tests.workers.test_pst_recurrence import (
+        LID_APPT_RECUR, WEEKLY, _mins, _one_appointment, _prop, decode_recur,
+    )
+
+    monkeypatch.setenv("PSTWRITER_CLI", pst_convert)
+    monkeypatch.setenv("PST_GROUP_FLUSH_AT", "1")
+    master = dict(WEEKLY)
+    exception, = master.pop("_exceptions")
+    children = [
+        {"id": f"o{i}", "type": "occurrence", "seriesMasterId": master["id"],
+         "originalStart": value} for i, value in enumerate(master.pop("_occurrences"))
+    ]
+    events = [exception, master, *children]
+    items = [
+        SimpleNamespace(item_type="CALENDAR_EVENT", snapshot_id="snap0001",
+                        external_id=raw["id"], extra_data={"raw": raw}, folder_path="Calendar")
+        for raw in events
+    ]
+    checkpoints = []
+    result = asyncio.run(_mk_orchestrator(items, checkpoints, tmp_path, batch_size=1).run())
+    assert result["status"] == "done"
+    assert result["items_processed"] == len(items)
+    assert result["skipped_counts_by_type"] == {"CALENDAR_EVENT": len(items) - 1}
+    assert len(storage.members) == 1
+    pst = tmp_path / "calendar.pst"
+    pst.write_bytes(storage.members[0])
+    f, appointments = _one_appointment(pst)
+    try:
+        appointment, = appointments
+        recurrence = decode_recur(_prop(appointment, LID_APPT_RECUR))
+        assert recurrence["modified"] == [_mins(2024, 3, 12)]
+        assert recurrence["deleted"] == [_mins(2024, 3, 11), _mins(2024, 3, 18)]
+    finally:
+        f.close()
+    resumed = _resume(items, tmp_path, checkpoints[-1])
+    assert resumed["skipped_counts_by_type"] == result["skipped_counts_by_type"]
+
+
+def test_cancel_staging_does_not_seal_partial_groups(monkeypatch, tmp_path, storage):
+    monkeypatch.setattr(pst_export, "CANCEL_CHECK_INTERVAL", 2)
+    monkeypatch.setenv("PST_GROUP_FLUSH_AT", "1")
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    items = [_mk_item(0)] + [
+        SimpleNamespace(item_type="CALENDAR_EVENT", snapshot_id="snap0001",
+                        extra_data={"raw": {"seriesMasterId": "m1"}}) for _ in range(3)
+    ]
+    checkpoints = []
+    orch = _mk_orchestrator(items, checkpoints, tmp_path, batch_size=1)
+
+    async def cancel():
+        return True
+
+    orch.cancel_check = cancel
+    result = asyncio.run(orch.run())
+    assert result["status"] == "cancelled"
+    assert checkpoints and all(not cp["completed_keys"] for cp in checkpoints)
+    assert not list(tmp_path.iterdir())
+
+
+def test_identical_message_ids_keep_their_mailboxes_attachments(monkeypatch, tmp_path, storage):
+    monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)
+    items = [_mk_item(1), _mk_item(1)]
+    orch = _mk_orchestrator(items, [], tmp_path, batch_size=1)
+    for item, owner in zip(items, ("first", "second")):
+        item.snapshot_id = owner
+        item._export_resource_id = owner
+        attachment = SimpleNamespace(item_type="EMAIL_ATTACHMENT", _export_resource_id=owner,
+                                     name=owner, content_size=12)
+        key = pst_export.export_mail_key(attachment, item.external_id)
+        orch.attachment_index.setdefault(key, []).append(attachment)
+    result = asyncio.run(orch.run())
+    assert result["item_counts_by_type"] == {"EMAIL": 2}
+    assert [[a.name for a in i._email_attachment_items] for i in items] == [["first"], ["second"]]

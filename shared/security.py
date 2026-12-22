@@ -357,10 +357,13 @@ def _get_user_from_token(token: str) -> dict:
 
 if Depends is not None and security is not None:
     def get_current_user_from_token(
+        request: Request,
         credentials: HTTPAuthorizationCredentials = Depends(security),
     ) -> dict:
-        """Extract user from JWT token (used by API Gateway)."""
-        return _get_user_from_token(credentials.credentials)
+        """Record the bearer identity this endpoint actually used."""
+        user = _get_user_from_token(credentials.credentials)
+        request.scope["tmvault_audit_actor"] = user
+        return user
 else:  # pragma: no cover - non-API runtimes should not call this
     def get_current_user_from_token(credentials: Optional[Any] = None) -> dict:
         raise RuntimeError("FastAPI authentication helpers are unavailable in this runtime")

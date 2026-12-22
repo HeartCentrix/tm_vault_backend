@@ -8,10 +8,8 @@ Retention modes (SlaPolicy.retention_mode):
   FLAT        — keep snapshots newer than retention_days
                 (fallback: retention_hot_days + retention_cool_days + retention_archive_days)
   GFS         — keep N most recent daily + N weekly + N monthly + N yearly
-  ITEM_LEVEL  — operates per-item (not in this module); snapshots kept indefinitely
-                unless an outer FLAT cutoff is also set
+  ITEM_LEVEL  — expire inventory by source or snapshot date, preserving snapshot headers
   HYBRID      — FLAT for snapshots + item-level pruning inside kept snapshots
-                (item-level pass is TODO; for now behaves like FLAT on snapshots)
 
 Legal hold + immutability:
   - legal_hold_enabled + (legal_hold_until is NULL or in the future) → skip pruning
@@ -70,7 +68,7 @@ the safe direction, but still unowned.
 
 from __future__ import annotations
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 import logging
 import uuid
 
@@ -84,6 +82,47 @@ from shared.models import (
     SnapshotStatus, SnapshotType, Tenant,
 )
 from shared.config import settings
+from shared.item_retention import expire_items, valid_item_rule
+
+
+RETENTION_COMMIT_EVERY = 100
+
+
+class _ScheduledRun:
+    """Only advance the failure summary after a successful batch commit."""
+
+    def __init__(self, tenant):
+        self.id = str(uuid.uuid4())
+        self.tenant_id = tenant.id
+        self.org_id = getattr(tenant, "org_id", None)
+        self.started = datetime.utcnow().isoformat()
+        self.enabled = settings.RETENTION_DELETE_ENABLED
+        self.committed = {}
+
+    def event(self, stats=None):
+        failed = stats is None
+        counts = self.committed if failed else stats
+        warning = any(counts.get(key) for key in (
+            "invalid_item_rules", "unsupported_resources", "deferred_item_resources",
+            "deferred_catalogue_resources", "deferred_snapshots", "no_policies",
+        ))
+        return AuditEvent(
+            action="RETENTION_RUN", actor_type="SYSTEM", tenant_id=self.tenant_id, org_id=self.org_id,
+            resource_type="TENANT", resource_name=str(self.tenant_id),
+            outcome="FAILURE" if failed else "WARNING" if warning else "SUCCESS",
+            details={"run_id": self.id, "started_at": self.started, "dry_run": not self.enabled,
+                     "checked_resources": 0, "deleted_snapshots": 0, "expired_items": 0, **counts,
+                     "committed_batches_only": failed},
+        )
+
+
+def _rule(policy):
+    """Freeze selection inputs before the live policy can be edited or removed."""
+    return {key: value for key in (
+        "retention_days", "retention_hot_days", "retention_cool_days", "retention_archive_days",
+        "archived_retention_mode", "archived_retention_days", "gfs_daily_count", "gfs_weekly_count",
+        "gfs_monthly_count", "gfs_yearly_count", "item_retention_days", "item_retention_basis",
+    ) if (value := getattr(policy, key, None)) is not None}
 
 
 def build_retention_audit(snapshot, resource, policy, *, reason: str) -> AuditEvent:
@@ -105,6 +144,7 @@ def build_retention_audit(snapshot, resource, policy, *, reason: str) -> AuditEv
         resource_name=getattr(resource, "display_name", None) or getattr(resource, "external_id", None),
         details={
             "reason": reason,
+            "rule": _rule(policy),
             "retention_mode": _enum_val(getattr(policy, "retention_mode", None)),
             "policy_id": str(getattr(policy, "id", "")) or None,
             "policy_name": getattr(policy, "name", None),
@@ -157,7 +197,7 @@ def _latest_restorable_id(snapshots: List[Snapshot]):
         return None
     completed = [s for s in snapshots if _snap_status(s) == SnapshotStatus.COMPLETED.value]
     pool = completed or list(snapshots)
-    return max(pool, key=_snap_ts).id
+    return max(pool, key=_snapshot_order).id
 
 
 def _audit_events_for_deletion(snaps, to_delete, resource, policy) -> List[AuditEvent]:
@@ -167,7 +207,8 @@ def _audit_events_for_deletion(snaps, to_delete, resource, policy) -> List[Audit
     never disagree with what actually vanished."""
     mode = (getattr(policy, "retention_mode", None) or "FLAT").upper()
     reason = (f"archived-resource retention ({policy.archived_retention_mode})"
-              if _is_archived(resource) else f"outside {mode} retention window")
+              if _is_archived(resource) and policy.archived_retention_mode != "SAME"
+              else f"outside {mode} retention window")
     return [build_retention_audit(s, resource, policy, reason=reason)
             for s in snaps if s.id in to_delete]
 
@@ -199,6 +240,11 @@ def _is_archived(resource: Resource) -> bool:
 
 def _snap_ts(s: Snapshot) -> datetime:
     return s.started_at or s.created_at or datetime.min
+
+
+def _snapshot_order(s: Snapshot):
+    """Identical start times must select the same winner on every sweep."""
+    return _snap_ts(s), str(s.id)
 
 
 def _enum_val(v) -> Optional[str]:
@@ -374,9 +420,9 @@ def _latest_ids(snapshots: List[Snapshot]) -> Set[uuid.UUID]:
     candidates = _bucket_candidates(snapshots)
     restorable = [s for s in candidates if _is_restorable(s)] or candidates
     return {
-        max(snapshots, key=_snap_ts).id,
-        max(candidates, key=_snap_ts).id,
-        max(restorable, key=_snap_ts).id,
+        max(snapshots, key=_snapshot_order).id,
+        max(candidates, key=_snapshot_order).id,
+        max(restorable, key=_snapshot_order).id,
         _latest_restorable_id(snapshots),
     }
 
@@ -449,7 +495,7 @@ def _baseline_keep_ids(snapshots: List[Snapshot]) -> Set[uuid.UUID]:
     # breaks every tie toward the older row.
     real = sorted(
         (s for s in snapshots if _holds_recoverable_data(s)),
-        key=_snap_ts,
+        key=_snapshot_order,
     )
     if not real:
         return set()
@@ -520,7 +566,7 @@ def _full_anchor_ids(snapshots: List[Snapshot]) -> Set[uuid.UUID]:
         s for s in real
         if _enum_val(getattr(s, "type", None)) == SnapshotType.FULL.value
     ]
-    return {max(fulls, key=_snap_ts).id} if fulls else set()
+    return {max(fulls, key=_snapshot_order).id} if fulls else set()
 
 
 def _with_baseline(keep, snapshots: List[Snapshot]):
@@ -609,7 +655,10 @@ def _is_on_hold(policy: SlaPolicy) -> bool:
     if policy.legal_hold_enabled:
         if policy.legal_hold_until is None:
             return True
-        if policy.legal_hold_until > datetime.utcnow():
+        until = policy.legal_hold_until
+        if until.tzinfo is not None:
+            until = until.astimezone(timezone.utc).replace(tzinfo=None)
+        if until > datetime.utcnow():
             return True
     if (policy.immutability_mode or "").lower() == "locked":
         return True
@@ -646,7 +695,7 @@ def _gfs_keep_ids(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uuid.UUID
 
 
 def _gfs_keep_ids_inner(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uuid.UUID]:
-    """GFS: keep N most-recent daily + N weekly (Sunday) + N monthly (1st) + N yearly (Jan 1).
+    """GFS: retain the best point per calendar day, ISO week, month and year.
     A snapshot can count toward multiple buckets; it's kept if *any* bucket claims it.
 
     Only data-bearing snapshots compete for the buckets, so a 0-item FAILED
@@ -663,7 +712,7 @@ def _gfs_keep_ids_inner(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uui
 
     sorted_snaps = sorted(
         _bucket_candidates(snapshots),
-        key=lambda s: s.started_at or s.created_at or datetime.min,
+        key=_snapshot_order,
         reverse=True,
     )
 
@@ -693,6 +742,7 @@ def _gfs_keep_ids_inner(snapshots: List[Snapshot], policy: SlaPolicy) -> Set[uui
 async def _restate_lying_counters(
     session: AsyncSession,
     snapshots: List[Snapshot],
+    *, preview_repairs=None,
 ) -> int:
     """Replace zeroed item_count / bytes_total with the truth from
     snapshot_items, for the rows about to be judged by the keep set.
@@ -766,6 +816,10 @@ async def _restate_lying_counters(
         real = truth.get(str(s.id))
         if not real or real[0] <= 0:
             continue
+        if preview_repairs is not None:
+            # Apply the correction only to this sweep's in-memory selection.
+            session.expunge(s)
+            preview_repairs.add(s.id)
         s.item_count, s.bytes_total = real
         corrected += 1
         # Loud: every one of these was a snapshot retention was about to
@@ -779,41 +833,50 @@ async def _restate_lying_counters(
     return corrected
 
 
-async def _delete_snapshots(
-    session: AsyncSession,
-    snap_ids: Set[uuid.UUID],
-    *,
-    audit_events: Optional[Dict[uuid.UUID, AuditEvent]] = None,
-) -> int:
-    """Delete snapshot rows and their items.
+def _dependent_busy_sql(alias: str) -> str:
+    """A terminal row can still have live writers. Never rebase it while in use."""
+    return f"""({alias}.lease_expires_at > NOW()
+        OR {alias}.hc_drain_status = 'PENDING'
+        OR EXISTS (SELECT 1 FROM snapshot_partitions active_part
+                    WHERE active_part.snapshot_id = {alias}.id
+                      AND active_part.status IN ('QUEUED','CLAIMED','IN_PROGRESS'))
+        OR NOT ({copy_source_pinned_sql(alias + '.id')}))"""
 
-    Blob cleanup is handled by Azure lifecycle policies / SeaweedFS
-    GC (applied separately) — we just drop the DB rows here. NOTE that
-    on the SeaweedFS/Wasabi backend that is live today neither of those
-    actually reaps: see the LATENT note in this module's docstring.
 
-    In-flight guard, re-asserted here: the caller's guard is read-time
-    only, and the resource's snapshots were SELECTed potentially many
-    seconds earlier (the sweep commits every 100 resources). A worker
-    can claim or re-open one of those rows in between — that is the
-    2026-07-29 race. So the doomed set is re-qualified inside this
-    transaction, FOR UPDATE, against the same predicates
-    _is_protected_in_flight applies plus the live-shard check the
-    stale-sweeper uses (services/backup-scheduler/main.py). Rows that
-    went live are dropped from the batch and logged; retention will
-    revisit them on the next daily pass.
+async def _lock_prune_policy(session: AsyncSession, resource: Resource, policy: SlaPolicy) -> bool:
+    """Serialize pruning with hold edits and reassignment until transaction end.
 
-    Reuse-chain safety: if any snapshot in ``snap_ids`` is the chain
-    root for live descendants, we must FIRST rehydrate the rows into
-    the next surviving descendant; otherwise the descendant snapshots
-    would resolve to a dead pointer and lose their inventory. The
-    rehydration step is atomic with the delete via the surrounding
-    session transaction.
+    Read columns directly to bypass the identity map populated at sweep start.
+    Skip busy rows so an operator already editing a hold takes precedence.
+    """
+    current = (await session.execute(
+        select(SlaPolicy.legal_hold_enabled, SlaPolicy.legal_hold_until, SlaPolicy.immutability_mode)
+        .select_from(Resource)
+        .join(SlaPolicy, SlaPolicy.tenant_id == Resource.tenant_id)
+        .where(
+            Resource.id == resource.id,
+            Resource.tenant_id == resource.tenant_id,
+            SlaPolicy.id == policy.id,
+            SlaPolicy.updated_at == policy.updated_at,
+            (Resource.sla_policy_id == SlaPolicy.id)
+            | (Resource.sla_policy_id.is_(None) & SlaPolicy.is_default.is_(True)),
+        )
+        .with_for_update(read=True, skip_locked=True)
+    )).one_or_none()
+    return current is not None and not _is_on_hold(current)
 
-    Returns the count of Snapshot rows actually deleted.
+
+async def _snapshot_prune_plan(session, snap_ids, *, policy_context=None, preview_repairs=None):
+    """Qualify IDs and sparse fold destinations without changing the inventory.
+
+    A preview uses the same guards without locking snapshots. Only its in-memory
+    counter repairs can substitute for stored counters. Execution always rechecks.
     """
     if not snap_ids:
-        return 0
+        return [], {}
+    if policy_context and not await _lock_prune_policy(session, *policy_context):
+        logger.info("[retention] deferred pruning due to held, busy or changed policy")
+        return [], {}
     rows = (await session.execute(text(f"""
         SELECT id
           FROM snapshots
@@ -848,7 +911,8 @@ async def _delete_snapshots(
            -- one index probe per doomed id on the snapshot_id-leading
            -- btree, and only for ids whose counters read zero.
            AND NOT (
-                 COALESCE(snapshots.item_count, 0) = 0
+                 snapshots.id <> ALL(CAST(:preview_repairs AS UUID[]))
+                 AND COALESCE(snapshots.item_count, 0) = 0
                  AND COALESCE(snapshots.bytes_total, 0) = 0
                  AND EXISTS (
                        SELECT 1
@@ -862,15 +926,31 @@ async def _delete_snapshots(
                  SELECT 1 FROM snapshots d
                   WHERE (d.overlay_base_id = snapshots.id OR d.reuse_chain_root_id = snapshots.id)
                     AND d.id <> snapshots.id
-                    AND d.status::text <> ALL(CAST(:terminal AS TEXT[]))
+                    AND (d.status::text <> ALL(CAST(:terminal AS TEXT[]))
+                         OR {_dependent_busy_sql("d")})
                )
          ORDER BY (overlay_base_id IS NULL), id
-         FOR UPDATE
+         {"FOR UPDATE" if preview_repairs is None else ""}
     """), {
         "ids": [str(x) for x in snap_ids],
+        "preview_repairs": [str(x) for x in (preview_repairs or ())],
         "terminal": sorted(_TERMINAL_STATUSES),
     })).fetchall()
     ids = [r[0] for r in rows]
+    if ids and policy_context and _enum_val(policy_context[0].type) == "USER_CHATS":
+        # Readers lock their snapshot FOR SHARE before committing a pin. Use
+        # a fresh statement after FOR UPDATE so a pin committed during the
+        # lock wait is visible before a root can be handed to a new heir.
+        from shared.chat_item_retention import catalogue_ready
+
+        resource, _ = policy_context
+        catalogue_ids = set(await session.scalars(text("""
+            SELECT id FROM snapshots WHERE resource_id = :rid
+               AND id = ANY(CAST(:ids AS UUID[]))
+               AND extra_data->>'chat_inventory_format' = '1'
+        """), {"rid": resource.id, "ids": ids}))
+        ids = [sid for sid in ids if sid not in catalogue_ids
+               or await catalogue_ready(session, sid, resource.tenant_id)]
     deferred = len(snap_ids) - len(ids)
     if deferred:
         # Loud: this is a real observed race, not routine noise.
@@ -878,15 +958,18 @@ async def _delete_snapshots(
             "[retention] delete-time guard deferred %d of %d snapshot(s) — "
             "no longer deletable (claimed/leased/HC-draining/live shards, "
             "counters that read empty while snapshot_items exist, or "
-            "already gone) since the keep-set read; re-evaluated next pass",
+            "pinned/inconsistent chat inventory or already gone) since the keep-set read; re-evaluated next pass",
             deferred, len(snap_ids),
         )
     if not ids:
-        return 0
+        return [], {}
     doomed = set(ids)
     folds = {}
+    # Use the same exclusion set throughout. A deferred candidate must
+    # never become the next fold destination just because its UUID sorted first.
+    candidates = frozenset(ids)
     for sid in ids:
-        target = await _sparse_fold_target(session, sid, doomed)
+        target = await _sparse_fold_target(session, sid, candidates)
         if target is False:
             doomed.discard(sid)
         elif target is not None:
@@ -896,7 +979,48 @@ async def _delete_snapshots(
                        len(ids) - len(doomed))
         ids = [i for i in ids if i in doomed]
         if not ids:
-            return 0
+            return [], {}
+    return ids, folds
+
+
+async def _delete_snapshots(
+    session: AsyncSession,
+    snap_ids: Set[uuid.UUID],
+    *,
+    audit_events: Optional[Dict[uuid.UUID, AuditEvent]] = None,
+    policy_context: Optional[Tuple[Resource, SlaPolicy]] = None,
+) -> int:
+    """Delete snapshot rows and their items.
+
+    Blob cleanup is handled by Azure lifecycle policies / SeaweedFS
+    GC (applied separately) — we just drop the DB rows here. NOTE that
+    on the SeaweedFS/Wasabi backend that is live today neither of those
+    actually reaps: see the LATENT note in this module's docstring.
+
+    In-flight guard, re-asserted here: the caller's guard is read-time
+    only, and the resource's snapshots were SELECTed potentially many
+    seconds earlier (the sweep commits every 100 resources). A worker
+    can claim or re-open one of those rows in between — that is the
+    2026-07-29 race. So the doomed set is re-qualified inside this
+    transaction, FOR UPDATE, against the same predicates
+    _is_protected_in_flight applies plus the live-shard check the
+    stale-sweeper uses (services/backup-scheduler/main.py). Rows that
+    went live are dropped from the batch and logged; retention will
+    revisit them on the next daily pass.
+
+    Reuse-chain safety: if any snapshot in ``snap_ids`` is the chain
+    root for live descendants, we must FIRST rehydrate the rows into
+    the next surviving descendant; otherwise the descendant snapshots
+    would resolve to a dead pointer and lose their inventory. The
+    rehydration step is atomic with the delete via the surrounding
+    session transaction.
+
+    Returns the count of Snapshot rows actually deleted.
+    """
+    ids, folds = await _snapshot_prune_plan(session, snap_ids, policy_context=policy_context)
+    if not ids:
+        return 0
+    doomed = set(ids)
     # Per-id rehydration sweep BEFORE the bulk delete. Most ids will
     # have no descendants (the common case is full snapshots aging
     # out), so the EXISTS probe short-circuits cheaply. Overlays come
@@ -913,6 +1037,8 @@ async def _delete_snapshots(
     # snapshot with no inventory — worse than either outcome.
     await session.execute(delete(SnapshotItem).where(SnapshotItem.snapshot_id.in_(ids)))
     result = await session.execute(delete(Snapshot).where(Snapshot.id.in_(ids)))
+    if audit_events is not None and result.rowcount != len(ids):
+        raise RuntimeError("Retention delete count differs from the locked snapshot set")
     # Only rows that passed the locked guard were actually deleted. Recording
     # the original candidate set would falsely audit leased/deferred snapshots.
     for sid in ids:
@@ -948,12 +1074,13 @@ async def _sparse_fold_target(session: AsyncSession, sid, doomed: Set[uuid.UUID]
     if row is None:
         return None
     keeper = (await session.execute(text(
-        "SELECT id, created_at, status::text AS status FROM snapshots WHERE resource_id = :r AND created_at > :t "
+        f"SELECT id, created_at, status::text AS status, {_dependent_busy_sql('k')} AS busy "
+        "FROM snapshots k WHERE resource_id = :r AND created_at > :t "
         "AND id <> ALL(CAST(:doomed AS uuid[])) AND status::text <> ALL(CAST(:out AS text[])) "
         "ORDER BY created_at, id LIMIT 1"),
         {"r": row.resource_id, "t": row.created_at, "doomed": [str(x) for x in doomed],
          "out": list(_NOT_IN_UNION)})).first()
-    if keeper is None or keeper.status not in ("COMPLETED", "PARTIAL"):
+    if keeper is None or keeper.busy or keeper.status not in ("COMPLETED", "PARTIAL"):
         return False
     window = (await session.execute(text(
         "SELECT id FROM snapshots WHERE resource_id = :r AND created_at > :t AND created_at <= :k "
@@ -1041,7 +1168,7 @@ async def _rehydrate_reuse_heir(
            AND id != CAST(:did AS UUID)
            AND id <> ALL(CAST(:doomed AS UUID[]))
            AND status::text = 'COMPLETED'
-         ORDER BY COALESCE(started_at, created_at) ASC
+         ORDER BY COALESCE(started_at, created_at) ASC, id
          LIMIT 1
          FOR UPDATE
     """), {
@@ -1234,6 +1361,19 @@ async def _restate_counts(session, snapshot_id):
         {"s": str(snapshot_id)})
 
 
+async def _materialize_overlay(session, heir, doomed_id):
+    before = await _inventory_fingerprint(session, heir)
+    await _copy_base_rows(session, heir, doomed_id)
+    await session.execute(text("DELETE FROM snapshot_overlay_removals WHERE snapshot_id = CAST(:h AS uuid)"),
+                          {"h": str(heir)})
+    await session.execute(text(
+        "UPDATE snapshots SET overlay_base_id = NULL, extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+        "|| jsonb_build_object('overlay_materialised_from', CAST(:d AS text)))::json WHERE id = CAST(:h AS uuid)"),
+        {"h": str(heir), "d": str(doomed_id)})
+    await _assert_inventory_kept(session, heir, before, "overlay materialisation")
+    await _restate_counts(session, heir)
+
+
 async def _rehydrate_overlay_dependents(
     session: AsyncSession,
     doomed_id: uuid.UUID,
@@ -1277,16 +1417,7 @@ async def _rehydrate_overlay_dependents(
     heir = pointer_heir
     if heir is None:
         heir, survivors = survivors[0], survivors[1:]
-        before = await _inventory_fingerprint(session, heir)
-        await _copy_base_rows(session, heir, doomed_id)
-        await session.execute(text("DELETE FROM snapshot_overlay_removals WHERE snapshot_id = CAST(:h AS uuid)"),
-                              {"h": str(heir)})
-        await session.execute(text(
-            "UPDATE snapshots SET overlay_base_id = NULL, extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-            "|| jsonb_build_object('overlay_materialised_from', CAST(:d AS text)))::json WHERE id = CAST(:h AS uuid)"),
-            {"h": str(heir), "d": str(doomed_id)})
-        await _assert_inventory_kept(session, heir, before, "overlay materialisation")
-        await _restate_counts(session, heir)
+        await _materialize_overlay(session, heir, doomed_id)
     for overlay in survivors:
         await _rebase_overlay(session, overlay, doomed_id, heir)
     logger.info("[retention] overlay heir snapshot=%s for doomed base=%s, %d overlay(s) rebased",
@@ -1345,9 +1476,125 @@ async def _iter_tenant_resources(
         last_id = ids[-1]
 
 
-async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> Dict[str, int]:
+async def _enforce_item_rule(session, resource, policy, snaps, stats, *, apply,
+                             preview_drops=(), preview_folds=None, run=None):
+    """Lock the inventory as one unit. Even a finished point may supply an
+    in-progress incremental, a pending copy or an overlay in another wave."""
+    if not valid_item_rule(policy):
+        stats["invalid_item_rules"] = stats.get("invalid_item_rules", 0) + 1
+        return
+    if not await _lock_prune_policy(session, resource, policy):
+        stats["deferred_item_resources"] = stats.get("deferred_item_resources", 0) + 1
+        return
+    rows = (await session.execute(text(f"""
+        SELECT s.id, s.overlay_base_id, s.reuse_chain_root_id, s.created_at,
+               COALESCE(s.started_at, s.created_at) AS captured,
+               s.status::text AS state, {_dependent_busy_sql("s")} AS busy,
+               s.extra_data->>'chat_inventory_format' AS catalogue
+          FROM snapshots s WHERE s.resource_id = :rid
+         ORDER BY s.id FOR UPDATE SKIP LOCKED
+    """), {"rid": resource.id})).all()
+    if ({r.id for r in rows} != {s.id for s in snaps}
+            or any(r.busy or r.state not in _TERMINAL_STATUSES for r in rows)):
+        stats["deferred_item_resources"] = stats.get("deferred_item_resources", 0) + 1
+        return
+
+    # Preview the surviving inventories without modifying any dependencies.
+    # Execution reads the post-fold rows directly, in the deletion transaction.
+    drops = set(preview_drops)
+    rows = [r for r in rows if r.id not in drops]
+    heirs = {}
+    for row in sorted(rows, key=lambda r: (r.captured or datetime.min, r.id)):
+        if row.reuse_chain_root_id in drops and row.state == "COMPLETED":
+            heirs.setdefault(row.reuse_chain_root_id, row.id)
+    catalogues = {r.id for r in rows if r.catalogue == "1"}
+    if catalogues:
+        from shared.chat_item_retention import catalogue_ready, expire_chat_links, publish_retained_chats
+
+        for sid in sorted(catalogues):
+            if not await catalogue_ready(session, sid, resource.tenant_id):
+                stats["deferred_catalogue_resources"] = stats.get("deferred_catalogue_resources", 0) + 1
+                return
+    cutoff = datetime.utcnow() - timedelta(days=policy.item_retention_days)
+    by_snapshot = policy.item_retention_basis == "SNAPSHOT"
+    # Newer pointers have no inventory of their own. Their physical roots
+    # stay pinned until the last referencing point also ages out.
+    recent = [r for r in rows if r.captured is None or r.captured >= cutoff]
+    pinned = {heirs.get(r.reuse_chain_root_id, r.reuse_chain_root_id) for r in recent
+              if r.id != heirs.get(r.reuse_chain_root_id)}
+    first_recent = min((r.created_at for r in recent if r.created_at), default=None)
+    options = dict(resource=resource, cutoff=cutoff, by_snapshot=by_snapshot,
+                   first_recent=first_recent, sparse=SPARSE_ITEM_TYPES)
+    plan = {}
+    incoming = {}
+    for sid, (keeper, window) in (preview_folds or {}).items():
+        incoming.setdefault(keeper, []).append((sid, window))
+    for row in rows:
+        if row.reuse_chain_root_id and row.id != heirs.get(row.reuse_chain_root_id):
+            continue
+        if row.state not in _RESTORABLE_STATUSES:
+            continue
+        if by_snapshot and (row.id in pinned or row.captured is None or row.captured >= cutoff):
+            continue
+        if row.id in catalogues:
+            count = await expire_chat_links(session, row.id, resource.tenant_id, cutoff, by_snapshot, apply=False)
+        else:
+            count = await expire_items(session, sid=row.id, **options, apply=False)
+        for source, window in incoming.get(row.id, ()):
+            count += await expire_items(session, sid=source, **options, apply=False, fold_window=window)
+        if count:
+            plan[row.id] = count
+            if not apply:
+                logger.info("[retention] DRY-RUN policy=%s snapshot=%s would expire %d items",
+                            policy.id, row.id, count)
+    if not plan:
+        return
+    if not apply:
+        stats["would_expire_items"] = stats.get("would_expire_items", 0) + sum(plan.values())
+        return
+
+    # Split dependent inventories before pruning either side. Otherwise
+    # deleting an override can resurrect the base message, and removing a
+    # base attachment can break a newer message that inherited it.
+    for row in rows:
+        if row.overlay_base_id and (row.id in plan or row.overlay_base_id in plan):
+            await _materialize_overlay(session, row.id, row.overlay_base_id)
+    for sid, expected in plan.items():
+        if sid in catalogues:
+            count = await expire_chat_links(session, sid, resource.tenant_id, cutoff, by_snapshot, apply=True)
+            pointers = [r.id for r in rows if r.reuse_chain_root_id == sid]
+            await publish_retained_chats(session, resource, sid, pointers, policy)
+        else:
+            count = await expire_items(session, sid=sid, **options, apply=True)
+        if count != expected:
+            raise RuntimeError(f"Item retention inventory changed for snapshot {sid}")
+        await _restate_counts(session, sid)
+        session.add(AuditEvent(
+            action="RETENTION_ITEMS_EXPIRED", actor_type="SYSTEM", outcome="SUCCESS",
+            tenant_id=resource.tenant_id, resource_id=resource.id, snapshot_id=sid,
+            resource_type=_enum_val(resource.type), resource_name=resource.display_name,
+            details={"policy_id": str(policy.id), "policy_name": policy.name, "rule": _rule(policy),
+                     **({"run_id": run.id} if run else {}), "retention_mode": policy.retention_mode,
+                     "basis": policy.item_retention_basis, "cutoff_utc": cutoff.isoformat(),
+                     "expired_items": count},
+        ))
+        stats["expired_items"] = stats.get("expired_items", 0) + count
+    for row in rows:
+        if row.reuse_chain_root_id in plan:
+            await _restate_counts(session, row.id)
+
+
+async def enforce_retention_for_tenant(
+    session: AsyncSession, tenant_id: uuid.UUID, *,
+    preview: Optional[Callable[[uuid.UUID, uuid.UUID, uuid.UUID], None]] = None,
+    run: Optional[_ScheduledRun] = None,
+) -> Dict[str, int]:
     """Walk all resources for a tenant, apply each resource's SLA policy,
     delete snapshots outside retention. Returns per-mode stats.
+
+    Passing a preview callback forces dry run even if deletion is enabled.
+    Each eligible snapshot emits (resource_id, policy_id, snapshot_id).
+    Use a dedicated session as this scan commits periodically.
 
     Paged: a 5,000-user M365 tenant has 25,000 resources (5 workloads
     each) and tens of millions of snapshots. Loading the full resource set
@@ -1357,6 +1604,8 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
     to one page of resources plus one resource's snapshots at a time.
     """
     stats = {"checked_resources": 0, "held": 0, "deleted_snapshots": 0, "kept_snapshots": 0}
+
+    delete_enabled = preview is None and (run.enabled if run else settings.RETENTION_DELETE_ENABLED)
 
     # Preload all policies for the tenant once — there are O(10) policies
     # per tenant even at scale, so this is cheap and avoids re-querying
@@ -1370,6 +1619,9 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
     if not policies_by_id and default_policy is None:
         # Tenant has no policies at all — nothing to enforce. Bail before
         # the resource scan to save cursor work.
+        if run:
+            session.add(run.event({**stats, "no_policies": True}))
+            await session.commit()
         return stats
 
     # Page resources by keyset over the primary key (_iter_tenant_resources)
@@ -1380,13 +1632,13 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
     # Commit periodically so we don't hold an open transaction across
     # the entire tenant — at 25k resources this would block VACUUM and
     # any concurrent writers for the duration of the sweep.
-    COMMIT_EVERY = 100
     since_commit = 0
 
     async for res in _iter_tenant_resources(session, tenant_id):
         stats["checked_resources"] += 1
         policy = policies_by_id.get(res.sla_policy_id) or default_policy
         if policy is None:
+            stats["without_policy"] = stats.get("without_policy", 0) + 1
             continue
         if _is_on_hold(policy):
             stats["held"] += 1
@@ -1409,20 +1661,37 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
         # keep set on that is how a FAILED-mid-walk backup loses its bucket
         # and gets hard-deleted with its items. See
         # _restate_lying_counters.
-        await _restate_lying_counters(session, snaps)
+        repairs = None if delete_enabled else set()
+        await _restate_lying_counters(session, snaps, preview_repairs=repairs)
 
         # ARCHIVED resources get a separate branch — operators have an
         # explicit dropdown for what to keep once the source is gone.
         # SAME falls through to the normal FLAT/GFS rule.
         keep = None
+        hybrid = False
         if _is_archived(res):
             keep = _archived_keep_ids(snaps, policy)
         if keep is None:
-            mode = (policy.retention_mode or "FLAT").upper()
-            if mode == "GFS":
+            mode = (policy.retention_mode or "").upper()
+            if mode == "ITEM_LEVEL":
+                await _enforce_item_rule(session, res, policy, snaps, stats, apply=delete_enabled, run=run)
+                keep = {s.id for s in snaps}
+            elif mode == "GFS":
                 keep = _gfs_keep_ids(snaps, policy)
-            else:
+            elif mode == "HYBRID":
+                hybrid = valid_item_rule(policy)
+                if hybrid:
+                    keep = _flat_keep_ids(snaps, policy)
+                else:
+                    stats["invalid_item_rules"] = stats.get("invalid_item_rules", 0) + 1
+                    keep = {s.id for s in snaps}
+            elif mode == "FLAT":
                 keep = _flat_keep_ids(snaps, policy)
+            else:
+                # An unhandled rule never authorizes whole-snapshot removal.
+                logger.warning("[retention] deferring unsupported policy=%s mode=%s", policy.id, mode)
+                stats["unsupported_resources"] = stats.get("unsupported_resources", 0) + 1
+                keep = {s.id for s in snaps}
             # Each selector already force-keeps a declared FULL baseline
             # (_with_baseline). On the active-resource path also protect the
             # BROADENED anchors — largest/oldest data-bearing — because
@@ -1431,6 +1700,7 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
             keep = keep | _baseline_keep_ids(snaps)
 
         to_delete = {s.id for s in snaps} - keep
+        candidates = len(to_delete)
         copy_guard = copy_source_pinned_sql("snapshots.id")
         if to_delete and copy_guard != "TRUE":
             pinned = (await session.execute(text(f"""
@@ -1449,7 +1719,8 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
                 res.id, len(skipped),
             )
             to_delete -= in_flight
-        if _retention_deletes_permitted(settings.RETENTION_DELETE_ENABLED, to_delete):
+        eligible, folds = [], {}
+        if _retention_deletes_permitted(delete_enabled, to_delete):
             # P4a: write one forensic AuditEvent per doomed snapshot IN THE SAME
             # transaction as the delete — if the delete/rehydration rolls back,
             # so does the audit, so the record never disagrees with reality.
@@ -1457,27 +1728,50 @@ async def enforce_retention_for_tenant(session: AsyncSession, tenant_id: uuid.UU
                 event.snapshot_id: event
                 for event in _audit_events_for_deletion(snaps, to_delete, res, policy)
             }
+            if run:
+                for event in audit_events.values():
+                    event.details["run_id"] = run.id
             deleted = await _delete_snapshots(
-                session, to_delete, audit_events=audit_events,
+                session, to_delete, audit_events=audit_events, policy_context=(res, policy),
             )
         else:
             if to_delete:
-                logger.warning(
-                    "[retention] DRY-RUN (RETENTION_DELETE_ENABLED off): would "
-                    "delete %d snapshot(s) for resource %s — skipping (data-loss "
-                    "safety freeze until durable model is validated)",
-                    len(to_delete), res.id,
+                eligible, folds = await _snapshot_prune_plan(
+                    session, to_delete, policy_context=(res, policy), preview_repairs=repairs,
                 )
-                stats["would_delete"] = stats.get("would_delete", 0) + len(to_delete)
+                stats["would_delete"] = stats.get("would_delete", 0) + len(eligible)
+                for sid in eligible:
+                    if preview is not None:
+                        preview(res.id, policy.id, sid)
+                    else:
+                        logger.info("[retention] DRY-RUN resource=%s policy=%s would delete snapshot=%s",
+                                    res.id, policy.id, sid)
             deleted = 0
+        if hybrid:
+            survivors = snaps
+            if deleted:
+                # Some proposed deletions may have been deferred. Trust the
+                # database and refuse a changed resource set in the item pass.
+                surviving_ids = set(await session.scalars(
+                    select(Snapshot.id).where(Snapshot.resource_id == res.id)))
+                survivors = [s for s in snaps if s.id in surviving_ids]
+            await _enforce_item_rule(session, res, policy, survivors, stats, apply=delete_enabled,
+                                     preview_drops=eligible, preview_folds=folds, run=run)
+        deferred = candidates - deleted - len(eligible)
+        if deferred:
+            stats["deferred_snapshots"] = stats.get("deferred_snapshots", 0) + deferred
         stats["deleted_snapshots"] += deleted
-        stats["kept_snapshots"] += len(keep | skipped)
+        stats["kept_snapshots"] += len(snaps) - deleted
 
         since_commit += 1
-        if since_commit >= COMMIT_EVERY:
+        if since_commit >= RETENTION_COMMIT_EVERY:
             await session.commit()
+            if run:
+                run.committed = stats.copy()
             since_commit = 0
 
+    if run:
+        session.add(run.event(stats))
     await session.commit()
     return stats
 
@@ -1488,14 +1782,19 @@ async def enforce_retention_all_tenants(session_factory) -> Dict[str, Dict[str, 
     async with session_factory() as session:
         tenants = (await session.execute(select(Tenant))).scalars().all()
     for t in tenants:
-        async with session_factory() as session:
+        run = _ScheduledRun(t)
+        try:
+            async with session_factory() as session:
+                results[str(t.id)] = await enforce_retention_for_tenant(session, t.id, run=run)
+        except Exception as exc:
+            # The failed transaction must close before we write a failure event.
+            # Keep exception text in service logs, never in the operator audit.
+            print(f"[RETENTION] ERROR tenant={t.id}: {type(exc).__name__}: {exc}")
+            results[str(t.id)] = {"error": str(exc)}
             try:
-                results[str(t.id)] = await enforce_retention_for_tenant(session, t.id)
-            except Exception as exc:
-                # Loud, on its own line, with the exception TYPE: the
-                # scheduler's summary only counts errors, so the daily
-                # portal failure read as "errors=1" for weeks with nothing
-                # saying what failed.
-                print(f"[RETENTION] ERROR tenant={t.id}: {type(exc).__name__}: {exc}")
-                results[str(t.id)] = {"error": str(exc)}
+                async with session_factory() as audit_session:
+                    audit_session.add(run.event())
+                    await audit_session.commit()
+            except Exception:
+                logger.exception("Could not audit retention failure tenant=%s run=%s", t.id, run.id)
     return results

@@ -1768,7 +1768,7 @@ class GraphClient:
         from shared.graph_batch import BatchClient
         return await BatchClient(self, beta=beta).batch(requests)
 
-    async def _post(self, url: str, payload: Dict[str, Any], headers: Optional[Dict] = None) -> Dict[str, Any]:
+    async def _post(self, url: str, payload: Dict[str, Any] | bytes, headers: Optional[Dict] = None) -> Dict[str, Any]:
         """Make authenticated POST request"""
         _assert_graph_target(url)
         token = await self._get_token()
@@ -1776,7 +1776,8 @@ class GraphClient:
             req_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
             if headers:
                 req_headers.update(headers)
-            resp = await resend_on_429(lambda: client.post(url, headers=req_headers, json=payload))
+            body = {"content": payload} if isinstance(payload, bytes) else {"json": payload}
+            resp = await resend_on_429(lambda: client.post(url, headers=req_headers, **body))
             resp.raise_for_status()
             return resp.json() if resp.content else {}  # $ref writes answer 204 with no body
 
@@ -6370,6 +6371,13 @@ class GraphClient:
                     raise
                 await asyncio.sleep(retry_wait(status, None, attempt))
 
+    async def get_restored_series(self, user_id: str, master_id: str) -> dict:
+        """Read the destination master's cancellation evidence before resuming."""
+        return await self._get(
+            f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}",
+            params={"$select": "id,type,cancelledOccurrences"},
+        )
+
     async def cancel_restored_calendar_occurrence(
         self, user_id: str, master_id: str, day: date, series_zone: Optional[str],
     ) -> bool:
@@ -7004,7 +7012,9 @@ class GraphClient:
             # Empty path → return the tier root's id by fetching the
             # well-known folder descriptor. Cache on its own key.
             try:
-                resp = await self._get(f"{self.GRAPH_URL}/users/{user_id}/{root_segment}")
+                # Primary mailFolders is a collection. Address its well-known root explicitly.
+                root = "mailFolders/msgfolderroot" if root_segment == "mailFolders" else root_segment
+                resp = await self._get(f"{self.GRAPH_URL}/users/{user_id}/{root}")
                 root_id = resp.get("id") if isinstance(resp, dict) else None
             except Exception as e:
                 if _http_status(e) == 404:   # the tier is not provisioned; a throttle / 5xx reaches the caller
@@ -7029,7 +7039,7 @@ class GraphClient:
         # childFolders endpoint.
         is_primary_root = tier == "primary" or tier not in self._MAIL_TIER_ROOTS
         # An existing hidden folder is not in the answer unless asked for: its mails would not go back into it.
-        hidden_too = "&includeHiddenFolders=true" if is_primary_root else ""
+        hidden_too = {"includeHiddenFolders": "true"} if is_primary_root else {}
         if is_primary_root:
             root_list_path = f"/users/{user_id}/{root_segment}"
             root_create_path = f"/users/{user_id}/{root_segment}"
@@ -7045,16 +7055,19 @@ class GraphClient:
                 lookup_url = f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{parent_id}/childFolders"
             # $filter on displayName; Graph matches exactly (case-sensitive).
             safe_name = name.replace("'", "''")
-            list_url = f"{lookup_url}?$filter=displayName eq '{safe_name}'&$top=1{hidden_too}"
             try:
-                resp = await self._get(list_url)
+                resp = await self._get(lookup_url, params={
+                    "$filter": f"displayName eq '{safe_name}'", "$top": "1", **hidden_too,
+                })
             except Exception as e:
                 if _http_status(e) == 404:   # parent / tier gone; a throttle / 5xx reaches the caller
                     return None
                 raise
-            values = resp.get("value", []) if isinstance(resp, dict) else []
+            values = resp.get("value") if isinstance(resp, dict) else None
+            if not isinstance(values, list):
+                raise ValueError("Malformed mail folder listing")
             if values:
-                parent_id = values[0].get("id")
+                parent_id = values[0].get("id") if isinstance(values[0], dict) else None
             else:
                 # Create under the current parent.
                 if parent_id is None:
@@ -7063,8 +7076,8 @@ class GraphClient:
                     create_url = f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{parent_id}/childFolders"
                 created = await self._post(create_url, {"displayName": name})
                 parent_id = created.get("id") if isinstance(created, dict) else None
-                if parent_id is None:
-                    return None
+            if not isinstance(parent_id, str) or not parent_id:
+                raise ValueError("Mail folder response is missing its id")
             # Cache incremental paths so partial overlaps of future calls
             # get free hits (e.g. /Inbox/A then /Inbox/B).
             partial = "/" + "/".join(segments[: i + 1])

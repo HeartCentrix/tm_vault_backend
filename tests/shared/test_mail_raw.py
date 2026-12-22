@@ -127,7 +127,7 @@ NOT_EMAIL_BODY = {
     "_arch_sort_key": "ARCHIVE_ITEM rows",
     "list_snapshot_messages": "Teams messages",
     "_fmt": "Teams messages formatter",
-    "azure_db_export": "AZURE_DB rows",
+    "_build_db_download": "AZURE_DB rows",
     "_fetch_item_bytes": "AZURE_DB rows",
     "list_snapshot_calendar": "CALENDAR_EVENT rows",
     "list_snapshot_contacts": "CONTACT rows",
@@ -144,14 +144,13 @@ NOT_EMAIL_BODY = {
     "run": "file export rows",
     "_single_raw_stream_result": "file export rows",
     "stream_snapshot_items_by_group": "CALENDAR_EVENT seriesMasterId",
-    "restore_in_place": "CALENDAR_EVENT series grouping",
+    "_calendar_event_payload": "CALENDAR_EVENT rows only, guarded by item type",
     "export_as_zip": "ARCHIVE_ITEM enrichment check",
     "_is_exportable_mail": "ARCHIVE_ITEM enrichment check",
     "_write_catalogue_zip_item": "Teams chat catalogue rows",
     "_restore_file_to_sharepoint": "SharePoint rows",
     "_restore_group_thread_to_conversation": "GROUP_MAILBOX_THREAD rows",
     "with_attachments": "GROUP_MAILBOX_POST rows", "post_file": "GROUP_MAILBOX_POST rows",
-    "_restore_event_to_calendar": "CALENDAR_EVENT rows",
     "_replay_event_attachments": "CALENDAR_EVENT rows",
     "_restore_contact_to_mailbox": "CONTACT rows",
     "_restore_entra_user": "Entra rows", "_restore_entra_group": "Entra rows",
@@ -176,10 +175,27 @@ def test_every_raw_reader_is_known_or_goes_through_load_mail_raw():
     unknown = []
     for rel in READER_FILES:
         tree = ast.parse((ROOT / rel).read_text())
+        # Calendar recurrence spooling never reads EMAIL bodies. Exclude
+        # only the guarded branch and the calendar spool methods, leaving
+        # all other raw reads in the streaming PST export under this check.
+        calendar_nodes = set()
+        if rel == "workers/restore-worker/pst_export.py":
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If) and ast.unparse(node.test) == (
+                    "item.item_type == 'CALENDAR_EVENT' and item.item_type in self.include_types"
+                ):
+                    for stmt in node.body:
+                        calendar_nodes.update(ast.walk(stmt))
+        if rel == "workers/restore-worker/pst_writers/calendar.py":
+            for cls in tree.body:
+                if isinstance(cls, ast.ClassDef) and cls.name == "CalendarSeriesSpool":
+                    for method in cls.body:
+                        if isinstance(method, ast.FunctionDef) and method.name in ("add", "masters"):
+                            calendar_nodes.update(ast.walk(method))
         for fn in ast.walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            body = list(ast.walk(fn))
+            body = [n for n in ast.walk(fn) if n not in calendar_nodes]
             reads_raw = any(isinstance(n, ast.Constant) and n.value == "raw" for n in body)
             uses_helper = any(isinstance(n, (ast.Name, ast.Attribute)) and
                               getattr(n, "id", getattr(n, "attr", None)) in HELPERS for n in body)

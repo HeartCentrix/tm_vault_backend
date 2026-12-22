@@ -392,3 +392,46 @@ def test_empty_stream_result_recovers_drive_item_for_acl_replay(monkeypatch):
 
     assert graph.item_lookups == [("drive-of-site-1", "Shared Documents/doc.docx")]
     assert worker._acl_replays == [{"id": "looked-up-item"}]
+
+
+@pytest.mark.parametrize("size", [32, THRESHOLD + 1])
+@pytest.mark.parametrize("source", ["drive", "sp_rest"])
+def test_corrupt_sharepoint_bytes_do_not_commit_or_replay_acl(monkeypatch, source, size):
+    from hashlib import sha256
+    main = _load_main()
+    files, sp = _containers(main)
+    item = _mk_item(content_size=size)
+    digest = sha256(b"a" * size).hexdigest()
+    if source == "sp_rest":
+        item.content_hash = digest
+        item.extra_data = {"source": "sp_rest"}
+    else:
+        item.item_type = "FILE"
+        item.content_checksum = digest
+    shard = _FakeShard({(files if source == "drive" else sp, item.blob_path): b"b" * size})
+    worker = _mk_worker(main, shard, monkeypatch)
+    graph = _FakeGraph()
+    with pytest.raises(ValueError, match="checksum"):
+        asyncio.run(worker._restore_file_to_sharepoint(
+            graph, SimpleNamespace(external_id="site"), item, conflict_mode="OVERWRITE"))
+    assert not graph.puts and not graph.stream_uploads and not worker._acl_replays
+
+
+def test_small_sharepoint_read_stays_on_probed_container(monkeypatch):
+    main = _load_main()
+    files, sp = _containers(main)
+    item = _mk_item()
+
+    class ChangedShard(_FakeShard):
+        async def head_blob(self, container, blob_path):
+            if container == files:
+                return None
+            return await super().head_blob(container, blob_path)
+
+    shard = ChangedShard({(files, item.blob_path): b"wrong", (sp, item.blob_path): b"right"})
+    worker = _mk_worker(main, shard, monkeypatch)
+    graph = _FakeGraph()
+    asyncio.run(worker._restore_file_to_sharepoint(
+        graph, SimpleNamespace(external_id="site"), item, conflict_mode="OVERWRITE"))
+    assert shard.downloads == [(sp, item.blob_path)]
+    assert graph.puts[0][1] == b"right"

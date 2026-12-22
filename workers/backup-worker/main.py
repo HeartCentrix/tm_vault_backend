@@ -777,6 +777,19 @@ _HOSTED_CONTENT_URL_RE = re.compile(
 )
 
 
+# DECISION D3 (akshat-integration-be.md). OneNote and Power BI parts that were not captured and that no build so far
+# has counted. False: logged only, the run ends as on master (COMPLETED). True: counted, the run is PARTIAL (a failed
+# dataflow listing: the workspace fails), as on dev-ak.
+REPORT_NEW_GAPS = False
+
+
+def _new_gap(what: str) -> int:
+    """How much a gap that is new to the count adds to files_failed."""
+    if not REPORT_NEW_GAPS:
+        logger.warning("capture_gap_not_counted %s", what)
+    return int(REPORT_NEW_GAPS)
+
+
 def _raise_chat_control_signal(error):
     """Never turn cancellation, lost ownership or a provider pause into a content gap."""
     from shared.provider_admission import ProviderDeferred
@@ -4560,6 +4573,7 @@ from shared.power_platform_client import PowerPlatformClient
 from shared.power_bi_snapshot import (
     POWER_BI_INCREMENTAL_STRATEGY_VERSION,
     assemble_power_bi_items,
+    fabric_definition,
     build_power_bi_item_key,
     should_force_power_bi_full_snapshot,
 )
@@ -25126,7 +25140,8 @@ class BackupWorker:
             if prev is None:
                 return {}
             rows = (await sess.execute(_text("""
-                SELECT external_id, blob_path, content_hash, content_size,
+                SELECT external_id, blob_path, content_hash, content_size, backend_id, content_checksum,
+                       encryption_key_id, backup_version,
                        metadata->>'row_version' AS row_version, metadata->>'ghosted' AS ghosted, metadata->'file' AS file
                 FROM snapshot_items_effective(:prev) WHERE metadata->>'source' = 'sp_rest'
                   AND metadata->>'site_id' = :site AND metadata->>'row_version' IS NOT NULL"""),
@@ -28695,8 +28710,9 @@ class BackupWorker:
                     artifact,
                 )
                 content_hash = hashlib.sha256(blob_bytes).hexdigest()
-                previous_checksum = getattr(previous_item, "content_checksum", None) if previous_item else None
-                if previous_checksum and previous_checksum == content_hash:
+                previous_summary = getattr(previous_item, "extra_data", None) or {}
+                if (snapshot_type == SnapshotType.INCREMENTAL and not payload["manual_actions"]
+                        and previous_summary.get("payload_checksum") == payload["summary"]["payload_checksum"]):
                     return None
 
                 blob_path = azure_storage_manager.build_blob_path(
@@ -28711,7 +28727,7 @@ class BackupWorker:
 
                 item = SnapshotItem(
                     snapshot_id=snapshot.id,
-                    tenant_id=tenant.id,
+                    tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=artifact["external_id"],
                     item_type=artifact["item_type"],
                     name=artifact["name"],
@@ -28766,7 +28782,7 @@ class BackupWorker:
                 db_items.append(
                     SnapshotItem(
                         snapshot_id=snapshot.id,
-                        tenant_id=tenant.id,
+                        tenant_id=tenant.id, backend_id=snapshot.backend_id,
                         external_id=previous_item.external_id,
                         item_type=previous_item.item_type,
                         name=previous_item.name,
@@ -28776,6 +28792,11 @@ class BackupWorker:
                         is_deleted=True,
                     )
                 )
+
+        if manual_actions and _new_gap(f"power bi: {len(manual_actions)} definition(s)"):
+            tracking = dict(snapshot.delta_tokens_json or {})
+            tracking["files_failed"] = int(tracking.get("files_failed") or 0) + len(manual_actions)
+            snapshot.delta_tokens_json = tracking
 
         if db_items:
             async with async_session_factory() as item_session:
@@ -28879,7 +28900,7 @@ class BackupWorker:
         try:
             scan_result = await power_bi_client.scan_workspaces([workspace_id])
             workspaces = scan_result.get("workspaces", [])
-            if workspaces:
+            if len(workspaces) == 1 and workspaces[0].get("id") == workspace_id:
                 capabilities["admin_scan_available"] = True
                 capabilities["governance_complete"] = True
                 artifacts.extend(self._power_bi_artifacts_from_scan(workspaces[0]))
@@ -29191,6 +29212,8 @@ class BackupWorker:
                 )
         except Exception as exc:
             logger.warning("Failed to list Power BI dataflows for workspace %s: %s", workspace_id, exc)
+            if REPORT_NEW_GAPS:
+                raise RuntimeError("Incomplete Power BI dataflow inventory") from exc
 
         return artifacts
 
@@ -29207,6 +29230,8 @@ class BackupWorker:
         definition_format: Optional[str] = None,
         fabric_item_type: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if not external_id and REPORT_NEW_GAPS:
+            raise ValueError("Power BI inventory entry missing ID")
         external_id = str(external_id)
         return {
             "item_type": item_type,
@@ -29223,18 +29248,11 @@ class BackupWorker:
         }
 
     def _power_bi_change_token(self, artifact: Dict[str, Any]) -> str:
-        token_parts = [
-            artifact.get("modifiedDateTime") or artifact.get("createdDateTime") or artifact.get("createdDate") or "",
-            artifact.get("modifiedBy") or artifact.get("createdBy") or artifact.get("configuredBy") or "",
-            artifact.get("datasetId") or artifact.get("id") or artifact.get("objectId") or "",
-            artifact.get("name") or artifact.get("displayName") or "",
-            str(len(artifact.get("tiles", []))) if isinstance(artifact.get("tiles"), list) else "",
-            str(len(artifact.get("datasourceUsages", []))) if isinstance(artifact.get("datasourceUsages"), list) else "",
-        ]
-        return "|".join(str(part) for part in token_parts)
+        return hashlib.sha256(json.dumps(artifact, sort_keys=True, default=str).encode()).hexdigest()
 
     def _power_bi_artifact_changed(self, previous_item: Optional[SnapshotItem], artifact: Dict[str, Any]) -> bool:
-        if previous_item is None:
+        # Report layout and model changes can leave all inventory fields unchanged.
+        if previous_item is None or artifact["definition_supported"]:
             return True
         previous_summary = getattr(previous_item, "extra_data", {}) or {}
         return previous_summary.get("change_token") != artifact["change_token"]
@@ -29256,20 +29274,27 @@ class BackupWorker:
                     artifact["external_id"],
                     format=artifact.get("definition_format"),
                 )
+                definition = fabric_definition(definition)
             except Exception as exc:
+                _raise_chat_control_signal(exc)
+                definition = None
                 restore_supported = False
-                manual_actions.append(f"Definition capture unavailable: {exc}")
+                manual_actions.append(f"{artifact['name']}: definition capture unavailable ({type(exc).__name__}).")
 
         payload = {
             "artifact": artifact["artifact"],
             "definition": definition,
-            "capturedAt": datetime.utcnow().isoformat(),
             "restoreSupported": restore_supported,
             "definitionFormat": artifact.get("definition_format"),
             "fabricItemType": artifact.get("fabric_item_type"),
         }
+        # Compare content independently of capture time. Full backups always
+        # write every artifact so they remain independently recoverable.
+        payload_checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+        payload["capturedAt"] = datetime.utcnow().isoformat()
         blob_bytes = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         summary = {
+            "payload_checksum": payload_checksum,
             "workspace_id": workspace_id,
             "change_token": artifact["change_token"],
             "restore_supported": restore_supported,
@@ -29748,7 +29773,7 @@ class BackupWorker:
                               tenant: Tenant, obj_id: str) -> Dict:
         """Backup OneNote notebooks, sections, and pages (including HTML body + inline resources) for a user.
 
-        Three item types are written:
+        Five item types are written:
           ONENOTE_NOTEBOOK  - notebook metadata JSON
           ONENOTE_SECTION   - section metadata JSON
           ONENOTE_PAGE      - page metadata JSON
@@ -29758,17 +29783,20 @@ class BackupWorker:
         a top-level fatal error re-raises so the parent handler can mark the
         snapshot FAILED."""
         print(f"[{self.worker_id}] [ONENOTE START] {resource.display_name} ({obj_id})")
-        import re
+        from shared.onenote_page import PageResources
         bytes_added = 0
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "onenote")
         db_items: List[SnapshotItem] = []
         files_failed = 0
-        resource_url_re = re.compile(r'data-fullres-src="([^"]+)"|src="(https://graph\.microsoft\.com/[^"]+)"')
 
         async def _upload(path: str, data: bytes) -> bool:
+            nonlocal files_failed
             r = await upload_blob_with_retry(container, path, data, shard)
-            return bool(r.get("success"))
+            if not r.get("success"):
+                files_failed += _new_gap(f"onenote upload {path}")
+                return False
+            return True
 
         async def backup_page(user_id: str, page: Dict, nb_id: str, sec_id: str):
             nonlocal files_failed
@@ -29784,7 +29812,7 @@ class BackupWorker:
             )
             if await _upload(pp, pb):
                 local_items.append(SnapshotItem(
-                    snapshot_id=snapshot.id, tenant_id=tenant.id,
+                    snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=pg_id, item_type="ONENOTE_PAGE",
                     name=page.get("title", pg_id),
                     content_hash=ph, content_size=len(pb), blob_path=pp,
@@ -29809,7 +29837,7 @@ class BackupWorker:
                 )
                 if await _upload(hp, html):
                     local_items.append(SnapshotItem(
-                        snapshot_id=snapshot.id, tenant_id=tenant.id,
+                        snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                         external_id=f"{pg_id}:content", item_type="ONENOTE_PAGE_CONTENT",
                         name=(page.get("title") or pg_id) + " (content)",
                         content_hash=hh, content_size=len(html), blob_path=hp,
@@ -29822,11 +29850,7 @@ class BackupWorker:
                 # 3. inline resources (images / attachments) — dedupe URLs per page
                 # PERF #8: parallelize resource fetches with bounded sem(8)
                 try:
-                    urls: List[str] = []
-                    for m in resource_url_re.finditer(html.decode("utf-8", errors="replace")):
-                        u = m.group(1) or m.group(2)
-                        if u and u not in urls:
-                            urls.append(u)
+                    urls = list(PageResources(html).types)
 
                     _res_sem = asyncio.Semaphore(8)
                     _t0_res = time.time()
@@ -29835,15 +29859,16 @@ class BackupWorker:
                         async with _res_sem:
                             try:
                                 data = await graph_client.get_onenote_resource(u)
-                                rid_match = re.search(r"resources/([^/?]+)", u)
-                                rid = rid_match.group(1) if rid_match else hashlib.md5(u.encode()).hexdigest()[:16]
+                                # A resource can appear on multiple pages. Each page must
+                                # keep its own association and storage path.
+                                rid = hashlib.sha256(json.dumps([pg_id, u]).encode()).hexdigest()
                                 rhash = hashlib.sha256(data).hexdigest()
                                 rpath = azure_storage_manager.build_blob_path(
                                     str(tenant.id), str(resource.id), str(snapshot.id), f"resource_{rid}"
                                 )
                                 if await _upload(rpath, data):
                                     return (SnapshotItem(
-                                        snapshot_id=snapshot.id, tenant_id=tenant.id,
+                                        snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                                         external_id=rid, item_type="ONENOTE_RESOURCE",
                                         name=rid,
                                         content_hash=rhash, content_size=len(data), blob_path=rpath,
@@ -29875,11 +29900,13 @@ class BackupWorker:
                         if len(urls) >= 5:
                             print(f"[PERF][ONENOTE-RES] page={pg_id} fetched {len(urls)} resources in {time.time()-_t0_res:.2f}s")
                 except Exception as e:
+                    files_failed += _new_gap(f"onenote resources of page {pg_id}")
                     print(f"[{self.worker_id}]   [ONENOTE] Resource parse failed for {pg_id}: {e}")
 
             return local_items, local_bytes
 
         async def backup_notebook(nb: Dict):
+            nonlocal files_failed
             nb_id = nb.get("id", str(uuid.uuid4()))
             local_items: List[SnapshotItem] = []
             local_bytes = 0
@@ -29891,7 +29918,7 @@ class BackupWorker:
             )
             if await _upload(nb_p, nb_b):
                 local_items.append(SnapshotItem(
-                    snapshot_id=snapshot.id, tenant_id=tenant.id,
+                    snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=nb_id, item_type="ONENOTE_NOTEBOOK",
                     name=nb.get("displayName", nb_id),
                     content_hash=nb_h, content_size=len(nb_b), blob_path=nb_p,
@@ -29902,6 +29929,7 @@ class BackupWorker:
             try:
                 sections = await graph_client.get_onenote_sections(obj_id, nb_id)
             except Exception as e:
+                files_failed += _new_gap(f"onenote sections of notebook {nb_id}")
                 print(f"[{self.worker_id}]   [ONENOTE] Sections fetch failed for notebook {nb_id}: {e}")
                 return local_items, local_bytes
 
@@ -29911,6 +29939,7 @@ class BackupWorker:
             _t0_sec = time.time()
 
             async def _process_section(sec: Dict):
+                nonlocal files_failed
                 async with _sec_sem:
                     _local_items: List[SnapshotItem] = []
                     _local_bytes = 0
@@ -29922,7 +29951,7 @@ class BackupWorker:
                     )
                     if await _upload(sp, sb):
                         _local_items.append(SnapshotItem(
-                            snapshot_id=snapshot.id, tenant_id=tenant.id,
+                            snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                             external_id=sec_id, item_type="ONENOTE_SECTION",
                             name=sec.get("displayName", sec_id),
                             content_hash=sh, content_size=len(sb), blob_path=sp,
@@ -29941,8 +29970,10 @@ class BackupWorker:
                                 _local_items.extend(pr[0])
                                 _local_bytes += pr[1]
                             else:
+                                files_failed += _new_gap(f"onenote page in section {sec_id}")
                                 print(f"[{self.worker_id}]   [ONENOTE] Page task error: {pr}")
                     except Exception as e:
+                        files_failed += _new_gap(f"onenote pages of section {sec_id}")
                         print(f"[{self.worker_id}]   [ONENOTE] Pages fetch failed for section {sec_id}: {e}")
                     return _local_items, _local_bytes
 
@@ -29956,6 +29987,7 @@ class BackupWorker:
                         local_items.extend(_sr[0])
                         local_bytes += _sr[1]
                     else:
+                        files_failed += _new_gap(f"onenote section in notebook {nb_id}")
                         print(f"[{self.worker_id}]   [ONENOTE] Section task error: {_sr}")
                 if len(_sec_list) >= 3:
                     print(f"[PERF][ONENOTE-SEC] notebook={nb_id} processed {len(_sec_list)} sections in {time.time()-_t0_sec:.2f}s")
@@ -29972,6 +30004,7 @@ class BackupWorker:
                 db_items.extend(r[0])
                 bytes_added += r[1]
             else:
+                files_failed += _new_gap("onenote notebook")
                 print(f"[{self.worker_id}]   [ONENOTE] Notebook task error: {r}")
 
         if db_items:
@@ -33124,7 +33157,12 @@ class BackupWorker:
                     folder_path=item_folder_path,
                     content_size=downloaded_bytes if blob_path else size,
                     content_hash=content_hash,
-                    content_checksum=None,
+                    # A reused file still belongs to its original storage backend.
+                    backend_id=previous["backend_id"] if reused and blob_path else snapshot.backend_id,
+                    content_checksum=(previous.get("content_checksum") if reused
+                                      else content_hash if blob_path else None),
+                    encryption_key_id=previous.get("encryption_key_id") if reused else None,
+                    backup_version=previous.get("backup_version", 1) if reused else 1,
                     blob_path=blob_path,
                     # DB column name — the ORM attr extra_data maps to
                     # column "metadata" (see backup_single_file note).
@@ -34648,6 +34686,8 @@ class BackupWorker:
         async def _bulk_persist(rows: List[Dict[str, Any]]) -> None:
             if not rows:
                 return
+            for row in rows:
+                row["backend_id"] = snapshot.backend_id
             async with async_session_factory() as _sess:
                 await _bulk_upsert_snapshot_items(_sess, rows)
 
@@ -34664,7 +34704,6 @@ class BackupWorker:
 
         # ---- Step 1: persist thread envelopes ----
         thread_rows: List[Dict[str, Any]] = []
-        thread_bytes_total = 0
         thread_uploads: List[Tuple[str, str, bytes, str]] = []  # (thread_id, blob_path, bytes, hash)
         for thread in active_threads:
             thread_id = thread.get("id") or str(uuid.uuid4())
@@ -34693,7 +34732,6 @@ class BackupWorker:
                 },
                 "content_checksum": t_hash,
             })
-            thread_bytes_total += len(t_body)
 
         async def _upload_thread_envelope(tid: str, path: str, body: bytes, hh: str) -> bool:
             try:
@@ -34717,7 +34755,7 @@ class BackupWorker:
                     _thread_failed(row["external_id"], "thread upload failed")
             await _bulk_persist(kept)
             totals["items"] += len(kept)
-            totals["bytes"] += thread_bytes_total
+            totals["bytes"] += sum(row["content_size"] for row in kept)
 
         # ---- Step 2: fetch posts in $batch groups of 20 ----
         thread_topics = {

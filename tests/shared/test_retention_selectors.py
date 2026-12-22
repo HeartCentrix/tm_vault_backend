@@ -134,3 +134,25 @@ def test_on_hold_when_immutability_locked():
 def test_not_on_hold_unlocked_or_none():
     assert _is_on_hold(_hold_policy(immut="Unlocked")) is False
     assert _is_on_hold(_hold_policy(immut=None)) is False
+
+
+def test_gfs_combines_periods_across_iso_year_and_leap_day():
+    snaps = [
+        _snap("today", datetime(2021, 1, 3)),
+        _snap("yesterday", datetime(2021, 1, 2)),
+        _snap("december", datetime(2020, 12, 31)),  # also ISO 2020-W53
+        _snap("previous_week", datetime(2020, 12, 27)),
+        _snap("february", datetime(2020, 2, 29)),
+        _snap("older_february", datetime(2020, 2, 28)),
+        _snap("previous_year", datetime(2019, 12, 31)),
+        _snap("expired", datetime(2018, 12, 31)),
+    ]
+    assert _gfs_keep_ids(snaps, _gfs_policy(d=2, w=2, m=3, y=3)) == {
+        "today", "yesterday", "december", "previous_week", "february", "previous_year",
+    }
+
+
+def test_gfs_equal_timestamps_do_not_depend_on_query_order():
+    snaps = [_snap(k, datetime(2024, 5, 6)) for k in ("a", "b", "c")]
+    policy = _gfs_policy(d=1, w=1, m=1, y=1)
+    assert _gfs_keep_ids(snaps, policy) == _gfs_keep_ids(snaps[::-1], policy) == {"c"}

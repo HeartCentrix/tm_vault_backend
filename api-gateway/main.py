@@ -17,6 +17,7 @@ from shared.storage.startup import startup_router, shutdown_router
 
 import sys as _sys, pathlib as _pl
 _sys.path.insert(0, str(_pl.Path(__file__).parent))  # make `routes` importable
+from shared.audit_middleware import AuditMiddleware
 from routes import admin_storage  # noqa: E402
 
 
@@ -70,6 +71,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="TM Vault API Gateway", version="1.0.0", lifespan=lifespan)
 app.include_router(admin_storage.router)
+# Proxied routes already emit in the downstream services.
+app.add_middleware(AuditMiddleware, service_name="api-gateway", only_prefix="/api/admin/storage/")
 
 # CORS
 app.add_middleware(
@@ -422,7 +425,6 @@ async def vm_volume_download(request: Request):
 @app.get("/api/v1/jobs/restore/history")
 @app.post("/api/v1/jobs/export")
 @app.get("/api/v1/jobs/export/{job_id}/status")
-@app.get("/api/v1/exports/{job_id}/download")
 @app.get("/api/v1/exports/{job_id}/download")
 @app.get("/api/v1/jobs/export/{job_id}/download")
 async def restore(request: Request):

@@ -460,6 +460,18 @@ constexpr uint16_t kLidFExceptionalBody       = 0x8019;  // dispid 0x8206 — Pt
 // Contact photo ([MS-OXOCNTC] 2.2.1.8.1), PSETID_Address.
 constexpr uint16_t kLidHasPicture             = 0x801A;  // dispid 0x8015 — PtypBoolean
 
+// Additional PSETID_Address email slots. Keep previous local IDs stable.
+constexpr uint16_t kLidEmail2DisplayName           = 0x801B;  // dispid 0x8090
+constexpr uint16_t kLidEmail2AddressType           = 0x801C;  // dispid 0x8092
+constexpr uint16_t kLidEmail2EmailAddress          = 0x801D;  // dispid 0x8093
+constexpr uint16_t kLidEmail2OriginalDisplayName   = 0x801E;  // dispid 0x8094
+constexpr uint16_t kLidEmail2OriginalEntryId       = 0x801F;  // dispid 0x8095
+constexpr uint16_t kLidEmail3DisplayName           = 0x8020;  // dispid 0x80A0
+constexpr uint16_t kLidEmail3AddressType           = 0x8021;  // dispid 0x80A2
+constexpr uint16_t kLidEmail3EmailAddress          = 0x8022;  // dispid 0x80A3
+constexpr uint16_t kLidEmail3OriginalDisplayName   = 0x8023;  // dispid 0x80A4
+constexpr uint16_t kLidEmail3OriginalEntryId       = 0x8024;  // dispid 0x80A5
+
 // ============================================================================
 // buildNameToIdMapPc — emit the §2.4.7 NID_NAME_TO_ID_MAP PC (NID 0x0061).
 //
@@ -480,7 +492,7 @@ constexpr uint16_t kLidHasPicture             = 0x801A;  // dispid 0x8015 — Pt
 //   0x1000+    Hash buckets              PtypBinary    — one property per
 //                                                        non-empty bucket;
 //                                                        bucket index =
-//                                                        dispid % 251
+//                                                        (dispid ^ wGuid) % 251
 //
 // M10 registers PSETID_Appointment + the 5 appointment dispids
 // (0x820D StartWhole, 0x820E EndWhole, 0x8208 Location, 0x8213 Duration,

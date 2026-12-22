@@ -215,5 +215,3 @@ yarl==1.25.1
     #   aio-pika
     #   aiohttp
     #   aiormq
-zipstream-ng==1.9.3
-    # via -r workers/restore-worker/requirements.txt

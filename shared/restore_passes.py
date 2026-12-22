@@ -69,13 +69,20 @@ def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]], resumed
     _FAILED.set([])
 
 
+def restore_created_utc() -> datetime:
+    """Stable timestamp for generated restore folder names across worker restarts."""
+    created = _CREATED.get()
+    if not isinstance(created, datetime):
+        return datetime.now(timezone.utc)
+    if created.tzinfo is None:
+        return created.replace(tzinfo=timezone.utc)
+    return created.astimezone(timezone.utc)
+
+
 def restore_day() -> str:
     """'YYYY-MM-DD' (UTC) of the bound job's creation, for "Restored by TM/<day>": a run resumed after
     midnight lands in the first run's folder, not a new one (every item again)."""
-    created = _CREATED.get()
-    if isinstance(created, datetime) and created.tzinfo:
-        created = created.astimezone(timezone.utc)
-    return (created if isinstance(created, datetime) else datetime.utcnow()).strftime("%Y-%m-%d")
+    return restore_created_utc().strftime("%Y-%m-%d")
 
 
 def job_resumed() -> bool:

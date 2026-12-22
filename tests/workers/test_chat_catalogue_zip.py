@@ -211,3 +211,38 @@ async def test_captured_attachment_whose_blob_is_missing_still_fails_export(monk
         await packager.ThreadPackager("single_thread", "Chat", "chats/Chat", "JSON",
             consumer.BlobAttachmentSource()).write(message(), attachment_map={"message-alpha": [gone]},
                 hosted_map={}, out=io.BytesIO())
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_legacy_missing_binary_never_publishes_truncated_or_duplicate_entries(hosted, partial):
+    class Missing:
+        async def open(self, path):
+            if not partial:
+                raise FileNotFoundError(path)
+
+            async def incomplete():
+                yield b"truncated"
+                raise IOError("stream interrupted")
+
+            return incomplete(), "application/octet-stream", 100
+
+    out = io.BytesIO()
+    missing = {"name": "doc.bin", "hc_id": "image", "blob_path": "internal/route"}
+    selected = {"message-alpha": [missing]}
+    write = packager.ThreadPackager("single_thread", "Chat", "chats/Chat", "JSON", Missing()).write(
+        message(), attachment_map={} if hosted else selected, hosted_map=selected if hosted else {}, out=out)
+    if partial:
+        with pytest.raises(IOError, match="stream interrupted"):
+            await write
+        return
+    result = await write
+    assert result["unavailable_attachment_count"] == 1
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as zipped:
+        assert len(zipped.namelist()) == len(set(zipped.namelist()))
+        markers = [name for name in zipped.namelist() if name.endswith(".MISSING.txt")]
+        assert len(markers) == 1
+        assert all(b"internal/route" not in zipped.read(name) for name in zipped.namelist())
+        manifest = json.loads(zipped.read("_meta/manifest.json"))
+        for record in manifest["files"]:
+            assert hashlib.sha256(zipped.read(record["path"])).hexdigest() == record["sha256"]

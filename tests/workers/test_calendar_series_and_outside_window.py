@@ -6,12 +6,13 @@ series but only 60 series masters were stored, so 99 series could not be restore
 series; and events older than 2 years or more than 1 year ahead (the calendarView window) were not
 backed up at all (holiday calendars: 70 stored vs 94-154 in Graph).
 
-Helpers are loaded by AST (not import) to avoid the workers' heavy import side effects."""
+Only the backup worker requires AST extraction. Calendar codecs import independently."""
 from __future__ import annotations
 
 import ast
 import asyncio
 import pathlib
+import importlib.util
 import re
 from types import SimpleNamespace
 
@@ -28,7 +29,14 @@ def _load(path, name, *dependencies):
 
 
 rows_for = _load("workers/backup-worker/main.py", "_calendar_series_and_single_rows")
-children_to_skip = _load("workers/restore-worker/main.py", "_series_children_restored_by_master")
+spec = importlib.util.spec_from_file_location(
+    "calendar_codecs", _ROOT / "workers/restore-worker/calendar_restore.py",
+)
+calendar = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(calendar)
+children_to_skip = calendar._series_children_restored_by_master
+event_to_ics = calendar._event_to_ics
+series_members = calendar._ics_series_members
 
 
 class Graph:
@@ -92,13 +100,6 @@ def test_calendar_rows_already_stored_unchanged_are_not_stored_again():
     ]
     stored = {"SAME": "k1", "EDITED": "k2-old", "OCC": "k3", "STUB": None, "GONE": "k9"}
     assert [r[2] for r in drop_unchanged(rows, stored)] == ["EDITED", "NEW", "STUB", "GONE"]
-
-
-event_to_ics = _load(
-    "workers/restore-worker/main.py", "_event_to_ics",
-    "_ics_escape", "_ics_datetime", "_ics_recurrence_rule", "_ics_cancelled_occurrences",
-    "_calendar_cancelled_dates",
-)
 
 
 def test_ics_export_preserves_daily_series_end_date():
@@ -271,13 +272,6 @@ def test_ics_cancellation_for_all_day_series_has_date_value_type():
     assert "DTEND;VALUE=DATE:20261111" in lines
     assert "RRULE:FREQ=DAILY;INTERVAL=1;UNTIL=20261115" in lines
     assert "EXDATE;VALUE=DATE:20261112" in lines
-
-
-series_members = _load(
-    "workers/restore-worker/main.py", "_ics_series_members",
-    "_ics_escape", "_ics_datetime", "_ics_recurrence_rule", "_ics_cancelled_occurrences",
-    "_calendar_cancelled_dates", "_ics_moved_exclusion",
-)
 
 
 def _ics_rows(*events):

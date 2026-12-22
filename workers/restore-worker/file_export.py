@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import time
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, List, Optional
@@ -33,6 +34,16 @@ def _container(item, default: str) -> str:
         return default
     from shared.azure_storage import azure_storage_manager
     return azure_storage_manager.get_container_name(str(item.tenant_id), "group-mailbox")
+
+
+async def _drive_chunks(item, shard, container, path, block_size):
+    """Check each captured file before the ZIP can commit its directory."""
+    from shared.drive_integrity import verified_drive_stream
+    from mail_export import _member_bytes
+    async with aclosing(_member_bytes((item.name, container, path), shard, block_size)) as chunks:
+        async with aclosing(verified_drive_stream(item, chunks, item.content_size)) as verified:
+            async for chunk in verified:
+                yield chunk
 
 
 @dataclass
@@ -64,10 +75,14 @@ class FileFolderExportTask:
         path_max_len: int,
         sanitize_chars: str,
         manifest,
+        shard_manager=None,
+        block_size=4 * 1024 * 1024,
     ):
         self.folder_name = folder_name
         self.items = items
         self.shard = shard
+        self.shard_manager = shard_manager
+        self.block_size = block_size
         self.source_container = source_container
         self.dest_container = dest_container
         self.missing_policy = missing_policy
@@ -76,14 +91,14 @@ class FileFolderExportTask:
         self.sanitize_chars = sanitize_chars
         self.manifest = manifest
 
-    async def _resolve_blob_path(self, item) -> Optional[str]:
+    async def _resolve_blob_path(self, item, source) -> Optional[str]:
         bp = getattr(item, "blob_path", None)
         if bp:
             return bp
         try:
             snap_id = str(getattr(item, "snapshot_id", "") or "")
             ext_id = getattr(item, "external_id", "") or ""
-            async for name in self.shard.list_blobs(self.source_container):
+            async for name in source.list_blobs(_container(item, self.source_container)):
                 if snap_id and snap_id in name and name.endswith(f"/{ext_id}"):
                     return name
         except Exception:
@@ -145,8 +160,15 @@ class FileFolderExportTask:
                 getattr(item, "item_type", None) == "SHAREPOINT_LIST_ITEM"
                 and isinstance(extra, dict) and extra.get("typed_list_item") is True
             )
+            drive_file = getattr(item, "item_type", None) in {"FILE", "ONEDRIVE_FILE", "SHAREPOINT_FILE", "FILE_VERSION"}
+            source = self.shard
+            if drive_file and self.shard_manager and getattr(item, "backend_id", None):
+                # A shard index alone points at the current backend, which
+                # can differ from the backend of any file in this folder.
+                from shared.azure_storage import with_item_resource
+                source = self.shard_manager.get_shard_for_item(await with_item_resource(item))
             # These rows deliberately have no file bytes. Don't search storage for an old pseudo-file.
-            blob_path = None if typed_list_row else await self._resolve_blob_path(item)
+            blob_path = None if typed_list_row else await self._resolve_blob_path(item, source)
             if not blob_path:
                 # No blob_path doesn't always mean "not backed up" — some
                 # item types hold their payload directly in
@@ -158,7 +180,7 @@ class FileFolderExportTask:
                 # selections (files + list items in one folder) produce
                 # a complete archive.
                 raw_payload = None
-                if isinstance(extra, dict):
+                if not drive_file and isinstance(extra, dict):
                     candidate = extra.get("raw")
                     if isinstance(candidate, (dict, list)) and candidate:
                         raw_payload = candidate
@@ -236,7 +258,12 @@ class FileFolderExportTask:
             )
             unique = resolve_arcname_collision(safe, external_id=ext_id, used=used_arcnames)
 
-            result.produced_members.append((unique, _container(item, self.source_container), blob_path))
+            container = _container(item, self.source_container)
+            if drive_file:
+                chunks = _drive_chunks(item, source, container, blob_path, self.block_size)
+                result.produced_members.append((unique, chunks))
+            else:
+                result.produced_members.append((unique, container, blob_path))
             result.exported_count += 1
             if self.manifest:
                 self.manifest.record_success(
@@ -385,7 +412,9 @@ class FileExportOrchestrator:
 
     async def _zip_assembly_run(self) -> dict:
         groups = self._partition_by_folder_and_shard()
-        completed = set(self.checkpoint.get("completed_folders", []))
+        # Folder tasks only prepare in-memory members. A retry must rebuild
+        # every member since there is no persisted partial ZIP to append to.
+        self.checkpoint["completed_folders"] = []
         sem = asyncio.Semaphore(self.parallelism)
 
         async def _run_one(folder_name, shard_index, items):
@@ -394,7 +423,7 @@ class FileExportOrchestrator:
                 task = FileFolderExportTask(
                     folder_name=folder_name,
                     items=items,
-                    shard=shard,
+                    shard=shard, shard_manager=self.shard_manager, block_size=self.block_size,
                     source_container=self.source_container,
                     dest_container=self.dest_container,
                     missing_policy=self.missing_policy,
@@ -410,8 +439,7 @@ class FileExportOrchestrator:
             self.checkpoint["completed_folders"] = cp_folders
             return shard_index, shard, tr
 
-        remaining = {k: v for k, v in groups.items() if k[0] not in completed}
-        per_group = await asyncio.gather(*(_run_one(fn, si, items) for (fn, si), items in remaining.items()))
+        per_group = await asyncio.gather(*(_run_one(fn, si, items) for (fn, si), items in groups.items()))
 
         dest_shard_index = 0
         dest_shard = self.shard_manager.get_default_shard()
@@ -420,8 +448,9 @@ class FileExportOrchestrator:
             dest_shard = per_group[0][1]
 
         all_members = []
-        for _si, _shard, folder_result in per_group:
-            all_members.extend(folder_result.produced_members)
+        for _, source, folder_result in per_group:
+            for member in folder_result.produced_members:
+                all_members.append((*member, source) if len(member) == 3 else member)
 
         zip_blob_path = f"{self.job_id}/export_{int(_time.time())}.zip"
         manifest_bytes = self.manifest.to_json() if self.manifest else b"{}"

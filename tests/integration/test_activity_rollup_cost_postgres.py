@@ -162,7 +162,7 @@ async def _seed_feed(seed):
 # Captured from the rollup BEFORE the rewrite (6cb87e0) and checked by hand against the seed:
 # A misses only the OneDrive (chats deferred, chats held, calendar unlicensed); B's malformed lists
 # are ignored; C is keyed by its job id; D waits on Tier-2 discovery.
-_ZERO = dict(any_cancelled=False, any_preemptive=False, single_resource_name=None, single_resource_type=None,
+_ZERO = dict(actor_email=None, partial_reason=None, partial_jobs=0, failed_jobs=0, any_cancelled=False, any_preemptive=False, single_resource_name=None, single_resource_type=None,
              entra_user_name=None, snap_done=0, snap_failed=0, snap_partial=0, snap_pending=0, snap_skipped=0,
              parts_pending=0, missing_t2=0, skipped_no_license=0, discovery_pending=False, exclusion_count=0, exclusions=None,
              capture_is_onedrive=False, capture_progress_known=False,
@@ -174,7 +174,7 @@ LOCKED_ROWS = {
                       skipped_no_license=1, parts_pending=1, snap_total=4, snap_done=1, snap_skipped=1,
                       snap_partial=1, snap_failed=1, tier1_total=2, tier1_terminal=2, tier2_total=9,
                       tier2_terminal=2, capture_is_onedrive=True),
-    "B": _ZERO | dict(jobs=["B:1", "B:2"], all_jobs_terminal=False, any_job_completed=False, any_job_failed=True,
+    "B": _ZERO | dict(jobs=["B:1", "B:2"], failed_jobs=1, all_jobs_terminal=False, any_job_completed=False, any_job_failed=True,
                       any_tier2_jobs=True, batch_recent=False, bytes_added=Decimal(14), items_added=6,
                       entra_user_count=1, entra_user_name="ENTRA_USER 3", total_resource_count=2,
                       expected_count=2, parts_pending=1, snap_total=2, snap_failed=1, snap_pending=1,

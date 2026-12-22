@@ -682,9 +682,11 @@ class _StoreFacade:
 
     async def head_blob(self, container_name, blob_path):
         """Strict probe: None only on confirmed-absent; store errors
-        (e.g. BackendUnreachableError) propagate. The underlying
-        ``get_properties`` already has these semantics — this alias
-        keeps parity with AzureStorageShard.head_blob."""
+        (e.g. BackendUnreachableError) propagate. Azure's legacy
+        get_properties suppresses transport errors, so prefer its strict probe."""
+        strict = getattr(self._store, "head_blob", None)
+        if strict is not None:
+            return await strict(container_name, blob_path)
         return await self.get_blob_properties(container_name, blob_path)
 
     async def delete_blob(self, container_name, blob_path):

@@ -134,7 +134,7 @@ class _KeysetSession:
 
 
 def _run_sweep(monkeypatch, session) -> Dict[str, int]:
-    async def _fake_delete(sess, snap_ids, *, audit_events=None):
+    async def _fake_delete(sess, snap_ids, *, audit_events=None, policy_context=None):
         return 0
 
     monkeypatch.setattr(rc, "_delete_snapshots", _fake_delete)
@@ -233,8 +233,12 @@ def test_page_size_is_read_at_call_time(monkeypatch):
 # ── the per-tenant error line ───────────────────────────────────────────
 
 class _TenantSession:
-    def __init__(self, tenants):
+    def __init__(self, tenants, events):
         self._tenants = tenants
+        self.events = events
+
+    def add(self, event):
+        self.events.append(event)
 
     async def execute(self, statement, *a, **kw):
         return _Result(self._tenants)
@@ -249,9 +253,10 @@ class _Factory:
 
     def __init__(self, tenants):
         self._tenants = tenants
+        self.events = []
 
     def __call__(self):
-        session = _TenantSession(self._tenants)
+        session = _TenantSession(self._tenants, self.events)
 
         class _Ctx:
             async def __aenter__(self_):
@@ -270,14 +275,18 @@ def test_tenant_failure_is_printed_with_its_type_and_the_others_still_run(monkey
     bad, good = SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4())
     msg = 'portal "__asyncpg_portal_1" does not exist'
 
-    async def _enforce(session, tenant_id):
+    async def _enforce(session, tenant_id, *, run):
         if tenant_id == bad.id:
             raise RuntimeError(msg)
         return {"checked_resources": 3, "held": 0, "deleted_snapshots": 2, "kept_snapshots": 1}
 
     monkeypatch.setattr(rc, "enforce_retention_for_tenant", _enforce)
 
-    results = asyncio.run(rc.enforce_retention_all_tenants(_Factory([bad, good])))
+    factory = _Factory([bad, good])
+    results = asyncio.run(rc.enforce_retention_all_tenants(factory))
+    failure, = factory.events
+    assert failure.tenant_id == bad.id and failure.outcome == "FAILURE"
+    assert msg not in str(failure.details)
 
     out = capsys.readouterr().out
     assert f"[RETENTION] ERROR tenant={bad.id}: RuntimeError: {msg}" in out

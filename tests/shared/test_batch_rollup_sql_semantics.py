@@ -106,6 +106,11 @@ CREATE TABLE snapshot_partitions (
     bytes_uploaded bigint DEFAULT 0,
     payload json
 );
+CREATE TABLE backup_batches (
+    id uuid PRIMARY KEY,
+    tenant_id uuid,
+    actor_email text
+);
 CREATE TABLE batch_pending_users (
     batch_id uuid,
     user_id uuid,

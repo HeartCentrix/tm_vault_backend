@@ -40,14 +40,31 @@ async def _state(store, scope):
         return job, snap
 
 
+ACTOR = {"id": "90fcb408-4315-4dda-aab8-8e20c108ce55", "email": "operator@example.invalid"}
+
+
+@pytest.fixture()
+def cancel_events(monkeypatch):
+    import httpx
+    events = []
+
+    async def post(self, url, **kwargs):
+        if kwargs.get("json", {}).get("action") == "BACKUP_CANCELLED":
+            events.append(kwargs["json"])
+        return httpx.Response(200)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    return events
+
+
 async def _cancel(js, store, job_id):
     async with store.factory() as db:      # as get_db: commit after the handler returns
-        response = await js.cancel_job(str(job_id), db)
+        response = await js.cancel_job(str(job_id), db, user=ACTOR)
         await db.commit()
         return response
 
 
-async def test_cancel_answers_while_an_archive_holds_the_job_and_lands_after_it(store, js, monkeypatch):
+async def test_cancel_answers_while_an_archive_holds_the_job_and_lands_after_it(store, js, monkeypatch, cancel_events):
     monkeypatch.setattr(js, 'CANCEL_LOCK_WAIT_S', 0.5, raising=False)
     monkeypatch.setattr(js, 'cancel_session_factory', lambda: store.factory, raising=False)
     scope = await store.new_scope()
@@ -72,20 +89,22 @@ async def test_cancel_answers_while_an_archive_holds_the_job_and_lands_after_it(
             break
         await asyncio.sleep(0.1)
     assert job.status == models.JobStatus.CANCELLED
+    assert cancel_events[0]["actor_id"] == ACTOR["id"] and cancel_events[0]["actor_email"] == ACTOR["email"]
     assert snap.status == models.SnapshotStatus.FAILED and snap.extra_data.get('cancelled_at')
 
 
-async def test_cancel_without_a_busy_parent_is_still_immediate(store, js, monkeypatch):
+async def test_cancel_without_a_busy_parent_is_still_immediate(store, js, monkeypatch, cancel_events):
     monkeypatch.setattr(js, 'CANCEL_LOCK_WAIT_S', 0.5, raising=False)
     scope = await store.new_scope()
     job, _ = await _state(store, scope)
     response = await _cancel(js, store, job.id)
     assert response is None or response.status_code == 204
+    assert cancel_events[0]["actor_id"] == ACTOR["id"]
     job, snap = await _state(store, scope)
     assert job.status == models.JobStatus.CANCELLED and snap.extra_data.get('cancelled_at')
 
 
-async def test_a_requested_cancel_whose_finisher_died_is_finished_at_startup(store, js, monkeypatch):
+async def test_a_requested_cancel_whose_finisher_died_is_finished_at_startup(store, js, monkeypatch, cancel_events):
     monkeypatch.setattr(js, 'CANCEL_LOCK_WAIT_S', 0.5)
     monkeypatch.setattr(js, 'cancel_session_factory', lambda: store.factory)
     scope = await store.new_scope()
@@ -100,3 +119,4 @@ async def test_a_requested_cancel_whose_finisher_died_is_finished_at_startup(sto
             break
         await asyncio.sleep(0.1)
     assert job.status == models.JobStatus.CANCELLED and snap.extra_data.get('cancelled_at')
+    assert cancel_events[0]["actor_type"] == "UNKNOWN"

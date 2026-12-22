@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 import test_chat_catalogue_postgres as catalogue
 import test_copy_worker_handoff_postgres as handoff
-from shared import copy_workflow, models
+from shared import copy_workflow, database, models
 from shared.provider_read import ProviderReadError
 from shared.provider_runtime import ProviderWorkRunner
 from shared.storage.router import router
@@ -42,6 +42,8 @@ class Contacts:
 async def test_incomplete_walk_keeps_the_active_cursor_and_next_job_recovers(store, bw, monkeypatch):
     monkeypatch.setenv("PROVIDER_WORK_ENABLED", "true")
     monkeypatch.setattr(bw, "async_session_factory", store.factory)
+    # Progress updates import the factory at call time. Keep them on this test loop and schema.
+    monkeypatch.setattr(database, "async_session_factory", store.factory)
     monkeypatch.setattr(copy_workflow, "async_session_factory", store.factory)
     monkeypatch.setattr(router, "_active_backend_id", str(store.backend))
     monkeypatch.setattr(bw.settings, "BACKUP_CONTACTS_INCLUDE_DELETED", False)

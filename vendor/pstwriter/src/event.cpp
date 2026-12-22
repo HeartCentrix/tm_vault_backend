@@ -74,6 +74,7 @@ constexpr uint16_t kSenderAddressType        = 0x0C1Eu;
 constexpr uint16_t kSenderEmailAddress       = 0x0C1Fu;
 
 constexpr uint16_t kBody                     = 0x1000u;
+constexpr uint16_t kInternetCodepage         = 0x3FDEu;
 constexpr uint16_t kBodyHtml                 = 0x1013u;
 
 constexpr uint16_t kCreationTime             = 0x3007u;
@@ -246,6 +247,7 @@ MailPcResult buildEventPcImpl(const graph::GraphEvent&  e,
     } else if (e.body.contentType == graph::BodyType::Html && !e.body.content.empty()) {
         const auto& s = e.body.content;
         vector<uint8_t> bytes(s.begin(), s.end());  // raw UTF-8
+        pb.addInt32(pid_event::kInternetCodepage, 65001u);  // UTF-8
         pb.addBinary(pid_event::kBodyHtml, std::move(bytes));
         if (!e.bodyPreview.empty())
             pb.addUnicodeString(pid_event::kBody, e.bodyPreview);

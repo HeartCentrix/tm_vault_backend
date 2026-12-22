@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from test_chat_catalogue_postgres import store  # noqa: I001 (sets the test environment first)
+from test_chat_catalogue_reads import export_scope, snapshot_api  # noqa: F401
 from shared import chat_catalogue_entry, models
 from test_chat_shared_capture_owner import Source as _Source, members, message
 
@@ -128,7 +129,8 @@ async def test_rejoined_user_sees_from_the_rejoin_again(store, backup):
     assert with_history == {"after-rejoin", "rejoin", "after-leave"}
 
 
-async def test_a_former_members_chat_microsoft_refuses_fails_like_any_refused_chat(store, backup, members):
+@pytest.mark.parametrize("donor", [False, True])
+async def test_a_former_members_chat_microsoft_refuses_fails_like_any_refused_chat(store, backup, members, donor):
     from shared.chat_capture_graph import ChatGraphError
     sources, snapshot, job, _ = members
 
@@ -138,9 +140,63 @@ async def test_a_former_members_chat_microsoft_refuses_fails_like_any_refused_ch
             raise ChatGraphError("The chat is no longer accessible.", status_code=403)
             yield []
 
+    batch = await job()
+    if donor:
+        run, _ = backup
+        await run(X, Source(X, [member(X)], LEFT), batch=batch, full=True)
     sources[L] = Refused(L, [member(X)], LEFT)
-    resource, snap = await snapshot(L, await job())
+    resource, snap = await snapshot(L, batch)
     result = await chat_catalogue_entry.run_chat_catalogue_resource(
         resource_id=resource, snapshot_id=snap, writer_enabled=True, graph_client=object(),
         session_factory=store.factory, storage=_storage(store), concurrency=2, full_backup=True)
     assert result["outcome"] != "complete" and await backed_up(store, snap) == set()
+
+
+@pytest.mark.parametrize("donor", [False, True])
+async def test_former_member_without_event_evidence_keeps_no_undated_messages(store, backup, donor):
+    run, job = backup
+    batch = await job()
+    undated = {"id": "undated", "body": {"content": "unknown date"}, "attachments": []}
+    rows = [message("recent", "2026-12-04T10:00:00Z"), undated]
+    if donor:
+        _, _, captured = await run(X, Source(X, [member(X)], rows), batch=batch, full=True)
+        assert captured == {"recent", "undated"}
+    _, _, ids = await run(L, Source(L, [member(X)], rows), batch=batch, full=True)
+    assert ids == set()
+
+
+@pytest.mark.parametrize("keeps_prior", [True, False])
+async def test_departed_export_never_inherits_the_prior_unrestricted_inventory(
+        store, backup, snapshot_api, export_scope, monkeypatch, keeps_prior):
+    from shared.chat_capture_graph import ChatGraphError
+    monkeypatch.setattr(chat_catalogue_entry, "DEPARTED_EXPORT_KEEPS_PRIOR", keeps_prior)
+
+    class ExportOnly(Source):
+        async def iter_message_pages(self, chat_id):
+            raise ChatGraphError("Membership read refused", status_code=403)
+            yield []
+
+        async def export_messages(self, since, until, chats):
+            assert chats == {GROUP}
+            return {GROUP: [{**LEFT[-1], "chatId": GROUP}]}
+
+    run, _ = backup
+    resource, _, before = await run(L, Source(L, [member(X), member(L)], LEFT), full=True)
+    assert "after-leave" in before
+    _, snap, visible = await run(L, ExportOnly(L, [member(X)], LEFT), resource=resource, full=True)
+    if keeps_prior:   # decision D4, as on master: nothing the backup had is lost
+        assert visible == before
+        return
+    assert visible == {"before-leave"}
+    async with store.factory.begin() as db:
+        (await db.get(models.Snapshot, snap)).status = models.SnapshotStatus.COMPLETED
+        await db.flush()
+        browse = await snapshot_api.list_snapshot_messages(
+            str(snap), page=1, size=10, chatId=GROUP, folder=None, search=None, db=db)
+        assert [row["externalId"] for row in browse["content"]] == ["before-leave"]
+        search = await snapshot_api.search_snapshot_items(str(resource), query="after-leave",
+            item_type=None, folder_path=None, snapshot_id=str(snap), page=1, size=10, db=db)
+        assert search.totalElements == 0
+        export = await export_scope.resolve(db, resource_id=resource, snapshot_ids=[snap],
+                                            thread_path=None, item_ids=[], chat_id=GROUP)
+        assert [row.extra_data["raw"]["id"] for row in export.messages] == ["before-leave"]

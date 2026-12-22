@@ -231,3 +231,15 @@ def test_snapshot_browse_routes_reach_snapshot_service(path):
     response = tc.get(path + "?page=1")
     assert response.status_code == 200
     assert [str(r.url) for r in fake.sent] == [_gw.SERVICES["snapshot"] + path + "?page=1"]
+
+
+def test_recovery_routes_match_browser_contract(recovery_contract):
+    from starlette.routing import Match
+
+    for signature in [*recovery_contract["routes"].values(), "GET /exports/{job_id}/download"]:
+        method, path = signature.split()
+        path = "/api/v1" + path.replace("{job_id}", recovery_contract["partial"]["jobId"])
+        scope = {"type": "http", "method": method, "path": path}
+        matches = [route for route in _gw.app.routes if route.matches(scope)[0] == Match.FULL]
+        assert len(matches) == 1, (signature, matches)
+        assert matches[0].path == "/api/v1" + signature.split()[1]

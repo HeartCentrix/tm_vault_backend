@@ -103,7 +103,7 @@ async def test_emits_audit_and_deletes_when_permitted(monkeypatch):
     tid, pol, res, recent, old1, old2 = _scenario()
     sess = _FakeSession([pol], [res], [recent, old1, old2])
     recorded = {}
-    async def _fake_delete(session, ids, *, audit_events=None):
+    async def _fake_delete(session, ids, *, audit_events=None, policy_context=None):
         recorded["ids"] = set(ids)
         for sid in ids:
             session.add(audit_events[sid])
@@ -128,6 +128,12 @@ async def test_dryrun_emits_no_audit_and_no_delete(monkeypatch):
         called["n"] += 1
         return len(ids)
     monkeypatch.setattr(rc, "_delete_snapshots", _fake_delete)
+    async def plan(session, ids, *, preview_repairs, policy_context):
+        assert policy_context == (res, pol)
+        assert preview_repairs == set()
+        return list(ids), {}
+
+    monkeypatch.setattr(rc, "_snapshot_prune_plan", plan)
     monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", False)
 
     stats = await rc.enforce_retention_for_tenant(sess, tid)

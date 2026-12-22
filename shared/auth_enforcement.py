@@ -274,6 +274,7 @@ def require_principal(request: Request) -> dict:
     p = _principal_from_request(request)
     if p is None:
         raise HTTPException(status_code=401, detail="Authentication required")
+    request.scope["tmvault_audit_actor"] = p
     return p
 
 

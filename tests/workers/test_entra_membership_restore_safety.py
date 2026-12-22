@@ -132,3 +132,43 @@ async def test_legacy_group_membership_without_completeness_flag_is_replayed_add
     assert summary["members_preserved"] == 1
     assert summary["members_legacy_additive"] == 1
     assert summary["members_skipped"] == summary["members_failed"] == summary["members_removed"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_rebind_recreated_user_and_nested_group_to_group_and_admin_unit(resume):
+    from uuid import uuid4
+    user, nested, root, unit, failed = [str(uuid4()) for _ in range(5)]
+    targets = {source: str(uuid4()) for source in (user, nested, root, unit)}
+
+    def row(kind, source, *members):
+        raw = {"id": source, "displayName": "test", "_members_complete": True,
+               "_members": [{"id": member} for member in members]}
+        return SimpleNamespace(id=str(uuid4()), external_id=source, item_type="ENTRA_DIR_" + kind,
+                               extra_data={"raw": raw})
+
+    items = [row("GROUP", root, user.upper(), nested, failed, PRESENT), row("USER", user),
+             row("GROUP", nested), row("USER", failed), row("ADMIN_UNIT", unit, nested, user)]
+    graph = Mock(GRAPH_URL=BASE, _post=AsyncMock(), _delete=AsyncMock())
+
+    async def pages(url, params):
+        yield {"value": [{"id": PRESENT}]}
+
+    graph._iter_pages = pages
+    prior = {it.id: ("done", targets[it.external_id], None)
+             for it in items if resume and it.external_id in targets}
+    receipts = SimpleNamespace(load=AsyncMock(return_value=prior), mark=AsyncMock())
+    engine = EntraRestoreEngine(graph, None, receipts=receipts)
+    engine._sieve_section = AsyncMock(return_value={it.external_id: (False, None) for it in items})
+    engine._create_dispatch = AsyncMock(side_effect=lambda kind, raw: targets.get(raw["id"]))
+    summary = await engine.run(items)
+    assert summary["failed"] == 1
+    assert summary["members_skipped"] == 1
+    assert summary["members_added"] == 4
+    assert engine._create_dispatch.await_count == (1 if resume else 5)
+    actual = {(c.args[0], c.args[1]["@odata.id"]) for c in graph._post.await_args_list}
+    assert actual == {(f"{BASE}/{path}/{targets[container]}/members/$ref",
+                       f"{BASE}/directoryObjects/{targets[member]}")
+                      for path, container in (("groups", root), ("directory/administrativeUnits", unit))
+                      for member in (user, nested)}
+    graph._delete.assert_not_awaited()

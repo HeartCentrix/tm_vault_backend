@@ -6,8 +6,8 @@ so mutation-audit coverage is structural and complete rather than a per-handler
 call that a new route can silently forget. Rich domain-specific emits
 (``BACKUP_TRIGGERED``, ``RESTORE_TRIGGERED``, ...) stay where they are; this is
 the backstop underneath them, and semantic auth events (``LOGIN_SUCCESS`` etc.)
-are emitted directly by auth-service — which is why ``/api/v1/auth`` is excluded
-here (no duplicate rows).
+are emitted directly by auth-service. Only data source consent callbacks
+are included under ``/api/v1/auth``.
 
 Why pure ASGI and not ``BaseHTTPMiddleware``: BaseHTTPMiddleware buffers the
 response, which breaks streaming downloads (snapshot-service item content) and
@@ -28,7 +28,7 @@ import logging
 import re
 from typing import Iterable, Optional, Set
 
-from shared import audit
+from shared import audit, admin_audit
 
 log = logging.getLogger("tmvault.audit.mw")
 
@@ -156,9 +156,11 @@ class AuditMiddleware:
         service_name: str,
         exclude_prefixes: Optional[Iterable[str]] = None,
         extra_excludes: Iterable[str] = (),
+        only_prefix: Optional[str] = None,
     ) -> None:
         self.app = app
         self.service_name = service_name
+        self.only_prefix = only_prefix
         # extra_excludes unions with the defaults so a caller can suppress a
         # high-frequency machine endpoint (graph-proxy's /graph passthrough,
         # progress-tracker's per-tick /api/v1/progress writes) without having
@@ -179,10 +181,17 @@ class AuditMiddleware:
             return
         method = scope.get("method", "").upper()
         path = scope.get("path", "") or ""
-        if method not in _MUTATING or self._excluded(path):
+        if method not in _MUTATING or (self.only_prefix and not path.startswith(self.only_prefix)):
+            await self.app(scope, receive, send)
+            return
+        label = admin_audit.operation(method, _template_and_target(path)[0])
+        # Consent callbacks change configured data sources. Login, refresh
+        # and logout already emit their own semantic events.
+        if self._excluded(path) and not (label and path.startswith("/api/v1/auth/")):
             await self.app(scope, receive, send)
             return
 
+        info, token = admin_audit.begin(label)
         status_holder = {"code": 0}
 
         async def send_wrapper(message):
@@ -193,15 +202,14 @@ class AuditMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         except Exception:
-            # Never swallow the app's own error — record it as a failed
-            # mutation attempt and re-raise so the normal 500 path runs. If the
-            # response had already started (mid-stream failure) keep the status
-            # the client actually saw rather than overwriting it with 500.
-            _fire(self._emit(scope, method, path, status_holder["code"] or 500))
+            _fire(self._emit(scope, method, path, 500 if info else status_holder["code"] or 500, info))
             raise
-        _fire(self._emit(scope, method, path, status_holder["code"]))
+        else:
+            _fire(self._emit(scope, method, path, status_holder["code"], info))
+        finally:
+            admin_audit.end(token)
 
-    async def _emit(self, scope, method: str, path: str, status: int) -> None:
+    async def _emit(self, scope, method: str, path: str, status: int, info=None) -> None:
         try:
             headers = {}
             for k, v in scope.get("headers", []) or []:
@@ -210,10 +218,33 @@ class AuditMiddleware:
                 except Exception:
                     continue
             token = _extract_token(headers)
-            actor_id, actor_email, org_id, actor_type = _actor_from_token(token)
+            principal = scope.get("tmvault_audit_actor") or scope.get("tmvault_user")
+            if principal:
+                actor_id, actor_email, org_id = principal.get("id"), principal.get("email"), principal.get("org_id")
+                if principal.get("_principal") == "internal":
+                    actor_email = None
+                actor_type = "SYSTEM" if principal.get("_principal") == "internal" else "USER"
+            else:
+                actor_id, actor_email, org_id, actor_type = _actor_from_token(token)
             templated, resource_type, resource_id, tenant_id = _template_and_target(path)
             client = scope.get("client") or (None, None)
             outcome = "SUCCESS" if 0 < status < 400 else "FAILURE"
+            if info:
+                if resource_id and not _UUID_RE.fullmatch(resource_id):
+                    resource_id = None
+                if tenant_id and not _UUID_RE.fullmatch(tenant_id):
+                    tenant_id = None
+                first = next(iter(info["changes"]), {})
+                # A rejected request may refer to a nonexistent tenant. Its
+                # requested UUID is preserved in the path, outside the FK.
+                tenant_id = first.get("tenant_id") or (tenant_id if outcome == "SUCCESS" else None)
+                if len(info["changes"]) > 1 and not resource_id:
+                    # Bulk updates may cross tenants. Do not identify the entire
+                    # operation by a single arbitrary resource.
+                    if any(c.get("tenant_id") != tenant_id for c in info["changes"]) or info["write_count"] > len(info["changes"]):
+                        tenant_id = None
+                elif not resource_id and first.get("id"):
+                    resource_type, resource_id = first["table"], first["id"]
             await audit.emit_audit_event(
                 action=f"{method} {templated}",
                 actor_type=actor_type,
@@ -225,6 +256,7 @@ class AuditMiddleware:
                 resource_id=resource_id,
                 outcome=outcome,
                 details={
+                    **({"admin_change": info} if info else {}),
                     "method": method,
                     "path": path,
                     "status": status,

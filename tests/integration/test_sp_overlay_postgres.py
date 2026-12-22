@@ -261,6 +261,8 @@ async def test_previous_rows_and_lists_are_read_through_the_overlay(site):
     rows = await site.worker._previous_sp_rest_rows(snap, SITE)
     assert sorted(rows) == ["assets:0", "assets:1", "assets:2", "tasks:1", "tasks:2", "tasks:3"]
     assert rows["tasks:2"]["row_version"] == "2"
+    assert rows["assets:0"]["backend_id"] == snap.backend_id
+    assert {"content_checksum", "encryption_key_id", "backup_version"} <= rows["assets:0"].keys()
     prior_id, lists = await site.worker._previous_sp_lists(snap, SITE)
     assert prior_id == sid and sorted(lists) == ["assets", "tasks"]
 
@@ -314,3 +316,23 @@ async def test_a_retried_run_of_an_overlay_recomputes_it(site):
     await site.worker._finish_sp_overlay(sid, overlay)
     assert await site.base_of(sid) == base and await site.removed(sid) == 0
     assert "assets:2" in {row[1] for row in await site.effective(sid)}
+
+
+async def test_nul_in_list_metadata_does_not_merge_distinct_rows(site):
+    from shared.sp_overlay import build_sp_overlay
+
+    def row(key, note):
+        return ("SHAREPOINT_LIST_ITEM", key, key, "/", {
+            "source": "sp_rest", "site_id": "site", "list_id": "list", "note": note})
+
+    base = await site.snapshot()
+    await site.write(base, [row("same", "\0"), row("changed", "\0"), row("inherited", "\0")])
+    await site.settle(base)
+    target = await site.snapshot()
+    await site.write(target, [row("same", "\0"), row("changed", "\ufffd")])
+    async with site.factory.begin() as db:
+        result, reason = await build_sp_overlay(db, target_snapshot_id=target, prior=base,
+                                               base=base, inherited={"site list"}, skip=set())
+        assert result, reason
+        assert result["own"] == 1 and result["removed"] == 0
+    assert await site.q("SELECT external_id FROM snapshot_items WHERE snapshot_id=:s", s=target) == [("changed",)]

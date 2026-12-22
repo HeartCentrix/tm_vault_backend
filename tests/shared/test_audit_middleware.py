@@ -228,3 +228,38 @@ def test_streaming_body_not_buffered_and_passthrough_intact(recorder):
     start = [m for m in sent if m["type"] == "http.response.start"][0]
     assert start["status"] == 200
     assert len(recorder.events) == 1
+
+
+def test_verified_internal_principal_wins_over_unrelated_cookie(recorder, monkeypatch):
+    from shared.auth_enforcement import require_principal
+    from starlette.requests import Request
+    monkeypatch.setenv("INTERNAL_API_KEY", "synthetic-machine")
+    monkeypatch.setattr(mw, "_actor_from_token", lambda _: ("wrong", "wrong", None, "USER"))
+
+    async def endpoint(scope, receive, send):
+        require_principal(Request(scope))
+        await send({"type": "http.response.start", "status": 202})
+
+    app = mw.AuditMiddleware(endpoint, service_name="job-service")
+    scope = _scope("POST", "/api/v1/backups/trigger-bulk",
+                   {"cookie": "access_token=fixture", "x-internal-api-key": "synthetic-machine"})
+    _drive_sync(app, scope)
+    row, = recorder.events
+    assert row["actor_type"] == "SYSTEM" and row["actor_id"] is None
+    assert row["actor_email"] != "wrong"
+
+
+def test_bearer_dependency_not_misattributed_to_cookie(recorder, monkeypatch):
+    from shared import security
+    from starlette.requests import Request
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(security, "decode_token", lambda token, **kw: {"sub": token})
+
+    async def endpoint(scope, receive, send):
+        security.get_current_user_from_token(Request(scope), credentials=SimpleNamespace(credentials="bearer-user"))
+        await send({"type": "http.response.start", "status": 200})
+
+    app = mw.AuditMiddleware(endpoint, service_name="test")
+    _drive_sync(app, _scope(headers={"cookie": "access_token=cookie-user"}))
+    assert recorder.events[0]["actor_id"] == "bearer-user"

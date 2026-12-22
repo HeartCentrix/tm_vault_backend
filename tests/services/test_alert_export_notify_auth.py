@@ -42,7 +42,7 @@ from shared.security import create_access_token  # noqa: E402
 
 _PATH = "/api/v1/alerts/notify/export-completed"
 _BODY = {
-    "user_email": "someone@taylormorrison.com",
+    "user_email": "someone@example.invalid",
     "user_display_name": "Someone",
     "job_id": str(uuid.uuid4()),
     "status": "COMPLETED",
@@ -57,6 +57,10 @@ _KEY = "unit-test-internal-key"
 
 @pytest.fixture(autouse=True)
 def _internal_key(monkeypatch):
+    from unittest.mock import AsyncMock
+    import shared.audit
+    monkeypatch.setattr(shared.audit, "emit_audit_event", AsyncMock())
+    monkeypatch.setattr(_al, "send_email", AsyncMock())
     monkeypatch.setenv("INTERNAL_API_KEY", _KEY)
     _al.app.dependency_overrides.clear()
     yield
@@ -70,7 +74,7 @@ def _client() -> TestClient:
 def _user_token(roles=("USER",)) -> str:
     return create_access_token({
         "sub": str(uuid.uuid4()),
-        "email": "member@taylormorrison.com",
+        "email": "member@example.invalid",
         "roles": list(roles),
         "orgId": str(uuid.uuid4()),
         "tenantIds": [],
@@ -97,11 +101,15 @@ def test_internal_key_is_accepted():
     r = _client().post(_PATH, json=_BODY, headers={"X-Internal-Api-Key": _KEY})
     assert r.status_code == 202, r.text
     assert r.json() == {"queued": True}
+    assert _al.send_email.await_args.kwargs["to"] == _BODY["user_email"]
 
 
 def test_user_jwt_is_still_accepted():
     r = _client().post(_PATH, json=_BODY, headers={"Authorization": f"Bearer {_user_token()}"})
     assert r.status_code == 202, r.text
+    fields = _al.send_email.await_args.kwargs
+    assert fields["to"] == "member@example.invalid"
+    assert _BODY["download_url"] not in fields["body_text"]
 
 
 def test_internal_key_unset_does_not_open_the_route(monkeypatch):
@@ -109,3 +117,11 @@ def test_internal_key_unset_does_not_open_the_route(monkeypatch):
     monkeypatch.setenv("INTERNAL_API_KEY", "")
     r = _client().post(_PATH, json=_BODY, headers={"X-Internal-Api-Key": ""})
     assert r.status_code == 401
+
+
+@pytest.mark.parametrize("exc,code", [(_al.MailUnavailable(), 503), (RuntimeError("private"), 502)])
+def test_email_failure_is_not_acknowledged(exc, code):
+    _al.send_email.side_effect = exc
+    r = _client().post(_PATH, json=_BODY, headers={"X-Internal-Api-Key": _KEY})
+    assert r.status_code == code
+    assert "private" not in r.text
