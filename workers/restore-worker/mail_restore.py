@@ -30,7 +30,7 @@ from shared.mail_raw import attachment_parent, MailRawUnavailable, email_blob_re
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
-from shared._graph_retry import _is_retryable, _retry_after_seconds  # noqa: F401  (re-exported so mail tests work unchanged)
+from shared._graph_retry import _retry_after_seconds
 from shared.provider_read import ProviderReadBudget, ProviderReadError
 from shared.restore_passes import (ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed,
                                    restore_day, retry_throttled, write_may_have_run)
@@ -43,6 +43,15 @@ def _utc(iso: Optional[str]) -> datetime:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _resendable(exc: BaseException, idempotent: bool) -> bool:
+    """May this Graph write be sent again? 429 and 412 did not run, so always. 412: Exchange writes a new
+    message itself in the first seconds after its create and refuses a write that overlaps its own
+    (ErrorIrresolvableConflict, though we send no If-Match). A 5xx, timeout or dropped connection may
+    have run: only an idempotent write."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status in (412, 429) or (idempotent and write_may_have_run(exc))
 
 
 # ----- Mode enum-ish ---------------------------------------------------
@@ -99,6 +108,7 @@ class MailRestoreEngine:
         self.target = target_resource
         self._ours: Set[str] = set()   # message ids this job created: never taken for an unconfirmed create
         self._folder_error: Dict[str, str] = {}   # message external_id -> why its folder could not be resolved
+        self._unlisted: Dict[str, str] = {}   # folder id -> why its existing messages could not be listed
         self._folder_throttle: Dict[BucketKey, Exception] = {}   # bucket whose lookup Microsoft throttled: retry in a later pass
         # Real Graph user id for Microsoft Graph URL construction. Tier 1
         # mailbox rows (MAILBOX/SHARED_MAILBOX/ROOM_MAILBOX) store the
@@ -225,12 +235,12 @@ class MailRestoreEngine:
                 continue
             seen.add(fid)
             try:
-                out[fid] = await self.graph.list_folder_internet_message_ids(
+                out[fid] = await retry_throttled(lambda: self.graph.list_folder_internet_message_ids(
                     self.graph_user_id, fid,
-                )
+                ))
             except Exception as e:
                 print(f"[{self.worker_id}] [MAIL-RESTORE] sieve fetch failed for folder {fid}: {type(e).__name__}: {e}")
-                out[fid] = {}
+                self._unlisted[fid] = f"folder_listing_failed: {type(e).__name__}: {e}"[:300]
         return out
 
     # Allowlisted fields for the JSON create payload. Graph rejects /
@@ -342,6 +352,10 @@ class MailRestoreEngine:
                 reason=self._folder_error.get(msg_item.external_id, "target_archive_not_provisioned"),
             )
 
+        if folder_id in self._unlisted:   # existing or missing is unknown: a create could be a 2nd copy
+            return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
+                               outcome="failed", reason=self._unlisted[folder_id])
+
         if self.mode == MODE_SEPARATE and imid and imid in sieve.get(folder_id, {}):
             # Resumed job: this job's first run already created it in the folder.
             return ItemOutcome(item_id=str(msg_item.id), external_id=msg_item.external_id,
@@ -361,7 +375,7 @@ class MailRestoreEngine:
                         graph_message_id=existing_id,
                     )
                 except Exception as e:
-                    if _is_retryable(e) or is_throttle_failure(e):
+                    if _resendable(e, idempotent=True) or is_throttle_failure(e):
                         raise
                     return ItemOutcome(
                         item_id=str(msg_item.id),
@@ -400,33 +414,7 @@ class MailRestoreEngine:
                 reason="create_returned_no_id",
             )
 
-        # Restore original sender (Graph rewrites from/sender to mailbox
-        # owner on JSON create).
-        from_obj = raw.get("from") or raw.get("sender") or {}
-        ea = (from_obj or {}).get("emailAddress") or {}
-        try:
-            await self._throttled(lambda: self.graph.patch_sender_extended_properties(
-                self.graph_user_id,
-                new_id,
-                sender_name=ea.get("name"),
-                sender_address=ea.get("address"),
-            ), resend_5xx=True)
-        except Exception as e:
-            print(f"[{self.worker_id}] [MAIL-RESTORE] sender patch failed: {type(e).__name__}: {e}")
-
-        # Restore original sent/received timestamps — Graph stamps
-        # server-now on create and ignores the JSON payload's date
-        # fields, which would otherwise show every restored mail as
-        # "today" in Outlook.
-        try:
-            await self._throttled(lambda: self.graph.patch_original_timestamps(
-                self.graph_user_id,
-                new_id,
-                sent_iso=raw.get("sentDateTime"),
-                received_iso=raw.get("receivedDateTime"),
-            ), resend_5xx=True)
-        except Exception as e:
-            print(f"[{self.worker_id}] [MAIL-RESTORE] timestamp patch failed: {type(e).__name__}: {e}")
+        lost = await self.restore_sender_and_dates(self.graph, self.graph_user_id, new_id, raw, self.worker_id)
 
         # Attachments — reuse existing _replay_attachments which handles
         # fileAttachment / itemAttachment / referenceAttachment and sets
@@ -437,18 +425,41 @@ class MailRestoreEngine:
 
         moved_id = new_id
 
-        # Message stays (it exists in the mailbox) but missing attachments
-        # make it "partial": run() counts it as created AND failed so the
-        # job ends PARTIAL instead of COMPLETED.
-        reason = f"attachments_failed={att_failed}" if att_failed else None
+        # Message stays (it exists in the mailbox) but missing attachments,
+        # sender or dates make it "partial": run() counts it as created AND
+        # failed so the job ends PARTIAL instead of COMPLETED.
+        if att_failed:
+            lost.insert(0, f"attachments_failed={att_failed}")
         return ItemOutcome(
             item_id=str(msg_item.id),
             external_id=msg_item.external_id,
-            outcome="partial" if att_failed else "created",
+            outcome="partial" if lost else "created",
             graph_message_id=moved_id,
-            reason=reason,
+            reason="; ".join(lost) or None,
             attachments_failed=att_failed,
         )
+
+    @staticmethod
+    async def restore_sender_and_dates(graph, user_id: str, message_id: str, raw: Dict[str, Any],
+                                       worker_id: str = "") -> List[str]:
+        """Put the original sender and sent/received dates on a message just created: Graph stamps
+        the mailbox owner and server-now on create and ignores the payload's own fields. Returns
+        what could not be restored; the caller must report such a message, never count it clean."""
+        ea = (raw.get("from") or raw.get("sender") or {}).get("emailAddress") or {}
+        lost = []
+        for what, patch in (
+            ("sender", lambda: graph.patch_sender_extended_properties(
+                user_id, message_id, sender_name=ea.get("name"), sender_address=ea.get("address"))),
+            ("dates", lambda: graph.patch_original_timestamps(
+                user_id, message_id, sent_iso=raw.get("sentDateTime"), received_iso=raw.get("receivedDateTime"))),
+        ):
+            try:
+                await MailRestoreEngine._throttled(patch, resend_5xx=True)
+            except Exception as e:
+                print(f"[{worker_id}] [MAIL-RESTORE] {what} patch failed: {type(e).__name__}: {e}")
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                lost.append(f"{what}_not_restored: {f'HTTP {status}' if status else type(e).__name__}")
+        return lost
 
     # ---- MIME builder ----
 
@@ -741,8 +752,8 @@ class MailRestoreEngine:
 
     @staticmethod
     async def _throttled(call, resend_5xx: bool = False):
-        """Await ``call()``, retrying 429 (and 5xx only when ``resend_5xx``: the call is idempotent,
-        e.g. a PATCH — a 5xx'd create may have run, so resending it duplicates the item). Exchange
+        """Await ``call()``, retrying 429 / 412 (and 5xx / no answer only when ``resend_5xx``: the call is
+        idempotent, e.g. a PATCH — a 5xx'd create may have run, so resending it duplicates the item). Exchange
         throttling (4 concurrent requests per app per mailbox) is load, not failure:
         Retry-After is honoured and the budget is time waited, not tries —
         5 tries with 1-16 s backoff gave up after ~40 s and dropped mail
@@ -753,11 +764,11 @@ class MailRestoreEngine:
             try:
                 return await call()
             except Exception as e:
-                if not _is_retryable(e) or (not resend_5xx and e.response.status_code != 429):
+                if not _resendable(e, idempotent=resend_5xx):
                     raise
                 try:
                     delay = budget.retry_delay(ProviderReadError(
-                        "mail_restore", status=e.response.status_code,
+                        "mail_restore", status=getattr(getattr(e, "response", None), "status_code", None),
                         retry_after=_retry_after_seconds(e)))
                 except ProviderReadError:
                     raise e from None

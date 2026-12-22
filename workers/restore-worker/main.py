@@ -1224,8 +1224,9 @@ def _sp_list_skip_actions(skips: Counter) -> List[str]:
 
 
 def _mail_attachment_failure_actions(n: int) -> List[str]:
-    """The result's manual_actions entry for ``n`` mail attachments that did not restore."""
-    return [f"{n} mail attachment(s) could not be restored; their messages were "
+    """The result's manual_actions entry for ``n`` mail attachments (or original senders / dates) that
+    did not restore."""
+    return [f"{n} mail attachment(s), original sender(s) or date(s) could not be restored; their messages were "
             "restored without them and counted as failed."] if n else []
 
 
@@ -4408,27 +4409,11 @@ class RestoreWorker:
         if not new_id:
             raise RuntimeError(f"mail create returned no message id for item {item.id}")
 
-        # Overwrite sender via MAPI tags so From column shows the original
-        # sender, not the mailbox owner.
-        from_obj = raw_data.get("from") or raw_data.get("sender") or {}
-        ea = (from_obj or {}).get("emailAddress") or {}
-        try:
-            await graph_client.patch_sender_extended_properties(
-                user_id, new_id,
-                sender_name=ea.get("name"),
-                sender_address=ea.get("address"),
-            )
-        except Exception as e:
-            print(f"[{self.worker_id}] sender patch failed: {type(e).__name__}: {e}")
-
-        try:
-            await graph_client.patch_original_timestamps(
-                user_id, new_id,
-                sent_iso=raw_data.get("sentDateTime"),
-                received_iso=raw_data.get("receivedDateTime"),
-            )
-        except Exception as e:
-            print(f"[{self.worker_id}] timestamp patch failed: {type(e).__name__}: {e}")
+        lost = await MailRestoreEngine.restore_sender_and_dates(
+            graph_client, user_id, new_id, raw_data, self.worker_id)
+        if lost:   # counted like a lost attachment: the message is restored AND failed
+            item_failed(item.id, item.external_id, getattr(item, "name", None), "; ".join(lost))
+            att_failed += len(lost)
 
         # Replay attachments (inline + regular) against the new message.
         for att, blob_bytes in attachments_with_bytes:

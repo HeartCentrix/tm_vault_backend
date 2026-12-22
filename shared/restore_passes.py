@@ -199,7 +199,8 @@ def write_may_have_run(exc: BaseException) -> bool:
 def _retry_after(exc: BaseException) -> Optional[float]:
     if isinstance(exc, ProviderReadError):
         return exc.retry_after
-    return parse_retry_after(exc.response.headers.get("Retry-After"))
+    resp = getattr(exc, "response", None)   # a timeout / dropped connection has none
+    return parse_retry_after(resp.headers.get("Retry-After")) if resp is not None else None
 
 
 class ThrottlePasses:
