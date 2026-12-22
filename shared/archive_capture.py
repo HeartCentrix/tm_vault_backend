@@ -5,6 +5,7 @@ Folder identity is qualified by mailbox route, never by its display path.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -443,6 +444,10 @@ class ArchiveCapture:
                 # A read our own turn deferral or lease loss cut short is not a failed attempt;
                 # counting it left a later real failure with no repair retry (fresh-1: 16-25 claims).
                 .values(state='pending', logical_attempts=Folder.logical_attempts - 1))
+            # An older build failed these on their first answer, whatever Microsoft's code was: ask again.
+            await db.execute(update(Item).where(Item.snapshot_id == self.fence.snapshot_id,
+                Item.capture_generation == self.generation, Item.state == 'failed', Item.gap_kind == 'export_item_error')
+                .values(state='export_pending', gap_kind=None))
             await db.execute(update(Item).where(Item.snapshot_id == self.fence.snapshot_id,
                 Item.capture_generation == self.generation, Item.state == 'exporting').values(state='export_pending'))
 
@@ -1242,7 +1247,6 @@ class ArchiveCapture:
         """{kind: {count (folders), status, code, reason, paths (3), missing, delta}} of the folders
         _NOTED_KIND records as Microsoft's: snapshots.extra_data.archive_provider_gaps, shown by the
         Activity API (archiveProviderGaps) for COMPLETED and PARTIAL runs."""
-        from collections import Counter
         rows = (await db.execute(text(f'''SELECT * FROM (SELECT {_NOTED_KIND} AS kind, folder_id,
             COALESCE(display_path,'') AS path, GREATEST(declared_count-observed_count,0) AS missing,
             evidence->'error'->>'status' AS status, evidence->'error'->>'code' AS code,
@@ -1262,13 +1266,22 @@ class ArchiveCapture:
 
     async def folder_diagnostics(self, db, limit=100):
         """{folders: stored_folder_facts of the first ``limit`` gap scopes (failed or recorded as Microsoft's),
-        total} for snapshots.extra_data.archive_folder_diagnostics; None without a gap."""
+        total, items: the failed exports per code Microsoft gave (item_errors)} for
+        snapshots.extra_data.archive_folder_diagnostics; None without a gap."""
         from sqlalchemy import literal_column
         from shared.archive_diagnostics import stored_folder_facts
         rows = (await db.execute(select(Folder, literal_column(_NOTED_KIND), func.count().over()).where(
             Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation,
             text(_GAP_SCOPE)).order_by(Folder.scope_key).limit(limit))).all()
-        return {'folders': [stored_folder_facts(row, noted) for row, noted, _ in rows], 'total': rows[0][2]} if rows else None
+        items = (await db.execute(text('''SELECT gap_kind AS kind, receipt->'error'->>'code' AS code,
+                receipt->'error'->>'inner_code' AS inner_code, count(DISTINCT external_id) AS items,
+                max((receipt->'error'->>'waited_s')::float) AS waited_s FROM archive_item_work
+            WHERE snapshot_id=:sid AND capture_generation=:gen AND state='failed' AND receipt->'error' IS NOT NULL
+            GROUP BY 1,2,3 ORDER BY items DESC, kind LIMIT 20'''), self.params())).mappings().all()
+        if not rows and not items:
+            return None
+        return {'folders': [stored_folder_facts(row, noted) for row, noted, _ in rows], 'total': rows[0][2] if rows else 0,
+                **({'items': [dict(r) for r in items]} if items else {})}
 
     async def note_sql(self, op, began, result, **counts):
         """Append one ANALYZE/classify outcome to snapshots.extra_data.archive_sql (newest 20)."""
@@ -1277,11 +1290,55 @@ class ArchiveCapture:
             'op': op, 'at': datetime.now(timezone.utc).isoformat(), 's': round(time.monotonic() - began, 1),
             'result': result, **counts}, 20)
 
+    async def item_errors(self, errors):
+        """Items exportItems answered with an error of their own: [(claimed row, code, inner code, later)]
+        (archive_provider.item_error). ``later``: the item waits its throttle step out of the export pool's way (state
+        export_busy; retry_busy hands it back) while the time it waited stays within the cumulative wait cap. Else it
+        is failed with Microsoft's code in gap_kind (breakdown, reason, UI) and receipt.error (diagnostics).
+        A failed item has no stored row, so every run asks it again."""
+        from shared.config import settings
+        steps, cap = settings.GRAPH_THROTTLE_BACKOFF_SECONDS or [60], settings.GRAPH_MAX_CUMULATIVE_WAIT_SECONDS
+        seen = Counter()
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            for row, code, inner, later in errors:
+                past = (row['receipt'] or {}).get('busy') or {}
+                tries, waited = past.get('tries', 0), past.get('waited_s', 0)
+                wait = steps[min(tries, len(steps) - 1)]
+                facts = {'code': code, 'inner_code': inner}
+                name = (code or 'unknown').rpartition('.')[2]
+                kind = f'export_item_error:{name}'[:64]
+                if later and waited + wait <= cap:
+                    state, receipt = 'export_busy', {'busy': {**facts, 'tries': tries + 1, 'waited_s': waited + wait,
+                                                              'until': time.time() + wait}}
+                else:
+                    state, receipt = 'failed', {'error': {**facts, 'waited_s': waited}}
+                seen[state, code, inner] += 1
+                await db.execute(update(Item).where(Item.snapshot_id == self.fence.snapshot_id,
+                    Item.capture_generation == self.generation, Item.external_id == row['external_id'],
+                    Item.state.notin_(('stored', 'failed'))).values(state=state, gap_kind=kind, receipt=receipt))
+        for (state, code, inner), count in seen.items():
+            logger.warning('[ARCHIVE] archive_item_error snapshot_id=%s code=%s inner_code=%s items=%d outcome=%s',
+                           self.fence.snapshot_id, code, inner, count, state)
+
+    async def retry_busy(self):
+        """Hand the export_busy items whose wait is over back to export_pending. (how many, seconds until the next one
+        is due; None: none waits)."""
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            busy = "snapshot_id=:sid AND capture_generation=:gen AND state='export_busy'"
+            due = (await db.execute(text("UPDATE archive_item_work SET state='export_pending', gap_kind=NULL WHERE " + busy
+                + " AND (receipt->'busy'->>'until')::float <= :now"), self.params(now=time.time()))).rowcount
+            until = await db.scalar(text("SELECT min((receipt->'busy'->>'until')::float) FROM archive_item_work WHERE "
+                                         + busy), self.params())
+        return due, None if until is None else max(0.0, until - time.time())
+
     async def fail_items(self, ids, kind):
         async with self.factory.begin() as db:
             await self.lock(db)
             await db.execute(update(Item).where(Item.snapshot_id == self.fence.snapshot_id,
-                Item.capture_generation == self.generation, Item.external_id.in_(ids), Item.state.notin_(('stored', 'failed')))
+                Item.capture_generation == self.generation, Item.external_id.in_(ids),
+                Item.state.notin_(('stored', 'failed', 'export_busy')))
                 .values(state='failed', gap_kind=kind[:64]))
 
     async def commit_rows(self, rows):
