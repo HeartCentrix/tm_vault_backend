@@ -284,3 +284,31 @@ async def test_failed_share_uses_library_once_without_negative_caching(client, m
     assert result == (None if wait else file)
     assert len(paths) == (0 if wait else 4)
     assert not client._is_url_unreachable(url)
+
+
+async def test_a_raw_hash_in_a_file_name_is_read_both_ways(client):
+    """Mail reference attachments and the legacy chat path (dev tenant 2026-12-22, B-2): the link was cut at the
+    first '#', so ".../plan a#b.docx" asked for ".../plan a" and the file was kept as a link without bytes."""
+    from shared.graph_file_reference import share_path
+    name = "https://tenant.sharepoint.com/d/plan%20a%23b.docx"
+    item, asked = {"id": "item"}, []
+
+    async def batch(requests):
+        asked.extend(r.url for r in requests)
+        return {r.id: BatchResponse(r.id, 200 if r.url == share_path(name) else 404, {}, item if r.url == share_path(name) else {})
+                for r in requests}
+
+    async def get(url):
+        asked.append(url.removeprefix(client.GRAPH_URL))
+        if asked[-1] != share_path(anchor + "%23b"):
+            raise httpx.HTTPStatusError("missing", request=httpx.Request("GET", url), response=httpx.Response(404, json={}))
+        return item
+
+    raw = "https://tenant.sharepoint.com/d/plan%20a#b.docx"
+    client.batch, client._get = batch, get
+    assert await client.resolve_shares_batch([raw]) == {raw: item}
+    # The batch asks one reading; a miss is left to the single path, which asks the other.
+    anchor = "https://tenant.sharepoint.com/d/readme"
+    assert await client.resolve_shares_batch([anchor + "#b"]) == {}
+    assert await client.resolve_share_to_drive_item(anchor + "#b") == item
+    assert asked == [share_path(name), share_path(anchor), share_path(anchor), share_path(anchor + "%23b")]

@@ -27,7 +27,7 @@ from shared import chat_trace, resource_progress
 from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget, _sharepoint_quick_budget
 from shared.graph_file_reference import (
-    embedded_share_url, file_reference_path, graph_file_path, item_metadata_path, library_target,
+    embedded_share_url, file_reference_path, graph_file_path, hash_readings, item_metadata_path, library_target,
     matches_file_reference, share_path as _share_path, sharing_guid, sharing_site,
 )
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
@@ -181,7 +181,8 @@ def _parse_target(url, stage, redirect_from, reject):
     if url.startswith(" "):
         reject("leading_space")
     if stage == "reference":
-        # Document anchors are client-side. Downloads and redirects still reject fragments.
+        # Document anchors are client-side. Downloads and redirects still reject fragments. A "#" that can
+        # belong to a file name was already read both ways (resolve_file).
         url = url.partition("#")[0]
     # Check before urlsplit/urljoin can silently discard control characters.
     if re.search(r"[\x00-\x1f\x7f]", url):
@@ -267,6 +268,12 @@ def _reference_denied_or_missing(error: ChatGraphError) -> bool:
         error.status_code == 404 and not getattr(error, "retry_after", None)
         and getattr(error, "code", None) in (None, "itemNotFound", "notFound")
     )
+
+
+def _absent(error: ChatGraphError) -> bool:
+    """Microsoft answered that this link's file is not there, or not ours; any other failure is unresolved."""
+    return (isinstance(error, GraphFileNotListed) or error.status_code in (404, 410)
+            or getattr(error, "code", None) == EXTERNAL_TENANT_FILE)
 
 
 def _teams_file_link(url):
@@ -859,12 +866,36 @@ class StrictChatGraphSource:
         return drive, item_id
 
     async def resolve_file(self, source_url: str) -> dict:
-        source_url = _teams_file_link(source_url)
-        if _link_only(source_url):
+        """The driveItem a chat file link names. A raw "#" is read both ways (hash_readings): the file is absent
+        only when it is under every reading, and a failure that says nothing about the file outranks that."""
+        if _link_only(_teams_file_link(source_url)):
             # Never ask Graph what it cannot answer. The link itself is kept as the reference.
             error = ChatGraphError("external web reference")
             error.code = EXTERNAL_LINK
             raise error
+        readings = dict.fromkeys(link for whole in hash_readings(source_url)
+                                 for link in hash_readings(_teams_file_link(whole)))
+        failure = item = None
+        for link in readings:
+            try:
+                item = await self._resolve_link(link)
+            except ChatGraphError as exc:
+                if len(readings) > 1 and "url_fingerprint" in (getattr(exc, "target_diagnostics", None) or {}):
+                    # Diagnostics name the link as Microsoft gave it, not our reading of it.
+                    exc.target_diagnostics["url_fingerprint"] = hashlib.sha256(
+                        source_url.strip(" ").encode("utf-8", "surrogatepass")).hexdigest()
+                if exc.status_code == 423 or getattr(exc, "retry_after", None):
+                    raise   # this reading's file exists, or Microsoft asks to wait
+                if failure is None or (_absent(failure) and not _absent(exc)):
+                    failure = exc
+            else:
+                if len(readings) == 1 or "folder" not in item:
+                    return item   # a link cut inside a folder's name can name another folder, never the file
+        if failure is None:
+            return item
+        raise failure
+
+    async def _resolve_link(self, source_url: str) -> dict:
         source_url, rejection = _graph_reference(source_url)
         direct = graph_file_path(source_url) if rejection is None else None
         path = direct or _share_path(source_url)
@@ -884,6 +915,8 @@ class StrictChatGraphSource:
                     raise exc from None
                 if urlsplit(source_url).hostname == _GRAPH_HOST:
                     raise
+                if "#" in web:
+                    return await self.resolve_file(web)
             if rejection is not None:
                 exc.target_diagnostics = getattr(rejection, "target_diagnostics", None)
             item = await self._recover_share(source_url, exc, rejection)
