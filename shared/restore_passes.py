@@ -24,11 +24,13 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import os
+import sys
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, List, Optional
 
 import httpx
 
+from shared import provider_error
 from shared.graph_ratelimit import parse_retry_after
 from shared.provider_admission import ProviderDeferred
 from shared.provider_read import ProviderReadError
@@ -88,12 +90,14 @@ def resumed_since() -> Optional[datetime]:
     return since if since.tzinfo else since.replace(tzinfo=timezone.utc)
 
 
-def item_failed(item_id, external_id, name, reason, link=None) -> None:
+def item_failed(item_id, external_id, name, reason, link=None, error=None) -> None:
     """``link``: where the user still finds the item (a link attachment's address), never cut."""
+    # ``error``: its provider_error record when it was handled earlier; else the one being handled now, if there is one.
+    error = error or provider_error.note(sys.exc_info()[1], "restore_item", item=item_id)
     failed = _FAILED.get()
     if failed is not None and len(failed) < FAILED_ITEMS_CAP:
         failed.append({"item_id": str(item_id), "external_id": external_id, "name": name,
-                       "reason": str(reason or "")[:300], **({"link": link} if link else {})})
+                       "reason": str(reason or "")[:300], **({"link": link} if link else {}), **provider_error.ref(error)})
 
 
 def failed_items() -> list:

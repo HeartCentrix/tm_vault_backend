@@ -18,6 +18,7 @@ import uuid
 
 from sqlalchemy import text
 
+from shared import provider_error
 from shared.graph_client import ATTACHMENT_METADATA_SELECT
 from shared.provider_admission import ProviderDeferred
 from shared.provider_runtime import ProviderBudgetExhausted
@@ -93,6 +94,7 @@ class PostAttachments:
                     stop = result
                 elif isinstance(result, Exception):
                     failed[job[0]] = result
+                    provider_error.note(result, "group_post_attachments", thread=job[0], item=job[1])
                 else:
                     rows += result
             await self.persist(rows)

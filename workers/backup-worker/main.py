@@ -23,6 +23,7 @@ import functools
 import json
 import re
 import signal
+import sys
 import uuid
 import hashlib
 import logging
@@ -50,7 +51,7 @@ except ImportError:
 
 
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
-from shared import resource_progress  # noqa: E402
+from shared import provider_error, resource_progress  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
 
 # This worker logs via print(); shared.* modules log via logging. Without a
@@ -383,14 +384,14 @@ async def _mail_attachment_parents_done(snapshot_id, ids=()) -> set:
         return {r for r in rows if r} | await messages_attachments_skipped(session, snapshot_id, ids)
 
 
-async def _mark_mail_attachments_skipped(snapshot_id, label, skipped) -> None:
+async def _mark_mail_attachments_skipped(snapshot_id, label, skipped, errors=None) -> None:
     """``skipped``: {message id: why} for messages that ended with no attachment row for good. Marked so
     no later turn queues them again (Taylor Morrison 03: 69 deleted messages 404ed on every turn for two
-    days). Their bodies are stored: a warning, not a PARTIAL."""
+    days). Their bodies are stored: a warning, not a PARTIAL. ``errors``: {message id: provider_error record id}."""
     from shared.mail_turn_resume import skip_message_attachments
     try:
         async with async_session_factory() as session:
-            counts = await skip_message_attachments(session, snapshot_id, skipped)
+            counts = await skip_message_attachments(session, snapshot_id, skipped, **({"errors": errors} if errors else {}))
             await session.commit()
     except Exception as exc:
         # Without a durable marker, a resumed turn can retry the same message
@@ -4905,6 +4906,7 @@ async def _backup_contacts_for_user(
             except Exception as exc:
                 from shared import resource_progress
                 resource_progress.error(f"contact fetch failed: {type(exc).__name__}")
+                provider_error.note(exc, "contacts")
                 logger.warning("Contact fetch failed on %s: %s %s", next_url, exc, resource_progress.label())
                 break
             all_rows.extend(page_data.get("value", []) or [])
@@ -4943,6 +4945,7 @@ async def _backup_contacts_for_user(
             except Exception as exc:
                 from shared import resource_progress
                 resource_progress.error(f"contact delta fetch failed: {type(exc).__name__}")
+                provider_error.note(exc, "contacts_delta")
                 logger.warning("Contact delta fetch failed: %s %s", type(exc).__name__, resource_progress.label())
                 # On error we deliberately DO NOT update new_deltas[key]
                 # — the caller will fall back to prior_deltas (or full
@@ -5887,6 +5890,7 @@ def _settle_mail_attachment_results(messages, results, failed_out):
         if isinstance(result, BaseException):
             # Mail shares the same cancellation, lease and provider controls as chat.
             _raise_chat_control_signal(result)
+            provider_error.note(result, "mail_attachments", item=message.get("id"))
             failures.add(str(message.get("id") or "unknown"))
             continue
         items, added = result
@@ -15930,6 +15934,7 @@ class BackupWorker:
         # {message id: why} for messages that end with no attachment row for good (the message was deleted
         # since it was listed, or its cid: images are in no MIME part): marked so no turn queues them again.
         skipped: Dict[str, str] = {}
+        skip_errors: Dict[str, Optional[str]] = {}   # provider_error records of the messages refused for no proven reason
         list_gone: set = set()
         from shared.graph_batch import BatchReadError, BatchRequest
         msg_ids = [m.get("id") for m in messages_with_attachments if m.get("id")]
@@ -16384,6 +16389,8 @@ class BackupWorker:
                                     skip_why = "source_gone_404"
                                 elif _code in (400, 403):
                                     skip_why = f"mime_refused_{_code}"
+                                if _code not in (403, 404, 410):
+                                    skip_errors[msg_id] = provider_error.note(e, "mail_mime", item=msg_id)
 
                     if mime_bytes is not None:
                         skip_why = "cid_not_in_mime"   # only if no part below matches
@@ -16532,7 +16539,9 @@ class BackupWorker:
             [(lambda m=m: _one_message(m)) for m in messages_with_attachments], max(1, sem_concurrency),
         )
         if skipped:   # before a pause too: the resumed turn must not fetch them again
-            await _mark_mail_attachments_skipped(snapshot.id, resource.display_name or resource.id, skipped)
+            noted = {m: skip_errors[m] for m, why in skipped.items() if why.startswith("mime_refused") and skip_errors.get(m)}
+            await _mark_mail_attachments_skipped(snapshot.id, resource.display_name or resource.id, skipped,
+                                                 **({"errors": noted} if noted else {}))
         _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
         _errors = [r for r in results if isinstance(r, BaseException)]
         if _errors and all(isinstance(r, _pauses) for r in _errors):
@@ -19240,6 +19249,7 @@ class BackupWorker:
         path = entry.get("path") if isinstance(entry, dict) else entry
         hidden = getattr(folder_tree, "hidden", {})
         if refused is None or path not in hidden:
+            provider_error.note(exc, "mail_folder", snapshot=snapshot.id, folder=fid)
             return False
         try:
             async for _ in graph_client._iter_pages(
@@ -19253,9 +19263,11 @@ class BackupWorker:
                 return False
         print(f"[{self.worker_id}] hidden mail folder {path!r} of {user_id}: Microsoft refuses it "
               f"({refused[0]} {refused[1]}), noted; asked again next run")
+        noted = provider_error.note(exc, "mail_hidden_folder", snapshot=snapshot.id, folder=fid) if refused[0] != 403 else None
         return await self._note_mail_exclusions(
             snapshot, [{"path": path, "items": hidden[path]}], f"hidden_folder_refused_{refused[0]}",
-            "Microsoft refuses to read this hidden folder; asked again next run", status=refused[0], code=refused[1])
+            "Microsoft refuses to read this hidden folder; asked again next run", status=refused[0], code=refused[1],
+            **provider_error.ref(noted))
 
     async def _patch_snapshot_extra_data(
         self, snapshot_id: uuid.UUID, patch: Dict[str, Any],
@@ -19325,6 +19337,7 @@ class BackupWorker:
     ) -> bool:
         """Record "this run finished knowing content is missing" so BOTH
         finalize sites settle PARTIAL instead of COMPLETED."""
+        provider_error.note(sys.exc_info()[1], "degraded", snapshot=snapshot_id)   # the caller's error, if it handles one
         return await self._patch_snapshot_extra_data(
             snapshot_id,
             {SNAPSHOT_DEGRADED_REASON_KEY: str(reason)[:300]},
@@ -24398,6 +24411,10 @@ class BackupWorker:
             return
         try:
             err_class = _classify_onedrive_file_error(err_text)
+            noted = None
+            if err_class in ("unknown", "auth_expired") or _extract_http_status(err_text or "") == 423:
+                # The error the caller handles, if it does. Throttled, dropped, changed and gone files are classified.
+                noted = provider_error.note(sys.exc_info()[1], "onedrive_file", snapshot=snapshot.id, drive=drive_id, item=file_id)
             status_val = (
                 "FAILED_PERMANENT" if err_class == "permanent" else "PENDING"
             )
@@ -24422,7 +24439,7 @@ class BackupWorker:
                 "file_external_id": file_id,
                 "file_name": file_payload.get("name") or "?",
                 "drive_id": drive_id,
-                "file_payload": file_payload,
+                "file_payload": {**file_payload, **provider_error.ref(noted)},
                 "attempt_count": 0,
                 "last_error": (err_text or "")[:1000],
                 "last_error_class": err_class,
@@ -24593,6 +24610,7 @@ class BackupWorker:
             resource = await session.get(Resource, row.resource_id)
             tenant = await session.get(Tenant, row.tenant_id)
             file_payload = dict(row.file_payload or {})
+            file_payload.pop(provider_error.REF, None)   # about the failure, not the file
             drive_id = row.drive_id
         if resource is None or tenant is None or not file_payload:
             await self._release_onedrive_retry(retry_id=retry_id, attempt=attempt,
@@ -25244,6 +25262,7 @@ class BackupWorker:
             # Transient exhaustion (429 storm / 5xx) — a real, downloadable
             # file we couldn't reach. MUST surface as a failure, never as
             # "skipped_not_downloadable" success.
+            provider_error.note(e, "sharepoint_file", snapshot=getattr(snapshot, "id", None), drive=drive_id, item=file_id)
             return {"success": False, "size": 0, "method": "failed",
                     "item_id": file_id, "file_name": file_name,
                     "reason": f"download url fetch exhausted: {e}"}
@@ -25256,6 +25275,7 @@ class BackupWorker:
                 return {"success": True, "size": 0, "method": "skipped_not_downloadable",
                         "item_id": file_id, "file_name": file_name,
                         "reason": str(e)}
+            provider_error.note(e, "sharepoint_file", snapshot=getattr(snapshot, "id", None), drive=drive_id, item=file_id)
             return {"success": False, "size": 0, "method": "failed",
                     "item_id": file_id, "file_name": file_name,
                     "reason": f"no download url: {e}"}
@@ -25309,6 +25329,7 @@ class BackupWorker:
                         "item_id": file_id, "file_name": file_name, "reason": MALWARE_SKIP_REASON}
             print(f"[{self.worker_id}] FILE FAIL {file_name} ({file_size_hint} bytes): "
                   f"{type(e).__name__}: {e}")
+            provider_error.note(e, "sharepoint_file", snapshot=getattr(snapshot, "id", None), drive=drive_id, item=file_id)
             return {"success": False, "size": 0, "method": "failed",
                     "item_id": file_id, "file_name": file_name,
                     "reason": f"{type(e).__name__}: {e}"}
@@ -27620,6 +27641,8 @@ class BackupWorker:
             status = _http_status(exc)
             if status in (403, 404):
                 refusals[status] = refusals.get(status, 0) + 1
+            else:
+                provider_error.note(exc, "event_attachments", snapshot=snapshot.id, item=event_id)
             failed.add(event_id)
 
         async def process_one_event(ev: Dict[str, Any]) -> Tuple[List[dict], int]:
@@ -29392,6 +29415,7 @@ class BackupWorker:
                 except Exception as e:
                     _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Task details failed for {task_id}: {e}")
+                    provider_error.note(e, "planner", snapshot=snapshot.id, item=task_id)
                     return _items, _bytes, _failed
 
                 if details:
@@ -29441,6 +29465,7 @@ class BackupWorker:
                     buckets = []
                     _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Buckets list failed for plan {plan_id}: {e}")
+                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
                 for bucket in buckets:
                     bucket_id = bucket.get("id")
                     bb = json.dumps(bucket).encode()
@@ -29464,6 +29489,7 @@ class BackupWorker:
                 except Exception as e:
                     _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Tasks list failed for plan {plan_id}: {e}")
+                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
                     return _items, _bytes, _failed
 
                 _task_list = tasks.get("value", []) or []
@@ -29557,6 +29583,7 @@ class BackupWorker:
                 except Exception as e:
                     files_failed += 1
                     print(f"[{self.worker_id}]   [TODO] {kind} fetch failed for task {task_id}: {e}")
+                    provider_error.note(e, "todo", snapshot=snapshot.id, item=task_id)
                     continue
                 values = payload.get("value", []) if isinstance(payload, dict) else []
                 if not values:
@@ -29606,6 +29633,7 @@ class BackupWorker:
             except Exception as e:
                 files_failed += 1
                 print(f"[{self.worker_id}]   [TODO] Tasks fetch failed for list {list_id}: {e}")
+                provider_error.note(e, "todo", snapshot=snapshot.id, item=list_id)
                 return local_items, local_bytes
 
             for task in tasks.get("value", []):
@@ -29717,6 +29745,7 @@ class BackupWorker:
             except Exception as e:
                 files_failed += 1
                 print(f"[{self.worker_id}]   [ONENOTE] Page content fetch failed for {pg_id}: {e}")
+                provider_error.note(e, "onenote", snapshot=snapshot.id, item=pg_id)
 
             if html:
                 hh = hashlib.sha256(html).hexdigest()
@@ -29769,6 +29798,7 @@ class BackupWorker:
                                 return (None, 0, False)
                             except Exception as e:
                                 print(f"[{self.worker_id}]   [ONENOTE] Resource fetch failed for {u}: {e}")
+                                provider_error.note(e, "onenote", snapshot=snapshot.id, item=pg_id)
                                 return (None, 0, True)
 
                     if urls:
@@ -32186,6 +32216,7 @@ class BackupWorker:
                 # successfully streamed items.
                 stats["enum_fail"] = stats.get("enum_fail", 0) + 1
                 logger.warning("SharePoint drive producer %s failed: %s", site_label, exc)
+                provider_error.note(exc, "sharepoint_drives", snapshot=snapshot.id, sharepoint_site=site_id)
                 print(f"[{self.worker_id}]   [SP_DRIVES] {site_label}: ENUMERATION "
                       f"INCOMPLETE ({type(exc).__name__}: {exc}) — snapshot will "
                       f"finalize PARTIAL, cursors held")
@@ -32211,6 +32242,7 @@ class BackupWorker:
                 # must not pass as a complete snapshot.
                 stats["enum_fail"] = stats.get("enum_fail", 0) + 1
                 logger.warning("Failed to fetch lists for site %s: %s", site_id, exc)
+                provider_error.note(exc, "sharepoint_lists", snapshot=snapshot.id, sharepoint_site=site_id)
                 print(f"[{self.worker_id}]   [SP_LISTS] {site_label}: ENUMERATION "
                       f"INCOMPLETE ({type(exc).__name__}: {exc}) — snapshot will "
                       f"finalize PARTIAL, cursors held")
@@ -32508,6 +32540,7 @@ class BackupWorker:
                     stats["rest_enum_fail"] = stats.get("rest_enum_fail", 0) + 1
                     sp_lists_incomplete.add((site_id, lst_id))
                     logger.warning("SP REST stream failed for list %s/%s: %s", site_label, display, exc)
+                    provider_error.note(exc, "sharepoint_list_items", snapshot=snapshot.id, sharepoint_site=site_id, item=lst_id)
 
         # --- Consumers ----------------------------------------------------
         # Shared across consumers: rolling per-file timing so the logs
@@ -32525,6 +32558,7 @@ class BackupWorker:
                 stats["drive_fail"] += 1
                 stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
                 resource_progress.error(f"sharepoint file failed: {type(exc).__name__}")
+                provider_error.note(exc, "sharepoint_file", drive=item.get("_drive_id"), item=item.get("id"))
                 print(f"[{self.worker_id}]   [SP_FILE FAIL] {item.get('name','?')}: "
                       f"{type(exc).__name__}: {exc}")
                 return
@@ -32580,6 +32614,7 @@ class BackupWorker:
             except Exception as exc:
                 stats["rest_fail"] += 1
                 work["failed"] = True
+                provider_error.note(exc, "sharepoint_list_item", snapshot=snapshot.id, sharepoint_site=work.get("site_id"), item=work.get("lst_id"))
                 print(f"[{self.worker_id}]   [SP_LIST_ITEM FAIL] "
                       f"{work.get('site_label','?')}/{work.get('list_display','?')}: "
                       f"{type(exc).__name__}: {exc}")
@@ -34490,7 +34525,7 @@ class BackupWorker:
 
         def _http(why):
             from shared.graph_client import _http_status
-            return why if isinstance(why, int) else _http_status(why) if isinstance(why, BaseException) else None
+            return why if isinstance(why, int) else _http_status(why) if isinstance(why, BaseException) else getattr(why, "status", None)
 
         try:
             threads = await graph_client.get_group_threads(group_id)
@@ -34535,6 +34570,9 @@ class BackupWorker:
                 refused[tid] = status
             else:
                 failed[tid] = f"HTTP {status}" if status else why if isinstance(why, str) else type(why).__name__
+                if not isinstance(why, (str, int)):
+                    provider_error.note(why, "group_thread", snapshot=snapshot.id, thread=tid,
+                                        request=("GET", f"/groups/{group_id}/threads/{tid}/posts"))
 
         async def _bulk_persist(rows: List[Dict[str, Any]]) -> None:
             if not rows:
@@ -34694,7 +34732,7 @@ class BackupWorker:
                 if resp is None:
                     continue
                 if getattr(resp, "status", 200) != 200:
-                    _thread_failed(tid, resp.status)
+                    _thread_failed(tid, resp)
                     continue
                 body = getattr(resp, "body", None) or {}
                 if body.get("@odata.nextLink"):   # more posts than one page: read the thread by itself

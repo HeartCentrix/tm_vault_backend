@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from shared import chat_catalogue_entry, chat_capture_graph, models
+from shared import chat_catalogue_entry, chat_capture_graph, models, provider_error
 from shared.chat_catalogue import ChatCatalogueIntegrityError, ChatCatalogueWorkLeaseMoved
 from test_chat_catalogue_postgres import store
 
@@ -173,8 +173,9 @@ async def test_individual_errors_leave_remaining_chats_and_honest_outcome(
         record = snapshot.extra_data["chat_catalogue_scopes"]["resource"]
         assert not record["complete"] and record["planned_chats"] == 3
         assert record["completed_chats"] == item_count
-        assert record["incomplete_chats"] == [{"chat_id": cid, "reason": "chat capture did not complete (ChatCatalogueIntegrityError)"}
-                                              for cid in failed_chats]
+        noted = {r["resource"]["chat"]: r["id"] for r in provider_error.noted(scope.snapshot_id)}
+        assert record["incomplete_chats"] == [{"chat_id": cid, "reason": "chat capture did not complete (ChatCatalogueIntegrityError)",
+                                               "providerError": next(iter(noted.values()))} for cid in failed_chats]
 
 
 async def test_turn_hand_back_keeps_free_slots_working_while_a_long_chat_holds_the_turn(store, scheduled_source, monkeypatch):

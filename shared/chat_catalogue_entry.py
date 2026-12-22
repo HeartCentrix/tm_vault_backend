@@ -23,7 +23,7 @@ from shared.models import (ChatCaptureAttempt, ProviderWork, ChatInventory, Job,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
-from shared import chat_trace, resource_progress
+from shared import chat_trace, provider_error, resource_progress
 
 
 class ChatCatalogueAdoptionError(RuntimeError):
@@ -916,6 +916,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
     # errors: resource-level problems; incomplete: {chat id: why that chat is not complete}.
     errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], {}
+    stopped = {}   # {chat id: provider_error record of the exception that ended its capture}
     inaccessible = {}   # refused, and the user's whole Teams export holds nothing of it: named, not PARTIAL
     chats = {}   # the run's chat listing; names the chats the summary lists
     # Chats Microsoft refused directly this turn (403/404/410), captured after the loop from one export sweep.
@@ -1316,6 +1317,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                                     raise ChatCatalogueWorkLeaseMoved("another live capture owns this chat; deferring finalization")
                     if isinstance(result, BaseException):
                         incomplete[cid] = f"chat capture did not complete ({type(result).__name__})"
+                        stopped[cid] = provider_error.note(result, "chat", snapshot=snapshot_id, chat=cid)
                     elif result.outcome == "complete":
                         completed += 1
                     elif _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result):
@@ -1468,6 +1470,12 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         fallback = sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
             cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all()))
+        # Microsoft's answer behind the first 50 (as many as the Activity API lists), from each chat's last attempt.
+        noted = {cid: next((e[provider_error.REF] for entry in history or [] if isinstance(entry, dict)
+                            for e in entry.get("capture_errors") or [] if isinstance(e, dict) and e.get(provider_error.REF)), None)
+                 for cid, history in (await session.execute(select(ChatCaptureAttempt.chat_id, ChatCaptureAttempt.evidence_history).where(
+                     ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.chat_id.in_(sorted(incomplete)[:50]))
+                     .order_by(ChatCaptureAttempt.generation))).all()} if incomplete else {}
         key = str(partition_id) if partition_id is not None else "resource"
         metadata_before = snapshot.extra_data or {}
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
@@ -1475,7 +1483,8 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             "source_exclusion_chats": excluded,
             # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
             # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
-            "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid]} for cid in sorted(incomplete)],
+            "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid], **provider_error.ref(noted.get(cid) or stopped.get(cid))}
+                                 for cid in sorted(incomplete)],
             "incomplete_chat_count": len(incomplete),
             # Captured from the user's Teams export (Microsoft refused the direct read): partial fidelity.
             "export_fallback_chats": fallback,

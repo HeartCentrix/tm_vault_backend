@@ -108,17 +108,18 @@ async def _queue_attachment_recheck(session, snapshot_id, ids):
     """), {"sid": str(snapshot_id), "ids": ids})
 
 
-async def skip_message_attachments(session, snapshot_id, reasons) -> dict:
+async def skip_message_attachments(session, snapshot_id, reasons, errors=None) -> dict:
     """``reasons``: {message id: why} for messages whose attachments cannot be fetched (deleted since
     they were listed, or their cid: images are in no MIME part). Their EMAIL row in this snapshot gets
     ``attachments_skipped`` = why. A later turn skips these messages. The next USER_MAIL
     backup rechecks the affected messages once per run until recovered. The snapshot retains ``mail_attachments_skipped``
-    counts even if Microsoft still cannot supply the files. Returns {why: newly marked}."""
+    counts even if Microsoft still cannot supply the files. ``errors``: {message id: provider_error record id} of an
+    unproven cause, kept beside the reason. Returns {why: newly marked}."""
     from shared.mail_overlay import _COPY_COLUMNS
     ids = sorted(str(i) for i in reasons if i)
     if not ids:
         return {}
-    p = {"sid": str(snapshot_id), "ids": ids, "why": [reasons[i] for i in ids]}
+    p = {"sid": str(snapshot_id), "ids": ids, "why": [reasons[i] for i in ids], "err": [(errors or {}).get(i) for i in ids]}
     # An overlay inherits the row from its base (the heal path): own a copy so the mark is in its inventory.
     await session.execute(text(
         f"INSERT INTO snapshot_items (id, snapshot_id, {_COPY_COLUMNS}, created_at) "
@@ -131,10 +132,10 @@ async def skip_message_attachments(session, snapshot_id, reasons) -> dict:
     marked = (await session.scalars(text(
         "UPDATE snapshot_items e SET metadata = CASE "
         "  WHEN e.metadata IS NULL OR json_typeof(e.metadata) <> 'object' OR e.metadata::text ~ '^\\s*\\{\\s*\\}\\s*$' "
-        "  THEN json_build_object('attachments_skipped', s.why) "
-        "  ELSE (rtrim(json_build_object('attachments_skipped', s.why)::text, '}') || ', ' "
+        "  THEN json_strip_nulls(json_build_object('attachments_skipped', s.why, 'providerError', s.err)) "
+        "  ELSE (rtrim(json_strip_nulls(json_build_object('attachments_skipped', s.why, 'providerError', s.err))::text, '}') || ', ' "
         "        || substr(ltrim(e.metadata::text), 2))::json END "
-        "FROM unnest(CAST(:ids AS TEXT[]), CAST(:why AS TEXT[])) AS s(id, why) "
+        "FROM unnest(CAST(:ids AS TEXT[]), CAST(:why AS TEXT[]), CAST(:err AS TEXT[])) AS s(id, why, err) "
         "WHERE e.snapshot_id = CAST(:sid AS uuid) AND e.item_type = 'EMAIL' AND e.external_id = s.id "
         f"AND ({m}->>'attachments_skipped') IS NULL RETURNING s.why"), p)).all()
     # An idempotent retry can update zero rows. Distinguish an already

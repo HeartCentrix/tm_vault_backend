@@ -125,6 +125,7 @@ async def stage_attachment_rechecks(session, snapshot, plan, folders, removed):
             row["snapshot_id"] = snapshot.id
             meta = dict(row["extra_data"])
             meta.pop("attachments_skipped", None)
+            meta.pop("providerError", None)
             meta["attachment_recheck_snapshot"] = str(snapshot.id)
             row["extra_data"] = meta
         await session.execute(insert(SnapshotItem).values(rows).on_conflict_do_nothing(
