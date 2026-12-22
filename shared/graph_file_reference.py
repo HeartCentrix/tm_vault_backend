@@ -114,10 +114,9 @@ def embedded_share_url(path: str) -> str | None:
         return None
 
 
-def _viewer_target(prefix, query, selector, *, download_host=None):
+def _viewer_target(prefix, query, keys, *, download_host=None):
     # parse_qsl decodes the selector once. A literal "%23" in a file name
     # must survive until the path is encoded for Graph.
-    keys = {"sourceurl", "uniqueid"} if download_host else {selector}
     values = [(name.lower(), value) for name, value in parse_qsl(query, keep_blank_values=True, errors="strict")
               if name.lower() in keys]
     if len(values) != 1:
@@ -146,6 +145,9 @@ def _viewer_target(prefix, query, selector, *, download_host=None):
     return parts, None
 
 
+_VIEWER_KEYS = {"sourcedoc", "uniqueid", "id"}
+
+
 def library_target(parsed) -> tuple[list[str], str | None]:
     """Resolve recognized SharePoint viewer references to a library path or a scoped GUID."""
     parts = [unquote(part, errors="strict") for part in parsed.path.split("/") if part]
@@ -154,13 +156,18 @@ def library_target(parsed) -> tuple[list[str], str | None]:
     path = [part.lower() for part in parts]
     guid = None
     if path[-2:] == ["forms", "allitems.aspx"]:
-        parts, guid = _viewer_target(parts[:-2], parsed.query, "id")
+        parts, guid = _viewer_target(parts[:-2], parsed.query, {"id"})
     elif path[-3:] == ["_layouts", "15", "doc.aspx"]:
-        parts, guid = _viewer_target(parts[:-3], parsed.query, "sourcedoc")
+        parts, guid = _viewer_target(parts[:-3], parsed.query, {"sourcedoc"})
     elif path[-3:] == ["_layouts", "15", "download.aspx"]:
-        parts, guid = _viewer_target(parts[:-3], parsed.query, None, download_host=parsed.hostname)
+        parts, guid = _viewer_target(parts[:-3], parsed.query, {"sourceurl", "uniqueid"}, download_host=parsed.hostname)
     elif path == ["my"] or path[-3:] == ["_layouts", "15", "onedrive.aspx"]:
-        parts, guid = _viewer_target(parts[:-3], parsed.query, "id")
+        parts, guid = _viewer_target(parts[:-3], parsed.query, {"id"})
+    elif (path[-3:-1] == ["_layouts", "15"] and path[-1].endswith(".aspx")
+          and any(key.lower() in _VIEWER_KEYS for key, _ in parse_qsl(parsed.query, keep_blank_values=True))):
+        # Any other Office/Stream page (Doc2, WopiFrame, stream, xlviewer ...) names its file by a
+        # selector; the page path itself is never a library file (TM 2026-12-21: no library matched).
+        parts, guid = _viewer_target(parts[:-3], parsed.query, _VIEWER_KEYS)
     elif len(parts) < 4:
         return [], None
     if parts[0].lower() not in ("personal", "sites", "teams"):

@@ -66,10 +66,8 @@ def _file_exclusion(error):
     code = getattr(error, "code", None)
     reason = {EXTERNAL_LINK: "external_reference", EXTERNAL_TENANT_FILE: "external_tenant",
               MALWARE_DETECTED: "malware"}.get(code, "not_found")
-    if code == EXTERNAL_LINK:
-        code = getattr(error, "inner_code", None)
-    elif code == EXTERNAL_TENANT_FILE:
-        return {"reason": reason}
+    if code in (EXTERNAL_LINK, EXTERNAL_TENANT_FILE):
+        return {"reason": reason}   # never asked of Graph / another tenant's: no answer of ours to record
     evidence = {"reason": reason, "http_status": error.status_code, "code": _identifier(code)}
     if isinstance(error, GraphContentDenied):
         evidence.update(reason="app_content_denied", routes=["drive_item_content", "share_content"])
@@ -257,7 +255,7 @@ class ChatObservationLedger:
         details = (f" content_type={_content_type_label(content_type)} url_shape={chat_trace.url_shape(url)}"
                    if phase == "CHAT_ATTACHMENT" else "")
         if target:
-            details = "".join(f" {field}={value}" for field, value in target.items())
+            details += "".join(f" {field}={value}" for field, value in target.items())
             if phase == "CHAT_ATTACHMENT" and graph_id:
                 # A source ID can itself be a URL. Never inject it into a log line.
                 graph_id = _identifier(graph_id) or "sha256:" + hashlib.sha256(graph_id.encode()).hexdigest()

@@ -1457,19 +1457,6 @@ def test_malware_flagged_file_is_unavailable_but_access_denied_stays_unresolved(
     assert _source_unavailable(flagged) and not _source_unavailable(denied)
 
 
-@pytest.mark.parametrize("status,code", [(400, "invalidRequest"), (403, "accessDenied"), (404, "itemNotFound")])
-async def test_external_web_reference_requires_a_graph_verdict(source_factory, status, code):
-    from shared.chat_capture import _source_unavailable
-    make, requests, *_ = source_factory
-    async with make(lambda request: httpx.Response(status, json={"error": {"code": code}})) as source:
-        with pytest.raises(ChatGraphError) as raised:
-            await source.resolve_file("https://files.example.com/report.pdf")
-    assert _source_unavailable(raised.value)
-    assert raised.value.status_code == status
-    assert raised.value.inner_code == code
-    assert [r.url.host for r in requests if r.url.host != "login.microsoftonline.com"] == ["graph.microsoft.com"]
-
-
 async def test_untrusted_download_redirect_stays_unresolved(source_factory):
     """Only a chat's own link outside Microsoft storage is unavailable; a download redirected off it is not."""
     from shared.chat_capture import _source_unavailable
@@ -1689,9 +1676,7 @@ async def test_rejection_rule_validates_download_before_any_file_request(source_
 
 
 @pytest.mark.parametrize("link", [
-    "https://files.example.com/asset#page=2",
-    "https://files.sharepoint.invalid/report",
-    "https://tenant.sharepoint.com:81/file",
+    "https://tenant.sharepoint.com:81/file#page=2",
     "http://tenant.sharepoint.com/file",
 ])
 async def test_nonstandard_reference_goes_only_to_graph(source_factory, link):
@@ -1708,10 +1693,10 @@ async def test_nonstandard_share_denial_preserves_graph_and_validation_evidence(
     make, requests, *_ = source_factory
     async with make(lambda req: httpx.Response(403, json={"error": {"code": "accessDenied"}})) as source:
         with pytest.raises(ChatGraphError) as caught:
-            await source.resolve_file("https://org.sharepoint.invalid/doc?sig=private")
+            await source.resolve_file("https://org.sharepoint.com:81/doc?sig=private")
     assert caught.value.status_code == 403
     assert caught.value.code == "accessDenied"
-    assert caught.value.target_diagnostics["rejection_rule"] == "host_not_allowed"
+    assert caught.value.target_diagnostics["rejection_rule"] == "port_not_allowed"
     assert "private" not in str(vars(caught.value))
     assert all(r.url.host in {"graph.microsoft.com", "login.microsoftonline.com"} for r in requests)
 
@@ -1796,17 +1781,6 @@ async def test_content_fallback_does_not_repeat_consumer_failure(source_factory)
                 raise downstream
     assert caught.value is downstream
     assert all(r.url.host != "graph.microsoft.com" for r in requests)
-
-
-@pytest.mark.parametrize("status,code", [(403, "insufficientPrivileges"), (400, "badToken"), (423, "notAllowed")])
-async def test_external_reference_unsettled_errors_remain_visible(source_factory, status, code):
-    from shared.chat_capture_graph import source_unavailable
-    make, *_ = source_factory
-    async with make(lambda req: httpx.Response(status, json={"error": {"code": code}})) as source:
-        with pytest.raises(ChatGraphError) as caught:
-            await source.resolve_file("https://files.example.com/attachment.pdf")
-    assert caught.value.code == code
-    assert not source_unavailable(caught.value.status_code, code, "CHAT_ATTACHMENT")
 
 
 @pytest.mark.parametrize("route,status", [("hosted", 302), ("drive", 301), ("drive", 307)])
@@ -2596,3 +2570,144 @@ async def test_app_roles_of_the_chat_token_are_logged_once_by_name(source_factor
     lines = [m for m in caplog.messages if m.startswith("chat_app_roles")]
     assert lines == ["chat_app_roles app=app roles=Chat.Read.All,Files.Read.All"]
     assert "signature" not in caplog.text and claims not in caplog.text
+
+
+# TM 2026-12-21 (finding 5): ~30 chat file links answered /shares/{u!..}/driveItem 400 invalidRequest every
+# cycle. The shares API resolves only OneDrive/SharePoint links, so a link on any other host is never sent
+# to it: it is a link-only reference (link kept, reason recorded, resolved). SharePoint and OneDrive links
+# are always attempted. Consumer OneDrive hosts stay attempted (a documented sharing-URL form).
+_NOT_A_DRIVE = [
+    "https://files.example.com/report.pdf",                                   # ordinary web page
+    "http://files.example.com/report.pdf",                                    # non-https web page
+    "https://intranet.contoso.com/sites/T/Shared%20Documents/a.docx",         # vanity host: SPO has none
+    "https://files.sharepoint.invalid/report",
+    "https://teams.microsoft.com/l/message/19:abc@thread.v2/1700000000000",   # Teams-internal
+    "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0",
+    "https://loop.cloud.microsoft/p/eyJ1IjoiaHR0cHM6Ly9leGFtcGxlIn0",
+    "https://forms.office.com/r/AbCdEf1234",
+    "https://whiteboard.office.com/me/whiteboards/p/abc",
+    "https://web.microsoftstream.com/video/0000-1111",
+    "https://www.office.com/launch/word",
+    "https://tenant.sharepoint.de/sites/T/Shared%20Documents/a.docx",         # other clouds than our Graph's
+    "https://tenant.sharepoint.cn/sites/T/Shared%20Documents/a.docx",
+    "https://tenant.sharepoint-mil.us/sites/T/Shared%20Documents/a.docx",
+    "mailto:someone@contoso.com",
+    "file://server/share/a.docx",
+    "tel:+15550100",
+]
+
+
+@pytest.mark.parametrize("link", _NOT_A_DRIVE)
+async def test_a_link_the_shares_api_cannot_accept_is_link_only_without_a_request(source_factory, link):
+    from shared.chat_capture import _source_unavailable, _file_exclusion
+    from shared.chat_capture_graph import ChatGraphError, EXTERNAL_LINK
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(200, json=FILE)) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(link)
+    assert caught.value.code == EXTERNAL_LINK
+    assert _source_unavailable(caught.value, "CHAT_ATTACHMENT")
+    assert _file_exclusion(caught.value) == {"reason": "external_reference"}
+    assert [r for r in requests if r.url.host != "login.microsoftonline.com"] == []
+
+
+@pytest.mark.parametrize("link,share_input", [
+    ("https://tenant.sharepoint.com/sites/T/Shared Documents/a.docx",) * 2,
+    ("https://tenant-my.sharepoint.com/personal/u_t_com/Documents/Microsoft Teams Chat Files/a.xlsx",) * 2,
+    ("https://tenant.sharepoint.com/:x:/g/personal/u_t_com/EToken?e=abc",) * 2,
+    ("https://tenant.sharepoint.us/sites/T/a.docx",) * 2,
+    ("https://1drv.ms/u/s!example",) * 2,
+    ("https://onedrive.live.com/redir?resid=1231244193912!12&authKey=1201919!12921!1",) * 2,
+    ("http://tenant.sharepoint.com/file",) * 2,
+    ("https://tenant.sharepoint.com:81/file",) * 2,
+    # Teams' documented file deep link carries the file's SharePoint URL in objectUrl.
+    ("https://teams.microsoft.com/l/file/5E0154FC-F2B4-4DA5-8CDA-F096E72C0A80?tenantId=t&fileType=docx"
+     "&objectUrl=https%3A%2F%2Ftenant.sharepoint.com%2Fsites%2FT%2FShared%20Documents%2Fa.docx&serviceName=teams",
+     "https://tenant.sharepoint.com/sites/T/Shared Documents/a.docx"),
+])
+async def test_a_drive_link_is_asked_of_the_shares_api_first(source_factory, link, share_input):
+    from shared.graph_file_reference import embedded_share_url
+    make, requests, *_ = source_factory
+    async with make(lambda request: httpx.Response(200, json=FILE)) as source:
+        assert await source.resolve_file(link) == FILE
+    calls = [r for r in requests if r.url.host != "login.microsoftonline.com"]
+    assert len(calls) == 1 and embedded_share_url(calls[0].url.path.removeprefix("/v1.0")) == share_input
+
+
+_GUID = "f0b1017d-0a72-4b35-9b61-f2fd53615edd"
+
+
+@pytest.mark.parametrize("path,expected", [
+    # Documented SharePoint forms the path lookup must place (library path, or site + document GUID).
+    ("/sites/T/Shared%20Documents/General/a.docx", (["sites", "T", "Shared Documents", "General", "a.docx"], None)),
+    ("/teams/T/Shared%20Documents/a.docx", (["teams", "T", "Shared Documents", "a.docx"], None)),
+    ("/personal/u_t_com/Documents/Microsoft Teams Chat Files/a.xlsx",
+     (["personal", "u_t_com", "Documents", "Microsoft Teams Chat Files", "a.xlsx"], None)),
+    ("/:x:/r/sites/T/Shared%20Documents/a.xlsx?d=w123&csf=1&web=1&e=abc", (["sites", "T", "Shared Documents", "a.xlsx"], None)),
+    ("/sites/T/Freigegebene%20Dokumente/a.docx?web=1", (["sites", "T", "Freigegebene Dokumente", "a.docx"], None)),
+    ("/sites/T/Shared%20Documents/a+b%23c%25d.docx", (["sites", "T", "Shared Documents", "a+b#c%d.docx"], None)),
+    ("/:w:/r/sites/T/_layouts/15/Doc.aspx?sourcedoc=%7B" + _GUID.upper() + "%7D&file=a.docx", (["sites", "T"], _GUID)),
+    ("/:f:/g/personal/u_t_com/EToken", ([], None)),                                  # opaque sharing token
+    # Office/Stream viewer pages under _layouts/15 name the file by a selector, never by their own path.
+    ("/:w:/r/sites/T/_layouts/15/Doc2.aspx?action=edit&sourcedoc=%7B" + _GUID + "%7D&file=a.docx",
+     (["sites", "T"], _GUID)),
+    ("/sites/T/_layouts/15/WopiFrame.aspx?sourcedoc=/sites/T/Shared%20Documents/a.docx&action=default",
+     (["sites", "T", "Shared Documents", "a.docx"], None)),
+    ("/sites/T/_layouts/15/WopiFrame2.aspx?sourcedoc=%7B" + _GUID + "%7D", (["sites", "T"], _GUID)),
+    ("/sites/T/_layouts/15/stream.aspx?id=%2Fsites%2FT%2FShared%20Documents%2FRecordings%2Fm.mp4&ga=1",
+     (["sites", "T", "Shared Documents", "Recordings", "m.mp4"], None)),
+    ("/personal/u_t_com/_layouts/15/stream.aspx?id=%2Fpersonal%2Fu_t_com%2FDocuments%2FRecordings%2Fm.mp4",
+     (["personal", "u_t_com", "Documents", "Recordings", "m.mp4"], None)),
+    ("/sites/T/_layouts/15/xlviewer.aspx?id=/sites/T/Shared%20Documents/b.xlsx",
+     (["sites", "T", "Shared Documents", "b.xlsx"], None)),
+])
+def test_documented_sharepoint_link_forms_place_the_file(path, expected):
+    from urllib.parse import urlsplit
+    from shared.graph_file_reference import library_target
+    assert library_target(urlsplit("https://tenant.sharepoint.com" + path)) == expected
+
+
+async def test_stream_viewer_link_answering_400_is_found_by_its_selector(source_factory):
+    """A viewer page is not the file: the share answers 400 and the page path matches no library."""
+    make, *_ = source_factory
+    base, requested = _library_handler()
+    link = "https://tenant.sharepoint.com/sites/Team/_layouts/15/stream.aspx?id=%2Fsites%2FTeam%2FTMV%20Docs%2FPlans%2FPlan%20v2.docx&ga=1"
+
+    def serve(request):
+        if request.url.path.startswith("/v1.0/shares/"):
+            return httpx.Response(400, json={"error": {"code": "invalidRequest"}})
+        return base(request)
+
+    async with make(serve) as source:
+        assert (await source.resolve_file(link))["id"] == "item"
+    assert requested[-1] == "/v1.0/drives/tmv/root:/Plans/Plan v2.docx"
+
+
+@pytest.mark.parametrize("link,stage,requests_after_share", [
+    # A well-formed library link Microsoft answers 400 whose library no longer exists: unresolved, and the
+    # attempt keeps which route ended it so the customer's result can be read without the worker logs.
+    ("https://tenant.sharepoint.com/sites/Team/Old%20Library/a.docx", "library_match", 3),
+    ("https://tenant.sharepoint.com/:x:/g/personal/u/EToken", "no_library_path", 1),
+    ("https://1drv.ms/u/s!example", "storage_host", 0),
+    ("https://tenant.sharepoint.com/sites/Team/_layouts/15/Doc.aspx?sourcedoc=not-a-guid", "viewer_selector", 0),
+])
+async def test_a_400_the_routes_cannot_settle_stays_unresolved_and_names_its_last_route(
+        source_factory, link, stage, requests_after_share):
+    from shared.chat_capture import _source_unavailable
+    from shared.chat_capture_graph import ChatGraphError
+    make, *_ = source_factory
+    base, requested = _library_handler()
+
+    def serve(request):
+        if request.url.path.startswith("/v1.0/shares/"):
+            return httpx.Response(400, json={"error": {"code": "invalidRequest", "innerError": {"code": "badArgument"}}})
+        return base(request)
+
+    async with make(serve) as source:
+        with pytest.raises(ChatGraphError) as caught:
+            await source.resolve_file(link)
+    assert (caught.value.status_code, caught.value.code, caught.value.inner_code) == (400, "invalidRequest", "badArgument")
+    assert caught.value.target_diagnostics == {"lookup_stage": stage, "lookup_status": 400}
+    assert not _source_unavailable(caught.value, "CHAT_ATTACHMENT")
+    graph = [p for p in requested if not p.startswith("/v1.0/shares/")]
+    assert len(graph) == requests_after_share

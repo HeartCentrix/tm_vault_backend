@@ -269,9 +269,45 @@ def _reference_denied_or_missing(error: ChatGraphError) -> bool:
     )
 
 
-def _external_reference_refused(error: ChatGraphError) -> bool:
-    """Only definitive responses for a plain external web reference qualify."""
-    return error.status_code == 404 or _reference_denied(error)
+def _teams_file_link(url):
+    """Teams' documented file deep link (/l/file/{id}?...&objectUrl=<file URL>) names the file in objectUrl."""
+    if isinstance(url, str):
+        try:
+            parsed = urlsplit(url.strip(" "))
+            if parsed.hostname == "teams.microsoft.com" and parsed.path.lower().startswith("/l/file/"):
+                found = [v for k, v in parse_qsl(parsed.query) if k.lower() == "objecturl"]
+                if len(found) == 1 and found[0]:
+                    return found[0]
+        except ValueError:
+            pass
+    return url
+
+
+def _link_only(url) -> bool:
+    """A chat reference the shares API can never accept: it resolves only OneDrive/SharePoint links, and our
+    Graph is the global cloud's (TM 2026-12-21: ~30 links answered 400 every cycle). Another web host, a
+    sovereign cloud's SharePoint, or a non-web scheme with no web link inside is kept as a link only."""
+    # Unparseable or ambiguous (a browser reads "\" as "/", "@" hides the real host): stays a visible
+    # validation failure, never a settled link.
+    if not isinstance(url, str) or re.search(r"[\x00-\x1f\x7f\\]", url):
+        return False
+    try:
+        parsed = urlsplit(url.strip(" "))
+        host = parsed.hostname
+    except ValueError:
+        return False
+    if "@" in parsed.netloc:
+        return False
+    if parsed.scheme in ("http", "https"):
+        return bool(host) and host != _GRAPH_HOST and host not in _STORAGE_HOSTS and not host.endswith(_STORAGE_SUFFIXES)
+    return bool(parsed.scheme) and "http" not in url.lower()   # mailto:, tel:, file:// ...
+
+
+def _route_end(error, stage):
+    """Durable diagnostics: the route on which an unresolved answer ended. Validation evidence wins."""
+    if not getattr(error, "target_diagnostics", None):
+        error.target_diagnostics = {"lookup_stage": stage, "lookup_status": error.status_code}
+    return error
 
 
 def _fallback_reference(url: str, error: ChatGraphError) -> str | None:
@@ -823,6 +859,12 @@ class StrictChatGraphSource:
         return drive, item_id
 
     async def resolve_file(self, source_url: str) -> dict:
+        source_url = _teams_file_link(source_url)
+        if _link_only(source_url):
+            # Never ask Graph what it cannot answer. The link itself is kept as the reference.
+            error = ChatGraphError("external web reference")
+            error.code = EXTERNAL_LINK
+            raise error
         source_url, rejection = _graph_reference(source_url)
         direct = graph_file_path(source_url) if rejection is None else None
         path = direct or _share_path(source_url)
@@ -880,7 +922,7 @@ class StrictChatGraphSource:
         if (not (rejected_share or missing) or getattr(error, "retry_after", None)
                 or not isinstance(link, str) or len(link) > 4096):
             raise error
-        link = _target(link.strip(" "), stage="reference")
+        link = _target(_teams_file_link(link.strip(" ")), stage="reference")
         nested = embedded_share_url(graph_file_path(link) or "")
         if nested:
             link = _target(nested, stage="reference")
@@ -945,23 +987,17 @@ class StrictChatGraphSource:
         if error.status_code not in (400, 403, 404) and not error.can_check_locked_file:
             raise error
         parsed = urlsplit(source_url)
-        if rejection is not None:
-            # Only classify an ordinary web card after Graph cannot resolve a file.
-            if rejection.code == EXTERNAL_LINK and _external_reference_refused(error):
-                rejection.status_code = error.status_code
-                rejection.inner_code = getattr(error, "code", None)
-                raise rejection from None
         # A short URL host such as 1drv.ms is not a SharePoint site. Probing
         # /sites/1drv.ms can itself produce a misleading 400 invalidRequest.
         if not parsed.hostname.endswith((".sharepoint.com", ".sharepoint.us")):
-            raise error
+            raise _route_end(error, "storage_host")
         try:
             segments, guid = library_target(parsed)
         except ValueError:
             # An unreadable selector cannot establish that a file was deleted.
             if error.status_code == 404:
                 raise ChatFileLookupIncomplete("viewer_selector", error) from None
-            raise error from None
+            raise _route_end(error, "viewer_selector") from None
         if error.status_code == 404 and not segments:
             raise error
         # A 423 already establishes a lock. Do not infer a foreign tenant
@@ -994,7 +1030,7 @@ class StrictChatGraphSource:
     async def _resolve_by_path(self, parsed, segments, guid, denied: ChatGraphError, *, verified_site=None) -> dict:
         """Resolve a failed share through the verified libraries of its owning site."""
         if not segments:
-            raise denied
+            raise _route_end(denied, "no_library_path")
         key = (parsed.hostname, *segments[:2])
         if key not in self._site_drives:
             site_path = "/".join(quote(part, safe="") for part in segments[:2])
@@ -1025,7 +1061,7 @@ class StrictChatGraphSource:
         if isinstance(drives, ChatGraphError):
             if drives.status_code == 404 or denied.status_code == 404:
                 raise copy(drives)
-            raise denied
+            raise _route_end(denied, "library_list")
         if guid:
             return await self._document_by_guid(drives, segments, guid, denied)
         for size in range(len(segments) - 1, 2, -1):
@@ -1034,7 +1070,7 @@ class StrictChatGraphSource:
                 return await self._library_file(drive, segments[size:], denied)
         if denied.status_code == 404:
             raise ChatFileLookupIncomplete("library_match", denied)
-        raise denied
+        raise _route_end(denied, "library_match")
 
     async def _document_by_guid(self, drives, site, guid, denied):
         """Office viewers carry a GUID and site, but no reliable filename or library."""

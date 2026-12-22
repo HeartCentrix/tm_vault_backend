@@ -808,6 +808,74 @@ async def test_a_400_is_never_settled_as_microsofts(store, adapters):
     assert (await run_capture(store, adapters))[1].outcome == "partial"
 
 
+def _scripted_graph_resolver(asked):
+    """The real reference resolution over a scripted Graph: the shares API answers 400 invalidRequest, the
+    tenant's site exists and has only "Shared Documents" (the link's "Old Library" was deleted or renamed)."""
+    from shared.chat_capture_graph import ChatGraphError, StrictChatGraphSource
+    from shared.graph_client import GraphClient
+
+    source = StrictChatGraphSource(GraphClient("app", "secret", "tenant"), principal_id="user")
+
+    async def graph(url, params=None):
+        asked.append(url)
+        if url.startswith("https://graph.microsoft.com/v1.0/shares/"):
+            error = ChatGraphError("Graph capture metadata failed with HTTP 400", status_code=400)
+            error.code, error.inner_code, error.request_id, error.retry_after = "invalidRequest", "badArgument", "req-400", None
+            raise error
+        if url.endswith("/drives"):
+            return {"value": [{"id": "d", "webUrl": "https://tenant.sharepoint.com/sites/T/Shared%20Documents"}]}
+        assert url.startswith("https://graph.microsoft.com/v1.0/sites/tenant.sharepoint.com")
+        return {"id": "site"}
+
+    source._json = graph
+    return source.resolve_file
+
+
+async def test_a_chat_whose_only_leftovers_are_links_outside_any_drive_completes(store, adapters):
+    """TM finding 5: links the shares API can never accept (Teams-internal, Forms, other web pages, mail)
+    are never sent to it. Each is kept with its link and reason and counts as resolved."""
+    links = ["https://teams.microsoft.com/l/message/19:abc@thread.v2/1700000000000", "https://forms.office.com/r/AbC",
+             "http://intranet.example.com/a.docx", "mailto:someone@example.com"]
+    card = message(attached=True)
+    card["attachments"] = [dict(card["attachments"][0], id=f"link-{i}", contentUrl=u) for i, u in enumerate(links)]
+    adapters.source.messages = [card]
+    asked = []
+    adapters.source.resolve_file = _scripted_graph_resolver(asked)
+    scope, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and asked == [] and adapters.source.downloads == 0
+    async with store.factory() as session:
+        payloads = (await session.scalars(select(ChatItemVersion.payload).where(
+            ChatItemVersion.item_type == "CHAT_ATTACHMENT", ChatItemVersion.chat_id == scope.chat_id))).all()
+    assert sorted(p["contentUrl"] for p in payloads) == sorted(links)
+    assert all(p["chat_catalogue_source_exclusion"] == {"reason": "external_reference"} for p in payloads)
+
+
+async def test_a_well_formed_sharepoint_link_answering_400_stays_unresolved_and_visible(store, adapters):
+    """The same chat with one SharePoint link Microsoft answers 400 (its library is gone): PARTIAL every
+    run, never settled, and the attempt keeps Microsoft's codes, the link class and the route that ended it."""
+    card = message(attached=True)
+    card["attachments"] = [dict(card["attachments"][0], id="web", contentUrl="https://forms.office.com/r/AbC"),
+                           dict(card["attachments"][0], id="file", name="a.docx",
+                                contentUrl="https://tenant.sharepoint.com/sites/T/Old Library/a.docx")]
+    adapters.source.messages = [card]
+    asked = []
+    adapters.source.resolve_file = _scripted_graph_resolver(asked)
+    for _ in range(3):
+        scope, result = await run_capture(store, adapters)
+        assert result.outcome == "partial"
+        assert result.failure_reason == "attachments unresolved: 1 (400 invalidRequest)"
+    await _age_attempts(store, 49)
+    scope, result = await run_capture(store, adapters)
+    assert result.outcome == "partial"
+    attempt, _ = await _attempt_and_association(store, scope)
+    errors = [e for entry in attempt.evidence_history or [] for e in entry.get("capture_errors") or ()]
+    assert errors and all(e["graph_id"] == "file" for e in errors)
+    assert {(e["status_code"], e["provider_code"], e["provider_inner_code"], e["provider_request_id"],
+             e["lookup_stage"], e["link"]) for e in errors} == {
+        (400, "invalidRequest", "badArgument", "req-400", "library_match", "tenant.sharepoint.com|sites|4|s|<100|docx")}
+    assert not any("forms.office.com" in url for url in asked)
+
+
 async def test_repeated_refusal_count_restarts_after_a_success(store, adapters):
     adapters.source.messages = [message(attached=True)]
     _refuse_file(adapters, 423, "notAllowed")
@@ -2705,8 +2773,7 @@ async def test_external_reference_summary_does_not_flood_real_failure_logs(store
     assert len(payloads) == 100 and all(p["chat_catalogue_source_unavailable"] for p in payloads)
     assert "chat_capture_failure" not in caplog.text and "files.example.com" not in caplog.text
     assert caplog.text.count("chat_external_references count=100") == 1
-    assert payloads[0]["chat_catalogue_source_exclusion"] == {
-        "reason": "external_reference", "http_status": 403, "code": "accessDenied"}
+    assert payloads[0]["chat_catalogue_source_exclusion"] == {"reason": "external_reference"}   # Graph never asked
     assert "bytes_saved=false" in caplog.text
 
 
