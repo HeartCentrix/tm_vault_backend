@@ -33,7 +33,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from shared import chat_trace
 from shared.database import _EFFECTIVE_ITEMS
 from shared.chat_catalogue_identity import (
-    SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD,
+    EXCLUSION_EXAMPLES, SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD,
     CaptureEvidence, CaptureLease, CaptureResult, CapturedChatItem, InventoryDigest,
     ChatCaptureScope, ChatContentDescriptor, StageResult,
     _digest, _payload, authentication_context_fingerprint,
@@ -653,11 +653,17 @@ def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0, sour
 
 
 def incomplete_summary(reasons: dict, planned: int) -> str:
-    """"3 of 612 chats incomplete: 2 attachments unresolved, 1 changed during capture" from {chat id: reason}."""
+    """"3 of 612 chats incomplete: 8 attachments unresolved, 1 changed during capture" from {chat id: reason}: a part that
+    says how many ("attachments unresolved: 8 (...)") counts those, any other its chats."""
     import re
     from collections import Counter
-    labels = Counter(label for reason in reasons.values() for label in dict.fromkeys(
-        re.split(r"[:(]", part, 1)[0].strip() for part in (reason or _GENERIC_INCOMPLETE).split("; ")))
+    labels = Counter()
+    for reason in reasons.values():
+        parts = {}
+        for part in (reason or _GENERIC_INCOMPLETE).split("; "):
+            label, many = re.fullmatch(r"([^:(]*)(?:: (\d+)\b)?.*", part, re.S).groups()
+            parts.setdefault(label.strip(), int(many or 1))
+        labels.update(parts)
     return f"{len(reasons)} of {planned} chats incomplete: " + ", ".join(f"{n} {label}" for label, n in labels.most_common())
 
 
@@ -742,7 +748,7 @@ async def _staged(session, inventory, scope):
     rows = await session.stream(statement.execution_options(yield_per=25, populate_existing=True))
     digest = InventoryDigest(authentication_context_fingerprint(scope), hash_version)
     logical_bytes = durable = primary_item_count = unavailable_item_count = item_required = with_content = 0
-    unavailable_reasons, unavailable_names = {}, []
+    unavailable_reasons, unavailable_names, unavailable_examples = {}, [], {}
     previous = None
     async for row in rows:
         key, version, obj = row[0], row[1], row[2]
@@ -786,8 +792,10 @@ async def _staged(session, inventory, scope):
             host = (chat_trace.url_shape(url) or "").partition(":")[0] if url else ""
             why = "|".join([*(str(info.get(k) or "") for k in ("reason", "http_status", "code")), host])
             unavailable_reasons[why] = unavailable_reasons.get(why, 0) + 1
-            if len(unavailable_names) < 5 and isinstance(item.payload.get("name"), str):
-                unavailable_names.append(item.payload["name"][:200])
+            if isinstance(item.payload.get("name"), str):
+                for names in (unavailable_names, unavailable_examples.setdefault(why, [])):
+                    if len(names) < EXCLUSION_EXAMPLES:
+                        names.append(item.payload["name"][:200])
     await rows.close()
     # Only this chat's keys: counting every row of the snapshot made each chat of a FULL run O(snapshot).
     # EXISTS keeps the ownership test a per-row primary-key probe (an OR across an outer join planned a
@@ -872,7 +880,7 @@ async def _staged(session, inventory, scope):
     source_hash, representation_hash = digest.hexdigests()
     return SimpleNamespace(item_count=digest.count, logical_bytes=logical_bytes, primary_item_count=primary_item_count,
         unavailable_item_count=unavailable_item_count, unavailable_reasons=unavailable_reasons,
-        unavailable_names=unavailable_names,
+        unavailable_names=unavailable_names, unavailable_examples=unavailable_examples,
         source_hash=source_hash, representation_hash=representation_hash, durable=durable, required=required, gaps=gaps,
         item_required=item_required, with_content=with_content, uploaded=uploaded)
 
@@ -933,7 +941,8 @@ def _counters(staged):
     """Per-inventory counts settlement sums one row per chat instead of re-reading every message."""
     counters = {"primary_item_count": staged.primary_item_count, "unavailable_item_count": staged.unavailable_item_count}
     if staged.unavailable_reasons:
-        counters.update(unavailable_reasons=staged.unavailable_reasons, unavailable_names=staged.unavailable_names)
+        counters.update(unavailable_reasons=staged.unavailable_reasons, unavailable_names=staged.unavailable_names,
+                        unavailable_examples=staged.unavailable_examples)
     return counters
 
 

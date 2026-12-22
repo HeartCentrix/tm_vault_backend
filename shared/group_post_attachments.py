@@ -128,7 +128,7 @@ class PostAttachments:
                 if refused not in (403, 404, 410):
                     raise
                 meta = {"refused": refused}
-                self.refused.append(name)
+                self.refused.append(f"{name} (HTTP {refused})")
         if content is not None:
             digest = hashlib.sha256(content).hexdigest()
             path = await self.store("group_att_" + hashlib.sha1(f"{post}_{att['id']}".encode()).hexdigest(), content)
@@ -143,5 +143,5 @@ class PostAttachments:
 
     def note(self):
         """For the snapshot: what this run did, {} when nothing."""
-        done = {"stored": self.stored, "refused": self.refused[:50], "left": self.left}
+        done = {"stored": self.stored, "refused": self.refused[:50], "refused_count": len(self.refused), "left": self.left}
         return {"group_post_attachments": done} if any(done.values()) else {}

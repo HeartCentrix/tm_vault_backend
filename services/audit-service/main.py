@@ -35,7 +35,8 @@ from shared.database import async_session_factory, Base
 from shared.db_retry import first_db_sqlstate
 from shared.models import AuditEvent, Resource, Tenant, Organization, Job, JobStatus, SlaPolicy, ResourceType
 from shared.config import settings
-from shared.batch_rollup import SNAPSHOT_ISSUE_SQL, SNAPSHOT_REASON_SQL, job_issues_sql, snapshot_issue_details
+from shared.batch_rollup import (SNAPSHOT_ISSUE_SQL, SNAPSHOT_REASON_SQL, added_up_sql, job_issues_sql, left_out_sql,
+                                 snapshot_issue_details)
 from shared.job_outcome import job_outcome
 from shared.graph_client import GraphClient
 from shared.multi_app_manager import multi_app_manager
@@ -1895,6 +1896,17 @@ async def list_activities(
                      FROM batch_pending_users bpu
                     WHERE bpu.batch_id = b.id
                       AND bpu.state = 'WAITING_DISCOVERY')          AS waiting_discovery_count,
+                  (SELECT COUNT(DISTINCT s.resource_id)
+                     FROM snapshots s
+                     JOIN jobs j ON j.id = s.job_id
+                    WHERE COALESCE(j.spec::jsonb->>'batch_id','') = b.id::text
+                      AND s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                      AND """ + left_out_sql("s.extra_data::jsonb") + """) AS exclusion_count,
+                  """ + added_up_sql("""(
+                     SELECT s.extra_data::jsonb->'exclusions' AS note FROM snapshots s JOIN jobs j ON j.id = s.job_id
+                      WHERE COALESCE(j.spec::jsonb->>'batch_id','') = b.id::text
+                        AND s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                        AND jsonb_typeof(s.extra_data::jsonb->'exclusions') = 'object') noted""", "note") + """ AS exclusions,
                   iss.issue_count, iss.issue_name, iss.issue_reason
                 FROM backup_batches b
                 LEFT JOIN LATERAL (""" + job_issues_sql(
@@ -2430,7 +2442,8 @@ async def get_batch_children(batch_id: str):
                    COALESCE(s.extra_data::jsonb ? 'chat_list_done_at', false) AS chat_list_done,
                    """ + SNAPSHOT_REASON_SQL.replace("ps.", "s.") + """ AS reason,
                    """ + SNAPSHOT_ISSUE_SQL.replace("ps.", "s.") + """ AS issue,
-                   s.extra_data::jsonb->'mail_attachments_skipped' AS attachments_skipped
+                   s.extra_data::jsonb->'mail_attachments_skipped' AS attachments_skipped,
+                   s.extra_data::jsonb->'provider_errors' AS provider_errors
               FROM snapshots s
               JOIN jobs j ON j.id = s.job_id
              WHERE s.resource_id = ANY(CAST(:rids AS UUID[]))
@@ -2456,7 +2469,7 @@ async def get_batch_children(batch_id: str):
             if sr.status in ("PARTIAL", "FAILED"):
                 snap_by_rid[sr.resource_id]["reason"] = sr.reason or "no reason recorded"
             # Per-folder / per-chat breakdown behind the reason, and mail attachments skipped.
-            snap_by_rid[sr.resource_id].update(snapshot_issue_details(sr.issue, sr.attachments_skipped))
+            snap_by_rid[sr.resource_id].update(snapshot_issue_details(sr.issue, sr.attachments_skipped, sr.provider_errors))
 
         snap_ids = [v["snapshotId"] for v in snap_by_rid.values()]
         parts_by_sid: Dict[str, Dict[str, int]] = {}
@@ -2528,6 +2541,7 @@ async def get_batch_children(batch_id: str):
                 entry["status"] = "SKIPPED_NO_LICENSE"
                 entry["skippedNoLicense"] = True
                 entry["licenseHint"] = license_hint
+                entry["side"] = "tenant"
             # Parentless resources of any type (Teams channels, Microsoft 365 / Entra groups, ...)
             # and children whose parent is not in this batch are rows of their own.
             if rtype in TIER1_TYPES or parent is None or parent not in batch_rids:

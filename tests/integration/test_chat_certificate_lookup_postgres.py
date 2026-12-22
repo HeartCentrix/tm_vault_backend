@@ -133,7 +133,7 @@ async def test_a_user_left_partial_by_the_skipped_lookup_completes_on_the_next_r
         chat, = snapshot_issue_details(issue, None)["chatSourceExclusions"]["chats"]
         assert (chat["chatId"], chat["name"], sorted(chat["examples"])) == ("links", "Old links", ["deleted.xlsx", "left.xlsx"])
         assert chat["reasons"] == [{"reason": "not_found", "httpStatus": 404, "code": "itemNotFound",
-                                    "host": "sharepoint_my", "count": 2}]
+                                    "host": "sharepoint_my", "side": "none", "count": 2, "examples": chat["examples"]}]
         assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(upgraded.snapshot_id)
 
         source.message_calls.clear()

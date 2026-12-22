@@ -446,6 +446,10 @@ class StageResult:
 # metadata, not a missing required binary: PARTIAL is reserved for our own failures.
 SOURCE_UNAVAILABLE_FIELD = "chat_catalogue_source_unavailable"
 SOURCE_EXCLUSION_FIELD = "chat_catalogue_source_exclusion"
+# File names (and chats) shown per reason of an exclusion; the counts beside them are complete.
+EXCLUSION_EXAMPLES = 5
+# One text per kind of exclusion, "|" between the fields, in the per-chat counts (unavailable_reasons).
+EXCLUSION_LABEL = ("reason", "http_status", "code", "host", "sub_reason", "inner_code", "site", "owner")
 
 _EXCLUSION_REASONS = {
     "external_reference": "Microsoft Graph could not resolve this web reference as a file.",
@@ -457,6 +461,16 @@ _EXCLUSION_REASONS = {
     "no_reference_url": "Microsoft listed this file reference without a link to the file.",
     "repeated_refusal": "Microsoft refused this file the same way on every backup for at least two days. It is read again whenever the chat is.",
 }
+
+
+def exclusion_text(info) -> str:
+    """The sentence a customer reads for a recorded exclusion, "" for an unknown one."""
+    reason = info.get("reason")
+    if not isinstance(reason, str) or reason not in _EXCLUSION_REASONS:
+        return ""
+    if reason == "not_found" and info.get("link_readings"):   # asked for by its own id too, in every library of the site
+        return "The file is not at the linked location (deleted, or moved to another site)."
+    return _EXCLUSION_REASONS[reason]
 
 
 def source_reference_url(payload):
@@ -486,16 +500,13 @@ def _exclusion_note(payload):
     info = payload.get(SOURCE_EXCLUSION_FIELD)
     if not isinstance(info, Mapping):
         return ""
-    reason = info.get("reason")
-    if not isinstance(reason, str) or reason not in _EXCLUSION_REASONS:
+    text = exclusion_text(info)
+    if not text:
         return ""
     status, code = info.get("http_status"), info.get("code")
     detail = f" HTTP {status}" if type(status) is int and 400 <= status <= 599 else ""
     if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", code):
         detail += f" {code}"
-    text = _EXCLUSION_REASONS[reason]
-    if reason == "not_found" and info.get("link_readings"):   # asked for by its own id too, in every library of the site
-        text = "The file is not at the linked location (deleted, or moved to another site)."
     return f"{text}{detail}\n"
 
 

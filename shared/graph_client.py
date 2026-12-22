@@ -410,14 +410,17 @@ _TEAMS_COPY_FOLDERS = {"/TeamsMessagesData", "/Conversation History/Team Chat"} 
 
 class MailFolderTree(dict):
     """folder id -> path (or stats). ``excluded``: the service folders left out with their subfolders, [{path, items}],
-    for the caller to name in the snapshot's details. ``hidden``: path -> items of the hidden folders and all below them."""
+    for the caller to name in the snapshot's details. ``hidden``: path -> items of the hidden folders and all below them.
+    ``items_in``: path -> Microsoft's item count of every folder listed."""
 
     def __init__(self):
         super().__init__()
         self.excluded: List[Dict[str, Any]] = []
         self.hidden: Dict[str, int] = {}
+        self.items_in: Dict[str, int] = {}
 
     def leaves_out(self, folder: Dict[str, Any], path: str) -> bool:
+        self.items_in[path] = int(folder.get("totalItemCount") or 0)
         if folder.get("isHidden") or any(path.startswith(h + "/") for h in self.hidden):   # parents come first
             self.hidden[path] = int(folder.get("totalItemCount") or 0)
         if not folder.get("isHidden") or path not in _TEAMS_COPY_FOLDERS:
