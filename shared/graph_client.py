@@ -5372,8 +5372,8 @@ class GraphClient:
 
         Returns: (async_iter_bytes, content_type, content_length).
 
-        Retry contract: 429/503 honor Retry-After (capped at 120s),
-        refresh token between attempts, mark the app throttled. Stream
+        Retry contract: 429/503 are waited out within the cumulative wait
+        cap and spend no attempt (_outwait_throttle). Stream
         + client contexts are torn down between attempts and rebuilt
         fresh on retry (httpx stream cannot be replayed). Permanent
         4xx (400/401/403/404/410/423) raise immediately. Without this
@@ -5394,16 +5394,15 @@ class GraphClient:
         # inline image. With HTTP/2 on (GRAPHCLIENT_HTTP2=true) multiple
         # HC streams now multiplex on the same connection.
         #
-        # Item A-followup (2026-05-17): on 429/503, try to migrate to a
-        # healthy app's token BEFORE sleeping Retry-After. Without this,
-        # all 5 retries hit the same throttled app and one transient
-        # 429-storm on app X drops one inline image. With 20 apps and
-        # the BatchClient pattern (see _send_chunk_with_retry), one
-        # app's 429 should swap to another app's bucket immediately.
-        # Caught in prod: "hc interleave failed msg=17751087 chat=19:6d29d:
-        # HTTPStatusError: throttled after 5 attempts".
+        # A 429/503 moves to another app, then waits; it never spends one of
+        # the 5 attempts. Caught in prod: "hc interleave failed msg=17751087
+        # chat=19:6d29d: HTTPStatusError: throttled after 5 attempts".
         current_app_id: str = self.client_id
-        for attempt in range(max_attempts):
+        policy = self._policy.for_operation()
+        refused: Set[str] = set()   # apps that answered this request 429/503
+        attempt = -1
+        while attempt < max_attempts - 1:
+            attempt += 1
             client = await self._get_shared_http()
             client_cm = None  # shared client must NOT be closed per-request
             stream_cm = None
@@ -5413,34 +5412,20 @@ class GraphClient:
                     "GET", url, headers={"Authorization": f"Bearer {token}"},
                 )
                 resp = await stream_cm.__aenter__()
-                # 429/503: tear down stream + client, honor Retry-After, retry.
+                # 429/503: tear down stream + client, wait it out, retry.
                 if resp.status_code in (429, 503):
-                    retry_after = _parse_retry_after(resp, default=30.0, cap=120.0)
-                    try:
-                        from shared.multi_app_manager import multi_app_manager
-                        multi_app_manager.mark_throttled(
-                            current_app_id, int(retry_after), status_code=resp.status_code, resource=url,
-                        )
-                    except Exception:
-                        pass
                     await stream_cm.__aexit__(None, None, None)
                     if client_cm is not None:
                         await client_cm.__aexit__(None, None, None)
-                    if attempt < max_attempts - 1:
-                        # Try app migration FIRST — no sleep needed if we
-                        # find a healthy alt. Matches BatchClient retry.
-                        new_token, new_app = await self._try_migrate_app(current_app_id)
-                        if new_token and new_app:
-                            token = new_token
-                            current_app_id = new_app
-                            continue
-                        # No healthy app available → fall back to sleep.
-                        await asyncio.sleep(retry_after)
-                        token = await self._get_token()
+                    resend = await self._outwait_throttle(policy, refused, current_app_id, resp, url)
+                    if resend is not None:
+                        token, current_app_id = resend
+                        attempt -= 1
                         continue
                     # Surface the throttle to the caller after exhausting.
+                    attempt = max_attempts - 1   # the handler below must not retry it
                     raise httpx.HTTPStatusError(
-                        f"throttled after {max_attempts} attempts",
+                        "throttled past the cumulative wait cap",
                         request=resp.request, response=resp,
                     )
                 resp.raise_for_status()
