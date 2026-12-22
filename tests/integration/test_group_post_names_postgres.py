@@ -94,10 +94,11 @@ async def test_a_post_the_storage_does_not_take_makes_the_run_partial_until_it_d
     assert "p1" in group.posts and not group.partial
 
 
-async def test_an_older_posts_attachment_that_failed_makes_the_run_partial(group):  # noqa: F811
+async def test_an_older_posts_attachment_that_failed_is_a_tracked_backlog(group):  # noqa: F811
+    """The customer's build says COMPLETED for this group; catching up must not make it PARTIAL."""
     graph = Graph({"p1": [_file("big", size=9 * 1024 * 1024)]})
     await group.older(graph)
     graph.refuse = {"big": 503}
-    assert await group.run(graph) == {} and group.partial
+    assert await group.run(graph) == {} and not group.partial and group.extra["group_post_attachments"]["left"] == 1
     graph.refuse = {}
     assert set(await group.run(graph)) == {"p1::big"} and not group.partial

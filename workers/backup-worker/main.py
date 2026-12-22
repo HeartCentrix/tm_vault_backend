@@ -33732,8 +33732,7 @@ class BackupWorker:
         # (SNAPSHOT_DEGRADED_REASON_KEY) — the same rule the inline finalize
         # applies. Without this, a Tier-1 run whose folder drains failed
         # settled COMPLETED with no trace (review 2026-09-04).
-        # _stamp_snapshot_degraded writes it to the row only: this copy is as old as the run.
-        _deg_status, _deg_reason = terminal_status_for_extra_data({**(archive_metadata or {}), **(snapshot.extra_data or {})})
+        _deg_status, _deg_reason = terminal_status_for_extra_data(snapshot.extra_data)
         proposed = (
             SnapshotStatus.PARTIAL if (files_failed > 0 or _deg_reason)
             else SnapshotStatus.COMPLETED
@@ -34495,6 +34494,11 @@ class BackupWorker:
             from shared.graph_client import _http_status
             return why if isinstance(why, int) else _http_status(why) if isinstance(why, BaseException) else None
 
+        async def _partial(reason: str) -> None:
+            # On the row, and in the copy complete_snapshot takes the status from.
+            snapshot.extra_data = {**(snapshot.extra_data or {}), SNAPSHOT_DEGRADED_REASON_KEY: reason[:300]}
+            await self._stamp_snapshot_degraded(snapshot.id, reason)
+
         try:
             threads = await graph_client.get_group_threads(group_id)
         except Exception as exc:   # the callers log it and go on: the run must not say it is complete
@@ -34502,7 +34506,7 @@ class BackupWorker:
                 await self._patch_snapshot_extra_data(snapshot.id, {"group_post_attachments": {
                     "stored": 0, "refused": [f"all group posts (HTTP {_http(exc)})"], "left": 0}})
             else:
-                await self._stamp_snapshot_degraded(snapshot.id, f"group mailbox not read: {type(exc).__name__}")
+                await _partial(f"group mailbox not read: {type(exc).__name__}")
             raise
         thread_list = threads.get("value", []) or []
 
@@ -34803,9 +34807,8 @@ class BackupWorker:
         await asyncio.gather(*[_run_batch(b) for b in batches])
 
         if failed:
-            await self._stamp_snapshot_degraded(
-                snapshot.id, f"group mailbox: {len(failed)} thread(s) not read whole, read again next run: "
-                             f"{next(iter(failed.values()))}")
+            await _partial(f"group mailbox: {len(failed)} thread(s) not read whole, read again next run: "
+                           f"{next(iter(failed.values()))}")
         # Next run reads what is newer than this. Up to the oldest thread that failed, never past it; written even
         # on 0-new-item runs so a quiet group doesn't re-enumerate forever.
         oldest_failed = min((_thread_stamp(t) for t in active_threads if t.get("id") in failed), default=None)
@@ -34834,6 +34837,7 @@ class BackupWorker:
         while older and atts.may_heal():
             part, older = older[:BATCH], older[BATCH:]
             failed.clear()
+            post_missing = False   # known to be missing, and still not stored: PARTIAL. The rest is a tracked backlog.
             try:
                 listed = await graph_client.batch([BatchRequest(
                     id=t["id"], method="GET", url=f"/groups/{group_id}/threads/{t['id']}/posts?$select=id&{LISTED}") for t in part])
@@ -34858,13 +34862,14 @@ class BackupWorker:
                         for tid, ps in posts.items() for p in ps if p["id"] in have]))).items():
                     _thread_failed(tid, exc)
                 if lost:
+                    post_missing, before = True, dict(failed)
                     await _process_batch(lost, have)
+                    post_missing = failed != before
                 if failed:
                     raise RuntimeError(next(iter(failed.values())))
             except Exception as exc:
-                if not isinstance(exc, (ProviderDeferred, ProviderBudgetExhausted)):   # out of budget: as out of time
-                    await self._stamp_snapshot_degraded(
-                        snapshot.id, f"group mailbox: older posts not caught up, read again next run: {exc or type(exc).__name__}")
+                if post_missing and not isinstance(exc, (ProviderDeferred, ProviderBudgetExhausted)):
+                    await _partial(f"group mailbox: older posts not caught up, read again next run: {exc or type(exc).__name__}")
                 logger.warning("[%s] [GROUP_MAILBOX] %s: older posts not caught up, the next run carries on: %s: %s",
                                self.worker_id, resource.display_name, type(exc).__name__, exc)
                 older = part + older
