@@ -117,28 +117,48 @@ _OWN_PART = re.compile(r"changed during capture|capture evidence|content not sto
                        r"|.*(?:\(|, )(?:401|408|425|429|5\d\d)\b")
 
 
-def chat_gap_side(reason, answered=False) -> str:
-    """The side of a chat this run did not finish, from its reason ("attachments unresolved: 8 (423 notAllowed ×8)"): Microsoft's
-    when every open part of it is a file Microsoft refused, the tenant's when only a certificate is missing, unclassified
-    when an answer proves nothing, ours as soon as one part is our own."""
-    sides = set()
+# Ours to look links up with, the customer's to give: why there is none to use, by the code of the open file.
+_CERTIFICATE = {
+    "sharePointCertificateNotConfigured": "Links in this chat can only be looked up with a certificate for SharePoint, and the backup app has "
+                                          "none. An administrator has to add it; the next backup then {}.",
+    "sharePointTokenUnavailable": "Links in this chat can only be looked up with the backup app's certificate for SharePoint, and Microsoft did "
+                                  "not accept it. An administrator has to check the certificate on the app registration; the next backup then {}.",
+}
+
+
+def _chat_gap(reason, answered):
+    """(certificate codes, sides of every other open part) of an unfinished chat's reason."""
+    codes, sides = {}, set()
     for part in str(reason or "").split("; "):
         found = re.fullmatch(r"(?:attachments|hosted contents) unresolved: \d+ \((.+)\)", part)
         for answer in found[1].split(", ") if found else [""]:
-            status = re.match(r"([45]\d\d)\b", answer)
-            sides.add(TENANT if answer.startswith("sharePointCertificateNotConfigured") else
-                      exclusion_side("chat_file", int(status[1]) if status else None, owed=True, answered=answered and not _OWN_PART.match(part)))
-    return next(side for side in (BACKUP, UNCLASSIFIED, TENANT, MICROSOFT) if side in sides)
+            code, status = answer.split(" ")[0], re.match(r"([45]\d\d)\b", answer)
+            if code in _CERTIFICATE:
+                codes[code] = True
+            else:
+                sides.add(exclusion_side("chat_file", int(status[1]) if status else None, owed=True,
+                                         answered=answered and not _OWN_PART.match(part)))
+    return codes, sides
 
 
-def chat_gap_text(side) -> str:
-    """The sentence for a chat this run did not finish, beside its raw reason."""
-    return {MICROSOFT: "Microsoft refuses files in this chat. Every backup asks for them again; a file with the same answer for two days is "
+def chat_gap_side(reason, answered=False) -> str:
+    """The side of a chat this run did not finish, from its reason ("attachments unresolved: 8 (423 notAllowed ×8)"): Microsoft's
+    when every open part of it is a file Microsoft refused, the tenant's when only a usable certificate is missing, unclassified
+    when an answer proves nothing, ours as soon as one part is our own."""
+    codes, sides = _chat_gap(reason, answered)
+    return next(side for side in (BACKUP, UNCLASSIFIED, TENANT, MICROSOFT) if side in sides or side == TENANT and codes)
+
+
+def chat_gap_text(reason, answered=False) -> str:
+    """The sentences for a chat this run did not finish, beside its raw reason: a certificate problem always has its own."""
+    codes, sides = _chat_gap(reason, answered)
+    rest = {MICROSOFT: "Microsoft refuses files in this chat. Every backup asks for them again; a file with the same answer for two days is "
                        "listed as refused, and the chat then completes.",
-            TENANT: "Links in this chat can only be looked up with a certificate for SharePoint, and the backup app has none. "
-                    "An administrator has to add it; the next backup then finishes the chat.",
             UNCLASSIFIED: "Microsoft's answer for this chat does not prove a cause. The next backup reads it again.",
-            }.get(side, "This backup did not finish the chat. The next one reads it again.")
+            BACKUP: "This backup did not finish the chat. The next one reads it again."}
+    other = [rest[side] for side in (BACKUP, UNCLASSIFIED, MICROSOFT) if side in sides][:1]
+    then = "looks them up" if other else "finishes the chat"
+    return " ".join([_CERTIFICATE[code].format(then) for code in codes] + other)
 
 
 def with_full_answers(shown, stored):

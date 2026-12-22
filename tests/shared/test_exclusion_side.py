@@ -80,10 +80,29 @@ def test_unknown_reasons_are_unclassified_and_owed_work_is_ours():
 @pytest.mark.parametrize("reason, side", [
     ("attachments unresolved: 8 (423 notAllowed ×8)", MICROSOFT), ("attachments unresolved: 2 (423 notAllowed, 500)", BACKUP),
     ("attachments unresolved: 1 (423 notAllowed); changed during capture (1 conflicts)", BACKUP),
-    ("attachments unresolved: 1 (sharePointCertificateNotConfigured)", TENANT), ("attachments unresolved: 1 (400 invalidRequest)", UNCLASSIFIED),
+    ("attachments unresolved: 1 (sharePointCertificateNotConfigured)", TENANT),
+    ("attachments unresolved: 3 (sharePointTokenUnavailable ×3)", TENANT), ("attachments unresolved: 1 (400 invalidRequest)", UNCLASSIFIED),
     ("message enumeration incomplete (429)", BACKUP), (None, BACKUP)])
 def test_an_unfinished_chat_is_microsofts_only_when_every_open_file_is(reason, side):
     assert chat_gap_side(reason) == side
+
+
+MISSING = "attachments unresolved: 2 (sharePointCertificateNotConfigured ×2)"
+REJECTED = MISSING.replace("sharePointCertificateNotConfigured", "sharePointTokenUnavailable")
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_certificate_problem_is_always_named(answered):
+    """A customer's certificate was rejected in June: "the next backup reads it again" would have hidden it."""
+    missing, rejected = chat_gap_text(MISSING, answered), chat_gap_text(REJECTED, answered)
+    assert "the backup app has none" in missing and "administrator has to add it" in missing
+    assert "Microsoft did not accept" in rejected and "check the certificate on the app registration" in rejected
+    assert all(text.endswith("the next backup then finishes the chat.") for text in (missing, rejected))
+    for other in ("400 invalidRequest", "423 notAllowed", "503 serviceNotAvailable"):
+        rest = chat_gap_text(f"attachments unresolved: 1 ({other})", answered)
+        for alone in (MISSING, REJECTED):
+            mixed = chat_gap_text(alone.replace(": 2", ": 3").replace(")", f", {other})"), answered)
+            assert mixed.endswith(" " + rest) and "ertificate" in mixed and "finishes the chat" not in mixed
 
 
 def test_the_sentence_never_adds_files_to_folders():
@@ -99,7 +118,8 @@ def test_the_sentence_never_adds_files_to_folders():
 
 
 def test_every_side_has_a_sentence_for_an_unfinished_chat():
-    assert len({chat_gap_text(side) for side in (MICROSOFT, TENANT, UNCLASSIFIED, BACKUP)}) == 4
+    assert len({chat_gap_text(reason) for reason in ("attachments unresolved: 1 (423 notAllowed)", MISSING, REJECTED,
+                                                     "attachments unresolved: 1 (400 invalidRequest)", None)}) == 5
 
 
 @pytest.mark.parametrize("reason, side", [

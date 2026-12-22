@@ -879,6 +879,30 @@ async def test_the_runs_of_an_older_build_count(store, adapters):
     assert (await run_capture(store, adapters))[1].outcome == "complete"
 
 
+@pytest.mark.parametrize("statuses,outcome,reason", [
+    ((400,), "complete", None), ((400, 503), "partial", "attachments unresolved: 1 (503 answer)"),
+    ((503,), "partial", "attachments unresolved: 1 (503 answer)")])
+async def test_the_reason_counts_open_files_only_and_the_status_is_what_it_was(store, adapters, statuses, outcome, reason):
+    from shared.chat_capture_graph import ChatGraphError
+    chat = message(attached=True)
+    chat["attachments"] = [dict(chat["attachments"][0], id=f"file-{status}",
+                                contentUrl=f"https://tenant.sharepoint.com/sites/T/{status}.pdf") for status in statuses]
+    adapters.source.messages = [chat]
+
+    async def resolve(url):
+        status = next(status for status in statuses if f"/{status}.pdf" in url)
+        error = ChatGraphError(f"Graph capture metadata failed with HTTP {status}", status_code=status)
+        error.code, error.inner_code, error.request_id, error.retry_after = "answer", None, None, None
+        raise error
+    adapters.source.resolve_file = resolve
+    for _ in range(2):
+        assert (await run_capture(store, adapters))[1].outcome == "partial"
+    await _age_attempts(store, 49)
+    result = (await run_capture(store, adapters))[1]
+    assert result.outcome == outcome
+    assert (result.failure_reason or None) == reason
+
+
 async def test_a_settled_answer_gives_way_to_the_file(store, adapters):
     adapters.source.messages = [message(attached=True)]
     _refuse_file(adapters, 400, "invalidRequest")

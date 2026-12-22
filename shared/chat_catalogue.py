@@ -628,7 +628,8 @@ def incomplete_reason(evidence, history, *, gaps=(), required=0, durable=0, sour
         # An unresolved child is missing from one pass's fingerprint, so the passes differ without any change.
         parts.append(f"changed during capture ({evidence.conflicting_observations} conflicts)")
     for name in dict.fromkeys(_CHILD_PHASES.values()):
-        found = [e for (phase, graph_id, _), e in errors.items() if _CHILD_PHASES.get(phase) == name
+        # A settled file keeps its failure for the next run's count, but nothing of it is open.
+        found = [e for (phase, graph_id, _), e in errors.items() if _CHILD_PHASES.get(phase) == name and not e.get("settled_as")
                  and not source_unavailable(e.get("status_code"), e.get("provider_code"), phase, graph_id)]
         if found:
             parts.append(f"{name} unresolved: {len(found)} ({why(found)})")

@@ -436,7 +436,7 @@ def _append_chat_scope(scope, lists, counts):
                 side = chat_gap_side(r.get("reason"), bool(r.get("providerError")))
                 sides[side] += 1
             lists[key].append({"chatId": r.get("chat_id"), "name": names.get(r.get("chat_id")), "reason": r.get("reason"), "side": side,
-                               **({"text": chat_gap_text(side)} if key == "incomplete" else {}), **_provider_error(r)})
+                               **({"text": chat_gap_text(r.get("reason"), bool(r.get("providerError")))} if key == "incomplete" else {}), **_provider_error(r)})
     count, external = scope.get("incomplete_count"), scope.get("external_count")
     count = count if isinstance(count, int) else len(entries["incomplete"])
     external = external if isinstance(external, int) and entries["externalTenant"] else 0

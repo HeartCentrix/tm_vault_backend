@@ -48,6 +48,14 @@ def test_hosted_image_still_answering_500_is_named_as_the_cause():
     assert "hosted contents unresolved: 1 (500)" in reason, reason
 
 
+def test_a_settled_file_is_not_counted_as_unresolved():
+    unresolved = CaptureEvidence(True, True, H, H, 0, 2, 2, 1, NOW, NOW)
+    error = {"phase": "CHAT_ATTACHMENT", "parent_graph_id": "m", "error_type": "ChatGraphError"}
+    history = [{"capture_errors": [{**error, "graph_id": "open", "status_code": 503},
+                                   {**error, "graph_id": "refused", "status_code": 400, "settled_as": "repeated_refusal"}]}]
+    assert incomplete_reason(unresolved, history, required=2, durable=2, source_hash=H) == "attachments unresolved: 1 (503)"
+
+
 def test_partial_summary_groups_each_missing_cause_across_18_chats():
     from shared.chat_catalogue import incomplete_summary
     causes = [incomplete_reason(None, [])] * 10 + [
