@@ -14,6 +14,7 @@ from pathlib import Path
 import database_signals
 import lock_evidence
 import threading
+import signal
 import archive_events
 import teams_events
 import stalls
@@ -37,7 +38,7 @@ INTERVAL = 60
 LIVE_TAGS = focus.LIVE
 EDITION = "TM-1223-DIAGNOSTICS-E"
 VERSION = "4-9"
-BUILD = "4-9 build 5c (2026-12-23)"
+BUILD = "4-9 build 5d (2026-12-23)"
 
 
 RUN_STARTED = time.monotonic()
@@ -56,7 +57,10 @@ class Tee(io.TextIOBase):
             return len(text)
 
     def flush(self):
-        self.stream.flush()
+        try:
+            self.stream.flush()
+        except (OSError, ValueError):   # the terminal is gone: the ZIP still gets written
+            pass
 
 
 RUN_LOG = io.StringIO()
@@ -752,6 +756,9 @@ def collect(args, stop, locks):
             return 2
         print("Reading database state, all runs in the window and the six pilot users...", flush=True)
         data["review_database"] = guarded("review_database", review.database, since, errors=crashed)
+        if args.archive_probe:
+            import archive_probe
+            guarded("archive_folders_to_check", archive_probe.prepare, *review.PILOTS)
         try:
             incident_part(args, stop, locks, data, issues, k)
         except Exception as exc:
@@ -774,6 +781,12 @@ Starting in 5 seconds. Press Ctrl-C now to skip these checks (or run with --read
 """
 
 
+def halted(result):
+    """Ctrl-C during one check also means: do not start the next one."""
+    if "interrupted_by_the_operator" in (result.get("status"), result.get("stopped")):
+        raise KeyboardInterrupt
+
+
 def wants_chats(args):
     return args.link_probe if args.chat_probe is None else args.chat_probe
 
@@ -782,8 +795,8 @@ def active(args, data, k, names, crashed):
     """The non-read-only steps, after all passive evidence is in memory. Any failure here keeps the ZIP."""
     steps = {"stack_dump": "off" if args.read_only or args.no_stack_dump else "planned",
              "graph_probe": "off" if args.read_only or not args.probe else "planned",
-             # Explicit opt-in, asked for by name: these run with --read-only too. GET requests only. The refused-chat check belongs to
-             # --link-probe and shares its allowance of 200 requests and 240 s.
+             # Explicit opt-in, asked for by name: these run with --read-only too. GET requests only. The refused-chat check comes with
+             # --link-probe, has its own allowance and runs last: it can take minutes, and the other evidence is complete by then.
              "archive_probe": "planned" if args.archive_probe else "off",
              "link_probe": "planned" if args.link_probe else "off", "chat_probe": "planned" if wants_chats(args) else "off"}
     record = data["active_steps"] = {"requested": dict(steps)}
@@ -815,13 +828,15 @@ def active(args, data, k, names, crashed):
     if steps["chat_probe"] == "planned":
         import chat_probe
         try:
-            chats, most = chat_probe.plan()
+            chats, sample = chat_probe.plan()
         except Exception:
-            chats, most = 0, 200
-        probe_text += (" 5. Refused-chat check (%s): for %d chats Microsoft refuses to read, the user's own chat list entry with its\n"
-                       "    last message (only yes/no is kept, no text), and for a small sample the read the backup makes. GET requests, at most %d%s.\n"
-                       % ("part of --link-probe, off with --no-chat-probe" if steps["link_probe"] == "planned" else "--chat-probe", chats, min(200, most),
-                          "; checks 4 and 5\n    together at most 200 in 240 s, the chats that are left over are counted as not asked" if steps["link_probe"] == "planned" else ""))
+            chats, sample = 0, 0
+        probe_text += (" 5. Refused-chat check (%s): will ask for %d chats Microsoft refuses to read, about %d minutes\n"
+                       "    (at most %d GET requests in %d minutes): the user's own chat list entry with its last message (only yes/no is kept, no\n"
+                       "    text), and for a small sample the read the backup makes. Runs last; Ctrl-C ends it and the ZIP is still written.\n"
+                       % ("off with --no-chat-probe" if steps["link_probe"] == "planned" else "--chat-probe", chats, max(1, chat_probe.minutes(chats, sample)),
+                          chat_probe.limits(chats, sample)[0], chat_probe.limits(chats, sample)[1] // 60) if chats else
+                       " 5. Refused-chat check: no refused chat found in the newest finished runs, nothing to ask.\n")
     dump = (" 1. Stack dump: sends SIGUSR1 to the verified backup-worker main process in each backup-worker pod (kubectl exec).\n"
             "    The worker keeps running and prints its asyncio task stacks to its own log; read twice, 20 s apart.\n"
             if steps["stack_dump"] == "planned" else "")
@@ -854,21 +869,19 @@ def active(args, data, k, names, crashed):
         record["archive_probe"] = {"status": ap.get("status"), "pod": ap.get("pod"), "requests": ap.get("requests_sent"),
                                    "folders": ap.get("folders"), "first_utc": ap.get("first_utc"), "last_utc": ap.get("last_utc")}
         ran.append("archive folder check (%s, %s GET requests)" % (ap.get("status"), ap.get("requests_sent")))
-    spent, began = 0, time.monotonic()
+        halted(ap)
     if steps["link_probe"] == "planned":
         import link_probe
         data["link_probe"] = guarded("link_probe", link_probe.collect, k, names, review.PILOTS[1], errors=crashed)
         lp = data["link_probe"]
         record["link_probe"] = {key: lp.get(key) for key in ("status", "pod", "addresses", "first_utc", "last_utc")} | {"requests": lp.get("requests_sent")}
         ran.append("chat link check (%s, %s GET requests)" % (lp.get("status"), lp.get("requests_sent")))
-        # Not reported (cut off, crashed): count the most it may have sent.
-        spent = planned if lp.get("requests_sent") is None else lp["requests_sent"]
-        began -= lp.get("seconds") or 0
+        halted(lp)
     if steps["chat_probe"] == "planned":
         import chat_probe
-        data["chat_probe"] = guarded("chat_probe", chat_probe.collect, k, names, *review.PILOTS, 200 - spent, round(240 - (time.monotonic() - began)), errors=crashed)
+        data["chat_probe"] = guarded("chat_probe", chat_probe.collect, k, names, errors=crashed)
         cp = data["chat_probe"]
-        record["chat_probe"] = {key: cp.get(key) for key in ("status", "pod", "requests_allowed", "first_utc", "last_utc")} | {"requests": cp.get("requests_sent")}
+        record["chat_probe"] = {key: cp.get(key) for key in ("status", "pod", "chats", "asked", "stopped", "requests_allowed", "seconds_allowed", "first_utc", "last_utc")} | {"requests": cp.get("requests_sent")}
         ran.append("refused-chat check (%s, %s GET requests)" % (cp.get("status"), cp.get("requests_sent")))
     signals = (record.get("stack_dump") or {}).get("signals_sent")
     acted = signals or any((record.get(step) or {}).get("requests") for step in ("graph_probe", "archive_probe", "link_probe", "chat_probe"))
@@ -900,6 +913,8 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
     if args.worker_log and not isinstance(data.get("worker_history"), dict):
         # Offline fallback (no Kubernetes context, or the report part stopped early).
         data["worker_history"] = local_log(args.worker_log, {}, {}, {})
+    if "review_database" in data:
+        data["review_database"]["activity_2"] = guarded("activity_2", review.activity, errors=crashed)
     if k:
         if not isinstance(data.get("sample_1_metrics"), dict) or not data["sample_1_metrics"]:
             data["sample_1_metrics"] = guarded("metrics", workers.metrics, k, dict(names), errors=crashed)
@@ -909,7 +924,17 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         if review.active is not None:
             data["review_log_top_up"] = guarded("review_log_top_up", review.top_up, k, data.get("pods_1", {}), names, errors=crashed)
         data["kubernetes_events"] = guarded("kubernetes_events", review.events, k, errors=crashed)
-        active(args, data, k, names, crashed)
+        stops = [getattr(signal, s) for s in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, s)]   # Windows has no SIGHUP
+        for s in stops:   # a closed terminal ends a check like Ctrl-C; SIGINT too: a run started by a script in the background inherits it as ignored
+            signal.signal(s, signal.default_int_handler)
+        try:
+            active(args, data, k, names, crashed)
+        except KeyboardInterrupt:
+            data["active_steps"]["summary"] = "Checks stopped by the operator; what they had answered is kept."
+        finally:
+            # From here to the finished ZIP it takes seconds: another Ctrl-C must not lose what was collected.
+            for s in stops:
+                signal.signal(s, signal.SIG_IGN)
     else:
         for key in ("review_pods", "review_storage", "review_pooler"):
             data[key] = {"status": "no_kubectl_context"}
@@ -917,8 +942,6 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
     for name, asked in (("archive_probe", args.archive_probe), ("link_probe", args.link_probe), ("chat_probe", wants_chats(args))):
         if asked and name not in data:   # asked for, but no kubectl context or stopped by the operator: say so on the first page
             data[name] = {"status": "not_run", "why": data["active_steps"].get("summary")}
-    if "review_database" in data:
-        data["review_database"]["activity_2"] = guarded("activity_2", review.activity, errors=crashed)
     data["review_logs"] = guarded("review_logs", review.active.out, errors=crashed) if review.active else {"status": "not_started"}
     data["verdicts"] = guarded("verdicts", verdicts.build, data, errors=crashed)
     data["finished_utc"] = workers.iso(time.time())
@@ -1015,7 +1038,7 @@ if __name__ == "__main__":
                              "refuses chat file links that failed: up to 10 addresses per kind of failure. Only status, Graph codes, "
                              "request ids, yes/no answers and counts are kept")
     parser.add_argument("--chat-probe", action="store_true", default=None,
-                        help="The refused-chat check alone. It is part of --link-probe and shares its 200 requests: for chats Microsoft "
+                        help="The refused-chat check alone. It comes with --link-probe but has its own limits (2 requests per second, at most 3,000 requests or 30 minutes): for chats Microsoft "
                              "refuses to read, whose chat it is and whether Microsoft lists a last message (yes/no only, no text is kept)")
     parser.add_argument("--no-chat-probe", dest="chat_probe", action="store_false", help="Leave the refused-chat check out of --link-probe")
     parser.add_argument("--probe", dest="probe", action="store_true", help=argparse.SUPPRESS)

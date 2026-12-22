@@ -34,6 +34,7 @@ FLAGS = {"h": "not_http", "q": "has_query", "f": "has_fragment", "p": "has_perce
          "d": "double_encoded", "s": "has_space_or_control_char", "n": "has_non_ascii", "x": "has_special_chars"}
 PROBE = []   # failing links with their address, for link_probe only: never part of any output
 REFUSED_NOW = None   # {user: {chat id: (how the run recorded it, what the Teams export gave)}}, for chat_probe only: never part of any output
+WHO = {}             # {user: Graph user id and tenant id}, for the opt-in checks only: never part of any output
 HASH16 = re.compile(r"[0-9a-f]{16}")
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:[+-]\d\d:\d\d|Z)?")
 
@@ -290,6 +291,8 @@ SIZING = """, latest AS (SELECT DISTINCT ON (n.pilot) n.pilot,n.id FROM snaps n 
   FROM latest l JOIN snapshot_chat_inventories c ON c.snapshot_id=l.id LEFT JOIN chat_inventories ci ON ci.id=c.inventory_id
   GROUP BY 1 LIMIT 20"""
 
+WHO_SQL = """SELECT r.id::text AS id,r.external_id AS uid,t.external_tenant_id::text AS tid FROM resources r JOIN tenants t ON t.id=r.tenant_id WHERE r.id IN ({ids})"""
+
 TENANT = """SELECT r.type::text AS kind,count(*) AS resources FROM resources r WHERE r.tenant_id='{tenant}'::uuid GROUP BY 1 LIMIT 200"""
 
 
@@ -334,6 +337,11 @@ def collect(since, mapping, tenant):
     both = scope(mapping, tenant, since, ("USER_CHATS", "USER_ARCHIVE"))
     snaps = run("snapshots", both + SNAPSHOTS, 15)
     failures = run("attachment_failures", chat_scope + FAILURES, 15, chats_of(FAILURES))
+    # Read now, used by the opt-in checks at the end: by then the database budget may be spent.
+    who = {x["id"]: x for x in run("graph_ids", WHO_SQL.format(ids=",".join("'%s'::uuid" % parent for parent in sorted(mapping.values()))), 8) or []}
+    WHO.clear()
+    WHO.update({pilot: {"uid": who[parent]["uid"], "tid": who[parent]["tid"]} for pilot, parent in mapping.items()
+                if parent in who and who[parent].get("uid") and who[parent].get("tid")})
     versions = links = None
     text = lambda v: "'" + str(v).replace("'", "''") + "'"
     failing = [r for r in failures or [] if r.get("phase") == "CHAT_ATTACHMENT" and answered(r) and r.get("msg") and r.get("att")

@@ -213,18 +213,17 @@ def collect(k, names, tenant):
     allowed = review.can_i(k, "create", "pods", archive_probe.NS, "exec")
     if allowed != "yes":
         return {"status": "exec_" + allowed, "requests_sent": 0}
-    r = review.q("SELECT external_tenant_id::text AS tid FROM tenants WHERE id='%s'::uuid" % tenant)
-    if not (r["rows"] and r["rows"][0].get("tid")):
-        return {"status": "database_" + r["status"], "requests_sent": 0}
-    picked = [dict(p, tid=r["rows"][0]["tid"]) for p in picked]
+    tid = next((x["tid"] for x in facts.WHO.values()), None)
+    if not tid:
+        return {"status": "tenant_not_read", "requests_sent": 0}
+    picked = [dict(p, tid=tid) for p in picked]
     result = {"addresses": len(picked), "attachments": sum(len(p["attachments"]) for p in picked), "requests_planned_max": planned, "requests_sent": 0}
     ran, raw = archive_probe.run(k, names, script(picked))
     result.update(ran)
     if result["status"] == "ok":
         rows = parse(raw)
         result.update(rows=rows, **summarise(picked, rows), requests_sent=next((x["requests"] for x in rows if x.get("kind") == "done"), None),
-                      seconds=next((x.get("seconds") for x in rows if x.get("kind") == "done"), None),
-                      stopped=next((x.get("status") for x in rows if x.get("kind") == "limit"), None))
+                      stopped=next((x.get("status") for x in rows if x.get("kind") == "limit"), ran["ended"]))
     return result
 
 

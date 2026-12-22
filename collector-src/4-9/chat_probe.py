@@ -1,4 +1,4 @@
-"""Refused-chat check: part of --link-probe (off with --no-chat-probe), or alone with --chat-probe. For the chats Microsoft refuses
+"""Refused-chat check: runs with --link-probe (off with --no-chat-probe), or alone with --chat-probe. For every chat Microsoft refuses
 to read (403/404/410), taken from the record of each pilot user's newest finished chat run: whose chat is it, and does it hold a message?
   kind      the user's own chat list entry of that one chat (GET /users/{id}/chats/{chat}?$expand=lastMessagePreview): hosting
             organization, chat type, and whether Microsoft lists a last message. This entry answers also for refused chats, and one
@@ -7,7 +7,9 @@ to read (403/404/410), taken from the record of each pilot user's newest finishe
 The preview holds message text. It is classified in the pod's memory (none / system_event / user_message / deleted_message) and dropped:
 no text, name or id leaves the pod. A last system event does not say whether somebody wrote before it.
 
-Same pod, access and limits as link_probe, and one allowance with it: together at most 200 GET requests, 2 per second, 240 s."""
+Same pod, access and pace as link_probe (GET only, 2 per second, Retry-After honoured, stop at the first 401), with an allowance of its own
+that follows from the number of chats: one request each, the sample, a tenth for second tries; never over 3,000 requests or 30 minutes.
+Stops after 3 throttled answers in a row or 5 failures of the service in a row. It is the last step of the collector."""
 
 from collections import Counter, defaultdict
 
@@ -15,7 +17,7 @@ import archive_probe
 import facts
 import review
 
-SAMPLE_PER_CLASS, SAMPLE_MAX = 3, 30
+SAMPLE_PER_CLASS, MAX_REQUESTS, MAX_SECONDS = 3, 3000, 1800
 
 ALLOW = (r"^https://graph\.microsoft\.com/v1\.0/(users/[^/?#]+/chats/[^/?#]+\?\$select=id,chatType,tenantId&\$expand=lastMessagePreview"
          r"|chats/[^/?#]+(\?\$select=id|/messages\?\$top=1))$")
@@ -36,20 +38,34 @@ def message_class(body):
     text = str((body.get("error") or {}).get("message")).lower()
     return next((name for name, part in (("tenant_id_mismatch", "tenant id mismatch"), ("insufficient_privileges", "insufficientprivileges"),
                                          ("no_longer_accessible", "no longer accessible"), ("could_not_be_found", "could not be found")) if part in text), "other")
+ROW = {"throttled": 0, "server_errors": 0}
+async def ask(tid, url):
+    """get(), and an end to the check when Microsoft keeps throttling or failing: 3 or 5 such answers in a row."""
+    res, body = await get(tid, url)
+    kind = "throttled" if res["status"] == 429 else "server_errors" if res["status"] is None or res["status"] >= 500 else None
+    for name in ROW:
+        ROW[name] = ROW[name] + 1 if name == kind else 0
+    return res, body, kind
 async def main():
-    for it in ITEMS:
+    waiting = list(ITEMS)
+    while waiting:
+        it = waiting.pop(0)
         chat = quote(it["chat"], safe="")
         try:
-            res, body = await get(it["tid"], G + "/users/%s/chats/%s?$select=id,chatType,tenantId&$expand=lastMessagePreview" % (quote(it["uid"], safe=""), chat))
+            res, body, failed = await ask(it["tid"], G + "/users/%s/chats/%s?$select=id,chatType,tenantId&$expand=lastMessagePreview" % (quote(it["uid"], safe=""), chat))
             shown, kind = res["status"] == 200, body.get("chatType")
             whose = host(body, it["tid"]) if shown else "not_shown"
             seen = {"last_message": last_message(body) if shown else "not_shown", "chat_type": (kind if kind in KINDS else "other") if shown else None}
             body = None
             out(kind="request", item=it["key"], what="kind", **res, host=whose, **seen)
-            if not it["sample"]:
+            if ROW["throttled"] >= 3 or ROW["server_errors"] >= 5:
+                raise Stop(failed)
+            if failed and not it.get("again"):
+                waiting.append(dict(it, again=True))     # once more, after all the others
+            if failed or not it["sample"]:
                 continue
             for what, path in [("messages", "/chats/%s/messages?$top=1" % chat)] + ([("chat", "/chats/%s?$select=id" % chat)] if whose == "no_organization_listed" else []):
-                res, body = await get(it["tid"], G + path)
+                res, body, failed = await ask(it["tid"], G + path)
                 why = message_class(body) if (res["status"] or 0) >= 400 else None
                 body = None
                 out(kind="request", item=it["key"], what=what, **res, message_class=why)
@@ -72,28 +88,39 @@ def pick(refused):
                 continue
             chats[chat] = {"key": "c-" + review.anon(chat)[2:], "chat": chat, "user": user, "record": record, "users": [(user, export)]}
             queues[(record, user)].append(chats[chat])
-    order, sampled, per = [], 0, Counter()
+    order, per = [], Counter()
     for records in (("keeps_run_partial",), ("export_empty",), ("other_organization",)):
         turn = [q for (record, _), q in sorted(queues.items()) if record in records]
         for n in range(max(map(len, turn), default=0)):
             order += [q[n] for q in turn if n < len(q)]
     for p in order:
         group = (p["record"], p["user"])
-        p["sample"] = per[group] < SAMPLE_PER_CLASS and sampled < SAMPLE_MAX
+        p["sample"] = per[group] < SAMPLE_PER_CLASS
         per[group] += 1
-        sampled += p["sample"]
     return order
 
 
 def plan():
-    """(refused chats to ask about, the most requests that needs before any limit)."""
+    """(refused chats to ask about, how many of them are also read directly)."""
     picked = pick(facts.REFUSED_NOW)
-    return len(picked), len(picked) + 2 * sum(p["sample"] for p in picked)
+    return len(picked), sum(p["sample"] for p in picked)
+
+
+def limits(chats, sample):
+    """(requests, seconds): every chat once, the sample's direct reads, a tenth for second tries. The window leaves three times the
+    pace of 2 per second, for a slow answer; the ceilings hold whatever the database says."""
+    requests = min(MAX_REQUESTS, chats + 2 * sample + chats // 10 + 5)
+    return requests, min(MAX_SECONDS, requests * 3 // 2 + 60)
+
+
+def minutes(chats, sample):
+    """What to expect: 0.6 s for a request, measured from a data centre."""
+    return round((chats + 1.2 * sample) * 0.6 / 60)
 
 
 def script(picked, requests, seconds):
     keep = ("key", "chat", "uid", "tid", "sample")
-    return archive_probe.build(ALLOW, BODY, [{k: v for k, v in p.items() if k in keep} for p in picked[:requests]], {}, requests, seconds)
+    return archive_probe.build(ALLOW, BODY, [{k: v for k, v in p.items() if k in keep} for p in picked[:requests]], {}, requests, seconds, 120)
 
 
 SAFE = {"kind", "item", "what", "status", "outcome", "code", "inner_codes", "request_id", "retry_after", "seconds", "host", "last_message", "chat_type",
@@ -105,7 +132,8 @@ def parse(raw):
 
 
 def summarise(picked, rows):
-    kind = {r["item"]: r for r in rows if r.get("what") == "kind"}
+    # Throttled, failed or unanswered is not an answer about the chat: it counts as not asked.
+    kind = {r["item"]: r for r in rows if r.get("what") == "kind" and r.get("status") and r["status"] != 429 and r["status"] < 500}
     table, direct = Counter(), Counter()
     asked, total = Counter(), Counter()
     for p in picked:
@@ -119,35 +147,40 @@ def summarise(picked, rows):
         if r.get("what") in ("messages", "chat"):
             direct[((kind.get(r["item"]) or {}).get("host"), r["what"], r["status"], r["code"] if r["status"] else r.get("outcome"),
                     (r.get("inner_codes") or [None])[0], r.get("message_class"))] += 1
-    return {"users": {u: {"refused": total[u], "asked": asked[u], "not_asked": total[u] - asked[u]} for u in sorted(total)},
+    return {"chats": len(picked), "asked": sum(p["key"] in kind for p in picked),
+            "users": {u: {"refused": total[u], "asked": asked[u], "not_asked": total[u] - asked[u]} for u in sorted(total)},
             "table": [dict(zip(("user", "host", "chat_type", "last_message", "export"), k), chats=n) for k, n in sorted(table.items(), key=str)],
             "direct": [dict(zip(("host", "what", "status", "code", "inner_code", "message_class"), k), chats=n) for k, n in direct.most_common()]}
 
 
-def collect(k, names, mapping, tenant, requests, seconds):
+def progress(total):
+    """Every hundredth chat: the operator sees that the check is alive."""
+    seen = Counter()
+    def line(raw):
+        seen["n"] += b'"what": "kind"' in raw
+        if b'"what": "kind"' in raw and seen["n"] % 100 == 0:
+            print("  refused-chat check: %d of %d chats" % (seen["n"], total), flush=True)
+    return line
+
+
+def collect(k, names):
     if facts.REFUSED_NOW is None:
         return {"status": "run_record_missing", "requests_sent": 0}
-    picked = pick(facts.REFUSED_NOW)
+    picked = [dict(p, **facts.WHO[p["user"]]) for p in pick(facts.REFUSED_NOW) if p["user"] in facts.WHO]
     if not picked:
-        return {"status": "no_refused_chat", "requests_sent": 0}
-    if requests < 5 or seconds < 10:
-        return {"status": "no_request_left_after_the_link_check", "requests_sent": 0}
+        return {"status": "user_ids_not_read" if facts.REFUSED_NOW else "no_refused_chat", "requests_sent": 0}
     allowed = review.can_i(k, "create", "pods", archive_probe.NS, "exec")
     if allowed != "yes":
         return {"status": "exec_" + allowed, "requests_sent": 0}
-    r = review.q("SELECT r.id::text AS id,r.external_id AS uid,t.external_tenant_id::text AS tid FROM resources r JOIN tenants t ON t.id=r.tenant_id WHERE r.id IN (%s)"
-                 % ",".join("'%s'::uuid" % parent for parent in sorted(mapping.values())))
-    who = {x["id"]: x for x in r["rows"] if x.get("uid") and x.get("tid")}
-    ready = [dict(p, uid=who[mapping[p["user"]]]["uid"], tid=who[mapping[p["user"]]]["tid"]) for p in picked if mapping.get(p["user"]) in who]
-    if not ready:
-        return {"status": "database_" + r["status"], "requests_sent": 0}
+    requests, seconds = limits(len(picked), sum(p["sample"] for p in picked))
     result = {"requests_allowed": requests, "seconds_allowed": seconds, "requests_sent": 0}
-    ran, raw = archive_probe.run(k, names, script(ready, requests, seconds), seconds)
+    ran, raw = archive_probe.run(k, names, script(picked, requests, seconds), seconds, progress(len(picked)))
     result.update(ran)
     if result["status"] == "ok":
         rows = parse(raw)
-        result.update(rows=rows, **summarise(picked, rows), requests_sent=next((x["requests"] for x in rows if x.get("kind") == "done"), None),
-                      stopped=next((x.get("status") for x in rows if x.get("kind") == "limit"), None))
+        result.update(rows=rows, **summarise(picked, rows),
+                      requests_sent=next((x["requests"] for x in rows if x.get("kind") == "done"), sum(x.get("kind") == "request" for x in rows)),
+                      stopped=next((x.get("status") for x in rows if x.get("kind") == "limit"), ran["ended"]))
     return result
 
 
@@ -160,8 +193,9 @@ def lines(result):
         return ["Refused-chat check: no refused chat in the newest finished runs, nothing asked"]
     if result.get("status") != "ok":
         return ["Refused-chat check: refused-chat check not done: " + str(result.get("status"))]
-    out = ["Refused-chat check: whose the refused chats are and whether Microsoft lists a last message (%s GET requests%s)" % (
-        result.get("requests_sent"), ", " + result["stopped"] if result.get("stopped") else "")]
+    out = ["Refused-chat check: whose the refused chats are and whether Microsoft lists a last message (asked %d of %d chats, %s GET requests%s)" % (
+        result["asked"], result["chats"], result.get("requests_sent"),
+        "; stopped: %s after %d of %d" % (result["stopped"], result["asked"], result["chats"]) if result.get("stopped") else "")]
     for user, n in result["users"].items():
         parts = []
         for host, name in HOSTS:
@@ -180,8 +214,7 @@ def lines(result):
                 elif by:
                     counts.append("%d %s" % (sum(by.values()), text))
             parts.append("%s %d%s" % (name, sum(r["chats"] for r in rows), " (%s)" % ", ".join(counts) if counts else ""))
-        out.append("  User %s: %d refused chats, asked %d%s%s" % (user, n["refused"], n["asked"], ", %d not asked" % n["not_asked"] if n["not_asked"] else "",
-                                                                 ": " + "; ".join(parts) if parts else ""))
+        out.append("  User %s: asked %d of %d refused chats%s" % (user, n["asked"], n["refused"], ": " + "; ".join(parts) if parts else ""))
     sample = ["%s %s %s/%s %s x%d" % (dict(HOSTS).get(r["host"], r["host"]), r["status"], r["code"], r["inner_code"], r["message_class"], r["chats"]) if r["status"] != 200 else
               "%s 200, not refused now x%d" % (dict(HOSTS).get(r["host"], r["host"]), r["chats"]) for r in result["direct"] if r["what"] == "messages"]
     return out + (["  the backup's read, repeated for a sample: " + "; ".join(sample)] if sample else [])

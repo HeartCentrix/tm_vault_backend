@@ -1,4 +1,4 @@
-# TM Vault diagnostics 4-9 build 5c (backend 731bba0 and the diagnostics hotfix)
+# TM Vault diagnostics 4-9 build 5d (backend 731bba0 and the diagnostics hotfix)
 
 ### Run once
 
@@ -14,7 +14,8 @@ Nothing is written to the database, storage, queues or Microsoft 365, and no bac
 **The two named checks** ask Microsoft Graph why it refuses what the backup could not read. Both run inside one backup-worker
 pod (`kubectl exec`, with your existing permission) with TM Vault's existing app access. Each: GET requests only, at most 200, at
 most 2 per second, Retry-After honoured, stops at the first 401, ends after 240 s. The banner shows the numbers before they start
-(5 s to press Ctrl-C). They keep only HTTP status, Graph error codes, request ids, yes/no answers and counts. No names, ids or addresses.
+(5 s to press Ctrl-C). Ctrl-C during a check ends the checks; what was answered is kept and the ZIP is written. They keep only
+HTTP status, Graph error codes, request ids, yes/no answers and counts. No names, ids or addresses.
 
 - `--archive-probe`: at most 50 archive folders that the pilot users' newest finished archive run could not fully list. For each, the
   folder itself, its child-folder list and its change listing, at the mailbox route the backup used and at the mailbox of the
@@ -22,14 +23,17 @@ most 2 per second, Retry-After honoured, stops at the first 401, ends after 240 
 - `--link-probe`: chat file links that failed, at most 10 addresses per kind of failure. The request the backup makes; whether
   the link opens a SharePoint page, list or site instead of a file; for a locked OneDrive, whether its owner's account exists, is enabled
   and has a SharePoint plan (reads the directory by the sign-in name in the address, and the deleted users if the app may).
-  With what is left of its 200 requests and 240 s it then asks about chats Microsoft refuses to read: whose chat it is, and whether it
-  holds a message. **This reads Microsoft's chat list entry of those chats, including the preview of the last message; the preview is
-  only classified (no message, a user message, a system event, deleted) in the pod's memory, and no message text is kept or shown.**
-  For a small sample it repeats the read the backup makes. Add `--no-chat-probe` to leave this part out, or use `--chat-probe` alone.
+- **Refused chats** (comes with `--link-probe`, runs last): one GET request for every chat Microsoft refuses to read, from the record of
+  each pilot user's newest finished chat run: whose chat it is, and whether it holds a message. **This reads Microsoft's chat list entry
+  of those chats, including the preview of the last message; the preview is only classified (no message, a user message, a system event,
+  deleted) in the pod's memory, and no message text is kept or shown.** For a small sample it repeats the read the backup makes.
+  It has its own limits: 2 requests per second, about 7 minutes for 700 chats, never more than 3,000 requests or 30 minutes; it stops
+  after 3 throttled answers or 5 failures of the service in a row. The other results are complete before it starts.
+  Add `--no-chat-probe` to leave it out, or use `--chat-probe` alone.
 
 `--no-exec` still skips the reads of `/proc` in every worker pod; it does not switch the two named checks off.
 
-What is new in build 5 (5c adds the refused chats; 5b adds, for each archive folder, what changed since the backup):
+What is new in build 5 (5c and 5d add the refused chats; 5b adds, for each archive folder, what changed since the backup):
 - START-HERE opens with a checklist: per user, every reason that keeps chats PARTIAL, with counts, and how it is expected to end.
 - Failing chat links by the container they point into (SitePages, Lists, _layouts, contentstorage, default library, other
   library under an anonymous key, site root), next to the links of the same kind that worked. Locked files by OneDrive.
@@ -98,7 +102,7 @@ What it reads (read-only part):
 
 Window: since the current workers started or the last 24 hours, whichever is earlier (at most 72 hours). Override with `--since 2026-12-17T18:00:00Z` or `--hours 36`.
 
-Redaction: no message content, subjects, file names, display names, email addresses, tenant IDs, tokens or URLs (only a host family and an API path template). Users appear as pilot letters A-F; snapshots, chats and sessions as anonymous keys. SQL appears as templates without values. Microsoft request IDs and rejected attachment hostnames are kept for support cases; `--mask-request-ids` and `--mask-hosts` remove them.
+Redaction: no message content, subjects, file names, display names, email addresses, tenant IDs, tokens or URLs (only the host, a host family and an API path template). Your SharePoint host names are included; add `--mask-hosts` to leave them out. Users appear as pilot letters A-F; snapshots, chats and sessions as anonymous keys. SQL appears as templates without values. Microsoft request IDs and rejected attachment hostnames are kept for support cases; `--mask-request-ids` and `--mask-hosts` remove them.
 
 Every section is independent. A denied permission, timeout or error is recorded in START-HERE.txt and review_coverage.json and the rest continues. The ZIP is written even when a section fails.
 

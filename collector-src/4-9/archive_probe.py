@@ -14,6 +14,8 @@ folder is reported under the collector's anonymous key)."""
 
 import hashlib
 import json
+import re
+import threading
 import time
 
 import incident
@@ -64,6 +66,7 @@ except Exception as e:
     out(kind="fatal", status="product_modules_unavailable", error=type(e).__name__); sys.exit(0)
 if not settings.GRAPH_APPS:
     out(kind="fatal", status="no_app_registration"); sys.exit(0)
+out(kind="start", pid=os.getpid())
 class Stop(Exception):
     pass
 def inner(err):
@@ -99,7 +102,7 @@ async def get(tid, url):
             return {"status": None, "outcome": "timeout" if "Timeout" in type(e).__name__ else "no_answer", "error": type(e).__name__,
                     "seconds": round(time.monotonic() - began, 1)}, {}
         wait = r.headers.get("retry-after")
-        if r.status_code in (429, 503) and attempt == 1 and wait and wait.isdigit() and int(wait) <= 30:
+        if r.status_code in (429, 503) and attempt == 1 and wait and wait.isdigit() and int(wait) <= __PATIENCE__:
             await asyncio.sleep(int(wait))
             continue
         break
@@ -190,11 +193,11 @@ asyncio.run(main())
 '''
 
 
-def build(allow, body, sent, extra, requests=MAX_REQUESTS, seconds=WALL):
+def build(allow, body, sent, extra, requests=MAX_REQUESTS, seconds=WALL, patience=30):
     """A complete in-pod script: the shared bounded GET, one allow list, one body."""
     text = PRELUDE + body
     for mark, value in (("__ITEMS__", repr(json.dumps(sent))), ("__EXTRA__", repr(json.dumps(extra))), ("__ALLOW__", repr(allow)),
-                        ("__MAX__", str(int(requests))), ("__WALL__", str(int(seconds)))):
+                        ("__MAX__", str(int(requests))), ("__WALL__", str(int(seconds))), ("__PATIENCE__", str(patience))):
         text = text.replace(mark, value, 1)
     return text
 
@@ -204,29 +207,74 @@ def script(picked, others=None):
     return build(ALLOW, BODY, [{k: v for k, v in p.items() if k in keep} for p in picked], others or {})
 
 
-def run(k, names, text, seconds=WALL):
-    """The script in the first backup-worker pod that has the product's modules. Returns (result part, raw output)."""
-    tried = []
+# Ends our own script in the pod, never another process: its command line is exactly "python -", the worker's is not.
+STOP = ("import os,signal,sys\np=sys.argv[1]\nif open('/proc/'+p+'/cmdline','rb').read()==b'python\\0-\\0': os.kill(int(p),signal.SIGTERM)")
+
+
+def run(k, names, text, seconds=WALL, progress=None):
+    """The script in the first backup-worker pod that has the product's modules. Returns (result part, raw output). Lines are kept as they
+    arrive, so Ctrl-C, a cut connection or a hanging pod loses nothing that was answered; ``ended`` says which, None when the script finished."""
+    tried, short = [], [a for a in k if not a.startswith("--request-timeout")]   # 30 s is for short calls, this one runs for minutes
     for pod in sorted(names)[:6]:
-        first = time.time()
+        first, lines, ended, rc = time.time(), [], "connection_ended", None
         try:
-            p = workers.subprocess.run(k + ["-n", NS, "exec", "-i", pod, "-c", "backup-worker", "--", "python", "-"],
-                                       input=text.encode(), capture_output=True, timeout=seconds + 40)
-            raw, rc = p.stdout, p.returncode
-        except workers.subprocess.TimeoutExpired as exc:
-            raw, rc = exc.stdout or b"", "TimeoutExpired"
+            proc = workers.subprocess.Popen(short + ["-n", NS, "exec", "-i", pod, "-c", "backup-worker", "--", "python", "-"],
+                                            stdin=workers.subprocess.PIPE, stdout=workers.subprocess.PIPE, stderr=workers.subprocess.DEVNULL)
         except OSError as exc:
-            raw, rc = b"", type(exc).__name__
+            tried.append({"pod": names[pod], "exit": type(exc).__name__, "fatal": False})
+            continue
+        timer = threading.Timer(max(1, seconds + 40), proc.kill)
+        timer.start()
+        try:
+            try:
+                proc.stdin.write(text.encode())
+                proc.stdin.close()
+            except OSError:
+                pass   # kubectl gave up before it read the script: its exit code says so
+            for line in proc.stdout:
+                lines.append(line)
+                if progress:
+                    progress(line)
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            ended = "interrupted_by_the_operator"
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+        raw = b"".join(lines)
+        pid = re.search(rb'"kind": "start", "pid": (\d+)', raw)
+        if pid and b'"kind": "done"' not in raw:
+            workers.command(short + ["-n", NS, "exec", pod, "-c", "backup-worker", "--", "python", "-c", STOP, pid[1].decode()], 15)
         fatal = b'"kind": "fatal"' in raw
         tried.append({"pod": names[pod], "exit": rc, "fatal": fatal})
-        if raw and not fatal:
-            return {"status": "ok", "pod": names[pod], "pods_tried": tried, "first_utc": workers.iso(first), "last_utc": workers.iso(time.time())}, raw
-    return {"status": "no_pod_with_product_modules", "pods_tried": tried}, b""
+        if ended.startswith("interrupted") or raw and not fatal:
+            return {"status": "ok" if raw and not fatal else ended, "ended": None if b'"kind": "done"' in raw else ended, "pod": names[pod], "pods_tried": tried,
+                    "first_utc": workers.iso(first), "last_utc": workers.iso(time.time())}, raw
+    return {"status": "no_pod_with_product_modules", "ended": None, "pods_tried": tried}, b""
+
+
+PREPARED = None   # (query status, folders, skipped, {user: folder id hashes}, status of that query), read by prepare()
+
+
+def prepare(mapping, tenant):
+    """What the check asks about, read right after the durable facts: later sections can use up the database budget."""
+    global PREPARED
+    if not mapping or not tenant:
+        return {"status": "no_pilot_anchor"}
+    status, picked, skipped = items(mapping, tenant)
+    others, every = {}, "not_needed"
+    if picked:
+        users = ",".join("('%s','%s'::uuid)" % (p, parent) for p, parent in sorted(mapping.items()))
+        r = review.q(FOLDERS_SQL.format(users=users, tenant=tenant), 15, 60)
+        others, every = {x["pilot"]: [hashlib.sha256(str(i).encode()).hexdigest()[:16] for i in (x.get("ids") or [])[:20000]] for x in r["rows"]}, r["status"]
+    PREPARED = status, picked, skipped, others, every
+    return {"status": status, "folders": len(picked), "skipped": skipped}
 
 
 def items(mapping, tenant):
     users = ",".join("('%s','%s'::uuid)" % (p, parent) for p, parent in sorted(mapping.items()))
-    r = review.q(ITEMS_SQL.format(users=users, tenant=tenant), 15)
+    r = review.q(ITEMS_SQL.format(users=users, tenant=tenant), 15, 60)
     picked, seen, skipped = [], {}, 0
     for x in r.get("rows") or []:
         if not (x.get("base_url") and x.get("folder_id") and x.get("tid")):
@@ -255,7 +303,9 @@ def items(mapping, tenant):
 
 def plan(mapping, tenant):
     """Folders and the most requests the check would make, before any request."""
-    status, picked, skipped = items(mapping, tenant)
+    if PREPARED is None:
+        prepare(mapping, tenant)
+    status, picked, skipped = PREPARED[:3]
     requests = sum((2 if p["listing"] and p["listing"] != p["base"] else 1) * (2 + 5 * len(p["phases"])) for p in picked)
     return status, picked, skipped, min(requests, MAX_REQUESTS)
 
@@ -270,11 +320,9 @@ def collect(k, names, mapping, tenant):
     if not picked:
         return {"status": "no_gap_folders_in_census" if status == "ok" else "database_" + str(status), "requests_sent": 0,
                 "note": "no finished archive run of a pilot user still has an unresolved folder in the census"}
-    users = ",".join("('%s','%s'::uuid)" % (p, parent) for p, parent in sorted(mapping.items()))
-    every = review.q(FOLDERS_SQL.format(users=users, tenant=tenant), 15)
-    others = {x["pilot"]: [hashlib.sha256(str(i).encode()).hexdigest()[:16] for i in (x.get("ids") or [])[:20000]] for x in every["rows"]}
+    others, every = PREPARED[3:]
     result = {"folders": len(picked), "folders_skipped_over_cap": skipped, "requests_planned_max": planned, "requests_sent": 0,
-              "all_folder_ids": every["status"], "folders_checked": [{k2: v for k2, v in p.items() if k2 in (
+              "all_folder_ids": every, "folders_checked": [{k2: v for k2, v in p.items() if k2 in (
                   "key", "user", "phases", "gap", "folder_class", "depth", "declared", "listed", "backup")}
                   | {"routes": 2 if p["listing"] and p["listing"] != p["base"] else 1} for p in picked]}
     ran, raw = run(k, names, script(picked, others))
@@ -283,7 +331,7 @@ def collect(k, names, mapping, tenant):
         rows = parse(raw)
         reqs = [r for r in rows if r.get("kind") == "request"]
         result.update(rows=rows, requests_sent=next((r["requests"] for r in rows if r.get("kind") == "done"), len(reqs)),
-                      summary=summarise(picked, reqs), stopped=next((r.get("status") for r in rows if r.get("kind") == "limit"), None))
+                      summary=summarise(picked, reqs), stopped=next((r.get("status") for r in rows if r.get("kind") == "limit"), ran["ended"]))
     return result
 
 

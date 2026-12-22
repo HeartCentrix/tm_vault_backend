@@ -1,6 +1,6 @@
 """Self-checks: database facts (new and old backend builds), answers found only by the file lookup, the archive folder
 check, the throttle and size-limit fixes. Run: python3 -I test_facts.py (from the source folder)."""
-import contextlib, io, json, os, subprocess, sys, tempfile, textwrap
+import contextlib, io, json, os, subprocess, sys, tempfile, textwrap, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive_probe, facts, incident, review, stalls, teams_events
 
@@ -805,35 +805,154 @@ def check_chat_probe():
     assert table == {("D", "other_organization", "meeting", "none", "nothing"): 1, ("D", "other_organization", "meeting", "user_message", "nothing"): 1,
                      ("E", "other_organization", "meeting", "user_message", "not_recorded"): 1, ("D", "other_organization", "oneOnOne", "system_event", "nothing"): 1,
                      ("D", "no_organization_listed", "unknownFutureValue", "user_message", "nothing"): 1, ("D", "other_organization", "group", "deleted_message", "nothing"): 1,
-                     ("D", "not_shown", None, "not_shown", "nothing"): 1, ("D", "this_organization", "group", "none", "nothing"): 1,
+                     ("D", "this_organization", "group", "none", "nothing"): 1,
                      ("D", "this_organization", "other", "user_message", "nothing"): 1, ("D", "this_organization", "meeting", "none", "not_recorded"): 1}, table
     direct = {(r["host"], r["what"], r["status"], r["code"], r["inner_code"], r["message_class"]) for r in out["direct"]}
     assert ("other_organization", "messages", 403, "Forbidden", "1", "tenant_id_mismatch") in direct, direct
     assert ("no_organization_listed", "chat", 404, "NotFound", None, "could_not_be_found") in direct, direct
     text = "\n".join(chat_probe.lines(dict(out, status="ok", requests_sent=20)))
-    assert "User D: 9 refused chats, asked 9" in text and "this organization 3 (2 no message, 1 a user message the export did not return)" in text, text
+    assert "User D: asked 8 of 9 refused chats" in text and "chat list entry not shown" not in text and "this organization 3 (2 no message, 1 a user message the export did not return)" in text, text
     assert "the backup's read, repeated for a sample" in text and "this organization 403 Forbidden/1 insufficient_privileges x3" in text, text
     raw = p.stdout.decode() + p.stderr.decode() + json.dumps(rows) + json.dumps(out) + text
     assert not any(leak in raw for leak in ("Secret", "secret", "Jane", "19:", "user-D", "aaaaaaaa", "bbbbbbbb")), raw
 
 
 def check_chat_probe_budget():
-    """It gets what the link check left: never more requests, and the rest is counted as not asked."""
+    """Every refused chat plus the sample, a ceiling, and a window that follows from the pace; what a limit cuts off is counted."""
     import chat_probe
     picked = picked_chats()
     rows = chat_probe.parse(in_fake_pod(chat_probe.script(picked, 3, 240), FAKE_CHATS).stdout)
     assert sum(r["kind"] == "request" for r in rows) == 3 and rows[-1]["requests"] == 3, rows
     text = "\n".join(chat_probe.lines(dict(chat_probe.summarise(picked, rows), status="ok", requests_sent=3)))
-    assert "User E: 1 refused chats, asked 0, 1 not asked" in text, text
+    assert "User E: asked 0 of 1 refused chats" in text, text
+    requests, seconds = chat_probe.limits(700, 50)
+    assert 800 <= requests <= 900 and requests / 2 < seconds <= 1800, (requests, seconds)
+    assert chat_probe.limits(9000, 50) == (3000, 1800) and chat_probe.limits(1, 1)[1] >= 60
+    assert 5 <= chat_probe.minutes(700, 50) <= 9
+    many = {u: {"19:%s-%d" % (u, n): ("other_organization", "nothing") for n in range(300)} for u in "AB"}
+    assert len(chat_probe.pick(many)) == 600 and sum(p["sample"] for p in chat_probe.pick(many)) == 6
+
+
+def fake_answers(*statuses):
+    """FAKE_CHATS whose list entries answer these statuses in turn, then normally."""
+    return FAKE_CHATS.replace("        tenant, kind, preview = CHATS[name]\n", """        if path.startswith("/users/") and len([c for c in CALLS if "/users/" in c]) <= len(PLAN):
+            status = PLAN[len([c for c in CALLS if "/users/" in c]) - 1]
+            if status: return err(status, "tooManyRequests" if status == 429 else "serverError", None, "SecretBody")
+        tenant, kind, preview = CHATS.get(name, CHATS["o1"])
+""").replace("CALLS = []", "CALLS, PLAN = [], %r" % (list(statuses),)).replace('if name == "o5": raise ReadTimeout("SecretBody of Jane")', "")
+
+
+def check_chat_probe_stops_and_retries():
+    """Throttling without a wait and a failing service end the check; a single failure is asked again at the end."""
+    import chat_probe
+    picked = [dict(p, sample=False) for p in picked_chats()]
+    def go(*statuses):
+        rows = chat_probe.parse(in_fake_pod(chat_probe.script(picked, 200, 240), fake_answers(*statuses)).stdout)
+        out = chat_probe.summarise(picked, rows)
+        return next((r["status"] for r in rows if r["kind"] == "limit"), None), out["asked"], sum(r["kind"] == "request" for r in rows)
+    assert go(0, 429, 429, 429) == ("throttled", 1, 4), go(0, 429, 429, 429)
+    assert go(500, 503, 502, 500, 500) == ("server_errors", 0, 5)
+    assert go(0, 429, 0, 500) == (None, 9, 11)     # both chats answered on the second try
+
+
+def kubectl(folder, body):
+    path = os.path.join(folder, "kubectl")
+    with open(path, "w") as f:
+        f.write("#!%s\nimport sys, time\nargs = sys.argv[1:]\nif 'can-i' in args: print('yes'); sys.exit()\nsys.stdin.read()\n%s\n" % (sys.executable, body))
+    os.chmod(path, 0o755)
+    return [path, "--context=x", "--request-timeout=30s"]
+
+
+def check_exec_keeps_what_arrived():
+    """The pod's lines are read as they come: Ctrl-C, a cut connection or a hanging pod leaves the answers so far. kubectl's 30 s
+    request timeout is for short calls and not passed to a long exec."""
+    say = "print('{\"kind\": \"request\", \"args\": \"%s\"}' % ('timeout' if any('request-timeout' in a for a in args) else 'none'), flush=True)"
+    with tempfile.TemporaryDirectory() as tmp:
+        ran, raw = archive_probe.run(kubectl(tmp, say + "\nsys.exit(1)"), {"p": "regular-1"}, "x")
+        assert ran["status"] == "ok" and ran["ended"] == "connection_ended" and b'"none"' in raw, (ran, raw)
+        def stop(line):
+            raise KeyboardInterrupt
+        began = time.time()
+        ran, raw = archive_probe.run(kubectl(tmp, say + "\ntime.sleep(60)"), {"p": "regular-1"}, "x", 240, stop)
+        assert ran["status"] == "ok" and ran["ended"] == "interrupted_by_the_operator" and raw and time.time() - began < 20, ran
+        # The pod goes on after kubectl has left (seen on a real cluster): its own script, and only that, is told to stop.
+        log = os.path.join(tmp, "calls")
+        body = "open(%r, 'a').write(' '.join(args) + chr(10))\nprint('{\"kind\": \"start\", \"pid\": 4711}', flush=True)\nif '-c' in args[-3:-1]: sys.exit()\ntime.sleep(60)" % log
+        ran, raw = archive_probe.run(kubectl(tmp, body), {"p": "regular-1"}, "x", 240, stop)
+        calls = open(log).read()
+        assert calls.count("exec") == 2 and calls.rstrip().endswith(" 4711") and "cmdline" in calls, calls
+        ran, raw = archive_probe.run(kubectl(tmp, say + "\ntime.sleep(60)"), {"p": "regular-1"}, "x", -39)
+        assert ran["ended"] == "connection_ended" and raw, ran
+        ran, raw = archive_probe.run(kubectl(tmp, "print('{\"kind\": \"done\"}')"), {"p": "regular-1"}, "x")
+        assert ran["ended"] is None, ran
+
+
+def check_probes_need_no_late_database_read():
+    """The customer's earlier run used up the database budget before the checks: what they ask about is read at the start."""
+    import link_probe, chat_probe
+    old = review.q, archive_probe.run, archive_probe.PREPARED, facts.WHO
+    late = []
+    def gone(*a, **k):
+        late.append(a[0][:40])
+        return {"status": "database_budget_exhausted", "rows": []}
+    folder = {"pilot": "C", "scope_key": "s", "phase": "children", "base_url": "b", "folder_id": "f", "tid": "t", "known": []}
+    try:
+        review.q = lambda sql, *a, **k: {"status": "ok", "rows": [{"pilot": "C", "ids": ["f"]}] if "AS ids" in sql else [folder]}
+        archive_probe.prepare({"C": "11111111-1111-1111-1111-111111111111"}, "t")
+        review.q, archive_probe.run = gone, lambda *a, **k: ({"status": "ok", "ended": None}, b'{"kind": "done", "requests": 0}')
+        facts.analyse(refused_snaps(), [], [], [], [], [], [], None, dict(OK, queries={}))
+        facts.WHO = {u: {"uid": "u-" + u, "tid": "t"} for u in "CDE"}
+        facts.PROBE[:] = [{"attachment": "a", "status": 400, "url": MAIN + "/sites/a", **facts.place(MAIN + "/sites/a")}]
+        with tempfile.TemporaryDirectory() as tmp:
+            k = kubectl(tmp, "")
+            assert archive_probe.collect(k, {}, {"C": "x"}, "t")["status"] == "ok" and link_probe.collect(k, {}, "t")["status"] == "ok"
+            assert chat_probe.collect(k, {})["status"] == "ok" and not late, late
+    finally:
+        review.q, archive_probe.run, archive_probe.PREPARED, facts.WHO = old
+
+
+def main_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("collector_main", os.path.join(os.path.dirname(os.path.abspath(__file__)), "__main__.py"))
+    main = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(main)
+    return main
+
+
+def check_interrupt_still_writes_the_zip():
+    import pathlib, signal, threading, zipfile
+    from types import SimpleNamespace
+    main = main_module()
+    def active(args, data, k, names, crashed):
+        data["active_steps"] = {"summary": "x"}
+        data["archive_probe"] = {"status": "ok", "summary": [], "requests_sent": 3}
+        raise KeyboardInterrupt
+    main.active = active
+    args = SimpleNamespace(read_only=True, no_exec=True, no_stack_dump=False, probe=True, archive_probe=True, link_probe=True, chat_probe=None, worker_log=None)
+    old, hup = {n: signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM)}, signal.SIGHUP
+    del signal.SIGHUP   # as on Windows
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        out = pathlib.Path(tmp) / "e.zip"
+        try:
+            code = main.finish(args, threading.Event(), None, {"lock_evidence": {}}, set(), [], ["/usr/bin/false"], out)
+        finally:
+            signal.SIGHUP = hup
+            for n, handler in old.items():
+                signal.signal(n, handler)
+        page = zipfile.ZipFile(out).read("START-HERE.txt").decode()
+        assert code == 0 and "archive_probe.json" in zipfile.ZipFile(out).namelist(), code
+    assert "stopped by the operator" in page and "refused-chat check not done: not_run" in page and "--archive-probe): 0 folders, 3 GET" in page, page[:1500]
 
 
 def check_chat_probe_says_when_not_done():
     import chat_probe
     bare = [dict(x, chat_scope={"planned": None}) for x in refused_snaps()]     # e.g. a run split into parts: no record is not "none refused"
     facts.analyse(bare, [], [], [], [], [], [], None, dict(OK, queries={}))
-    assert chat_probe.collect(["kubectl"], {}, {}, "t", 200, 240)["status"] == "run_record_missing"
+    assert chat_probe.collect(["kubectl"], {})["status"] == "run_record_missing"
     for result in ({"status": "collector_error"}, {"status": "exec_no"}, {"status": "not_run"}):
         assert chat_probe.lines(result) == ["Refused-chat check: refused-chat check not done: " + result["status"]]
+    stopped = dict(chat_probe.summarise(picked_chats(), []), status="ok", requests_sent=0, stopped="interrupted_by_the_operator")
+    assert "stopped: interrupted_by_the_operator after 0 of 9" in chat_probe.lines(stopped)[0], chat_probe.lines(stopped)
     assert chat_probe.lines({"status": "no_refused_chat"}) == ["Refused-chat check: no refused chat in the newest finished runs, nothing asked"]
 
 
@@ -846,23 +965,19 @@ def check_a_check_that_did_not_run_is_named():
 
 def check_flags():
     """Both opt-in checks run with --read-only when asked for by name, and nothing else does."""
-    import importlib.util
     from types import SimpleNamespace
     import link_probe
-    spec = importlib.util.spec_from_file_location("collector_main", os.path.join(os.path.dirname(os.path.abspath(__file__)), "__main__.py"))
-    main = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(main)
+    main = main_module()
     ran = []
     import chat_probe
     keep = archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep, chat_probe.collect, chat_probe.plan
     budgets = []
-    def chats(k, names, mapping, tenant, requests, seconds):
-        budgets.append((requests, seconds))
+    def chats(k, names):
         ran.append("chat")
-        if requests == 160:
+        if budgets:
             raise RuntimeError("Jane")
         return {"status": "ok", "requests_sent": 5}
-    chat_probe.collect, chat_probe.plan = chats, lambda: (7, 7)
+    chat_probe.collect, chat_probe.plan = chats, lambda: (700, 50)
     archive_probe.collect = lambda *a: ran.append("archive") or {"status": "ok", "requests_sent": 1}
     link_probe.collect = lambda *a: ran.append("link") or {"status": "ok", "requests_sent": 40, "seconds": 30.0}
     archive_probe.plan, link_probe.plan, main.time.sleep = (lambda *a: ("ok", [], 0, 0)), (lambda: ([], 0)), (lambda s: None)
@@ -875,10 +990,17 @@ def check_flags():
         return list(ran), data["active_steps"], printed.getvalue()
     try:
         assert go()[0] == [] and go(archive_probe=True, link_probe=True)[0] == ["archive", "link", "chat"]
-        assert budgets == [(160, 210)], budgets           # link and chat questions share one allowance of 200 requests and 240 s
-        assert go(chat_probe=True)[0] == ["chat"] and budgets[-1] == (200, 240)
+        assert go(chat_probe=True)[0] == ["chat"]
+        budgets.append("the chat check fails")
         ran_, steps, printed = go(link_probe=True)
-        assert ran_ == ["link", "chat"] and "last message" in printed and "at most 200" in printed and "collector_error" in steps["summary"], (steps, printed)
+        assert ran_ == ["link", "chat"] and "last message" in printed and "700 chats" in printed and "about 8 minutes" in printed, printed
+        assert "collector_error" in steps["summary"] and steps["link_probe"]["requests"] == 40, steps
+        archive_probe.collect = lambda *a: ran.append("archive") or {"status": "ok", "stopped": "interrupted_by_the_operator", "requests_sent": 1}
+        try:
+            go(archive_probe=True, link_probe=True)
+            raise AssertionError("the next check started after Ctrl-C")
+        except KeyboardInterrupt:
+            assert ran == ["archive"], ran
         ran_, steps, printed = go(link_probe=True, chat_probe=False)
         assert ran_ == ["link"] and "last message" not in printed and "--link-probe" in printed and "Stack dump" not in printed and "NOT strictly read-only" not in steps["summary"], steps
     finally:
@@ -890,7 +1012,8 @@ CHECKS = (check_new_build, check_old_build, check_lookup_answers, check_same_fil
           check_container_classes, check_link_places, check_locked_sites, check_refused_by_user, check_group_posts, check_checklist, check_settle_follows_the_probe,
           check_fixed_file_is_not_open, check_timeout_is_loud, check_statement_limit, check_link_probe, check_link_probe_stops,
           check_archive_hypotheses, check_archive_folder_changed_since_the_backup, check_archive_probe_reads_a_finished_run, check_a_check_that_did_not_run_is_named,
-          check_refused_record, check_chat_probe_order, check_chat_probe, check_chat_probe_budget, check_chat_probe_says_when_not_done, check_flags)
+          check_refused_record, check_chat_probe_order, check_chat_probe, check_chat_probe_budget, check_chat_probe_stops_and_retries, check_chat_probe_says_when_not_done,
+          check_exec_keeps_what_arrived, check_probes_need_no_late_database_read, check_interrupt_still_writes_the_zip, check_flags)
 if __name__ == "__main__":
     import traceback
     failed = 0
