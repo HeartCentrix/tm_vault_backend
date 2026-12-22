@@ -2783,8 +2783,7 @@ async def test_external_reference_summary_does_not_flood_real_failure_logs(store
     ("https://user:privatePassword@org.sharepoint.com/plan.pdf?token=privateToken&item=2",
      "embedded_credentials", "https://org.sharepoint.com/plan.pdf?item=2"),
     ("https://[broken/plan.pdf?sig=privateSignature", "malformed_url", None),
-    ("https://org.sharepoint.invalid/plan.pdf?item=2#page=3",
-     "host_not_allowed", "https://org.sharepoint.invalid/plan.pdf?item=2#page=3"),
+    # A non-SharePoint host is a link-only reference, never sent to Graph (test_a_link_the_shares_api_cannot_accept...).
 ])
 async def test_rejected_reference_preserves_safe_metadata_and_diagnostics(store, adapters, caplog, url, rule, expected_link):
     import hashlib
