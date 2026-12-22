@@ -31,6 +31,7 @@ class Microsoft:
 
     def __init__(self):
         self.share, self.site, self.link, self.file, self.login = 404, 200, 200, 200, 200
+        self.name, self.owners = "plan.xlsx", {}    # {user id: (sign-in name, personal site or None)}
         self.requests = []
 
     def __call__(self, request):
@@ -46,7 +47,7 @@ class Microsoft:
         refused = lambda status: httpx.Response(status, json={"error": {"code": CODES[status]}})
         if host == HOST:
             self.requests.append(("sharing link", who))
-            assert path == "/personal/owner/_api/web/GetSharingLinkData(@url)"
+            assert path in ("/personal/owner/_api/web/GetSharingLinkData(@url)", "/_api/web/GetSharingLinkData(@url)")
             return refused(self.link) if self.link != 200 else httpx.Response(200, json={
                 "IsSharingLink": True, "ObjectType": 1, "ObjectUniqueId": GUID})
         assert host == "graph.microsoft.com"
@@ -59,13 +60,27 @@ class Microsoft:
             return refused(self.site) if self.site != 200 else httpx.Response(200, json={
                 "id": "site", "webUrl": f"https://{HOST}/personal/owner", "sharepointIds": ids})
         if path == f"/v1.0/sites/{HOST}":
-            return httpx.Response(200, json={"id": "root"})
+            return httpx.Response(200, json={"id": "site", "webUrl": f"https://{HOST}", "sharepointIds": ids})
+        if path.startswith(f"/v1.0/sites/{HOST}:/"):
+            self.requests.append(("no such site", path))
+            return refused(404)
+        if path == "/v1.0/users":
+            start = request.url.params["$filter"].removeprefix("startsWith(userPrincipalName,'").removesuffix("')")
+            return httpx.Response(200, json={"value": [{"id": user, "userPrincipalName": name}
+                                                       for user, (name, _) in self.owners.items() if name.lower().startswith(start)]})
+        if path.startswith("/v1.0/users/"):
+            self.requests.append(("owner", path.split("/")[3]))
+            home = self.owners[path.split("/")[3]][1]
+            return refused(404) if home is None else httpx.Response(200, json={"id": "d", "webUrl": f"https://{HOST}{home}/Documents"})
+        if path.startswith("/v1.0/drives/drive/root"):    # the path a direct link spells: nothing is there any more
+            self.requests.append(("path", path))
+            return httpx.Response(200, json={"value": []}) if path.endswith("/children") else refused(404)
         if path == "/v1.0/sites/site/drives":
             return httpx.Response(200, json={"value": [{"id": "drive", "webUrl": f"https://{HOST}/personal/owner/Documents"}]})
         assert path in (f"/v1.0/drives/drive/items/{GUID}", "/v1.0/drives/drive/items/real")   # found, then re-read by its id
         self.requests.append(("file", who))
         return refused(self.file) if self.file != 200 else httpx.Response(200, json={
-            "id": "real", "name": "plan.xlsx", "file": {}, "eTag": "v1", "size": 5, "parentReference": {"driveId": "drive"},
+            "id": "real", "name": self.name, "file": {}, "eTag": "v1", "size": 5, "parentReference": {"driveId": "drive"},
             "@microsoft.graph.downloadUrl": f"https://{HOST}/download",
             "listItem": {"sharepointIds": dict(ids, listId="l", listItemUniqueId=GUID)}})
 
@@ -118,13 +133,14 @@ async def reader(app="pool-app"):
         yield source
 
 
-async def resolve(monkeypatch, app="pool-app"):
+async def resolve(monkeypatch, app="pool-app", link=LINK, attachment="att"):
     """What a first capture of the attachment does."""
     async def no_earlier_capture(*args):
         return None
     monkeypatch.setattr(chat_capture, "_known_file", no_earlier_capture)
     async with reader(app) as source:
-        return await chat_capture._resolve_attachment(None, None, source, "att", "m", {"contentUrl": LINK, "name": "plan.xlsx"})
+        return await chat_capture._resolve_attachment(None, None, source, attachment, "m",
+                                                      {"contentUrl": link, "name": "plan.xlsx"})
 
 
 @pytest.mark.parametrize("share", [403, 404])
@@ -147,7 +163,8 @@ async def test_microsofts_404_for_the_links_own_site_or_file_settles_it(monkeypa
     with pytest.raises(ChatGraphError) as caught:
         await resolve(monkeypatch)
     assert chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT")
-    assert chat_capture._file_exclusion(caught.value) == {"reason": "not_found", "http_status": 404, "code": "itemNotFound"}
+    assert chat_capture._file_exclusion(caught.value) == {
+        "reason": "not_found", "http_status": 404, "code": "itemNotFound", "link_readings": 1}
 
 
 @pytest.mark.parametrize("answers", [
@@ -182,3 +199,85 @@ async def test_a_deleted_site_needs_no_certificate(monkeypatch, certificate, mic
     with pytest.raises(ChatGraphError) as caught:
         await resolve(monkeypatch)
     assert chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT")
+
+
+@pytest.mark.parametrize("path,site", [
+    ("/:x:/g/personal/owner/T0ken", ["personal", "owner"]), ("/:fl:/g/personal/owner/T0ken", ["personal", "owner"]),
+    ("/:wb:/s/Team/T0ken", ["sites", "Team"]), ("/:tomorrow:/t/Team/T0ken", ["teams", "Team"]),
+    ("/:X:/S/Team/T0ken", ["sites", "Team"]), ("/:w:/p/john/T0ken", ["personal", "john"]),
+    ("/:x:/g/T0ken", []), ("/:x:/g/sites/Team/Sub/T0ken", ["sites", "Team", "Sub"]), ("/:x:/s/Team/Sub/T0ken", ["sites", "Team", "Sub"]),
+    ("/personal/owner/_layouts/15/guestaccess.aspx?share=T0ken", ["personal", "owner"]),
+    ("/:x:/q/owner/T0ken", None), ("/:x:/g/portal/x/T0ken", None), ("/:x:/s/../T0ken", None), ("/:x:/s/T0ken", None),
+    ("/personal/owner/_layouts/15/guestaccess.aspx?docid=1&authkey=2", None),
+])
+def test_a_sharing_link_is_read_by_its_shape_not_by_a_list_of_types(path, site):
+    from urllib.parse import urlsplit
+    from shared.graph_file_reference import is_sharing_link, sharing_site
+    parsed = urlsplit(f"https://{HOST}{path}")
+    assert is_sharing_link(parsed) and sharing_site(parsed) == site
+
+
+@pytest.mark.parametrize("path", [":fl:/g/personal/owner", ":wb:/g/personal/owner", ":tomorrow:/g/personal/owner", ":x:/g"])
+async def test_the_file_behind_any_link_type_is_found(monkeypatch, certificate, microsoft, path):
+    """Live 2026-12-22: SharePoint ignores the type in the link; /:fl:/ and /:zz:/ name the same file as /:x:/. We knew
+    one-letter types only, never asked, and recorded the shares API's 404 as "not found"."""
+    assert (await resolve(monkeypatch, link=f"https://{HOST}/{path}/OPAQUE"))["id"] == "real"
+
+
+@pytest.mark.parametrize("share", [403, 404])
+async def test_a_sharing_link_we_cannot_read_stays_open(monkeypatch, certificate, microsoft, share):
+    microsoft.share = share
+    with pytest.raises(ChatFileLookupIncomplete) as caught:
+        await resolve(monkeypatch, link=f"https://{HOST}/:x:/q/owner/OPAQUE")
+    assert caught.value.target_diagnostics["lookup_stage"] == "sharing_form"
+    assert not chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT")
+
+
+SHORT = f"https://{HOST}/:x:/p/john_doe/OPAQUE"
+OWNERS = {"u1": ("john.doe@contoso.com", "/personal/owner"), "u2": ("johnny@contoso.com", "/personal/johnny"),
+          "u3": ("john_doe@old.com", None)}
+
+
+async def test_a_short_personal_link_finds_the_file_in_its_owners_onedrive(monkeypatch, certificate, microsoft):
+    """/:x:/p/john/ (Microsoft's own example) carries the owner's short name; the site is /personal/john_contoso_com.
+    Asking for /personal/john answers 404, which says nothing about the file."""
+    microsoft.share, microsoft.owners = 403, OWNERS
+    assert (await resolve(monkeypatch, link=SHORT))["id"] == "real"
+    assert [user for what, user in microsoft.requests if what == "owner"] == ["u1", "u3"]   # same short name only
+
+
+@pytest.mark.parametrize("owners,file", [({}, 200), ({"u2": OWNERS["u2"]}, 200), (OWNERS, 404)])
+async def test_a_short_personal_link_is_never_recorded_missing(monkeypatch, certificate, microsoft, owners, file):
+    microsoft.share, microsoft.owners, microsoft.file = 403, owners, file
+    with pytest.raises(ChatFileLookupIncomplete) as caught:
+        await resolve(monkeypatch, link=SHORT)
+    assert not chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT")
+
+
+async def test_a_file_renamed_after_it_was_shared_is_the_same_file(monkeypatch, certificate, microsoft):
+    microsoft.name = "plan final.xlsx"
+    assert (await resolve(monkeypatch))["name"] == "plan final.xlsx"
+
+
+DIRECT = f"https://{HOST}/personal/owner/Documents/Microsoft%20Teams%20Chat%20Files/plan.xlsx"
+
+
+@pytest.mark.parametrize("share", [403, 404])
+@pytest.mark.parametrize("link", [DIRECT, DIRECT.replace("/personal/", "/:fl:/r/personal/")])
+async def test_a_file_renamed_since_a_direct_link_was_sent_is_found_by_its_own_id(monkeypatch, microsoft, share, link):
+    """Teams sends a file as its path plus, as the attachment id, the file's own id (chatMessage docs: the GUID in the
+    driveItem's eTag). A rename or a move inside the site breaks the path, not the id. No certificate is needed."""
+    microsoft.share, microsoft.name = share, "plan final.xlsx"
+    assert (await resolve(monkeypatch, link=link, attachment=GUID.upper()))["name"] == "plan final.xlsx"
+
+
+@pytest.mark.parametrize("attachment,file,settled", [
+    (GUID, 404, True),              # not under its path, not under its id
+    ("not-a-file-id", 200, True),   # no id to ask for: as before
+    (GUID, 403, False), (GUID, 423, False),   # the id question was not answered
+])
+async def test_a_direct_links_file_is_missing_only_when_its_id_is_too(monkeypatch, microsoft, attachment, file, settled):
+    microsoft.share, microsoft.file = 403, file
+    with pytest.raises(ChatGraphError) as caught:
+        await resolve(monkeypatch, link=DIRECT, attachment=attachment)
+    assert chat_capture._source_unavailable(caught.value, "CHAT_ATTACHMENT") is settled

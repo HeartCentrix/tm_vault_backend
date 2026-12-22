@@ -82,9 +82,9 @@ def safe_link(value):
     if not host.endswith((".sharepoint.com", ".sharepoint.us")):
         return origin + "/[redacted]"
     # Only library paths, Office viewers and path-based /:x:/r/ links are safe.
-    if opaque := re.match(r"^/:[a-z]:/(?!r/)[a-z]/", path, re.I):
+    if opaque := re.match(r"^/:[a-z]{1,8}:/(?!r/)[a-z]/", path, re.I):
         return origin + opaque[0] + "[redacted]"
-    if not re.match(r"^/(?::[a-z]:/r/)?(?:(?:sites|teams|personal|_layouts|Shared(?:%20| )Documents)/"
+    if not re.match(r"^/(?::[a-z]{1,8}:/r/)?(?:(?:sites|teams|personal|_layouts|Shared(?:%20| )Documents)/"
                     r"|my/?$|[^/]+\.[a-z0-9]{1,10}$)", path, re.I):
         return origin + "/[redacted]"
     clean = origin + (safe_path(path) or "/[redacted]")
@@ -141,8 +141,8 @@ def url_shape(url):
     out = []
     segments = [seg for seg in parts.path.split("/") if seg]
     for i, seg in enumerate(segments):
-        if seg in _SHAPE_SEGMENTS or re.fullmatch(r":[a-z]:", seg) or (
-                len(seg) == 1 and seg.isalpha() and (i == 0 or re.fullmatch(r":[a-z]:", segments[i - 1]))):
+        if seg in _SHAPE_SEGMENTS or re.fullmatch(r":[a-z]{1,8}:", seg) or (
+                len(seg) == 1 and seg.isalpha() and (i == 0 or re.fullmatch(r":[a-z]{1,8}:", segments[i - 1]))):
             out.append(seg)
         elif i == len(segments) - 1 and (ext := re.search(r"\.([A-Za-z0-9]{1,8})$", seg)):
             out.append("*." + ext.group(1))
@@ -197,7 +197,7 @@ def link_key(url, name=None):
     host = (re.match(r"(?i)^https?://([^/?#]+)", url) or [None, ""])[1].lower()
     host = host if re.fullmatch(r"[a-z0-9.-]{1,253}", host) else ("other" if host else "")
     rest = url.split("?", 1)[0].split("#", 1)[0]
-    shape = next((label for label, pattern in (("share-link", r"(?i)^https?://[^/]+/:[a-z]:/"),
+    shape = next((label for label, pattern in (("share-link", r"(?i)^https?://[^/]+/:[a-z]{1,8}:/"),
         ("personal", r"(?i)^https?://[^/]+/personal/"), ("sites", r"(?i)^https?://[^/]+/sites/"),
         ("teams", r"(?i)^https?://[^/]+/teams/"), ("layouts", r"(?i)_layouts")) if re.search(pattern, url)), "other")
     depth = max(len(rest.split("/")) - 3, 0)
