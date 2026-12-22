@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from contextlib import AsyncExitStack, asynccontextmanager
 import tempfile
 from urllib.parse import urlsplit
@@ -11,6 +10,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from shared.archive_capture import canonical_base, ArchivePageError
+from shared.exclusion_side import BUSY_CODE
 from shared.provider_read import ProviderReadBudget, ProviderReadError, _identifier
 
 
@@ -19,22 +19,13 @@ class ArchiveExportOversize(ProviderReadError):
         super().__init__('export_response_byte_limit')
 
 
-# An item's error code that means "later": Exchange or its store busy, a connection lost, the mailbox moving. The names are
-# Exchange's (learn.microsoft.com/exchange/client-developer/web-service-reference/responsecode), which exportItems passes
-# on with or without "Error", or as a .NET exception name. No such code was provoked live; ItemNotFound,
-# ...InvalidIdMalformedException and System.ArgumentException were (2026-12-22): refusals, like any code not named here.
-_LATER = re.compile(r'serverbusy|transient|time-?d?out|throttl|unavailable|toomany(requests|objectsopened|connections)'
-                    r'|exceededconnectioncount|insufficientresources|batchprocessingstopped|moveinprogress|intransit'
-                    r'|connectionfailed', re.I)
-
-
 def item_error(error):
     """(code, inner code, later) of the ``error`` exportItems gives one item in its 200 answer. ``later``: the item was
     not refused, ask again. Never the message: it can hold routes and names."""
     error = error if isinstance(error, dict) else {}
     inner = error.get('innerError') or error.get('innererror')
     code, inner = _identifier(error.get('code')), _identifier(inner.get('code') if isinstance(inner, dict) else None)
-    return code, inner, any(c and _LATER.search(c) for c in (code, inner))
+    return code, inner, any(c and BUSY_CODE.search(c) for c in (code, inner))
 
 
 def export_base(url, expected):

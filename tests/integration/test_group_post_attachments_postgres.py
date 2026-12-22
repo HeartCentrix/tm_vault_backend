@@ -69,13 +69,17 @@ async def test_catching_up_takes_no_longer_than_the_run_itself_and_the_next_runs
     assert left == sorted(left, reverse=True) and len(graph.asked) == 50
 
 
-async def test_a_refused_attachment_is_named_and_not_asked_for_again(group):  # noqa: F811
+@pytest.mark.parametrize("status,older", [(403, False), (400, False), (403, True)])
+async def test_a_refused_attachment_is_named_and_not_asked_for_again(group, status, older):  # noqa: F811
     graph = Graph({"p1": [_file("big", size=9 * MIB), _file("closed", size=9 * MIB)]})
-    graph.refuse = {"closed": 403}
+    if older:
+        await group.older(graph)
+    graph.refuse = {"closed": status}
     rows = await group.run(graph)
     assert rows["p1::big"].blob_path and rows["p1::closed"].blob_path is None
-    assert rows["p1::closed"].extra_data["refused"] == 403 and rows["p1::closed"].name == "closed.png"
-    assert group.extra["group_post_attachments"]["refused"] == ["closed.png"] and not group.partial
+    assert rows["p1::closed"].extra_data["refused"] == status and rows["p1::closed"].name == "closed.png"
+    note = group.extra["group_post_attachments"]
+    assert (note["refused"], note["refused_count"]) == ([f"closed.png (HTTP {status})"], 1) and not group.partial
     graph.asked.clear()
     assert await group.run(graph) == {} and graph.asked == []
 

@@ -12,6 +12,7 @@ import time
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from shared import provider_error
 from shared.db_retry import first_db_sqlstate
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,9 @@ def stored_folder_facts(row, recorded_as=None):
     request = (row.evidence or {}).get("request_base")
     info = {k: v for k, v in info.items() if k not in ("path", "path_truncated", "snapshot_id", "generation", "stage")
             and v is not None}
+    held = row.evidence or {}
+    info.update(provider_error.ref(next((part[provider_error.REF] for name in ("error", "count_reconciliation", "delta_repair")
+                                         if (part := held.get(name) or {}).get(provider_error.REF)), None)))
     info.update(depth=path.count("/"), parent_route_differs=bool(request) and request != row.base_url)
     return info
 

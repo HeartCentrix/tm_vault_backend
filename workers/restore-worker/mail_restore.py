@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from shared import provider_error
 from shared.azure_storage import azure_storage_manager, with_item_resource
 from shared.mail_raw import attachment_parent, MailRawUnavailable, email_blob_reader, load_mail_raw, raw_in_blob
 from shared.config import settings
@@ -152,6 +153,7 @@ class ItemOutcome:
     graph_message_id: Optional[str] = None
     reason: Optional[str] = None
     links_in_body: int = 0   # link attachments not recreated: their link is in the mail's text
+    provider_error: Optional[str] = None   # id of its shared/provider_error record
 
 
 # ----- Engine ----------------------------------------------------------
@@ -480,6 +482,7 @@ class MailRestoreEngine:
                     if _resendable(e, idempotent=True) or is_throttle_failure(e):
                         raise
                     return ItemOutcome(
+                        provider_error=provider_error.note(e, "restore_mail_patch", item=msg_item.id),
                         item_id=str(msg_item.id),
                         external_id=msg_item.external_id,
                         outcome="failed",
@@ -503,6 +506,7 @@ class MailRestoreEngine:
             # Still unconfirmed after the folder checks + bounded resends: fail it honestly.
             unconfirmed = write_may_have_run(e)
             return ItemOutcome(
+                provider_error=provider_error.note(e, "restore_mail_create", item=msg_item.id),
                 item_id=str(msg_item.id),
                 external_id=msg_item.external_id,
                 outcome="failed",
@@ -585,6 +589,7 @@ class MailRestoreEngine:
                 print(f"[{worker_id}] [MAIL-RESTORE] {what} patch failed: {type(e).__name__}: {e}")
                 status = getattr(getattr(e, "response", None), "status_code", None)
                 lost.append(f"{what}_not_restored: {f'HTTP {status}' if status else type(e).__name__}")
+                provider_error.note(e, "restore_mail_" + what)
         return lost
 
     # ---- MIME builder ----
@@ -852,6 +857,7 @@ class MailRestoreEngine:
                     failed += 1
             except Exception as e:
                 print(f"[{self.worker_id}] [MAIL-RESTORE] attachment {name} failed: {type(e).__name__}: {e}")
+                provider_error.note(e, "restore_mail_attachment", item=getattr(att, "id", None))
                 failed += 1
         return failed
 
@@ -862,7 +868,7 @@ class MailRestoreEngine:
         failed = in_body = 0
         for att in links:
             ed, name = att.extra_data or {}, att.name or "attachment"
-            url, why = ed.get("source_url"), "the backup has no address for it"
+            url, why, noted = ed.get("source_url"), "the backup has no address for it", None
             if url:
                 try:
                     await self._throttled(lambda: self.graph.post_link_attachment(
@@ -870,13 +876,14 @@ class MailRestoreEngine:
                     continue
                 except Exception as e:
                     print(f"[{self.worker_id}] [MAIL-RESTORE] link attachment failed: {type(e).__name__}: {e}")
+                    noted = provider_error.note(e, "restore_mail_link", item=getattr(att, "id", None))
                     status = getattr(getattr(e, "response", None), "status_code", None)
                     why = f"HTTP {status}" if status else type(e).__name__
             if _link_in_body(raw, name, url):
                 in_body += 1
             else:
                 failed += 1
-                item_failed(att.id, att.external_id, name, f"link_attachment_not_restored: {why}", link=url)
+                item_failed(att.id, att.external_id, name, f"link_attachment_not_restored: {why}", link=url, error=noted)
         return failed, in_body
 
     async def _read_attachment_blob(self, att: SnapshotItem) -> Optional[bytes]:
@@ -942,6 +949,7 @@ class MailRestoreEngine:
                     return outcome, None
                 except Exception as e:
                     return ItemOutcome(
+                        provider_error=provider_error.note(e, "restore_mail", item=msg.id),
                         item_id=str(msg.id),
                         external_id=msg.external_id,
                         outcome="failed",
@@ -974,7 +982,7 @@ class MailRestoreEngine:
             summary["attachments_failed"] += o.attachments_failed
             summary["links_in_body"] += o.links_in_body
             if o.outcome in ("failed", "partial"):
-                item_failed(o.item_id, o.external_id, None, o.reason)
+                item_failed(o.item_id, o.external_id, None, o.reason, error=o.provider_error)
         # A partial message was created (kept) but lost attachments: it is in
         # both counts, so callers' created+updated / failed yield PARTIAL.
         summary["created"] += summary["partial"]

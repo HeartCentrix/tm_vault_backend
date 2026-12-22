@@ -55,3 +55,12 @@ def test_partial_summary_groups_each_missing_cause_across_18_chats():
     ] * 8
     assert incomplete_summary(dict(enumerate(causes)), 5198) == (
         "18 of 5198 chats incomplete: 10 capture evidence missing, 8 stored rows differ from the capture")
+
+
+def test_partial_summary_counts_files_not_chats():
+    """Live 2026-12-22: "1 attachments unresolved" for one chat with 8 open files."""
+    from shared.chat_catalogue import incomplete_summary
+    assert incomplete_summary({"a": "attachments unresolved: 7 (423 notAllowed ×6, 500); changed during capture (3 conflicts)",
+                               "b": "attachments unresolved: 1 (423 notAllowed)", "c": None}, 40) == (
+        "3 of 40 chats incomplete: 8 attachments unresolved, 1 changed during capture, "
+        "1 source coverage, reconciliation or durable content is incomplete")

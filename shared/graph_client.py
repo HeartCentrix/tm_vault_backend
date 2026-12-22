@@ -410,14 +410,17 @@ _TEAMS_COPY_FOLDERS = {"/TeamsMessagesData", "/Conversation History/Team Chat"} 
 
 class MailFolderTree(dict):
     """folder id -> path (or stats). ``excluded``: the service folders left out with their subfolders, [{path, items}],
-    for the caller to name in the snapshot's details. ``hidden``: path -> items of the hidden folders and all below them."""
+    for the caller to name in the snapshot's details. ``hidden``: path -> items of the hidden folders and all below them.
+    ``items_in``: path -> Microsoft's item count of every folder listed."""
 
     def __init__(self):
         super().__init__()
         self.excluded: List[Dict[str, Any]] = []
         self.hidden: Dict[str, int] = {}
+        self.items_in: Dict[str, int] = {}
 
     def leaves_out(self, folder: Dict[str, Any], path: str) -> bool:
+        self.items_in[path] = int(folder.get("totalItemCount") or 0)
         if folder.get("isHidden") or any(path.startswith(h + "/") for h in self.hidden):   # parents come first
             self.hidden[path] = int(folder.get("totalItemCount") or 0)
         if not folder.get("isHidden") or path not in _TEAMS_COPY_FOLDERS:
@@ -1264,7 +1267,7 @@ class GraphClient:
                     )
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
-                            f"cumulative cap hit on {next_url}: {action.reason}"
+                            f"cumulative cap hit on {next_url}: {action.reason}", answer=resp
                         )
                     _activity()  # throttled-but-answered round-trip = liveness
                     # CLAMPED, never the policy's verbatim Retry-After. This
@@ -1661,7 +1664,7 @@ class GraphClient:
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
                             f"transient cap hit on {next_url}: "
-                            f"HTTP {resp.status_code}"
+                            f"HTTP {resp.status_code}", answer=resp
                         )
                     print(f"[GraphClient/hardened iter] HTTP "
                           f"{resp.status_code} on {next_url[:80]}; "
@@ -1676,7 +1679,7 @@ class GraphClient:
                     )
                     if action.exhausted:
                         raise GraphRetryExhaustedError(
-                            f"cumulative cap hit on {next_url}: {action.reason}"
+                            f"cumulative cap hit on {next_url}: {action.reason}", answer=resp
                         )
                     multi_app_manager.mark_throttled(
                         current_app, int(action.sleep_seconds), status_code=resp.status_code, resource=next_url,

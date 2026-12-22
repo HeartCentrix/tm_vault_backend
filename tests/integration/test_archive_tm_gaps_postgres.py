@@ -101,7 +101,7 @@ async def test_d_child_folder_microsoft_counts_but_never_lists_settles_recorded(
     note = snapshot.extra_data['archive_provider_gaps']['archive_count_unverified']
     assert note['count'] == 1 and note['status'] is None and note['missing'] == 1
     assert note['paths'] == ['/Conversation History'] and note['delta'] == 'incomplete_delta'
-    assert api['archiveProviderGaps'] == [{'kind': 'archive_count_unverified', 'reason': note['reason'], 'folders': 1,
+    assert api['archiveProviderGaps'] == [{'kind': 'archive_count_unverified', 'side': 'microsoft', 'reason': note['reason'], 'folders': 1,
                                            'httpStatus': None, 'code': None, 'missing': 1,
                                            'paths': ['/Conversation History']}]
     assert 'archiveGaps' not in api

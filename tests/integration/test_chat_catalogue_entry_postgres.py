@@ -1102,7 +1102,10 @@ async def test_partial_snapshot_summarises_which_chats_are_incomplete_and_why(st
     assert result["failure_reason"] == "1 of 2 chats incomplete: 1 message enumeration incomplete"
     async with store.factory() as session:
         record = (await session.get(models.Snapshot, scope.snapshot_id)).extra_data["chat_catalogue_scopes"]["resource"]
-    assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)"}]
+    from shared import provider_error
+    [noted] = provider_error.noted(scope.snapshot_id)
+    assert record["incomplete_chats"] == [{"chat_id": "broken", "reason": "message enumeration incomplete (RuntimeError)",
+                                           "providerError": noted["id"]}]
     assert record["incomplete_chat_count"] == 1 and record["failure_reason"] == result["failure_reason"]
     assert record["chat_names"] == {"broken": "Broken"}  # the Activity drilldown names the chat
 
@@ -1284,10 +1287,14 @@ async def test_user_whose_only_leftovers_are_inline_attachments_and_repeated_ref
     async with store.factory() as db:
         issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT status, extra_data FROM snapshots WHERE id=:s) ps"),
                                 {"s": settled.snapshot_id})
-    assert snapshot_issue_details(issue, None)["chatSourceExclusions"] == {
-        "metadataOnlyItems": 1, "fileBytesCaptured": False, "chats": [{"chatId": "locked", "name": "Locked file",
-            "reasons": [{"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "count": 1}],
-            "examples": ["locked.docx"]}], "chatsTotal": 1}
+    shown = snapshot_issue_details(issue, None)["chatSourceExclusions"]
+    cause = {"reason": "repeated_refusal", "httpStatus": 423, "code": "notAllowed", "host": "sharepoint", "side": "microsoft"}
+    (whole,) = shown.pop("reasons")
+    assert whole.pop("text") and whole == {**cause, "files": 1, "chats": 1, "examples": [
+        {"chatId": "locked", "name": "Locked file", "count": 1, "files": ["locked.docx"]}]}
+    assert shown == {
+        "metadataOnlyItems": 1, "fileBytesCaptured": False, "reasonsTotal": 1, "chats": [{"chatId": "locked", "name": "Locked file",
+            "reasons": [{**cause, "count": 1, "examples": ["locked.docx"]}], "examples": ["locked.docx"]}], "chatsTotal": 1}
     assert (await delta_cursor(store, first.resource_id))["snapshot_id"] == str(settled.snapshot_id)
     source.message_calls.clear()
     following, result = await cycle()

@@ -282,10 +282,13 @@ class AdmittedHttpClient:
             _defer_server_error(key)  # records the failure locally (count, first seen)
             if give_up:
                 from shared.graph_ratelimit import GraphRetryExhaustedError
-                await response.aclose()
+                try:
+                    await response.aread()   # the error body: small, and kept for provider_error
+                except httpx.HTTPError:
+                    await response.aclose()
                 raise GraphRetryExhaustedError(
                     f"{method.upper()} {response.request.url.path} answered {response.status_code} "
-                    f"for over {_give_up_after_s():.0f}s; recorded as failed (PROVIDER_5XX_GIVE_UP_S)")
+                    f"for over {_give_up_after_s():.0f}s; recorded as failed (PROVIDER_5XX_GIVE_UP_S)", answer=response)
             if _SERVER_ERRORS[key][0] > _deferral_limit():
                 return
         delay = parse_retry_after(response.headers.get('Retry-After'))

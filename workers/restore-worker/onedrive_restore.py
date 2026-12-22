@@ -16,6 +16,7 @@ import enum
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from shared import provider_error
 from shared.azure_storage import azure_storage_manager
 from shared.config import settings
 from shared.graph_client import GraphClient
@@ -39,6 +40,7 @@ class ItemOutcome:
     outcome: str           # created | overwritten | renamed | skipped | failed
     size_bytes: int = 0
     reason: Optional[str] = None
+    provider_error: Optional[str] = None   # id of its shared/provider_error record
 
 
 class OneDriveRestoreEngine:
@@ -262,6 +264,7 @@ class OneDriveRestoreEngine:
             if is_throttle_failure(exc):
                 raise   # Graph did not write the file: the caller runs it again later
             return ItemOutcome(
+                provider_error=provider_error.note(exc, "restore_file", item=getattr(item, "id", None)),
                 item_id=str(getattr(item, "id", "")),
                 external_id=getattr(item, "external_id", ""),
                 name=name, outcome="failed",
@@ -335,10 +338,10 @@ class OneDriveRestoreEngine:
         return self._summarise(outcomes)
 
     @staticmethod
-    def _failed_outcome(it, reason) -> ItemOutcome:
+    def _failed_outcome(it, reason, error=None) -> ItemOutcome:
         return ItemOutcome(item_id=str(getattr(it, "id", "")), external_id=getattr(it, "external_id", ""),
                            name=getattr(it, "name", None) or getattr(it, "external_id", "item"),
-                           outcome="failed", reason=reason)
+                           outcome="failed", reason=reason, provider_error=error)
 
     async def _run_pass(self, items, per_user_sem, outcomes, passes) -> None:
         """One pass over ``items``. A throttled upload (429 / limiter hold: Graph wrote nothing)
@@ -364,7 +367,8 @@ class OneDriveRestoreEngine:
                     except Exception as exc:
                         if passes.retry_later(it, exc):
                             continue
-                        outcome = self._failed_outcome(it, f"{type(exc).__name__}: {exc}")
+                        outcome = self._failed_outcome(it, f"{type(exc).__name__}: {exc}",
+                                                       provider_error.note(exc, "restore_file", item=getattr(it, "id", None)))
                     outcomes.append(outcome)
                     item_done()
                 finally:
@@ -389,7 +393,7 @@ class OneDriveRestoreEngine:
             summary[o.outcome] = summary.get(o.outcome, 0) + 1
             summary["bytes"] += int(o.size_bytes or 0)
             if o.outcome in ("failed", "skipped"):
-                item_failed(o.item_id, o.external_id, o.name, o.reason)
+                item_failed(o.item_id, o.external_id, o.name, o.reason, error=o.provider_error)
         summary["items"] = [o.__dict__ for o in outcomes]
         print(
             f"[{self.worker_id}] [ONEDRIVE-RESTORE] summary: "

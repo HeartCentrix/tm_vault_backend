@@ -22,6 +22,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from shared.models import ArchiveFolderWork as Folder, ArchiveItemWork as Item
 from shared.models import Job, Resource, Tenant, Snapshot, SnapshotItem, SnapshotPartition, CopyWorkTask
+from shared import provider_error
 from shared.copy_executor import nul_safe_metadata
 from shared.archive_diagnostics import folder_gap, folder_shape, trace_sql, provider_details
 
@@ -689,6 +690,8 @@ class ArchiveCapture:
             return count
 
     async def fail_scope(self, scope, error):
+        gone = getattr(error, 'status_code', getattr(getattr(error, 'response', None), 'status_code', None)) == 404
+        noted = None if gone else provider_error.note(error, 'archive_folder', snapshot=self.fence.snapshot_id)
         async with self.factory.begin() as db:
             await self.lock(db)
             row = await self._scope(db, scope)
@@ -696,7 +699,7 @@ class ArchiveCapture:
             row.error_count += 1
             from shared.archive_diagnostics import graph_error
             row.evidence = {**(row.evidence or {}), 'error': {
-                'type': type(error).__name__, **graph_error(error), 'message': str(error)[:500]}}
+                'type': type(error).__name__, **graph_error(error), 'message': str(error)[:500], **provider_error.ref(noted)}}
             if row.evidence['error']['status'] == 404:
                 row.evidence = {**row.evidence, 'missing_reads': row.evidence.get('missing_reads', 0) + 1}
             folder_gap(row, "enumeration")
@@ -773,11 +776,12 @@ class ArchiveCapture:
                     and proof[key] < 2):
                 # Transient: spend the second bounded metadata read before calling it unavailable.
                 return await self._refresh_count(scope, read_folder, after=after)
+            noted = provider_error.note(error, 'archive_folder_count', snapshot=self.fence.snapshot_id)
             async with self.factory.begin() as db:
                 await self.lock(db)
                 row = await self._scope(db, scope)
                 proof = dict(row.evidence['count_reconciliation'])
-                proof.update(provider_details(error))
+                proof.update(provider_details(error), **provider_error.ref(noted))
                 proof['metadata_unavailable'] = True
                 proof['metadata_status'] = status if isinstance(status, int) else None
                 proof['metadata_phase'] = 'after' if after else 'before'
@@ -919,13 +923,14 @@ class ArchiveCapture:
             status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
             if status in (401, 429) or getattr(exc, 'retry_after', None) is not None:
                 raise
+            noted = provider_error.note(exc, 'archive_folder_repair', snapshot=self.fence.snapshot_id)
             async with self.factory.begin() as db:
                 await self.lock(db)
                 row = await self._scope(db, scope)
                 from shared.archive_diagnostics import graph_error
                 row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'],
                     'outcome': 'unconfirmed', 'status': status, 'code': graph_error(exc)['code'],
-                    'reason': str(exc) if isinstance(exc, ArchivePageError) else type(exc).__name__}}
+                    'reason': str(exc) if isinstance(exc, ArchivePageError) else type(exc).__name__, **provider_error.ref(noted)}}
             return False
 
     async def manifest_batch(self, *, after='', limit=128, state=None):
@@ -1274,14 +1279,16 @@ class ArchiveCapture:
             Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation,
             text(_GAP_SCOPE)).order_by(Folder.scope_key).limit(limit))).all()
         items = (await db.execute(text('''SELECT gap_kind AS kind, receipt->'error'->>'code' AS code,
-                receipt->'error'->>'inner_code' AS inner_code, count(DISTINCT external_id) AS items,
+                receipt->'error'->>'inner_code' AS inner_code, max(receipt->'error'->>'providerError') AS noted,
+                count(DISTINCT external_id) AS items,
                 max((receipt->'error'->>'waited_s')::float) AS waited_s FROM archive_item_work
             WHERE snapshot_id=:sid AND capture_generation=:gen AND state='failed' AND receipt->'error' IS NOT NULL
             GROUP BY 1,2,3 ORDER BY items DESC, kind LIMIT 20'''), self.params())).mappings().all()
         if not rows and not items:
             return None
         return {'folders': [stored_folder_facts(row, noted) for row, noted, _ in rows], 'total': rows[0][2] if rows else 0,
-                **({'items': [dict(r) for r in items]} if items else {})}
+                **({'items': [{**{k: v for k, v in r.items() if k != 'noted'}, **provider_error.ref(r['noted'])} for r in items]}
+                   if items else {})}
 
     async def note_sql(self, op, began, result, **counts):
         """Append one ANALYZE/classify outcome to snapshots.extra_data.archive_sql (newest 20)."""
@@ -1291,8 +1298,8 @@ class ArchiveCapture:
             'result': result, **counts}, 20)
 
     async def item_errors(self, errors):
-        """Items exportItems answered with an error of their own: [(claimed row, code, inner code, later)]
-        (archive_provider.item_error). ``later``: the item waits its throttle step out of the export pool's way (state
+        """Items exportItems answered with an error of their own: [(claimed row, code, inner code, later, record id)]
+        (archive_provider.item_error, provider_error.note). ``later``: the item waits its throttle step out of the export pool's way (state
         export_busy; retry_busy hands it back) while the time it waited stays within the cumulative wait cap. Else it
         is failed with Microsoft's code in gap_kind (breakdown, reason, UI) and receipt.error (diagnostics).
         A failed item has no stored row, so every run asks it again."""
@@ -1301,7 +1308,7 @@ class ArchiveCapture:
         seen = Counter()
         async with self.factory.begin() as db:
             await self.lock(db)
-            for row, code, inner, later in errors:
+            for row, code, inner, later, noted in errors:
                 past = (row['receipt'] or {}).get('busy') or {}
                 tries, waited = past.get('tries', 0), past.get('waited_s', 0)
                 wait = steps[min(tries, len(steps) - 1)]
@@ -1312,7 +1319,7 @@ class ArchiveCapture:
                     state, receipt = 'export_busy', {'busy': {**facts, 'tries': tries + 1, 'waited_s': waited + wait,
                                                               'until': time.time() + wait}}
                 else:
-                    state, receipt = 'failed', {'error': {**facts, 'waited_s': waited}}
+                    state, receipt = 'failed', {'error': {**facts, 'waited_s': waited, **provider_error.ref(noted)}}
                 seen[state, code, inner] += 1
                 await db.execute(update(Item).where(Item.snapshot_id == self.fence.snapshot_id,
                     Item.capture_generation == self.generation, Item.external_id == row['external_id'],
@@ -1333,13 +1340,13 @@ class ArchiveCapture:
                                          + busy), self.params())
         return due, None if until is None else max(0.0, until - time.time())
 
-    async def fail_items(self, ids, kind):
+    async def fail_items(self, ids, kind, noted=None):
         async with self.factory.begin() as db:
             await self.lock(db)
             await db.execute(update(Item).where(Item.snapshot_id == self.fence.snapshot_id,
                 Item.capture_generation == self.generation, Item.external_id.in_(ids),
                 Item.state.notin_(('stored', 'failed', 'export_busy')))
-                .values(state='failed', gap_kind=kind[:64]))
+                .values(state='failed', gap_kind=kind[:64], **({'receipt': provider_error.ref(noted)} if noted else {})))
 
     async def commit_rows(self, rows):
         """The target row and per-item receipt commit together after upload."""
@@ -1503,19 +1510,23 @@ class ArchiveCapture:
     async def failure_breakdown(self, db, summary):
         """Top item and folder gaps of a run with failures, with counts, for its reason and the UI."""
         rows = (await db.execute(text('''SELECT COALESCE(i.gap_kind,'no_receipt') AS kind, i.display_path AS path,
-                GROUPING(i.display_path) AS total, count(DISTINCT i.external_id) AS count
+                GROUPING(i.display_path) AS total, count(DISTINCT i.external_id) AS count,
+                max(COALESCE(i.receipt->>'providerError', i.receipt->'error'->>'providerError')) AS noted
             FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id
               AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
             WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' AND i.state<>'stored'
             GROUP BY GROUPING SETS ((COALESCE(i.gap_kind,'no_receipt')), (COALESCE(i.gap_kind,'no_receipt'), i.display_path))
             ORDER BY GROUPING(i.display_path) DESC, count DESC, kind, path LIMIT 60'''), self.params())).mappings().all()
-        kinds = {r['kind']: {'kind': r['kind'], 'count': r['count'], 'top_paths': []} for r in rows if r['total']}
+        kinds = {r['kind']: {'kind': r['kind'], 'count': r['count'], 'top_paths': [], **provider_error.ref(r['noted'])}
+                 for r in rows if r['total']}
         for r in [r for r in rows if not r['total']][:20]:
             kinds[r['kind']]['top_paths'].append({'path': (r['path'] or '').lstrip('/'), 'count': r['count']})
-        folders = [{'kind': r['kind'], 'status': r['status'], 'count': r['count'], 'paths': [p.lstrip('/') for p in r['paths']]}
+        folders = [{'kind': r['kind'], 'status': r['status'], 'count': r['count'], 'paths': [p.lstrip('/') for p in r['paths']],
+                    **provider_error.ref(r['noted'])}
             for r in (await db.execute(text('''SELECT COALESCE(gap_kind,'count_reconciliation_pending') AS kind,
                 evidence->'error'->>'status' AS status, count(*) AS count,
-                (array_agg(COALESCE(display_path,'') ORDER BY display_path))[1:3] AS paths
+                (array_agg(COALESCE(display_path,'') ORDER BY display_path))[1:3] AS paths, max(COALESCE(
+                    evidence->'error'->>'providerError', evidence->'count_reconciliation'->>'providerError')) AS noted
                 FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen AND ''' + _FAILED_SCOPE + '''
                 GROUP BY 1,2 ORDER BY count DESC, kind LIMIT 10'''), self.params())).mappings()]
         folders += [{'kind': f['kind'], 'status': None, 'count': f['count'], 'paths': []}

@@ -452,4 +452,9 @@ class RateLimitPolicy:
 
 class GraphRetryExhaustedError(Exception):
     """Cumulative-wait cap hit on a stream. Caller should raise, let
-    RabbitMQ redeliver, and the next worker resumes from checkpoint."""
+    RabbitMQ redeliver, and the next worker resumes from checkpoint.
+    ``answer``: Microsoft's last one, for provider_error (not ``response``: callers read a status there as a verdict)."""
+
+    def __init__(self, *args, answer=None):
+        super().__init__(*args)
+        self.answer = answer

@@ -23,7 +23,7 @@ from shared.models import (ChatCaptureAttempt, ProviderWork, ChatInventory, Job,
     ProviderWorkUnit, Resource, ResourceType, Snapshot, SnapshotChatInventory, SnapshotItem, SnapshotPartition,
     SnapshotStatus, SnapshotType)
 from shared.chat_catalogue_identity import SOURCE_UNAVAILABLE_FIELD
-from shared import chat_trace, resource_progress
+from shared import chat_trace, provider_error, resource_progress
 
 
 class ChatCatalogueAdoptionError(RuntimeError):
@@ -952,6 +952,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
     turn_started, min_turn_s = time.monotonic(), float(os.getenv("CHAT_TURN_MIN_SECONDS", "60"))
     # errors: resource-level problems; incomplete: {chat id: why that chat is not complete}.
     errors, completed, planned, selected, external, incomplete = [], 0, 0, set(), [], {}
+    stopped = {}   # {chat id: provider_error record of the exception that ended its capture}
     inaccessible = {}   # refused, and the user's whole Teams export holds nothing of it: named, not PARTIAL
     chats = {}   # the run's chat listing; names the chats the summary lists
     # Chats Microsoft refused directly this turn (403/404/410), captured after the loop from one export sweep.
@@ -1359,6 +1360,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                                     raise ChatCatalogueWorkLeaseMoved("another live capture owns this chat; deferring finalization")
                     if isinstance(result, BaseException):
                         incomplete[cid] = f"chat capture did not complete ({type(result).__name__})"
+                        stopped[cid] = provider_error.note(result, "chat", snapshot=snapshot_id, chat=cid)
                     elif result.outcome == "complete":
                         completed += 1
                     elif _hosted_elsewhere(chats.get(cid), getattr(source, "home_tenant_id", None), result):
@@ -1513,25 +1515,38 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         summary = [incomplete_summary(incomplete, planned)] if incomplete else []
         reason = "; ".join([*summary, *dict.fromkeys(errors)])[:300] or None
         unavailable = await source_unavailable_items(session, snapshot_id)
-        # Which chats hold the settled refusals and why (publish_inventory's per-inventory reasons); the
-        # first 50 chats, the count above covers all. Inventories from before the reasons were kept have none.
-        excluded = [] if not unavailable else [{"chat_id": cid, "reasons": reasons, "names": names or []}
-            for cid, reasons, names in (await session.execute(text("""
-                SELECT sci.chat_id, CAST(ci.evidence AS jsonb) -> 'unavailable_reasons', CAST(ci.evidence AS jsonb) -> 'unavailable_names'
+        # Which chats hold the settled refusals and why (publish_inventory's per-inventory reasons): 50 chats, the
+        # first chat of every reason before the second of any, and how many there are. Inventories from before the
+        # reasons were kept have none, from before the names were kept per reason only ``names``.
+        with_refusals = [] if not unavailable else (await session.execute(text("""
+            WITH held AS (SELECT sci.chat_id, CAST(ci.evidence AS jsonb) AS e
                   FROM snapshot_chat_inventories sci JOIN chat_inventories ci ON ci.id = sci.inventory_id
-                 WHERE sci.snapshot_id = :s AND CAST(ci.evidence AS jsonb) -> 'unavailable_reasons' IS NOT NULL
-                 ORDER BY sci.chat_id LIMIT 50"""), {"s": snapshot_id})).all()]
+                 WHERE sci.snapshot_id = :s AND jsonb_typeof(CAST(ci.evidence AS jsonb) -> 'unavailable_reasons') = 'object'),
+            nth AS (SELECT chat_id, row_number() OVER (PARTITION BY why ORDER BY chat_id) AS n
+                      FROM held, jsonb_object_keys(e -> 'unavailable_reasons') AS why)
+            SELECT chat_id, e -> 'unavailable_reasons', e -> 'unavailable_names', e -> 'unavailable_examples', count(*) OVER ()
+              FROM held JOIN (SELECT chat_id, min(n) AS n FROM nth GROUP BY 1) first USING (chat_id)
+             ORDER BY n, chat_id LIMIT 50"""), {"s": snapshot_id})).all()
+        excluded = [{"chat_id": cid, "reasons": reasons, "names": names or [], **({"examples": examples} if examples else {})}
+                    for cid, reasons, names, examples, _ in with_refusals]
         fallback = sorted(set((await session.scalars(select(ChatCaptureAttempt.chat_id).where(
             ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.state == "PUBLISHED",
             cast(ChatCaptureAttempt.evidence_history, Text).like('%"export_fallback"%')))).all()))
+        # Microsoft's answer behind the first 50 (as many as the Activity API lists), from each chat's last attempt.
+        noted = {cid: next((e[provider_error.REF] for entry in history or [] if isinstance(entry, dict)
+                            for e in entry.get("capture_errors") or [] if isinstance(e, dict) and e.get(provider_error.REF)), None)
+                 for cid, history in (await session.execute(select(ChatCaptureAttempt.chat_id, ChatCaptureAttempt.evidence_history).where(
+                     ChatCaptureAttempt.snapshot_id == snapshot_id, ChatCaptureAttempt.chat_id.in_(sorted(incomplete)[:50]))
+                     .order_by(ChatCaptureAttempt.generation))).all()} if incomplete else {}
         key = str(partition_id) if partition_id is not None else "resource"
         metadata_before = snapshot.extra_data or {}
         record = {"complete": complete, "planned_chats": planned, "completed_chats": completed,
             "external_tenant_chats": sorted(external), "source_unavailable_items": unavailable,
-            "source_exclusion_chats": excluded,
+            "source_exclusion_chats": excluded, "source_exclusion_chat_count": with_refusals[0][4] if with_refusals else 0,
             # A failed chat has no inventory row and its attempt is GC'd once the snapshot settles:
             # this is the only record naming it (rehearsal 2026-12-04, same-tenant 403 meeting chat).
-            "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid]} for cid in sorted(incomplete)],
+            "incomplete_chats": [{"chat_id": cid, "reason": incomplete[cid], **provider_error.ref(noted.get(cid) or stopped.get(cid))}
+                                 for cid in sorted(incomplete)],
             "incomplete_chat_count": len(incomplete),
             # Captured from the user's Teams export (Microsoft refused the direct read): partial fidelity.
             "export_fallback_chats": fallback,
@@ -1545,7 +1560,8 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             "inaccessible_chat_count": len(inaccessible),
             # Display names of the chats listed above (the Activity drilldown shows names, not Graph ids).
             "chat_names": {cid: chat_folder(chats[cid], principal).removeprefix("chats/")
-                           for cid in {*incomplete, *inaccessible, *fallback, *(e["chat_id"] for e in excluded)} if cid in chats},
+                           for cid in {*incomplete, *inaccessible, *fallback, *sorted(external)[:50],
+                                       *(e["chat_id"] for e in excluded)} if cid in chats},
             "selection_sha256": hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":")).encode()).hexdigest(),
             "filter_sha256": scope_filter_hash, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "failure_reason": reason}

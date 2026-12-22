@@ -11,7 +11,7 @@ from sqlalchemy import select, text, update
 import test_chat_catalogue_postgres as _catalogue
 from test_archive_capture_postgres import ArchiveCapture, content_row
 from test_archive_runner_postgres import Source, archive, settings, setup
-from shared import models
+from shared import models, provider_error
 from shared import provider_runtime as runtime
 from shared.config import settings as config
 
@@ -114,11 +114,11 @@ async def test_a_refused_item_fails_at_once_and_keeps_microsofts_code(backup, er
     assert (result['item_count'], result['files_failed']) == (TOTAL - 1, 1)
     assert len(backup.asks()) == 1 and backup.others() == ALL_OTHERS
     extra, tokens = await backup.extra(), backup.scope[1].delta_tokens_json
-    kind = 'export_item_error:' + kind
+    kind, [noted] = 'export_item_error:' + kind, [r['id'] for r in provider_error.noted(backup.scope[1].id)]
     assert [(g['kind'], g['count']) for g in tokens['failure_breakdown']['items']] == [(kind, 1)]
     assert tokens['failure_reason'].startswith('1 item ' + kind)
     assert extra['archive_folder_diagnostics'] == {'folders': [], 'total': 0, 'items': [
-        {'kind': kind, 'code': code, 'inner_code': inner, 'items': 1, 'waited_s': 0}]}
+        {'kind': kind, 'code': code, 'inner_code': inner, 'items': 1, 'waited_s': 0, 'providerError': noted}]}
     assert 'secret subject' not in str((extra, tokens, (await backup.row()).receipt))
 
 
@@ -165,3 +165,19 @@ async def test_a_failed_item_is_asked_again_alone_by_the_next_run(store, backup)
     result = await backup.turn(only(None))
     assert (result['item_count'], result['files_failed'], result['new_item_count']) == (TOTAL, 0, 1)
     assert backup.asks() == [1] and backup.others() == []
+
+
+async def test_a_refused_item_keeps_the_whole_error_and_a_busy_one_is_classified(backup):
+    await backup.begin()
+    await backup.turn(only({'code': 'SomethingNew', 'message': 'why', 'innerError': {'code': 'deeper', 'request-id': 'r-1'}}))
+    [record] = provider_error.noted(backup.scope[1].id)
+    assert (record['site'], record['code'], record['message']) == ('archive_export_item', 'SomethingNew', 'why')
+    assert record['inner'] == [{'code': 'deeper', 'request-id': 'r-1'}]
+    assert record['request']['route'].endswith('/exportItems') and record['resource']['item'] == BAD
+    [listed] = (await backup.extra())['archive_folder_diagnostics']['items']
+    [gap] = backup.scope[1].delta_tokens_json['failure_breakdown']['items']
+    held = (await backup.row()).receipt['error']
+    assert {listed['providerError'], gap['providerError'], held['providerError']} == {record['id']}
+    await backup.begin()
+    await backup.turn(only(SERVER_BUSY, until=1))
+    assert not provider_error.noted(backup.scope[1].id)

@@ -11,7 +11,7 @@ import time
 from uuid import uuid4
 from sqlalchemy import event, exists, func, select
 from sqlalchemy.orm import Session, object_session
-from shared import provider_work as work, resource_progress
+from shared import provider_error, provider_work as work, resource_progress
 from shared.db_retry import run_db_transaction
 from shared.models import ProviderWork, ProviderWorkUnit, Resource, Snapshot, SnapshotItem, SnapshotPartition
 from shared.provider_admission import ProviderDeferred
@@ -901,6 +901,7 @@ class ProviderWorkRunner:
                 from shared.provider_observability import workflow_error_details
                 reason, locations = workflow_error_details(error)
                 resource_progress.error(f'{type(error).__name__}: {reason}')
+                provider_error.note(error, 'turn')
                 logger.warning('provider_turn_error work_id=%s snapshot_id=%s %s job_id=%s generation=%s error_type=%s reason=%s locations=%s',
                     claim.work_id, claim.snapshot_id, who, claim.job_id, claim.generation,
                     type(error).__name__, reason, locations)
@@ -923,6 +924,7 @@ class ProviderWorkRunner:
                 await asyncio.gather(renewer, return_exceptions=True)
                 _EXECUTION.reset(token)
                 resource_progress.end_turn(progress)
+                await provider_error.flush(self.factory, claim.snapshot_id)
 
     async def _describe(self, claim):
         """The claimed snapshot's resource type and name for the logs (looked up once per work on this worker)."""
