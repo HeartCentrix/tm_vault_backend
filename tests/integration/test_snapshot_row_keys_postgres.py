@@ -43,7 +43,8 @@ async def run(store, bw, monkeypatch):  # noqa: F811
 async def test_the_group_post_note_is_kept_and_does_not_make_the_run_partial(run):
     assert await run.worker._patch_snapshot_extra_data(run.id, NOTE)
     row = await run.end()
-    assert row.status == models.SnapshotStatus.COMPLETED and row.extra_data == NOTE
+    kept = {k: v for k, v in row.extra_data.items() if k != "exclusions"}   # the settle adds its own counts
+    assert row.status == models.SnapshotStatus.COMPLETED and kept == NOTE
 
 
 async def test_a_shared_mailbox_still_fetching_earlier_attachments_stays_completed(run, store, bw, monkeypatch):  # noqa: F811
