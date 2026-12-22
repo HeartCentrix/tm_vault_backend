@@ -1,8 +1,8 @@
-# TM Vault diagnostics 4-9 build 3 (backend 731bba0 and the diagnostics hotfix)
+# TM Vault diagnostics 4-9 build 4 (backend 731bba0 and the diagnostics hotfix)
 
 ### Run once
 
-Same file name, same command as build 2. From a writable folder in the **TM Vault admin terminal**:
+Same file name, same command as builds 2 and 3. From a writable folder in the **TM Vault admin terminal**:
 
 ```sh
 python3 -I TMvault-collect-4-9.zip --read-only --no-exec --mask-folder-paths
@@ -21,7 +21,15 @@ named it. 2 requests per second at most, Retry-After honoured, stops at the firs
 Graph error codes, request ids and counts are kept; no folder names, ids or URLs. The banner shows the exact number of
 folders and requests before it starts (5 s to press Ctrl-C).
 
-What is new in build 3:
+What is new in build 4 (same reads, no new kind of access):
+- Chat files Microsoft answered only during the file lookup (no final status saved) are now counted and explained: lookup
+  stage, Microsoft status and code, link class, chat key, users, number of backups. START-HERE shows one line per cause
+  and whom it keeps PARTIAL in the newest finished run.
+- Two checks at the top of START-HERE: files left unknown because the certificate-app lookup was not performed, and
+  SharePoint links with a raw `#` that were recorded as missing.
+- "build records" says for archive folders whether the build lacks the record, has it with no gap folder, or how many gap rows.
+
+What was new in build 3:
 - **db_facts.json** and the **Per-user verdict** at the top of START-HERE.txt: read first from the database, so the answer
   does not depend on worker logs (kubectl keeps only each container's current file). Covers every run in the window:
   chat attachment failures per attachment (Microsoft status, code, innerError code, request ids, link class, cycles,

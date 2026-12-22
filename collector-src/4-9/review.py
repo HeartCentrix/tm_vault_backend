@@ -1346,14 +1346,15 @@ def chat_detail(since, mapping, tenant):
               SELECT n.pilot,n.id AS sid,n.tenant_id,a.chat_id,a.evidence_history FROM snaps n JOIN chat_capture_attempts a ON a.snapshot_id=n.id
               WHERE a.state IN ('FAILED','PARTIAL') OR EXISTS (SELECT 1 FROM snapshot_chat_inventories c
                  WHERE c.capture_attempt_id=a.id AND c.coverage_status='PARTIAL') LIMIT 20001)
-            SELECT b.pilot,b.sid::text AS sid,e.obj->>'phase' AS phase,e.obj->>'status_code' AS http,e.obj->>'provider_code' AS code,
-              e.obj->>'error_type' AS error_class,count(*) AS errors,count(DISTINCT b.chat_id) AS chats,
+            SELECT b.pilot,b.sid::text AS sid,e.obj->>'phase' AS phase,
+              coalesce(e.obj->>'status_code',e.obj->>'lookup_status') AS http,e.obj->>'provider_code' AS code,
+              e.obj->>'error_type' AS error_class,e.obj->>'lookup_stage' AS lookup_stage,count(*) AS errors,count(DISTINCT b.chat_id) AS chats,
               min(t.chat_type) AS some_chat_type,count(DISTINCT t.chat_type) AS chat_types,
               (array_agg(DISTINCT left(e.obj->>'provider_request_id',64)) FILTER (WHERE e.obj->>'provider_request_id' IS NOT NULL))[1:5] AS request_ids
             FROM bad b CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(b.evidence_history)='array' THEN b.evidence_history ELSE '[]'::json END) h(obj)
             CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(h.obj->'capture_errors')='array' THEN h.obj->'capture_errors' ELSE '[]'::json END) e(obj)
             LEFT JOIN chat_threads t ON t.tenant_id=b.tenant_id AND t.chat_id=b.chat_id
-            GROUP BY 1,2,3,4,5,6 ORDER BY 7 DESC LIMIT 2001""",
+            GROUP BY 1,2,3,4,5,6,7 ORDER BY 8 DESC LIMIT 2001""",
         "denied_chat_types": """, denied AS MATERIALIZED (
               SELECT DISTINCT n.tenant_id,a.chat_id FROM snaps n JOIN chat_capture_attempts a ON a.snapshot_id=n.id
               CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(a.evidence_history)='array' THEN a.evidence_history ELSE '[]'::json END) h(obj)
@@ -1377,7 +1378,7 @@ def chat_detail(since, mapping, tenant):
         for x in r["rows"][:2000]:
             if "sid" in x:
                 x["snapshot"] = anon(x.pop("sid"))
-            for f in ("failure_kind", "phase", "code", "error_class", "last_reason", "item_type", "chat_type", "some_chat_type"):
+            for f in ("failure_kind", "phase", "code", "error_class", "lookup_stage", "last_reason", "item_type", "chat_type", "some_chat_type"):
                 if f in x and x[f] is not None:
                     x[f] = _label(str(x[f]))
             if "request_ids" in x:

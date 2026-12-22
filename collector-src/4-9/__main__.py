@@ -35,9 +35,9 @@ import verdicts
 
 INTERVAL = 60
 LIVE_TAGS = focus.LIVE
-EDITION = "TM-1222-DIAGNOSTICS-C"
+EDITION = "TM-1222-DIAGNOSTICS-D"
 VERSION = "4-9"
-BUILD = "4-9 build 3 (2026-12-22)"
+BUILD = "4-9 build 4 (2026-12-22)"
 
 
 RUN_STARTED = time.monotonic()
