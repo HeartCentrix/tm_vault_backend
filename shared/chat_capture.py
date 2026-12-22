@@ -36,6 +36,7 @@ from shared.chat_capture_graph import (
     ChatFileLookupIncomplete, ChatGraphError, GraphContentDenied, GraphFileNotListed, MALWARE_DETECTED, StrictChatGraphSource,
     effective_capture_scope_hash, pinned_chat_source,
 )
+from shared.graph_file_reference import hash_readings
 from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
     same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
@@ -61,8 +62,10 @@ def message_references_hosted_content(message) -> bool:
     return bool(_HOSTED_CONTENT_REFERENCE.search(json.dumps(message, default=str)))
 
 
-def _file_exclusion(error):
-    """Stable evidence for a saved reference. Never persist a response body or signed URL."""
+def _file_exclusion(error, url=None):
+    """Stable evidence for a saved reference. Never persist a response body or signed URL. ``link_readings``
+    marks a missing file whose link holds a raw "#" and was read both ways; without it, it is asked for again
+    (hash_link_debt)."""
     code = getattr(error, "code", None)
     reason = {EXTERNAL_LINK: "external_reference", EXTERNAL_TENANT_FILE: "external_tenant",
               MALWARE_DETECTED: "malware"}.get(code, "not_found")
@@ -73,6 +76,9 @@ def _file_exclusion(error):
         evidence.update(reason="app_content_denied", routes=["drive_item_content", "share_content"])
     if isinstance(error, GraphFileNotListed):
         evidence.update(reason="not_listed", share_status=error.share_status, share_code=error.share_code)
+    readings = len(hash_readings(url))
+    if readings > 1 and evidence["reason"] in ("not_found", "not_listed"):
+        evidence["link_readings"] = readings
     return evidence
 
 
@@ -301,7 +307,7 @@ class ChatObservationLedger:
             self.failure(observation, kind, error, graph_id, parent_id, content_type=child.get("contentType"),
                          url=child.get("contentUrl"), name=child.get("name"), settled_as=evidence["reason"])
         elif settled and kind == "CHAT_ATTACHMENT":
-            evidence = _file_exclusion(error)
+            evidence = _file_exclusion(error, child.get("contentUrl"))
             code = evidence.get("code")
             if code not in ("accessDenied", "invalidRequest", MALWARE_DETECTED, "itemNotFound", "notFound", None):
                 code = "other"
@@ -1549,8 +1555,49 @@ async def _changes_already_read(session_factory, candidates) -> set:
     return await run_catalogue_transaction(session_factory, find)
 
 
+_HASH_LINK_DEBT = f"""
+    SELECT DISTINCT ci.chat_id, v.parent_graph_id
+      FROM chat_inventories ci
+      CROSS JOIN LATERAL (
+          SELECT id, logical_key, parent_graph_id, payload FROM chat_item_versions
+           WHERE tenant_id = ci.tenant_id AND chat_id = ci.chat_id AND item_type = 'CHAT_ATTACHMENT'
+             AND object_id IS NULL OFFSET 0) v
+      JOIN chat_inventory_items ii ON ii.inventory_id = ci.id AND ii.logical_key = v.logical_key AND ii.version_id = v.id
+     WHERE ci.id IN ({{inventories}}) AND COALESCE((ci.evidence ->> 'unavailable_item_count')::bigint, 1) > 0
+       AND v.payload ->> 'contentUrl' LIKE '%#%' AND v.payload ->> '{SOURCE_UNAVAILABLE_FIELD}' = 'true'
+       AND COALESCE(v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'reason', 'not_found') IN ('not_found', 'not_listed')
+       AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL"""
+
+
+async def hash_link_debt(session_factory, *, inventory_id=None, snapshot_id=None) -> dict:
+    """{chat id: message ids} of files with a raw "#" in their link that a build up to 731bba0e recorded missing
+    after asking for the link cut at the "#", in one inventory or in every chat of a backup. Asked for again once:
+    the new record has the bytes or says both readings were asked. One index range per chat that has any
+    file without bytes, and only until a run begun by this build completes (chat_hash_links)."""
+    chosen = ":id" if inventory_id else "SELECT inventory_id FROM snapshot_chat_inventories WHERE snapshot_id = :id"
+    debt = {}
+
+    async def find(session):
+        return (await session.execute(text(_HASH_LINK_DEBT.format(inventories=chosen)),
+                                      {"id": inventory_id or snapshot_id})).all()
+    for chat_id, message_id in await run_catalogue_transaction(session_factory, find):
+        debt.setdefault(chat_id, set()).add(message_id)
+    return debt
+
+
+async def _hash_link_messages(session_factory, source, scope, inventory_id, known=()):
+    """(messages holding such files, read one by one; ids Microsoft no longer has), or None: so many that
+    reading the chat is cheaper. ``known``: messages the caller re-reads anyway."""
+    debt = (await hash_link_debt(session_factory, inventory_id=inventory_id)).get(scope.chat_id, set()) - set(known)
+    if len(debt) > 50:   # 1 request/s per message, as in _reconcile_slice
+        return None
+    found = {message_id: await source.get_message(scope.chat_id, message_id) for message_id in sorted(debt)}
+    return ([{**message, "chatId": scope.chat_id} for message in found.values() if message is not None],
+            {message_id for message_id, message in found.items() if message is None})
+
+
 async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_path=None,
-                               exclude_message=None, scope_filter_hash=None, frozen=False):
+                               exclude_message=None, scope_filter_hash=None, frozen=False, hash_links=False):
     """Incremental: a chat with no message modified since this member's last COMPLETE capture of
     the same scope reuses that capture instead of re-reading every page (one Graph request).
 
@@ -1559,7 +1606,8 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     last full capture is older than CHAT_INCREMENTAL_RECONCILE_HOURS (default 168: a daily SLA still reuses; weekly full read), which also
     covers changes a modification time may not reflect (e.g. linked-file edits). Returns None
     whenever the caller should capture from Graph. ``frozen``: the member's view no longer changes
-    (a former member): that capture is reused whatever changed in the chat since.
+    (a former member): that capture is reused whatever changed in the chat since. ``hash_links``: a
+    capture with a file to ask for again (hash_link_debt) is left to reconcile_unchanged_chat.
     """
     if os.getenv("CHAT_INCREMENTAL_REUSE", "true").strip().lower() not in ("1", "true", "yes", "on"):
         return None
@@ -1574,6 +1622,8 @@ async def reuse_unchanged_chat(*, scope, graph_client, session_factory, folder_p
     attempt_id, inventory_id, source_snapshot_id, source_evidence = attempt.id, inventory.id, attempt.snapshot_id, attempt.evidence
     if observed is None or full is None or (not frozen and _reconcile_due(
             scope.chat_id, full, _sweep_state(attempt)[0], datetime.now(timezone.utc))):
+        return None
+    if hash_links and await hash_link_debt(session_factory, inventory_id=inventory_id):
         return None
     latest = None
     try:
@@ -1653,7 +1703,7 @@ def _feed_messages(chat_id, records):
 
 
 async def capture_changed_only(*, scope, source, records, since_snapshot_id, session_factory, storage,
-                               folder_path=None, exclude_message=None, scope_filter_hash=None):
+                               folder_path=None, exclude_message=None, scope_filter_hash=None, hash_links=False):
     """A chat the delta feed reports changed, rebuilt from this member's COMPLETE capture published in
     ``since_snapshot_id`` (the backup whose run started the feed's cursor) with the feed's records
     (full chatMessage payloads) in place of the messages they name: only those messages' hosted
@@ -1731,7 +1781,15 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
         return fallback("check_newer_than_feed")
 
     label = "chat_changed_only_capture"
-    records = [record for _, record in newest.values()]
+    records, removed = [record for _, record in newest.values()], set()
+    if hash_links:
+        try:
+            owed = await _hash_link_messages(session_factory, source, scope, inventory.id, newest)
+        except ChatGraphError as exc:
+            return fallback(f"hash_link_failed_{getattr(exc, 'status_code', None)}")
+        if owed is None:
+            return fallback("hash_link_many")
+        records, removed = [*records, *owed[0]], owed[1]
     if sweeping:
         # The full check is due: one slice of it rides along (_sweep), inside the capture budget.
         async with capture_budget():
@@ -1744,7 +1802,7 @@ async def capture_changed_only(*, scope, source, records, since_snapshot_id, ses
     else:
         result, reason, reused = await _rebuild(scope=scope, source=source, storage=storage,
             session_factory=session_factory, version=version, attempt=attempt, inventory=inventory,
-            prior=(), records=records, removed=set(),   # prior is read only to link (the sweep)
+            prior=(), records=records, removed=removed,   # prior is read only to link (the sweep)
             provenance={"changed_only_from_attempt": str(attempt.id), "changed_messages": len(newest),
                         "source_observed_at": checked_at.isoformat(), "full_observed_at": full.isoformat()},
             folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label=label)
@@ -2086,12 +2144,14 @@ async def _sweep(*, scope, source, storage, session_factory, version, attempt, i
 
 
 async def reconcile_unchanged_chat(*, scope, source, storage, session_factory, folder_path=None,
-                                   exclude_message=None, scope_filter_hash=None):
+                                   exclude_message=None, scope_filter_hash=None, hash_links=False, frozen=False):
     """The due full check of a chat that shows no change (reuse_unchanged_chat declines a due chat): one
     slice of at most CHAT_RECONCILE_SLICE_PAGES pages (default 100; 0 reads the whole chat as before) of
     the rolling check (_sweep), from this member's last COMPLETE capture of the same scope, inside the
     capture budget. Same kill switch and one-request change check as reuse_unchanged_chat. None (the
-    caller reads the whole chat) when the check is not due, the chat changed, or on any doubt."""
+    caller reads the whole chat) when the check is not due, the chat changed, or on any doubt.
+    ``hash_links``: the messages of files to ask for again (hash_link_debt) are re-read, due or not;
+    ``frozen`` (a former member, see reuse_unchanged_chat): only those, whatever changed in the chat since."""
     if os.getenv("CHAT_INCREMENTAL_REUSE", "true").strip().lower() not in ("1", "true", "yes", "on") or not _sliceable(source):
         return None
     from shared.config import settings
@@ -2104,23 +2164,39 @@ async def reconcile_unchanged_chat(*, scope, source, storage, session_factory, f
     observed, full = _observed_times(attempt)
     cursor, cycle = _sweep_state(attempt)
     checked_at = datetime.now(timezone.utc)
-    if (observed is None or full is None or _recorded_filter(attempt) != scope_filter_hash
-            or not _reconcile_due(scope.chat_id, full, cursor, checked_at)):
+    if observed is None or full is None or _recorded_filter(attempt) != scope_filter_hash:
+        return None
+    due = not frozen and _reconcile_due(scope.chat_id, full, cursor, checked_at)
+    if not due and not (hash_links and await hash_link_debt(session_factory, inventory_id=inventory.id)):
         return None
     try:
-        latest = await source.latest_message_change(scope.chat_id)
+        latest = None if frozen else await source.latest_message_change(scope.chat_id)
     except ChatGraphError:
         return None
     if latest is not None and latest > observed - overlap and not (
             latest <= observed and await _changes_already_read(session_factory, {scope.chat_id: (inventory.id, latest)})):
         return None
+    provenance = {"reconciled_from_attempt": str(attempt.id), "source_observed_at": observed.isoformat(),
+                  "latest_message_change": latest.isoformat() if latest else None}
     async with capture_budget():
-        result, reason, _ = await _sweep(scope=scope, source=source, storage=storage, session_factory=session_factory,
-            version=version, attempt=attempt, inventory=inventory, feed=None,
-            provenance={"reconciled_from_attempt": str(attempt.id), "source_observed_at": observed.isoformat(),
-                        "latest_message_change": latest.isoformat() if latest else None},
-            full=full, cursor=cursor, cycle=cycle, checked_at=checked_at, folder_path=folder_path,
-            exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label="chat_reconcile_capture")
+        try:
+            owed = await _hash_link_messages(session_factory, source, scope, inventory.id) if hash_links else ([], set())
+        except ChatGraphError:
+            owed = None
+        if owed is None or (frozen and owed[1]):
+            return None   # a former member keeps what they have, also when the message or the chat is gone
+        if due:
+            result, reason, _ = await _sweep(scope=scope, source=source, storage=storage, session_factory=session_factory,
+                version=version, attempt=attempt, inventory=inventory, feed=owed[0], provenance=provenance,
+                full=full, cursor=cursor, cycle=cycle, checked_at=checked_at, folder_path=folder_path,
+                exclude_message=exclude_message, scope_filter_hash=scope_filter_hash, label="chat_reconcile_capture")
+        else:
+            result, reason, _ = await _rebuild(scope=scope, source=source, storage=storage, session_factory=session_factory,
+                version=version, attempt=attempt, inventory=inventory, prior=(), records=owed[0], removed=owed[1],
+                provenance={**provenance, **_sweep_provenance(cursor, cycle), "full_observed_at": full.isoformat(),
+                            "hash_link_messages": len(owed[0])},
+                folder_path=folder_path, exclude_message=exclude_message, scope_filter_hash=scope_filter_hash,
+                label="chat_hash_link_capture")
     if result is None:
         logger.info("chat_reconcile_fallback chat=%s reason=%s", scope.chat_id, reason)
     return result

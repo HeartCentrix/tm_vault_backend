@@ -749,7 +749,8 @@ async def _chat_delta_round(session_factory, source, *, resource_id, snapshot_id
     old_pending = pending
     pending = {"snapshot_id": str(snapshot_id), "link": link, "since_snapshot": since_snapshot,
                "changed": sorted(changed) if changed is not None else None,
-               "principal": principal, "scope": source.permission_scope_hash}
+               "principal": principal, "scope": source.permission_scope_hash,
+               "hash_links": True}   # this build began the run: see chat_hash_links
 
     async def record(session):
         await _merge_resource_metadata(session, resource_id, {"chat_delta_pending": pending},
@@ -862,6 +863,10 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
         if snapshot.status != SnapshotStatus.IN_PROGRESS:
             return await catalogue_snapshot_result(session, snapshot_id)
         principal = (resource.extra_data or {}).get("user_id") or resource.external_id
+        # Files a build up to 731bba0e lost to a raw "#" in their link are asked for again (hash_link_debt)
+        # until a run this build began completes; a later complete run of an old build re-opens the check.
+        saved = resource.extra_data or {}
+        hash_links = (saved.get("chat_hash_links") or "") != (saved.get("chat_delta_cursor") or {}).get("snapshot_id")
         tenant_id, backend_id = resource.tenant_id, snapshot.backend_id
         if partition_id is None:
             # Capture omitted parent tokens ONCE before source work; later
@@ -1035,9 +1040,10 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                 if previous is None and cid in departed:
                     if fast and cid not in changed_chats:
                         # A former member sees nothing new: their own trimmed capture stands, no chat read.
-                        previous = await reuse_unchanged_chat(scope=scope, graph_client=source,
-                            session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
-                            scope_filter_hash=filters[cid][1], frozen=True)
+                        kept = dict(scope=scope, session_factory=session_factory, scope_filter_hash=filters[cid][1],
+                                    folder_path=chat_folder(chats[cid], principal), frozen=True)
+                        previous = (hash_links and await reconcile_unchanged_chat(source=source, storage=storage,
+                            hash_links=True, **kept)) or await reuse_unchanged_chat(graph_client=source, **kept)
                         via = via or (previous and "reused")
                     if previous is None and cid not in windows_read:
                         windows_read.add(cid)
@@ -1068,7 +1074,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                     # Changed-only capture checks for missed edits itself. Never discard a positive feed.
                     previous = await reuse_unchanged_chat(scope=scope, graph_client=source,
                         session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
-                        exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                        exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1], hash_links=hash_links)
                     via = via or (previous and "reused")
                 if previous is None and shared_capture and (busy or await owner_will_capture(cid, final)):
                     # Another member of this run is capturing it (busy) or will: leave it for now.
@@ -1088,13 +1094,13 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                         result = await capture_changed_only(scope=scope, source=source,
                             records=feed_records.get(cid), since_snapshot_id=since_snapshot,
                             session_factory=session_factory, storage=storage, folder_path=chat_folder(chats[cid], principal),
-                            exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                            exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1], hash_links=hash_links)
                         via = via or (result and "changed_only")
                     elif result is None and fast:
                         # Its weekly full check is due: one bounded slice of it instead of every page.
                         result = await reconcile_unchanged_chat(scope=scope, source=source, storage=storage,
                             session_factory=session_factory, folder_path=chat_folder(chats[cid], principal),
-                            exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1])
+                            exclude_message=filters[cid][0], scope_filter_hash=filters[cid][1], hash_links=hash_links)
                         via = via or (result and "reconciled")
                     if result is None:
                         result = await capture_chat_inventory(scope=scope, graph_client=source, storage=storage,
@@ -1178,6 +1184,13 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                 link_source = since_snapshot or (link_source if delta is not None else None)
                 unchanged = [cid for cid in keys if cid not in changed_chats
                              and cid not in published and cid not in retry_chats]
+                if unchanged and link_source and not full_backup and hash_links:
+                    from shared.chat_capture import hash_link_debt
+                    from shared.snapshot_reuse import items_snapshot_id
+                    async with session_factory() as session:
+                        rows_in = await items_snapshot_id(session, link_source)
+                    owed = await hash_link_debt(session_factory, snapshot_id=rows_in)
+                    unchanged = [cid for cid in unchanged if cid not in owed]   # they take the per-chat path
                 if unchanged and link_source and not full_backup:
                     from shared.chat_capture import link_unchanged_chats
                     from shared.config import settings
@@ -1432,6 +1445,8 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                     update["chat_delta_cursor"] = {
                         "link": pending["link"], "snapshot_id": str(snapshot_id),
                         "principal": pending["principal"], "scope": pending["scope"]}
+                    if pending.get("hash_links"):
+                        update["chat_hash_links"] = str(snapshot_id)
                 await _merge_resource_metadata(session, resource_id, update, drop=("chat_delta_pending",),
                                                expected_pending=pending)
         outcome = "complete" if complete else ("partial" if known or result["item_count"] else "failed")

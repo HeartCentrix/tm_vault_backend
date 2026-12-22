@@ -217,3 +217,29 @@ def test_corrupted_event_file_is_not_returned(monkeypatch):
     item.tenant_id = TENANT
     item.content_checksum = hashlib.sha256(b"original").hexdigest()
     assert asyncio.run(worker._download_blob_content(item)) is None
+
+
+def test_a_file_version_with_a_hash_in_its_name_is_put_back_under_that_name(monkeypatch):
+    """The upload path was built from the raw name: 'a#b.docx' was sent as '/root:/a'."""
+    main = _worker_module()
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id, put = "t", []
+    version = SimpleNamespace(id=uuid.uuid4(), snapshot_id=uuid.uuid4(), name="a#b.docx", external_id="v",
+                              extra_data={"parent_item_id": "f", "version_id": "2.0"})
+
+    class Session:
+        async def execute(self, _):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: None))
+
+    class Graph:
+        GRAPH_URL = "https://graph.microsoft.com/v1.0"
+
+        async def _put(self, url, **_):
+            put.append(url)
+
+    async def content(_):
+        return b"x"
+    worker._download_blob_content = content
+    for kind in ("ONEDRIVE", "SHAREPOINT_SITE"):
+        asyncio.run(worker._restore_file_version(Session(), Graph(), SimpleNamespace(type=kind, external_id="r"), version))
+    assert put == [f"https://graph.microsoft.com/v1.0/{owner}/r/drive/root:/a%23b_v2.0.docx:/content" for owner in ("users", "sites")]
