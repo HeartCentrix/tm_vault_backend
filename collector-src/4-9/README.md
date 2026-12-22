@@ -1,27 +1,40 @@
-# TM Vault diagnostics 4-9 build 4 (backend 731bba0 and the diagnostics hotfix)
+# TM Vault diagnostics 4-9 build 5 (backend 731bba0 and the diagnostics hotfix)
 
 ### Run once
 
-Same file name, same command as builds 2 and 3. From a writable folder in the **TM Vault admin terminal**:
+From a writable folder in the **TM Vault admin terminal**:
 
 ```sh
-python3 -I TMvault-collect-4-9.zip --read-only --no-exec --mask-folder-paths
+python3 -I TMvault-collect-4-9.zip --read-only --no-exec --mask-folder-paths --archive-probe --link-probe
 ```
 
-Optional, to settle the open archive question (off unless you add it; also runs with `--read-only`):
+This is the command of the earlier builds plus the two named checks. Without them the run is the same as before.
+Nothing is written to the database, storage, queues or Microsoft 365, and no backup is interrupted.
 
-```sh
-python3 -I TMvault-collect-4-9.zip --read-only --no-exec --mask-folder-paths --archive-probe
-```
+**The two named checks** ask Microsoft Graph why it refuses what the backup could not read. Both run inside one backup-worker
+pod (`kubectl exec`, with your existing permission) with TM Vault's existing app access. Each: GET requests only, at most 200, at
+most 2 per second, Retry-After honoured, stops at the first 401, ends after 240 s. The banner shows the numbers before they start
+(5 s to press Ctrl-C). They keep only HTTP status, Graph error codes, request ids, yes/no answers and counts. No names, ids or addresses.
 
-`--archive-probe` makes at most 200 read-only Microsoft Graph requests (GET) with TM Vault's existing app access, from one
-backup-worker pod (kubectl exec), for at most 50 archive folders that the pilot users' latest archive run could not fully
-list: each folder and its child-folder list at the mailbox route the backup used and at the mailbox of the listing that
-named it. 2 requests per second at most, Retry-After honoured, stops at the first 401/403, 150 s. Only HTTP status,
-Graph error codes, request ids and counts are kept; no folder names, ids or URLs. The banner shows the exact number of
-folders and requests before it starts (5 s to press Ctrl-C).
+- `--archive-probe`: at most 50 archive folders that the pilot users' newest finished archive run could not fully list. For each, the
+  folder itself, its child-folder list and its change listing, at the mailbox route the backup used and at the mailbox of the
+  listing that named it.
+- `--link-probe`: chat file links that failed, at most 10 addresses per kind of failure. The request the backup makes; whether
+  the link opens a SharePoint page, list or site instead of a file; for a locked OneDrive, whether its owner's account exists, is enabled
+  and has a SharePoint plan (reads the directory by the sign-in name in the address, and the deleted users if the app may).
 
-What is new in build 4 (same reads, no new kind of access):
+`--no-exec` still skips the reads of `/proc` in every worker pod; it does not switch the two named checks off.
+
+What is new in build 5:
+- START-HERE opens with a checklist: per user, every reason that keeps chats PARTIAL, with counts, and how it is expected to end.
+- Failing chat links by the container they point into (SitePages, Lists, _layouts, contentstorage, default library, other
+  library under an anonymous key, site root), next to the links of the same kind that worked. Locked files by OneDrive.
+- Refused chats per user, with how many the user's Teams export answered. Group threads, posts and attachments stored per run, and
+  the kind of storage in use.
+- The heaviest database reads may take up to 60 s each (5 minutes together) instead of 5 s. They stay read-only, with a 100 ms
+  lock limit, one connection and no parallel workers. If one still times out, START-HERE says so in its second line.
+
+What was new in build 4 (same reads, no new kind of access):
 - Chat files Microsoft answered only during the file lookup (no final status saved) are now counted and explained: lookup
   stage, Microsoft status and code, link class, chat key, users, number of backups. START-HERE shows one line per cause
   and whom it keeps PARTIAL in the newest finished run.

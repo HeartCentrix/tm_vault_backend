@@ -1074,12 +1074,13 @@ def pooler(k):
 
 # --------------------------------------------------------------------------- database
 
-def q(sql, seconds=7):
-    """Bounded read-only query. Proceeds under I/O pressure; stops on connection pressure or role limits."""
+def q(sql, seconds=7, statement_s=5):
+    """Bounded read-only query. Proceeds under I/O pressure; stops on connection pressure or role limits. A query with a
+    longer statement limit (facts.collect) is not repeated after a timeout."""
     if not sql.strip().startswith(("WITH ", "SELECT ")) or ";" in sql:
         raise ValueError("unexpected query")
     cmd = incident.transaction("SELECT row_to_json(review_row) FROM (" + sql + ") review_row", seconds)
-    data, status = db_read.pg(cmd, seconds + 8, activity=True, retry_statement=True)
+    data, status = db_read.pg(cmd, max(seconds, statement_s) + 8, activity=True, retry_statement=statement_s <= 5, statement_s=statement_s)
     if status != "ok":
         return {"status": status, "rows": []}
     rows = []

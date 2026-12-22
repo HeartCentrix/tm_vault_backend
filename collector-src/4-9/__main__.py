@@ -35,9 +35,9 @@ import verdicts
 
 INTERVAL = 60
 LIVE_TAGS = focus.LIVE
-EDITION = "TM-1222-DIAGNOSTICS-D"
+EDITION = "TM-1223-DIAGNOSTICS-E"
 VERSION = "4-9"
-BUILD = "4-9 build 4 (2026-12-22)"
+BUILD = "4-9 build 5 (2026-12-23)"
 
 
 RUN_STARTED = time.monotonic()
@@ -770,7 +770,7 @@ def collect(args, stop, locks):
 ACTIVE_BANNER = """
 === Active checks (passive collection is complete and kept) ===
 {dump}{probe}Nothing is written to the database, storage or queues. No backup is interrupted.
-Starting in 5 seconds. Press Ctrl-C now to skip these checks (or run with --read-only and without --archive-probe).
+Starting in 5 seconds. Press Ctrl-C now to skip these checks (or run with --read-only and without --archive-probe and --link-probe).
 """
 
 
@@ -778,8 +778,9 @@ def active(args, data, k, names, crashed):
     """The non-read-only steps, after all passive evidence is in memory. Any failure here keeps the ZIP."""
     steps = {"stack_dump": "off" if args.read_only or args.no_stack_dump else "planned",
              "graph_probe": "off" if args.read_only or not args.probe else "planned",
-             # Explicit opt-in: runs with --read-only too (it is the only active step asked for by name).
-             "archive_probe": "planned" if args.archive_probe else "off"}
+             # Explicit opt-in, asked for by name: these two run with --read-only too. GET requests only.
+             "archive_probe": "planned" if args.archive_probe else "off",
+             "link_probe": "planned" if args.link_probe else "off"}
     record = data["active_steps"] = {"requested": dict(steps)}
     if "planned" not in steps.values():
         record["summary"] = "Read-only run (active checks off)."
@@ -795,8 +796,17 @@ def active(args, data, k, names, crashed):
             folders, skipped, planned = [], 0, archive_probe.MAX_REQUESTS
         probe_text += (" 3. Archive folder check (--archive-probe): makes at most %d read-only Microsoft Graph requests (GET) with\n"
                        "    TM Vault's existing app access, for %d archive gap folders (%d more skipped over the cap of %d):\n"
-                       "    each folder and its child-folder list at the route the backup used and at the listing's mailbox.\n"
+                       "    each folder, its child-folder list and its change listing, at the route the backup used and at the listing's mailbox.\n"
                        % (planned, len(folders), skipped, archive_probe.MAX_FOLDERS))
+    if steps["link_probe"] == "planned":
+        import link_probe
+        try:
+            picked, planned = link_probe.plan()
+        except Exception:
+            picked, planned = [], 200
+        probe_text += (" 4. Chat link check (--link-probe): makes at most %d read-only Microsoft Graph requests (GET) with TM Vault's\n"
+                       "    existing app access, for %d chat file links Microsoft refused: the backup's own lookup, whether the link opens a\n"
+                       "    page, list or site, and for a locked OneDrive whether its owner's account is still active.\n" % (planned, len(picked)))
     dump = (" 1. Stack dump: sends SIGUSR1 to the verified backup-worker main process in each backup-worker pod (kubectl exec).\n"
             "    The worker keeps running and prints its asyncio task stacks to its own log; read twice, 20 s apart.\n"
             if steps["stack_dump"] == "planned" else "")
@@ -829,9 +839,16 @@ def active(args, data, k, names, crashed):
         record["archive_probe"] = {"status": ap.get("status"), "pod": ap.get("pod"), "requests": ap.get("requests_sent"),
                                    "folders": ap.get("folders"), "first_utc": ap.get("first_utc"), "last_utc": ap.get("last_utc")}
         ran.append("archive folder check (%s, %s GET requests)" % (ap.get("status"), ap.get("requests_sent")))
-    acted = ((record.get("stack_dump") or {}).get("signals_sent") or (record.get("graph_probe") or {}).get("requests")
-             or (record.get("archive_probe") or {}).get("requests"))
-    record["summary"] = ("NOT strictly read-only: active checks ran: " if acted else
+    if steps["link_probe"] == "planned":
+        import link_probe
+        data["link_probe"] = guarded("link_probe", link_probe.collect, k, names, review.PILOTS[1], errors=crashed)
+        lp = data["link_probe"]
+        record["link_probe"] = {key: lp.get(key) for key in ("status", "pod", "addresses", "first_utc", "last_utc")} | {"requests": lp.get("requests_sent")}
+        ran.append("chat link check (%s, %s GET requests)" % (lp.get("status"), lp.get("requests_sent")))
+    signals = (record.get("stack_dump") or {}).get("signals_sent")
+    acted = signals or any((record.get(step) or {}).get("requests") for step in ("graph_probe", "archive_probe", "link_probe"))
+    record["summary"] = ("NOT strictly read-only: active checks ran: " if signals else
+                         "Nothing was changed; Microsoft was asked with GET requests only: " if acted else
                          "Read-only in effect (active checks could not act): ") + "; ".join(ran) + "."
 
 
@@ -872,6 +889,9 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         for key in ("review_pods", "review_storage", "review_pooler"):
             data[key] = {"status": "no_kubectl_context"}
         data["active_steps"] = {"summary": "Read-only run (no Kubernetes context, active checks not possible)."}
+    for name in ("archive_probe", "link_probe"):
+        if getattr(args, name) and name not in data:   # asked for, but no kubectl context or stopped by the operator: say so on the first page
+            data[name] = {"status": "not_run", "why": data["active_steps"].get("summary")}
     if "review_database" in data:
         data["review_database"]["activity_2"] = guarded("activity_2", review.activity, errors=crashed)
     data["review_logs"] = guarded("review_logs", review.active.out, errors=crashed) if review.active else {"status": "not_started"}
@@ -892,13 +912,27 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         lines[5:5] = facts.verdict_lines(db_facts, ((data.get("review_database") or {}).get("pilot_runs") or {}).get("rows")) + [""]
     except Exception as exc:
         lines[5:5] = ["Per-user verdict unavailable (" + type(exc).__name__ + "). See db_facts.json.", ""]
+    try:
+        import archive_probe
+        import link_probe
+        for step in (link_probe, archive_probe):
+            if step.__name__ in data:
+                lines[5:5] = step.lines(data[step.__name__]) + [""]
+    except Exception as exc:
+        lines[5:5] = ["Check results unavailable (" + type(exc).__name__ + "). See link_probe.json and archive_probe.json.", ""]
+    try:
+        db_facts["checklist"] = facts.checklist(db_facts, data.get("link_probe"))
+        lines[5:5] = facts.checklist_lines(db_facts["checklist"]) + [""]
+        lines[1:1] = facts.alert_lines(db_facts)
+    except Exception as exc:
+        lines[1:1] = ["Checklist unavailable (" + type(exc).__name__ + "). See db_facts.json.", ""]
     data["db_facts"] = db_facts
     lines += ["", "=== Earlier report sections (4-8) ==="] + data.pop("_incident_lines", ["Not collected. See collection.json flags."])
     lines += ["", "Other collection flags", *sorted(issues)]
     members = {"START-HERE.txt": "\n".join(lines).encode()}
     review_files = ("db_facts", "review_database", "review_logs", "review_pods", "review_storage", "review_pooler",
                     "review_log_top_up", "review_coverage", "verdicts", "stack_dump", "graph_probe", "archive_probe",
-                    "kubernetes_events")
+                    "link_probe", "kubernetes_events")
     for key in review_files + INCIDENT_FILES:
         value = data.pop(key, {"status": "not_collected"})
         try:
@@ -944,7 +978,7 @@ if __name__ == "__main__":
     parser.add_argument("--since", help="Optional UTC start, e.g. 2026-12-17T18:00:00Z (default: current rollout or last 24 h)")
     parser.add_argument("--hours", type=float, help="Optional look-back in hours instead of the default window")
     parser.add_argument("--no-exec", action="store_true", help="Do not read /proc/1/limits and /proc/1/fd in worker pods")
-    parser.add_argument("--read-only", action="store_true", help="Skip both active checks (stack dump and Graph check)")
+    parser.add_argument("--read-only", action="store_true", help="Skip the stack dump and the general Graph check (the two named opt-in checks still run when asked for)")
     parser.add_argument("--no-stack-dump", action="store_true", help="Skip the SIGUSR1 task-stack dump of backup workers")
     parser.add_argument("--no-probe", dest="probe", action="store_false", help="Skip the GET-only Microsoft Graph check")
     parser.add_argument("--archive-probe", action="store_true",
@@ -952,6 +986,11 @@ if __name__ == "__main__":
                              "requests (GET) with TM Vault's existing app access, from one backup-worker pod, to re-read up to "
                              "50 archive gap folders of the pilot users at the backup's route and at the listing's mailbox. "
                              "Only status, Graph codes, request ids and counts are kept")
+    parser.add_argument("--link-probe", action="store_true",
+                        help="Opt in (off by default, runs with --read-only too): makes up to 200 read-only Microsoft Graph "
+                             "requests (GET) with TM Vault's existing app access, from one backup-worker pod, to ask why Microsoft "
+                             "refuses chat file links that failed: up to 10 addresses per kind of failure. Only status, Graph codes, "
+                             "request ids, yes/no answers and counts are kept")
     parser.add_argument("--probe", dest="probe", action="store_true", help=argparse.SUPPRESS)
     parser.set_defaults(probe=True)  # proven on the real 731bba0-equivalent image against dev-tenant failures
     parser.add_argument(

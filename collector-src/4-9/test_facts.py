@@ -1,6 +1,6 @@
 """Self-checks: database facts (new and old backend builds), answers found only by the file lookup, the archive folder
 check, the throttle and size-limit fixes. Run: python3 -I test_facts.py (from the source folder)."""
-import json, os, subprocess, sys, tempfile, textwrap
+import contextlib, io, json, os, subprocess, sys, tempfile, textwrap
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive_probe, facts, incident, review, stalls, teams_events
 
@@ -167,27 +167,20 @@ class GraphClient:
 def check_archive_probe():
     """The in-pod script against a fake Graph: GET only, both routes, codes and counts back, no names or ids."""
     import hashlib
-    with tempfile.TemporaryDirectory() as tmp:
-        os.makedirs(os.path.join(tmp, "shared"))
-        open(os.path.join(tmp, "shared", "__init__.py"), "w").close()
-        open(os.path.join(tmp, "shared", "config.py"), "w").write(
-            "class S:\n    GRAPH_APPS = [{'client_id': 'c', 'client_secret': 's'}]\nsettings = S()\n")
-        open(os.path.join(tmp, "shared", "graph_client.py"), "w").write(textwrap.dedent(FAKE_GRAPH))
-        used = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:A/folders"
-        listing = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:B/folders"
-        items = [{"key": "f-abc", "base": used, "listing": listing, "folder": "fid", "tid": "t",
-                  "known": [hashlib.sha256(b"kid-known").hexdigest()]}]
-        script = archive_probe.POD.replace("__ITEMS__", repr(json.dumps(items))).replace("__MAX__", "200")
-        p = subprocess.run([sys.executable, "-"], input=script.encode(), capture_output=True, cwd=tmp, timeout=60)
+    used = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:A/folders"
+    listing = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:B/folders"
+    picked = [{"key": "f-abc", "user": "C", "phases": ["children"], "base": used, "listing": listing, "folder": "fid", "tid": "t",
+               "known": [hashlib.sha256(b"kid-known").hexdigest()]}]
+    p = in_fake_pod(archive_probe.script(picked), FAKE_GRAPH)
     rows = archive_probe.parse(p.stdout)
     reqs = [r for r in rows if r.get("kind") == "request"]
-    assert len(reqs) == 4, (rows, p.stderr[-500:])
+    assert len(reqs) == 5, (rows, p.stderr[-500:])   # folder and childFolders on both routes, the delta where the folder answers
     used_folder = next(r for r in reqs if r["route"] == "used" and r["what"] == "folder")
     assert used_folder["status"] == 404 and used_folder["inner_codes"] == ["folderGone", "deeper"]
     kids = next(r for r in reqs if r["route"] == "listing" and r["what"] == "childFolders")
     assert kids["children_listed"] == 2 and kids["children_not_in_backup"] == 1
-    summary = archive_probe.summarise([{"key": "f-abc", "user": "C"}], reqs)
-    assert summary[0]["verdict"].startswith("wrong_mailbox_likely"), summary
+    summary = archive_probe.summarise(picked, reqs)
+    assert summary[0]["verdict"].startswith("wrong_mailbox_likely") and summary[0]["count_check"] == "refused", summary
     assert not any(leak in json.dumps(rows) for leak in ("Jane", "Budget", "MBX:", "fid", "kid-"))
 
 
@@ -310,8 +303,420 @@ def check_lookup_on_old_builds():
     assert "query_failed" in "\n".join(facts.verdict_lines(f, []))
 
 
+# --------------------------------------------------------------------------- build 5
+
+DOCS, MAIN, MY = "contoso-my.sharepoint.com", "https://contoso.sharepoint.com", "https://contoso-my.sharepoint.com"
+OPEN_CHAT, OPEN2, OPEN3 = "19:secretopen_1@thread.v2", "19:secretopen_2@thread.v2", "19:secretopen_3@thread.v2"
+LEAKS5 = ("secret", "Secret", "contoso", "jane", "Jane", "Budget", "Merger", "19:", "token")
+
+
+def failing(n, url, status, code, inner=None, chat_id=OPEN_CHAT, pilots=("C",), name="Budget", last="2026-12-22T09:01:00"):
+    """One failing attachment as 731bba0e stores it (no link class), and the link row read for it."""
+    row = {"chat_id": chat_id, "phase": "CHAT_ATTACHMENT", "att": "att-%s" % n, "msg": "m-%s" % n, "status": status, "code": code,
+           "inner_code": inner, "error_type": "ChatGraphError", "rows": 2, "cycles": 1, "pilots": list(pilots),
+           "first_seen": "2026-12-20T03:00:00", "last_seen": last}
+    return row, {"chat_id": chat_id, "msg": "m-%s" % n, "att": "att-%s" % n, "u": url, "name_ext": "aspx" if name.endswith("aspx") else None}
+
+
+def customer_shape():
+    """The customer's three groups: page links 400, locked OneDrives 423, a Loop component 403."""
+    pairs = [failing("p%d" % i, MAIN + "/sites/SecretHR/SitePages/Merger%d.aspx" % i, "400", "invalidRequest", name="Merger.aspx") for i in range(3)]
+    pairs += [failing("l1", MAIN + "/sites/SecretHR/Lists/Budget", "400", "invalidRequest"),
+              failing("s1", MAIN + "/sites/SecretHR", "400", "invalidRequest", chat_id=OPEN2),
+              failing("o1", MAIN + "/sites/SecretHR/Budget%20Library/Merger", "400", "invalidRequest", chat_id=OPEN3)]
+    pairs += [failing("k%d" % i, MY + "/personal/jane%d_contoso_com/Documents/Budget %d.pdf" % (i % 3, i), "423", "notAllowed", "resourceLocked",
+                      chat_id=OPEN2 if i < 6 else OPEN_CHAT) for i in range(10)]
+    pairs += [failing("c1", MAIN + "/contentstorage/CSP_secret/Document%20Library/LoopAppData/Budget.loop", "403", "accessDenied", chat_id=OPEN2)]
+    return [a for a, _ in pairs], [b for _, b in pairs]
+
+
+def customer_snaps():
+    scope = {"planned": 9, "incomplete": [{"chat_id": c, "reason": "attachments unresolved: 2 (invalidRequest x2)"} for c in (OPEN_CHAT, OPEN2, OPEN3)]
+             + [{"chat_id": "19:secretopen_4@thread.v2", "reason": "TimeoutError for Jane"}],
+             "export_fallback": ["19:secretr1@thread.v2"], "export_empty": ["19:secretr2@thread.v2", "19:secretr3@thread.v2"], "inaccessible": []}
+    base = {"kind": "USER_CHATS", "run_type": "INCREMENTAL", "wall_s": 9}
+    return [dict(base, pilot="C", sid="c-1", status="PARTIAL", created_at="2026-12-22T09:00:00", started_at="2026-12-22T09:00:00", chat_scope=scope),
+            dict(base, pilot="B", sid="b-1", status="COMPLETED", created_at="2026-12-22T09:00:00", started_at="2026-12-22T09:00:00",
+                 chat_scope={"planned": 4, "incomplete": []})]
+
+
+def customer_facts(**more):
+    failures, links = customer_shape()
+    worked = [{"chat_id": OPEN_CHAT, "att": "ok-1", "content_type": "reference", "has_url": True, "file_ext": "docx", "path_shape": "sites",
+               "u": MAIN + "/sites/SecretHR/Shared%20Documents/Budget.docx"}]
+    args = dict(links=links)
+    args.update(more)
+    return facts.analyse(customer_snaps(), failures, [], args.pop("refused", []), [], [], [], worked, dict(OK, queries={}), **args)
+
+
+def check_container_classes():
+    for url, expected in ((MAIN + "/sites/HR/SitePages/x.aspx", "SitePages"), (MAIN + "/SitePages/x.aspx", "SitePages"),
+                          (MAIN + "/sites/HR/sub/Lists/Tasks/AllItems.aspx", "Lists"), (MAIN + "/sites/HR/_layouts/15/Doc.aspx?x=1", "_layouts"),
+                          (MAIN + "/contentstorage/CSP_1/Document%20Library/a.loop", "contentstorage"),
+                          (MAIN + "/sites/HR/Shared%20Documents/Lists/a.docx", "default_library"), (MY + "/personal/j_c/Documents/a b.pdf", "default_library"),
+                          (MAIN + "/teams/HR/Plans/a.docx", "other_library"), (MAIN + "/sites/HR/", "site_root"), (MAIN, "tenant_root"),
+                          (MAIN + "/:x:/s/HR/abc?e=1", "sharing_link"), (MAIN + "/:w:/r/sites/HR/Shared%20Documents/a.docx?d=1", "default_library"),
+                          ("https://www.example.com/a", "not_sharepoint"), ("mailto:x", "not_http"), (None, "no_link")):
+        assert facts.place(url)["container"] == expected, (url, facts.place(url))
+    assert facts.place(MY + "/:b:/g/personal/jane_c/tok")["site"] == facts.place(MY + "/personal/Jane_c/Documents/a.pdf")["site"]
+
+
+def check_link_places():
+    a = customer_facts()["A_attachment_failures"]
+    rows = {(r["outcome"], r["container"], r["leaf"], r["status"], r["code"]): r for r in a["link_places"]}
+    pages = rows[("failed", "SitePages", "aspx", 400, "invalidRequest")]
+    assert (pages["files"], pages["chats"], pages["name_has_extension"]) == (3, 1, True), a["link_places"]
+    assert rows[("failed", "Lists", "none", 400, "invalidRequest")]["name_has_extension"] is False
+    assert rows[("failed", "contentstorage", "loop", 403, "accessDenied")]["files"] == 1
+    assert rows[("worked", "default_library", "docx", None, None)]["files"] == 1
+    other = rows[("failed", "other_library", "none", 400, "invalidRequest")]
+    assert other["library"].startswith("lib-") and rows[("failed", "site_root", "none", 400, "invalidRequest")]["library"] is None
+
+
+def check_locked_sites():
+    locked = customer_facts()["A_attachment_failures"]["locked_sites"]
+    assert (locked["files"], locked["sites"]) == (10, 3), locked
+    first = locked["by_site"][0]
+    assert first["kind"] == "personal OneDrive" and first["files"] == 4 and first["chats"] == 2 and first["users"] == ["C"]
+    assert first["first_seen"] == "2026-12-20T03:00:00" and first["last_seen"] == "2026-12-22T09:01:00"
+    assert "10 files in 3 OneDrives or sites" in "\n".join(facts.verdict_lines(customer_facts(), []))
+
+
+def check_refused_by_user():
+    refused = [{"chat_id": "19:secretr%d@thread.v2" % n, "status": "403", "code": "Forbidden", "inner_code": "InsufficientPrivileges", "pilots": ["C"], "cycles": 3 * n}
+               for n in (1, 2, 3)]
+    f = customer_facts(refused=refused)
+    b = f["B_refused_chats"]["by_user"]["C"]
+    assert "refused chats: 3, each asked in 3 to 9 backups of the window" in "\n".join(facts.verdict_lines(f, []))
+    assert b == {"refused_chats": 3, "backups_that_asked_each_chat": {"min": 3, "max": 9}, "answers": {"403 Forbidden/InsufficientPrivileges": 3},
+                 "newest_run_read_through_teams_export": 1, "newest_run_teams_export_empty": 2}, b
+
+
+def check_group_posts():
+    groups = [{"grp": "g1", "sid": "s1", "status": "COMPLETED", "run_type": "FULL", "started_at": "2026-12-01T00:00:00", "threads": 18, "posts": 0, "attachments": 0},
+              {"grp": "g2", "sid": "s2", "status": "COMPLETED", "run_type": "INCREMENTAL", "started_at": "2026-12-22T00:00:00", "threads": 0, "posts": 0, "attachments": 0}]
+    storage = [{"kind": "seaweedfs", "name": "onprem", "active": True, "enabled": True}, {"kind": "azure_blob", "name": "https://x", "active": False, "enabled": True}]
+    f = customer_facts(groups=groups, storage=storage)
+    g = f["H_group_posts"]
+    assert g["totals"] == {"runs": 2, "groups": 2, "runs_with_threads": 1, "runs_with_threads_without_posts": 1,
+                           "threads": 18, "posts": 0, "attachments": 0}, g
+    assert g["storage_backends"][0] == {"kind": "seaweedfs", "name": "onprem", "active": True, "enabled": True} and g["storage_backends"][1]["name"] == "other"
+    text = "\n".join(facts.verdict_lines(f, []))
+    assert "Group posts: 18 threads, 0 posts, 0 attachments" in text and "NO POST STORED in 1 of 1 runs with threads" in text and "storage=seaweedfs" in text
+    stored = facts.verdict_lines(customer_facts(groups=[dict(groups[0], posts=30)], storage=storage), [])
+    assert not any("NO POST STORED" in x for x in stored)
+    assert "query_failed" in "\n".join(facts.verdict_lines(customer_facts(groups=None, storage=None), []))
+
+
+def check_checklist():
+    f = customer_facts()
+    sheet = facts.checklist(f, None)
+    c = sheet["users"]["C"]
+    assert (c["open_chats"], c["next_build"], c["needs_admin"], c["unknown"]) == (4, 0, 2, 2), c
+    left = {r["what"]: r for r in c["left"]}
+    page = next(r for w, r in left.items() if "SharePoint page" in w)
+    assert (page["files"], page["chats"], page["outcome"]) == (3, 1, facts.NEXT)
+    assert next(r for w, r in left.items() if "locked" in w)["outcome"] == facts.ADMIN
+    assert next(r for w, r in left.items() if "Loop" in w)["outcome"] == facts.ADMIN
+    assert next(r for w, r in left.items() if "other_library" in w)["outcome"] == facts.UNKNOWN
+    assert any("no saved cause" in w and "TimeoutError" in w for w in left), left
+    lines = "\n".join(facts.checklist_lines(sheet))
+    assert "User C: 4 chats open (PARTIAL, started 2026-12-22T09:00:00) = 0 expected to settle with the next build + 2 expected to settle, but a file in them needs an administrator + 2 unknown" in lines, lines
+    assert "User B: nothing open" in lines
+    key = next(x["attachment"] for x in f["A_attachment_failures"]["attachments"] if x["container"] == "other_library")
+    after = facts.checklist(f, {"proofs": {key: "sharepoint_list"}})["users"]["C"]
+    assert (after["next_build"], after["unknown"]) == (1, 1), after
+    out = lines + json.dumps(sheet) + json.dumps({k: v for k, v in f.items() if not k.startswith("_")}, default=str) + "\n".join(facts.verdict_lines(f, []))
+    assert not any(leak in out.replace("not_recorded", "") for leak in LEAKS5), [x for x in LEAKS5 if x in out]
+
+
+def check_settle_follows_the_probe():
+    """Once Microsoft was asked, its answer decides, not the address: the next build asks for the same proof."""
+    cause = {"attachment": "a", "phase": "CHAT_ATTACHMENT", "status": 400, "code": "invalidRequest", "inner_code": None, "lookup_stage": None,
+             "error_type": "ChatGraphError", "rule": None, "container": "SitePages", "leaf": "aspx"}
+    def end(proof, **more):
+        return facts.settle(dict(cause, **more), proof)
+    assert end(None)[1] == end("sharepoint_page")[1] == end("no_answer")[1] == facts.NEXT and end("not_proven")[1] == facts.UNKNOWN
+    locked, loop = dict(status=423, container="default_library"), dict(status=403, container="contentstorage")
+    assert end(None, **locked)[1] == end("onedrive_owner_left/deleted", **locked)[1] == facts.ADMIN
+    assert end("file_locked_site_opens", **locked)[1] == facts.UNKNOWN and "48 hours" in end("onedrive_locked/owner_active", **locked)[0]
+    assert end("loop_component", **loop)[1] == end(None, **loop)[1] == facts.ADMIN and end("site_opens_file_refused", **loop)[1] == facts.UNKNOWN
+    assert end(None, status=None, lookup_stage="sharing_certificate", container="sharing_link")[1] == facts.NEXT
+
+
+def check_fixed_file_is_not_open():
+    """A file that failed in an older attempt of a chat and no longer fails in the newest one keeps nothing open."""
+    old, _ = failing("old", MAIN + "/x", "403", "accessDenied", last="2026-12-20T03:00:00")
+    failures, links = customer_shape()
+    f = facts.analyse(customer_snaps(), failures + [old], [], [], [], [], [], [], dict(OK, queries={}), links=links)
+    assert not any("403" in r["what"] and "Loop" not in r["what"] for r in facts.checklist(f, None)["users"]["C"]["left"])
+
+
+def check_timeout_is_loud():
+    """The attachment queries get a longer limit, one user at a time after a timeout, within one shared budget; what still
+    timed out stands on the first page with the way out."""
+    asked = []
+    def slow(sql, seconds=7, statement_s=5):
+        asked.append((statement_s, sql.count("::uuid)"), "capture_errors" in sql))
+        return {"status": "statement_timeout" if "capture_errors" in sql else "ok", "rows": []}
+    old, review.q = review.q, slow
+    try:
+        f = facts.collect(0, {"C": "11111111-1111-1111-1111-111111111111", "D": "21111111-1111-1111-1111-111111111111"},
+                          "31111111-1111-1111-1111-111111111111")
+    finally:
+        review.q = old
+    heavy = [s for s, _, errors in asked if errors]
+    assert heavy and set(heavy) == {60} and all(s <= 60 for s, _, _ in asked), asked
+    alert = facts.alert_lines(f)
+    assert "INCOMPLETE" in alert[0] and "attachment_failures" in alert[0] and "SQL file" in " ".join(alert), alert
+    assert facts.alert_lines({"status": "ok", "queries": {"attachment_failures": "ok"}}) == []
+    assert "INCOMPLETE" in facts.alert_lines({"status": "no_pilot_anchor"})[0]
+
+
+def check_statement_limit():
+    """A longer statement limit changes nothing else: read only, 100 ms locks, a stricter role limit still wins."""
+    import db_read
+    sent = []
+    class Done:
+        returncode, stdout, stderr = 0, b"", b""
+    def fake(cmd, **kw):
+        sent.append((kw["input"].decode(), kw["timeout"]))
+        return Done
+    old, db_read.subprocess.run = db_read.subprocess.run, fake
+    try:
+        review.q("SELECT 1 AS a")
+        review.q("SELECT 1 AS a", statement_s=60)
+    finally:
+        db_read.subprocess.run = old
+    (short, t1), (long, t2) = sent
+    assert "least(5000,nullif" in short and "least(60000,nullif" in long and t1 <= 8 and 60 < t2 <= 66
+    for sql in (short, long):
+        assert sql.startswith("BEGIN READ ONLY;") and "least(100,nullif" in sql and "ROLLBACK;" in sql
+
+
+FAKE_LINKS = """
+import json, base64
+CALLS, SEEN = [], {"429": 0}
+class R:
+    def __init__(self, status, body, headers=None):
+        self.status_code, self._body, self.content = status, body, b"x"
+        self.headers = {"request-id": "12345678-aaaa-bbbb-cccc-1234567890ab", **(headers or {})}
+    def json(self): return self._body
+def err(status, code, inner=None):
+    return R(status, {"error": {"code": code, "message": "Jane Budget", "innerError": {"code": inner} if inner else {}}})
+class ReadTimeout(Exception): pass
+class Http:
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+    async def request(self, method, url, headers=None, timeout=None):
+        assert method == "GET"
+        CALLS.append(url)
+        path = url.split("graph.microsoft.com/v1.0", 1)[1]
+        if path.startswith("/shares/u!"):
+            token, _, tail = path[len("/shares/u!"):].partition("/")
+            link = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+            if "slow" in link: raise ReadTimeout("Jane")
+            if "expired" in link: return err(401, "InvalidAuthenticationToken")
+            if "busy" in link and tail == "driveItem" and not SEEN["429"]:
+                SEEN["429"] = 1
+                return R(429, {"error": {"code": "tooManyRequests"}}, {"retry-after": "1"})
+            if tail == "driveItem":
+                if "/personal/" in link: return err(423, "notAllowed", "resourceLocked")
+                if "contentstorage" in link: return err(403, "accessDenied")
+                if "fixed" in link: return R(200, {"id": "x", "name": "Budget", "file": {}})
+                return err(400, "invalidRequest")
+            if tail.startswith("list"):
+                if "SitePages" in link: return R(200, {"webUrl": link, "list": {"template": "webPageLibrary"}, "drive": {"id": "d"}})
+                if "/Lists/" in link: return R(200, {"webUrl": link, "list": {"template": "genericList"}})
+                return err(400, "invalidRequest")
+            if tail.startswith("site"): return R(200, {"webUrl": "https://contoso.sharepoint.com/sites/SecretHR"})
+        if path.startswith("/sites/contoso-my.sharepoint.com:/personal/janeopen"): return R(200, {"id": "s"})
+        if path.startswith("/sites/contoso-my.sharepoint.com:/personal/"): return err(423, "notAllowed", "resourceLocked")
+        if path.startswith("/sites/contoso.sharepoint.com:/contentstorage/"): return err(403, "accessDenied")
+        if path.startswith("/sites/"): return R(200, {"id": "root"})
+        if path.startswith("/users?"):
+            return R(200, {"value": [{"id": "1", "userPrincipalName": "jane0@contoso.com", "accountEnabled": False, "assignedPlans": []}]
+                           if "jane0" in path else [{"id": "3", "userPrincipalName": "jane3@contoso.com", "accountEnabled": True,
+                           "assignedPlans": [{"service": "SharePoint", "capabilityStatus": "Enabled"}]}] if "jane3" in path else []})
+        if path.startswith("/directory/deletedItems/"):
+            return R(200, {"value": [{"id": "ab-cd", "userPrincipalName": "abcdjane1@contoso.com"}]})
+        return err(404, "itemNotFound")
+class GraphClient:
+    def __init__(self, *a): pass
+    async def _get_token(self):
+        return "a." + base64.urlsafe_b64encode(json.dumps({"roles": ["Sites.Read.All", "SecretRole"]}).encode()).decode().rstrip("=") + ".c"
+    def _http_session(self): return Http()
+"""
+
+
+def in_fake_pod(script, graph):
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "shared"))
+        open(os.path.join(tmp, "shared", "__init__.py"), "w").close()
+        open(os.path.join(tmp, "shared", "config.py"), "w").write(
+            "class S:\n    GRAPH_APPS = [{'client_id': 'c', 'client_secret': 's'}]\nsettings = S()\n")
+        open(os.path.join(tmp, "shared", "graph_client.py"), "w").write(textwrap.dedent(graph))
+        return subprocess.run([sys.executable, "-"], input=script.encode(), capture_output=True, cwd=tmp, timeout=90)
+
+
+def probe_links(rows):
+    import link_probe
+    return [dict(r, tid="t") for r in link_probe.pick(rows)]
+
+
+def check_link_probe():
+    """The in-pod re-ask against a fake Graph: the backup's own lookup, the backend's proof requests, the lock's owner and
+    the Loop container; GET only; codes, request ids and booleans back, never a name, id or address."""
+    import link_probe
+    urls = {"p": (400, MAIN + "/sites/SecretHR/SitePages/Merger.aspx"), "l": (400, MAIN + "/sites/SecretHR/Lists/Budget"),
+            "s": (400, MAIN + "/sites/SecretHR"), "n": (400, MAIN + "/sites/SecretHR/Odd%20Library/Budget"), "f": (400, MAIN + "/sites/SecretHR/Odd/fixed"),
+            "0": (423, MY + "/personal/jane0_contoso_com/Documents/a.pdf"), "1": (423, MY + "/personal/jane1_contoso_com/Documents/a.pdf"),
+            "2": (423, MY + "/personal/jane2_contoso_com/Documents/a.pdf"), "c": (403, MAIN + "/contentstorage/CSP_secret/Document%20Library/Budget.loop"),
+            "3": (423, MY + "/personal/jane3_contoso_com/Documents/a.pdf"), "4": (423, MY + "/personal/janeopen_contoso_com/Documents/a.pdf"),
+            "t": (400, MAIN + "/sites/SecretHR/slow"), "b": (400, MAIN + "/sites/SecretHR/SitePages/busy.aspx")}
+    picked = probe_links([{"attachment": k, "status": s, "url": u, **facts.place(u)} for k, (s, u) in urls.items()]
+                         + [{"attachment": "p2", "status": 400, "url": urls["p"][1], **facts.place(urls["p"][1])}])
+    assert len(picked) == len(urls), picked          # the same address is asked once and answers both attachments
+    p = in_fake_pod(link_probe.script(picked), FAKE_LINKS)
+    rows = link_probe.parse(p.stdout)
+    assert rows and rows[-1]["kind"] == "done", (rows, p.stderr[-800:])
+    out = link_probe.summarise(picked, rows)
+    proofs = out["proofs"]
+    assert proofs["p"] == proofs["p2"] == proofs["b"] == "sharepoint_page" and proofs["l"] == "sharepoint_list" and proofs["s"] == "sharepoint_site", proofs
+    assert proofs["n"] == "not_proven" and proofs["f"] == "resolves_now" and proofs["c"] == "loop_component" and proofs["t"] == "no_answer", proofs
+    assert (proofs["0"], proofs["1"], proofs["2"]) == ("onedrive_owner_left/disabled", "onedrive_owner_left/deleted", "onedrive_owner_left/no_account"), proofs
+    assert (proofs["3"], proofs["4"]) == ("onedrive_locked/owner_active", "file_locked_site_opens"), proofs
+    lock = next(r for r in rows if r.get("what") == "lookup" and r.get("item") == next(x["key"] for x in picked if "0" in x["attachments"]))
+    assert (lock["status"], lock["code"], lock["inner_codes"], lock["request_id"]) == (423, "notAllowed", ["resourceLocked"], "12345678-aaaa-bbbb-cccc-1234567890ab")
+    assert next(r for r in rows if r["kind"] == "app")["roles"]["Sites.Read.All"] is True and "SecretRole" not in json.dumps(rows)
+    assert sum(r.get("what") == "deleted_users" for r in rows) == 1 and sum(r["kind"] == "request" for r in rows) <= 200
+    text = json.dumps(rows) + json.dumps(out)
+    assert not any(leak in text for leak in ("Secret", "contoso", "jane", "Jane", "Budget", "Merger", "https:")), text
+    assert any("sharepoint_page" in x for x in link_probe.lines(out)), link_probe.lines(out)
+
+
+def check_link_probe_stops():
+    import link_probe
+    urls = [MAIN + "/sites/a/expired", MAIN + "/sites/a/SitePages/x.aspx"]
+    picked = probe_links([{"attachment": u[-3:], "status": 400, "url": u, **facts.place(u)} for u in urls])
+    rows = link_probe.parse(in_fake_pod(link_probe.script(picked), FAKE_LINKS).stdout)
+    assert [r["status"] for r in rows if r["kind"] == "limit"] == ["stopped_at_401"] and sum(r["kind"] == "request" for r in rows) == 1, rows
+    many = [{"attachment": str(n), "status": s, "url": MAIN + "/sites/a/%s/%d.aspx" % (lib, n), **facts.place(MAIN + "/sites/a/%s/%d.aspx" % (lib, n))}
+            for n in range(40) for s, lib in ((400, "SitePages"), (423, "Documents"))]
+    picked = link_probe.pick(many)
+    assert len(picked) == 2 * link_probe.PER_CLASS and {picked[0]["container"], picked[1]["container"]} == {"SitePages", "default_library"}
+
+
+FAKE_ARCHIVE = """
+import json
+B = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:A/folders"
+class R:
+    def __init__(self, status, body):
+        self.status_code, self._body, self.headers, self.content = status, body, {"request-id": "12345678-aaaa-bbbb-cccc-1234567890ab"}, json.dumps(body).encode()
+    def json(self): return self._body
+class ReadTimeout(Exception): pass
+def kid(n, **more): return {"id": "kid-%d" % n, "parentFolderId": more.pop("parent"), "displayName": "Jane", "totalItemCount": 1, "childFolderCount": 0, **more}
+class Http:
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+    async def request(self, method, url, headers=None, timeout=None):
+        assert method == "GET" and url.startswith("https://graph.microsoft.com/beta/admin/")
+        folder, _, tail = url[len(B) + 1:].partition("/")
+        if tail.startswith("childFolders/delta") and "token" not in url:
+            return R(200, {"value": [kid(1, parent=folder)], "@odata.nextLink": "https://graph.microsoft.com/beta/admin/Exchange/Mailboxes('MBX:A')/folders('%s')/childFolders/delta?$skiptoken=token" % folder})
+        if tail.startswith("childFolders/delta") or "childFolders/delta" in url:
+            return R(200, {"value": [kid(9, parent="twin", parentMailboxUrl="https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:Z")], "@odata.deltaLink": "x"})
+        if tail.startswith("childFolders"):
+            return R(200, {"value": [kid(1, parent=folder), kid(2, parent=folder)]})
+        if folder == "f-slow": raise ReadTimeout("Jane")
+        if folder == "f-denied": return R(403, {"error": {"code": "ErrorAccessDenied", "message": "Jane"}})
+        if folder == "f-other": return R(200, {"id": "f-twin", "displayName": "Budget", "childFolderCount": 5, "totalItemCount": 0})
+        if folder == "f-nocount": return R(200, {"id": "f-nocount", "displayName": "Budget", "totalItemCount": 3, "x": "y" * 70000})
+        if folder == "f-enc_-": return R(200, {"id": "f-enc/+", "displayName": "Budget", "childFolderCount": 5, "totalItemCount": 0})
+        return R(200, {"id": folder, "displayName": "Budget", "childFolderCount": 2 if folder == "f-full" else 5, "totalItemCount": 0})
+class GraphClient:
+    def __init__(self, *a): pass
+    async def _get_token(self): return "token"
+    def _http_session(self): return Http()
+"""
+
+
+def check_archive_hypotheses():
+    """Why 13 folders never settle: the by-id read answers another id, has no count, or does not answer; one refused folder
+    does not end the check; the delta listing is read to its end."""
+    import hashlib
+    base = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:A/folders"
+    h = lambda v: hashlib.sha256(v.encode()).hexdigest()
+    folders = ["f-other", "f-nocount", "f-slow", "f-denied", "f-enc_-", "f-plain", "f-full"]
+    picked = [{"key": f, "user": "C", "phases": ["children"], "base": base, "listing": None, "folder": f, "tid": "t", "name": h("Budget"),
+               "known": [h("kid-1"), h("kid-2"), h("kid-3")]} for f in folders]
+    p = in_fake_pod(archive_probe.script(picked, {"C": [h("f-twin")[:16]]}), FAKE_ARCHIVE)
+    rows = archive_probe.parse(p.stdout)
+    assert rows and rows[-1]["kind"] == "done", (rows, p.stderr[-800:])
+    by = {r["folder"]: r for r in archive_probe.summarise(picked, [r for r in rows if r["kind"] == "request"])}
+    assert {k: v["count_check"] for k, v in by.items()} == {
+        "f-other": "answers_another_id", "f-nocount": "no_count", "f-slow": "no_answer", "f-denied": "refused",
+        "f-enc_-": "answers_another_id", "f-plain": "readable_now", "f-full": "readable_now"}, {k: v["count_check"] for k, v in by.items()}
+    other = by["f-other"]["used"]["folder"]
+    assert (other["id_matches"], other["returned_id_is_another_folder_of_this_backup"], other["name_matches"], other["child_count_present"]) == (False, True, True, True), other
+    assert by["f-enc_-"]["used"]["folder"]["id_differs_only_in_encoding"] is True and other["id_differs_only_in_encoding"] is False
+    assert by["f-nocount"]["used"]["folder"]["child_count_present"] is False and by["f-nocount"]["used"]["folder"]["over_64_kib"] is True
+    assert by["f-slow"]["used"]["folder"]["outcome"] == "timeout" and by["f-slow"]["used"]["folder"]["status"] is None
+    assert by["f-plain"]["verdict"].startswith("microsoft_gap") and by["f-full"]["verdict"].startswith("complete_now"), by["f-full"]["verdict"]
+    order = [r["what"] for r in rows if r["kind"] == "request"]   # the deciding reads of every folder come before the longer delta reads
+    assert order == ["folder", "childFolders"] * len(folders) + ["delta"] * len(folders), order
+    delta = by["f-plain"]["used"]["delta"]
+    assert (delta["finished"], delta["pages"], delta["entries"], delta["direct_children"], delta["known_children_missing"], delta["children_on_another_mailbox"]) == (
+        True, 2, 2, 1, 2, 1), delta
+    assert not any(leak in json.dumps(rows) for leak in ("Jane", "Budget", "MBX", "kid-", "twin")), rows
+    assert any("answers_another_id" in x for x in archive_probe.lines({"status": "ok", "summary": list(by.values())}))
+
+
+def check_archive_probe_reads_a_finished_run():
+    """An archive run in progress lists hundreds of folders as not complete: they are not gaps and would fill the cap."""
+    assert "s.status::text IN ('PARTIAL','COMPLETED')" in archive_probe.ITEMS_SQL and "f.state='unresolved'" in archive_probe.ITEMS_SQL
+
+
+def check_a_check_that_did_not_run_is_named():
+    import link_probe
+    for probe, flag in ((archive_probe, "--archive-probe"), (link_probe, "--link-probe")):
+        text = probe.lines({"status": "not_run", "why": "Read-only run (no Kubernetes context, active checks not possible)."})[0]
+        assert flag in text and "not_run" in text and "no Kubernetes context" in text
+
+
+def check_flags():
+    """Both opt-in checks run with --read-only when asked for by name, and nothing else does."""
+    import importlib.util
+    from types import SimpleNamespace
+    import link_probe
+    spec = importlib.util.spec_from_file_location("collector_main", os.path.join(os.path.dirname(os.path.abspath(__file__)), "__main__.py"))
+    main = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(main)
+    ran = []
+    keep = archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep
+    archive_probe.collect = lambda *a: ran.append("archive") or {"status": "ok", "requests_sent": 1}
+    link_probe.collect = lambda *a: ran.append("link") or {"status": "ok", "requests_sent": 1}
+    archive_probe.plan, link_probe.plan, main.time.sleep = (lambda *a: ("ok", [], 0, 0)), (lambda: ([], 0)), (lambda s: None)
+    def go(**flags):
+        ran.clear()
+        args = SimpleNamespace(**{"read_only": True, "no_stack_dump": False, "probe": True, "archive_probe": False, "link_probe": False, **flags})
+        data = {}
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            main.active(args, data, ["kubectl"], {}, [])
+        return list(ran), data["active_steps"], printed.getvalue()
+    try:
+        assert go()[0] == [] and go(archive_probe=True, link_probe=True)[0] == ["archive", "link"]
+        ran_, steps, printed = go(link_probe=True)
+        assert ran_ == ["link"] and "--link-probe" in printed and "Stack dump" not in printed and "NOT strictly read-only" not in steps["summary"], steps
+    finally:
+        archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep = keep
+
+
 CHECKS = (check_new_build, check_old_build, check_lookup_answers, check_same_file_counted_once, check_archive_record_wording,
-          check_detectors, check_lookup_on_old_builds, check_throttle_trace, check_teams_size_limit, check_archive_probe)
+          check_detectors, check_lookup_on_old_builds, check_throttle_trace, check_teams_size_limit, check_archive_probe,
+          check_container_classes, check_link_places, check_locked_sites, check_refused_by_user, check_group_posts, check_checklist, check_settle_follows_the_probe,
+          check_fixed_file_is_not_open, check_timeout_is_loud, check_statement_limit, check_link_probe, check_link_probe_stops,
+          check_archive_hypotheses, check_archive_probe_reads_a_finished_run, check_a_check_that_did_not_run_is_named, check_flags)
 if __name__ == "__main__":
     import traceback
     failed = 0

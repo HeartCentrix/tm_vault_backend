@@ -14,8 +14,9 @@ DEPLOYED_SCHEMA = False
 
 # One collector process, one psql client. Never retain a connection while pacing.
 CONNECTIONS = threading.Lock()
-DB_BUDGET = 210.0   # build 3: +60 s for the durable facts section (db_facts.json), read first
-MAX_WINDOW = 420.0
+LONG_READS = 300.0  # build 5: shared by the few facts queries that may run longer than 5 s (facts.collect)
+DB_BUDGET = 210.0 + LONG_READS   # build 3: +60 s for the durable facts section (db_facts.json), read first
+MAX_WINDOW = 420.0 + LONG_READS
 MIN_GAP = 0.15
 _used = 0.0
 _next = 0.0
@@ -56,6 +57,7 @@ def limits():
         "client_elapsed_s": round(_used, 3),
         "client_launches": _sessions,
         "statement_limit_ms": 5000,
+        "statement_limit_long_reads_ms": 60000,
         "lock_limit_ms": 100,
         "max_clients": 1,
         "retries": dict(_retries),
@@ -64,11 +66,11 @@ def limits():
     }
 
 
-def pg(sql, seconds, *, activity=False, retry_statement=False):
-    return attempt(sql, seconds, activity=activity, retry_statement=retry_statement)
+def pg(sql, seconds, *, activity=False, retry_statement=False, statement_s=5):
+    return attempt(sql, seconds, activity=activity, retry_statement=retry_statement, statement_s=statement_s)
 
 
-def attempt(sql, seconds, *, activity, retry_statement):
+def attempt(sql, seconds, *, activity, retry_statement, statement_s=5):
     """Pace reads, release psql between attempts and never turn a failed check into an empty result."""
     global _used, _next, _stop, _sessions, _until, _resume, _busy_count, _recovered
     attempts = collections.Counter()
@@ -90,7 +92,7 @@ def attempt(sql, seconds, *, activity, retry_statement):
             wake = max(_next, 0 if activity else _resume)
             if wake <= now:
                 _sessions += 1
-                data, status = _pg(sql, min(8, seconds, left), activity)
+                data, status = _pg(sql, min(statement_s + 3, seconds, left), activity, statement_s)
                 end = time.monotonic()
                 _used += end - now
                 _next = end + MIN_GAP
@@ -131,7 +133,7 @@ def attempt(sql, seconds, *, activity, retry_statement):
         time.sleep(min(max(0, wake - time.monotonic()), max(0, _until - time.monotonic())))
 
 
-def _pg(sql, seconds, activity):
+def _pg(sql, seconds, activity, statement_s=5):
     # Inject controls in the existing read-only transaction, before the first data query.
     first, rest = sql.split("READ ONLY;\n", 1)
     if first not in ("BEGIN ", "BEGIN ISOLATION LEVEL REPEATABLE READ ") or not rest.endswith(
@@ -156,7 +158,7 @@ def _pg(sql, seconds, activity):
         raise ValueError("parallel query not disabled")
     check = PRESSURE.replace(r"\elif :busy", r"\elif false") if activity else PRESSURE
     body = check + body + "\\endif\n"
-    sql = first + "READ ONLY;\n" + LIMITS + settings + body + "ROLLBACK;\n"
+    sql = first + "READ ONLY;\n" + LIMITS.replace("least(5000,", "least(%d," % (statement_s * 1000)) + settings + body + "ROLLBACK;\n"
     if "/* report anchor */" in sql:
         sql = sql.replace("READ ONLY;", "READ ONLY;\nSET LOCAL enable_seqscan=off;")
     if DEPLOYED_SCHEMA:

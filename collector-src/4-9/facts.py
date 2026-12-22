@@ -7,6 +7,8 @@ lines), so every open chat/archive question is answered from what the backend ke
   D  feed reliability: changes the per-chat check found that the delta feed did not report
   E  archive gap folders per run and across runs; ANALYZE / classify timings
   G  sizing: chats per user, shared-chat overlap, messages, per-type durations, new items per cycle
+  H  group threads, posts and post attachments stored per run, and the storage backend in use
+  checklist  per user: what still keeps chats PARTIAL in the newest finished run, and how it ends (START-HERE)
 
 Works on backend 731bba0e (fields it does not keep are reported as "not_recorded_by_this_build") and on the
 diagnostics build (fix/tm-diagnostics), which keeps chat_turns, capture_error_groups, attachment_shapes,
@@ -17,8 +19,11 @@ text, file or folder names, URLs, user names, tokens. Chats appear as chat-<12 h
 import json
 import re
 import statistics
+import time
 from collections import Counter, defaultdict
+from urllib.parse import unquote
 
+import db_read
 import incident
 import review
 
@@ -27,6 +32,7 @@ LINK = re.compile(r"([a-z0-9.-]{0,253}|other)\|(share-link|personal|sites|teams|
                   r"(<100|100-249|250-399|400\+)\|([a-z0-9]{0,8})")
 FLAGS = {"h": "not_http", "q": "has_query", "f": "has_fragment", "p": "has_percent_encoding", "b": "broken_percent_encoding",
          "d": "double_encoded", "s": "has_space_or_control_char", "n": "has_non_ascii", "x": "has_special_chars"}
+PROBE = []   # failing links with their address, for link_probe only: never part of any output
 HASH16 = re.compile(r"[0-9a-f]{16}")
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:[+-]\d\d:\d\d|Z)?")
 
@@ -80,6 +86,43 @@ def link(value):
             "path_depth": int(m[3]), "url_length": m[5], "file_ext": m[6] or None, **{name: letter in m[4] for letter, name in FLAGS.items()}}
 
 
+DEFAULT_LIBRARY = ("shared documents", "documents")
+
+
+def place(url):
+    """Which container a link points into, as a fixed class (never a name), its last part, and anonymous keys of the site
+    and of a library that is not a default one. ``site_path`` stays in memory (link_probe asks Graph for it)."""
+    out = {"container": "no_link" if not url else "not_http", "leaf": None, "library": None, "site": None, "site_kind": None, "site_path": None}
+    m = re.match(r"\s*https?://([^/?#]+)([^?#]*)", url or "", re.I)
+    if not m:
+        return out
+    host, raw = m[1].lower(), [p for p in m[2].split("/") if p]
+    if ".sharepoint" not in host:
+        return dict(out, container="not_sharepoint")
+    sharing = len(raw) > 1 and re.fullmatch(r":[a-z]:", raw[0], re.I)
+    if sharing and raw[1].lower() == "r":
+        raw, sharing = raw[2:], None
+    if sharing:
+        area = {"s": "sites", "p": "personal", "t": "teams"}.get(raw[1].lower())
+        site = [area, raw[2]] if area and len(raw) > 2 else raw[2:4] if raw[1].lower() == "g" else []
+    else:
+        site = raw[:2] if raw and raw[0].lower() in ("sites", "teams", "personal", "contentstorage") else []
+    rest = [] if sharing else [unquote(p).lower() for p in raw[len(site):]]
+    ext = re.search(r"\.([a-z0-9]{1,8})$", rest[-1]) if rest else None
+    out["leaf"] = ext[1] if ext else "none"
+    area = site[0].lower() if site else None
+    if len(site) == 2 or not site:
+        out["site_path"] = "/" + "/".join(site)
+        out["site"] = "site-" + review.anon(host + unquote(out["site_path"]).lower())[2:]
+        out["site_kind"] = "personal OneDrive" if area == "personal" else "Loop or embedded container" if area == "contentstorage" else "site"
+    out["container"] = ("sharing_link" if sharing else "_layouts" if "_layouts" in rest else "contentstorage" if area == "contentstorage" else
+                        ("site_root" if site else "tenant_root") if not rest else "default_library" if rest[0] in DEFAULT_LIBRARY else
+                        "SitePages" if "sitepages" in rest else "Lists" if "lists" in rest else "other_library")
+    if out["container"] == "other_library":
+        out["library"] = "lib-" + review.anon(out["site"] + "/" + rest[0])[2:10]
+    return out
+
+
 def rid(value):
     return incident.request_id(value, incident.MASK) if isinstance(value, str) else None
 
@@ -123,7 +166,8 @@ SNAPSHOTS = """SELECT n.pilot,n.kind,n.id::text AS sid,s.status::text AS status,
 # the lookup has no status_code: its answer is lookup_status at lookup_stage. Local rejections, which Microsoft never
 # answered, are grouped by class (their ids rotate on every read).
 FAILURES = """, att AS MATERIALIZED (SELECT n.pilot,n.id AS sid,a.chat_id,a.created_at,a.evidence_history FROM snaps n
-    JOIN chat_capture_attempts a ON a.snapshot_id=n.id WHERE NOT a.reused_inventory LIMIT 40001),
+    JOIN chat_capture_attempts a ON a.snapshot_id=n.id WHERE NOT a.reused_inventory
+      AND a.evidence_history::text LIKE '%"capture_errors"%' LIMIT 40001),
   e AS (SELECT t.pilot,t.sid,t.chat_id,t.created_at,x.obj,
       coalesce(x.obj->>'status_code',x.obj->>'lookup_status',x.obj->>'lookup_stage') IS NOT NULL AS answered FROM att t
     CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(t.evidence_history)='array' THEN t.evidence_history ELSE '[]'::json END) h(obj)
@@ -143,7 +187,7 @@ FAILURES = """, att AS MATERIALIZED (SELECT n.pilot,n.id AS sid,a.chat_id,a.crea
 # Diagnostics backend only: every failure grouped per attempt (also those beyond the 50 kept rows) and the attachment
 # classes (contentType|url|content|outcome|host|shape|depth|flags|length|ext; chats only for settled links with a #).
 SHAPES = """, att AS MATERIALIZED (SELECT n.pilot,a.chat_id,a.evidence_history FROM snaps n JOIN chat_capture_attempts a ON a.snapshot_id=n.id
-    WHERE NOT a.reused_inventory LIMIT 40001),
+    WHERE NOT a.reused_inventory AND a.evidence_history::text ~ '"(attachment_shapes|capture_error_groups)"' LIMIT 40001),
   h AS (SELECT t.pilot,t.chat_id,x.obj FROM att t CROSS JOIN LATERAL json_array_elements(
     CASE WHEN json_typeof(t.evidence_history)='array' THEN t.evidence_history ELSE '[]'::json END) x(obj))
   SELECT 'shape' AS kind,h.pilot,h.obj->'capture_errors' IS NOT NULL AS failing_chat,s.key AS key,sum((s.value::text)::bigint) AS n,
@@ -156,14 +200,15 @@ SHAPES = """, att AS MATERIALIZED (SELECT n.pilot,a.chat_id,a.evidence_history F
   FROM h WHERE h.obj->'capture_error_groups' IS NOT NULL GROUP BY h.pilot LIMIT 3001"""
 
 # Old builds: the reference links stored in the window's message versions of the chats with a failing attachment
-# (riley SQL of 2026-12-22, bounded to 50 chats and to versions stored in the window). Shape only, never the link.
+# (riley SQL of 2026-12-22, bounded to 50 chats; to versions stored in the window when the whole history takes too long).
+# Shape only: the address is classified in memory (place) and never written.
 VERSION_LINKS = """WITH c(tenant_id,chat_id) AS (VALUES {chats}),
   v AS (SELECT DISTINCT ON (v.chat_id,v.graph_id,x.value->>'id') v.chat_id,x.value AS a FROM c
     JOIN chat_item_versions v ON v.tenant_id=c.tenant_id AND v.chat_id=c.chat_id
     CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(v.payload->'attachments')='array' THEN v.payload->'attachments' ELSE '[]'::json END) x
-    WHERE v.item_type NOT IN ('CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT') AND v.created_at>={since}
+    WHERE v.item_type NOT IN ('CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT') {window}
     ORDER BY v.chat_id,v.graph_id,x.value->>'id',v.created_at DESC)
-  SELECT v.chat_id,v.a->>'id' AS att,left(v.a->>'contentType',100) AS content_type,(v.a->>'contentUrl') IS NOT NULL AS has_url,
+  SELECT v.chat_id,u,v.a->>'id' AS att,left(v.a->>'contentType',100) AS content_type,(v.a->>'contentUrl') IS NOT NULL AS has_url,
     (v.a->>'content') IS NOT NULL AS has_content,
     lower(substring(u from '^https?://([^/?#]+)')) AS host,
     CASE WHEN u IS NULL THEN NULL WHEN u ~* '^https?://[^/]+/:[a-z]:/' THEN 'share-link' WHEN u ~* '^https?://[^/]+/personal/' THEN 'personal'
@@ -178,8 +223,34 @@ VERSION_LINKS = """WITH c(tenant_id,chat_id) AS (VALUES {chats}),
       ELSE '400+' END AS url_length,lower(substring(v.a->>'name' from '\\.([A-Za-z0-9]{{1,8}})$')) AS file_ext
   FROM v CROSS JOIN LATERAL (SELECT v.a->>'contentUrl' AS u) q LIMIT 5001"""
 
+# The link of every failing attachment, from the newest stored version of its message (index lookup per message).
+FAILED_LINKS = """WITH f(chat_id,msg,att) AS (VALUES {rows})
+  SELECT f.chat_id,f.msg,f.att,q.a->>'contentUrl' AS u,lower(substring(q.a->>'name' from '\\.([A-Za-z0-9]{{1,8}})$')) AS name_ext
+  FROM f CROSS JOIN LATERAL (SELECT x.value AS a FROM chat_item_versions v
+    CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(v.payload->'attachments')='array' THEN v.payload->'attachments' ELSE '[]'::json END) x
+    WHERE v.tenant_id='{tenant}'::uuid AND v.chat_id=f.chat_id AND md5(v.graph_id)=md5(f.msg) AND v.graph_id=f.msg
+      AND v.item_type NOT IN ('CHAT_ATTACHMENT','CHAT_HOSTED_CONTENT') AND x.value->>'id'=f.att ORDER BY v.created_at DESC LIMIT 1) q LIMIT 1001"""
+
+# Each group's largest run (the one that stored its threads) and the window's newest runs.
+GROUPS = """WITH g AS (SELECT r.id FROM resources r WHERE r.tenant_id='{tenant}'::uuid AND r.type::text='M365_GROUP'),
+  big AS (SELECT DISTINCT ON (s.resource_id) s.id FROM g JOIN snapshots s ON s.resource_id=g.id
+    WHERE s.status::text IN ('COMPLETED','PARTIAL') ORDER BY s.resource_id,s.item_count DESC NULLS LAST),
+  recent AS (SELECT s.id FROM g JOIN snapshots s ON s.resource_id=g.id WHERE s.started_at>={since} ORDER BY s.started_at DESC LIMIT {n}),
+  pick AS MATERIALIZED (SELECT id FROM recent UNION (SELECT id FROM big LIMIT {n}))
+  SELECT s.resource_id::text AS grp,s.id::text AS sid,s.status::text AS status,s.type::text AS run_type,s.started_at,
+    coalesce(s.extra_data->>'failure_reason',s.extra_data->>'degraded_reason') AS reason,i.threads,i.posts,i.attachments
+  FROM pick p JOIN snapshots s ON s.id=p.id CROSS JOIN LATERAL (
+    SELECT count(*) FILTER(WHERE x.item_type='GROUP_MAILBOX_THREAD') AS threads,count(*) FILTER(WHERE x.item_type='GROUP_MAILBOX_POST') AS posts,
+      count(*) FILTER(WHERE x.item_type='GROUP_MAILBOX_ATTACHMENT') AS attachments FROM snapshot_items x
+    WHERE x.snapshot_id=s.id AND x.item_type IN ('GROUP_MAILBOX_THREAD','GROUP_MAILBOX_POST','GROUP_MAILBOX_ATTACHMENT')) i
+  ORDER BY s.started_at DESC LIMIT 601"""
+
+STORAGE = """SELECT b.kind,b.name,b.is_enabled AS enabled,b.id=(SELECT c.active_backend_id FROM system_config c ORDER BY c.id LIMIT 1) AS active
+  FROM storage_backends b ORDER BY 4 DESC NULLS LAST,1,2 LIMIT 20"""
+
 REFUSED = """, att AS MATERIALIZED (SELECT n.pilot,n.id AS sid,n.tenant_id,a.chat_id,a.created_at,a.evidence_history FROM snaps n
-    JOIN chat_capture_attempts a ON a.snapshot_id=n.id WHERE NOT a.reused_inventory LIMIT 40001),
+    JOIN chat_capture_attempts a ON a.snapshot_id=n.id WHERE NOT a.reused_inventory
+      AND a.evidence_history::text LIKE '%"capture_errors"%' LIMIT 40001),
   e AS (SELECT t.*,x.obj FROM att t
     CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(t.evidence_history)='array' THEN t.evidence_history ELSE '[]'::json END) h(obj)
     CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(h.obj->'capture_errors')='array' THEN h.obj->'capture_errors' ELSE '[]'::json END) x(obj)
@@ -228,14 +299,27 @@ def collect(since, mapping, tenant):
     if not mapping or not tenant:
         return {"status": "no_pilot_anchor"}
     out = {"status": "ok", "queries": {}}
+    left = [db_read.LONG_READS]
 
-    def run(name, sql, seconds=12, per_user=None):
-        r = review.q(sql, seconds)
+    def ask(sql, seconds, heavy):
+        """5 s for a light query. A heavy one gets up to 60 s, all of them together LONG_READS (read only, 100 ms locks)."""
+        limit = int(min(60, left[0])) if heavy and left[0] >= 10 else 5
+        began = time.monotonic()
+        r = review.q(sql, seconds, limit)
+        left[0] -= time.monotonic() - began if heavy else 0
+        return r
+
+    def run(name, sql, seconds=12, per_user=None, heavy=False, smaller=None):
+        r = ask(sql, seconds, heavy or per_user)
+        if r["status"] in ("statement_timeout", "client_timeout") and smaller:
+            r = ask(smaller, seconds, True)
+            if r["status"] == "ok":
+                r["status"] = "ok_smaller_window"
         if r["status"] in ("statement_timeout", "client_timeout") and per_user and len(mapping) > 1:
-            # Too much for one 5 s statement: one user at a time.
+            # Too much for one statement: one user at a time.
             rows, states = [], []
             for pilot in sorted(mapping):
-                part = review.q(per_user({pilot: mapping[pilot]}), seconds)
+                part = ask(per_user({pilot: mapping[pilot]}), seconds, True)
                 states.append(part["status"])
                 rows += part["rows"]
             r = {"status": "ok_per_user" if all(x == "ok" for x in states) else "partial_per_user:" + ",".join(states),
@@ -249,21 +333,29 @@ def collect(since, mapping, tenant):
     both = scope(mapping, tenant, since, ("USER_CHATS", "USER_ARCHIVE"))
     snaps = run("snapshots", both + SNAPSHOTS, 15)
     failures = run("attachment_failures", chat_scope + FAILURES, 15, chats_of(FAILURES))
+    versions = links = None
+    text = lambda v: "'" + str(v).replace("'", "''") + "'"
+    failing = [r for r in failures or [] if r.get("phase") == "CHAT_ATTACHMENT" and answered(r) and r.get("msg") and r.get("att")
+               and ";" not in r["chat_id"] + r["msg"] + r["att"]]
+    if failing:
+        # No build keeps the container a link points into: read it from the stored message.
+        rows = sorted({(r["chat_id"], r["msg"], r["att"]) for r in failing})[:1000]
+        links = run("failed_links", FAILED_LINKS.format(tenant=tenant, rows=",".join("(%s)" % ",".join(map(text, r)) for r in rows)), 15, heavy=True)
+        values = ",".join("('%s'::uuid,%s)" % (tenant, text(c)) for c in sorted({r["chat_id"] for r in failing})[:50])
+        versions = run("version_links", VERSION_LINKS.format(chats=values, window=""), 15, heavy=True,
+                       smaller=VERSION_LINKS.format(chats=values, window="AND v.created_at>=" + review.lit(since)))
     shapes = run("attachment_shapes", chat_scope + SHAPES, 15, chats_of(SHAPES))
     refused = run("refused_chats", chat_scope + REFUSED, 15, chats_of(REFUSED))
     folders = run("archive_folder_rows", scope(mapping, tenant, since, ("USER_ARCHIVE",)) + ARCHIVE_ROWS, 15)
     sizing = run("sizing", chat_scope + SIZING, 12)
     tenant_rows = run("tenant_resources", TENANT.format(tenant=tenant), 8)
-    versions = None
-    failing_chats = sorted({r["chat_id"] for r in failures or [] if r.get("phase") == "CHAT_ATTACHMENT" and answered(r)})[:50]
-    if failing_chats and not any(r.get("link") for r in failures or []):
-        # 731bba0e kept no link class with the failure: read the links stored in the window instead.
-        values = ",".join("('%s'::uuid,'%s')" % (tenant, c.replace("'", "''")) for c in failing_chats)
-        versions = run("version_links", VERSION_LINKS.format(chats=values, since=review.lit(since)), 15)
-    return analyse(snaps, failures, shapes, refused, folders, sizing, tenant_rows, versions, out)
+    groups = run("group_posts", GROUPS.format(tenant=tenant, since=review.lit(since), n=150), 15, heavy=True,
+                 smaller=GROUPS.format(tenant=tenant, since=review.lit(since), n=15))
+    storage = run("storage_backends", STORAGE, 8)
+    return analyse(snaps, failures, shapes, refused, folders, sizing, tenant_rows, versions, out, links=links, groups=groups, storage=storage)
 
 
-def analyse(snaps, failures, shapes, refused, folders, sizing, tenant_rows, versions, out):
+def analyse(snaps, failures, shapes, refused, folders, sizing, tenant_rows, versions, out, *, links=None, groups=None, storage=None):
     by_sid = {}
     for row in snaps or []:
         row["snapshot"] = review.anon(row.pop("sid"))
@@ -273,14 +365,74 @@ def analyse(snaps, failures, shapes, refused, folders, sizing, tenant_rows, vers
                     "failure_link_class": any(r.get("link") for r in failures or []) or any(r.get("turns") for r in snaps or []),
                     "archive_folder_diagnostics": archive_record(snaps or []),
                     "archive_sql": any(r.get("archive_sql") for r in snaps or [])}
-    out["A_attachment_failures"] = attachments(failures, shapes, versions, out["build"],
-                                               still_incomplete([r for r in snaps or [] if r["kind"] == "USER_CHATS"]))
+    chat_snaps = [r for r in snaps or [] if r["kind"] == "USER_CHATS"]
+    places = {(x["chat_id"], x["msg"], x["att"]): {**place(x.get("u")), "name_has_extension": bool(x.get("name_ext"))} for x in links or []}
+    urls = {(x["chat_id"], x["msg"], x["att"]): x["u"] for x in links or [] if x.get("u")}
+    PROBE[:] = [{"attachment": attachment_key(r), "status": num(r["status"] if r.get("status") is not None else r.get("lookup_status")),
+                 "url": urls[key], "container": places[key]["container"], "site_path": places[key]["site_path"]}
+                for r in failures or [] if (key := (r["chat_id"], r.get("msg"), r.get("att"))) in urls and answered(r) and not r.get("settled_as")]
+    out["A_attachment_failures"] = attachments(failures, shapes, versions, out["build"], still_incomplete(chat_snaps), places)
+    out["open_chats"] = open_chats(chat_snaps, failures, places)
     out["C_chat_cycles"], feed = cycles([r for r in snaps or [] if r["kind"] == "USER_CHATS"])
-    out["B_refused_chats"] = refused_chats(refused, [r for r in snaps or [] if r["kind"] == "USER_CHATS"])
+    out["B_refused_chats"] = refused_chats(refused, chat_snaps)
     out["D_feed"] = feed
     out["E_archive"] = archive([r for r in snaps or [] if r["kind"] == "USER_ARCHIVE"], folders)
     out["G_sizing"] = sizing_facts(snaps, sizing, tenant_rows)
+    out["H_group_posts"] = group_posts(groups, storage)
     return out
+
+
+def attachment_key(r):
+    return review.anon(str(r.get("msg")) + "|" + str(r.get("att")))
+
+
+def newest_finished(chat_snaps):
+    out = {}
+    for r in sorted(chat_snaps, key=lambda r: str(r.get("created_at"))):
+        if r.get("status") in ("COMPLETED", "PARTIAL"):
+            out[r["pilot"]] = r
+    return out
+
+
+def open_chats(chat_snaps, failures, places):
+    """Per user, the chats that keep the newest finished run PARTIAL, each with the errors its newest attempt saved."""
+    newest = {}
+    for r in failures or []:
+        newest[r["chat_id"]] = max(newest.get(r["chat_id"], ""), str(r.get("last_seen")))
+    causes_of = defaultdict(list)
+    for r in failures or []:
+        if str(r.get("last_seen")) == newest[r["chat_id"]] and not r.get("settled_as"):
+            at = places.get((r["chat_id"], r.get("msg"), r.get("att"))) or {}
+            causes_of[r["chat_id"]].append({
+                "attachment": attachment_key(r) if r.get("att") else None, "phase": label(r.get("phase")),
+                "status": num(r["status"] if r.get("status") is not None else r.get("lookup_status")), "code": label(r.get("code")),
+                "inner_code": label(r.get("inner_code")), "lookup_stage": label(r.get("lookup_stage")), "error_type": label(r.get("error_type")),
+                "rule": label(r.get("rule")), "container": at.get("container"), "leaf": at.get("leaf")})
+    out = {}
+    for user, r in newest_finished(chat_snaps).items():
+        listed = (r.get("chat_scope") or {}).get("incomplete")
+        out[user] = {"snapshot": r["snapshot"], "status": r["status"], "started": r.get("started_at"),
+                     "chats": NOT_RECORDED if listed is None and r["status"] == "PARTIAL" else
+                     {chat(x["chat_id"]): {"reason": review.reason_class(x.get("reason")), "causes": causes_of.get(x["chat_id"], [])}
+                      for x in listed or [] if isinstance(x, dict) and x.get("chat_id")}}
+    return out
+
+
+def group_posts(groups, storage):
+    """Whether group posts are stored at all: a run with threads and no post is the known storage fault, not an empty group."""
+    backends = "query_failed" if storage is None else [{"kind": label(b.get("kind")), "active": b.get("active"),
+                                                        "name": b["name"] if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", b.get("name") or "") else "other",
+                                                        "enabled": b.get("enabled")} for b in storage]
+    if groups is None:
+        return {"status": "query_failed", "storage_backends": backends}
+    runs = [{"group": review.anon(g["grp"]), "snapshot": review.anon(g["sid"]), "status": label(g.get("status")), "run_type": label(g.get("run_type")),
+             "started": g.get("started_at"), "reason": review.reason_class(g.get("reason")),
+             **{k: g.get(k) or 0 for k in ("threads", "posts", "attachments")}} for g in groups]
+    return {"status": "ok", "storage_backends": backends, "runs": runs[:300], "row_limit_reached": len(runs) > 600,
+            "totals": {"runs": len(runs), "groups": len({r["group"] for r in runs}), "runs_with_threads": sum(r["threads"] > 0 for r in runs),
+                       "runs_with_threads_without_posts": sum(r["threads"] > 0 and not r["posts"] for r in runs),
+                       **{k: sum(r[k] for r in runs) for k in ("threads", "posts", "attachments")}},
+            "note": "the window's newest runs plus each group's largest run; a post counts once per run that stored it"}
 
 
 def archive_record(snaps):
@@ -326,17 +478,49 @@ def link_class(value):
     return "%s %s fragment=%s" % (value["path_shape"], value["host_class"], "yes" if value["has_fragment"] else "no")
 
 
+def link_places(rows, versions, failed_ids):
+    """Failing links and the working links of the same chats, by container x last part x answer."""
+    groups = defaultdict(lambda: (set(), set()))
+    for x in rows:
+        if x["container"]:
+            key = ("failed" if not is_settled(x) else "settled", x["container"], x["library"], x["leaf"], x["name_has_extension"], x["status"], x["code"], x["inner_code"])
+            groups[key][0].add((x["chat"], x["attachment"]))
+            groups[key][1].add(x["chat"])
+    for v in versions or []:
+        if v.get("content_type") == "reference" and v.get("u") and (v["chat_id"], v.get("att")) not in failed_ids:
+            at = place(v["u"])
+            key = ("worked", at["container"], None, at["leaf"], bool(v.get("file_ext")), None, None, None)
+            groups[key][0].add((v["chat_id"], v.get("att")))
+            groups[key][1].add(v["chat_id"])
+    names = ("outcome", "container", "library", "leaf", "name_has_extension", "status", "code", "inner_code")
+    return sorted(({**dict(zip(names, key)), "leaf": label(key[3]), "files": len(files), "chats": len(chats)} for key, (files, chats) in groups.items()),
+                  key=lambda r: (r["outcome"], -r["files"]))[:300]
+
+
+def locked_sites(rows):
+    """Files answered 423, by the OneDrive or site that holds them: a few locked OneDrives explain many files."""
+    sites = defaultdict(list)
+    for x in rows:
+        if x["status"] == 423:
+            sites[x["site"] or "unknown"].append(x)
+    by_site = [{"site": key, "kind": items[0]["site_kind"], "files": len({(x["chat"], x["attachment"]) for x in items}), "chats": len({x["chat"] for x in items}),
+                "users": sorted({u for x in items for u in x["users"]}), "codes": sorted({"%s/%s" % (x["code"], x["inner_code"]) for x in items}),
+                "settled": all(is_settled(x) and x["settled"] != NOT_RECORDED for x in items),
+                "first_seen": min(str(x["first_seen"]) for x in items), "last_seen": max(str(x["last_seen"]) for x in items)} for key, items in sites.items()]
+    return {"files": sum(s["files"] for s in by_site), "sites": len(by_site), "by_site": sorted(by_site, key=lambda s: -s["files"])[:100]}
+
+
 def causes(rows, still):
     """One entry per lookup stage x Microsoft answer x link class, and whom it keeps PARTIAL in the newest finished run."""
     groups = defaultdict(list)
     for x in rows:
-        groups[(x["lookup_stage"], x["status"], x["code"], x["inner_code"], link_class(x["link"]), x["settled"], side(x))].append(x)
+        groups[(x["lookup_stage"], x["status"], x["code"], x["inner_code"], link_class(x["link"]), x["container"], x["settled"], side(x))].append(x)
     out = []
-    for (stage, status, code, inner, cls, settled, who), items in groups.items():
+    for (stage, status, code, inner, cls, container, settled, who), items in groups.items():
         members = {(u, x["chat"]) for x in items for u in x["users"]}
         users = sorted({u for u, _ in members})
         now = {(u, c) for u, c in members if c in (still.get(u) or ())} if not is_settled(items[0]) else set()
-        out.append({"lookup_stage": stage, "status": status, "code": code, "inner_code": inner, "link_class": cls,
+        out.append({"lookup_stage": stage, "status": status, "code": code, "inner_code": inner, "link_class": cls, "container": container,
                     "settled": settled, "side": who, "files": len({(x["chat"], x["attachment"]) for x in items}),
                     "chats": len({x["chat"] for x in items}), "chat_keys": sorted({x["chat"] for x in items})[:50], "users": users,
                     "max_cycles": max(x["cycles"] for x in items), "last_seen": max(str(x["last_seen"]) for x in items),
@@ -372,7 +556,7 @@ def raw_hash(shapes, build):
     return {"reads": reads, "chats": len(chats), "chat_keys": sorted(chats)[:50], "users": sorted(users)}
 
 
-def attachments(failures, shapes, versions, build, still):
+def attachments(failures, shapes, versions, build, still, places=None):
     if failures is None:
         return {"status": "query_failed"}
     rows, rejected = [], Counter()
@@ -386,7 +570,9 @@ def attachments(failures, shapes, versions, build, still):
             continue
         # A window can span an upgrade: rows of the older build carry no class even when newer rows do.
         classed = build["failure_link_class"] and bool(r.get("content_type") or r.get("link"))
-        rows.append({"chat": chat(r["chat_id"]), "attachment": review.anon(str(r.get("msg")) + "|" + str(r.get("att"))),
+        at = (places or {}).get((r["chat_id"], r.get("msg"), r.get("att"))) or {}
+        rows.append({"chat": chat(r["chat_id"]), "attachment": attachment_key(r),
+                     **{k: at.get(k) for k in ("container", "library", "leaf", "site", "site_kind", "name_has_extension")},
                      "status": num(r.get("lookup_status") if r.get("status") is None else r["status"]),
                      "answered_by": "lookup" if r.get("status") is None else "file", "lookup_stage": label(r.get("lookup_stage")),
                      "code": label(r.get("code")), "inner_code": label(r.get("inner_code")),
@@ -407,6 +593,7 @@ def attachments(failures, shapes, versions, build, still):
                                         " settled" if is_settled(x) else "")].add((x["chat"], x["attachment"]))
     result = {"distinct_failing_attachments": len({(x["chat"], x["attachment"]) for x in rows}),
         "by_status_code": dict(Counter({k: len(v) for k, v in by_answer.items()}).most_common()),
+        "link_places": link_places(rows, versions, failed_ids), "locked_sites": locked_sites(rows),
         "causes": causes(rows, still), "by_user": {u: {k: len(v) for k, v in d.items()} for u, d in by_user.items()},
         "certificate_lookup_not_performed": certificate_lookup(failures, rows), "raw_hash_recorded_missing": raw_hash(shapes, build),
         "row_limit_reached": len(failures) > 3000, "attachments": rows[:500],
@@ -438,8 +625,8 @@ def attachments(failures, shapes, versions, build, still):
                 "host": v.get("host") if incident.INCLUDE_HOSTS else review.host_family(v.get("host")),
                 **{k: v.get(k) for k in ("path_shape", "path_depth", "url_length", "file_ext", *FLAGS.values())}}}
             for v in versions[:2000]]
-        result["control_group_source"] = ("message versions stored in the window of up to 50 chats with a failing attachment "
-                                          "(731bba0e keeps no attachment classes; older messages are not re-stored)")
+        result["control_group_source"] = ("stored message versions of up to 50 chats with a failing attachment (this build keeps no "
+                                          "attachment classes)")
     else:
         result["attachment_classes"] = NOT_RECORDED
     return result
@@ -567,7 +754,18 @@ def refused_chats(refused, chat_snaps):
                      "last_seen": x.get("last_seen"), "request_ids": [y for y in (rid(v) for v in x.get("request_ids") or []) if y],
                      "last_successful_direct_read": x.get("last_direct_read"),
                      "export_rows_last_turn": info.get("export_rows", NOT_RECORDED)})
-    return {"chats": rows[:1000], "distinct": len(rows),
+    by_user = {}
+    for user, r in newest_finished(chat_snaps).items():
+        mine, sc = [x for x in rows if user in x["users_tried"]], r.get("chat_scope") or {}
+        asked = Counter()
+        for x in mine:
+            asked[x["chat"]] += num(x["cycles"]) or 0
+        by_user[user] = {"refused_chats": len(asked), "backups_that_asked_each_chat": {"min": min(asked.values(), default=0), "max": max(asked.values(), default=0)},
+                         "answers": dict(Counter("%s %s/%s" % (x["status"], x["code"], x["inner_code"]) for x in mine).most_common()),
+                         "newest_run_read_through_teams_export": len(sc.get("export_fallback") or []),
+                         "newest_run_teams_export_empty": len({*(sc.get("export_empty") or []), *(
+                             x.get("chat_id") for x in sc.get("inaccessible") or [] if isinstance(x, dict))})}
+    return {"chats": rows[:1000], "distinct": len(rows), "by_user": by_user,
             "by_answer": dict(Counter("%s %s/%s %s" % (r["status"], r["code"], r["inner_code"], r["hosted"]) for r in rows).most_common()),
             "by_chat_type": dict(Counter(r["chat_type"] for r in rows).most_common()), "export_sweeps": sweeps[:500]}
 
@@ -647,6 +845,121 @@ def sizing_facts(snaps, sizing, tenant_rows):
 
 # --------------------------------------------------------------------------- START-HERE
 
+NEXT = "expected to settle with the next build"
+ADMIN = "chat expected to settle with the next build, the file itself needs an administrator"
+UNKNOWN = "unknown"
+PAGES = {"SitePages": "page", "Lists": "list", "site_root": "site", "tenant_root": "site"}
+PROVEN = {"sharepoint_page": "page", "sharepoint_list": "list", "sharepoint_site": "site"}
+
+
+def settle(cause, proof):
+    """(what keeps the chat open, how it ends). ``proof`` is what Microsoft answered to link_probe for this file, or None.
+    A page link counts as settled by its address alone only while nobody asked: the next build needs the same proof."""
+    status, container = cause["status"], cause["container"]
+    if proof == "resolves_now":
+        return "file answers now, was %s %s" % (status, cause["code"]), NEXT
+    if proof in PROVEN:
+        return "link to a SharePoint %s, not a file (%s), proven by Microsoft's answer" % (PROVEN[proof], status), NEXT
+    if status == 400 and container in PAGES and proof in (None, "no_answer"):
+        return "link to a SharePoint %s, not a file (400), by its address" % PAGES[container], NEXT
+    known = proof if proof and proof != "no_answer" else ""
+    if status == 423 and not known.startswith("file_locked"):
+        return "file in a locked OneDrive or site (423)%s%s" % (", " + known if known else "", ": settles after 48 hours of the same answer"
+                                                                if known in ("onedrive_locked/owner_active", "site_locked") else ""), ADMIN
+    if status == 403 and container == "contentstorage" and known in ("", "loop_component"):
+        return "Loop component in a container Microsoft does not open to the backup app (403)", ADMIN
+    if cause["lookup_stage"] == "sharing_certificate":
+        return "file lookup not finished: certificate app not used (lookup_stage sharing_certificate)", NEXT
+    if cause["rule"] == "missing_url":
+        return "card without a link", NEXT
+    return "%s %s %s/%s%s%s" % (cause["phase"], status or cause["error_type"], cause["code"], cause["inner_code"],
+                                " at " + cause["lookup_stage"] if cause["lookup_stage"] else "", (", link into " + container if container else "")
+                                + (", asked again: " + known if known else "")), UNKNOWN
+
+
+def checklist(f, probe):
+    """Per user: every reason that keeps chats PARTIAL in the newest finished run, with counts, and how each ends."""
+    proofs, users = (probe or {}).get("proofs") or {}, {}
+    for user, run in sorted((f.get("open_chats") or {}).items()):
+        if not isinstance(run["chats"], dict):
+            users[user] = {"open_chats": NOT_RECORDED, "status": run["status"], "started": run["started"], "left": []}
+            continue
+        groups, ends = defaultdict(lambda: (set(), set())), Counter()
+        for key, c in run["chats"].items():
+            found = [(settle(x, proofs.get(x["attachment"])), x["attachment"]) for x in c["causes"]] or [
+                (("no saved cause: %s" % c["reason"], UNKNOWN), None)]
+            for what, attachment in found:
+                groups[what][0].update({(key, attachment)} if attachment else ())
+                groups[what][1].add(key)
+            how = {what[1] for what, _ in found}
+            ends[UNKNOWN if UNKNOWN in how else ADMIN if ADMIN in how else NEXT] += 1
+        users[user] = {"open_chats": len(run["chats"]), "next_build": ends[NEXT], "needs_admin": ends[ADMIN], "unknown": ends[UNKNOWN],
+                       "status": run["status"], "started": run["started"], "left": sorted((
+                           {"what": what, "outcome": how, "files": len(files), "chats": len(chats)} for (what, how), (files, chats) in groups.items()),
+                           key=lambda r: (r["outcome"], -r["chats"], r["what"]))}
+    return {"users": users}
+
+
+def checklist_lines(sheet):
+    out = ["What still keeps chats PARTIAL (each user's newest finished run; a chat with several reasons counts under each)"]
+    for user, u in sheet["users"].items():
+        if not u["open_chats"]:
+            out.append("User %s: nothing open (%s, started %s)" % (user, u["status"], str(u["started"])[:19]))
+            continue
+        if u["open_chats"] == NOT_RECORDED:
+            out.append("User %s: %s, list of open chats %s" % (user, u["status"], NOT_RECORDED))
+            continue
+        out.append("User %s: %d chats open (%s, started %s) = %d expected to settle with the next build + %d expected to settle, but a file in them "
+                   "needs an administrator + %d unknown" % (user, u["open_chats"], u["status"], str(u["started"])[:19], u["next_build"], u["needs_admin"], u["unknown"]))
+        out += ["  %d files in %d chats: %s -> %s" % (r["files"], r["chats"], r["what"], r["outcome"]) for r in u["left"][:12]]
+        if len(u["left"]) > 12:
+            out.append("  +%d more reasons in db_facts.json checklist" % (len(u["left"]) - 12))
+    return out if sheet["users"] else out + ["  no finished chat run of a pilot user in the window"]
+
+
+def alert_lines(f):
+    """First lines of the first page when a database read is missing: silence there would read as 'nothing found'."""
+    if not isinstance(f, dict) or f.get("status") != "ok":
+        failed = "all database facts (%s)" % (f or {}).get("status")
+    else:
+        failed = ", ".join("%s (%s)" % kv for kv in sorted(f.get("queries", {}).items()) if not kv[1].startswith("ok"))
+    return [] if not failed else [
+        "!!! INCOMPLETE: the database did not answer in time or at all for: " + failed,
+        "!!! Counts below that depend on it are missing, not zero. Please ask TM Vault support for the SQL file and send its output with this ZIP.", ""]
+
+
+def place_lines(att):
+    out, worked = [], Counter()
+    for r in att.get("link_places") or []:
+        if r["outcome"] == "worked":
+            worked[(r["container"], r["leaf"])] += r["files"]
+    failing = [r for r in att.get("link_places") or [] if r["outcome"] == "failed"]
+    if failing:
+        out.append("Where the failing links point (container / last part of the address; last number: links of the same kind that worked in these chats)")
+    for r in failing[:15]:
+        out.append("  %s / %s: %s %s/%s, name %s extension: %d files in %d chats, worked: %d" % (
+            r["library"] and "%s %s" % (r["container"], r["library"]) or r["container"], r["leaf"], r["status"], r["code"], r["inner_code"],
+            "with" if r["name_has_extension"] else "without", r["files"], r["chats"], worked[(r["container"], r["leaf"])]))
+    locked = att.get("locked_sites") or {}
+    if locked.get("files"):
+        out.append("Locked (423): %d files in %d OneDrives or sites" % (locked["files"], locked["sites"]))
+        out += ["  %s %s: %d files in %d chats, first %s, last %s" % (s["site"], s["kind"] or "", s["files"], s["chats"], s["first_seen"], s["last_seen"])
+                for s in locked["by_site"][:10]]
+    return out
+
+
+def group_line(g):
+    backend = g.get("storage_backends")
+    storage = backend if isinstance(backend, str) else ",".join(str(b["kind"]) for b in backend or [] if b["active"]) or "unknown"
+    if g.get("status") != "ok":
+        return "Group posts: %s, storage=%s" % (g.get("status"), storage)
+    t = g["totals"]
+    return "Group posts: %d threads, %d posts, %d attachments in %d runs of %d groups, storage=%s%s" % (
+        t["threads"], t["posts"], t["attachments"], t["runs"], t["groups"], storage,
+        " -> NO POST STORED in %d of %d runs with threads" % (t["runs_with_threads_without_posts"], t["runs_with_threads"]) if t["runs_with_threads_without_posts"] else
+        "" if t["runs"] else " (no group backup run found)")
+
+
 def attachment_lines(att):
     """Why chat files stay unfinished, one line per cause, then the two known product limits."""
     if att.get("status"):
@@ -655,9 +968,9 @@ def attachment_lines(att):
         att["distinct_failing_attachments"], ", 3,000-row limit reached" if att["row_limit_reached"] else "")]
     for c in att["causes"][:15]:
         now = c["partial_now"]
-        out.append("  %s%s %s/%s, link %s: %d files in %d chats of %d users, up to %d backups; %s [%s]" % (
+        out.append("  %s%s %s/%s, link %s%s: %d files in %d chats of %d users, up to %d backups; %s [%s]" % (
             "stopped at %s, " % c["lookup_stage"] if c["lookup_stage"] else "", c["status"] or "no HTTP status", c["code"], c["inner_code"],
-            c["link_class"], c["files"], c["chats"], len(c["users"]), c["max_cycles"],
+            c["link_class"], " into " + c["container"] if c["container"] else "", c["files"], c["chats"], len(c["users"]), c["max_cycles"],
             "settled as " + c["settled"] if is_settled(c) else "PARTIAL now: " + (
                 "%d users / %d chats" % (len(now["users"]), now["chats"]) if isinstance(now, dict) else now), c["side"]))
     if len(att["causes"]) > 15:
@@ -679,7 +992,7 @@ def verdict_lines(f, pilot_runs):
     lines = ["Per-user verdict (database facts; db_facts.json has every field; covers every run in the window, logs not needed)",
              "  build records: " + ", ".join("%s=%s" % kv for kv in f["build"].items())]
     att = f.get("A_attachment_failures") or {}
-    lines += attachment_lines(att)
+    lines += attachment_lines(att) + place_lines(att) + [group_line(f.get("H_group_posts") or {})]
     by_user_att = defaultdict(Counter, {u: Counter(v) for u, v in (att.get("by_user") or {}).items()})
     ref = defaultdict(Counter)
     for c in (f.get("B_refused_chats") or {}).get("chats") or []:
@@ -725,6 +1038,11 @@ def verdict_lines(f, pilot_runs):
                 lines.append("           attachment %s: %d distinct" % (k, n))
             for k, n in ref[user].most_common(4):
                 lines.append("           refused chat %s: %d chats" % (k, n))
+            swept = ((f.get("B_refused_chats") or {}).get("by_user") or {}).get(user) or {}
+            if swept.get("refused_chats"):
+                lines.append("           refused chats: %d, each asked in %d to %d backups of the window; newest run, through the user's Teams export: "
+                             "%d returned messages, %d empty" % (swept["refused_chats"], *swept["backups_that_asked_each_chat"].values(),
+                                                                 swept["newest_run_read_through_teams_export"], swept["newest_run_teams_export_empty"]))
         runs = arch.get(user) or []
         if runs:
             status = Counter(r["status"] for r in runs)
