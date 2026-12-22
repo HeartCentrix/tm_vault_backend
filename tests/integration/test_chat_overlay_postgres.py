@@ -336,7 +336,7 @@ async def test_overlay_link_cost_independent_of_unchanged_chats(store):
             assert (await session.get(models.Snapshot, latest.snapshot_id)).overlay_base_id == base.snapshot_id
         assert await effective(store, latest.snapshot_id) == await expected_rows(store, latest.snapshot_id)
         assert [chat for chat, *_ in await own_rows(store, latest.snapshot_id)] == ["chat-x"]   # its edited message
-    assert reads[10] == reads[40], reads
+    assert reads[40] <= reads[10], reads   # the planner may check the removals first, and skip the own-row probe
 
 
 async def test_single_chat_link_and_copy_versions_read_only_that_chat(store):
