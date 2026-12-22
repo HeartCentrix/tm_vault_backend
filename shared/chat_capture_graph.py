@@ -133,6 +133,13 @@ class ChatContentLengthChanged(ChatGraphError):
     """The download's length is not the size Graph just reported: the file changed in between."""
 
 
+async def _count_response(response):
+    """Every Graph and file reply of a chat capture counts for its resource, whether our admission is on (it
+    counts too) or off (the raw client: chat_turns recorded 0 requests, dev tenant 2026-12-22)."""
+    if response.request.url.host != "login.microsoftonline.com":
+        resource_progress.counted(response)
+
+
 class _PinnedGraphClient(GraphClient):
     provider_chat_pacing = True
 
@@ -149,6 +156,7 @@ class _PinnedGraphClient(GraphClient):
                         # Above _DOWNLOAD_SLOTS: content streams never queue on the pool, and page
                         # and metadata calls keep free connections (8 chats x 8 binaries share it).
                         limits=httpx.Limits(max_connections=20, max_keepalive_connections=20),
+                        event_hooks={"response": [_count_response]},
                     )
         return self._admitted_http(self._http)
 

@@ -2855,3 +2855,57 @@ async def test_a_web_link_with_an_anchor_right_behind_its_host_stays_link_only(s
 def test_hash_readings_put_the_likely_file_first_and_are_at_most_three(url, readings):
     from shared.graph_file_reference import hash_readings
     assert hash_readings(url) == readings
+
+
+@pytest.mark.parametrize("admission", ["false", "true"])
+async def test_every_chat_request_is_counted_once_for_its_resource(source_factory, monkeypatch, admission):
+    """Dev tenant 2026-12-22 (D-1): chat_turns[].requests was 0 on every turn (5,206 direct checks in one of them).
+    Only our admission client fed the counter, and with PROVIDER_SCOPED_ADMISSION_ENABLED off (the default) the
+    chat reader's requests go out without it."""
+    from shared import provider_runtime, resource_progress
+    from shared.graph_rate_limiter import graph_rate_limiter
+    monkeypatch.setenv("PROVIDER_SCOPED_ADMISSION_ENABLED", admission)
+
+    @asynccontextmanager
+    async def admit(context, **kwargs):
+        yield
+
+    async def account(context):
+        pass
+    monkeypatch.setattr(graph_rate_limiter, "admit", admit)
+    monkeypatch.setattr(provider_runtime, "account_provider_attempt", account)
+
+    def handler(request):
+        if request.url.path.endswith("/$value"):
+            return httpx.Response(200, content=b"hosted")
+        if request.url.path.endswith("/gone"):
+            return httpx.Response(404, json={"error": {"code": "NotFound"}})
+        return httpx.Response(200, json={"value": []})
+    make, requests, *_ = source_factory
+    handle = resource_progress.begin_turn(f"d1-{admission}", snapshot="s", type="USER_CHATS")
+    try:
+        async with make(handler) as source:
+            assert [page async for page in source.iter_message_pages("chat")] == [[]]
+            assert await source.latest_message_change("chat") is None
+            assert await source.get_message("chat", "gone") is None
+            async with source.open_hosted("chat", "message", "hosted") as (body, _, _):
+                assert b"".join([chunk async for chunk in body]) == b"hosted"
+        assert sum(r.url.host == "graph.microsoft.com" for r in requests) == 4
+        assert resource_progress.current().requests == 4   # sign-in requests are not Graph requests
+    finally:
+        resource_progress.end_turn(handle)
+
+
+async def test_a_broken_request_counter_never_fails_the_request(source_factory, monkeypatch):
+    from shared import resource_progress
+
+    class Broken:
+        def __getattr__(self, name):
+            raise RuntimeError("diagnostics")
+    token = resource_progress._CURRENT.set(Broken())
+    try:
+        make, *_ = source_factory
+        async with make(lambda request: httpx.Response(200, json={"value": []})) as source:
+            assert await source.latest_message_change("chat") is None
+    finally:
+        resource_progress._CURRENT.reset(token)
