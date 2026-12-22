@@ -12,6 +12,7 @@ from sqlalchemy import select
 import test_chat_catalogue_postgres as catalogue
 import test_copy_worker_handoff_postgres as handoff
 from shared import copy_workflow, models
+from shared.graph_batch import BatchResponse
 from shared.provider_runtime import ProviderWorkRunner
 from shared.storage.router import router
 
@@ -145,6 +146,66 @@ async def test_event_repair_does_not_advance_on_failed_upload(store, bw, monkeyp
     await capture("INCREMENTAL", "COMPLETED", "second", stored=True)
     assert graph.requests[3:] == [graph.delta + "?token=first"] * 2
     assert graph.files == ["first", "first", "second", "second"]
+
+
+class LinkCalendar(Calendar):
+    """The event has a file and a link to a OneDrive file; v1.0 lists the link without its address."""
+    asked = ()
+
+    async def list_event_attachments(self, mailbox, event_id, *, calendar_id):
+        return [*await super().list_event_attachments(mailbox, event_id, calendar_id=calendar_id),
+                {"id": "ref", "@odata.type": "#microsoft.graph.referenceAttachment", "name": "plan.docx", "size": 576}]
+
+    async def batch(self, requests, *, beta=False):
+        self.asked += (beta, *(r.url.split("?")[0] for r in requests))
+        return {r.id: BatchResponse(r.id, 200, {}, {"value": [{"id": "file"}, {
+            "id": "ref", "sourceUrl": "https://x/plan.docx", "providerType": "oneDriveBusiness"}]}) for r in requests}
+
+
+async def test_an_event_with_a_link_attachment_is_stored_whole_and_older_backups_catch_up(store, bw, monkeypatch):
+    """Such an event was left out of the backup, its files too, and the run was PARTIAL every time. Older
+    builds stored the event and the link attachment's name."""
+    monkeypatch.setenv("PROVIDER_WORK_ENABLED", "false")
+    monkeypatch.setattr(bw, "async_session_factory", store.factory)
+    monkeypatch.setattr(router, "_active_backend_id", str(store.backend))
+    monkeypatch.setattr(bw.azure_storage_manager, "get_shard_for_resource", lambda *_: object())
+    monkeypatch.setattr(bw, "upload_blob_with_retry", AsyncMock(return_value={"success": True}))
+    async with store.factory.begin() as db:
+        resource = await db.get(models.Resource, store.resource)
+        resource.type, resource.status = models.ResourceType.USER_CALENDAR, models.ResourceStatus.ACTIVE
+        resource.extra_data = {"user_id": "member"}
+    graph = LinkCalendar()
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id, worker._heartbeat = "calendar-links", None
+    worker.audit_logger = SimpleNamespace(log=AsyncMock())
+    worker.get_graph_client = AsyncMock(return_value=graph)
+
+    async def capture(kind):
+        job_id = uuid4()
+        async with store.factory.begin() as db:
+            db.add(models.Job(id=job_id, type=models.JobType.BACKUP, tenant_id=store.tenant,
+                              resource_id=store.resource, status=models.JobStatus.RUNNING))
+        await worker.process_backup_message({"jobId": str(job_id), "tenantId": str(store.tenant),
+                                             "resourceId": str(store.resource), "type": kind})
+        async with store.factory() as db:
+            snapshot = (await db.scalars(select(models.Snapshot).where(models.Snapshot.job_id == job_id))).one()
+            assert snapshot.status == models.SnapshotStatus.COMPLETED, snapshot.extra_data
+            return {row.external_id: row for row in await db.scalars(
+                select(models.SnapshotItem).where(models.SnapshotItem.snapshot_id == snapshot.id))}
+
+    def whole(rows):
+        link = rows["event::ref"]
+        return (set(rows) == {"event", "event::file", "event::ref"} and link.blob_path is None and link.name == "plan.docx"
+                and link.extra_data["source_url"] == "https://x/plan.docx"
+                and link.extra_data["link"] == {"providerType": "oneDriveBusiness"})
+    first = await capture("FULL")
+    assert whole(first) and graph.asked == (True, "/users/member/events/event/attachments")
+    async with store.factory.begin() as db:   # as an older build stored them
+        event, link = [await db.get(models.SnapshotItem, first[k].id) for k in ("event", "event::ref")]
+        event.extra_data = {"raw": event.extra_data["raw"]}
+        link.extra_data = {"parent_item_id": "event", "attachment_kind": "#microsoft.graph.referenceAttachment", "source_url": None}
+    assert whole(await capture("INCREMENTAL"))
+    assert await capture("INCREMENTAL") == {} and len(graph.asked) == 4
 
 
 async def test_expiry_and_throttling_leave_siblings_and_newer_owners_alone(store, bw, monkeypatch):

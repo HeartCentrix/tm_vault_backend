@@ -134,20 +134,21 @@ def test_event_attachment_keys_are_bounded_and_nonfile_bytes_are_captured(monkey
     data = [
         {"id": "a"*178, "@odata.type":"#microsoft.graph.fileAttachment", "contentBytes":"YWJj", "name":"A"},
         {"id": "b"*178, "@odata.type":"#microsoft.graph.itemAttachment", "name":"mail"},
-        {"id": "c"*178, "@odata.type":"#microsoft.graph.referenceAttachment", "sourceUrl":"https://example.invalid/x", "name":"R"},
+        {"id": "c"*178, "@odata.type":"#microsoft.graph.referenceAttachment", "name":"R", "size":576},
         {"id": "d"*178, "@odata.type":"#microsoft.graph.fileAttachment", "contentBytes":"", "name":"empty"},
     ]
     graph = SimpleNamespace(list_event_attachments=AsyncMock(return_value=data),
-                            get_event_attachment_content=AsyncMock(return_value=b"mime"),
-                            fetch_shared_url_content=AsyncMock(return_value=b"link"))
+                            get_event_attachment_content=AsyncMock(return_value=b"mime"))
     worker = SimpleNamespace(worker_id="test", _stamp_snapshot_degraded=AsyncMock())
     count, size = asyncio.run(_bw.BackupWorker._backup_event_attachments(
         worker, graph, SimpleNamespace(external_id="u", id="r"), SimpleNamespace(id="s"),
         SimpleNamespace(id="t"), "mailbox", None, [{"id":event}]))
-    assert (count, size) == (4, 11)
+    assert (count, size) == (4, 7)
     assert {row["external_id"] for row in captured} == {event+"::"+a["id"] for a in data}
-    assert {row["name"]:payloads[row["blob_path"]] for row in captured} == {
-        "A": b"abc", "mail.eml": b"mime", "R": b"link", "empty": b""}
+    link = next(row for row in captured if row["name"] == "R")   # its file belongs to a drive
+    assert (link["blob_path"], link["content_checksum"], link["content_size"]) == (None, None, 576)
+    assert {row["name"]:payloads[row["blob_path"]] for row in captured if row is not link} == {
+        "A": b"abc", "mail.eml": b"mime", "empty": b""}
     worker._stamp_snapshot_degraded.assert_not_called()
     graph.get_event_attachment_content.assert_awaited_once_with("u", event, "b"*178)
 

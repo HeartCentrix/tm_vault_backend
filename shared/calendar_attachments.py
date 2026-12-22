@@ -77,7 +77,7 @@ async def verify_replayed_files(session, rows):
     from sqlalchemy import select, tuple_
     from shared.models import SnapshotItem
 
-    files = [row for row in rows if row.get("item_type") == "EVENT_ATTACHMENT"]
+    files = [row for row in rows if row.get("item_type") == "EVENT_ATTACHMENT" and row.get("blob_path")]   # a link has none
     if not files:
         return
     keys = [(row["snapshot_id"], row["external_id"]) for row in files]

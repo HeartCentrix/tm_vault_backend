@@ -5429,9 +5429,11 @@ class RestoreWorker:
 
     @staticmethod
     async def _existing_event_files(graph, user_id, event_id):
-        """Match duplicates by name, content, inline flag and multiplicity on resume."""
+        """Match duplicates by name, content, inline flag and multiplicity on resume; a link by its name."""
         present = Counter()
         for row in await graph.list_event_attachments(user_id, event_id):
+            if row.get("@odata.type", "").endswith("referenceAttachment"):
+                present[(row.get("name"), "link")] += 1
             if not row.get("@odata.type", "").endswith("fileAttachment"):
                 continue
             encoded = row.get("contentBytes")
@@ -5470,12 +5472,22 @@ class RestoreWorker:
             try:
                 await self._attach_event_file(graph, user_id, event_id, row, present)
             except Exception as exc:
-                item_failed(row.id, row.external_id, row.name, f"{type(exc).__name__}: {exc}")
+                item_failed(row.id, row.external_id, row.name, f"{type(exc).__name__}: {exc}",
+                            link=self._get_item_metadata(row).get("source_url"))
                 failures += 1
         return failures
 
     async def _attach_event_file(self, graph, user_id, event_id, row, present):
         meta = self._get_item_metadata(row)
+        if (meta.get("attachment_kind") or "").endswith("referenceAttachment") and not row.blob_path:
+            if present[(row.name, "link")]:
+                present[(row.name, "link")] -= 1
+                return
+            if not meta.get("source_url"):
+                raise ValueError("link attachment not restored: the backup has no address for it")
+            await graph.post_link_attachment(
+                user_id, event_id, row.name or "attachment", meta["source_url"], meta.get("link"), parent="events")
+            return
         content = await self._download_blob_content(row)
         if content is None:
             kind = meta.get("attachment_kind", "attachment").rsplit(".", 1)[-1]

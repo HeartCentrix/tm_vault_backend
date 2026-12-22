@@ -83,10 +83,11 @@ class BatchReadError(ProviderReadError):
 
 
 class BatchClient:
-    """Async wrapper around /v1.0/$batch."""
+    """Async wrapper around /v1.0/$batch, or /beta/$batch: Graph takes no batch of both."""
 
-    def __init__(self, graph_client):
+    def __init__(self, graph_client, *, beta=False):
         self._gc = graph_client
+        self._url = GRAPH_BATCH_URL.replace("/v1.0/", "/beta/") if beta else GRAPH_BATCH_URL
 
     @staticmethod
     def validate_requests(requests: List[BatchRequest]) -> None:
@@ -332,7 +333,7 @@ class BatchClient:
         try:
             client = await self._gc._get_shared_http()
             resp = await client.post(
-                GRAPH_BATCH_URL, json=payload,
+                self._url, json=payload,
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=60.0,
             )
@@ -341,7 +342,7 @@ class BatchClient:
             # tests). Fall back to a fresh client so the batch still goes.
             async with httpx.AsyncClient(timeout=60.0) as _fallback:
                 resp = await _fallback.post(
-                    GRAPH_BATCH_URL, json=payload,
+                    self._url, json=payload,
                     headers={"Authorization": f"Bearer {token}"},
                 )
         if resp.status_code != 200:

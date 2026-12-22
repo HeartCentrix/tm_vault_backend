@@ -49,9 +49,10 @@ class _FakePoster:
 
     def __init__(self, script):
         self.script = list(script)
-        self.calls = []
+        self.calls, self.urls = [], []
 
     async def post(self, url, json=None, headers=None, timeout=None):
+        self.urls.append(url)
         self.calls.append(((headers or {}).get("Authorization"), json))
         result = self.script.pop(0)
         if isinstance(result, BaseException):
@@ -516,3 +517,14 @@ async def test_retries_and_splits_preserve_original_unit_deadline(monkeypatch, f
     assert len(sent) == 1
     assert unit.remaining == 9
     assert unit.deadline_at == expired
+
+
+def test_a_beta_batch_is_retried_like_any_other_and_repeats_only_what_was_throttled(monkeypatch):
+    _patch(monkeypatch)
+    throttled = {"id": "b", "status": 429, "headers": {"Retry-After": "1"}}
+    script = [_Resp(200, {"responses": [OK_BOTH["responses"][0], throttled]}), _Resp(200, {"responses": OK_BOTH["responses"][1:]})]
+    poster = _FakePoster(script)
+    out = _run(BatchClient(_FakeGC(poster), beta=True).batch(_reqs("a", "b")))
+    assert {k: v.status for k, v in out.items()} == {"a": 200, "b": 200}
+    assert poster.urls == ["https://graph.microsoft.com/beta/$batch"] * 2
+    assert [[r["id"] for r in c[1]["requests"]] for c in poster.calls] == [["a", "b"], ["b"]]
