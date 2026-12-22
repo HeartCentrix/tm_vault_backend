@@ -31,6 +31,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PGUUID, insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from shared import chat_trace
+from shared.database import _EFFECTIVE_ITEMS
 from shared.chat_catalogue_identity import (
     SOURCE_EXCLUSION_FIELD, SOURCE_UNAVAILABLE_FIELD,
     CaptureEvidence, CaptureLease, CaptureResult, CapturedChatItem, InventoryDigest,
@@ -73,7 +74,9 @@ def _publication_bound_ms() -> int:
 async def run_chat_publication(session_factory, operation, phase):
     """Bound lock waits (5 s) and each statement (CHAT_PUBLICATION_STATEMENT_TIMEOUT_S, default 120 s) of a
     bulk publication. Callers keep each transaction to a bounded number of rows; the statement bound turns a
-    plan gone wrong into a counted retry or a fallback, never a silent hour (customer stall 2026-12-16)."""
+    plan gone wrong into a counted retry or a fallback, never a silent hour (customer stall 2026-12-16). No JIT:
+    these are index probes under a large estimate, and compiling them took 0.5 s of a 0.6 s copy of 4,000 rows
+    (more on a busy server, inside the bound)."""
     from shared import resource_progress
     from shared.db_retry import first_db_sqlstate, run_catalogue_transaction
     from shared.provider_work import current_claim
@@ -91,7 +94,8 @@ async def run_chat_publication(session_factory, operation, phase):
                         THEN set_config('lock_timeout', '5s', true) END,
                    CASE WHEN current_setting('statement_timeout')::interval NOT BETWEEN
                              interval '1 millisecond' AND CAST(CAST(:bound AS text) AS interval)
-                        THEN set_config('statement_timeout', CAST(:bound AS text), true) END
+                        THEN set_config('statement_timeout', CAST(:bound AS text), true) END,
+                   set_config('jit', 'off', true)
         """), {"bound": bound})
         return await operation(session)
 
@@ -1117,8 +1121,11 @@ _CHAT_ROW_TYPES = ["TEAMS_CHAT_MESSAGE", "CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT
 # planner read the whole source set, and copy_versions re-read it once per key (40k rows: 50 keys, 573 ms).
 # The version is compared outside the fence, so the probe cannot use ix_snapshot_items_chat_version_id
 # (every retained copy of the version: grows with history).
-_SOURCE_ROW = ("JOIN LATERAL (SELECT si.* FROM snapshot_items_effective(CAST(:source AS uuid)) si "
-               "WHERE si.external_id = ii.logical_key OFFSET 0) si ON si.chat_version_id = ii.version_id ")
+# snapshot_items_effective's query with its overlay checks fenced too (shared.archive_capture.POINT_PRIOR_ITEMS):
+# without statistics the planner read every row the source overlay owns, once per entry.
+_SOURCE_ROW = ("JOIN LATERAL (SELECT si.* FROM ("
+               + _EFFECTIVE_ITEMS.format(snapshot="CAST(:source AS uuid)", fence=" OFFSET 0")
+               + ") si WHERE si.external_id = ii.logical_key OFFSET 0) si ON si.chat_version_id = ii.version_id ")
 # The linked chats (``c``: inventory, this snapshot's folder) and their inventory entries (``ii``). The
 # OFFSET 0 fence keeps ``ii`` a primary-key range read per linked chat. As a plain join, stale statistics let
 # the planner read every inventory ever published and probe the source once per entry before joining the

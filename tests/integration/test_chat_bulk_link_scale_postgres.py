@@ -144,8 +144,8 @@ async def _prior(store, adapters, *, overlay, age_days=1):
             snap = await db.get(Snapshot, base.snapshot_id)
             snap.status = SnapshotStatus.COMPLETED
             await db.flush()
-            await db.execute(text("UPDATE snapshots SET created_at = now() - interval '2 days' WHERE id = :s"),
-                             {"s": base.snapshot_id})
+            await db.execute(text("UPDATE snapshots SET created_at = now() - make_interval(days => :d) WHERE id = :s"),
+                             {"s": base.snapshot_id, "d": age_days + 1})
             await db.execute(text("UPDATE snapshots SET overlay_base_id = :b WHERE id = :s"),
                              {"b": base.snapshot_id, "s": prior.snapshot_id})
         else:
@@ -163,8 +163,8 @@ async def _prior(store, adapters, *, overlay, age_days=1):
     return prior
 
 
-async def _inventory_rows_read(store):
-    """Rows of chat_inventory_items read so far (sequential + index fetches) by this test's sessions."""
+async def _rows_read(store):
+    """Rows of (chat_inventory_items, snapshot_items) read so far (sequential + index fetches) by this test's sessions."""
     engine = store.factory.kw["bind"]
     await engine.dispose()   # exiting backends flush their table statistics
     async with engine.connect() as conn:
@@ -175,9 +175,9 @@ async def _inventory_rows_read(store):
             await asyncio.sleep(0.1)
         await asyncio.sleep(1)   # the statistics collector applies what they sent
         await conn.execute(text("SELECT pg_stat_clear_snapshot()"))
-        return await conn.scalar(text(
+        return [await conn.scalar(text(
             "SELECT COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0) FROM pg_stat_user_tables "
-            "WHERE relid = to_regclass('chat_inventory_items')"))
+            "WHERE relid = to_regclass(:table)"), {"table": table}) for table in ("chat_inventory_items", "snapshot_items")]
 
 
 async def _link(store, adapters, prior, target):
@@ -199,8 +199,8 @@ def _no_due_full_checks(monkeypatch):
 
 
 @pytest.mark.parametrize("analyze", [False, True], ids=["stale-stats", "analyzed"])
-@pytest.mark.parametrize("overlay,age_days", [(False, 1), (True, 1), (False, 8)],
-                         ids=["full-prior", "overlay-prior", "aged-prior"])
+@pytest.mark.parametrize("overlay,age_days", [(False, 1), (True, 1), (False, 8), (True, 8)],
+                         ids=["full-prior", "overlay-prior", "aged-prior", "aged-overlay-prior"])
 async def test_bulk_link_of_partial_prior_at_scale(store, adapters, overlay, age_days, analyze):
     prior = await _prior(store, adapters, overlay=overlay, age_days=age_days)
     if analyze:
@@ -208,17 +208,21 @@ async def test_bulk_link_of_partial_prior_at_scale(store, adapters, overlay, age
             for table in _TABLES:
                 await db.execute(text(f"ANALYZE {table}"))
     target = await store.new_scope()
-    before = await _inventory_rows_read(store)
+    before = await _rows_read(store)
     started = time.monotonic()
     linked = await _link(store, adapters, prior, target)
     elapsed = time.monotonic() - started
-    read = await _inventory_rows_read(store) - before
+    read, items_read = (after - start for after, start in zip(await _rows_read(store), before))
     print(f"\nSCALE chats={CHATS} messages={MESSAGES} overlay={overlay} age={age_days} analyze={analyze} "
-          f"linked={len(linked)} elapsed_s={elapsed:.2f} inventory_rows_read={read}")
+          f"linked={len(linked)} elapsed_s={elapsed:.2f} inventory_rows_read={read} "
+          f"items_read={items_read}")
     # Linking reads each linked chat's inventory entries at most twice (the overlay's inherit and copy passes, or
     # one copy), never every inventory ever published (customer stall:
     # one statement walked the whole table, probing the source backup once per entry).
     assert read <= 2 * CHATS * (MESSAGES + 1)
+    # And a few backup rows per entry. The weekly copy (base past CHAT_OVERLAY_MAX_AGE_DAYS) reads an overlay: without
+    # statistics each entry read every row the overlay owns (15,559 entries x 20,000 own rows: 18-34 s, 1 s now).
+    assert items_read <= 5 * CHATS * (MESSAGES + 1)
     # Refused checks and chats incomplete in the prior are left for their own capture, never linked.
     assert linked == {f"chat-{c}" for c in range(1, CHATS + 1)
                       if not _denied(f"chat-{c}") and not _incomplete(f"chat-{c}")}
@@ -287,7 +291,8 @@ async def test_chunked_bulk_link_equals_the_per_chat_path(store, adapters, monke
     assert bulk_attempts == single_attempts == len(linked)
 
 
-async def test_slow_copy_falls_back_to_per_chat_and_a_retry_continues(store, adapters, monkeypatch, caplog):
+@pytest.mark.parametrize("slow_chunk", [1, 2])
+async def test_slow_copy_falls_back_to_per_chat_and_a_retry_continues(store, adapters, monkeypatch, caplog, slow_chunk):
     """A copy statement past CHAT_PUBLICATION_STATEMENT_TIMEOUT_S rolls back only its own chunk; linking stops
     so the rest take their own small path, and a later turn links what is left without repeating any chat."""
     import logging
@@ -295,21 +300,27 @@ async def test_slow_copy_falls_back_to_per_chat_and_a_retry_continues(store, ada
     import shared.chat_catalogue as catalogue
     import shared.provider_work as provider_work
     monkeypatch.setenv("CHAT_LINK_CHUNK_ROWS", str(MESSAGES * 100))
-    monkeypatch.setenv("CHAT_PUBLICATION_STATEMENT_TIMEOUT_S", "1")
+    monkeypatch.setenv("CHAT_PUBLICATION_STATEMENT_TIMEOUT_S", "60")
     prior = await _prior(store, adapters, overlay=False, age_days=8)
     target = await store.new_scope()
     monkeypatch.setattr(provider_work, "current_claim", lambda: SimpleNamespace(snapshot_id=target.snapshot_id))
-    real, calls = catalogue.publish_unchanged_inventories, []
+    real, calls, settings = catalogue.publish_unchanged_inventories, [], set()
 
-    async def second_chunk_slow(session, **kwargs):
+    async def one_chunk_slow(session, **kwargs):
         calls.append(kwargs.get("only"))
-        if calls.count("copy") == 2:
-            await session.execute(text("SELECT pg_sleep(2)"))
+        settings.add(tuple((await session.execute(text(
+            "SELECT current_setting('statement_timeout'), current_setting('jit')"))).one()))
+        if calls.count("copy") == slow_chunk:
+            # Only this statement is slow. A 1 s bound on the real copies too tested the machine: 0.5 s of each was
+            # JIT compilation (0.07 s the copy), more on a busy one, and chunk 1 then timed out by itself.
+            await session.execute(text("SET LOCAL statement_timeout = '100ms'"))
+            await session.execute(text("SELECT pg_sleep(30)"))
         return await real(session, **kwargs)
-    monkeypatch.setattr(catalogue, "publish_unchanged_inventories", second_chunk_slow)
+    monkeypatch.setattr(catalogue, "publish_unchanged_inventories", one_chunk_slow)
     caplog.set_level(logging.INFO, logger="shared.chat_capture")
     first = await _link(store, adapters, prior, target)
-    assert first and first < _expected()
+    assert len(first) == 100 * (slow_chunk - 1) and first < _expected()
+    assert settings == {("1min", "off")}                    # the bound; no JIT for index probes (run_chat_publication)
     assert any(r.getMessage().startswith("chat_link_fallback ") and "sqlstate=57014" in r.getMessage()
                for r in caplog.records)
     _, chats, attempts = await _view(store, target.snapshot_id)
