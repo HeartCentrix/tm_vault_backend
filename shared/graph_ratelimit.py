@@ -112,12 +112,14 @@ class BackoffWalker:
     Used when 429/503 arrives without a Retry-After header. Each call to
     `.next()` returns the next jittered sleep duration and records it so
     callers can check `.exceeded_cumulative_cap()` before sleeping again.
+    `.ask()` / `.settle()` is the same for a wait the caller may skip.
     """
 
     sequence: List[int]
     jitter_ratio: float = 0.2
     _index: int = field(default=0, init=False)
     _cumulative: float = field(default=0.0, init=False)
+    _asked: Optional[tuple] = field(default=None, init=False)   # (wait, is a step, asked at): not settled yet
 
     def next(self) -> float:
         if not self.sequence:
@@ -127,6 +129,27 @@ class BackoffWalker:
         wait = jittered(base, self.jitter_ratio)
         self._cumulative += wait
         return wait
+
+    def ask(self, wait: Optional[float] = None) -> float:
+        """The wait to ask for now: ``wait`` (the server's own) or the next step. Charged by settle()."""
+        step = wait is None
+        if step:
+            wait = jittered(float(self.sequence[self._index % len(self.sequence)]), self.jitter_ratio) \
+                if self.sequence else 0.0
+        self._asked = (wait, step, time.monotonic())
+        return wait
+
+    def settle(self) -> None:
+        """Charge the last asked wait with the time that really passed since, at most the wait itself. A caller
+        that changed app instead, or slept less, did not wait: 509 skipped sleeps spent 14,400 s of budget in
+        98 s and 7 mail folders were given up (dev tenant 2026-12-22). A skipped step is asked again."""
+        if self._asked is None:
+            return
+        (wait, step, asked_at), self._asked = self._asked, None
+        waited = min(wait, time.monotonic() - asked_at)
+        self._cumulative += waited
+        if step and waited >= wait - 0.1:   # a timer may fire a clock tick early
+            self._index += 1
 
     def cumulative_wait(self) -> float:
         return self._cumulative
@@ -375,11 +398,14 @@ class RateLimitPolicy:
         self, *, status_code: int, retry_after: Optional[str]
     ) -> PolicyAction:
         if status_code in (429, 503):
+            walker = self._throttle_walker
+            walker.settle()
             parsed = parse_retry_after(retry_after)
+            wait = walker.ask(parsed)
+            exhausted = walker.cumulative_wait() + wait >= self._cumulative_cap
             if parsed is not None:
                 # Trust the server. Still count it toward the cumulative cap.
-                self._throttle_walker._cumulative += parsed
-                if self._throttle_walker.exceeded_cumulative_cap(self._cumulative_cap):
+                if exhausted:
                     return PolicyAction(
                         should_sleep=False, sleep_seconds=0.0,
                         exhausted=True,
@@ -389,8 +415,7 @@ class RateLimitPolicy:
                     should_sleep=True, sleep_seconds=parsed,
                     exhausted=False, reason=f"retry-after-{parsed}s",
                 )
-            wait = self._throttle_walker.next()
-            if self._throttle_walker.exceeded_cumulative_cap(self._cumulative_cap):
+            if exhausted:
                 return PolicyAction(
                     should_sleep=False, sleep_seconds=0.0,
                     exhausted=True, reason=f"cumulative-cap-hit-at-{wait:.0f}s",
@@ -418,6 +443,7 @@ class RateLimitPolicy:
 
     def reset_on_success(self) -> None:
         """Reset walkers after a clean response. Cumulative cap stays in place."""
+        self._throttle_walker.settle()
         self._throttle_walker._index = 0
         self._transient_walker._index = 0
 

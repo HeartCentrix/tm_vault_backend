@@ -230,7 +230,7 @@ def test_hardened_get_throttle_sleep_is_clamped():
     unbroken multi-hour sleep inside _get_hardened's 429 branch, longer
     than the archive stall guard's 5,400s window (false stall abort). The
     sleep and mark_throttled's ban floor must use the clamped value; the
-    raw value still charges the cumulative budget inside policy.decide."""
+    budget is charged with the time really waited (BackoffWalker.settle)."""
     idx = _SRC.find("async def _get_hardened(")
     assert idx != -1
     blk = _SRC[idx: _SRC.find("\n    async def ", idx + 10)]

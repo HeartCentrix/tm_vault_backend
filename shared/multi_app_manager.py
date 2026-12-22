@@ -226,7 +226,7 @@ class MultiAppManager:
     def is_credential_invalid(self, client_id: str, tenant_id: str) -> bool:
         return (client_id, tenant_id) in self._invalid_credentials
 
-    def get_next_app(self, *, tenant_id=None) -> AppRegistry:
+    def get_next_app(self, *, tenant_id=None, refused=()) -> AppRegistry:
         """Get the next app using round-robin with throttling awareness.
 
         Round-robin admits HEALTHY apps first; PROBATION apps are tried
@@ -234,6 +234,7 @@ class MultiAppManager:
         apps are skipped entirely. Falls back to least-loaded across
         admissible apps when nothing is fresh. Triggers lazy rate
         recovery during selection so we don't need a separate ticker.
+        ``refused``: client_ids to pass over (they answered 429 to this same request).
         """
         if len(self.apps) == 1:
             app = self.apps[0]
@@ -247,7 +248,8 @@ class MultiAppManager:
             for _ in range(len(self.apps)):
                 app = self.apps[self._current_index % len(self.apps)]
                 self._current_index += 1
-                if (not self.is_credential_invalid(app.client_id, tenant_id or app.tenant_id)
+                if (app.client_id not in refused
+                        and not self.is_credential_invalid(app.client_id, tenant_id or app.tenant_id)
                         and not app.is_throttled and not app.in_probation):
                     app.request_count += 1
                     app.last_request_time = time.time()
@@ -257,7 +259,8 @@ class MultiAppManager:
             for _ in range(len(self.apps)):
                 app = self.apps[self._current_index % len(self.apps)]
                 self._current_index += 1
-                if (not self.is_credential_invalid(app.client_id, tenant_id or app.tenant_id)
+                if (app.client_id not in refused
+                        and not self.is_credential_invalid(app.client_id, tenant_id or app.tenant_id)
                         and not app.is_throttled):
                     app.request_count += 1
                     app.last_request_time = time.time()

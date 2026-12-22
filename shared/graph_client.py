@@ -713,7 +713,7 @@ class GraphClient:
         raise RuntimeError(f"Could not acquire token after 3 attempts: {last_exc}")
 
     async def _try_migrate_app(
-        self, throttled_app_id: str,
+        self, throttled_app_id: Union[str, Set[str]],
     ) -> Tuple[Optional[str], Optional[str]]:
         """Pick a healthy alternate app and fetch a fresh token for it.
 
@@ -730,6 +730,8 @@ class GraphClient:
         Args:
             throttled_app_id: the client_id whose request just hit 429/503.
                 Used to ensure we don't migrate back to the same app.
+                A set: every app that refused this request since its last success. Once that is the whole
+                pool (Exchange limits a mailbox for all apps together), no app is left and the caller waits.
 
         Returns:
             (token, new_app_id) — caller uses this token in retry's
@@ -754,8 +756,9 @@ class GraphClient:
         # throttle state; it returns the chosen AppRegistry even when all
         # apps are throttled (least-loaded fallback) so we double-check
         # is_throttled + client_id distinct here.
-        pick = multi_app_manager.get_next_app()
-        if not pick or pick.tenant_id != self.tenant_id or pick.client_id == throttled_app_id or pick.is_throttled:
+        refused = {throttled_app_id} if isinstance(throttled_app_id, str) else throttled_app_id
+        pick = multi_app_manager.get_next_app(refused=refused)
+        if not pick or pick.tenant_id != self.tenant_id or pick.client_id in refused or pick.is_throttled:
             return None, None
         try:
             async with self._http_session() as client:
@@ -1134,6 +1137,8 @@ class GraphClient:
         # consult is free until a refresh is actually due.
         token: Optional[str] = None
         migrated = False      # riding a 429-swapped alternate-app token
+        current_app = self.client_id
+        refused: Set[str] = set()   # apps that answered this page 429/5xx
         auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
         all_items: List[Dict[str, Any]] = []
         observed_count = 0
@@ -1200,9 +1205,9 @@ class GraphClient:
                     # hostile Retry-After produced one unbroken multi-hour
                     # sleep here — longer than the archive stall guard's
                     # 5,400s window, converting an honest throttle into a
-                    # false stall abort. The uncapped value still charges
-                    # the cumulative budget inside policy.decide, so a
-                    # hostile endless-throttle exhausts honestly; the clamp
+                    # false stall abort. The budget is charged with the
+                    # time really waited (policy.decide), so an endless
+                    # throttle still exhausts; the clamp
                     # also bounds mark_throttled's ban FLOOR (an uncapped
                     # floor banned all 6 apps for hours and defeated
                     # migration).
@@ -1217,9 +1222,11 @@ class GraphClient:
                     # `_get` is a single-URL call (not paginated); the
                     # next iteration of this while-loop just retries
                     # next_url with the swapped token.
-                    new_token, _new_app = await self._try_migrate_app(self.client_id)
-                    if new_token:
+                    refused.add(current_app)
+                    new_token, new_app = await self._try_migrate_app(refused)
+                    if new_token and new_app:
                         token = new_token
+                        current_app = new_app
                         migrated = True
                         print(
                             f"[GraphClient/hardened] {resp.status_code} on "
@@ -1244,6 +1251,7 @@ class GraphClient:
                     # one fresh mint and retry this same page.
                     auth_retries += 1
                     migrated = False
+                    current_app = self.client_id
                     self._access_token = None
                     await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                     continue
@@ -1251,6 +1259,7 @@ class GraphClient:
                 _raise_page_status(resp, seen_pages)
                 policy.reset_on_success()
                 _activity()  # one successful page fetched
+                refused.clear()
                 auth_retries = 0  # re-arm the 401 retries for the next page
                 # Adaptive circuit-breaker feedback for the hardened path.
                 try:
@@ -1503,6 +1512,7 @@ class GraphClient:
         policy = self._policy.for_operation()
         original_app = self.client_id
         current_app = original_app
+        refused: Set[str] = set()   # apps that answered this page 429/503
         pages_on_failover = 0
         needs_consistency = bool(params and params.get("$count") == "true")
         next_url: Optional[str] = url
@@ -1607,7 +1617,8 @@ class GraphClient:
                     # so the retry still hit the throttled app's
                     # tenant-wide cap; this version actually swaps the
                     # token used for the next request.
-                    new_token, new_app = await self._try_migrate_app(current_app)
+                    refused.add(current_app)
+                    new_token, new_app = await self._try_migrate_app(refused)
                     if new_token and new_app:
                         token = new_token
                         current_app = new_app
@@ -1620,6 +1631,7 @@ class GraphClient:
                         # Skip the Retry-After sleep and the post-
                         # throttle brake; the new app needs no cooldown.
                         continue
+                    resource_progress.throttled(action.sleep_seconds)
                     await asyncio.sleep(action.sleep_seconds)
                     if s.GRAPH_POST_THROTTLE_BRAKE_MS > 0:
                         await asyncio.sleep(
@@ -1640,6 +1652,7 @@ class GraphClient:
 
                 _raise_page_status(resp, seen_pages)
                 policy.reset_on_success()
+                refused.clear()
                 auth_retries = 0  # re-arm the 401 retries for the next page
                 # Adaptive circuit-breaker feedback (hardened stream path).
                 try:
