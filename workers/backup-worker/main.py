@@ -33732,7 +33732,8 @@ class BackupWorker:
         # (SNAPSHOT_DEGRADED_REASON_KEY) — the same rule the inline finalize
         # applies. Without this, a Tier-1 run whose folder drains failed
         # settled COMPLETED with no trace (review 2026-09-04).
-        _deg_status, _deg_reason = terminal_status_for_extra_data(snapshot.extra_data)
+        # _stamp_snapshot_degraded writes it to the row only: this copy is as old as the run.
+        _deg_status, _deg_reason = terminal_status_for_extra_data({**(archive_metadata or {}), **(snapshot.extra_data or {})})
         proposed = (
             SnapshotStatus.PARTIAL if (files_failed > 0 or _deg_reason)
             else SnapshotStatus.COMPLETED
@@ -34473,7 +34474,9 @@ class BackupWorker:
           * Bulk pg insert per chunk instead of N `add_all` commits.
         """
         from shared.graph_batch import BatchRequest
-        from shared.group_post_attachments import LISTED, PostAttachments, take_listed
+        from shared.group_post_attachments import LISTED, PostAttachments, refused_for_good, take_listed
+        from shared.provider_admission import ProviderDeferred
+        from shared.provider_runtime import ProviderBudgetExhausted
         import re as _re
 
         group_id = resource.external_id
@@ -34495,7 +34498,10 @@ class BackupWorker:
         try:
             threads = await graph_client.get_group_threads(group_id)
         except Exception as exc:   # the callers log it and go on: the run must not say it is complete
-            if _http(exc) not in (403, 404, 410):
+            if refused_for_good(_http(exc)):
+                await self._patch_snapshot_extra_data(snapshot.id, {"group_post_attachments": {
+                    "stored": 0, "refused": [f"all group posts (HTTP {_http(exc)})"], "left": 0}})
+            else:
                 await self._stamp_snapshot_degraded(snapshot.id, f"group mailbox not read: {type(exc).__name__}")
             raise
         thread_list = threads.get("value", []) or []
@@ -34525,13 +34531,16 @@ class BackupWorker:
 
         totals = {"items": 0, "bytes": 0}
         totals_lock = asyncio.Lock()
-        # Threads not read whole. Refused (gone, or no access) stays so; any other is read again by the next run.
+        # Threads not read whole. Refused for good: named in the note, the run is complete. Any other: PARTIAL, and
+        # the next run reads it again.
         failed: Dict[str, str] = {}
         refused: Dict[str, int] = {}
 
         def _thread_failed(tid: str, why) -> None:
             status = _http(why)
-            if status in (403, 404, 410):
+            if refused_for_good(status):
+                if tid not in refused:
+                    atts.refused.append(f"thread '{thread_topics.get(tid) or tid}' (HTTP {status})")
                 refused[tid] = status
             else:
                 failed[tid] = f"HTTP {status}" if status else why if isinstance(why, str) else type(why).__name__
@@ -34620,7 +34629,7 @@ class BackupWorker:
 
         BATCH = 20
 
-        async def _process_batch(batch_threads: List[Dict[str, Any]]) -> None:
+        async def _process_batch(batch_threads: List[Dict[str, Any]], have=frozenset()) -> None:
             reqs = [
                 BatchRequest(
                     id=t["id"], method="GET",
@@ -34708,6 +34717,8 @@ class BackupWorker:
                 conv = thread_convs.get(tid)
                 for post in posts:
                     post_id = post.get("id") or str(uuid.uuid4())
+                    if post_id in have:
+                        continue
                     att_jobs.append((tid, post_id, f"group-mailbox/threads/{topic or tid}"[:255], take_listed(post)))
                     if not post.get("subject") and topic:
                         post["subject"] = topic
@@ -34791,9 +34802,6 @@ class BackupWorker:
 
         await asyncio.gather(*[_run_batch(b) for b in batches])
 
-        if refused:
-            logger.warning("[%s] [GROUP_MAILBOX] %s: Microsoft refused %s thread(s): %s", self.worker_id,
-                           resource.display_name, len(refused), dict(list(refused.items())[:20]))
         if failed:
             await self._stamp_snapshot_degraded(
                 snapshot.id, f"group mailbox: {len(failed)} thread(s) not read whole, read again next run: "
@@ -34825,31 +34833,38 @@ class BackupWorker:
         began_with = caught_up
         while older and atts.may_heal():
             part, older = older[:BATCH], older[BATCH:]
+            failed.clear()
             try:
                 listed = await graph_client.batch([BatchRequest(
                     id=t["id"], method="GET", url=f"/groups/{group_id}/threads/{t['id']}/posts?$select=id&{LISTED}") for t in part])
                 posts = {}
                 for t in part:
                     answer = listed.get(t["id"])
-                    if answer is not None and answer.status in (403, 404, 410):
-                        continue
                     if answer is None or answer.status != 200:
-                        raise RuntimeError(f"posts HTTP {getattr(answer, 'status', None)}")
+                        _thread_failed(t["id"], getattr(answer, "status", None) or "posts not read")
+                        continue
                     body = answer.body or {}
                     if body.get("@odata.nextLink"):
-                        body = await graph_client.get_group_thread_posts(group_id, t["id"])
+                        try:
+                            body = await graph_client.get_group_thread_posts(group_id, t["id"])
+                        except Exception as exc:
+                            _thread_failed(t["id"], exc)
+                            continue
                     posts[t["id"]] = body.get("value") or []
                 have = await atts.stored_posts([p["id"] for ps in posts.values() for p in ps])
                 lost = [t for t in part if any(p["id"] not in have for p in posts.get(t["id"], []))]
-                errors = await atts.save(await atts.missing([
-                    (tid, p["id"], f"group-mailbox/threads/{thread_topics.get(tid) or tid}"[:255], take_listed(p))
-                    for tid, ps in posts.items() for p in ps if p["id"] in have]))
+                for tid, exc in (await atts.save(await atts.missing([
+                        (tid, p["id"], f"group-mailbox/threads/{thread_topics.get(tid) or tid}"[:255], take_listed(p))
+                        for tid, ps in posts.items() for p in ps if p["id"] in have]))).items():
+                    _thread_failed(tid, exc)
                 if lost:
-                    failed.clear()
-                    await _process_batch(lost)
-                if failed or any(_http(e) not in (403, 404, 410) for e in errors.values()):
-                    raise RuntimeError(next(iter({**failed, **{k: type(e).__name__ for k, e in errors.items()}}.values())))
+                    await _process_batch(lost, have)
+                if failed:
+                    raise RuntimeError(next(iter(failed.values())))
             except Exception as exc:
+                if not isinstance(exc, (ProviderDeferred, ProviderBudgetExhausted)):   # out of budget: as out of time
+                    await self._stamp_snapshot_degraded(
+                        snapshot.id, f"group mailbox: older posts not caught up, read again next run: {exc or type(exc).__name__}")
                 logger.warning("[%s] [GROUP_MAILBOX] %s: older posts not caught up, the next run carries on: %s: %s",
                                self.worker_id, resource.display_name, type(exc).__name__, exc)
                 older = part + older
@@ -35322,7 +35337,7 @@ class BackupWorker:
                         SNAPSHOT_DEGRADED_REASON_KEY, "failure_reason",
                         "mail_carry_forward_failed", "mail_delta_only",
                         "mail_union_carry_claimed", "mail_carry_forward_pending",
-                        "mail_rewind_keys",
+                        "mail_rewind_keys", "group_post_attachments",
                     ):
                         if _marker in row_extra and _marker not in merged_extra:
                             merged_extra[_marker] = row_extra[_marker]

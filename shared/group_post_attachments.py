@@ -29,6 +29,11 @@ AT_ONCE = 8
 now = time.monotonic
 
 
+def refused_for_good(status):
+    """Microsoft will answer the same next time. Not so: our sign-in (401), a wait (408, 429), a lock (409, 423, 425)."""
+    return status is not None and 400 <= status < 500 and status not in (401, 408, 409, 423, 425, 429)
+
+
 def take_listed(post):
     """Remove what LISTED added from ``post`` (its row stays what it was) and return it; None: read them by post."""
     more, listed = post.pop("attachments@odata.nextLink", None), post.pop("attachments", None)
@@ -76,7 +81,11 @@ class PostAttachments:
         out = []
         for thread, post, folder, listed in jobs:
             if listed is None:
-                listed = await self.graph.list_group_post_attachments(self.group_id, thread, post, content=False)
+                try:
+                    listed = await self.graph.list_group_post_attachments(self.group_id, thread, post, content=False)
+                except Exception as exc:   # this post's alone: ``save`` reports it
+                    out.append((thread, post, folder, exc))
+                    continue
             listed = [a for a in listed if f"{post}::{a['id']}" not in have]
             if listed:
                 out.append((thread, post, folder, listed))
@@ -103,6 +112,8 @@ class PostAttachments:
         return failed
 
     async def _read(self, thread, post, folder, listed):
+        if isinstance(listed, Exception):
+            raise listed
         links = any(a["@odata.type"].endswith("referenceAttachment") for a in listed)
         small = sum(a.get("size") or 0 for a in listed) <= self.small_max
         full = {a["id"]: a for a in await self.graph.list_group_post_attachments(
@@ -125,10 +136,10 @@ class PostAttachments:
                     await self.graph.get_group_post_attachment_content(self.group_id, thread, post, att["id"]))
             except Exception as exc:
                 refused = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status_code", None)
-                if refused not in (403, 404, 410):
+                if not refused_for_good(refused):
                     raise
                 meta = {"refused": refused}
-                self.refused.append(name)
+                self.refused.append(f"{name} (HTTP {refused})")
         if content is not None:
             digest = hashlib.sha256(content).hexdigest()
             path = await self.store("group_att_" + hashlib.sha1(f"{post}_{att['id']}".encode()).hexdigest(), content)
