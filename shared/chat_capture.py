@@ -260,7 +260,7 @@ class ChatObservationLedger:
         status = getattr(error, "status_code", None)
         if type(status) is not int:
             status = None
-        if phase == "CHAT_ATTACHMENT" and status == 423:
+        if phase == "CHAT_ATTACHMENT" and status == 423 and settled_as is None:
             self._retain_lock(error, graph_id, parent_id)
         target = getattr(error, "target_diagnostics", None) if isinstance(error, ChatGraphError) else None
         # The attachment's contentType label (never its content) says which shape was rejected.
@@ -647,16 +647,21 @@ def _settles_now(error, kind, child):
         isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child))
 
 
+def _earlier_captures(scope):
+    """This user's captures of the chat in other backups."""
+    return (ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
+            ChatCaptureAttempt.resource_id == scope.resource_id, ChatCaptureAttempt.snapshot_id != scope.snapshot_id,
+            ChatCaptureAttempt.state.in_(("PUBLISHED", "PARTIAL")))
+
+
 async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     """Evidence that Microsoft gave this attachment the same definite answer (_definite_answer: a 4xx without
     Retry-After, whatever it means) on PROVIDER_PERSISTENT_RUNS consecutive runs of this resource (default 3, this one
     included; 0 = off) spanning PROVIDER_PERSISTENT_HOURS (default 48), else None. One file nobody can resolve must not
-    keep a user PARTIAL for ever; the record names the answer, not a cause, and the file is asked for on every read.
-    Already recorded so in this member's last capture of the chat: still so. A run that had no reason to read the
-    chat asked nothing, and must not open the 48 hours anew at the next full read. Otherwise
-    the runs are earlier attempts' persisted capture_errors, newest first; a run without this failure
+    keep a user PARTIAL for ever; the record names the answer, not a cause, and the file is still asked for (_kept_record).
+    The runs are earlier attempts' persisted capture_errors, newest first; a run without this failure
     (a success, another status or code) ends the streak. Keyed on the attachment's Graph id, which is stable for
-    files. A record with a reason of its own stands (_kept_record)."""
+    files."""
     code = _identifier(getattr(error, "code", None))
     status = _definite_answer(getattr(error, "status_code", None), getattr(error, "target_diagnostics", None), code)
     if not isinstance(error, ChatGraphError) or status is None or getattr(error, "retry_after", None):
@@ -677,19 +682,9 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
             and _definite_answer(e.get("status_code"), e, e.get("provider_code")) == status
             for e in event.get("capture_errors") or ()) for event in history or ())
 
-    earlier = (ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
-               ChatCaptureAttempt.resource_id == scope.resource_id, ChatCaptureAttempt.snapshot_id != scope.snapshot_id,
-               ChatCaptureAttempt.state.in_(("PUBLISHED", "PARTIAL")))
-
     async def find(session):
-        last = (await session.execute(select(ChatCaptureAttempt.staged_inventory_id).where(*earlier)
-                .order_by(ChatCaptureAttempt.created_at.desc()).limit(1))).scalar()
-        recorded = await session.scalar(select(ChatItemVersion.payload).join(
-            ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
-            ChatInventoryItem.inventory_id == last, ChatInventoryItem.logical_key == qualified_chat_item_key(
-                scope.chat_id, "CHAT_ATTACHMENT", graph_id, parent_id)))
-        return recorded, (await session.execute(select(ChatCaptureAttempt.snapshot_id, ChatCaptureAttempt.created_at,
-                ChatCaptureAttempt.evidence_history).where(*earlier)
+        return (await session.execute(select(ChatCaptureAttempt.snapshot_id, ChatCaptureAttempt.created_at,
+                ChatCaptureAttempt.evidence_history).where(*_earlier_captures(scope))
             .order_by(ChatCaptureAttempt.created_at.desc()).limit(100))).all()
     if isinstance(error, GraphSourceRefused):
         evidence = _file_exclusion(error)
@@ -698,17 +693,12 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
         evidence = {"reason": "repeated_refusal", "http_status": status, "code": code,
                     **({"inner_code": inner} if inner else {})}
     try:
-        recorded, rows = await run_catalogue_transaction(factory, find)
+        rows = await run_catalogue_transaction(factory, find)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.warning("chat_refusal_history_unreadable chat=%s error=%s", scope.chat_id, type(exc).__name__)
         return None   # stays unresolved: read again next run
-    held = (recorded or {}).get(SOURCE_EXCLUSION_FIELD) or {}
-    if held.get("http_status") == status and (status == 423 or held.get("reason") == "repeated_refusal"):
-        return evidence
-    if held and status != 423 and getattr(error, "lookup_failed", False):
-        return None
     seen, streak, first = set(), 1, None
     for snapshot_id, created, history in rows:
         if snapshot_id in seen:
@@ -723,24 +713,24 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     return evidence
 
 
-def _transient(error):
-    """Nobody answered: throttled, a server error (also of a lookup on the way), no connection."""
-    details = getattr(error, "target_diagnostics", None) or {}
-    status = error.status_code if error.status_code is not None else details.get("lookup_status")
-    return bool(getattr(error, "retry_after", None)) or status == 429 or (status or 0) >= 500 or (status is None and not details)
-
-
-async def _kept_record(factory, scope, graph_id, parent_id, error):
-    """The exclusion a file already has when asking for it again proved nothing (``lookup_failed``: it was not found
-    either), or None: not settled before, or the last backup has its bytes. Asking again may only improve a record: a
-    closed site (GraphSourceRefused) is Microsoft's newer answer and replaces it; an unreadable link form or a refused
-    lookup is no news, so the record stands, marked ``asked_again`` with the answer, and hash_link_debt does not name
-    it any more. A transient failure leaves it as it is, still owed."""
-    if not getattr(error, "lookup_failed", False):
+async def _kept_record(factory, scope, child, parent_id, error):
+    """The exclusion a file already has, or None: not recorded before, or the last backup has its bytes. Only the file
+    itself changes a record: whatever Microsoft says instead when it is asked again, about the link or the download, the
+    record stands and the file is no gap of this run. (A fault of ours, such as storage, is one: the next run asks again.)
+    Two notes on hash_link_debt, which asks outside the weekly check: a record a build up to 731bba0e wrote on the link
+    alone still takes Microsoft's verdict, and ``asked_again`` (the answer) ends its asking, for such a file and for one
+    that its reopened site refuses."""
+    if not isinstance(error, ChatGraphError) or getattr(error, "code", None) == EXTERNAL_LINK:
         return None
+    graph_id = child["id"]
 
-    async def find(session):   # the record of the newest backup that has the file
-        return (await session.execute(select(ChatItemVersion.payload, ChatItemVersion.object_id)
+    async def find(session):   # as this user's last capture has the file, else the newest backup that has it
+        fields = select(ChatItemVersion.payload, ChatItemVersion.object_id)
+        last = select(ChatCaptureAttempt.staged_inventory_id).where(*_earlier_captures(scope)).order_by(
+            ChatCaptureAttempt.created_at.desc()).limit(1).scalar_subquery()
+        return (await session.execute(fields.join(ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
+            ChatInventoryItem.inventory_id == last, ChatInventoryItem.logical_key == qualified_chat_item_key(
+                scope.chat_id, "CHAT_ATTACHMENT", graph_id, parent_id)))).first() or (await session.execute(fields
             .outerjoin(ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id)
             .outerjoin(SnapshotChatInventory, SnapshotChatInventory.inventory_id == ChatInventoryItem.inventory_id).where(
             ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
@@ -750,14 +740,20 @@ async def _kept_record(factory, scope, graph_id, parent_id, error):
     row = await run_catalogue_transaction(factory, find)
     if row is None or row.object_id is not None or (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True:
         return None
-    if isinstance(error, GraphSourceRefused):
-        return _file_exclusion(error)
     record = dict(row.payload.get(SOURCE_EXCLUSION_FIELD) or {})
-    if not _transient(error) and "asked_again" not in record and "link_readings" not in record:
-        details = getattr(error, "target_diagnostics", None) or {}
+    link_only = record.get("reason", "not_found") in ("not_found", "not_listed") and not record.keys() & {"link_readings", "asked_again"}
+    settles, refused = _settles_now(error, "CHAT_ATTACHMENT", child), isinstance(error, GraphSourceRefused)
+    if settles or refused:
+        verdict = _file_exclusion(error, child.get("contentUrl"))
+        if link_only or verdict == record:
+            return None if settles else verdict   # None: recorded as on a first backup
+    details, code = getattr(error, "target_diagnostics", None) or {}, _identifier(getattr(error, "code", None))
+    # These answers to a link come after its site was asked, and answered (_recover_share).
+    reopened = "site" in record and not refused and "asked_again" not in record and error.status_code in (None, 400, 403, 404)
+    if (link_only or reopened) and not getattr(error, "retry_after", None) and _definite_answer(error.status_code, details, code):
         record["asked_again"] = {field: value for field, value in (
             ("stage", details.get("lookup_stage") or details.get("rejection_rule")), ("lookup_status", details.get("lookup_status")),
-            ("http_status", error.status_code), ("code", _identifier(getattr(error, "code", None)))) if value is not None}
+            ("http_status", error.status_code), ("code", code)) if value is not None}
     return record
 
 
@@ -796,11 +792,7 @@ async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
                   graph_id, parent_id, payload, stage, file_versions=None, hosted_marker=None, file_inflight=None,
                   deferred=None):
     file = item_type == "CHAT_ATTACHMENT"
-    try:
-        raw = await _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload) if file else None
-    except ChatGraphError as exc:
-        exc.lookup_failed = True   # nothing is known about the file: see _kept_record
-        raise
+    raw = await _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload) if file else None
     payload = dict(payload)
     if file and isinstance(raw.get("file"), dict) and isinstance(raw["file"].get("mimeType"), str):
         payload["captured_content_type"] = raw["file"]["mimeType"]
@@ -1083,10 +1075,11 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
                 raise
             except Exception as exc:
                 repeated = None
-                if kind == "CHAT_ATTACHMENT" and not _settles_now(exc, kind, child):
-                    repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc)
-                    if repeated is None:
-                        repeated = await _kept_record(factory, scope, child["id"], identifier, exc)
+                if kind == "CHAT_ATTACHMENT":
+                    if observation == 0:   # pass 2 asks for no file pass 1 recorded: pass 1 has the bytes of any other, or left it open
+                        repeated = await _kept_record(factory, scope, child, identifier, exc)
+                    if repeated is None and not _settles_now(exc, kind, child):
+                        repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc)
                 settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)
                 trace["end"] = "metadata_only" if settled else "unresolved"
                 shape(child, "settled" if settled else "unresolved")

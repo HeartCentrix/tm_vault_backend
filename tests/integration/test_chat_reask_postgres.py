@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from shared import models
 from shared.chat_capture_graph import StrictChatGraphSource, _share_path
@@ -71,6 +72,15 @@ async def user(store, source_adapter, microsoft, monkeypatch):
         {"id": name, "contentType": "reference", "contentUrl": LINKS[name], "name": name}]} for n, name in enumerate(names)]
     slices = sliceable(source)
     microsoft.answers.update(closed())
+    edge_call = type(microsoft).__call__
+
+    def edge(self, request):
+        answer = self.answers.get(self.question(request)) if request.url.host == "graph.microsoft.com" else None
+        if isinstance(answer, type):
+            self.asked.append(self.question(request))
+            raise answer("no answer", request=request)
+        return edge_call(self, request)
+    monkeypatch.setattr(type(microsoft), "__call__", edge)
 
     async def unpaused(*args, **kwargs):
         return None
@@ -121,6 +131,7 @@ async def user(store, source_adapter, microsoft, monkeypatch):
         assert state.result["outcome"] == "complete", state.result["failure_reason"]
         assert {name: record["reason"] for name, (_, record, _) in state.files.items()} == {
             name: "repeated_refusal" if name.startswith("refused_") else name for name in LINKS}
+        state.settled = state.files
         yield state
 
 
@@ -212,50 +223,130 @@ async def test_the_same_answer_at_the_weekly_check_changes_nothing(user, monkeyp
         assert {name: links.count(LINKS[name]) for name in LINKS} == {**dict.fromkeys(LINKS, 1), "app_content_denied": 2}
 
 
+# No verdict, or another one than the recorded: each a refusal of the edge, or how the connection fails.
 ANSWERS = {"429": (429, "activityLimitReached"), "429 wait": (429, "activityLimitReached", None, {"Retry-After": "120"}),
-           "503": (503, "serviceNotAvailable"), "401": (401, "unauthenticated"), "another 4xx": (415, "notSupported"), "no answer": None}
+           "503": (503, "serviceNotAvailable"), "401": (401, "unauthenticated"), "another 4xx": (415, "notSupported"),
+           "423 wait": (423, "notAllowed", "resourceLocked", {"Retry-After": "120"}),
+           "no connection": httpx.ConnectError, "timeout": httpx.ReadTimeout}
+VERDICTS = {"403": _links.REFUSED, "404": _links.MISSING}   # a file never recorded before settles on these, or in two days
+DOWNLOADS = ("app_content_denied", "malware", "refused_400")
 
 
-def answer_with(user, monkeypatch, questions, answer):
-    """Microsoft answers every one of ``questions`` with ``answer`` from now on; None: the connection drops."""
-    if ANSWERS[answer] is not None:
-        return user.edge.answers.update(dict.fromkeys(questions, ANSWERS[answer]))
-    original = type(user.edge).__call__
-
-    def dropped(edge, request):
-        if edge.question(request) in questions:
-            edge.asked.append(edge.question(request))
-            raise httpx.ConnectError("no answer")
-        return original(edge, request)
-    monkeypatch.setattr(type(user.edge), "__call__", dropped)
+def link_of(*names):
+    return {("driveItem", LINKS[name]) for name in names}
 
 
-def reasons(user):
-    return {name: (record or {}).get("reason") for name, (_, record, _) in user.files.items()}
+def fail(user, answer, links=(), downloads=()):
+    """From now on ``answer`` is all Microsoft says to these links, and to these downloads after their link names the file."""
+    for name in downloads:
+        user.edge.answers["driveItem", LINKS[name]] = item(name)
+    questions = link_of(*links) | {q for name in downloads for q in content(name)}
+    user.edge.answers.update(dict.fromkeys(questions, {**ANSWERS, **VERDICTS}[answer]))
+
+
+def kept(user, before):
+    assert (user.result["outcome"], user.result["failure_reason"]) == ("complete", None)
+    assert user.files == before
+
+
+@pytest.mark.parametrize("answer", [*ANSWERS, *VERDICTS])
+@pytest.mark.parametrize("phase", ["link", "download"])
+async def test_only_success_changes_a_recorded_file_at_the_weekly_check(user, monkeypatch, phase, answer):
+    """A record stays as it is, whatever Microsoft answers instead of the file: no new version, no user PARTIAL."""
+    names = LINKS if phase == "link" else DOWNLOADS
+    fail(user, answer, **{phase + "s": names})
+    weekly(monkeypatch)
+    before, rows = user.files, await user.rows()
+    await user.run()
+    kept(user, before)
+    assert user.asked() == ALL and await user.rows() == rows
+    serve(user)   # and it is still asked for: the next check that gets the file stores it
+    await user.run()
+    assert user.result["outcome"] == "complete" and user.stored() == ALL
+
+
+@pytest.mark.parametrize("answer", ["503", "404"])
+@pytest.mark.parametrize("route", ["message edited", "full backup", "weekly, slices off", "weekly and a new message"])
+async def test_only_success_changes_a_recorded_file_on_every_route(user, monkeypatch, route, answer):
+    fail(user, answer, links=ALL - set(DOWNLOADS), downloads=DOWNLOADS)
+    if "weekly" in route:
+        weekly(monkeypatch, 0 if "off" in route else None)
+    changed = [*edit(user, *LINKS)] if "edited" in route else [new_message(user)] if "new" in route else []
+    before = user.files
+    await user.run(*changed, full_backup="full" in route)
+    kept(user, before)
+    assert user.asked() == ALL
+
+
+async def test_a_reopened_site_that_does_not_answer_for_the_file_is_asked_again_by_the_next_run(user):
+    serve(user, sites=SITES)
+    fail(user, "503", links=SITES)
+    before = user.files
+    for _ in range(2):
+        await user.run()
+        kept(user, before)
+        assert user.asked() == set(SITES)
+    serve(user, sites=SITES)
+    await user.run()
+    assert user.result["outcome"] == "complete" and user.stored() == set(SITES)
+
+
+async def test_a_reopened_site_that_no_longer_has_the_file_is_asked_once_and_then_weekly(user, monkeypatch):
+    serve(user, sites=SITES)
+    fail(user, "404", links=ALL)
+    before = {name: record["reason"] for name, (_, record, _) in user.files.items()}
+    for asked in (set(SITES), NONE):
+        await user.run()
+        assert user.result["outcome"] == "complete" and user.asked() == asked
+        assert {name: record["reason"] for name, (_, record, _) in user.files.items()} == before
+    serve(user, sites=SITES)
+    weekly(monkeypatch)
+    await user.run()
+    assert user.result["outcome"] == "complete" and user.stored() == ALL
+
+
+async def test_a_recorded_file_that_our_storage_refuses_is_a_gap_the_next_run_closes(user, monkeypatch):
+    """Microsoft handed it out: the fault is ours, so it is not filed under Microsoft's old answer."""
+    serve(user)
+    with monkeypatch.context() as broken:
+        async def refuse(*args, **kwargs):
+            raise OSError("storage is full")
+        broken.setattr("shared.chat_capture.upload_capture_content", refuse)
+        await user.run(*edit(user, "refused_403"))
+        assert user.result["outcome"] == "partial"
+    await user.run()
+    assert user.result["outcome"] == "complete" and "refused_403" in user.stored()
 
 
 @pytest.mark.parametrize("answer", ANSWERS)
-async def test_a_link_nobody_answers_for_at_the_weekly_check_keeps_the_record_and_the_user_complete(user, monkeypatch, answer):
-    answer_with(user, monkeypatch, {("driveItem", link) for link in LINKS.values()}, answer)
-    weekly(monkeypatch)
-    before = reasons(user)
-    await user.run()
-    assert (user.result["outcome"], user.result["failure_reason"], user.asked()) == ("complete", None, ALL)
-    assert reasons(user) == before
+async def test_a_file_never_recorded_leaves_the_chat_incomplete_on_the_same_failures(user, monkeypatch, answer):
+    monkeypatch.setitem(LINKS, "new_link", TEAM + "/Odd/new1.docx")
+    monkeypatch.setitem(LINKS, "new_download", TEAM + "/Odd/new2.docx")
+    fail(user, answer, links=["new_link"], downloads=["new_download"])
+    before, added = user.files, new_message(user)
+    added["attachments"] = [{"id": name, "contentType": "reference", "contentUrl": LINKS[name], "name": name}
+                            for name in ("new_link", "new_download")]
+    await user.run(added)
+    assert user.result["outcome"] == "partial" and "2 attachments unresolved" in user.result["failure_reason"]
+    assert user.asked() >= {"new_link", "new_download"} and not user.files.keys() & {"new_link", "new_download"}
+    assert {name: user.files[name] for name in before} == before   # the recorded ones beside them stand
 
 
-@pytest.mark.xfail(strict=True, reason="known gap: _kept_record keeps a record only when the link failed, not when the download did")
-@pytest.mark.parametrize("answer", ["429 wait", "503", "no answer"])
-@pytest.mark.parametrize("name", ["app_content_denied", "malware", "refused_403"])
-async def test_a_download_nobody_answers_for_at_the_weekly_check_keeps_the_user_complete(user, monkeypatch, name, answer):
-    """The link names the file, its bytes do not come. For refused_403 the link answers for the first time."""
-    user.edge.answers["driveItem", LINKS[name]] = item(name)
-    answer_with(user, monkeypatch, set(content(name)), answer)
-    weekly(monkeypatch)
-    before = reasons(user)
-    await user.run()
-    assert (user.result["outcome"], user.result["failure_reason"], user.asked()) == ("complete", None, ALL)
-    assert reasons(user) == before
+async def test_the_record_of_this_users_backup_stands_when_another_member_has_the_file(store, user):
+    serve(user)
+    scope = await user.run(full_backup=True)
+    assert user.stored() == ALL
+    async with store.factory.begin() as session:   # that backup was another member's
+        other = uuid4()
+        session.add(models.Resource(id=other, tenant_id=scope.tenant_id, type=models.ResourceType.USER_CHATS,
+                                    external_id="other", display_name="Other", extra_data={"user_id": "other"}))
+        await session.flush()
+        await session.execute(text("UPDATE snapshots SET resource_id=:r WHERE id=:s"), {"r": other, "s": scope.snapshot_id})
+        await session.execute(text("UPDATE chat_capture_attempts SET resource_id=:r, principal_id='other' WHERE snapshot_id=:s"),
+                              {"r": other, "s": scope.snapshot_id})
+    fail(user, "503", links=LINKS)
+    await user.run(full_backup=True)
+    kept(user, user.settled)
 
 
 async def test_a_former_members_files_are_not_asked_for_by_the_weekly_check(user, monkeypatch):
@@ -269,6 +360,12 @@ async def test_a_former_members_files_are_not_asked_for_by_the_weekly_check(user
     weekly(monkeypatch)
     await user.run()
     assert user.result["outcome"] == "complete" and user.asked() == user.stored() == NONE
+    serve(user, sites=SITES)
+    fail(user, "503", links=SITES)
+    before = user.files
+    await user.run()
+    kept(user, before)
+    assert user.asked() == set(SITES)
     serve(user, sites=SITES)
     await user.run()
     assert user.result["outcome"] == "complete" and user.asked() == user.stored() == set(SITES)
@@ -303,5 +400,11 @@ async def test_files_of_a_chat_read_through_the_export_are_asked_for_only_when_t
         assert user.result["outcome"] == "complete", user.result["failure_reason"]
         assert user.asked() == user.stored() == NONE
     exported.extend(edit(user, "refused_403"))
+    fail(user, "503", downloads=["refused_403"])
+    before = user.files
+    await user.run()
+    kept(user, before)
+    serve(user)
+    exported[:] = edit(user, "refused_403")
     await user.run()
     assert user.result["outcome"] == "complete" and user.asked() == user.stored() == {"refused_403"}

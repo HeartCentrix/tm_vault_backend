@@ -74,6 +74,9 @@ def tenant(store, source_adapter, monkeypatch):
     async def unasked(link, file_id, error):
         raise error
 
+    async def nothing(*args, **kwargs):
+        return None
+
     async def run(scope=None, *, old=False, **changes):
         scope = scope or await store.new_scope()
         for cache in (source._foreign_hosts, source._share_sites, source._site_drives):
@@ -86,6 +89,7 @@ def tenant(store, source_adapter, monkeypatch):
                 patch.setattr(chat_capture_graph, "hash_readings", lambda url: [url and url.partition("#")[0]], raising=False)
                 patch.setattr(chat_capture, "_file_exclusion", lambda error, url=None: {
                     k: v for k, v in exclusion(error).items() if k != "link_readings"})
+                patch.setattr(chat_capture, "_kept_record", nothing)   # it wrote its own answer on every read
             result = await api().run_chat_catalogue_resource(resource_id=scope.resource_id, snapshot_id=scope.snapshot_id,
                 writer_enabled=True, graph_client=object(), session_factory=store.factory, storage=state.storage, **changes)
         async with store.factory.begin() as session:

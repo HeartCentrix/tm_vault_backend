@@ -435,3 +435,15 @@ def test_unexpected_failure_logs_its_frames_but_never_its_text(caplog):
     line = next(m for m in caplog.messages if m.startswith("chat_capture_failure"))
     assert "test_chat_capture.py:" in line and ":explode" in line
     assert "secret" not in line and "tempauth" not in line
+
+
+def test_a_locked_file_with_a_record_is_not_held_back_until_its_retry_after():
+    """A chat that moved while it was read is read again at once: what is recorded must not count as open then."""
+    from shared.chat_capture import ChatObservationLedger
+    from shared.chat_capture_graph import ChatGraphError
+    locked = ChatGraphError("locked", status_code=423)
+    locked.retry_after = 120
+    with ChatObservationLedger(SimpleNamespace()) as ledger:
+        ledger.failure(0, "CHAT_ATTACHMENT", locked, "recorded", "m", settled_as="malware")
+        ledger.failure(0, "CHAT_ATTACHMENT", locked, "open", "m")
+        assert (ledger.lock_active("recorded", "m"), ledger.lock_active("open", "m")) == (False, True)
