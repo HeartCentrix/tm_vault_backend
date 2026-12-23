@@ -178,7 +178,8 @@ def job_outcome(job) -> Optional[dict]:
     if actions:
         parts.append(actions[0])
     if partial and not (message or actions or causes or skipped):
-        parts.append("Item failure reason unavailable")
+        recorded = next((text for i in named if (text := reason_text(i.get("reason")))), "") if SHOW_RECORDED_REASON else ""
+        parts.append(recorded or "Item failure reason unavailable")
     more = f" (+{len(actions) - 1} more)" if len(actions) > 1 else ""
     summary = " · ".join(parts)
     if len(summary) + len(more) > _SUMMARY_MAX:

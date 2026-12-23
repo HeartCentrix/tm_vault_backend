@@ -89,7 +89,9 @@ def test_three_files_one_damaged_gives_two_and_names_the_third(monkeypatch, dama
     assert listed["c.docx"]["error"] == reason and listed["c.docx"]["folder"] == "Plans"
     assert (result["exported_count"], result["failed_count"]) == (2, 1) and result["manifest"]["failed_count"] == 1
     assert worker.decide_restore_terminal_status("EXPORT_ZIP", result).status.value == "PARTIAL"
-    (named,) = job_outcome(SimpleNamespace(type="EXPORT", status="PARTIAL", result=result))["failedItems"]
+    outcome = job_outcome(SimpleNamespace(type="EXPORT", status="PARTIAL", result=result))
+    assert outcome["summary"] == f"1 of 3 items failed · {reason}"   # the line in Activity gives the reason it has
+    (named,) = outcome["failedItems"]
     assert (named["itemId"], named["name"], named["reason"], named["side"]) == ("row-c", "c.docx", reason, "backup")
     assert "providerErrors" not in result   # nobody asked Microsoft
 
