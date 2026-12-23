@@ -456,6 +456,7 @@ EXCLUSION_LABEL = ("reason", "http_status", "code", "host", "sub_reason", "inner
 
 _CLOSED = ("so Microsoft serves no file from it to anyone. {} Every backup asks once whether it is open again and "
            "then saves the file by itself.")
+_ASKED_AGAIN = "asked for again when its message is edited, at the chat's weekly check, and in a full backup you request."
 _EXCLUSION_REASONS = {
     "external_reference": "Microsoft Graph could not resolve this web reference as a file.",
     "external_tenant": "The reference targets a site outside this app's accessible tenant.",
@@ -475,7 +476,7 @@ _EXCLUSION_REASONS = {
         "An administrator can unlock or reactivate it."),
     "site_locked": "The SharePoint site that holds this file is locked or archived, " + _CLOSED.format(
         "An administrator can unlock or reactivate it."),
-    "repeated_refusal": "Microsoft refused this file the same way on every backup for at least two days. It is read again whenever the chat is.",
+    "repeated_refusal": "Microsoft refused this file the same way on every backup for at least two days. It is " + _ASKED_AGAIN,
 }
 
 
@@ -493,7 +494,7 @@ def exclusion_text(info) -> str:
     status = str(info.get("http_status") or "")
     if reason == "repeated_refusal" and exclusion_side(reason, int(status) if status.isdigit() else None) == UNCLASSIFIED:
         return ("Microsoft gave the same answer on every backup for at least two days; the cause is not proven. "
-                "The file is read again whenever the chat is.")
+                "The file is " + _ASKED_AGAIN)
     text = _EXCLUSION_REASONS[reason]
     return text.format(_OWNER_LEFT.get(info.get("sub_reason"), "has left")) if reason == "onedrive_owner_left" else text
 
