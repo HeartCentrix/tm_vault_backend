@@ -225,3 +225,10 @@ def test_the_email_body_readers_call_the_helper():
 
 def test_mail_raw_module_is_the_only_definition():
     assert mail_raw.MAIL_BODY_WORKLOAD == "email"
+
+
+@pytest.mark.parametrize("why, missing", [("mime_refused_403", True), ("source_gone_404", True), ("cid_not_in_mime", False), (None, False)])
+def test_a_mail_naming_a_picture_it_does_not_hold_lost_nothing_at_backup(why, missing):
+    """The run counts it as nothing to back up; a restore must not send anyone to look for the file in another restore point."""
+    from shared.mail_raw import attachments_skipped_at_backup
+    assert attachments_skipped_at_backup(SimpleNamespace(extra_data={"attachments_skipped": why})) is missing

@@ -106,9 +106,10 @@ def require_attachment_list(message, attachments, error_type):
 
 
 def attachments_skipped_at_backup(item) -> bool:
-    """A skip receipt identifies an affected message, not a known file count."""
+    """A skip receipt identifies an affected message, not a known file count. cid_not_in_mime is none: the mail names a
+    picture that is not in it in Microsoft either, so no restore point has it."""
     metadata = getattr(item, "extra_data", None)
-    return isinstance(metadata, dict) and bool(metadata.get("attachments_skipped"))
+    return isinstance(metadata, dict) and (metadata.get("attachments_skipped") or "cid_not_in_mime") != "cid_not_in_mime"
 
 
 def export_mail_key(item, parent_id=None):
