@@ -88,14 +88,14 @@ RETENTION_COMMIT_EVERY = 100
 
 
 class _ScheduledRun:
-    """Only advance the failure summary after a successful batch commit."""
+    """The audit of one tenant's sweep that may delete. With deletion off there is none: that sweep only reads.
+    Only advance the failure summary after a successful batch commit."""
 
     def __init__(self, tenant):
         self.id = str(uuid.uuid4())
         self.tenant_id = tenant.id
         self.org_id = getattr(tenant, "org_id", None)
         self.started = datetime.utcnow().isoformat()
-        self.enabled = settings.RETENTION_DELETE_ENABLED
         self.committed = {}
 
     def event(self, stats=None):
@@ -106,7 +106,7 @@ class _ScheduledRun:
             action="RETENTION_RUN", actor_type="SYSTEM", tenant_id=self.tenant_id, org_id=self.org_id,
             resource_type="TENANT", resource_name=str(self.tenant_id),
             outcome="FAILURE" if failed else "WARNING" if warning else "SUCCESS",
-            details={"run_id": self.id, "started_at": self.started, "dry_run": not self.enabled,
+            details={"run_id": self.id, "started_at": self.started, "dry_run": False,
                      "checked_resources": 0, "deleted_snapshots": 0, **counts,
                      "committed_batches_only": failed},
         )
@@ -1448,7 +1448,7 @@ async def enforce_retention_for_tenant(
     to one page of resources plus one resource's snapshots at a time.
     """
     stats = {"checked_resources": 0, "held": 0, "deleted_snapshots": 0, "kept_snapshots": 0}
-    delete_enabled = run.enabled if run else settings.RETENTION_DELETE_ENABLED
+    delete_enabled = settings.RETENTION_DELETE_ENABLED
 
     # Preload all policies for the tenant once — there are O(10) policies
     # per tenant even at scale, so this is cheap and avoids re-querying
@@ -1599,7 +1599,7 @@ async def enforce_retention_all_tenants(session_factory) -> Dict[str, Dict[str, 
     async with session_factory() as session:
         tenants = (await session.execute(select(Tenant))).scalars().all()
     for t in tenants:
-        run = _ScheduledRun(t)
+        run = _ScheduledRun(t) if settings.RETENTION_DELETE_ENABLED else None
         try:
             async with session_factory() as session:
                 results[str(t.id)] = await enforce_retention_for_tenant(session, t.id, run=run)
@@ -1611,6 +1611,8 @@ async def enforce_retention_all_tenants(session_factory) -> Dict[str, Dict[str, 
             # the failure event is written; its text never goes into the audit.
             print(f"[RETENTION] ERROR tenant={t.id}: {type(exc).__name__}: {exc}")
             results[str(t.id)] = {"error": str(exc)}
+            if run is None:
+                continue
             try:
                 async with session_factory() as audit_session:
                     audit_session.add(run.event())

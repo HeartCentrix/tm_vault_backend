@@ -16,9 +16,8 @@ async def _events(db):
         return (await session.scalars(select(m.AuditEvent).where(m.AuditEvent.tenant_id == db.tenant))).all()
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_scheduled_run_correlates_actions_in_list_and_csv(db, monkeypatch, enabled):
-    monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", enabled)
+async def test_scheduled_run_correlates_actions_in_list_and_csv(db, monkeypatch):
+    monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", True)
     monkeypatch.setattr(_as, "async_session_factory", db.factory)
     pid, ids = await _history(db)
     await _history(db, legal_hold_enabled=True)
@@ -27,20 +26,15 @@ async def test_scheduled_run_correlates_actions_in_list_and_csv(db, monkeypatch,
     events = {event.action: event for event in rows}
     run = events["RETENTION_RUN"]
     assert run.outcome == "SUCCESS" and run.details["held"] == 1
-    assert run.details["dry_run"] is (not enabled)
+    assert run.details["dry_run"] is False
     assert run.details["checked_resources"] == 2
     assert all(event.details["run_id"] == run.details["run_id"] for event in rows)
-    if enabled:
-        assert len(rows) == 2
-        assert run.details["deleted_snapshots"] == 1
-        deletion = events["RETENTION_SNAPSHOT_DELETED"]
-        assert deletion.snapshot_id == ids[1] and deletion.details["policy_id"] == str(pid)
-        assert deletion.details["rule"]["retention_days"] == 1
-        assert deletion.details["policy_name"] == "Synthetic"
-    else:
-        assert len(rows) == 1
-        assert run.details["would_delete"] == 1
-        assert run.details["deleted_snapshots"] == 0
+    assert len(rows) == 2
+    assert run.details["deleted_snapshots"] == 1
+    deletion = events["RETENTION_SNAPSHOT_DELETED"]
+    assert deletion.snapshot_id == ids[1] and deletion.details["policy_id"] == str(pid)
+    assert deletion.details["rule"]["retention_days"] == 1
+    assert deletion.details["policy_name"] == "Synthetic"
     async with db.factory.begin() as session:
         session.add(m.AuditEvent(action="UNRELATED", tenant_id=db.tenant))
     page = await _as.list_audit_events(str(db.tenant), "RETENTION", None, None, None, None, None, 1, 1)
@@ -99,7 +93,8 @@ async def test_deferred_run_is_visible_without_a_deletion(db, monkeypatch):
     assert run.details["deleted_snapshots"] == 0
 
 
-async def test_missing_policy_is_reported(db):
+async def test_missing_policy_is_reported(db, monkeypatch):
+    monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", True)
     await rc.enforce_retention_all_tenants(db.factory)
     run, = await _events(db)
     assert run.outcome == "WARNING" and run.details["no_policies"]
@@ -123,3 +118,10 @@ async def test_suppressed_delete_cannot_leave_false_audit_or_destroy_items(db, m
     run, = await _events(db)
     assert run.outcome == "FAILURE" and run.details["deleted_snapshots"] == 0
     assert await db.effective(ids[1]) == before
+
+
+async def test_a_sweep_that_may_not_delete_writes_no_audit(db, monkeypatch):
+    monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", False)
+    await _history(db)
+    results = await rc.enforce_retention_all_tenants(db.factory)
+    assert results[str(db.tenant)]["would_delete"] == 1 and await _events(db) == []

@@ -281,6 +281,7 @@ def test_tenant_failure_is_printed_with_its_type_and_the_others_still_run(monkey
         return {"checked_resources": 3, "held": 0, "deleted_snapshots": 2, "kept_snapshots": 1}
 
     monkeypatch.setattr(rc, "enforce_retention_for_tenant", _enforce)
+    monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", True)   # only a sweep that may delete is audited
 
     factory = _Factory([bad, good])
     results = asyncio.run(rc.enforce_retention_all_tenants(factory))
