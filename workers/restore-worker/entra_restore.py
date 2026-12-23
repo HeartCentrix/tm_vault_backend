@@ -24,8 +24,8 @@ from uuid import UUID
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared._graph_retry import _is_retryable, _retry_after_seconds
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done
-from shared.graph_entra import SECTION_SPECS, SectionSpec
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed
+from shared.graph_entra import SECTION_SPECS, SectionSpec, group_alias
 
 
 # Map UI section labels → the item_type those rows were backed up as.
@@ -388,8 +388,7 @@ class EntraRestoreEngine:
             rows = (await self.graph._get(f"{self.graph.GRAPH_URL}{path}", params=params))["value"]
             matches = {r["id"] for r in rows if r.get(field) == value and r.get("id")
                        and _created_since(r, floor) and (
-                           item_type != "ENTRA_DIR_GROUP" or
-                           (raw.get("mailNickname") and raw["mailNickname"] == r.get("mailNickname")))}
+                           item_type != "ENTRA_DIR_GROUP" or r.get("mailNickname") == group_alias(raw))}
             if matches:
                 if len(matches) != 1 or matches & self._claimed:
                     return None
@@ -506,9 +505,11 @@ class EntraRestoreEngine:
                     outcomes[job[0]] = o
                     if exc is not None and not passes.retry_later(job, exc):
                         item_done()
-            for o in outcomes:
+            for it, o in zip(section_items, outcomes):
                 summary[o.outcome] = summary.get(o.outcome, 0) + 1
                 all_outcomes.append(o)
+                if o.outcome == "failed":
+                    item_failed(o.item_id, o.external_id, getattr(it, "name", None), o.reason)
                 if item_type in ("ENTRA_DIR_USER", "ENTRA_DIR_GROUP"):
                     self._remember_member_target(o)
 
