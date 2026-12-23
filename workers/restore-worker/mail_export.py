@@ -437,7 +437,7 @@ async def stream_zip_to_block_blob(
             f"unsafe arcname: {arcname!r}"
         )
         zs.add(data, arcname=arcname)
-    zs.add([manifest_bytes], arcname="_MANIFEST.json")
+    zs.add((m() if callable(m) else m for m in [manifest_bytes]), arcname="_MANIFEST.json")   # last: a function sees the outcome
 
     async def _zip_bytes():
         it = iter(zs)

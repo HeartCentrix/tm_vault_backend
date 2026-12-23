@@ -148,10 +148,11 @@ async def test_contact_row_still_answers_its_json_without_azure_shards(drive):
             "source": "metadata", "content": {"displayName": "Ann"}}
 
 
-async def test_file_whose_blob_is_missing_is_an_error_never_the_metadata_json(drive):
+@pytest.mark.parametrize("item_type,extra", [("FILE", {"raw": DRIVE_ITEM}), ("SHAREPOINT_FILE", {"file": {"Name": "Report.docx"}})])
+async def test_file_whose_blob_is_missing_is_an_error_never_the_metadata_json(drive, item_type, extra):
     from fastapi import HTTPException
     sid = await drive.snapshot(5)
-    row = await drive.item(sid, "01ABC", "FILE", None, {"raw": DRIVE_ITEM})
+    row = await drive.item(sid, "01ABC", item_type, None, extra)
     async with drive.factory() as db:
         with pytest.raises(HTTPException) as exc:
             await drive.api.get_item_content(str(sid), str(row), download=True, db=db)

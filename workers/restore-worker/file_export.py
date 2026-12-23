@@ -24,7 +24,7 @@ if os.path.isdir(_SHARED) and _SHARED not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))
 
 from shared.file_path_sanitize import sanitize_arcname, resolve_arcname_collision  # noqa: E402
-from shared.restore_passes import item_done  # noqa: E402
+from shared.restore_passes import item_done, item_failed  # noqa: E402
 
 
 def _container(item, default: str) -> str:
@@ -67,6 +67,7 @@ class FileFolderExportTask:
         path_max_len: int,
         sanitize_chars: str,
         manifest,
+        block_size: int = 4 * 1024 * 1024,
     ):
         self.folder_name = folder_name
         self.items = items
@@ -78,6 +79,7 @@ class FileFolderExportTask:
         self.path_max_len = path_max_len
         self.sanitize_chars = sanitize_chars
         self.manifest = manifest
+        self.block_size = block_size
 
     async def _resolve_blob_path(self, item) -> Optional[str]:
         bp = getattr(item, "blob_path", None)
@@ -92,6 +94,25 @@ class FileFolderExportTask:
         except Exception:
             pass
         return None
+
+    async def _stored_file(self, result, item, name, path):
+        """The file's bytes, read when its turn in the ZIP comes. A missing object reads as nothing, without an error:
+        such a file is counted and named as failed, not reported as exported with 0 bytes."""
+        size = 0
+        async for chunk in self.shard.download_blob_stream(_container(item, self.source_container), path, chunk_size=self.block_size):
+            size += len(chunk)
+            yield chunk
+        entry = {"item_id": item.external_id, "name": name, "folder": self.folder_name}
+        if size or not item.content_size:
+            if self.manifest:
+                self.manifest.record_success(**entry, size_bytes=item.content_size or 0)
+            return
+        reason = "missing in the backup storage"
+        result.exported_count -= 1
+        result.failed_items.append({"id": item.external_id, "name": name, "folder": self.folder_name, "status": "failed", "reason": reason})
+        item_failed(getattr(item, "id", item.external_id), item.external_id, name, reason)
+        if self.manifest:
+            self.manifest.record_failure(**entry, error=reason, error_class="MissingBlob")
 
     async def run(self) -> FileFolderExportResult:
         print(
@@ -239,13 +260,8 @@ class FileFolderExportTask:
             )
             unique = resolve_arcname_collision(safe, external_id=ext_id, used=used_arcnames)
 
-            result.produced_members.append((unique, _container(item, self.source_container), blob_path))
+            result.produced_members.append((unique, partial(self._stored_file, result, item, name, blob_path)))
             result.exported_count += 1
-            if self.manifest:
-                self.manifest.record_success(
-                    item_id=ext_id, name=name, folder=self.folder_name,
-                    size_bytes=content_size,
-                )
 
         print(
             f"[FileFolderExportTask/{self.folder_name}] DONE produced={len(result.produced_members)} failed={result.failed_count}",
@@ -337,11 +353,16 @@ class FileExportOrchestrator:
             and getattr(self.items[0], "_post_attachments", None) is None   # a post is built, not stored, as a file
             and getattr(self.items[0], "blob_path", None)
             and not self.preserve_tree
+            and await self._in_storage(self.items[0])   # a missing file goes on to the ZIP path, which names it as failed
         ):
             return await self._single_raw_stream_result(self.items[0])
 
         # ── Multi-file ZIP path ──
         return await self._zip_assembly_run()
+
+    async def _in_storage(self, item) -> bool:
+        shard = self.shard_manager.get_shard_by_index(getattr(item, "shard_index", 0))
+        return await shard.head_blob(_container(item, self.source_container), item.blob_path) is not None
 
     async def _single_raw_stream_result(self, item) -> dict:
         print(
@@ -405,6 +426,7 @@ class FileExportOrchestrator:
                     path_max_len=self.path_max_len,
                     sanitize_chars=self.sanitize_chars,
                     manifest=self.manifest,
+                    block_size=self.block_size,
                 )
                 tr = await task.run()
             cp_folders = list(self.checkpoint.get("completed_folders", []))
@@ -427,7 +449,6 @@ class FileExportOrchestrator:
             all_members.extend(folder_result.produced_members)
 
         zip_blob_path = f"{self.job_id}/export_{int(_time.time())}.zip"
-        manifest_bytes = self.manifest.to_json() if self.manifest else b"{}"
 
         print(
             f"[FileExportOrchestrator] assembling ZIP members={len(all_members)} dest_shard={dest_shard_index} path={zip_blob_path}",
@@ -439,7 +460,7 @@ class FileExportOrchestrator:
             dest_blob_path=zip_blob_path,
             members=all_members,
             member_source_shard=dest_shard,
-            manifest_bytes=manifest_bytes,
+            manifest_bytes=self.manifest.to_json if self.manifest else b"{}",   # built last: it names what was missing
             block_size=self.block_size,
         )
 

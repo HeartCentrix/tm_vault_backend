@@ -121,3 +121,23 @@ async def test_single_file_of_a_list_is_streamed_from_its_own_container(monkeypa
     result, _, _ = await _export(monkeypatch, store, [_file(store, "SHAREPOINT_FILE", "Home.aspx", 6)], "ORIGINAL")
     assert result["output_mode"] == "raw_single"
     assert (result["source_container"], result["source_blob_path"]) in store.objects
+
+
+async def test_a_file_the_storage_does_not_have_is_failed_and_named_not_exported_empty(monkeypatch):
+    from shared.restore_passes import failed_items
+    store = Store(str(uuid4()))
+    store.put("files", "b/Plan.docx", b"PLAN")
+    store.put("files", "b/empty.txt", b"")
+    result, files, manifest = await _export(monkeypatch, store, [
+        _file(store, "FILE", "Plan.docx", 4), _file(store, "FILE", "gone.docx", 9), _file(store, "FILE", "empty.txt", 0)])
+    assert files["Site/Plan.docx"] == b"PLAN" and files["Site/empty.txt"] == b""   # a file that is empty is no failure
+    assert (result["exported_count"], result["failed_count"]) == (2, 1)
+    assert [i["name"] for i in failed_items()] == ["gone.docx"]
+    assert {i["name"]: i["status"] for i in manifest["items"]} == {
+        "Plan.docx": "success", "gone.docx": "failed", "empty.txt": "success"}
+
+
+async def test_a_single_file_the_storage_does_not_have_is_failed(monkeypatch):
+    store = Store(str(uuid4()))
+    result, _, _ = await _export(monkeypatch, store, [_file(store, "FILE", "gone.docx", 9)], "ORIGINAL")
+    assert (result["exported_count"], result["failed_count"]) == (0, 1)

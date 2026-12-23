@@ -4858,8 +4858,8 @@ async def get_item_content(
             source = "blob"
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Blob read failed: {e}")
-        if data is None and _binary and _row_raw:
-            # Never hand back the metadata JSON as the file's bytes.
+        if data is None and _binary and (_row_raw or download):
+            # Never hand back the metadata JSON, or an empty answer, as the file's bytes.
             raise HTTPException(status_code=502, detail="Stored file content is unavailable")
     if data is not None:
             import json as _json
