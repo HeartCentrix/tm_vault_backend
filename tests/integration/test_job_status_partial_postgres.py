@@ -374,7 +374,7 @@ async def test_an_attempt_the_same_run_made_good_is_not_counted(store, monkeypat
         head = await db.scalar(select(models.Snapshot).where(models.Snapshot.status == models.SnapshotStatus.PARTIAL))
         job = await db.get(models.Job, head.job_id)
         head.status, head.created_at = models.SnapshotStatus[first], now - timedelta(minutes=9)
-        head.extra_data = {"failure_reason": "first attempt broke"}
+        head.extra_data = {"failure_reason": "first attempt broke", "exclusions": {"backup|workload|run_incomplete": 1}}
         job_id, resource_id = job.id, store.resource
         if then in ("good_in_a_second_job_of_the_run", "good_in_another_run"):
             job_id = uuid4()
@@ -399,5 +399,6 @@ async def test_an_attempt_the_same_run_made_good_is_not_counted(store, monkeypat
     if row["status"] != "Failed":   # nothing else in the run: the label says it, without warnings
         assert row["status"] == "Done" and warnings.get("partial", 0) + warnings.get("failed", 0) == counted
     assert ("first attempt broke" in row["details"]) == bool(counted)
+    assert ("exclusionSummary" in row) == bool(counted)   # nor does the row say that something is missing
     assert row["counts"]["total"] == row["counts"]["done"] + counted + (then == "skipped_concurrent")
     assert row["progress_pct"] == 100

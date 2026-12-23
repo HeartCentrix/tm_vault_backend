@@ -1097,11 +1097,11 @@ def build_batch_rollup_query(
             COALESCE(SUM(s.bytes_added), 0)                         AS bytes_added,
             COALESCE(SUM(s.item_count), 0)                          AS items_added,
             COUNT(DISTINCT s.resource_id) FILTER (
-                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED') AND NOT g.made_good
                   AND {left_out_sql('e.doc')}
             )                                                       AS exclusion_count,
             ARRAY_AGG(e.doc->'exclusions') FILTER (
-                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED') AND NOT g.made_good
                   AND jsonb_typeof(e.doc->'exclusions') = 'object'
             )                                                       AS exclusion_notes
         FROM batches b
