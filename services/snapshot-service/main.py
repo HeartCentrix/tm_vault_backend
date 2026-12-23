@@ -4851,6 +4851,8 @@ async def get_item_content(
         shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
         if (item.item_type or "").startswith("GROUP_MAILBOX_"):
             candidates = ("group-mailbox",)   # a unified group has no entry in the container map
+        elif (item.item_type or "").startswith("SHAREPOINT_"):
+            candidates = ("sharepoint", *candidates)   # files of lists; the map knows only the libraries' container
         try:
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
             source = "blob"

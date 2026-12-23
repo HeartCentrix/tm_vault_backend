@@ -60,7 +60,6 @@ async def drive(monkeypatch):
     factory = async_sessionmaker(engine, expire_on_commit=False)
     tenant, resource, backend = uuid4(), uuid4(), uuid4()
     from shared.azure_storage import azure_storage_manager
-    container = azure_storage_manager.get_container_name(str(tenant), "files")
     store = Store()
     async with factory.begin() as session:
         org = models.Organization(name="Synthetic", slug=uuid4().hex)
@@ -86,9 +85,9 @@ async def drive(monkeypatch):
                                         bytes_total=1, new_item_count=1, bytes_added=1, extra_data={}))
         return sid
 
-    async def item(sid, external_id, item_type, data, extra):
+    async def item(sid, external_id, item_type, data, extra, workload="files"):
         path = f"{tenant}/{resource}/{sid}/{external_id}"
-        store.blobs[(container, path)] = data
+        store.blobs[(azure_storage_manager.get_container_name(str(tenant), workload), path)] = data
         row = models.SnapshotItem(id=uuid4(), snapshot_id=sid, tenant_id=tenant, item_type=item_type,
                                   external_id=external_id, name="Report.docx", folder_path="Documents",
                                   blob_path=path, backend_id=backend, content_size=len(data or b""), extra_data=extra)
@@ -115,6 +114,18 @@ def _assert_file(response):
 async def test_file_row_holding_its_metadata_downloads_the_blob_without_azure_shards(drive, item_type):
     sid = await drive.snapshot(5)
     row = await drive.item(sid, "01ABC", item_type, DOCX, {"raw": DRIVE_ITEM})
+    async with drive.factory() as db:
+        _assert_file(await drive.api.get_item_content(str(sid), str(row), download=True, db=db))
+
+
+@pytest.mark.parametrize("resource_type", ["SHAREPOINT_SITE", "M365_GROUP"])   # a site's own backup, a group's team site
+async def test_file_of_a_sharepoint_list_downloads_from_its_own_container(drive, resource_type):
+    """Site pages, themes, web parts: the backup writes them to "sharepoint", not among the files of the libraries."""
+    sid = await drive.snapshot(5)
+    async with drive.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, sid)
+        (await db.get(models.Resource, snapshot.resource_id)).type = models.ResourceType(resource_type)
+    row = await drive.item(sid, "list-1:7", "SHAREPOINT_FILE", DOCX, {"file": {"Name": "Report.docx"}}, "sharepoint")
     async with drive.factory() as db:
         _assert_file(await drive.api.get_item_content(str(sid), str(row), download=True, db=db))
 
