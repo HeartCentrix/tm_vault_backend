@@ -24,7 +24,7 @@ export ALLOW_DEV_JWT_SECRETS=true JWT_SECRET
 JWT_SECRET=$(python -c 'import secrets; print(secrets.token_hex(32))')
 if (( $# == 0 )); then
   set -- \
-    tests/integration/test_{item_retention,retention_policy,retention_audit}_postgres.py \
+    tests/integration/test_{retention_policy,retention_audit}_postgres.py \
     tests/integration/test_{archive_restore_receipts,export_cancel,chat_export_cancel_scope,restore_history,json_projection}_postgres.py \
     tests/integration/test_{azure,m365}_{download,recovery}_audit_postgres.py
 fi

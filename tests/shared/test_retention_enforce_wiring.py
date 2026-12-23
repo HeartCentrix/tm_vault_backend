@@ -128,12 +128,6 @@ async def test_dryrun_emits_no_audit_and_no_delete(monkeypatch):
         called["n"] += 1
         return len(ids)
     monkeypatch.setattr(rc, "_delete_snapshots", _fake_delete)
-    async def plan(session, ids, *, preview_repairs, policy_context):
-        assert policy_context == (res, pol)
-        assert preview_repairs == set()
-        return list(ids), {}
-
-    monkeypatch.setattr(rc, "_snapshot_prune_plan", plan)
     monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", False)
 
     stats = await rc.enforce_retention_for_tenant(sess, tid)

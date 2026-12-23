@@ -6,7 +6,6 @@ from sqlalchemy import select, update, text
 from shared import models as m, retention_cleanup as rc
 from tests.integration.test_mail_overlay_postgres import db  # noqa: F401
 from test_retention_policy_postgres import _history
-from test_item_retention_postgres import _resource, _mail, OK, OLD
 from test_job_status_partial_postgres import _as
 
 pytestmark = pytest.mark.integration
@@ -23,29 +22,24 @@ async def test_scheduled_run_correlates_actions_in_list_and_csv(db, monkeypatch,
     monkeypatch.setattr(_as, "async_session_factory", db.factory)
     pid, ids = await _history(db)
     await _history(db, legal_hold_enabled=True)
-    rid = await _resource(db)
-    sid, _ = await db.snapshot(rid, OK, item_count=1)
-    await _mail(db, sid, "private subject", OLD)
     await rc.enforce_retention_all_tenants(db.factory)
     rows = await _events(db)
     events = {event.action: event for event in rows}
     run = events["RETENTION_RUN"]
     assert run.outcome == "SUCCESS" and run.details["held"] == 1
     assert run.details["dry_run"] is (not enabled)
-    assert run.details["checked_resources"] == 3
+    assert run.details["checked_resources"] == 2
     assert all(event.details["run_id"] == run.details["run_id"] for event in rows)
     if enabled:
-        assert len(rows) == 3
-        assert run.details["deleted_snapshots"] == run.details["expired_items"] == 1
+        assert len(rows) == 2
+        assert run.details["deleted_snapshots"] == 1
         deletion = events["RETENTION_SNAPSHOT_DELETED"]
         assert deletion.snapshot_id == ids[1] and deletion.details["policy_id"] == str(pid)
         assert deletion.details["rule"]["retention_days"] == 1
-        expired = events["RETENTION_ITEMS_EXPIRED"]
-        assert expired.snapshot_id == sid and expired.details["rule"]["item_retention_days"] == 30
-        assert expired.details["policy_name"] == "Synthetic"
+        assert deletion.details["policy_name"] == "Synthetic"
     else:
         assert len(rows) == 1
-        assert run.details["would_delete"] == run.details["would_expire_items"] == 1
+        assert run.details["would_delete"] == 1
         assert run.details["deleted_snapshots"] == 0
     async with db.factory.begin() as session:
         session.add(m.AuditEvent(action="UNRELATED", tenant_id=db.tenant))
@@ -54,7 +48,7 @@ async def test_scheduled_run_correlates_actions_in_list_and_csv(db, monkeypatch,
     response = await _as.export_audit_csv(str(db.tenant), "RETENTION", None, None)
     body = "".join([part async for part in response.body_iterator])
     assert body.count(run.details["run_id"]) == len(rows)
-    assert "UNRELATED" not in body and "private subject" not in body
+    assert "UNRELATED" not in body
     await rc.enforce_retention_all_tenants(db.factory)
     run_id = run.details["run_id"]
     page = await _as.list_audit_events(None, None, None, None, None, None, None, 1, 10, run_id)

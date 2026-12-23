@@ -16,35 +16,22 @@ Use a disposable tenant with known synthetic content. Keep source IDs and conten
 | --- | --- |
 | FLAT | Apply the age window while protecting baseline anchors and dependencies |
 | GFS | Preserve calendar representatives for configured daily, weekly, monthly and yearly buckets, plus required anchors |
-| ITEM_LEVEL | Preserve snapshot headers and evaluate eligible inventory entries |
-| HYBRID | Select snapshots first and evaluate surviving inventories after dependency transfers |
+| ITEM_LEVEL, HYBRID | Not supported. Every point is kept and counted in `unsupported_resources` |
 | Archived | SAME follows the normal policy. KEEP_ALL preserves all points. KEEP_LAST may keep multiple rows to preserve actual data and a restorable point. CUSTOM retains the archived window and safety anchors |
 
-Read [item date rules](../docs/item-retention.md) before interpreting counts. Test exact UTC boundaries, unknown dates, held policies, immutability, pending copy work, reader pins and sparse versions. A successful preview can still be superseded by a hold or new dependency.
+Test exact UTC boundaries, held policies, immutability, pending copy work, reader pins and sparse versions. A successful preview can still be superseded by a hold or new dependency.
 
-## Run a preview without enabling deletion
+## Preview, then enable deletion
 
-Use [the retention implementation](../shared/retention_cleanup.py) with a dedicated disposable database session. The callback forces preview. The scan commits periodically, so keep unrelated work out of the session.
+With `RETENTION_DELETE_ENABLED` off, the default, the daily sweep deletes nothing. It logs `would delete N snapshot(s)` per resource and takes no lock.
 
-```python
-from shared.retention_cleanup import enforce_retention_for_tenant
-
-async def preview_retention(session, tenant_id):
-    candidates = []
-    def record(resource_id, policy_id, snapshot_id):
-        candidates.append((resource_id, policy_id, snapshot_id))
-
-    counts = await enforce_retention_for_tenant(session, tenant_id, preview=record)
-    return candidates, counts
-```
-
-- Compare proposed snapshot IDs with expected survivors. Read `would_delete` separately from `would_expire_items`. Item expiry counts exclude entire snapshots selected for deletion.
-- Review `held`, `deferred_snapshots`, `deferred_item_resources`, `deferred_catalogue_resources` and `invalid_item_rules`. A deferral needs a later evaluation. Never force it by removing a dependency.
-- Use the disposable integration cases below to exercise execution and rollback. Check `RETENTION_SNAPSHOT_DELETED` and `RETENTION_ITEMS_EXPIRED` against committed changes. Verify a surviving point still reads its original bytes and that a deleted entry cannot reappear from an older version. Logical expiry cannot prove physical erasure.
+- Compare the logged counts with the expected survivors. Use the disposable integration cases below to exercise execution and rollback.
+- With deletion on, every run writes one `RETENTION_RUN` event and one `RETENTION_SNAPSHOT_DELETED` event per deleted point, with the same `run_id`. Review `held`, `deferred_snapshots` and `unsupported_resources`. A deferral needs a later evaluation. Never force it by removing a dependency.
+- Verify that a surviving point still reads its original bytes. Logical expiry cannot prove physical erasure.
 
 ```bash
 bash scripts/run-postgres-tests.sh \
-  tests/integration/test_{item_retention,retention_policy,retention_audit}_postgres.py
+  tests/integration/test_{retention_policy,retention_audit}_postgres.py
 bash scripts/test-workloads.sh files mail audit azure
 ```
 

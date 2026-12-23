@@ -656,5 +656,4 @@ def test_deferred_sparse_point_cannot_become_another_candidates_keeper(monkeypat
 
     monkeypatch.setattr(rc, "_sparse_fold_target", leased_target)
     for order in ([earlier, later], [later, earlier]):
-        plan = asyncio.run(rc._snapshot_prune_plan(_RecordingDeleteSession(order), set(order)))
-        assert plan == ([], {})
+        assert asyncio.run(rc._delete_snapshots(_RecordingDeleteSession(order), set(order))) == 0

@@ -835,12 +835,11 @@ async def shutdown():
     await message_bus.disconnect()
 
 
-RETENTION_ACTIONS = ("RETENTION_RUN", "RETENTION_SNAPSHOT_DELETED", "RETENTION_ITEMS_EXPIRED")
+RETENTION_ACTIONS = ("RETENTION_RUN", "RETENTION_SNAPSHOT_DELETED")
 
 ACTIONS = {
     "RETENTION_RUN": "Scheduled retention run",
     "RETENTION_SNAPSHOT_DELETED": "Snapshot deleted by retention",
-    "RETENTION_ITEMS_EXPIRED": "Items expired by retention",
     "BACKUP_TRIGGERED": "Manual or scheduled backup triggered",
     "BACKUP_STARTED": "Backup job started executing",
     "BACKUP_COMPLETED": "Backup completed successfully",
