@@ -172,3 +172,39 @@ async def test_rebind_recreated_user_and_nested_group_to_group_and_admin_unit(re
                       for path, container in (("groups", root), ("directory/administrativeUnits", unit))
                       for member in (user, nested)}
     graph._delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing,recreated,added,failed,kept,waits", [
+    (3, True, 1, 0, 1, 3),      # 2026-12-23, real tenant: a new group answered 404 for 3-6 s, every restore lost its members
+    (99, True, 0, 1, 1, 5),     # never appears: reported, after a bounded wait
+    (99, False, 0, 1, 0, 0),    # nothing was created: no replication to wait for
+])
+async def test_members_of_a_recreated_group_wait_until_microsoft_knows_it(monkeypatch, missing, recreated, added, failed, kept,
+                                                                              waits):
+    from uuid import uuid4
+    group, member, target = [str(uuid4()) for _ in range(3)]
+    item = SimpleNamespace(id=str(uuid4()), external_id=group, item_type="ENTRA_DIR_GROUP", extra_data={"raw": {
+        "id": group, "displayName": "test", "_members_complete": True, "_members": [{"id": member}]}})
+    calls = {"n": 0}
+
+    def not_found():
+        calls["n"] += 1
+        if calls["n"] <= missing:
+            raise RuntimeError("404 Request_ResourceNotFound")
+
+    async def pages(url, params):
+        if calls["n"] < 2:       # the group itself is unknown at first, then only the write is refused
+            not_found()
+        yield {"value": [{"id": PRESENT}]}
+
+    graph = Mock(GRAPH_URL=BASE, _post=AsyncMock(side_effect=lambda *a: not_found()), _patch=AsyncMock(), _delete=AsyncMock())
+    graph._iter_pages = pages
+    sleep = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    engine = EntraRestoreEngine(graph, None)
+    engine._sieve_section = AsyncMock(return_value={group: (not recreated, None)})
+    engine._create_dispatch = AsyncMock(return_value=target)
+    summary = await engine.run([item])
+    assert (summary["members_added"], summary["members_failed"], summary["members_preserved"]) == (added, failed, kept)
+    assert sleep.await_count == waits
