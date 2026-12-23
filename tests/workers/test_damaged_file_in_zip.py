@@ -113,6 +113,38 @@ def test_a_file_whose_size_was_never_recorded_is_not_called_damaged():
     assert export_files(Storage(GOOD), {"a": None})["exported_count"] == 3
 
 
+@pytest.mark.parametrize("export_format", ["ZIP", "ORIGINAL"])
+def test_a_file_of_a_sharepoint_list_is_read_from_the_container_the_backup_wrote_it_to(export_format):
+    """Site pages, theme and web part files: the backup keeps them in the "sharepoint" container, library files (FILE) in "files"."""
+    from shared.azure_storage import azure_storage_manager
+    tenant = "2528dcb5-9441-5a5f-b7df-244904ec2943"
+    files, sharepoint = (azure_storage_manager.get_container_name(tenant, w) for w in ("files", "sharepoint"))
+
+    class Containers(Storage):
+        async def download_blob_stream(self, container, path, chunk_size=None):
+            if (container, path) in self.blobs:
+                yield self.blobs[container, path]
+
+        async def head_blob(self, container, path):
+            return {"size": len(self.blobs[container, path])} if (container, path) in self.blobs else None
+
+    rows = [("Home.aspx", "SHAREPOINT_FILE", sharepoint), ("Plan.docx", "FILE", files)][:1 if export_format == "ORIGINAL" else 2]
+    store = Containers({(container, name): name.encode() * 9 for name, _, container in rows})
+    items = [SimpleNamespace(id=name, external_id=name, name=name, folder_path="Site", item_type=kind, blob_path=name, backend_id=None, tenant_id=tenant,
+                             content_size=len(name) * 9, content_checksum=hashlib.sha256(name.encode() * 9).hexdigest()) for name, kind, _ in rows]
+    bind_job("job", None)
+    result = asyncio.run(file_export.FileExportOrchestrator(
+        job_id="job", snapshot_ids=[], items=items, source_container=files, dest_container="exports", parallelism=2, block_size=64,
+        shard_manager=SimpleNamespace(get_default_shard=lambda: store, get_shard_by_index=lambda i: store),
+        fetch_batch_size=1, export_format=export_format, missing_policy="skip", max_file_bytes=65536, path_max_len=260, sanitize_chars=":").run())
+    if export_format == "ORIGINAL":
+        assert (result["source_container"], result["source_blob_path"]) == (sharepoint, "Home.aspx")
+        return
+    with zipfile.ZipFile(io.BytesIO(store.zip)) as z:
+        assert {n: z.read(n) for n in z.namelist() if n != "_MANIFEST.json"} == {"Site/Home.aspx": b"Home.aspx" * 9, "Site/Plan.docx": b"Plan.docx" * 9}
+    assert (result["exported_count"], result["failed_count"]) == (2, 0)
+
+
 @pytest.mark.parametrize("damage", ["byte", "json", "oversize"])
 def test_a_damaged_mail_inside_a_mail_is_left_out_and_the_outer_mail_delivered(monkeypatch, damage):
     nested = json.dumps({"subject": "Inner", "body": {"contentType": "text", "content": "inner text"}}).encode()

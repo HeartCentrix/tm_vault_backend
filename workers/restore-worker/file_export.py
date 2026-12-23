@@ -29,11 +29,14 @@ from shared.restore_passes import item_done, item_failed  # noqa: E402
 
 
 def _container(item, default: str) -> str:
-    """The container the backup wrote the row's object to: group mail has its own, the rest is among the files."""
-    if not str(getattr(item, "item_type", "") or "").startswith("GROUP_MAILBOX_"):
+    """The container the backup wrote the row's object to: group mail and the files of SharePoint lists (site pages,
+    themes, web parts) have their own, the rest is among the files."""
+    kind = str(getattr(item, "item_type", "") or "")
+    workload = "group-mailbox" if kind.startswith("GROUP_MAILBOX_") else "sharepoint" if kind.startswith("SHAREPOINT_") else None
+    if workload is None:
         return default
     from shared.azure_storage import azure_storage_manager
-    return azure_storage_manager.get_container_name(str(item.tenant_id), "group-mailbox")
+    return azure_storage_manager.get_container_name(str(item.tenant_id), workload)
 
 
 async def _drive_chunks(item, shard, container, path, block_size):
