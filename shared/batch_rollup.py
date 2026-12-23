@@ -31,7 +31,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from shared.chat_catalogue_identity import EXCLUSION_EXAMPLES, EXCLUSION_LABEL, exclusion_text
 from shared.copy_workflow import pending_copy_sql
-from shared.exclusion_side import (BACKUP, UNCLASSIFIED, by_side, by_unit, chat_gap_side, chat_gap_text, count_key, exclusion_side,
+from shared.exclusion_side import (BACKUP, MICROSOFT, UNCLASSIFIED, by_side, by_unit, chat_gap_side, chat_gap_text, count_key, exclusion_side,
                                    reason_label, status_in, summary_sentence, with_full_answers)
 
 from sqlalchemy import text
@@ -381,7 +381,7 @@ SNAPSHOT_ISSUE_SQL = (
     "'source_exclusions', x->'chat_source_exclusions', 'archive_provider_gaps', x->'archive_provider_gaps', "
     "'mail_source_exclusions', x->'mail_source_exclusions', 'archive_items', x->'archive_folder_diagnostics'->'items', "
     "'attachment_links', x->'attachment_links', 'group_post_attachments', x->'group_post_attachments', "
-    "'no_mailbox', x->'no_mailbox', 'mail_folder_gaps', x->'mail_folder_gaps', 'chats', (SELECT jsonb_agg(jsonb_build_object("
+    "'no_mailbox', x->'no_mailbox', 'mail_folder_gaps', x->'mail_folder_gaps', 'capture_gaps', x->'capture_gaps', 'chats', (SELECT jsonb_agg(jsonb_build_object("
     "'incomplete', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chats' END, "
     "'incomplete_count', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chat_count' END, "
     "'inaccessible', v->'inaccessible_chats', 'fallback', v->'export_fallback_chats', "
@@ -414,7 +414,7 @@ def _issue_of(status: str, extra: Dict[str, Any]) -> Dict[str, Any]:
             "source_exclusions": extra.get("chat_source_exclusions"),
             "archive_items": diagnostics.get("items") if isinstance(diagnostics, dict) else None, "chats": chats or None,
             **{key: extra.get(key) for key in ("archive_provider_gaps", "mail_source_exclusions", "attachment_links",
-                                               "group_post_attachments", "no_mailbox", "mail_folder_gaps")}}
+                                               "group_post_attachments", "no_mailbox", "mail_folder_gaps", "capture_gaps")}}
 
 
 def left_out_sql(doc: str) -> str:
@@ -422,7 +422,7 @@ def left_out_sql(doc: str) -> str:
     backup (snapshot_issue_details; a kept link and a chat saved from the Teams export are in it). Never an error."""
     return f"""jsonb_path_exists({doc}, '$ ? (@.chat_source_exclusions > 0
         || exists(@.archive_provider_gaps.*) || exists(@.mail_source_exclusions.*)
-        || exists(@.mail_attachments_skipped.* ? (@ > 0)) || exists(@.no_mailbox)
+        || exists(@.mail_attachments_skipped.* ? (@ > 0)) || exists(@.no_mailbox) || exists(@.capture_gaps.*)
         || exists(@.archive_folder_diagnostics.items[*]) || exists(@.group_post_attachments.refused[*])
         || exists(@.attachment_links.keyvalue() ? (@.key <> "stored" && @.key <> "left"))
         || exists(@.chat_catalogue_scopes.*.inaccessible_chats[*])
@@ -623,6 +623,18 @@ def _archive_item_rows(items, breakdown):
                    paths=folders.get(i.get("kind"), ()), **_provider_error(i)) for i in items or () if isinstance(i, dict)]
 
 
+_PART_REASON = {BACKUP: "Not read or not stored by this run; the next backup asks for these parts again",
+                MICROSOFT: "Microsoft refuses these parts, or no longer has them; every backup asks for them again"}
+
+
+def _part_rows(gaps):
+    """shared/capture_gaps: parts of a OneNote notebook or a Power BI workspace, by name."""
+    rows = [_noted(kind, None, g.get("count"), missing=g.get("count"), examples=(g.get("names") or ())[:EXCLUSION_EXAMPLES],
+                   **_provider_error(g)) for kind, g in sorted(gaps.items()) if isinstance(g, dict)] if isinstance(gaps, dict) else []
+    return [{**row, "reason": _PART_REASON.get(row["side"], "Microsoft's answer for these parts does not prove a cause; every backup asks for them again")}
+            for row in rows]
+
+
 def _archive_gaps(breakdown, counts):
     """ArchiveCapture.failure_breakdown as stored, each entry with its side: ours unless Microsoft refused the read."""
     def sided(entry, unit, status=None):
@@ -640,7 +652,8 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any, provider_errors
     archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
     10 folder groups). archiveProviderGaps: archive folders recorded as Microsoft's, any status.
     mailSourceExclusions: mailbox folders left out on purpose (Teams' copies of chats), same row form, any status.
-    archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status.
+    archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status. archiveItemErrors also
+    has the unread parts of a OneNote notebook or a Power BI workspace: the screen shows that field for any workload.
     chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when the run recorded them; refused chats and
     chats of another organization on any status. chatSourceExclusions counts published metadata without file bytes
     (_excluded_files). attachmentsSkipped counts missing mail attachments by reason for any status;
@@ -701,7 +714,7 @@ def _issue_details(issue, attachments_skipped, counts):
         if isinstance(attachments_skipped, dict) else {}
     lost = issue.get("mail_folder_gaps")
     noted_rows = {shown: rows for shown, rows in (
-        ("archiveItemErrors", _archive_item_rows(issue.get("archive_items"), archive)),
+        ("archiveItemErrors", _archive_item_rows(issue.get("archive_items"), archive) + _part_rows(issue.get("capture_gaps"))),
         ("mailFolderGaps", [_noted(kind, g.get("reason"), g.get("count"), paths=g.get("paths") or (), **_provider_error(g))
                             for kind, g in lost.items() if isinstance(g, dict)] if isinstance(lost, dict) else []),
         ("attachmentsSkippedReasons", [_noted(why, reason_label(why), n, missing=n) for why, n in sorted(skipped.items())]),
@@ -1065,7 +1078,7 @@ def build_batch_rollup_query(
         -- being inlined into every use), which pays for left_out_sql.
         SELECT
             b.batch_id,
-            COUNT(s.id)                                             AS snap_total,
+            COUNT(s.id) FILTER (WHERE NOT g.made_good)              AS snap_total,
             COUNT(*) FILTER (
                 WHERE s.status::text = 'COMPLETED'
                   AND {pending_copy_sql(snapshot_expr='s.id')}
@@ -1074,9 +1087,9 @@ def build_batch_rollup_query(
             COUNT(*) FILTER (
                 WHERE COALESCE(e.doc->>'skipped_concurrent', 'false') = 'true'
             )                                                       AS snap_skipped,
-            {PARTIAL_REASON_SQL.replace('s.extra_data', 'e.doc')},
-            COUNT(*) FILTER (WHERE s.status::text = 'PARTIAL')      AS snap_partial,
-            COUNT(*) FILTER (WHERE s.status::text = 'FAILED')       AS snap_failed,
+            {PARTIAL_REASON_SQL.replace('s.extra_data', 'e.doc').replace('(WHERE ', '(WHERE NOT g.made_good AND ')},
+            COUNT(*) FILTER (WHERE s.status::text = 'PARTIAL' AND NOT g.made_good) AS snap_partial,
+            COUNT(*) FILTER (WHERE s.status::text = 'FAILED' AND NOT g.made_good)  AS snap_failed,
             COUNT(*) FILTER (WHERE s.status::text IN ('QUEUED','IN_PROGRESS')
                                   OR NOT ({pending_copy_sql(snapshot_expr='s.id')}))
                                                                     AS snap_pending,
@@ -1094,6 +1107,14 @@ def build_batch_rollup_query(
         FROM batches b
         LEFT JOIN snapshots s ON s.job_id = ANY(b.job_ids)
         LEFT JOIN LATERAL (SELECT s.extra_data::jsonb AS doc OFFSET 0) e ON TRUE
+        -- An incomplete attempt whose resource a later job or retry of this same run backed up completely is no
+        -- incomplete backup: the drilldown shows the later one. CASE: only incomplete rows pay for the lookup.
+        LEFT JOIN LATERAL (SELECT CASE WHEN s.status::text IN ('PARTIAL','FAILED') THEN EXISTS (
+            SELECT 1 FROM snapshots good
+             WHERE good.resource_id = s.resource_id AND good.created_at > s.created_at
+               AND good.job_id = ANY(b.job_ids) AND good.status::text = 'COMPLETED'
+               AND COALESCE(good.extra_data->>'skipped_concurrent', 'false') <> 'true'
+            ) ELSE false END AS made_good OFFSET 0) g ON TRUE
         GROUP BY 1
     ),
     parts_roll AS (

@@ -260,6 +260,23 @@ def test_crash_resume_uses_whole_groups_and_restores_counts(monkeypatch, tmp_pat
             assert not _RecordingWriter.calls
 
 
+def test_attachments_the_backup_never_had_are_counted_once_also_after_a_crash(monkeypatch, tmp_path):
+    class Gaps(_RecordingWriter):
+        async def write(self, group, workdir, **kwargs):
+            result = await super().write(group, workdir, **kwargs)
+            result.part_counts = {path: (n, 1) for path, (n, _) in result.part_counts.items()}
+            return result
+
+    monkeypatch.setattr(pst_export, "MailPstWriter", Gaps)
+    items, checkpoints = [_mk_item(i) for i in range(3)], []
+    first = asyncio.run(_mk_orchestrator(items, checkpoints, tmp_path).run())
+    for result in (first, _resume(items, tmp_path, checkpoints[-1])):
+        assert result["status"] == "done" and result["messages_with_skipped_attachments"] == 1
+        assert not any(result["failed_counts_by_type"].values())
+    older = {k: v for k, v in checkpoints[-1].items() if k != "attachment_gaps"}   # written by the build before
+    assert _resume(items, tmp_path, older)["messages_with_skipped_attachments"] == 0
+
+
 def test_early_upload_failure_keeps_group_retryable(monkeypatch, tmp_path, storage):
     monkeypatch.setenv("PST_GROUP_FLUSH_AT", "2")
     monkeypatch.setattr(pst_export, "MailPstWriter", _RecordingWriter)

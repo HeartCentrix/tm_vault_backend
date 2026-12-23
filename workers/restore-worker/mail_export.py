@@ -7,6 +7,7 @@ per-folder streaming writer.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -27,7 +28,7 @@ if os.path.isdir(_SHARED) and _SHARED not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))  # parent so `import shared.X` works
 
 from shared.mime_builder import _parse_date, build_eml, build_eml_streaming  # noqa: E402
-from shared.restore_passes import item_done  # noqa: E402
+from shared.restore_passes import item_done, item_failed  # noqa: E402
 from shared.mbox_writer import iter_mbox_message  # noqa: E402
 from shared.file_path_sanitize import sanitize_arcname  # noqa: E402
 
@@ -101,7 +102,7 @@ class FolderExportTask:
         from mail_fetch import fetch_message
         return await fetch_message(item, self.shard, self.source_container)
 
-    async def _build_eml_for_item(self, item, *, output=None):
+    async def _build_eml_for_item(self, item, *, output=None, left_out=None):
         msg_json = await self._fetch_message(item)
         if msg_json is None:
             raise FileNotFoundError("message body unavailable")
@@ -111,7 +112,7 @@ class FolderExportTask:
         from mail_fetch import _normalize_containers, _row_containers, gather_attachments, gather_item_attachments
         containers = _normalize_containers(self.source_container, _row_containers(item))
         attachments = await gather_attachments(paths, self.shard, containers, self.include_attachments)
-        attachments.extend(await gather_item_attachments(rich, self.shard, containers, self.include_attachments))
+        attachments.extend(await gather_item_attachments(rich, self.shard, containers, self.include_attachments, left_out))
         if not attachments:
             return msg_json, build_eml(msg_json, attachments=[])
         # The ZIP entry cannot be rolled back once its first byte is sent.
@@ -126,7 +127,8 @@ class FolderExportTask:
             output.write(chunk)
         return msg_json, None
 
-    def _record_export(self, result, item, size_bytes):
+    def _record_export(self, result, item, size_bytes, left_out=()):
+        """``left_out``: (name, why) of mails inside this one that could not be put into it."""
         from shared.mail_raw import attachments_skipped_at_backup
 
         result.exported_count += 1
@@ -140,25 +142,28 @@ class FolderExportTask:
         )
         skipped = (attachments_skipped_at_backup(item) and not rows
                    and not getattr(item, "attachment_blob_paths", None))
-        if self.include_attachments and (skipped or unresolved):
-            reason = "attachments_skipped_at_backup" if skipped else "unresolved_attachment"
+        if left_out:
+            reason = "left out: " + ", ".join(f"{att} ({why})" for att, why in left_out)
             result.failed_items.append({"id": item.external_id, "name": name, "error": reason})
+            item_failed(getattr(item, "id", item.external_id), item.external_id, name, reason, cause="stored_file_damaged")
             if self.manifest:
                 self.manifest.record_partial(**fields, error=reason)
-        elif self.manifest:
-            self.manifest.record_success(**fields)
+        elif self.manifest:   # an attachment the backup never had is no failure of this export: it is said (manual_actions)
+            self.manifest.record_success(**fields, note="attachments_skipped_at_backup"
+                                         if self.include_attachments and (skipped or unresolved) else None)
 
     async def _messages(self, result):
         async def prepare(item, spool):
+            left_out = []
             try:
-                msg, data = await self._build_eml_for_item(item, output=spool)
+                msg, data = await self._build_eml_for_item(item, output=spool, left_out=left_out)
                 if data is not None:
                     spool.write(data)
                 sender = ((msg.get("from") or msg.get("sender") or {}).get("emailAddress") or {})
                 sent = _parse_date(msg.get("sentDateTime")) or _parse_date(msg.get("receivedDateTime"))
                 if sent and not sent.tzinfo:
                     sent = sent.replace(tzinfo=timezone.utc)
-                return (sender.get("address") or "unknown@unknown", int(sent.timestamp()) if sent else 0)
+                return (sender.get("address") or "unknown@unknown", int(sent.timestamp()) if sent else 0), left_out
             except Exception as exc:
                 return exc
             finally:
@@ -178,11 +183,13 @@ class FolderExportTask:
                         error = f"{type(info).__name__}: {info}"
                         name = getattr(item, "name", "")
                         result.failed_items.append({"id": item.external_id, "name": name, "error": error})
+                        item_failed(getattr(item, "id", item.external_id), item.external_id, name, error, cause="stored_file_damaged")
                         if self.manifest:
                             self.manifest.record_failure(item_id=item.external_id, name=name,
                                                          folder=self.folder_name, error=error)
                         continue
-                    self._record_export(result, item, spool.tell())
+                    info, left_out = info
+                    self._record_export(result, item, spool.tell(), left_out)
                     spool.seek(0)
                     yield item, spool, info
 
@@ -251,8 +258,6 @@ class _ZipBuffer:
 
 
 async def _member_bytes(member, default_shard, block_size):
-    if len(member) == 2 and callable(member[1]):   # built only when its turn comes (a group post)
-        member = member[0], member[1]()
     if len(member) == 2 and hasattr(member[1], "__aiter__"):
         async with aclosing(member[1]) as chunks:
             async for chunk in chunks:
@@ -314,6 +319,13 @@ async def _zip_chunks(members, source, manifest, block_size):
     suffixes = {}
     with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
         async for member in _iter_members(members):
+            if len(member) == 2 and callable(member[1]):   # built only when its turn comes (a group post)
+                content = member[1]()
+                if inspect.isawaitable(content):   # checked first: an entry cannot be taken back once it is open
+                    content = await content
+                    if content is None:
+                        continue   # left out, and named by who checked it
+                member = member[0], content
             name = _confine_arcname(member[0].replace("\x00", "_"))
             if not name or ".." in name.split("/") or name.startswith("/"):
                 raise ValueError("Invalid ZIP member name")
@@ -358,7 +370,8 @@ async def stream_zip_to_block_blob(
     """Stream ZIP64 to staged blocks or multipart storage.
 
     Members are (name, bytes or async stream), (name, function returning an async stream,
-    called when its turn comes), (name, "inline", bytes), or
+    called when its turn comes; or an async function returning it, bytes, or None to leave
+    the member out), (name, "inline", bytes), or
     (name, container, path[, source_shard[, plaintext_size]]).
     """
     if block_size <= 0:
@@ -560,6 +573,7 @@ class MailExportOrchestrator:
                 "dest_shard_index": dest_shard_index,
                 "exported_count": self.manifest.exported_count if self.manifest else sum(fr.exported_count for fr in results),
                 "failed_count": failures,
+                "messages_with_skipped_attachments": self.manifest.noted_count if self.manifest else 0,
                 "folder_count": len(groups),
                 "status": status,
                 "manifest": json.loads(manifest_data) if self.manifest else None,

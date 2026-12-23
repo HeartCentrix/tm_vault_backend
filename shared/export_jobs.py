@@ -61,10 +61,15 @@ async def export_dispatch(db, job, resource, bus):
 def export_availability(job, *, now=None):
     """Describe download access independently of job history and physical GC.
 
-    Match the one-day export lifecycle in ops/azure-lifecycle-exports.json
-    and services.exports_cleanup. The same limit applies to direct file
-    links, without ever expiring the underlying backup.
+    A finished export can be downloaded for settings.EXPORT_DOWNLOAD_EXPIRY_HOURS
+    after it finished; 0, the default: always, as long as the file exists. The
+    same limit applies to direct file links, without ever expiring the backup.
+    On Azure the file itself goes after a day (ops/azure-lifecycle-exports.json).
     """
+    from shared.config import settings
+    hours = settings.EXPORT_DOWNLOAD_EXPIRY_HOURS
+    if hours <= 0:
+        return {}
     # Older restore jobs persisted camelCase specs. Recognize them here
     # without changing how current workers claim or cancel jobs.
     legacy = (getattr(job, "type", None) == JobType.RESTORE
@@ -82,9 +87,7 @@ def export_availability(job, *, now=None):
         return {"exportExpired": True}
     if anchor.tzinfo is None:
         anchor = anchor.replace(tzinfo=timezone.utc)
-    hours = 24
     if (job.spec or {}).get("kind") == "chat_export_thread":
-        from shared.config import settings
         hours = min(hours, settings.chat_export_blob_ttl_hours, settings.chat_export_sas_ttl_hours)
     deadline = anchor.astimezone(timezone.utc) + timedelta(hours=max(0, hours))
     return {"exportExpiresAt": deadline.isoformat(),

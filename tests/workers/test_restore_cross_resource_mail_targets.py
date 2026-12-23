@@ -238,27 +238,30 @@ def test_conflicting_parent_receipts_cannot_attach_to_another_message():
         attachment_parent(row)
 
 
+@pytest.mark.parametrize("names, failed, status", [(("clean", "partial"), 1, "PARTIAL"), (("clean", "also clean"), 0, "COMPLETED")])
 @pytest.mark.parametrize("handler", ["restore_in_place", "restore_cross_user", "restore_cross_resource"])
-async def test_missing_at_backup_is_counted_per_message_in_legacy_restore(handler, monkeypatch):
+async def test_missing_at_backup_is_said_per_message_and_no_failure_in_legacy_restore(handler, names, failed, status, monkeypatch):
+    """Only the mail that lost two attachments of the backup is a failure; both lack what the backup never had."""
     monkeypatch.setattr(_rw.settings, "MAIL_RESTORE_V2_ENABLED", False)
     target = _resource("MAILBOX")
     worker = _caller_worker(target)
     items = [SimpleNamespace(id=uuid.uuid4(), item_type="EMAIL", name=n, snapshot_id=uuid.uuid4(),
                              external_id=n, extra_data={"attachments_skipped": "attachment_list_404"})
-             for n in ("clean", "partial")]
+             for n in names]
     spec = {"targetUserId": str(target.id), "targetResourceId": str(target.id)}
     result = await getattr(worker, handler)(_caller_session(target), items, {}, spec)
-    assert (result["restored_count"], result["failed_count"]) == (2, 2)
+    assert (result["restored_count"], result["failed_count"]) == (2, failed)
     assert any("2 message(s)" in note and "backup" in note for note in result["manual_actions"])
-    assert any("2 mail attachment(s)" in note for note in result["manual_actions"])
-    assert _rw.decide_restore_terminal_status(result["restore_type"], result).status.value == "PARTIAL"
+    assert any("2 mail attachment(s)" in note for note in result["manual_actions"]) == bool(failed)
+    assert _rw.decide_restore_terminal_status(result["restore_type"], result).status.value == status
 
 
 async def test_legacy_skip_receipt_requires_missing_children(legacy_mail):
     worker, item, _ = legacy_mail
     item.extra_data = {"attachments_skipped": "source_gone_404"}
+    _rw.bind_job("job", None)
     result = await worker._restore_email_to_mailbox(_AttGraph(), _resource("MAILBOX"), item, session=None)
-    assert result == _rw.MailAttachmentResult(0, True)
+    assert result == _rw.MailAttachmentResult(0, True) and _rw.failed_items() == []
 
 @pytest.mark.parametrize("handler", ["restore_cross_user", "restore_cross_resource"])
 @pytest.mark.parametrize("resumed", [False, True])

@@ -97,14 +97,16 @@ def resumed_since() -> Optional[datetime]:
     return since if since.tzinfo else since.replace(tzinfo=timezone.utc)
 
 
-def item_failed(item_id, external_id, name, reason, link=None, error=None) -> None:
+def item_failed(item_id, external_id, name, reason, link=None, error=None, cause=None) -> None:
     """``link``: where the user still finds the item (a link attachment's address), never cut."""
+    # ``cause``: its key in shared/exclusion_side when it is not about an answer of Microsoft.
     # ``error``: its provider_error record when it was handled earlier; else the one being handled now, if there is one.
-    error = error or provider_error.note(sys.exc_info()[1], "restore_item", item=item_id)
+    error = error or cause is None and provider_error.note(sys.exc_info()[1], "restore_item", item=item_id)
     failed = _FAILED.get()
     if failed is not None and len(failed) < FAILED_ITEMS_CAP:
         failed.append({"item_id": str(item_id), "external_id": external_id, "name": name,
-                       "reason": str(reason or "")[:300], **({"link": link} if link else {}), **provider_error.ref(error)})
+                       "reason": str(reason or "")[:300], **({"link": link} if link else {}),
+                       **({"cause": cause} if cause else {}), **provider_error.ref(error)})
 
 
 def failed_items() -> list:

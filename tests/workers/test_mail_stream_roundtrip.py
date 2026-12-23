@@ -70,6 +70,18 @@ def export(store, items, fmt, split=100000, checkpoint=None):
     return result, {name: archive.read(name) for name in archive.namelist() if name != "_MANIFEST.json"}
 
 
+def test_mail_whose_attachments_the_backup_never_had_completes_and_is_counted():
+    store, gap = Store(), row(1)
+    gap.extra_data["attachments_skipped"] = "mime_refused_403"
+    never_read = SimpleNamespace(item_type="EMAIL_ATTACHMENT", name="photo.jpg", blob_path=None, extra_data={"attachment_kind": "fileattachment"})
+    unread = row(2)
+    unread._email_attachment_items = [never_read]
+    result, files = export(store, [row(0), gap, unread], "EML")
+    assert (result["status"], result["exported_count"], result["failed_count"], len(files)) == ("COMPLETED", 3, 0, 3)
+    assert result["messages_with_skipped_attachments"] == 2
+    assert [i.get("note") for i in result["manifest"]["items"]] == [None, "attachments_skipped_at_backup", "attachments_skipped_at_backup"]
+
+
 def parse(files, fmt, tmp_path):
     if fmt == "EML":
         return [BytesParser(policy=policy.default).parsebytes(data) for data in files.values()]
@@ -158,8 +170,9 @@ def test_unresolved_file_keeps_body_and_reports_gap(tmp_path):
     item = row(0)
     item._email_attachment_items = [SimpleNamespace(name="missing", extra_data={}, blob_path=None)]
     result, files = export(Store(), [item], "EML")
-    assert result["exported_count"] == result["failed_count"] == 1
-    assert result["manifest"]["items"][0]["status"] == "partial"
+    # the backup never had its bytes: said, and no failure of the export
+    assert result["exported_count"] == result["messages_with_skipped_attachments"] == 1 and result["failed_count"] == 0
+    assert result["manifest"]["items"][0]["note"] == "attachments_skipped_at_backup"
     message, = parse(files, "EML", tmp_path)
     assert "message 0" in message.get_content()
 

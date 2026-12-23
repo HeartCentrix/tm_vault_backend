@@ -751,7 +751,8 @@ def _calendar_failure_actions(incomplete_series: int) -> List[str]:
 
 
 def _mail_attachment_failure_actions(n: int, skipped_messages: int = 0) -> List[str]:
-    """Report known replay failures separately from unknown source file counts."""
+    """Report known replay failures separately from unknown source file counts. ``skipped_messages``: the backup never had
+    these attachments, so nothing of it is lost: said, but the job is not PARTIAL for it."""
     actions = []
     if n:
         actions.append(f"{n} mail attachment(s), original sender(s) or date(s) could not be restored; their messages were "
@@ -1921,7 +1922,7 @@ class RestoreWorker:
                     if item.item_type in ("EMAIL",):
                         att_failed, skipped = await self._restore_email_to_mailbox(graph_client, resource, item, session=session)
                         mail_capture_gaps += int(skipped)
-                        if att_failed or skipped:
+                        if att_failed:
                             failed_count += 1
                             mail_attachment_failures += att_failed
                     elif self._is_sharepoint_file(resource, item):
@@ -2264,7 +2265,7 @@ class RestoreWorker:
                 elif item.item_type == "EMAIL":
                     att_failed, skipped = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
                     mail_capture_gaps += int(skipped)
-                    if att_failed or skipped:
+                    if att_failed:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif self._is_sharepoint_file(target_resource, item):
@@ -2372,7 +2373,7 @@ class RestoreWorker:
                         "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX", "USER_MAIL"):
                     att_failed, skipped = await self._restore_email_to_mailbox(graph_client, target_resource, item, session=session)
                     mail_capture_gaps += int(skipped)
-                    if att_failed or skipped:
+                    if att_failed:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif target_resource.type.value == "ONEDRIVE":
@@ -2724,6 +2725,7 @@ class RestoreWorker:
                              + result.get("item_counts_by_type", {}).get("ARCHIVE_ITEM", 0),
             "failed_count": sum(result.get("failed_counts_by_type", {}).values()),
             "skipped_count": sum(result.get("skipped_counts_by_type", {}).values()),
+            "manual_actions": _mail_attachment_failure_actions(0, result.get("messages_with_skipped_attachments", 0)),
             "export_type": "PST",
             "blob_path": result.get("blob_path"),
             "container": result.get("container"),
@@ -3094,6 +3096,7 @@ class RestoreWorker:
             return {
                 "exported_count": result["exported_count"],
                 "failed_count": max(result["failed_count"], mail_manifest.failed_count),
+                "manual_actions": _mail_attachment_failure_actions(0, result.get("messages_with_skipped_attachments", 0)),
                 "export_type": fmt,
                 "blob_path": result["blob_path"],
                 "manifest": result.get("manifest"),
@@ -3845,10 +3848,7 @@ class RestoreWorker:
                 print(f"[{self.worker_id}] attachment replay failed {att.name}: {type(e).__name__}: {e}")
                 provider_error.note(e, "restore_mail_attachment", item=getattr(att, "id", None))
                 att_failed += 1
-        skipped = not att_items and attachments_skipped_at_backup(item)
-        if skipped:
-            item_failed(item.id, item.external_id, getattr(item, "name", None), "attachments_skipped_at_backup")
-        return MailAttachmentResult(att_failed, skipped)
+        return MailAttachmentResult(att_failed, not att_items and attachments_skipped_at_backup(item))
 
     @staticmethod
     def _conflict_path_prefix(conflict_mode: str) -> str:

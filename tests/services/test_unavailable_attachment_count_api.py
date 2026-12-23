@@ -51,8 +51,10 @@ def test_chat_export_status_and_sse_carry_the_count():
     assert '"unavailableAttachmentCount": summary.get("unavailable_attachment_count", 0)' in sse
 
 
-def test_expired_activity_preserves_completion():
+def test_expired_activity_preserves_completion(monkeypatch):
     from datetime import datetime
+    from shared.config import settings
+    monkeypatch.setattr(settings, "EXPORT_DOWNLOAD_EXPIRY_HOURS", 24)
     from shared.models import JobType, JobStatus
     row = _helper("services/audit-service/main.py", "_job_activity_row", _running_job_cache={},
                   _JOB_STATUS_LABELS={JobStatus.COMPLETED: "Done"}, _compute_details=lambda job, issue: "Completed")

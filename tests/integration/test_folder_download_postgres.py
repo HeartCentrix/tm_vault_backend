@@ -28,7 +28,7 @@ class Store:
         return {"success": True}
 
 
-async def archive(rows, sid):
+async def archive(rows, sid, left_out=0):
     from file_export import FileExportOrchestrator
     store = Store()
     # The destination is on a different backend. Reading through it would
@@ -48,10 +48,11 @@ async def archive(rows, sid):
         path_max_len=260, sanitize_chars=":", preserve_tree=True,
         checkpoint={"completed_folders": ["HR_20%/2025"]},
     ).run()
-    assert result["output_mode"] == "zip" and not result["failed_count"]
+    assert result["output_mode"] == "zip" and result["failed_count"] == left_out
     with zipfile.ZipFile(io.BytesIO(store.data)) as z:
         paths = [path for path in z.namelist() if path != "_MANIFEST.json"]
-        assert len(paths) == len(set(paths)) == len(rows)
+        assert len(paths) == len(set(paths)) == len(rows) - left_out
+        assert [i["error"] for i in result["manifest"]["items"] if i["status"] == "failed"] == ["stored size/fingerprint mismatch"] * left_out
         return {path: z.read(path) for path in paths}
 
 
@@ -108,8 +109,7 @@ async def test_expand_latest_before_matching_folder_and_exclusions(db, kind, sta
     if kind != "EMAIL":
         assert await archive(single, new) == {"HR_20%/2025/nested": b"nested"}
         single[0].content_checksum = hashlib.sha256(b"broken").hexdigest()
-        with pytest.raises(ValueError, match="checksum"):
-            await archive(single, new)
+        assert await archive(single, new, left_out=1) == {}   # not what was stored: named, never delivered
         single[0].blob_path = None
         single[0].extra_data = {"raw": {"name": "metadata"}}
         with pytest.raises(RuntimeError, match="not_yet_backed_up"):

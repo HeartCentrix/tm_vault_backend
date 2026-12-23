@@ -488,6 +488,8 @@ def test_expiry_does_not_disclose_foreign_exports():
 def test_expired_chat_sse_and_json_hide_the_link(monkeypatch):
     from datetime import datetime
     from shared import security
+    from shared.config import settings
+    monkeypatch.setattr(settings, "EXPORT_DOWNLOAD_EXPIRY_HOURS", 24)
     parent, chats, snap = _chats_world(VICTIM)
     job = _chat_job(TENANT_A, uuid.uuid4(), resource=chats, snapshot=snap)
     job.updated_at = datetime(2000, 1, 1)

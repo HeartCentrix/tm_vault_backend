@@ -40,6 +40,8 @@ _SAYS_IT = {
     "mail_folder_not_read": (BACKUP, "folder", "of the mailbox not read completely"),
     "group_attachments_left": (BACKUP, "conversation", "of the group still to be read"),
     "link_left": (BACKUP, "link", "not asked for yet"),
+    "stored_file_damaged": (BACKUP, "file", "whose stored copy is not what the backup recorded"),
+    "part_unfinished": (BACKUP, "item", "of a notebook or workspace not finished"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
     "unlisted": (UNCLASSIFIED, "file", "counted without a stored reason"),
     **dict.fromkeys((
@@ -64,6 +66,7 @@ _WITH_ANSWER = {
     "link_refused": (MICROSOFT, "link", "Microsoft refuses to give the address of"),
     "link_failed": (MICROSOFT, "link", "Microsoft refuses to give the address of"),
     "group_attachment_refused": (MICROSOFT, "attachment", "of group posts refused by Microsoft"),
+    "part_not_read": (MICROSOFT, "item", "of a notebook or workspace Microsoft did not hand out"),
     "restore_item": (MICROSOFT, "item", "not accepted by Microsoft"),
     "onedrive_owner_left": (TENANT, "file", "in the locked OneDrive of someone who left"),
     "onedrive_locked": (TENANT, "file", "in a locked OneDrive"),

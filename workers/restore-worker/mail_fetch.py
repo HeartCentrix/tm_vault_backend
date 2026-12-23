@@ -88,6 +88,7 @@ _SHARED = os.path.abspath(os.path.join(_HERE, "..", "..", "shared"))
 if os.path.isdir(_SHARED) and os.path.dirname(_SHARED) not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))
 
+from shared.drive_integrity import DAMAGED  # noqa: E402
 from shared.mime_builder import AttachmentRef  # noqa: E402
 from shared.mail_raw import email_blob_reader, load_mail_raw  # noqa: E402
 
@@ -98,7 +99,12 @@ class AttachmentUnavailable(RuntimeError):
     """A captured attachment (it has ``blob_path``) could not be read back —
     storage outage or lost blob. Fails the whole message so the export
     counts it and ends PARTIAL; rows the backup never captured (no
-    ``blob_path`` / ``inline_b64``) are still skipped quietly."""
+    ``blob_path`` / ``inline_b64``) are still skipped quietly. ``why``: the
+    same for the customer, when it is known."""
+
+    def __init__(self, message, why=None):
+        super().__init__(message)
+        self.why = why
 
 
 async def fetch_message(item, shard, source_container: ContainerCandidates) -> Optional[dict]:
@@ -245,7 +251,7 @@ async def read_attachment_bytes(att, source_container: ContainerCandidates):
         raise AttachmentUnavailable("attachment storage unavailable")
     if expected:
         if (size is not None and len(data) != size) or hashlib.sha256(data).hexdigest() != expected:
-            raise AttachmentUnavailable("attachment receipt mismatch")
+            raise AttachmentUnavailable("attachment receipt mismatch", DAMAGED)
     elif not data and (size or not path):
         raise AttachmentUnavailable("unverified empty attachment")
     return data
@@ -267,6 +273,7 @@ async def gather_item_attachments(
     shard,
     source_container: ContainerCandidates,
     include_attachments: bool = True,
+    left_out: Optional[list] = None,
 ) -> List[AttachmentRef]:
     """Rebuild ``itemAttachment`` (mail-in-mail) rows as ``message/rfc822``
     :class:`AttachmentRef` objects so a nested email embeds natively in the
@@ -280,7 +287,9 @@ async def gather_item_attachments(
     The nested email's stored JSON bytes come from ``blob_path`` (downloaded via
     the same ``_download_first_hit`` machinery used for file attachments) or,
     when the backup inlined a small nested message, from
-    ``extra_data.inline_b64``. Corrupt captured data fails that message.
+    ``extra_data.inline_b64``. One that cannot be used gives way to a small text
+    file with its name, and (name, why) is added to ``left_out``; without that
+    list it fails the message.
     """
     import json as _json
     import os as _os
@@ -306,14 +315,21 @@ async def gather_item_attachments(
         name = getattr(att, "name", "?")
         try:
             raw = await read_attachment_bytes(att, source_container)
-            if not raw or len(raw) > max_bytes:
-                raise AttachmentUnavailable(f"itemAttachment {name}: empty or over size limit")
+            if raw is None:
+                continue   # the backup never had it: the export says so
+            if not raw:
+                raise AttachmentUnavailable(f"itemAttachment {name}: empty")
+            if len(raw) > max_bytes:
+                raise AttachmentUnavailable(f"itemAttachment {name}: over size limit", "over the size limit of this export")
             nested = _json.loads(raw.decode("utf-8"))
             out.append(build_nested_message_attachment(nested))
-        except AttachmentUnavailable:
-            raise
         except Exception as exc:
-            raise AttachmentUnavailable(f"itemAttachment {name}: invalid nested message") from exc
+            if left_out is None:
+                raise exc if isinstance(exc, AttachmentUnavailable) else AttachmentUnavailable(
+                    f"itemAttachment {name}: invalid nested message") from exc
+            why = getattr(exc, "why", None) or "stored content is not readable"
+            left_out.append((name, why))
+            out.append(AttachmentRef(f"{name}.txt", "text/plain", f"Attachment '{name}' is missing: {why}.".encode()))
     return out
 
 

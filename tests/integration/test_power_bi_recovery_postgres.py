@@ -2,8 +2,9 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
+import httpx
 import pytest
 
 from test_chat_catalogue_postgres import store
@@ -14,10 +15,9 @@ from shared import models
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.parametrize("case,counted", [("resume", False), ("corrupt", False), ("missing_id", False), ("ambiguous", False),
-                                          ("missing_definition", False), ("missing_definition", True)])
-async def test_power_bi_workspace_replay(store, bw, monkeypatch, case, counted):
-    monkeypatch.setattr(bw, "REPORT_NEW_GAPS", counted)
+@pytest.mark.parametrize("case", ["resume", "corrupt", "missing_id", "ambiguous", "missing_definition", "refused_definition", "busy_definition"])
+async def test_power_bi_workspace_replay(store, bw, monkeypatch, case):
+    gap = {"missing_definition": "part_not_read", "refused_definition": "part_not_read_403", "busy_definition": "part_not_read_503"}.get(case)
     objects = {}
     source = NS(id=store.resource, display_name="Workspace", external_id="source", extra_data={})
     tenant = NS(id=store.tenant)
@@ -37,6 +37,9 @@ async def test_power_bi_workspace_replay(store, bw, monkeypatch, case, counted):
     async def fetch(workspace, item, **kwargs):
         if item == "m" and case == "missing_definition":
             return {}
+        if item == "m" and gap:
+            answer = httpx.Response(int(gap[-3:]), request=httpx.Request("POST", "https://api.fabric.microsoft.com/v1/x"))
+            raise httpx.HTTPStatusError("no", request=answer.request, response=answer)
         return {"definition": definitions[item]}
 
     async def upload(container, path, body, shard):
@@ -71,10 +74,13 @@ async def test_power_bi_workspace_replay(store, bw, monkeypatch, case, counted):
 
     snap, result = await capture()
     assert result["item_count"] == 2
-    if case == "missing_definition":
-        # decision D3: not counted, as on master; or counted, as on dev-ak
-        assert (snap.delta_tokens_json or {}).get("files_failed", 0) == int(counted)
+    if gap:
+        # named; the run is only owed (PARTIAL) when Microsoft was busy, not when it refused or sent nothing usable
+        assert snap.extra_data["capture_gaps"].pop(gap) == {"count": 1, "names": ["Model A"], "providerError": ANY}
+        assert snap.extra_data["capture_gaps"] == {}
+        assert (snap.delta_tokens_json or {}).get("files_failed", 0) == int(case == "busy_definition")
     else:
+        assert "capture_gaps" not in snap.extra_data
         _, unchanged = await capture()
         assert unchanged["item_count"] == 0
         definitions["r"]["parts"][0]["payload"] = "W10="
@@ -88,7 +94,7 @@ async def test_power_bi_workspace_replay(store, bw, monkeypatch, case, counted):
     model = next(item for item in items if item.external_id == "m")
     if case == "corrupt":
         objects[model.blob_path] = objects[model.blob_path].replace(b"e30=", b"W10=")
-    elif case != "missing_definition":
+    elif not gap:
         assert json.loads(objects[model.blob_path])["definition"] == definitions["m"]
 
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "workers/restore-worker"))
@@ -103,7 +109,7 @@ async def test_power_bi_workspace_replay(store, bw, monkeypatch, case, counted):
         assert {item.id for item in listing.content} == {str(item.id) for item in point}
         assert all(item.blobPath for item in listing.content)
         assert sum(item.metadata["restore_supported"] for item in listing.content) == (
-            1 if case == "missing_definition" else 2
+            1 if gap else 2
         )
     if case == "resume":
         # Deletions remove the earlier version from the assembled point.
@@ -155,3 +161,40 @@ async def test_power_bi_workspace_replay(store, bw, monkeypatch, case, counted):
     assert client.rebind_report_in_group.await_count == 2
     client.rebind_report_in_group.assert_awaited_with("target", "new-r", "new-m")
     assert all(row[0] == "done" for row in (await receipts.load()).values())
+
+
+@pytest.mark.parametrize("status,owed", [(403, 0), (503, 1)])
+async def test_a_dataflow_list_that_cannot_be_read_is_named_and_deletes_nothing(store, bw, monkeypatch, status, owed):
+    """The workspace is still backed up. What the last backup knows of its dataflows is not marked as deleted."""
+    answer = httpx.Response(status, request=httpx.Request("GET", "https://api.powerbi.com/v1.0/myorg/groups/g/dataflows"))
+    dataflows = AsyncMock(return_value=[{"objectId": "d", "name": "Flow"}])
+    one = AsyncMock(return_value={"definition": {"parts": [{"path": "a", "payload": "e30="}]}})
+    client = NS(refresh_token=None, scan_workspaces=AsyncMock(side_effect=RuntimeError("no admin")), get_item_definition=one,
+                list_reports_in_group=AsyncMock(return_value=[]), list_dashboards_in_group=AsyncMock(return_value=[]),
+                list_datasets_in_group=AsyncMock(return_value=[]), list_dataflows_in_group=dataflows)
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id, worker.get_power_bi_client = "test", lambda _: client
+    monkeypatch.setattr(bw, "azure_storage_manager", NS(get_shard_for_resource=lambda *args: None, get_container_name=lambda *args: "power-bi",
+                                                        build_blob_path=lambda *args: "/".join(args)))
+    monkeypatch.setattr(bw, "upload_blob_with_retry", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(bw, "async_session_factory", store.factory)
+    source = NS(id=store.resource, display_name="Workspace", external_id="g", extra_data={"workspace_id": "g"})
+
+    async def capture():
+        scope = await store.new_scope()
+        async with store.factory.begin() as session:
+            snap = await session.get(models.Snapshot, scope.snapshot_id)
+            snap.extra_data = {}
+            await worker.backup_power_bi_workspace(None, source, snap, NS(id=store.tenant), {})
+            snap.status = models.SnapshotStatus.COMPLETED
+        return snap
+
+    assert "capture_gaps" not in (await capture()).extra_data
+    dataflows.side_effect = httpx.HTTPStatusError("no", request=answer.request, response=answer)
+    snap = await capture()
+    assert snap.extra_data["capture_gaps"][f"part_not_read_{status}"]["names"] == ["List of dataflows"]
+    assert (snap.delta_tokens_json or {}).get("files_failed", 0) == owed
+    assert "POWER_BI_DATAFLOW:d" in (await worker._get_power_bi_previous_state(source.id))["items"]
+    dataflows.side_effect, dataflows.return_value = None, []
+    await capture()
+    assert "POWER_BI_DATAFLOW:d" not in (await worker._get_power_bi_previous_state(source.id))["items"]   # read, and gone

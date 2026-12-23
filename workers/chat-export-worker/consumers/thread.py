@@ -99,12 +99,14 @@ class BlobAttachmentSource(AttachmentSource):
             if head in {"tenant-data", "exports", "chat-blobs"}:
                 container, path = head, tail
 
-        # Probe size up-front (informational only — the consumer
-        # doesn't currently use it but downstream callers might).
+        # Probe size up-front: the packager leaves out a file whose
+        # content has another length. 0: not known.
         size = 0
         try:
             props = await shard.get_blob_properties(container, path)
-            if props:
+            # A sealed object is larger than its content, and its own seal proves the content.
+            sealed = getattr(shard, "head_is_encrypted", None)
+            if props and not (sealed and await sealed(container, path)):
                 size = int(props.get("size") or 0)
         except Exception:
             pass
@@ -115,6 +117,14 @@ class BlobAttachmentSource(AttachmentSource):
                     yield chunk
 
         return _stream(), "application/octet-stream", size
+
+
+def settled_result(summary: dict, messages: int):
+    """(status, outcome fields of jobs.result): PARTIAL, naming them, when attachments the backup has were left out."""
+    left_out = summary.get("left_out") or []
+    return (JobStatus.PARTIAL if left_out else JobStatus.COMPLETED), {
+        "exported_count": messages, **({"failed_count": len(left_out), "done_with_errors": True, "failed_items": [
+            {"item_id": None, "external_id": None, **x, "cause": "stored_file_damaged"} for x in left_out[:50]]} if left_out else {})}
 
 
 async def _update_job(sess, job_id, **values):
@@ -385,12 +395,13 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None, audi
     # overwrite a cancellation or another owner's terminal result.
     if read_lease is not None:
         read_lease.assert_valid()
+    status, outcome = settled_result(summary, len(render_messages))
     upd = await sess.execute(
         update(Job)
         .where(Job.id == job_id)
         .where(Job.status.in_(_ACTIVE_EXPORT_STATUSES))
         .values(
-            status=JobStatus.COMPLETED,
+            status=status,
             completed_at=datetime.utcnow(),
             result={
                 "export_zip_blob_path": f"{account}/{container}/{blob_path}",
@@ -401,6 +412,7 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None, audi
                 "total_bytes": summary["total_bytes"],
                 "sha256": summary["sha256"],
                 "unavailable_attachment_count": summary.get("unavailable_attachment_count", 0),
+                **outcome,
                 **artifact_route,
             },
         )
@@ -412,7 +424,7 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None, audi
     if audit_fields:
         details = {**audit_fields["details"], "exported_count": len(render_messages),
                    "unavailable_attachment_count": summary.get("unavailable_attachment_count", 0)}
-        await emit_audit_event(action="CHAT_EXPORT_COMPLETED", outcome="SUCCESS", actor_type="WORKER",
+        await emit_audit_event(action="CHAT_EXPORT_COMPLETED", outcome="PARTIAL" if status == JobStatus.PARTIAL else "SUCCESS", actor_type="WORKER",
                                **{**audit_fields, "details": details})
     try:
         await publish(

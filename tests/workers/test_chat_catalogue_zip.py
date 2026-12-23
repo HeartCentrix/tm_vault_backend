@@ -232,12 +232,9 @@ async def test_legacy_missing_binary_never_publishes_truncated_or_duplicate_entr
     selected = {"message-alpha": [missing]}
     write = packager.ThreadPackager("single_thread", "Chat", "chats/Chat", "JSON", Missing()).write(
         message(), attachment_map={} if hosted else selected, hosted_map=selected if hosted else {}, out=out)
-    if partial:
-        with pytest.raises(IOError, match="stream interrupted"):
-            await write
-        return
-    result = await write
+    result = await write   # partial: read to its end before its name is in the ZIP, so it can still be left out
     assert result["unavailable_attachment_count"] == 1
+    assert [i["name"] for i in result["left_out"]] == ["doc.bin"]
     with zipfile.ZipFile(io.BytesIO(out.getvalue())) as zipped:
         assert len(zipped.namelist()) == len(set(zipped.namelist()))
         markers = [name for name in zipped.namelist() if name.endswith(".MISSING.txt")]
@@ -246,3 +243,51 @@ async def test_legacy_missing_binary_never_publishes_truncated_or_duplicate_entr
         manifest = json.loads(zipped.read("_meta/manifest.json"))
         for record in manifest["files"]:
             assert hashlib.sha256(zipped.read(record["path"])).hexdigest() == record["sha256"]
+
+
+class _OldStorage:
+    """The default shard of the old chat exports: attachments by path, sealed ones larger than their content."""
+    def __init__(self, data, size, sealed):
+        self.data, self.size, self.sealed = data, size, sealed
+
+    async def get_blob_properties(self, container, path):
+        return {"size": self.size}
+
+    async def head_is_encrypted(self, container, path):
+        return self.sealed
+
+    async def download_blob_stream(self, container, path):
+        yield self.data
+
+
+async def _old_export(monkeypatch, store, attachments):
+    monkeypatch.setattr(consumer.azure_storage_manager, "get_default_shard", lambda: store)
+    out = io.BytesIO()
+    result = await packager.ThreadPackager("single_thread", "Chat", "chats/Chat", "JSON", consumer.BlobAttachmentSource()).write(
+        message(), attachment_map={"message-alpha": attachments}, hosted_map={}, out=out)
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as zipped:
+        return result, {name: zipped.read(name) for name in zipped.namelist()}
+
+
+async def test_an_old_encrypted_attachment_is_not_measured_by_its_sealed_size(monkeypatch):
+    result, files = await _old_export(monkeypatch, _OldStorage(b"plan", 4 + 62, True), [{"name": "plan.docx", "blob_path": "a"}])
+    assert files["Chat-attachments/plan.docx"] == b"plan"
+    assert result["left_out"] == [] and result["unavailable_attachment_count"] == 0
+
+
+async def test_an_old_attachment_that_is_not_what_was_stored_is_left_out_and_named(monkeypatch):
+    result, files = await _old_export(monkeypatch, _OldStorage(b"plan", 9, False), [
+        {"name": "plan.docx", "blob_path": "a"}, {"name": "pointer.docx", "blob_path": None}])
+    assert "Chat-attachments/plan.docx" not in files and "Chat-attachments/plan.docx.MISSING.txt" in files
+    assert result["left_out"] == [{"name": "plan.docx", "reason": "stored size/fingerprint mismatch"}]   # not the one the backup never had
+    assert result["unavailable_attachment_count"] == 2
+
+
+@pytest.mark.parametrize("left_out, status", [([], "COMPLETED"), ([{"name": "plan.docx", "reason": "stored size/fingerprint mismatch"}], "PARTIAL")])
+async def test_a_chat_export_is_partial_only_when_a_file_was_left_out(left_out, status):
+    from shared.job_outcome import job_outcome
+    settled, result = consumer.settled_result({"unavailable_attachment_count": 1, "left_out": left_out}, 7)
+    assert settled.value == status and ("failed_items" in result) == bool(left_out)
+    shown = job_outcome(SimpleNamespace(type="EXPORT", status=status, result=result))
+    assert shown["exportedCount"] == 7 and shown["failedCount"] == len(left_out)
+    assert [(i["name"], i["side"]) for i in shown.get("failedItems", [])] == [("plan.docx", "backup")] * len(left_out)

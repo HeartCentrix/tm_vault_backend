@@ -558,6 +558,7 @@ class PstExportOrchestrator:
         durable_blobs: list = []
         durable_items: dict = defaultdict(int)
         durable_skips: dict = defaultdict(int)
+        durable_gaps = 0   # mails whose attachments the backup never had
         if self.checkpoint_loader is not None:
             try:
                 prior = await self.checkpoint_loader()
@@ -569,6 +570,7 @@ class PstExportOrchestrator:
                     completed_keys, durable_blobs = keys, blobs
                     durable_items.update(counts)
                     durable_skips.update(skips)
+                    durable_gaps = int(prior.get("attachment_gaps") or 0)
             except Exception as exc:
                 logger.warning("[pst_export] checkpoint load failed: %s", exc)
 
@@ -576,6 +578,7 @@ class PstExportOrchestrator:
         group_blobs: dict = defaultdict(list)
         group_items: dict = defaultdict(int)
         group_skips: dict = defaultdict(int)
+        group_gaps: dict = defaultdict(int)
         failed_keys: set = set()
         item_counts: dict = defaultdict(int, durable_items)
         failed_counts: dict = defaultdict(int)
@@ -601,6 +604,7 @@ class PstExportOrchestrator:
             return name
 
         def _complete(key):
+            nonlocal durable_gaps
             if key in failed_keys or key in completed_keys or not group_blobs.get(key):
                 return
             completed_keys.add(key)
@@ -608,6 +612,7 @@ class PstExportOrchestrator:
             kind = group_metadata[key]["item_type"]
             durable_items[kind] += group_items.pop(key)
             durable_skips[kind] += group_skips.pop(key)
+            durable_gaps += group_gaps.pop(key, 0)
 
         async def _save_checkpoint():
             if self.checkpoint_saver is None:
@@ -619,6 +624,7 @@ class PstExportOrchestrator:
                     "pst_blobs": list(durable_blobs),
                     "item_counts": dict(durable_items),
                     "skipped_counts": dict(durable_skips),
+                    "attachment_gaps": durable_gaps,
                 })
             except Exception as exc:
                 logger.warning("checkpoint save failed: %s", exc)
@@ -757,7 +763,7 @@ class PstExportOrchestrator:
                 # delete the local file. This bounds /tmp regardless of
                 # total mailbox size.
                 for pst_path in write_result.pst_paths:
-                    written, incomplete = write_result.part_counts[pst_path]
+                    written, gaps = write_result.part_counts[pst_path]
                     filename = _reserve_name(pst_path)
                     blob_key = f"pst-exports/{self.job_id}/{filename}"
                     try:
@@ -785,9 +791,10 @@ class PstExportOrchestrator:
                         group_blobs[group_key].append(entry)
                         item_counts[item_type] += written
                         group_items[group_key] += written
+                        group_gaps[group_key] += gaps
                     except Exception as exc:
                         failed_keys.add(group_key)
-                        failed_counts[item_type] += written - incomplete
+                        failed_counts[item_type] += written
                         logger.error("PST upload failed for %s: %s", filename, exc)
                         skipped_groups.append({
                             "key": str(group_key), "filename": filename,
@@ -1155,6 +1162,7 @@ class PstExportOrchestrator:
                 "item_counts_by_type": dict(item_counts),
                 "failed_counts_by_type": dict(failed_counts),
                 "skipped_counts_by_type": dict(skipped_counts),
+                "messages_with_skipped_attachments": durable_gaps + sum(group_gaps.values()),
                 "skipped_groups": skipped_groups,
                 "granularity": self.granularity,
                 "items_processed": items_seen,

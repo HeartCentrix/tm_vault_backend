@@ -153,7 +153,7 @@ class PowerBIClient:
             except (httpx.HTTPError, KeyError) as exc:
                 last_exc = exc
                 await asyncio.sleep(2**attempt)
-        raise RuntimeError(f"Could not acquire Power BI/Fabric token: {last_exc}")
+        raise RuntimeError(f"Could not acquire Power BI/Fabric token: {last_exc}") from last_exc
 
     async def _request(
         self,

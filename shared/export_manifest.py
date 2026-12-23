@@ -16,15 +16,19 @@ class ExportManifestBuilder:
         self._items: list = []
         self._lock = threading.Lock()
 
-    def record_success(self, *, item_id: str, name: str, folder: str, size_bytes: int) -> None:
+    def record_success(self, *, item_id: str, name: str, folder: str, size_bytes: int, note: Optional[str] = None) -> dict:
+        """``note``: what this item does not have because the backup never had it. The export itself is complete.
+        Returns the row: what is found out while the file is written is corrected in it (the manifest is written last)."""
         with self._lock:
-            self._items.append({
+            self._items.append(row := {
                 "id": item_id,
                 "name": name,
                 "folder": folder,
                 "status": "success",
                 "size_bytes": size_bytes,
+                **({"note": note} if note else {}),
             })
+        return row
 
     def record_partial(self, *, item_id: str, name: str, folder: str, size_bytes: int, error: str) -> None:
         """One delivered message with a gap counts as exported and failed."""
@@ -60,6 +64,10 @@ class ExportManifestBuilder:
     @property
     def failed_count(self) -> int:
         return sum(1 for i in self._items if i["status"] in ("failed", "partial"))
+
+    @property
+    def noted_count(self) -> int:
+        return sum(1 for i in self._items if i.get("note"))
 
     def to_json(self) -> bytes:
         payload = {

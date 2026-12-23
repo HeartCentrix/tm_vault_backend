@@ -950,11 +950,10 @@ class MailRestoreEngine:
                     ), resend_5xx=True)   # its create never raises a 5xx: only a PATCH can
                     # The original skip receipt survives retries. No child
                     # row exists to make replay report these missing files.
+                    # Everything the backup has is restored: said, not failed.
                     if (outcome.outcome in ("created", "updated") and not plan.attachments.get(msg.external_id)
                             and attachments_skipped_at_backup(msg)):
                         outcome.skipped_at_backup = True
-                        if outcome.outcome == "created":
-                            outcome.outcome = "partial"
                         outcome.reason = ", ".join(filter(None, [outcome.reason, "attachments_skipped_at_backup"]))
                     item_done()
                     return outcome, None
@@ -993,12 +992,8 @@ class MailRestoreEngine:
             summary[o.outcome] = summary.get(o.outcome, 0) + 1
             summary["attachments_failed"] += o.attachments_failed
             summary["links_in_body"] += o.links_in_body
-            if o.skipped_at_backup:
-                summary["messages_with_skipped_attachments"] += 1
-                if o.outcome == "updated":
-                    # Metadata patch kept an existing message. Do not count a new create.
-                    summary["failed"] += 1
-            if o.outcome in ("failed", "partial") or o.skipped_at_backup:
+            summary["messages_with_skipped_attachments"] += o.skipped_at_backup
+            if o.outcome in ("failed", "partial"):
                 item_failed(o.item_id, o.external_id, None, o.reason, error=o.provider_error)
         # A partial message was created (kept) but lost attachments: it is in
         # both counts, so callers' created+updated / failed yield PARTIAL.

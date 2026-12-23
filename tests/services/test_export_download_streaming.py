@@ -332,9 +332,33 @@ def test_routed_storage_outage_is_retryable_not_missing(client, events, monkeypa
     assert [e["outcome"] for e in events] == ["FAILURE"]
 
 
+@pytest.fixture
+def one_day_limit(monkeypatch):
+    from shared.config import settings
+    monkeypatch.setattr(settings, "EXPORT_DOWNLOAD_EXPIRY_HOURS", 24)
+
+
+def test_a_download_never_expires_unless_a_limit_is_set(client, monkeypatch):
+    from shared.config import Settings, settings
+    from shared.export_jobs import export_availability
+    monkeypatch.delenv("EXPORT_DOWNLOAD_EXPIRY_HOURS", raising=False)
+    assert Settings().EXPORT_DOWNLOAD_EXPIRY_HOURS == settings.EXPORT_DOWNLOAD_EXPIRY_HOURS == 0
+    monkeypatch.setenv("EXPORT_DOWNLOAD_EXPIRY_HOURS", "72")
+    assert Settings().EXPORT_DOWNLOAD_EXPIRY_HOURS == 72
+    tc, job, _ = client
+    job.completed_at = job.updated_at = job.created_at = datetime(2020, 1, 1)
+    for spec in ({}, {"kind": "chat_export_thread"}):
+        job.spec = spec
+        assert export_availability(job) == {}
+    job.spec = {}
+    assert tc.get(f"/api/v1/jobs/export/{job.id}/download").status_code == 200
+    job.completed_at = job.updated_at = job.created_at = None   # nothing to measure, and nothing to measure it by
+    assert export_availability(job) == {}
+
+
 @pytest.mark.parametrize("raw", [False, True])
 @pytest.mark.parametrize("probe", [False, True])
-def test_expired_download_denied_before_storage(client, events, monkeypatch, raw, probe):
+def test_expired_download_denied_before_storage(client, events, monkeypatch, one_day_limit, raw, probe):
     tc, job, _ = client
     job.completed_at -= timedelta(days=1)
     job.updated_at = datetime.now(timezone.utc)
@@ -354,7 +378,7 @@ def test_expired_download_denied_before_storage(client, events, monkeypatch, raw
     assert job.status in (JobStatus.PARTIAL, JobStatus.COMPLETED)
 
 
-def test_expiry_boundary_and_legacy_timestamps():
+def test_expiry_boundary_and_legacy_timestamps(one_day_limit):
     from shared.export_jobs import export_availability
     job = _export_job()
     end = datetime(2026, 1, 2, tzinfo=timezone.utc)
@@ -380,7 +404,15 @@ def test_expiry_boundary_and_legacy_timestamps():
     assert export_availability(job, now=end) == {}
 
 
-def test_chat_status_hides_expired_link(monkeypatch):
+def test_chat_status_offers_the_file_of_a_partial_export():
+    from chat_export import _job_snapshot, KIND
+    job = _export_job()
+    job.spec, job.status = {"kind": KIND}, JobStatus.PARTIAL
+    job.result["signed_url"] = "private-link"
+    assert _job_snapshot(job)["download"]["url"] == "private-link"
+
+
+def test_chat_status_hides_expired_link(monkeypatch, one_day_limit):
     from chat_export import _job_snapshot, KIND
     from shared.config import settings
     job = _export_job()

@@ -498,7 +498,7 @@ def _job_snapshot(job: Job) -> dict:
         "createdAt": job.created_at.isoformat() if job.created_at else None,
         "updatedAt": job.updated_at.isoformat() if job.updated_at else None,
     }
-    if job.status == JobStatus.COMPLETED and job.result:
+    if job.status in (JobStatus.COMPLETED, JobStatus.PARTIAL) and job.result:
         op = job.result or {}
         out["download"] = {
             "url": op.get("signed_url"),

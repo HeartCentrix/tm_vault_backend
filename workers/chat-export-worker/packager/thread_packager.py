@@ -4,9 +4,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import SpooledTemporaryFile
 from typing import AsyncIterator, Protocol
 import io, re, zipfile
 
+from shared.drive_integrity import DAMAGED, StoredFileDamaged
 from workers.chat_export_worker.render.normalizer import RenderMessage, AttachmentRef, unavailable_image
 from workers.chat_export_worker.render.html_renderer import render_thread_html, render_message_html, render_index_html
 from workers.chat_export_worker.render.json_renderer import render_thread_json, render_message_json
@@ -15,6 +18,7 @@ from workers.chat_export_worker.render.activity_log import (
 )
 
 # PDF renderer is imported lazily because WeasyPrint needs system deps.
+HELD_BYTES = 32 * 1024 * 1024
 _STYLES = Path(__file__).resolve().parents[1] / "templates" / "styles.css"
 
 
@@ -95,55 +99,65 @@ class ThreadPackager:
             per_file.append({"path": path, "sha256": sha256(data).hexdigest(), "bytes": len(data)})
             total_bytes += len(data)
 
-        async def _add_stream(path: str, src_path: str | dict) -> tuple[int, bool]:
-            """Stream bytes from blob storage straight into a ZIP entry.
+        async def _add_stream(path: str, src_path: str | dict | None) -> tuple[int, str | None]:
+            """Stream bytes from blob storage into a ZIP entry. Returns (bytes written, why it was left out).
 
             Computes sha256 + total bytes on the fly so per_file stays
-            consistent with _add. Returns (bytes_written, missing).
-            Memory footprint per call is bounded to one chunk
-            (~4 MiB by default) plus zipfile's per-entry buffer.
+            consistent with _add. An entry cannot be taken back once it is
+            open: an attachment of an old chat backup is read to its end
+            first (in memory up to HELD_BYTES, else in a temporary file).
+            A catalogue one is checked by its receipt and fails the export.
             """
             nonlocal total_bytes
+            catalogue = isinstance(src_path, dict) and src_path.get("catalogue")
             h = sha256()
             total = 0
-            try:
+
+            async def chunks_of():
+                nonlocal total
                 stream, _ct, expected_size = await self.attachment_source.open(src_path)
-                # Legacy storage can defer the first read until iteration. Do it
-                # before committing a filename to the streaming ZIP.
-                chunks = aiter(stream)
-                first = await anext(chunks, None)
-            except Exception:
-                if isinstance(src_path, dict) and src_path.get("catalogue"):
-                    zf.close()
-                    raise
-                return 0, True
-            try:
-                with zf.open(path, mode="w", force_zip64=True) as entry:
-                    chunk = first
-                    while chunk is not None:
-                        if chunk:
-                            entry.write(chunk)
-                            h.update(chunk)
-                            total += len(chunk)
-                        chunk = await anext(chunks, None)
+                async for chunk in stream:
+                    if chunk:
+                        h.update(chunk)
+                        total += len(chunk)
+                        yield chunk
                 if expected_size and total != expected_size:
-                    raise IOError("Attachment stream length differs from storage size")
-                if isinstance(src_path, dict) and src_path.get("catalogue"):
+                    raise StoredFileDamaged("Attachment stream length differs from storage size")
+
+            if catalogue:
+                try:
+                    chunks = chunks_of()
+                    first = await anext(chunks, None)   # nothing is named in the ZIP before the first read
+                    with zf.open(path, mode="w", force_zip64=True) as entry:
+                        entry.write(first or b"")
+                        async for chunk in chunks:
+                            entry.write(chunk)
                     if total != src_path["size"] or h.hexdigest() != src_path["sha256"]:
                         from shared.chat_catalogue import ChatCatalogueIntegrityError
                         raise ChatCatalogueIntegrityError("captured attachment checksum differs during export")
-                per_file.append({
-                    "path": path, "sha256": h.hexdigest(), "bytes": total,
-                })
-                total_bytes += total
-                return total, False
-            except Exception:
-                # A committed ZIP entry cannot be replaced. Abort before upload
-                # instead of writing a second entry over a truncated file.
-                zf.close()
-                raise
+                except Exception:
+                    # A committed ZIP entry cannot be replaced. Abort before upload
+                    # instead of writing a second entry over a truncated file.
+                    zf.close()
+                    raise
+            else:
+                with SpooledTemporaryFile(max_size=HELD_BYTES) as held:
+                    try:
+                        async for chunk in chunks_of():
+                            held.write(chunk)
+                    except StoredFileDamaged:
+                        return 0, DAMAGED
+                    except Exception:
+                        return 0, "could not be read from the backup storage"
+                    held.seek(0)
+                    with zf.open(path, mode="w", force_zip64=True) as entry:
+                        copyfileobj(held, entry)
+            per_file.append({"path": path, "sha256": h.hexdigest(), "bytes": total})
+            total_bytes += total
+            return total, None
 
         inline_count = 0; attachment_count = 0; unavailable_count = 0
+        left_out: list[dict] = []   # what the backup has and this export could not deliver: {"name", "reason"}
         used_att_names: dict[str, set] = {}  # att_dir -> lowercased names taken
         used_pages = set()
         pages = []
@@ -162,6 +176,8 @@ class ThreadPackager:
                 target = f"{att_dir}/{clean_name}"
                 written, missing = await _add_stream(target, att if att.get("catalogue") else att["blob_path"])
                 if missing:
+                    if att.get("blob_path"):   # without one the backup never had it
+                        left_out.append({"name": att["name"], "reason": missing})
                     note = "Attachment could not be retrieved from storage at export time."
                     clean_name = _unique_in_dir(clean_name + ".MISSING.txt", used_att_names[att_dir])
                     target = f"{att_dir}/{clean_name}"
@@ -178,7 +194,7 @@ class ThreadPackager:
                     size=written, unavailable=note if missing else att.get("unavailable"),
                 ))
                 attachment_count += 1
-                unavailable_count += missing or bool(att.get("unavailable"))
+                unavailable_count += bool(missing or att.get("unavailable"))
             m.attachments = new_atts
             for hc in hosted_map.get(m.external_id, []):
                 ext = hc.get("ext", ".bin")
@@ -186,6 +202,8 @@ class ThreadPackager:
                 target = f"{att_dir}/inline/{archive_key}{ext}"
                 written, missing = await _add_stream(target, hc if hc.get("catalogue") else hc["blob_path"])
                 if missing:
+                    if hc.get("blob_path"):
+                        left_out.append({"name": hc.get("name") or str(hc["hc_id"]), "reason": missing})
                     _add(f"{att_dir}/inline/{archive_key}.MISSING.txt",
                          b"Inline image could not be retrieved from storage at export time.\n")
                 if missing or hc.get("unavailable"):
@@ -194,7 +212,7 @@ class ThreadPackager:
                     note = hc.get("unavailable") or "The file could not be read during export."
                     m.body_html = unavailable_image(m.body_html, path, note)
                 inline_count += 1
-                unavailable_count += missing or bool(hc.get("unavailable"))
+                unavailable_count += bool(missing or hc.get("unavailable"))
 
         # styles.css is only used by HTML exports — the rendered HTML
         # references it via <link rel="stylesheet">. PDF embeds the CSS
@@ -257,5 +275,5 @@ class ThreadPackager:
         zf.close()
 
         return {"attachment_count": attachment_count, "inline_image_count": inline_count,
-                "unavailable_attachment_count": unavailable_count,
+                "unavailable_attachment_count": unavailable_count, "left_out": left_out,
                 "total_bytes": total_bytes, "sha256": zip_sha}

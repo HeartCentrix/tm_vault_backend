@@ -124,7 +124,7 @@ def job_outcome(job) -> Optional[dict]:
     named = result.get("failed_items")
     named = [i for i in named if isinstance(i, dict)] if isinstance(named, list) else []
     shown = [{"itemId": i.get("item_id"), "name": i.get("name"), "reason": i.get("reason"),
-              "side": exclusion_side("restore_item", _status(i.get("reason"))),
+              "side": exclusion_side(i.get("cause") or "restore_item", _status(i.get("reason"))),
               **{k: i[k] for k in ("link", "providerError") if i.get(k)}} for i in named[:_FAILED_ITEMS_SHOWN]]
     answers = {**({"failedItems": with_full_answers(shown, result.get("provider_errors")),
                    "failedItemsTotal": max(_count(result.get("failed_count")), len(named))} if named else {}),

@@ -208,7 +208,9 @@ def test_attachment_parent_survives_each_historical_row_format(field):
 
 
 @pytest.mark.parametrize("resumed", [False, True])
-async def test_backup_attachment_skip_remains_partial_on_resume(sleeps, resumed):
+async def test_attachments_the_backup_never_had_are_said_but_no_failure_also_on_resume(sleeps, resumed):
+    from shared.restore_passes import bind_job, failed_items
+    bind_job("job", None)
     graph = _Graph()
     engine = mail_restore.MailRestoreEngine(
         graph, SimpleNamespace(external_id="u", tenant_id="t"), mail_restore.MODE_SEPARATE)
@@ -224,8 +226,8 @@ async def test_backup_attachment_skip_remains_partial_on_resume(sleeps, resumed)
                           extra_data={"attachments_skipped": "mime_refused_403"}, tenant_id="t")
     summary = await engine.run([msg])
     assert graph.calls["create"] == int(not resumed)
-    assert summary["created"] == summary["failed"] == summary["partial"] == 1
-    assert summary["attachments_failed"] == 0
+    assert summary["created"] == 1 and failed_items() == []
+    assert summary["failed"] == summary["partial"] == summary["attachments_failed"] == 0
     assert summary["messages_with_skipped_attachments"] == 1
     assert summary["items"][0]["reason"] == "attachments_skipped_at_backup"
 
@@ -243,7 +245,8 @@ async def test_overwrite_records_skip_without_claiming_a_create(sleeps):
                           extra_data={"attachments_skipped": "source_gone_404"}, tenant_id="t")
     result = await engine.run([msg])
     assert result["created"] == graph.calls["create"] == 0
-    assert result["updated"] == result["failed"] == result["messages_with_skipped_attachments"] == 1
+    assert result["updated"] == result["messages_with_skipped_attachments"] == 1
+    assert result["failed"] == 0
     graph.patch_message_metadata.assert_awaited_once()
 
 

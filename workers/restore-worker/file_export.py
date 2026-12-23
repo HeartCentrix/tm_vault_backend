@@ -25,7 +25,7 @@ if os.path.isdir(_SHARED) and _SHARED not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))
 
 from shared.file_path_sanitize import sanitize_arcname, resolve_arcname_collision  # noqa: E402
-from shared.restore_passes import item_done  # noqa: E402
+from shared.restore_passes import item_done, item_failed  # noqa: E402
 
 
 def _container(item, default: str) -> str:
@@ -44,6 +44,31 @@ async def _drive_chunks(item, shard, container, path, block_size):
         async with aclosing(verified_drive_stream(item, chunks, item.content_size)) as verified:
             async for chunk in verified:
                 yield chunk
+
+
+HELD_BYTES = 32 * 1024 * 1024   # up to here the checked bytes are kept in memory; a larger file is read a second time
+
+
+async def _checked_file(item, shard, container, path, block_size, left_out):
+    """A file's content once all of it has passed the check: a ZIP entry cannot be taken back. None when it is not what
+    the backup stored, after ``left_out(why)``. Any other failure (storage down) fails the export, which can be repeated."""
+    from shared.crypto.envelope import EnvelopeError
+    from shared.crypto.framer import DecryptError
+    from shared.drive_integrity import DAMAGED, StoredFileDamaged
+
+    held, why = [] if (item.content_size or 0) <= HELD_BYTES else None, None
+    try:
+        async with aclosing(_drive_chunks(item, shard, container, path, block_size)) as chunks:
+            async for chunk in chunks:
+                if held is not None:
+                    held.append(bytes(chunk))
+    except (StoredFileDamaged, DecryptError, EnvelopeError):
+        why = DAMAGED
+    except FileNotFoundError:
+        why = "missing in the backup storage"
+    if why:   # outside the handler: nobody records it as an answer of Microsoft
+        return left_out(why)
+    return _drive_chunks(item, shard, container, path, block_size) if held is None else b"".join(held)
 
 
 @dataclass
@@ -105,6 +130,16 @@ class FileFolderExportTask:
             pass
         return None
 
+    def _left_out(self, result, item, name, row, status, why):
+        """Found while the ZIP is written: the item, or a part of it, is not in it."""
+        result.exported_count -= 1
+        result.failed_items.append({"id": item.external_id, "name": name, "folder": self.folder_name, "status": status, "reason": why})
+        row.update(status=status, error=why, error_class="StoredFileUnreadable")
+        item_failed(getattr(item, "id", item.external_id), item.external_id, name, why, cause="stored_file_damaged")
+
+    def _post_attachments_left_out(self, result, item, name, row, names):
+        self._left_out(result, item, name, row, "partial", "attachments not readable: " + ", ".join(names))
+
     async def run(self) -> FileFolderExportResult:
         print(
             f"[FileFolderExportTask/{self.folder_name}] START items={len(self.items)} policy={self.missing_policy}",
@@ -144,14 +179,11 @@ class FileFolderExportTask:
                     sanitize_arcname(f"{folder}/{name}.eml" if folder else f"{name}.eml", max_len=self.path_max_len,
                                      replace_chars=self.sanitize_chars), external_id=ext_id, used=used_arcnames)
 
-                def unreadable(names, ext_id=ext_id, name=name):
-                    result.exported_count -= 1
-                    result.failed_items.append({"id": ext_id, "name": name, "folder": self.folder_name, "status": "partial",
-                                                "reason": "attachments not readable: " + ", ".join(names)})
-                result.produced_members.append((unique, partial(post_file, item, unreadable)))
+                row = self.manifest.record_success(item_id=ext_id, name=name, folder=self.folder_name,
+                                                   size_bytes=content_size) if self.manifest else {}
+                result.produced_members.append((unique, partial(post_file, item, partial(
+                    self._post_attachments_left_out, result, item, name, row))))
                 result.exported_count += 1
-                if self.manifest:
-                    self.manifest.record_success(item_id=ext_id, name=name, folder=self.folder_name, size_bytes=content_size)
                 continue
             if getattr(item, "item_type", None) == "GROUP_MAILBOX_THREAD":
                 name += ".json"   # its posts are in a folder of the thread's name: a file of that name cannot be unpacked
@@ -259,17 +291,17 @@ class FileFolderExportTask:
             unique = resolve_arcname_collision(safe, external_id=ext_id, used=used_arcnames)
 
             container = _container(item, self.source_container)
+            row = self.manifest.record_success(
+                item_id=ext_id, name=name, folder=self.folder_name,
+                size_bytes=content_size,
+            ) if self.manifest else {}
             if drive_file:
-                chunks = _drive_chunks(item, source, container, blob_path, self.block_size)
-                result.produced_members.append((unique, chunks))
+                result.produced_members.append((unique, partial(
+                    _checked_file, item, source, container, blob_path, self.block_size,
+                    partial(self._left_out, result, item, name, row, "failed"))))
             else:
                 result.produced_members.append((unique, container, blob_path))
             result.exported_count += 1
-            if self.manifest:
-                self.manifest.record_success(
-                    item_id=ext_id, name=name, folder=self.folder_name,
-                    size_bytes=content_size,
-                )
 
         print(
             f"[FileFolderExportTask/{self.folder_name}] DONE produced={len(result.produced_members)} failed={result.failed_count}",
@@ -453,8 +485,6 @@ class FileExportOrchestrator:
                 all_members.append((*member, source) if len(member) == 3 else member)
 
         zip_blob_path = f"{self.job_id}/export_{int(_time.time())}.zip"
-        manifest_bytes = self.manifest.to_json() if self.manifest else b"{}"
-
         print(
             f"[FileExportOrchestrator] assembling ZIP members={len(all_members)} dest_shard={dest_shard_index} path={zip_blob_path}",
             flush=True,
@@ -465,7 +495,7 @@ class FileExportOrchestrator:
             dest_blob_path=zip_blob_path,
             members=all_members,
             member_source_shard=dest_shard,
-            manifest_bytes=manifest_bytes,
+            manifest_bytes=self.manifest.to_json if self.manifest else b"{}",   # built last: it names what was left out
             block_size=self.block_size,
         )
 
