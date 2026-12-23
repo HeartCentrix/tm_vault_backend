@@ -97,11 +97,20 @@ def _word(m):
     return "[w]"
 
 
+# A run's reason lists folder paths after each count, cut at 300 characters: "6 folders HTTP 404 (<path>, <pa". A name can be any
+# word, brackets and semicolons included, so the list goes as a whole, up to the next count, a closing quote or the end.
+NAME_LIST = re.compile(r'(\b\d[\d,]* (?:items?|folders?) (?:HTTP \d+|[\w.:]+)) \(.*?(?=; \d[\d,]* (?:items?|folders?) |"(?:\s|$)|$)', re.S)
+
+
+def no_name_lists(text):
+    return NAME_LIST.sub(r"\1 ([names])", text)
+
+
 def scrub(text, limit=700):
     """Redact a free-text log line. Keep structure, keys, numbers and product vocabulary only."""
     if not isinstance(text, str):
         return None
-    text = text[:4000].replace("\t", " ")
+    text = no_name_lists(text[:4000].replace("\t", " "))
     keep = {}
 
     def hold(value):
@@ -140,7 +149,7 @@ def scrub(text, limit=700):
 def reason_class(text):
     """A run's failure reason without the chat or folder names it lists after a colon (template alone keeps
     short name tokens such as 'Q4')."""
-    return template(re.sub(r":[^;]*", "", text)) if text else None
+    return template(re.sub(r":[^; ]*(?= \(\[names\]\))|:[^;]*", "", no_name_lists(text))) if text else None
 
 
 def template(text):

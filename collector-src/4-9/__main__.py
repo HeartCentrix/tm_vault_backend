@@ -38,7 +38,7 @@ INTERVAL = 60
 LIVE_TAGS = focus.LIVE
 EDITION = "TM-1223-DIAGNOSTICS-E"
 VERSION = "4-9"
-BUILD = "4-9 build 5d (2026-12-23)"
+BUILD = "4-9 build 5e (2026-12-24)"
 
 
 RUN_STARTED = time.monotonic()
@@ -759,6 +759,8 @@ def collect(args, stop, locks):
         if args.archive_probe:
             import archive_probe
             guarded("archive_folders_to_check", archive_probe.prepare, *review.PILOTS)
+            import archive_count
+            guarded("archive_mailboxes_to_count", archive_count.prepare, *review.PILOTS)
         try:
             incident_part(args, stop, locks, data, issues, k)
         except Exception as exc:
@@ -815,6 +817,7 @@ def active(args, data, k, names, crashed):
         probe_text += (" 3. Archive folder check (--archive-probe): makes at most %d read-only Microsoft Graph requests (GET) with\n"
                        "    TM Vault's existing app access, for %d archive gap folders (%d more skipped over the cap of %d):\n"
                        "    each folder, its child-folder list and its change listing, at the route the backup used and at the listing's mailbox.\n"
+                       "    Then at most 60 more (GET) for the folder and item counts of these archives, mailbox by mailbox (numbers only).\n"
                        % (planned, len(folders), skipped, archive_probe.MAX_FOLDERS))
     if steps["link_probe"] == "planned":
         import link_probe
@@ -870,6 +873,11 @@ def active(args, data, k, names, crashed):
                                    "folders": ap.get("folders"), "first_utc": ap.get("first_utc"), "last_utc": ap.get("last_utc")}
         ran.append("archive folder check (%s, %s GET requests)" % (ap.get("status"), ap.get("requests_sent")))
         halted(ap)
+        import archive_count
+        ac = data["archive_count"] = guarded("archive_count", archive_count.collect, k, names, errors=crashed)
+        record["archive_count"] = {"status": ac.get("status"), "requests": ac.get("requests_sent")}
+        ran.append("archive item count (%s, %s GET requests)" % (ac.get("status"), ac.get("requests_sent")))
+        halted(ac)
     if steps["link_probe"] == "planned":
         import link_probe
         data["link_probe"] = guarded("link_probe", link_probe.collect, k, names, review.PILOTS[1], errors=crashed)
@@ -884,10 +892,21 @@ def active(args, data, k, names, crashed):
         record["chat_probe"] = {key: cp.get(key) for key in ("status", "pod", "chats", "asked", "stopped", "requests_allowed", "seconds_allowed", "first_utc", "last_utc")} | {"requests": cp.get("requests_sent")}
         ran.append("refused-chat check (%s, %s GET requests)" % (cp.get("status"), cp.get("requests_sent")))
     signals = (record.get("stack_dump") or {}).get("signals_sent")
-    acted = signals or any((record.get(step) or {}).get("requests") for step in ("graph_probe", "archive_probe", "link_probe", "chat_probe"))
+    acted = signals or any((record.get(step) or {}).get("requests") for step in ("graph_probe", "archive_probe", "archive_count", "link_probe", "chat_probe"))
     record["summary"] = ("NOT strictly read-only: active checks ran: " if signals else
                          "Nothing was changed; Microsoft was asked with GET requests only: " if acted else
                          "Read-only in effect (active checks could not act): ") + "; ".join(ran) + "."
+
+
+def name_what_did_not_run(args, data):
+    """A check that was asked for without a result (no kubectl context, stopped by the operator), or left out by option, is named on the first page."""
+    for name, asked in (("archive_probe", args.archive_probe), ("link_probe", args.link_probe), ("chat_probe", wants_chats(args))):
+        if asked and name not in data:
+            data[name] = {"status": "not_run", "why": data["active_steps"].get("summary")}
+    if args.archive_probe and "archive_count" not in data:
+        data["archive_count"] = {"status": "not_run"}
+    if args.chat_probe is False:
+        data["chat_probe"] = {"status": "left_out"}
 
 
 def finish(args, stop, locks, data, issues, crashed, k, output):
@@ -939,9 +958,7 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         for key in ("review_pods", "review_storage", "review_pooler"):
             data[key] = {"status": "no_kubectl_context"}
         data["active_steps"] = {"summary": "Read-only run (no Kubernetes context, active checks not possible)."}
-    for name, asked in (("archive_probe", args.archive_probe), ("link_probe", args.link_probe), ("chat_probe", wants_chats(args))):
-        if asked and name not in data:   # asked for, but no kubectl context or stopped by the operator: say so on the first page
-            data[name] = {"status": "not_run", "why": data["active_steps"].get("summary")}
+    name_what_did_not_run(args, data)
     data["review_logs"] = guarded("review_logs", review.active.out, errors=crashed) if review.active else {"status": "not_started"}
     data["verdicts"] = guarded("verdicts", verdicts.build, data, errors=crashed)
     data["finished_utc"] = workers.iso(time.time())
@@ -960,7 +977,7 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         lines[5:5] = facts.verdict_lines(db_facts, ((data.get("review_database") or {}).get("pilot_runs") or {}).get("rows")) + [""]
     except Exception as exc:
         lines[5:5] = ["Per-user verdict unavailable (" + type(exc).__name__ + "). See db_facts.json.", ""]
-    for name in ("chat_probe", "link_probe", "archive_probe"):
+    for name in ("chat_probe", "link_probe", "archive_count", "archive_probe"):
         if name in data:   # one unreadable result never hides another
             try:
                 lines[5:5] = __import__(name).lines(data[name]) + [""]
@@ -977,7 +994,7 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
     lines += ["", "Other collection flags", *sorted(issues)]
     members = {"START-HERE.txt": "\n".join(lines).encode()}
     review_files = ("db_facts", "review_database", "review_logs", "review_pods", "review_storage", "review_pooler",
-                    "review_log_top_up", "review_coverage", "verdicts", "stack_dump", "graph_probe", "archive_probe",
+                    "review_log_top_up", "review_coverage", "verdicts", "stack_dump", "graph_probe", "archive_probe", "archive_count",
                     "link_probe", "chat_probe", "kubernetes_events")
     for key in review_files + INCIDENT_FILES:
         value = data.pop(key, {"status": "not_collected"})

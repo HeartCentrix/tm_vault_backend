@@ -1007,7 +1007,104 @@ def check_flags():
         archive_probe.collect, archive_probe.plan, link_probe.collect, link_probe.plan, main.time.sleep, chat_probe.collect, chat_probe.plan = keep
 
 
-CHECKS = (check_new_build, check_old_build, check_lookup_answers, check_same_file_counted_once, check_archive_record_wording,
+def check_run_reasons_hold_no_names():
+    """The customer's page showed the start of a lower-case folder name: lower-case words pass as vocabulary, and the backup cuts its reason mid-word."""
+    reason = ("13 folders count_metadata_unavailable (Budget Jane/Merger (old), Term - jdoe; x - Archive); 1,204 items export_item_error:ItemNotFound "
+              "(inbox/secretdeal 1,000); 6 folders HTTP 404 (Term - jdoe - Archive/Archive, secretna\u2026")
+    line = 'resource_done type=USER_ARCHIVE status=PARTIAL reason="%s" duration_s=12.5' % reason
+    for text in (review.reason_class(reason), review.template(reason), review.scrub(reason), review.scrub(line), review.reason_class(reason[:60]), review.template(line)):
+        assert not any(leak in text for leak in ("jdoe", "secret", "Budget", "Merger", "inbox", "(old)")), text
+        assert "folders count_metadata_unavailable ([names])" in text, text
+    assert review.reason_class(reason) == ("N folders count_metadata_unavailable ([names]); N,N items export_item_error ([names]); N folders HTTP N ([names])"), review.reason_class(reason)
+    assert "duration_s=12.5" in review.scrub(line)
+    assert review.reason_class("attachments unresolved: 4 (3 invalidRequest)") == review.reason_class("attachments unresolved: 9 (1 invalidRequest)")
+    assert review.template("attachments unresolved: 4 (3 invalidRequest)") == "attachments unresolved: N (N invalidRequest)"
+
+
+def check_a_left_out_chat_check_is_named():
+    """The customer's page did not mention the check at all: left out by option, it has to say so, and what it could have asked."""
+    import chat_probe
+    picked_chats()
+    refused = len(chat_probe.pick(facts.REFUSED_NOW))
+    assert refused, "the run record of both builds names every refused chat"
+    text = chat_probe.lines({"status": "left_out"})
+    assert text == ["Refused-chat check: left out with --no-chat-probe. It could ask Microsoft about %d refused chats of the newest finished runs (whose chat, is "
+                    "there a message; never why it refuses)" % refused], text
+    main = main_module()
+    from types import SimpleNamespace
+    flags = lambda **more: SimpleNamespace(archive_probe=False, link_probe=True, chat_probe=None, **more)
+    data = {"active_steps": {"summary": "x"}}
+    main.name_what_did_not_run(SimpleNamespace(archive_probe=False, link_probe=True, chat_probe=False), data)
+    assert data["chat_probe"] == {"status": "left_out"} and data["link_probe"]["status"] == "not_run" and "archive_probe" not in data, data
+    data = {"active_steps": {"summary": "x"}}
+    main.name_what_did_not_run(flags(), data)
+    assert data["chat_probe"]["status"] == "not_run", data
+
+
+FAKE_TREES = """
+import urllib.parse
+CALLS = []
+class R:
+    def __init__(self, status, body):
+        self.status_code, self._body, self.content, self.headers = status, body, b"x", {"request-id": "12345678-aaaa-bbbb-cccc-1234567890ab"}
+    def json(self): return self._body
+ROOT = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/"
+def f(key, parent, box, items, known=None): return {"id": key, "parentFolderId": parent, "displayName": "Jane", "parentMailboxUrl": ROOT + box, "totalItemCount": items, "wellKnownName": known}
+TREES = {"MBX:Main": [f("m-top", "m-root", "MBX:Main", 0, "archivemsgfolderroot"), f("m-1", "m-top", "MBX:Main", 10), f("m-2", "m-top", "MBX:Aux", 0), f("m-3", "m-2", "MBX:Main", 500), f("m-4", "m-2", "MBX:Main", 70)],
+         "MBX:Aux": [f("a-top", "a-root", "MBX:Aux", 0, "archivemsgfolderroot"), f("a-2", "a-top", "MBX:Aux", 30), f("a-3", "a-2", "MBX:Main", 0)]}
+class Http:
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+    async def request(self, method, url, headers=None, timeout=None):
+        assert method == "GET"
+        CALLS.append(url)
+        box, _, tail = url[len(ROOT):].partition("/folders")
+        if tail.startswith("/delta"):
+            assert headers["Prefer"] == "odata.maxpagesize=200", headers
+            rows = TREES[box]
+            if "skiptoken" in tail: return R(200, {"value": rows[2:], "@odata.deltaLink": url})
+            return R(200, {"value": rows[:2], "@odata.nextLink": ROOT.replace("exchange/mailboxes", "Exchange/Mailboxes") + box + "/folders/delta?$skiptoken=x"})
+        key, _, rest = tail[1:].partition("/")
+        if rest.startswith("childFolders"):
+            if key == "a-root": return R(503, {"error": {"code": "serviceNotAvailable"}})
+            return R(200, {"value": [f("ri", key, box, 0, "archiverecoverableitemsroot"), f("other", key, box, 9)] if key == "m-root" else
+                           [dict(f("p", key, box, 40), childFolderCount=0), dict(f("v", key, box, 2), childFolderCount=1)]})
+        if rest.startswith("items/delta"): return R(200, {"value": [{"id": "i-%d" % n} for n in range(2, 6)], "@odata.deltaLink": url})
+        return R(200, {"value": [{"id": "i-%d" % n} for n in range(3)]})
+class GraphClient:
+    def __init__(self, *a): pass
+    async def _get_token(self): return "t"
+    def _http_session(self): return Http()
+"""
+
+
+def check_archive_count():
+    """What Microsoft counts in every mailbox of a pilot user's archive, next to what the backup has: counts only."""
+    import archive_count
+    box = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/%s/folders"
+    old, review.q = review.q, lambda sql, *a: {"status": "ok", "rows": [{"pilot": "C", "stored": 45, "tid": "t", "main": box % "MBX:Main", "boxes": [box % "MBX:Aux", box % "MBX:Main"],
+        "ids": ["m-1", "m-2", "a-2", "a-3"], "short": [{"scope": "a" * 64, "base": box % "MBX:Main", "folder": "m-1", "declared": 6}]}]}
+    try:
+        status, asks, backup = archive_count.items({"C": "11111111-1111-1111-1111-111111111111"}, "t")
+    finally:
+        review.q = old
+    p = in_fake_pod(archive_count.script(asks, backup), FAKE_TREES)
+    rows = archive_count.parse(p.stdout)
+    assert rows and rows[-1]["kind"] == "done", (rows, p.stderr[-800:])
+    total = archive_count.summarise(asks, backup, rows)
+    user, = total
+    assert (user["user"], user["backup_items"], user["microsoft_items"], user["items_in_folders_not_opened"], user["folders_not_opened"]) == ("C", 45, 610, 570, 2), user
+    assert [(b["mailbox"], b["folders"], b["held_here"], b["items"], b["items_not_opened"], b["recoverable_items"], b["recoverable_folders_below"]) for b in user["mailboxes"]] == [
+        ("main", 4, 3, 580, 570, 42, 1), ("auxiliary 1", 2, 1, 30, 0, None, None)], user
+    assert [(f["counted"], f["listed"], f["in_delta"], f["together"]) for f in user["short_folders"]] == [(6, 3, 4, 6)], user
+    text = "\n".join(archive_count.lines({"status": "ok", "users": total, "requests_sent": rows[-1]["requests"]}))
+    assert "User C: the backup holds 45 items; Microsoft counts 610 in 2 mailboxes, 570 of them in 2 folders the backup did not open" in text, text
+    assert "Recoverable Items" in text and "not answered" in text and rows[-1]["requests"] <= archive_count.MAX_REQUESTS, text
+    assert not any(leak in json.dumps(rows) + json.dumps(total) + text for leak in ("Jane", "MBX", "m-1", "m-3", "i-1", "a-2")), rows
+    assert archive_count.lines({"status": "not_run"}) == ["Archive item count (--archive-probe): not done: not_run"]
+
+
+CHECKS = (check_run_reasons_hold_no_names, check_a_left_out_chat_check_is_named, check_archive_count, check_new_build, check_old_build, check_lookup_answers, check_same_file_counted_once, check_archive_record_wording,
           check_detectors, check_lookup_on_old_builds, check_throttle_trace, check_teams_size_limit, check_archive_probe,
           check_container_classes, check_link_places, check_locked_sites, check_refused_by_user, check_group_posts, check_checklist, check_settle_follows_the_probe,
           check_fixed_file_is_not_open, check_timeout_is_loud, check_statement_limit, check_link_probe, check_link_probe_stops,

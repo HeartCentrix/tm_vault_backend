@@ -1,4 +1,4 @@
-# TM Vault diagnostics 4-9 build 5d (backend 731bba0 and the diagnostics hotfix)
+# TM Vault diagnostics 4-9 build 5e (backend 731bba0 and the diagnostics hotfix)
 
 ### Run once
 
@@ -19,7 +19,9 @@ HTTP status, Graph error codes, request ids, yes/no answers and counts. No names
 
 - `--archive-probe`: at most 50 archive folders that the pilot users' newest finished archive run could not fully list. For each, the
   folder itself, its child-folder list and its change listing, at the mailbox route the backup used and at the mailbox of the
-  listing that named it.
+  listing that named it. Then at most 60 more requests (usually 25 to 45) for the **archive item count**: for each mailbox that holds a
+  part of such an archive, how many folders and items Microsoft counts there, how many of them are in folders the backup did not open,
+  and how many items are under Recoverable Items; next to the number of items the backup holds. Numbers only.
 - `--link-probe`: chat file links that failed, at most 10 addresses per kind of failure. The request the backup makes; whether
   the link opens a SharePoint page, list or site instead of a file; for a locked OneDrive, whether its owner's account exists, is enabled
   and has a SharePoint plan (reads the directory by the sign-in name in the address, and the deleted users if the app may).
@@ -33,7 +35,8 @@ HTTP status, Graph error codes, request ids, yes/no answers and counts. No names
 
 `--no-exec` still skips the reads of `/proc` in every worker pod; it does not switch the two named checks off.
 
-What is new in build 5 (5c and 5d add the refused chats; 5b adds, for each archive folder, what changed since the backup):
+What is new in build 5 (5e adds the archive item count, names the refused-chat check when it was left out, and keeps folder names out of
+run reasons, where a lower-case name passed the mask; 5c and 5d add the refused chats; 5b adds, for each archive folder, what changed since the backup):
 - START-HERE opens with a checklist: per user, every reason that keeps chats PARTIAL, with counts, and how it is expected to end.
 - Failing chat links by the container they point into (SitePages, Lists, _layouts, contentstorage, default library, other
   library under an anonymous key, site root), next to the links of the same kind that worked. Locked files by OneDrive.

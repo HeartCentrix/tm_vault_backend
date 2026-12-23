@@ -85,7 +85,7 @@ async def client(tid):
         c = GraphClient(app["client_id"], app["client_secret"], tid)
         CLIENTS[tid] = (c, await c._get_token())
     return CLIENTS[tid]
-async def get(tid, url):
+async def get(tid, url, prefer=None):
     """One bounded GET: (what may leave the pod, body). A request without an answer is an answer too (outcome)."""
     if not ALLOW.match(url):
         return {"status": None, "outcome": "path_not_allow_listed"}, {}
@@ -97,7 +97,7 @@ async def get(tid, url):
         COUNT["last"] = began = time.monotonic(); COUNT["sent"] += 1
         try:
             async with c._http_session() as http:
-                r = await http.request("GET", url, headers={"Authorization": "Bearer " + tok}, timeout=20)
+                r = await http.request("GET", url, headers={"Authorization": "Bearer " + tok, **({"Prefer": prefer} if prefer else {})}, timeout=20)
         except Exception as e:
             return {"status": None, "outcome": "timeout" if "Timeout" in type(e).__name__ else "no_answer", "error": type(e).__name__,
                     "seconds": round(time.monotonic() - began, 1)}, {}
