@@ -82,6 +82,25 @@ async def csv_rows(activity, db, day):
     return len(list(csv.reader(io.StringIO(body)))) - 1
 
 
+async def test_the_details_are_planned_for_the_shown_runs_each_time(db, activity, monkeypatch):
+    """From the 6th use on Postgres may reuse one plan for any ids, made for many: a page of 500 took 11 s, not 0.2 s."""
+    for n in range(3):
+        await click(db, timedelta(hours=n))
+    async with db.factory() as session:
+        url, schema = session.bind.url, await session.scalar(text("SELECT current_schema()"))
+    engine = create_async_engine(url, pool_size=1, max_overflow=0, connect_args={
+        "server_settings": {"search_path": schema}, "statement_cache_size": 0})
+    monkeypatch.setattr(activity.api, "async_session_factory", async_sessionmaker(engine, expire_on_commit=False))
+    for _ in range(9):
+        assert len((await activity())["items"]) == 3
+    async with engine.connect() as conn:
+        kept = (await conn.execute(text("SELECT generic_plans, custom_plans FROM pg_prepared_statements "
+                                        "WHERE statement LIKE '%filtered_jobs%' AND statement NOT LIKE '%generic_plans%'"))).all()
+        assert (await conn.execute(text("SELECT current_setting('plan_cache_mode'), current_setting('jit')"))).one() == ("auto", "on")
+    await engine.dispose()
+    assert kept and all(generic == 0 and custom >= 9 for generic, custom in kept), kept
+
+
 async def whole_feed(activity, tenant):
     """The feed with every run read in full, as a status filter still reads it."""
     ask = {k: v for k, v in ASK.items() if k not in ("page", "size", "group")} | {"tenantId": str(tenant)}

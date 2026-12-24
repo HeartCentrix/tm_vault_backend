@@ -900,8 +900,11 @@ ACTIVITY_ROLLUP_TIMEOUT_MS = int(os.environ.get("ACTIVITY_ROLLUP_TIMEOUT_MS", "2
 
 
 def _rollup_limits():
-    """For the transaction that reads the rollup. No jit: compiling it takes 2-4 s, more than running it."""
-    return text("SELECT set_config('statement_timeout', '%d', true), set_config('jit', 'off', true)" % int(ACTIVITY_ROLLUP_TIMEOUT_MS))
+    """For the transaction that reads the rollup. No jit: compiling it takes 2-4 s, more than running it. A plan of its
+    own each time: from the 6th use of a kept statement on Postgres may plan it without looking at the ids, and reads
+    all runs again (a page of 500: 0.2 s, then 11 s)."""
+    return text("SELECT set_config('statement_timeout', '%d', true), set_config('jit', 'off', true), "
+                "set_config('plan_cache_mode', 'force_custom_plan', true)" % int(ACTIVITY_ROLLUP_TIMEOUT_MS))
 
 
 M365_RESOURCE_TYPES = {
