@@ -173,6 +173,39 @@ def asked(user):
     return [question for question in user.edge.asked if question[0] == "driveItem"]
 
 
+@pytest.mark.parametrize("route", ["message edited", "weekly check", "weekly check, slices off", "full backup"])
+async def test_a_file_missing_in_the_storage_is_downloaded_again_when_its_message_is_read(store, user, monkeypatch, route):
+    del user.storage.objects[user.place]
+    if "weekly" in route:
+        weekly(monkeypatch, 0 if "off" in route else None)
+    await user.run(*([edited(user)] if "edited" in route else []), full_backup="full" in route)
+    complete(user, STORED)
+    assert user.storage.objects[user.place] == b"bytes" and await kinds(store) == []
+
+
+@pytest.mark.parametrize("damage", ["missing", "other bytes", "cut short"])
+async def test_a_file_a_download_did_not_get_is_stored_again_by_the_next_backup(store, user, snapshot_api, monkeypatch, damage):
+    """Nothing changed in the chat: only the message with the lost file is read, once. The bytes go back to their own place, so
+    the backups from before the loss give the file again too."""
+    user.storage.objects.pop(user.place)
+    if damage != "missing":
+        user.storage.objects[user.place] = b"BYTES" if damage == "other bytes" else b"by"
+    await failed_download(store, user, snapshot_api, monkeypatch)
+    lost = UUID(user.place[1].rsplit("/", 1)[1])
+    assert await marks(store) == {(lost, "suspect")}
+    await clean_up(store, user)
+    assert await marks(store) == {(lost, "lost")}
+    await user.run()
+    complete(user, STORED)
+    assert user.single == [user.message["id"]] and user.source.message_calls == [] and asked(user) == [("driveItem", LINK)]
+    assert await marks(store) == set() and user.storage.objects[user.place] == b"bytes" and len(user.storage.objects) == 2
+    for scope in user.scopes:
+        assert await download(store, user, snapshot_api, monkeypatch, scope) == b"bytes"
+    await user.run()
+    complete(user)
+    assert user.single == [] and asked(user) == []
+
+
 async def test_a_backup_never_asks_the_storage_about_a_suspicion(store, user, snapshot_api, monkeypatch):
     """That is the clean-up's work: a storage that does not answer must not make every user's backup wait."""
     del user.storage.objects[user.place]
@@ -376,6 +409,27 @@ async def test_an_object_that_is_back_is_no_loss_any_more(store, lost):
     assert await kinds(store) == []
 
 
+async def test_a_lost_file_microsoft_no_longer_has_is_a_named_note(store, lost, monkeypatch):
+    user = lost
+    user.serve(_links.MISSING)
+    noted = {"plan": (None, {"reason": "stored_copy_lost", "http_status": 404, "code": "itemNotFound", "link_readings": 1}, None)}
+    scope = await user.run()
+    complete(user, noted)
+    shown, = (await _shown(store, scope))["reasons"]
+    assert (shown["reason"], shown["side"], shown["files"]) == ("stored_copy_lost", "backup", 1) and "backup storage" in shown["text"]
+    await user.run()
+    complete(user, noted)
+    assert user.single == []
+    weekly(monkeypatch)   # still asked for as any other recorded file
+    await user.run()
+    complete(user, noted)
+    assert asked(user)
+    user.serve()
+    await user.run()
+    complete(user, STORED)
+    assert user.storage.objects[user.place] == b"bytes" and await kinds(store) == []
+
+
 async def test_a_lost_file_microsoft_does_not_answer_for_now_is_asked_for_by_every_run(store, lost):
     """The chat stays complete with what it has; the loss stays known."""
     lost.serve((503, "serviceNotAvailable"))
@@ -408,6 +462,71 @@ async def test_the_same_lost_bytes_in_another_chat_are_stored_again_too(store, u
                    models.ChatItemVersion.item_type == "CHAT_ATTACHMENT"))).all()
     assert {chat: user.storage.objects[content["container"], content["path"]] for chat, content in held} == {
         "links": b"bytes", "other": b"bytes", "more": b"notes"}
+
+
+async def test_a_file_changed_since_is_a_new_object_and_the_mark_goes_with_the_lost_one(store, lost):
+    """Other bytes never go into the lost object's place. The older backups keep the loss until they expire."""
+    lost.serve(file("plan", LINK, "BYTES"))
+    await lost.run()
+    complete(lost, {"plan": (b"BYTES", None, None)})
+    assert lost.storage.objects[lost.place] is None and await kinds(store) == ["lost"]
+    async with store.factory.begin() as session:   # the backups from before the loss expire
+        old = [scope.snapshot_id for scope in lost.scopes[:-1]]
+        for table in ("snapshot_items", "snapshot_chat_inventories"):
+            await session.execute(text(f"DELETE FROM {table} WHERE snapshot_id = ANY(:ids)"), {"ids": old})
+    for _ in range(3):
+        await clean_up(store, lost)
+    async with store.factory() as session:
+        assert (await session.get(models.ChatBlobObject, UUID(lost.place[1].rsplit("/", 1)[1]))).state == "DELETED"
+    assert await kinds(store) == [] and sorted(lost.storage.objects.values()) == [b"BYTES", b"notes"]
+
+
+async def test_a_place_that_may_not_be_written_gets_a_new_object_and_the_mark_stays(store, lost, monkeypatch):
+    """Object lock, immutable storage: the file is stored all the same."""
+    upload = type(lost.storage).upload_from_file
+
+    async def locked(self, container, path, *args, **kwargs):
+        if (container, path) == lost.place:
+            raise RuntimeError("AccessDenied: object is locked")
+        return await upload(self, container, path, *args, **kwargs)
+    monkeypatch.setattr(type(lost.storage), "upload_from_file", locked)
+    await lost.run()
+    complete(lost, STORED)
+    assert lost.storage.objects[lost.place] is None and await kinds(store) == ["lost"]
+
+
+async def test_a_place_that_did_not_take_the_bytes_is_not_trusted(store, lost, monkeypatch):
+    upload = type(lost.storage).upload_from_file
+
+    async def garbled(self, container, path, *args, **kwargs):
+        info = await upload(self, container, path, *args, **kwargs)
+        if (container, path) == lost.place:
+            self.objects[container, path] = b"BYTES"
+        return info
+    monkeypatch.setattr(type(lost.storage), "upload_from_file", garbled)
+    await lost.run()
+    complete(lost, STORED)
+    assert await kinds(store) == ["lost"]
+
+
+async def test_two_captures_may_bring_the_same_lost_bytes_back_at_once(store, lost, tmp_path):
+    import hashlib
+    from shared.chat_capture_storage import restore_lost_content
+    source = dict(source_drive_id="d", source_item_id="plan", source_etag="v", source_ctag=None)
+    (tmp_path / "f").write_bytes(b"bytes")
+    spooled = SimpleNamespace(path=str(tmp_path / "f"), size=5, sha256=hashlib.sha256(b"bytes").hexdigest())
+    scopes = [await store.new_scope() for _ in range(2)]
+    leases = [await store.begin(scope) for scope in scopes]
+    (gone, _), = await marks(store)
+    first, second = await asyncio.gather(*(restore_lost_content(object_id=gone, scope=scope, lease=lease, spooled=spooled,
+        storage=lost.storage, session_factory=store.factory, **source) for scope, lease in zip(scopes, leases)))
+    assert first == second and (first.container, first.path) == lost.place
+    assert lost.storage.objects[lost.place] == b"bytes" and await kinds(store) == []
+    uploads = len(lost.storage.uploads)   # back since this capture looked: nothing to write
+    assert first == await restore_lost_content(object_id=gone, scope=scopes[0], lease=leases[0], spooled=spooled, storage=lost.storage,
+                                               session_factory=store.factory, **source) and len(lost.storage.uploads) == uploads
+    async with store.factory() as session:   # a running capture owns it: the clean-up may not take it away before it is staged
+        assert (await session.get(models.ChatBlobObject, gone)).capture_attempt_id == leases[0].attempt_id
 
 
 async def test_what_a_mark_means(store, lost):

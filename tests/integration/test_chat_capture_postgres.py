@@ -2421,6 +2421,41 @@ async def test_a_linked_file_proven_lost_is_downloaded_and_stored_not_linked_aga
         assert (await session.scalars(select(ChatCataloguePin.owner_kind))).all() == ["lost"]
 
 
+@pytest.mark.parametrize("change", ["nothing", "another write key", "another write key during the write"])
+async def test_lost_bytes_go_back_to_their_own_place_even_when_a_onedrive_backup_holds_them(store, adapters, onedrive, change):
+    """Linking the OneDrive copy, without a download, would leave the older chat backups without the file for good."""
+    from shared.chat_capture_storage import prove_content_lost
+    adapters.source.messages = [message(attached=True, hosted=True)]   # the image: another object of the container
+    first, _ = await run_capture(store, adapters)
+    [old] = await _attachment_links(store, first)
+    place, uploads = (old.extra_data["container"], old.blob_path), len(onedrive.uploads)
+    await _onedrive_file(store, onedrive)
+    del onedrive.objects[place]
+    [lost] = await _live_attachment_objects(store)
+    assert await prove_content_lost(store.factory, onedrive, lost)
+    if change == "another write key":
+        onedrive.key_id = uuid4()
+    elif change != "nothing":
+        upload = onedrive.upload_from_file
+
+        async def rotated(*args, **kwargs):
+            onedrive.key_id = other_key
+            return await upload(*args, **kwargs)
+        onedrive.upload_from_file, other_key = rotated, uuid4()
+    second, result = await run_capture(store, adapters)
+    assert result.outcome == "complete"
+    [new] = await _attachment_links(store, second)
+    assert await _chat_read(onedrive, new) == b"PDF"
+    async with store.factory() as session:
+        marks = (await session.scalars(select(ChatCataloguePin.owner_kind))).all()
+    if change == "nothing":
+        assert new.blob_path == old.blob_path and marks == [] and len(onedrive.uploads) == uploads + 1
+        assert await _chat_read(onedrive, old) == b"PDF"
+    else:   # what the older backups say about their object must stay true
+        assert new.blob_path != old.blob_path and marks == ["lost"]
+        assert (place in onedrive.objects) == (change != "another write key")
+
+
 async def _chat_read(storage, item):
     """A chat reader's bytes: the materialized item through open_chat_blob_store."""
     from shared.chat_capture_storage import open_chat_blob_store

@@ -41,7 +41,8 @@ from shared.chat_capture_graph import (
 )
 from shared.graph_file_reference import hash_readings, loop_app_target, loop_card_link
 from shared.chat_capture_storage import (ChatStorageCaptureError, backed_up_onedrive_version, content_lost, link_onedrive_content,
-    prove_content_lost, require_catalogue_write_encryption, same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
+    prove_content_lost, require_catalogue_write_encryption, restore_lost_content, same_content_object, shared_content_descriptor,
+    upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
 from shared.db_retry import run_catalogue_transaction
 from shared.lease import run_bounded
@@ -539,7 +540,8 @@ async def _remove_staged_item(factory, keeper, scope, key):
 
 
 async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, parent_id,
-                    payload, source, checksum=None, size=None, stage=False):
+                    payload, source, checksum=None, size=None, stage=False, lost=None):
+    """``lost``: takes the id of the object that held these bytes, when no other has them and it lost them."""
     key = qualified_chat_item_key(scope.chat_id, item_type, graph_id, parent_id)
     if checksum is None and not (source.get("source_etag") or source.get("source_ctag")):
         return None
@@ -579,8 +581,11 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
             # These verified bytes may already be stored for another chat or message of this
             # tenant (one file shared in many chats): link that object, never a second copy.
             encrypted = await require_catalogue_write_encryption(session, storage.get_store_by_id(str(scope.backend_id)))
-            shared = await session.scalar(same_content_object(scope, checksum, size, encrypted=encrypted))
-            if shared is None:
+            shared, gone = (await session.execute(same_content_object(scope, checksum, size, encrypted=encrypted,
+                                                                      or_lost=True))).first() or (None, None)
+            if gone and lost is not None:
+                lost.append(shared.id)
+            if shared is None or gone:
                 return None
             content, old_payload = shared_content_descriptor(shared, source), {}
         else:
@@ -616,7 +621,7 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
             raise
         # The storage has lost these bytes: another stored copy, else (None) the file is fetched again.
         return await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage, item_type=item_type, graph_id=graph_id,
-            parent_id=parent_id, payload=payload, source=source, checksum=checksum, size=size, stage=stage)
+            parent_id=parent_id, payload=payload, source=source, checksum=checksum, size=size, stage=stage, lost=lost)
     return item
 
 
@@ -899,10 +904,11 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         return report(retained)
 
     async def reused(spooled):
-        """These bytes already stored (retained, or a OneDrive file linked), staged; else None."""
+        """These bytes already stored (retained, put back where they were lost, or a OneDrive file linked), staged; else None."""
+        lost = []
         retained = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage,
             item_type=item_type, graph_id=graph_id, parent_id=parent_id, payload=payload,
-            source=source, checksum=spooled.sha256, size=spooled.size, stage=stage and not defer)
+            source=source, checksum=spooled.sha256, size=spooled.size, stage=stage and not defer, lost=lost)
         mark("retained_checksum")
         if retained is not None:
             if defer:
@@ -910,9 +916,14 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
             return report(retained)
         if not stage:
             return None
-        # Bytes already stored as a OneDrive file of this tenant are linked, not copied.
-        content = await link_onedrive_content(scope=scope, lease=keeper.lease,
-            spooled=spooled, storage=storage, session_factory=factory, **source)
+        if lost and not hasattr(spooled, "path"):
+            return None   # known from the OneDrive backup alone: downloaded, to be put back
+        content = await restore_lost_content(object_id=lost[0], scope=scope, lease=keeper.lease, spooled=spooled, storage=storage,
+                                             session_factory=factory, **source) if lost else None
+        if content is None:
+            # Bytes already stored as a OneDrive file of this tenant are linked, not copied.
+            content = await link_onedrive_content(scope=scope, lease=keeper.lease,
+                spooled=spooled, storage=storage, session_factory=factory, **source)
         mark("onedrive_link")
         if content is None:
             return None

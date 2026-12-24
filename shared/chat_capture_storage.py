@@ -178,10 +178,11 @@ def catalogue_container(tenant_id):
     return "chat-catalogue-" + str(tenant_id).replace("-", "")[:8]
 
 
-def same_content_object(scope, sha256, size, *, encrypted):
+def same_content_object(scope, sha256, size, *, encrypted, or_lost=False):
     """This tenant's LIVE catalogue object already holding these exact bytes on the
     capture's backend, and one GC must keep: referenced by a captured version or owned
-    by an active capture. Locked FOR UPDATE (GC claims skip locked rows)."""
+    by an active capture. Locked FOR UPDATE (GC claims skip locked rows).
+    ``or_lost``: (object, whether its bytes are lost), one that lost them only if no other has them."""
     from shared.chat_catalogue_gc import _ACTIVE_CAPTURE
     kept = or_(
         exists().where(ChatItemVersion.object_id == ChatBlobObject.id,
@@ -192,9 +193,11 @@ def same_content_object(scope, sha256, size, *, encrypted):
     # Catalogue objects and linked OneDrive blobs alike (link_onedrive_content).
     query = select(ChatBlobObject).where(ChatBlobObject.tenant_id == scope.tenant_id,
         ChatBlobObject.sha256 == sha256, ChatBlobObject.size == size,
-        ChatBlobObject.backend_id == scope.backend_id, ChatBlobObject.state == "LIVE", kept, ~content_lost(ChatBlobObject.id))
+        ChatBlobObject.backend_id == scope.backend_id, ChatBlobObject.state == "LIVE", kept)
     if encrypted:
         query = query.where(ChatBlobObject.encryption_key_id.is_not(None))
+    lost = content_lost(ChatBlobObject.id)
+    query = query.add_columns(lost.label("lost")).order_by(lost) if or_lost else query.where(~lost)
     return (query.order_by(ChatBlobObject.created_at, ChatBlobObject.id).limit(1)
             .with_for_update().execution_options(populate_existing=True))
 
@@ -380,6 +383,49 @@ async def link_onedrive_content(*, scope, lease, spooled, storage, session_facto
         return ChatContentDescriptor(obj.id, scope.backend_id, container, path, spooled.sha256,
             spooled.size, key_id, frame_version, None, **source)
     return await run_catalogue_transaction(session_factory, link)
+
+
+async def restore_lost_content(*, object_id, scope, lease, spooled, storage, session_factory, **source):
+    """Descriptor of the object ``object_id``, which lost exactly the bytes this capture downloaded, with those bytes put back
+    to its own place: every backup that names it, older ones too, can be read again, and its mark goes. None: that place does
+    not take them (locked or immutable, sealed with another key than new objects) or the bytes belong to the OneDrive backup
+    (link_onedrive_content): the file is stored as any new one, and the mark stays. Two captures may do this at once: a store
+    replaces an object as a whole, both write the same bytes, and the mark goes only after they were read back."""
+    store = storage.get_store_by_id(str(scope.backend_id))
+
+    async def take(session):
+        await renew_capture(session, lease=lease)
+        await require_catalogue_write_encryption(session, store)
+        obj = await session.scalar(select(ChatBlobObject).where(ChatBlobObject.id == object_id, ChatBlobObject.state == "LIVE",
+            ChatBlobObject.path.startswith("chat-catalogue/v1/")).with_for_update().execution_options(populate_existing=True))
+        if obj is not None:
+            obj.capture_attempt_id = lease.attempt_id   # the clean-up leaves it alone until its version is staged
+        return obj, await session.scalar(select(content_lost(object_id)))
+
+    async def found_again(session):
+        await renew_capture(session, lease=lease)
+        await session.execute(delete(ChatCataloguePin).where(ChatCataloguePin.id == object_id, ChatCataloguePin.owner_kind == LOST))
+    try:
+        (obj, lost), sealed = await run_catalogue_transaction(session_factory, take), store.kind == "seaweedfs"
+        if obj is not None and not lost:
+            return shared_content_descriptor(obj, source)   # another capture was faster
+        if obj is None or obj.encryption_key_id != (await _catalogue_write_key_id(scope.tenant_id) if sealed else None):
+            return None
+        metadata = {"tenant_id": str(scope.tenant_id), "sha256": spooled.sha256,
+                    "plaintext_size": str(spooled.size), "chat_catalogue_format": "1"}
+        await asyncio.wait_for(store.upload_from_file(obj.container, obj.path, spooled.path, spooled.size, metadata=metadata,
+            overwrite=True, **({"tenant_id": str(scope.tenant_id)} if sealed else {})), UPLOAD_TIMEOUT_SECONDS)
+        if (await _stored_encryption(store, obj.container, obj.path) != (obj.encryption_key_id, obj.backup_version)
+                or not await _is_intact(storage, obj)):
+            raise ChatStorageCaptureError("the lost object's place does not hold the bytes written to it")
+        await run_catalogue_transaction(session_factory, found_again)
+    except (ChatCatalogueConflict, SQLAlchemyError):
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning("chat_content_not_put_back object=%s error=%s", object_id, type(exc).__name__)
+        return None
+    logging.getLogger(__name__).info("chat_content_put_back object=%s size=%s", object_id, obj.size)
+    return shared_content_descriptor(obj, source)
 
 
 async def _retry_pause(attempt):
