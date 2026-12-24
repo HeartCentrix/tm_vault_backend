@@ -257,6 +257,7 @@ async def test_a_restore_leaves_templates_without_content_out_and_says_so(monkey
 
     async def restore(session, items, message, spec):
         seen.extend(i.name for i in items)
+        main.item_noted("file(s) of a kind", "a.txt")
         return {"restored_count": len(items), "failed_count": 0}
 
     async def status(session, job_id, state, result=None, error_message=None):
@@ -280,4 +281,4 @@ async def test_a_restore_leaves_templates_without_content_out_and_says_so(monkey
     else:
         assert (seen, state) == (["Plan.docx"], "COMPLETED")
         assert "VisioWebAccess.dwp" in notes[0] and "Microsoft" in notes[0]
-        assert len(notes) == 1
+        assert notes[1:] == ["1 file(s) of a kind: a.txt."]      # what a handler left out without a failure

@@ -420,6 +420,17 @@ def test_a_file_whose_dates_microsoft_refuses_is_restored_and_named(monkeypatch)
     assert [(f["name"], f["reason"]) for f in restore_passes.failed_items()] == [("a.txt", "dates_not_restored: HTTP 403")]
 
 
+def test_a_note_names_the_first_files_and_counts_the_rest():
+    restore_passes.bind_job(JOB, None)
+    assert restore_passes.item_notes() == []
+    for n in range(7):
+        restore_passes.item_noted("file(s) of a kind", f"{n}.txt")
+    restore_passes.item_noted("other", "x")
+    assert restore_passes.item_notes() == ["7 file(s) of a kind: 0.txt, 1.txt, 2.txt, 3.txt, 4.txt and 2 more.", "1 other: x."]
+    restore_passes.bind_job(JOB, None)
+    assert restore_passes.item_notes() == []
+
+
 def test_list_drive_folder_files_maps_file_names_and_reads_a_missing_folder_as_empty():
     graph = GraphClient.__new__(GraphClient)
     calls = []

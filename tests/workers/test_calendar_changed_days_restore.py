@@ -235,6 +235,7 @@ def _restore(target, items, resumed=False, files=()):
         worker.get_graph_client, worker._download_blob_content = client, content
         restore_passes.bind_job("job", None, resumed=resumed)
         result = await worker.restore_in_place(Session(), items, {}, {})
+        result["manual_actions"] = [*result["manual_actions"], *restore_passes.item_notes()]      # as process_restore_message does
         return result, rw.decide_restore_terminal_status("IN_PLACE", result).status.value, restore_passes.failed_items()
     return asyncio.run(go())
 
@@ -377,6 +378,55 @@ def test_the_own_file_of_a_changed_day_is_attached_to_that_day():
     _, status, _ = _restore(target, items, files=[row])
     [(owner, name)] = target.files
     assert name == "numbers.xlsx" and target._day(owner)[1]["day"] == date(2026, 11, 2) and status == "COMPLETED"
+
+
+# ---- a changed day the series no longer has: its row can still be in the backup ----
+
+def test_a_day_that_was_moved_and_later_cancelled_stays_cancelled():
+    source, sid = _changed_series()
+    items = source.backup(sid)
+    moved = items[2].extra_data["raw"]
+    assert moved["type"] == "exception"
+    source(httpx.Request("DELETE", f"https://graph.microsoft.com/v1.0/users/u/events/{source.series[sid]['days'][1]['id']}"))
+    items[0].extra_data["raw"]["cancelledOccurrences"].append(moved["occurrenceId"])
+    target = Exchange()
+    result, status, failed = _restore(target, items)
+    assert target.view() == source.view() and (status, failed, result["manual_actions"]) == ("COMPLETED", [], [])
+
+
+def _rescheduled(first, last):
+    """Mondays 08:00 with one moved day, later moved as a whole: Microsoft then forgets the moved day (real tenant, 2026-12-24)."""
+    before, now = Exchange(), Exchange()
+    old = before.create(_weekly("2026-10-19T08:00:00", "2026-10-19T08:30:00", "UTC"))
+    day = before.series[old]["days"][1]
+    assert before.change(day["id"], {"subject": "Moved", **_at("2026-10-28T08:00:00", "2026-10-28T08:30:00", "UTC")}) is None
+    stale = [i for i in before.backup(old) if i.extra_data["raw"]["type"] == "exception"]
+    items = now.backup(now.create(_weekly(first, last, "UTC")))
+    return now, items, stale
+
+
+def test_a_changed_day_of_a_series_that_has_it_as_a_plain_day_again_is_left_alone():
+    now, items, stale = _rescheduled("2026-10-19T15:00:00", "2026-10-19T15:30:00")
+    target = Exchange()
+    result, status, _ = _restore(target, items + stale)
+    assert target.view() == now.view() and (status, result["manual_actions"]) == ("COMPLETED", [])
+
+
+def test_a_changed_day_of_a_date_the_series_no_longer_has_is_left_out_and_said():
+    now, items, stale = _rescheduled("2026-10-20T08:00:00", "2026-10-20T08:30:00")
+    stale[0].external_id = "gone"       # on other weekdays every day gets a new id
+    target = Exchange()
+    result, status, failed = _restore(target, items + stale)
+    assert target.view() == now.view() and (status, result["failed_count"], failed) == ("COMPLETED", 0, [])
+    [note] = result["manual_actions"]
+    assert "Moved, 2026-10-26" in note
+
+
+def test_a_lookup_microsoft_does_not_answer_is_no_missing_day():
+    source, sid = _changed_series()
+    target = Exchange(refuse={("GET", "/instances"): [404] * 9})
+    _, status, failed = _restore(target, source.backup(sid))
+    assert status == "PARTIAL" and [f["external_id"] for f in failed] == ["old-1", "old-2"]
 
 
 def test_a_changed_day_whose_date_the_backup_lacks_is_named():

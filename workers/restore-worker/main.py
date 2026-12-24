@@ -46,7 +46,8 @@ from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
 from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, failed_items, item_done, item_failed,
-                                   job_resumed, report_progress, restore_day, restore_key, resumed_since, with_restore_key)
+                                   item_noted, item_notes, job_resumed, report_progress, restore_day, restore_key,
+                                   resumed_since, with_restore_key)
 from shared.power_bi_client import PowerBIClient
 from shared.power_platform_client import PowerPlatformClient
 from shared.azure_storage import azure_storage_manager, with_item_resource
@@ -1684,9 +1685,9 @@ class RestoreWorker:
                     # computed `failed` was never read. Partial runs now carry
                     # done_with_errors on job.result; the download endpoint
                     # serves a partial export file as before.
-                    if templates and isinstance(result, dict):
-                        result["manual_actions"] = [*(result.get("manual_actions") or []),
-                                                    without_content_note([it.name for it in templates])]
+                    notes = [*([without_content_note([it.name for it in templates])] if templates else []), *item_notes()]
+                    if notes and isinstance(result, dict):
+                        result["manual_actions"] = [*(result.get("manual_actions") or []), *notes]
                     if failed_items() and isinstance(result, dict):
                         result["failed_items"] = failed_items()   # the first FAILED_ITEMS_CAP, named
                     if provider_error.noted(job_id) and isinstance(result, dict):
@@ -5525,11 +5526,13 @@ class RestoreWorker:
         days: Dict[str, List[SnapshotItem]] = {it.external_id: [] for it in items if event_of(it).get("type") == "seriesMaster"}
         if not days:
             return days
-        held = set()
+        held, plain = set(), set()
 
         def keep(rows):
             for row in rows:
                 event = event_of(row)
+                if event.get("type") == "occurrence":
+                    plain.add(row.external_id)
                 if event.get("type") == "exception" and event.get("seriesMasterId") in days and row.id not in held:
                     held.add(row.id)
                     days[event["seriesMasterId"]].append(row)
@@ -5544,13 +5547,17 @@ class RestoreWorker:
                     item_types={"CALENDAR_EVENT"}, excluded_item_ids=spec.get("excludedItemIds"),
                 ):
                     keep(batch)
-        return days
+        # Moving a whole series makes its changed days plain again, under the same id.
+        return {series: [row for row in rows if row.external_id not in plain] for series, rows in days.items()}
 
     async def _replay_changed_days(self, session, graph, user_id, series_id, series_item, days) -> int:
         """Put the moved and edited days of a series back on the restored one. Returns how many could not be; each is named.
         A day cannot be moved past its neighbour (400), and the neighbour may have moved as well: tried again after it."""
         series = self._get_item_metadata(series_item).get("raw") or {}
-        failed, waiting = 0, list(days)
+        # A day moved first and cancelled later can still be in the backup as moved.
+        cancelled = {str(day) for day in _calendar_cancelled_dates(series) or ()}
+        failed = 0
+        waiting = [d for d in days if _occurrence_day(self._get_item_metadata(d).get("raw") or {}) not in cancelled]
         while waiting:
             refused = []
             for item in waiting:
@@ -5585,8 +5592,9 @@ class RestoreWorker:
             return next((r["id"] for r in rows if r.get("id") and _occurrence_day(r) == planned), None)
         # A resumed job may have moved it already: then it is at its new time.
         found = await find(planned) or await find(day["start"]["dateTime"])
-        if not found:
-            raise LookupError("the restored series has no such day")
+        if not found:   # the series was moved to other days after this one was changed: Microsoft then forgets the change
+            item_noted("changed day(s) of a series left out, because the restored series has no such day", f"{item.name}, {planned}")
+            return 0
         changes = _changed_day_payload(day, series)
         await MailRestoreEngine._throttled(lambda: graph.update_event(user_id, found, changes), resend_5xx=True)
         if not self._get_item_metadata(item).get("event_attachment_ids"):

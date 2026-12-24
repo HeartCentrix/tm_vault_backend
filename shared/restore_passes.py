@@ -53,6 +53,8 @@ _CREATED: contextvars.ContextVar = contextvars.ContextVar("restore_created", def
 # The bound job's failed items, named in jobs.result (the first FAILED_ITEMS_CAP).
 _FAILED: contextvars.ContextVar = contextvars.ContextVar("restore_failed", default=None)
 FAILED_ITEMS_CAP = 50
+# {what was left out: [how many, the first names]}: said in the result, not a failure (Microsoft's definite answer).
+_NOTED: contextvars.ContextVar = contextvars.ContextVar("restore_noted", default=None)
 
 # Extended property stamped on every contact / event / mail a restore creates (value restore_key(item)).
 # A resumed run lists the target with it expanded and skips items already there. On a mail it is the last
@@ -67,6 +69,7 @@ def bind_job(job_id, cancelled: Optional[Callable[[], Awaitable[bool]]], resumed
     _DONE.set([0])
     _RESUMED.set(resumed)
     _FAILED.set([])
+    _NOTED.set({})
 
 
 def restore_day() -> str:
@@ -102,6 +105,22 @@ def item_failed(item_id, external_id, name, reason, link=None, error=None) -> No
 
 def failed_items() -> list:
     return list(_FAILED.get() or [])
+
+
+def item_noted(what: str, name) -> None:
+    """``name`` was restored without something, or left out, and that is no failure: ``what`` in the job's result."""
+    noted = _NOTED.get()
+    if noted is not None:
+        entry = noted.setdefault(what, [0, []])
+        entry[0] += 1
+        if len(entry[1]) < 5:
+            entry[1].append(str(name))
+
+
+def item_notes() -> list:
+    """The bound job's notes, for manual_actions."""
+    return [f"{n} {what}: {', '.join(names)}{f' and {n - len(names)} more' if n > len(names) else ''}."
+            for what, (n, names) in (_NOTED.get() or {}).items()]
 
 
 def restore_key(item_id) -> str:
