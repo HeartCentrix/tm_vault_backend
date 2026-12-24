@@ -228,7 +228,7 @@ async def test_a_file_restored_between_the_turns_is_stored(run):
     assert await run.files() == {"back": "back-v2"}
 
 
-async def test_a_late_write_of_the_first_turn_replaces_nothing(run):
+async def test_a_late_write_of_the_first_turn_replaces_nothing(run, store):
     """The first turn lost its lease while it downloaded; the second has finished the listing."""
     await run.cursor("0")
     run.site.put("edited", "edited-v1")
@@ -254,6 +254,9 @@ async def test_a_late_write_of_the_first_turn_replaces_nothing(run):
     run.site.live = current
 
     assert await run.files() == {"edited": "edited-v2", "deleted": None}
+    async with store.factory() as db:       # its refused writes are not failed files of the backup
+        snapshot = await db.get(models.Snapshot, run.scope.snapshot_id)
+        assert "files_failed" not in (snapshot.delta_tokens_json or {})
 
 
 async def test_the_last_word_of_one_listing_wins(run):

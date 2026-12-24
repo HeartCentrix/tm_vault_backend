@@ -33015,6 +33015,7 @@ class BackupWorker:
             })
             snapshot.delta_tokens_json = _sp_tracking
             async with async_session_factory() as _fs:
+                await _verify_turn_owner(_fs)       # a turn that lost its lease counts its refused writes as failed files
                 await _fs.execute(
                     sa_update(Snapshot)
                     .where(Snapshot.id == snapshot.id)
