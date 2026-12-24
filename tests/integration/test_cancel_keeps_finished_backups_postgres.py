@@ -133,6 +133,22 @@ def service(name):
     return module
 
 
+async def test_a_cancelled_run_an_older_build_had_made_a_backup_is_no_restore_point(ops):
+    rid = await ops.resource()
+    jid, cancelled = await ops.job(rid), await ops.job(rid, status=JobStatus.CANCELLED)
+    kept = await ops.snapshot(jid, rid, DONE, "a")
+    await ops.snapshot(cancelled, rid, DONE, "b", extra={"cancelled_at": "2026-12-24T10:00:00+00:00"})
+    snapshots, resources = service("snapshot-service"), service("resource-service")
+    async with ops.store.factory() as db:
+        versions = await snapshots.list_snapshots(str(rid), page=1, size=50, include_children=False, include_failed=False,
+                                                  include_empty=False, db=db)
+        points = (await db.scalars(select(models.Snapshot.id).where(models.Snapshot.resource_id == rid,
+                                                                    snapshots._real_restore_point()))).all()
+        counted = await db.scalar(text(f"SELECT count(*) FROM snapshots s WHERE s.resource_id = :r AND {resources._REAL_RESTORE_POINT_SQL}"),
+                                  {"r": rid})
+    assert ([v.id for v in versions.content], points, counted) == ([str(kept)], [kept], 1)
+
+
 async def test_a_kept_backup_is_copied_to_the_second_region(ops):
     rid = await ops.resource()
     jid = await ops.job(rid)

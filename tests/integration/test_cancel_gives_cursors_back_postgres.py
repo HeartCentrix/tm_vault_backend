@@ -530,6 +530,88 @@ async def test_a_split_drive_moves_its_cursor_only_with_a_kept_backup(run, ops, 
     assert await run.shown() == {key: item["eTag"] for key, item in run.drive.live.items()}
 
 
+# ── A run stays cancelled: nobody makes a backup of it afterwards ──
+async def heartbeats(ops):
+    async with ops.store.engine.begin() as db:
+        await db.execute(text("CREATE TABLE IF NOT EXISTS worker_heartbeats (worker_id UUID PRIMARY KEY, replica_id TEXT, "
+                              "service_name TEXT, last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), started_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"))
+
+
+@pytest.mark.parametrize("late", ["the worker's result", "the reconciler"])
+@pytest.mark.parametrize("world", [GROUP], indirect=True, ids=["M365_GROUP"])
+async def test_a_cancelled_run_never_becomes_a_backup_again(world, late):
+    """It did: COMPLETED until its rows were deleted. A next backup in that time took its files for stored (seen here with
+    a group post's attachment) and stayed without them for good; and it was listed as a restore point."""
+    from shared import reconciler
+    ops, worker, attachment = world.ops, world.worker, {
+        "@odata.type": "#microsoft.graph.fileAttachment", "id": "att", "name": "a.txt", "size": 3, "contentType": "text/plain"}
+
+    async def batch(requests):
+        return {r.id: SimpleNamespace(status=200, body={"value": [] if "/channels/" in r.url else [
+            {"id": f"post-{r.id}", "body": {"content": "x"}, "attachments": [attachment]}]}) for r in requests}
+
+    async def listed(group, thread, post, content=True, links=False):
+        return [{**attachment, "contentBytes": "YWJj"}]
+    world.microsoft.batch, world.microsoft.list_group_post_attachments = batch, listed
+    await changes_after_a_backup(world)
+    jid = await world.start()
+    if late == "the reconciler":
+        async def cancel():         # every part of the run is done, the run itself is not
+            async with ops.store.factory() as db:
+                sid = await db.scalar(select(models.Snapshot.id).where(models.Snapshot.job_id == jid))
+            await part(world, sid, 0, "COMPLETED", kind="SHAREPOINT_DRIVES")
+            await ops.cancel(jid)
+        world.before_it_is_finished(cancel)
+        await world.run(jid)
+        await heartbeats(ops)
+        async with ops.store.factory() as db:
+            await reconciler.sweep_orphans(db)
+    else:
+        write = worker._write_snapshot_terminal
+
+        async def cancel_then_write(*args, **kwargs):       # after the worker's last look for a cancel
+            worker._write_snapshot_terminal = write
+            await ops.cancel(jid)
+            return await write(*args, **kwargs)
+        worker._write_snapshot_terminal = cancel_then_write
+        await world.run(jid)
+    async with ops.store.factory() as db:
+        assert await db.scalar(select(models.Snapshot.status).where(models.Snapshot.job_id == jid)) == SnapshotStatus.FAILED
+    await world.run(await world.start())
+    await ops.sweep()
+    await world.run(await world.start())
+    assert {"post-new", "post-new::att"} <= await world.shown()
+
+
+async def test_a_cancelled_run_an_older_build_had_made_a_backup_is_nobodys_last_backup(world):
+    """During an upgrade such a row can still be there: COMPLETED, cancelled, and about to be deleted."""
+    from shared.group_post_attachments import PostAttachments
+    ops, worker, store = world.ops, world.worker, world.ops.store
+    jid, cancelled = await world.start(), {"cancelled_at": "2026-12-24T10:00:00+00:00"}
+    kept = await ops.snapshot(jid, world.rid, SnapshotStatus.COMPLETED, ago=timedelta(hours=3))
+    gone = await ops.snapshot(jid, world.rid, SnapshotStatus.COMPLETED, extra=cancelled, ago=timedelta(hours=1))
+    now = await ops.row(models.Snapshot, await ops.snapshot(await world.start(), world.rid, SnapshotStatus.IN_PROGRESS, ago=timedelta()))
+    async with store.factory.begin() as db:
+        for sid, who in ((kept, "kept"), (gone, "gone")):
+            for kind, parent, meta in (
+                    ("SHAREPOINT_LIST", None, {"site_id": "site", "rest_complete": "true"}),
+                    ("SHAREPOINT_LIST_ITEM", None, {"source": "sp_rest", "site_id": "site", "row_version": "1"}),
+                    ("USER_CONTACT", None, {}), ("GROUP_MAILBOX_POST", None, {}), ("GROUP_MAILBOX_ATTACHMENT", f"{who}-post", {})):
+                db.add(models.SnapshotItem(snapshot_id=sid, tenant_id=store.tenant, backend_id=store.backend, item_type=kind,
+                                           external_id=f"{who}-post::att" if parent else f"{who}-{'post' if 'POST' in kind else kind}",
+                                           name=who, parent_external_id=parent, extra_data=meta))
+    prior, lists = await worker._previous_sp_lists(now, "site")
+    assert (prior, set(lists)) == (kept, {"kept-SHAREPOINT_LIST"})
+    assert set(await worker._previous_sp_rest_rows(now, "site")) == {"kept-SHAREPOINT_LIST_ITEM"}
+    module = sys.modules[type(worker).__module__]
+    assert [row[2] for row in await module._unseen_contact_tombstones(now, set())] == ["kept-USER_CONTACT"]
+    assert (await worker._get_power_bi_previous_state(world.rid, exclude_snapshot_id=now.id))["latest_snapshot_id"] in (kept, str(kept))
+    posts = PostAttachments(store.factory, None, "group", world.rid, {"snapshot_id": now.id}, store=None, persist=None, small_max=0)
+    assert await posts.stored_posts(["kept-post", "gone-post"]) == {"kept-post"}
+    listed = [{"id": "att"}]
+    assert await posts.missing([("t", "kept-post", "/", listed), ("t", "gone-post", "/", listed)]) == [("t", "gone-post", "/", listed)]
+
+
 # ── Archive and chats have no cursor of their own to move: they compare with the last backup ──
 async def test_an_archive_item_only_a_cancelled_run_stored_is_exported_again(ops, backup, monkeypatch):
     store = ops.store

@@ -4464,7 +4464,7 @@ async def _unseen_contact_tombstones(snapshot, seen_ids) -> List[tuple]:
             SELECT DISTINCT ON (si.external_id) si.external_id, si.name, si.folder_path, si.is_deleted
             FROM snapshots s JOIN snapshot_items si ON si.snapshot_id = s.id
             WHERE s.resource_id = :rid AND s.id <> :sid AND s.created_at <= :at
-              AND s.status IN ('COMPLETED', 'PARTIAL') AND si.item_type = 'USER_CONTACT'
+              AND s.status IN ('COMPLETED', 'PARTIAL') AND s.extra_data->>'cancelled_at' IS NULL AND si.item_type = 'USER_CONTACT'
             ORDER BY si.external_id, s.created_at DESC, si.id DESC"""),
             {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at})).all()
     return [("USER_CONTACT", name or "(deleted)", ext, {"raw": {"id": ext, "@removed": True}}, folder or "Contacts")
@@ -25235,7 +25235,7 @@ class BackupWorker:
         async with async_session_factory() as sess:
             prev = (await sess.execute(_text("""
                 SELECT s.id, s.status::text FROM snapshots s WHERE s.resource_id = :rid AND s.id <> :sid
-                  AND s.created_at <= :at AND s.status IN ('COMPLETED', 'PARTIAL')
+                  AND s.created_at <= :at AND s.status IN ('COMPLETED', 'PARTIAL') AND s.extra_data->>'cancelled_at' IS NULL
                 ORDER BY s.created_at DESC LIMIT 1"""),
                 {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at})).first()
             if prev is None:
@@ -25308,7 +25308,7 @@ class BackupWorker:
         async with async_session_factory() as sess:
             prev = await sess.scalar(_text("""
                 SELECT s.id FROM snapshots s WHERE s.resource_id = :rid AND s.id <> :sid
-                  AND s.created_at <= :at AND s.status IN ('COMPLETED', 'PARTIAL')
+                  AND s.created_at <= :at AND s.status IN ('COMPLETED', 'PARTIAL') AND s.extra_data->>'cancelled_at' IS NULL
                 ORDER BY s.created_at DESC LIMIT 1"""),
                 {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at})
             if prev is None:
@@ -29075,6 +29075,7 @@ class BackupWorker:
                 select(Snapshot).where(
                     Snapshot.resource_id == resource_id,
                     Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]),
+                    Snapshot.extra_data["cancelled_at"].as_string().is_(None),
                 ).order_by(Snapshot.created_at.asc())
             )
             snapshots = [snapshot for snapshot in result.scalars().all() if snapshot.id != exclude_snapshot_id]
@@ -35657,6 +35658,14 @@ class BackupWorker:
                     return True
 
                 row_extra = row.extra_data or {}
+                if row_extra.get("cancelled_at") and _intended != SnapshotStatus.FAILED:
+                    # The cancel gave its cursors back and its rows go: as a
+                    # backup it would be the next run's last one until then.
+                    print(
+                        f"[{self.worker_id}] terminal write SKIPPED for snapshot "
+                        f"{_sid}: cancelled (intended status={_intended})"
+                    )
+                    return False
                 _refail = (
                     _intended == SnapshotStatus.FAILED
                     and row.status == SnapshotStatus.FAILED

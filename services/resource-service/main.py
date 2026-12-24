@@ -103,7 +103,8 @@ _REAL_RESTORE_POINT_SQL = (
     "(s.status IN ('COMPLETED', 'PARTIAL')"
     " AND COALESCE("
     "json_extract_path_text(s.extra_data, 'skipped_concurrent'), 'false'"
-    ") NOT IN ('true', 't', '1'))"
+    ") NOT IN ('true', 't', '1')"
+    " AND json_extract_path_text(s.extra_data, 'cancelled_at') IS NULL)"
 )
 
 # A resource's ``last_backup_status`` in the lists, beside the lateral ``latest_job``. A cancelled job keeps the backups
