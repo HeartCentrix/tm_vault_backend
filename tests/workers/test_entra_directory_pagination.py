@@ -116,6 +116,10 @@ def client(monkeypatch, request):
                                                            "message": "Request not applicable to target tenant."}})
             if path == "/devices":
                 return httpx.Response(200, json={"value": []})
+        if path == "/devices" and scenario == "device-owners":
+            return httpx.Response(200, json={"value": [{"id": "d1"}, {"id": "d2"}]})
+        if path.startswith("/deviceManagement/") and scenario == "device-owners":
+            return httpx.Response(200, json={"value": []})
         if http_request.url.path.endswith("/groups/g0/members"):
             if scenario == "partial-members" and http_request.url.params.get("page") == "1":
                 return httpx.Response(403, json={"error": {"code": "Forbidden"}})
@@ -331,6 +335,18 @@ def test_unlicensed_intune_400_is_optional_but_other_optional_400_stays_required
         assert gaps[path] == {"category": "INTUNE", "httpStatus": 400, "optional": True}
     assert gaps["/auditLogs/directoryAudits"] == {"category": "AUDIT", "httpStatus": 400, "optional": False}
     assert result["entra_capture_incomplete"] is True
+
+
+@pytest.mark.parametrize("client", ["device-owners"], indirect=True)
+@pytest.mark.parametrize("status,required", [(403, False), (404, False), (503, True)])
+def test_owners_of_devices_that_were_not_read_are_a_named_gap(directory_capture, client, monkeypatch, status, required):
+    async def batch(requests):
+        return {"d1": SimpleNamespace(status=200, body={"value": [{"displayName": "A"}]}), "d2": SimpleNamespace(status=status, body={})}
+    monkeypatch.setattr(client, "batch", batch)
+    rows, result = directory_capture("INTUNE")
+    assert len(rows) == 2 and result["entra_coverage_gaps"] == {"/devices/{id}/registeredOwners": {
+        "category": "INTUNE", "httpStatus": status, "optional": not required, "affectedObjects": 1}}
+    assert result["entra_capture_incomplete"] is required
 
 
 @pytest.mark.parametrize("client", ["intune-unlicensed"], indirect=True)

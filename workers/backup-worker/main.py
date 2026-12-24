@@ -789,6 +789,15 @@ def _raise_chat_control_signal(error):
         raise error
 
 
+def _raise_if_stopped(error):
+    """Cancelled, another owner, or this turn's budget is spent: no content gap. A deferred request is one, the next
+    backup asks again."""
+    from shared.provider_runtime import ProviderBudgetExhausted
+    if isinstance(error, (JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned, SnapshotVanishedError,
+                          ProviderBudgetExhausted)):
+        raise error
+
+
 def _msg_likely_has_hosted_content(m: Dict[str, Any]) -> bool:
     """Strict pre-check for whether a Graph chat message has inline
     hostedContents worth fetching.
@@ -19483,10 +19492,7 @@ class BackupWorker:
     async def _note_part_failed(self, snapshot, part: str, exc: Exception) -> None:
         """A whole part of a group or team (its mail, its channels, its site) was not backed up: named, and PARTIAL unless
         Microsoft refused it. The parts beside it are kept."""
-        from shared.provider_runtime import ProviderBudgetExhausted
-        if isinstance(exc, (JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned, SnapshotVanishedError,
-                            ProviderBudgetExhausted)):
-            raise exc
+        _raise_if_stopped(exc)
         logger.warning("[%s] %s not backed up: %s: %s", self.worker_id, part, type(exc).__name__, exc)
         gaps = CaptureGaps()
         gaps.add(part, exc, ref=provider_error.note(exc, "group_part", snapshot=snapshot.id))
@@ -27648,8 +27654,8 @@ class BackupWorker:
                     print(f"[{self.worker_id}]   [CONTACTS] Done — {len(items)} found")
                     return items
                 except httpx.HTTPStatusError as e:
-                    if e.response.status_code in (404, 403):
-                        print(f"[{self.worker_id}]   [CONTACTS] Skipped — no Exchange Online license or no mailbox")
+                    if no_mailbox_reason(e):
+                        print(f"[{self.worker_id}]   [CONTACTS] Skipped — no mailbox")
                         return []
                     raise
 
@@ -27664,8 +27670,8 @@ class BackupWorker:
                     print(f"[{self.worker_id}]   [CALENDAR] Done — {len(items)} found")
                     return items, calendars.get("@odata.deltaLink")
                 except httpx.HTTPStatusError as e:
-                    if e.response.status_code in (404, 403):
-                        print(f"[{self.worker_id}]   [CALENDAR] Skipped — no Exchange Online license or no mailbox")
+                    if no_mailbox_reason(e):
+                        print(f"[{self.worker_id}]   [CALENDAR] Skipped — no mailbox")
                         return [], None
                     raise
 
@@ -27673,42 +27679,30 @@ class BackupWorker:
                 if not backup_entra_core:
                     return []
                 print(f"[{self.worker_id}]   [MANAGER] Fetching...")
-                try:
-                    manager = await graph_client.get_user_manager(obj_id)
-                    if manager:
-                        print(f"[{self.worker_id}]   [MANAGER] Done — {manager.get('displayName', 'N/A')}")
-                        return [("USER_MANAGER", manager)]
-                    print(f"[{self.worker_id}]   [MANAGER] No manager found")
-                    return []
-                except Exception as e:
-                    print(f"[{self.worker_id}]   [MANAGER] Failed — {e}")
-                    return []
+                manager = await graph_client.get_user_manager(obj_id)
+                if manager:
+                    print(f"[{self.worker_id}]   [MANAGER] Done — {manager.get('displayName', 'N/A')}")
+                    return [("USER_MANAGER", manager)]
+                print(f"[{self.worker_id}]   [MANAGER] No manager found")
+                return []
 
             async def fetch_direct_reports():
                 if not backup_entra_core:
                     return []
                 print(f"[{self.worker_id}]   [DIRECT_REPORTS] Fetching...")
-                try:
-                    reports = await graph_client.get_user_direct_reports(obj_id)
-                    items = [("USER_DIRECT_REPORT", r) for r in reports.get("value", [])]
-                    print(f"[{self.worker_id}]   [DIRECT_REPORTS] Done — {len(items)} found")
-                    return items
-                except Exception as e:
-                    print(f"[{self.worker_id}]   [DIRECT_REPORTS] Failed — {e}")
-                    return []
+                reports = await graph_client.get_user_direct_reports(obj_id)
+                items = [("USER_DIRECT_REPORT", r) for r in reports.get("value", [])]
+                print(f"[{self.worker_id}]   [DIRECT_REPORTS] Done — {len(items)} found")
+                return items
 
             async def fetch_group_memberships():
                 if not backup_entra_core:
                     return []
                 print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Fetching...")
-                try:
-                    groups = await graph_client.get_user_group_memberships(obj_id)
-                    items = [("USER_GROUP_MEMBERSHIP", g) for g in groups.get("value", [])]
-                    print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Done — {len(items)} found")
-                    return items
-                except Exception as e:
-                    print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Failed — {e}")
-                    return []
+                groups = await graph_client.get_user_group_memberships(obj_id)
+                items = [("USER_GROUP_MEMBERSHIP", g) for g in groups.get("value", [])]
+                print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Done — {len(items)} found")
+                return items
 
             # Run ALL API calls in parallel
             results = await asyncio.gather(
@@ -27729,18 +27723,23 @@ class BackupWorker:
                 if isinstance(result, BaseException) and not isinstance(result, Exception):
                     raise result
 
-            # Collect all items
+            # Collect all items; a part that raised is named, the others are kept.
             cal_delta = None
-            for result in results:
+            gaps = CaptureGaps()
+            for part, result in zip(("Profile", "Contacts", "Calendar", "Manager", "Direct reports", "Group memberships"), results):
                 if isinstance(result, Exception):
+                    _raise_if_stopped(result)
+                    print(f"[{self.worker_id}]   [ENTRA_USER] {part} not read — {type(result).__name__}: {result}")
+                    gaps.add(part, result, ref=provider_error.note(result, "entra_user", snapshot=snapshot.id))
                     continue
-                if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], str):
+                if isinstance(result, tuple):
                     # Calendar result with delta token
                     items_to_backup.extend(result[0])
                     cal_delta = result[1]
                 elif isinstance(result, list):
                     items_to_backup.extend(result)
 
+            await self._note_gaps(snapshot, gaps)
             # Save calendar delta token
             if cal_delta:
                 async with async_session_factory() as sess:
@@ -27881,6 +27880,11 @@ class BackupWorker:
                 if dev.get("id") == obj_id:
                     items_to_backup.append(("DEVICE", dev))
                     break
+
+        if resource_type in ("ENTRA_APP", "ENTRA_SERVICE_PRINCIPAL", "ENTRA_DEVICE") and not items_to_backup:
+            gaps = CaptureGaps()   # the whole list was read, and it is not there
+            gaps.add(resource.display_name or obj_id, kind="part_not_read_404")
+            await self._note_gaps(snapshot, gaps)
 
         # Upload all items in parallel, then bulk-insert DB records
         upload_tasks = []
@@ -30880,6 +30884,11 @@ class BackupWorker:
                             _downers_by_did[_did] = (
                                 (_r.body or {}).get("value") or []
                             )
+                        else:
+                            _record_coverage_gap(
+                                "/devices/{id}/registeredOwners", "INTUNE",
+                                httpx.HTTPStatusError(str(_r.status), request=None, response=httpx.Response(_r.status)),
+                                optional=True, relation=True, optional_statuses=frozenset({403, 404}))
                     print(
                         f"[{self.worker_id}] [PERF] entra devices owners "
                         f"$batch: {len(_dids)} devices in "
@@ -30954,7 +30963,10 @@ class BackupWorker:
         (e.g. permission lost between discovery and backup)."""
         print(f"[{self.worker_id}] [CA POLICY START] {resource.display_name}")
         definition = await graph_client.get_conditional_access_policy(resource.external_id)
-        if definition is None:
+        if definition is None:   # gone: what discovery last saw is stored, and the run says so
+            gaps = CaptureGaps()
+            gaps.add(f"Current definition of {resource.display_name}", kind="part_not_read_404")
+            await self._note_gaps(snapshot, gaps)
             cached = (resource.extra_data or {}).get("raw")
             if not cached:
                 print(f"[{self.worker_id}] [CA POLICY] policy {resource.external_id} not found and no cached copy — skipping")
@@ -31000,8 +31012,15 @@ class BackupWorker:
         returned by /recoveryKeys/{id}?$select=key — without BitlockerKey.Read.All
         we fall back to metadata-only (still useful for inventory)."""
         print(f"[{self.worker_id}] [BITLOCKER START] {resource.display_name}")
-        full = await graph_client.get_bitlocker_key_value(resource.external_id)
-        if full is None:
+        gaps = CaptureGaps()
+        try:
+            full = await graph_client.get_bitlocker_key_value(resource.external_id)
+            if not full.get("key"):
+                gaps.add("Recovery key", answered=True)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code not in (403, 404):
+                raise
+            gaps.add("Recovery key", e, ref=provider_error.note(e, "bitlocker", snapshot=snapshot.id))
             full = {
                 "id": resource.external_id,
                 "deviceId": (resource.extra_data or {}).get("device_id"),
@@ -31009,6 +31028,7 @@ class BackupWorker:
                 "createdDateTime": (resource.extra_data or {}).get("created_at"),
                 "_metadata_only": True,  # marker — no key bytes available
             }
+        await self._note_gaps(snapshot, gaps)
 
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "entra")

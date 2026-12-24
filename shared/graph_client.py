@@ -3490,13 +3490,8 @@ class GraphClient:
         Requires BitlockerKey.Read.All — separate from the metadata-only
         BitlockerKey.ReadBasic.All used by the list endpoint."""
         url = f"{self.GRAPH_URL}/informationProtection/bitlocker/recoveryKeys/{key_id}"
-        try:
-            # $select=key promotes the actual recovery key into the response
-            return await self._get(url, params={"$select": "id,createdDateTime,deviceId,volumeType,key"})
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 404):
-                return None
-            raise
+        # $select=key promotes the actual recovery key into the response
+        return await self._get(url, params={"$select": "id,createdDateTime,deviceId,volumeType,key"})
 
     async def get_directory_audit_logs(self, filter_expr: str = None, top: int = 100) -> List[Dict[str, Any]]:
         """
@@ -4834,8 +4829,10 @@ class GraphClient:
         """
         try:
             return await self._get(f"{self.GRAPH_URL}/users/{user_id}/manager")
-        except Exception:
-            return {}
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:   # has none
+                return {}
+            raise
 
     async def get_user_direct_reports(self, user_id: str) -> Dict[str, Any]:
         """

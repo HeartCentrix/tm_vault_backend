@@ -96,7 +96,7 @@ def _run(monkeypatch, owned, upload_ok=lambda path: True, snapshot=None):
         stamped[sid] = reason
         return True
 
-    worker = SimpleNamespace(worker_id="t", get_sla_policy=none, _owned_elsewhere=owned_elsewhere,
+    worker = SimpleNamespace(worker_id="t", get_sla_policy=none, _note_gaps=none, _owned_elsewhere=owned_elsewhere,
                              update_resource_backup_info=none, _stamp_snapshot_degraded=stamp)
     worker._backup_event_attachments = _bw.BackupWorker._backup_event_attachments.__get__(worker)
     resource = SimpleNamespace(id=uuid.uuid4(), external_id="u1", display_name="U",
