@@ -407,17 +407,30 @@ def test_a_file_uploaded_just_before_the_kill_gets_its_dates_on_the_resume(monke
     assert drive.dated == {"a.txt": ("2020-01-02T03:04:05Z", "2021-02-03T04:05:06Z")} and summary["created"] == 2
 
 
-def test_a_file_whose_dates_microsoft_refuses_is_restored_and_named(monkeypatch):
+@pytest.mark.parametrize("status,definite", [(403, True), (404, True), (410, True), (413, True), (423, True), (451, True),
+                                             (400, False), (409, False), (412, False), (429, False), (503, False), (None, False)])
+def test_a_file_whose_dates_are_not_set_is_restored_and_named(monkeypatch, status, definite):
+    """Microsoft's definite no (a locked file, say) is said in the result and is no failure: it would make every restore of
+    that library PARTIAL for ever. Anything that can pass, or be our fault, is one."""
     import httpx
 
     class Refusing(_Drive):
         async def patch_drive_item_file_system_info(self, **k):
             req = httpx.Request("PATCH", "https://graph.microsoft.com/v1.0/x")
-            raise httpx.HTTPStatusError("403", request=req, response=httpx.Response(403, request=req))
+            raise (httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status, request=req)) if status
+                   else httpx.ReadTimeout(""))
+
+    async def sleep(_):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", sleep)
     drive = Refusing()
     summary = _drive_run(monkeypatch, drive, {"a.txt": 3}, resumed=False)
-    assert list(drive.files) == ["Restored/Docs/a.txt"] and (summary["created"], summary["failed"]) == (1, 1)
-    assert [(f["name"], f["reason"]) for f in restore_passes.failed_items()] == [("a.txt", "dates_not_restored: HTTP 403")]
+    assert list(drive.files) == ["Restored/Docs/a.txt"] and (summary["created"], summary["failed"]) == (1, 0 if definite else 1)
+    failed, notes = [(f["name"], f["reason"]) for f in restore_passes.failed_items()], restore_passes.item_notes()
+    if definite:
+        assert failed == [] and len(notes) == 1 and f"a.txt (HTTP {status})" in notes[0] and "Microsoft" in notes[0]
+    else:
+        assert failed == [("a.txt", f"dates_not_restored: {f'HTTP {status}' if status else 'ReadTimeout'}")] and notes == []
 
 
 def test_a_note_names_the_first_files_and_counts_the_rest():

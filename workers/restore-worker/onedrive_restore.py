@@ -19,9 +19,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from shared import provider_error
 from shared.azure_storage import azure_storage_manager
 from shared.config import settings
+from shared.exclusion_side import MICROSOFT, exclusion_side
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed, item_noted, job_resumed
 
 
 SMALL_FILE_MAX_BYTES = 4 * 1024 * 1024  # Graph simple-upload cap
@@ -43,20 +44,22 @@ class ItemOutcome:
     provider_error: Optional[str] = None   # id of its shared/provider_error record
 
 
-def _captured_times(metadata: Dict[str, Any]) -> Dict[str, Optional[str]]:
+def captured_times(metadata: Dict[str, Any]) -> Dict[str, str]:
     """A backed-up file's own dates, whichever pass stored its row: OneDrive, a site's library, a list (SharePoint REST)."""
     raw, structured, listed = (metadata.get(k) or {} for k in ("raw", "structured", "file"))
     dates = raw.get("fileSystemInfo") or {}
-    return {"createdDateTime": dates.get("createdDateTime") or structured.get("created_at") or listed.get("TimeCreated"),
-            "lastModifiedDateTime": (dates.get("lastModifiedDateTime") or structured.get("last_modified_at")
-                                     or listed.get("TimeLastModified"))}
+    times = {"createdDateTime": dates.get("createdDateTime") or structured.get("created_at") or listed.get("TimeCreated"),
+             "lastModifiedDateTime": (dates.get("lastModifiedDateTime") or structured.get("last_modified_at")
+                                      or listed.get("TimeLastModified"))}
+    return {field: at for field, at in times.items() if at}
 
 
 async def restore_file_times(graph, drive_id: Optional[str], file: Optional[Dict[str, Any]], metadata: Dict[str, Any]) -> Optional[str]:
     """Microsoft stamps an uploaded file with today: put the original dates back on ``file``, unless it shows them.
-    Returns why they could not be set; the caller reports such a file, never counts it clean."""
-    want, have = _captured_times(metadata), (file or {}).get("fileSystemInfo") or {}
-    if all(not at or at[:19] == (have.get(field) or "")[:19] for field, at in want.items()):
+    Returns why they could not be set; the caller reports such a file, never counts it clean. A definite no of Microsoft
+    (a locked file, say) would come back every time: that one is a note of the job."""
+    want, have = captured_times(metadata), (file or {}).get("fileSystemInfo") or {}
+    if all(at[:19] == (have.get(field) or "")[:19] for field, at in want.items()):
         return None
     if not (drive_id and (file or {}).get("id")):
         return "dates_not_restored: Microsoft did not say which file it created"
@@ -64,12 +67,16 @@ async def restore_file_times(graph, drive_id: Optional[str], file: Optional[Dict
         from mail_restore import MailRestoreEngine
         await MailRestoreEngine._throttled(lambda: graph.patch_drive_item_file_system_info(
             drive_id=drive_id, drive_item_id=file["id"],
-            created_iso=want["createdDateTime"], modified_iso=want["lastModifiedDateTime"]), resend_5xx=True)
+            created_iso=want.get("createdDateTime"), modified_iso=want.get("lastModifiedDateTime")), resend_5xx=True)
         return None
     except Exception as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
         print(f"[restore] original dates of a file not set: {type(exc).__name__}: {exc}", flush=True)
         provider_error.note(exc, "restore_file_dates")
+        if exclusion_side("restore_item", status) == MICROSOFT:
+            item_noted("file(s) restored without their original dates, which Microsoft refuses to set",
+                       f"{file.get('name') or file['id']} (HTTP {status})")
+            return None
         return f"dates_not_restored: {f'HTTP {status}' if status else type(exc).__name__}"
 
 

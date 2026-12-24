@@ -163,7 +163,7 @@ NOT_EMAIL_BODY = {
     "_restore_planner_items": "Planner rows", "_restore_todo_items": "To Do rows",
     "_restore_user_manager": "Entra rows", "_restore_user_direct_report": "Entra rows",
     "_restore_user_group_membership": "Entra rows",
-    "upload_one": "OneDrive rows", "_captured_times": "OneDrive and SharePoint file rows",
+    "upload_one": "OneDrive rows", "captured_times": "OneDrive and SharePoint file rows",
     "_archive_pst_exportable": "ARCHIVE_ITEM enrichment check",
     "_archive_unconverted": "ARCHIVE_ITEM enrichment check (export progress count)",
     "_collect_graph_item": "calendar/contact PST writers (mail's goes through fetch_message)",

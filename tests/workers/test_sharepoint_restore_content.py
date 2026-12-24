@@ -152,7 +152,7 @@ class _DatedGraph(_FakeGraph):
 
     async def _put(self, url, content, headers=None):
         await super()._put(url, content)
-        return {"id": "new-item", "parentReference": {"driveId": "drive-9"}}
+        return {"id": "new-item", "name": url.split(":/content")[0].rsplit("/", 1)[1], "parentReference": {"driveId": "drive-9"}}
 
     async def patch_drive_item_file_system_info(self, drive_id, drive_item_id, created_iso=None, modified_iso=None):
         import httpx
@@ -176,6 +176,7 @@ def _restore_dated(monkeypatch, graph, metadata):
     restore_passes.bind_job("job", None)
     try:
         failed = asyncio.run(worker._restore_file_to_sharepoint(graph, SimpleNamespace(external_id="site-1"), item))
+        graph.notes = restore_passes.item_notes()
         return failed, restore_passes.failed_items()
     finally:
         restore_passes.bind_job(None, None)
@@ -193,11 +194,14 @@ def test_a_restored_file_gets_its_original_dates(monkeypatch, metadata):
     assert (failed, named) == (0, [])
 
 
-def test_a_file_whose_dates_are_refused_is_restored_and_named(monkeypatch):
-    graph = _DatedGraph(answers=[403])
+@pytest.mark.parametrize("status", [423, 400])
+def test_a_file_whose_dates_are_refused_is_restored_and_named(monkeypatch, status):
+    """A locked file (423) stays as it is for ever: said in the result, not a failure of the job."""
+    graph = _DatedGraph(answers=[status])
     failed, named = _restore_dated(monkeypatch, graph, {"structured": {"created_at": CREATED, "last_modified_at": MODIFIED}})
-    assert len(graph.puts) == 1 and failed == 1
-    assert [(i["name"], i["reason"]) for i in named] == [("doc.docx", "dates_not_restored: HTTP 403")]
+    assert len(graph.puts) == 1 and failed == (status == 400)
+    assert [(i["name"], i["reason"]) for i in named] == ([("doc.docx", "dates_not_restored: HTTP 400")] if status == 400 else [])
+    assert ["doc.docx (HTTP 423)" in n for n in graph.notes] == ([True] if status == 423 else [])
 
 
 def test_a_backup_without_dates_asks_for_nothing(monkeypatch):
