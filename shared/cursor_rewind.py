@@ -69,10 +69,13 @@ _UNDATED_CURSORS = (
 )
 
 # resources.metadata is json, which stores a zero byte or half a surrogate pair; jsonb, used above, refuses the document.
+# A whole pair (every emoji) is fine and stays in the database: documents can be large.
 _UNREADABLE = text(r"""
     SELECT r.id, r.metadata::text FROM resources r
      WHERE r.id IN (SELECT s.resource_id FROM snapshots s WHERE s.id = ANY(CAST(:ids AS uuid[])))
-       AND r.metadata::text ~ '\\u(0000|[dD][89a-fA-F])' ORDER BY r.id FOR UPDATE""")
+       AND r.metadata::text ~ '\\u(0000|[dD][89a-fA-F])'
+       AND regexp_replace(r.metadata::text, '\\u[dD][89abAB]..\\u[dD][c-fC-F]..', '', 'g') ~ '\\u(0000|[dD][89a-fA-F])'
+     ORDER BY r.id FOR UPDATE""")
 _ZERO_BYTE = re.compile(r"(?<!\\)((?:\\\\)*)\\u0000")
 
 # The older chat writer's cursors belong to the chat, not to the run, and move whatever happens to it. While the failed run
