@@ -290,3 +290,26 @@ def test_mail_attachment_incomplete_listing_never_becomes_a_skip_receipt(page):
     with pytest.raises(ProviderReadError):
         _run(client.list_message_attachments("u", "m"))
     assert client._get.await_count == 1
+
+
+@pytest.mark.parametrize('path', ['_get_legacy', '_get_hardened'])
+def test_a_page_size_is_asked_for_in_the_header_on_every_page(path, monkeypatch):
+    """learn.microsoft.com/graph/api/mailboxfolder-delta takes its page size from Prefer, not from $top; every other read
+    is sent as before."""
+    from shared.graph_client import prefer_page_size
+    url = 'https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:a/folders/delta'
+    g, client, _ = _bare([_Resp({'value': [], '@odata.nextLink': url + '?$skiptoken=b'}), _Resp({'value': []}), _Resp({'value': []})],
+                         monkeypatch)
+    plain, sent = client.get, []
+
+    async def get(url, headers=None, params=None):
+        sent.append(headers.get('Prefer'))
+        return await plain(url, headers=headers, params=params)
+    client.get = get
+
+    async def sink(page, url):
+        pass
+    with prefer_page_size(200):
+        _run(getattr(g, path)(url, on_page=sink))
+    _run(getattr(g, path)(url, on_page=sink))
+    assert sent == ['odata.maxpagesize=200', 'odata.maxpagesize=200', None]

@@ -29,6 +29,25 @@ _ALLOWED_GRAPH_HOSTS = ("graph.microsoft.com", "login.microsoftonline.com")
 _ALLOWED_GRAPH_SUFFIXES = (".sharepoint.com", ".sharepoint.us")
 
 
+_PAGE_SIZE: ContextVar[Optional[int]] = ContextVar("graph_page_size", default=None)
+
+
+@contextmanager
+def prefer_page_size(size: Optional[int]):
+    """The reads within ask for pages of this size in the Prefer header, on every page: a mailbox's list of all folders
+    (learn.microsoft.com/graph/api/mailboxfolder-delta) refuses $top and gives 10 folders a page without it."""
+    token = _PAGE_SIZE.set(size)
+    try:
+        yield
+    finally:
+        _PAGE_SIZE.reset(token)
+
+
+def _prefer() -> Dict[str, str]:
+    size = _PAGE_SIZE.get()
+    return {"Prefer": f"odata.maxpagesize={size}"} if size else {}
+
+
 def _assert_graph_target(url: str) -> None:
     """Raise ValueError unless ``url`` is an https request to an allow-listed
     Microsoft host. Call as the FIRST statement of any helper that attaches
@@ -1053,7 +1072,7 @@ class GraphClient:
                     # filter never reached Graph and every one of the
                     # tenant's ~10k groups got a phantom TEAMS_CHANNEL
                     # resource (2026-07-14, task: Adobe Acrobat group).
-                    resp = await client.get(next_url, headers=headers, params=params)
+                    resp = await client.get(next_url, headers={**headers, **_prefer()}, params=params)
 
                     # Handle 429 throttling
                     if resp.status_code in (429, 502, 503, 504):  # MS retryable trio + 502 (gateway transients; 2026-07-29 archive pilot)
@@ -1237,7 +1256,7 @@ class GraphClient:
                 try:
                     await graph_rate_limiter.acquire(reason="graph_get_hardened")
                     resp = await client.get(
-                        next_url, headers=headers,
+                        next_url, headers={**headers, **_prefer()},
                         params=params,
                     )
                 except httpx.TransportError as exc:

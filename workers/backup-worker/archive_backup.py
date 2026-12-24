@@ -64,7 +64,7 @@ from urllib.parse import urlsplit
 # credentialed request off-host. Reuse the single allow-list the
 # credential-attaching helpers enforce in shared.graph_client.
 from shared import provider_error
-from shared.graph_client import _assert_graph_target as _assert_graph_target
+from shared.graph_client import _assert_graph_target as _assert_graph_target, prefer_page_size
 
 
 
@@ -1727,13 +1727,19 @@ class _DurableArchiveWalker:
         await self.run()
         await self.ledger.verify_repair_counts(self.g._get)
 
-    async def repair(self):
+    async def _repair(self):
         await self._retry_listings()
         if await self.ledger.reconcile_short_folders(self.g):
             # Newly proved children get an ordinary walk and retry, without recursive delta scans.
             await self.run()
             await self._retry_listings()
-        await self.ledger.judge_elsewhere()
+
+    async def repair(self):
+        await self._repair()
+        while await self.ledger.open_from_main(self.g._get):    # one level of new folders each time, so this ends
+            await self.run()
+            await self._repair()
+        await self.ledger.judge_children()
 
     async def _ask_home(self, scope):
         """Which folder of its home mailbox is this one, listed by another mailbox? (settle_at_home)"""
@@ -1798,7 +1804,9 @@ class _DurableArchiveWalker:
                         if await other_provider_work_waiting():
                             yield_provider_turn()
                     params = None
-                    if scope['page_ordinal'] == 0:
+                    if scope['phase'] == 'tree':        # its page size is a header; $top is refused
+                        params = None if scope['page_ordinal'] else {'includeHiddenFolders': 'true'}
+                    elif scope['page_ordinal'] == 0:
                         params = {'$top': str(getattr(self.settings, 'ARCHIVE_ITEM_PAGE_SIZE', 1000)
                             if scope['phase'] == 'items' else getattr(self.settings, 'ARCHIVE_FOLDER_PAGE_SIZE', 200))}
                         # Change the page boundary on a short terminal listing. Continue
@@ -1809,7 +1817,8 @@ class _DurableArchiveWalker:
                             params['$select'] = 'id,changeKey,size,type'
                         else:
                             params['includeHiddenFolders'] = 'true'
-                    await self.g._get(scope['next_url'], params, on_activity=self.on_progress, on_page=sink)
+                    with prefer_page_size(getattr(self.settings, 'ARCHIVE_FOLDER_PAGE_SIZE', 200) if scope['phase'] == 'tree' else None):
+                        await self.g._get(scope['next_url'], params, on_activity=self.on_progress, on_page=sink)
                 except ArchiveConflict:
                     raise
                 except ProviderTurnDeferred as deferred:
@@ -2018,11 +2027,17 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         await ledger.log_folder_gaps(summary)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
         coverage = 100 * summary['items_enumerated'] / baseline if baseline else None
+        several = summary.get('several_mailboxes')
         if baseline and floor > 0 and coverage < floor:
-            error = EnumerationFailed('archive census is below its retained absolute coverage baseline')
-            error.retryable = False
-            raise error
-        if summary['folders_failed'] > getattr(settings, 'ARCHIVE_MAX_FOLDER_FAILURES', 100):
+            # An archive that shrank without a word is refused. One over several mailboxes that can name folders it did not
+            # get is PARTIAL with them as its reason: its next run asks again.
+            if not several or not (summary['folders_failed'] or summary['folders_noted']):
+                error = EnumerationFailed('archive census is below its retained absolute coverage baseline')
+                error.retryable = False
+                raise error
+            await ledger.below_baseline()
+            summary = await ledger.summary(census_only=True)
+        if not several and summary['folders_failed'] > getattr(settings, 'ARCHIVE_MAX_FOLDER_FAILURES', 100):
             raise EnumerationFailed('archive coverage gaps exceeded the configured failure cap')
         if summary['folders_failed'] and not summary['items_enumerated']:
             raise EnumerationFailed('archive census has no recoverable items and unresolved folders')

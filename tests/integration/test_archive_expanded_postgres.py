@@ -72,6 +72,8 @@ class Expanded(Source):
         self.hidden = set()         # paths listed only when hidden folders are asked for
         self.unknown = set()        # ids no mailbox answers (404)
         self.change_key, self.asked, self.log, self.listed = {}, Counter(), [], Counter()
+        self.tree_redirects = None      # the mailbox that answers for the main archive's list of all folders
+        self.page_size, self.tree_adds, self.noise = 0, 0, False    # of the list of all folders: pages, other counts, what Microsoft's example shows
 
     def tag(self, box):
         return 'X' if self.one_id else {MAIN: 'M'}.get(box) or box.split('MBX:')[1].split('/')[0]
@@ -118,7 +120,7 @@ class Expanded(Source):
         if url in self.fails:
             raise self.fails[url](url)
         box = url[:url.index('/folders') + len('/folders')]
-        key, _, tail = url[len(box) + 1:].partition('/')
+        key, _, tail = url[len(box) + 1:].partition('?page=')[0].partition('/')
         end = {'@odata.deltaLink': url + '?$deltatoken=end'}
         top = [p for p in self.tree if p.count('/') == 1 and self.knows(box, p)]
         if key == self.tag(box) + '-top':
@@ -126,8 +128,7 @@ class Expanded(Source):
         if not key:
             return await on_page({'value': [self.entry(box, p) for p in self.counted(box, top) if p not in self.unlisted]}, url)
         if key == 'delta':
-            return await on_page({'value': [self.entry(box, p) for p in self.tree if self.knows(box, p) and p not in self.not_in_tree],
-                                  **end}, url)
+            return await self.whole_tree(self.tree_redirects or box if box == MAIN else box, url, on_page)
         path = self.find(box, key, url)
         home = self.tree[path][0]
         served = home if box == MAIN else box
@@ -146,6 +147,26 @@ class Expanded(Source):
         self.listed.update(i['id'] for i in items)
         return await on_page({'value': items, **(end if tail == 'items/delta' else {})}, url)
 
+    async def whole_tree(self, box, url, on_page):
+        entries = [{k: v + self.tree_adds if k.endswith('Count') else v for k, v in self.entry(box, p).items()}
+                   for p in self.tree if self.knows(box, p) and p not in self.not_in_tree]
+        context = {}
+        if self.noise:
+            entries = [{'id': 'gone-1', '@removed': {'reason': 'deleted'}}, {'id': 'x-1', 'displayName': 'Inbound'}, *entries]
+            context = {'@odata.context': 'https://graph.microsoft.com/beta/$metadata#Collection(mailboxFolder)'}
+        size = self.page_size or max(1, len(entries))
+        while True:             # as the client: one page after another, from the link it was given
+            start = int(url.partition('?page=')[2] or 0)
+            more = start + size < len(entries)
+            link = {'@odata.nextLink': f'{box}/delta?page={start + size}'} if more else {'@odata.deltaLink': box + '/delta?$deltatoken=end'}
+            await on_page({'value': entries[start:start + size], **link, **context}, url)
+            if not more:
+                return
+            url = link['@odata.nextLink']
+            self.asked[url] += 1
+            if url in self.fails:
+                raise self.fails[url](url)
+
     @property
     def items(self):
         return sum(n for _, n in self.tree.values())
@@ -155,14 +176,15 @@ class Expanded(Source):
 C = {'/Inbox': (MAIN, 1),
      '/Old_A': (AUX1, 0), '/Old_A/Sent': (AUX1, 5), '/Old_A/Chats': (AUX1, 4),        # class 1: Chats is counted, not listed
      '/Old_B': (AUX1, 0), '/Old_B/K1': (MAIN, 3), '/Old_B/K2': (MAIN, 3), '/Old_B/K3': (AUX2, 9),   # class 2: children all over
-     '/Old_B/Archive': (MAIN, 2), '/Old_B/Archive/G1': (AUX1, 6), '/Old_B/Archive/G2': (AUX1, 7)}  # class 3: 404 at the main archive
+     '/Old_B/Archive': (MAIN, 2), '/Old_B/Archive/G1': (AUX1, 6), '/Old_B/Archive/G2': (AUX1, 7),   # class 3: 404 at the main archive
+     '/Old_B/Lost': (MAIN, 4)}      # the one the main archive counts and leaves out of its listing (22 of 23, 4 of 5)
 # User D: a folder four mailboxes list, with a child that only delta names.
 D = {'/Inbox': (MAIN, 1), '/Conversation_History': (AUX1, 8), '/Conversation_History/Team_Chat': (AUX1, 2), '/Other': (AUX2, 1),
      '/More': (AUX3, 1)}
 
 
 def user_c(**changes):
-    return Expanded(C, unlisted=('/Old_A/Chats',), **changes)
+    return Expanded(C, unlisted=('/Old_A/Chats', '/Old_B/Lost'), **changes)
 
 
 def user_d(**changes):
@@ -282,8 +304,8 @@ async def test_an_archive_in_one_mailbox_is_read_exactly_as_before(store, monkey
 async def test_every_folder_of_an_archive_over_three_mailboxes_is_backed_up_once(store, monkeypatch, worker_module):
     source = user_c()
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
-    assert await stored(store, snapshot) == every_item(source)
-    assert result['item_count'] == result['new_item_count'] == source.items and result['files_failed'] == 0
+    assert_complete(result, snapshot, api, source)
+    assert await stored(store, snapshot) == every_item(source) and result['new_item_count'] == source.items
     assert set(source.listed.values()) == {1}                       # every item was listed once
     assert snapshot.delta_tokens_json['locations_walked'] == 3
 
@@ -317,8 +339,7 @@ async def test_a_folder_four_mailboxes_list_is_asked_for_once_each_and_its_items
     for box in ('M', 'Aux2', 'Aux3'):       # three placeholders of one folder
         assert source.asked[f'{AUX1}/{box}.Conversation_History'] == 1
         assert not source.asked[f'{AUX1}/{box}.Conversation_History/items']
-    # The main archive counts a child its listing leaves out; the folder's own mailbox names as many.
-    assert gaps(api) == [('archive_count_gap', 1, 1, ['/Conversation_History'])]
+    assert_complete(result, snapshot, api, source)      # the child its listing leaves out is in the main archive's list of all folders
 
 
 async def test_an_item_changed_during_the_walk_is_no_conflict(store, monkeypatch, worker_module):
@@ -434,7 +455,7 @@ async def test_a_healthy_archive_over_three_mailboxes_costs_one_question_per_fol
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
     assert_complete(result, snapshot, api, source)
     assert source.asked == Counter({
-        MAIN: 1, AUX1: 1, AUX2: 1, AUX1 + '/Aux1-top': 1, AUX2 + '/Aux2-top': 1,       # a root all of one mailbox is checked, as before
+        MAIN: 1, AUX1: 1, AUX2: 1, MAIN + '/delta': 1, MAIN + '/M-top': 1, AUX1 + '/Aux1-top': 1, AUX2 + '/Aux2-top': 1,       # a root all of one mailbox is checked, as before
         MAIN + '/M.P/childFolders': 1, AUX1 + '/Aux1.P/childFolders': 1,
         AUX1 + '/M.P': 1, AUX1 + '/M.P.K': 1, AUX2 + '/M.Q': 1,
         MAIN + '/M.Inbox/items': 1, AUX1 + '/Aux1.P/items': 1, AUX1 + '/Aux1.P.K/items': 1, AUX2 + '/Aux2.Q/items': 1})
@@ -454,12 +475,16 @@ async def test_a_child_folder_only_a_count_shows_is_named(store, monkeypatch, wo
 
 async def test_a_main_archive_that_does_not_list_a_folder_is_no_clean_backup(store, monkeypatch, worker_module):
     silent = {MAIN + '/M.P/childFolders': timeout}
+    silent[MAIN + '/delta'] = timeout
     source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/P/K': (AUX1, 1)}, fails=silent)
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
     assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_count_gap', 1, 1, ['/P'])])     # P's own mailbox names as many
     source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/P/K': (AUX1, 1), '/P/L': (MAIN, 2)}, fails=silent)
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
     assert ran(result, snapshot, api, source) == ('PARTIAL', 2, [])
+    del silent[MAIN + '/delta']         # the listing alone does not answer: the list of all folders names both
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
 
 
 async def test_a_redirected_child_listing_is_counted_and_its_folders_are_read_in_their_own_mailbox(store, monkeypatch, worker_module):
@@ -467,7 +492,7 @@ async def test_a_redirected_child_listing_is_counted_and_its_folders_are_read_in
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
     assert_complete(result, snapshot, api, source)
     assert set(source.listed.values()) == {1}
-    assert [url for url in source.asked if '/M.P.K' in url] == []       # the answer's folders are Aux1's: no row of the main archive
+    assert [url for url in source.asked if url.startswith(MAIN + '/Aux1')] == []     # the answer's folders are Aux1's, not the main archive's
 
 
 async def test_a_database_shaped_like_user_cs_gets_the_missing_folders_back(store, monkeypatch, worker_module):
@@ -476,9 +501,11 @@ async def test_a_database_shaped_like_user_cs_gets_the_missing_folders_back(stor
         old, before, api = await finish(store, monkeypatch, worker_module, source)
     assert before.status.value == 'PARTIAL' and old['item_count'] == 10
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
     assert await stored(store, snapshot) == every_item(source)
     assert result['new_item_count'] == source.items - 10                # only what was missing is exported
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
     assert await stored(store, snapshot) == every_item(source) and result['new_item_count'] == 0
 
 
@@ -508,3 +535,265 @@ async def test_a_worker_lost_at_any_request_is_resumed_without_a_loss(store):
             rows = (await db.execute(select(Folder.base_url, Folder.folder_id, Folder.phase).where(
                 Folder.snapshot_id == ledger.fence.snapshot_id, Folder.phase.in_(('items', 'children'))))).all()
         assert len(rows) == len(set(rows))
+
+
+# --- several mailboxes: what the main archive counts, its listing and its list of all folders have to name --------------------
+
+
+async def test_the_main_archives_children_are_read_however_few_the_auxiliary_mailbox_lists(store, monkeypatch, worker_module):
+    source = Expanded({'/P': (AUX1, 0), '/P/A': (AUX1, 1), '/P/B': (AUX1, 1), **{f'/P/K{i}': (MAIN, 1) for i in range(20)}})
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
+    assert set(source.listed.values()) == {1}
+
+
+# The main archive counts two children of P and lists one. Aux1 names two as well, but not the same two: it knows '/P/X', which
+# only it has. '/P/F' and what is below it live in the main archive, which leaves F out of its listing.
+TRAP = {'/Inbox': (MAIN, 1), '/P': (AUX1, 1), '/P/K': (AUX1, 1), '/P/X': (AUX1, 1), '/P/F': (MAIN, 2), '/P/F/G': (MAIN, 3)}
+
+
+def trap(**changes):
+    return Expanded(TRAP, unlisted=('/P/F',), aux_only=('/P/X',), **changes)
+
+
+async def test_a_folder_the_main_archive_leaves_out_is_never_covered_by_another_mailboxs_count(store, monkeypatch, worker_module):
+    source = trap(fails={MAIN + '/delta': missing})         # refused
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert ran(result, snapshot, api, source) == ('COMPLETED', 5, [('archive_count_gap', 1, 1, ['/P'])])
+
+
+async def test_a_folder_the_main_archive_leaves_out_is_opened_from_its_list_of_all_folders(store, monkeypatch, worker_module):
+    source = trap()
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
+
+
+async def test_101_folders_answering_404_and_one_timeout_are_a_partial_backup_with_one_failure(store, monkeypatch, worker_module):
+    gone = {f'/G{i}': (AUX1, 1) for i in range(101)}
+    source = Expanded({'/Inbox': (MAIN, 3), '/Broken': (MAIN, 2), **gone}, fails={MAIN + '/M.Broken/items': timeout})
+    source.unknown = {'M' + path.replace('/', '.') for path in gone}
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert (snapshot.status.value, result['item_count'], result['files_failed']) == ('PARTIAL', 104, 1)
+    assert [(kind, folders) for kind, folders, *_ in gaps(api)] == [('archive_folder_gone', 101)]
+
+
+async def test_more_than_100_failed_folders_of_several_mailboxes_are_a_partial_backup(store, monkeypatch, worker_module):
+    tree = {'/Inbox': (MAIN, 1), '/P': (AUX1, 0), **{f'/P/K{i}': (MAIN, 1) for i in range(101)}}
+    source = Expanded(tree, fails={f'{MAIN}/M.P.K{i}/items': timeout for i in range(101)})
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert (snapshot.status.value, result['item_count'], result['files_failed']) == ('PARTIAL', 1, 101)
+    alone = Expanded({p: (MAIN, n) for p, (_, n) in tree.items()}, fails=source.fails)
+    with pytest.raises(runner.archive.EnumerationFailed, match='failure cap'):      # one mailbox: as before
+        await finish(store, monkeypatch, worker_module, alone)
+
+
+@pytest.mark.parametrize('answer,expected', [(None, ('COMPLETED', 0, [])), (missing, ('COMPLETED', 0, [('archive_count_gap', 1, 1, ['/P'])]))],
+                         ids=['answers', 'refused'])
+async def test_a_redirected_child_listing_needs_the_list_of_all_folders(store, monkeypatch, worker_module, answer, expected):
+    source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/P/K': (AUX1, 1)}, redirects=True, fails={MAIN + '/delta': answer} if answer else {})
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == expected
+
+
+@pytest.mark.parametrize('home,expected', [(AUX1, ('COMPLETED', 0, [('archive_count_gap', 1, 1, ['/P'])])), (MAIN, ('PARTIAL', 2, []))],
+                         ids=['home names as many', 'home names fewer'])
+async def test_a_list_of_all_folders_that_does_not_answer(store, monkeypatch, worker_module, home, expected):
+    source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/P/K': (home, 2)}, unlisted=('/P/K',), fails={MAIN + '/delta': timeout})
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == expected
+    assert source.asked[MAIN + '/delta'] == 2       # read again once, as every listing
+    source.fails.clear()
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+
+
+async def test_a_list_of_all_folders_that_does_not_answer_is_no_gap_where_every_count_is_met(store, monkeypatch, worker_module):
+    source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/P/K': (AUX2, 1)}, fails={MAIN + '/delta': timeout})
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)       # as de18e14b, which never asks
+
+
+async def test_a_list_of_all_folders_another_mailbox_answers_is_an_answer(store, monkeypatch, worker_module):
+    """learn.microsoft.com/graph/api/mailboxfolder-delta: it can redirect. Asked again it redirects again: that must not
+    keep an archive PARTIAL for good which de18e14b completes with a note."""
+    source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3)}, overcount={'/P': 1})
+    source.tree_redirects = AUX1
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 0, [('archive_count_gap', 1, 1, ['/P'])])
+
+
+class Twins(Source):
+    """The main archive lists two folders of one name with content in Aux1, which does not know the first (404)."""
+
+    async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+        old = [{'id': i, 'displayName': 'Old', 'childFolderCount': 0, 'totalItemCount': 4, 'parentFolderId': 'top',
+                'parentMailboxUrl': AUX1[:-len('/folders')]} for i in ('x1', 'x2')]
+        if '/x1' in url:
+            raise missing(url)
+        if on_page is None:
+            return {**old[1], 'id': 'own2'} if url.endswith('/x2') else {'id': url.rsplit('/', 1)[-1], 'childFolderCount': 2}
+        if url in (MAIN, MAIN + '/delta'):
+            return await on_page({'value': old, '@odata.deltaLink': MAIN + '/delta?$deltatoken=end'} if url != MAIN else {'value': old}, url)
+        await on_page({'value': [{'id': f'own2-{k}', 'changeKey': 'a', 'size': 3, 'type': 'IPM.Note'} for k in range(4)] if 'own2' in url else []}, url)
+
+
+async def test_two_folders_with_one_path_get_a_verdict_each_and_the_note_says_what_was_asked(store, monkeypatch, worker_module):
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, Twins())
+    assert (snapshot.status.value, result['item_count']) == ('COMPLETED', 4)
+    gap, = api['archiveProviderGaps']
+    assert (gap['kind'], gap['folders'], gap['paths']) == ('archive_folder_gone', 1, ['/Old'])
+    assert gap['reason'] == 'Microsoft lists these folders, but the mailbox it names for their content answers HTTP 404'
+
+
+async def test_the_list_of_all_folders_is_read_once_for_all_short_folders(store, monkeypatch, worker_module):
+    tree = {'/Inbox': (MAIN, 1)}
+    for i in range(12):
+        tree |= {f'/P{i}': (AUX1, 0), f'/P{i}/K': (MAIN, 0), f'/P{i}/K/L': (AUX1, 0), f'/P{i}/K/L/N': (MAIN, 1)}
+    source = Expanded(tree, unlisted=[p for p in tree if p.endswith(('/K', '/N'))])
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+    assert source.asked[MAIN + '/delta'] == 1
+
+
+async def test_a_throttled_list_of_all_folders_goes_on_where_it_stopped(store):
+    from shared import provider_runtime as runtime
+    from shared.provider_admission import ProviderDeferred
+    source = user_c()
+    source.page_size = 4
+    pages = [f'{MAIN}/delta?page={n}' for n in (4, 8)]
+    left = dict.fromkeys(pages, 3)      # 429s with Retry-After: each ends the turn, which comes back when told
+
+    def busy(url):
+        left[url] -= 1
+        if not left[url]:
+            del source.fails[url]
+        return runtime.ProviderTurnDeferred(ProviderDeferred(None, 5, stage='throttled'))
+    source.fails = dict.fromkeys(pages, busy)
+    ledger = await capture(store)
+    for _turn in range(12):
+        try:
+            summary = await resume(store, source, ledger)
+            break
+        except runtime.ProviderTurnDeferred:
+            pass
+    assert left == dict.fromkeys(pages, 0)
+    assert (summary['folders_failed'], summary['folders_noted'], summary['items_enumerated']) == (0, 0, source.items)
+    assert source.asked[MAIN + '/delta'] == 1           # its first page was not read again
+
+
+@pytest.mark.parametrize('change', ['other counts', "Microsoft's example"])
+async def test_what_the_list_of_all_folders_says_besides_changes_no_verdict(store, monkeypatch, worker_module, change):
+    def source():
+        made = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/P/K': (MAIN, 1), '/Q': (AUX2, 1)}, overcount={'/P': 1})
+        return made
+    plain = ran(*await finish(store, monkeypatch, worker_module, source()), source())
+    assert plain == ('COMPLETED', 0, [('archive_count_gap', 1, 1, ['/P'])])
+    other = source()
+    other.tree_adds, other.noise = (1, False) if change == 'other counts' else (0, True)
+    assert ran(*await finish(store, monkeypatch, worker_module, other), other) == plain
+
+
+async def test_a_top_level_folder_and_a_child_of_a_folder_without_children_are_found(store, monkeypatch, worker_module):
+    source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/Left_out': (MAIN, 2), '/Left_out/Below': (MAIN, 1), '/P/Uncounted': (MAIN, 2),
+                       '/P/Uncounted/Below': (AUX1, 1)}, unlisted=('/Left_out',), uncounted=('/P/Uncounted',))
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+    assert source.asked[MAIN + '/delta'] == 1
+
+
+async def test_a_top_level_folder_nobody_names_is_named(store, monkeypatch, worker_module):
+    source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3), '/Left_out': (MAIN, 2)}, unlisted=('/Left_out',), fails={MAIN + '/delta': missing})
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 2, [('archive_count_gap', 1, 1, ['/'])])
+    source.fails = {MAIN + '/delta': timeout}
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('PARTIAL', 2, [])
+
+
+async def test_a_backup_far_below_the_last_one_is_partial_when_it_can_name_folders_and_failed_when_not(store, monkeypatch, worker_module):
+    source = user_c()
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+    source.redirects, source.fails = True, {MAIN + '/delta': missing}
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert snapshot.status.value == 'PARTIAL' and snapshot.delta_tokens_json['coverage_pct'] < 90
+    assert 'Old_B' in snapshot.extra_data['failure_reason'] and 'archiveGaps' in api
+    source.redirects, source.fails = False, {}
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
+    assert result['new_item_count'] == 0                    # the full backup is still the baseline
+    fewer = Expanded({p: C[p] for p in C if not p.startswith('/Old_B/')})
+    with pytest.raises(runner.archive.EnumerationFailed, match='below its retained'):
+        await finish(store, monkeypatch, worker_module, fewer)
+
+
+async def test_the_old_build_after_this_one_and_back(store, monkeypatch, worker_module):
+    """de18e14b fails a run below 90 % of the best backup of 30 days. After a rollback it must not measure itself against
+    folders it cannot reach."""
+    source = user_c()
+    for build in ('old', 'new', 'new', 'old', 'old', 'new'):
+        if build == 'old':
+            with old_build(monkeypatch) as old:
+                from shared import copy_executor
+                old.patch.setattr(copy_executor, 'COPY_SOURCE_ELIGIBLE', DE18E14B_COPY_SOURCE_ELIGIBLE)
+                result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+            assert (snapshot.status.value, result['item_count']) == ('PARTIAL', 10)
+            assert snapshot.extra_data['archive_capture']['baseline_count'] in (0, 10)
+        else:
+            result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+            assert_complete(result, snapshot, api, source)
+    assert result['new_item_count'] == 0                # the full backup is still this build's baseline
+
+
+async def test_an_archive_in_one_mailbox_stays_a_baseline_for_the_old_build(store, monkeypatch, worker_module):
+    source = Expanded(ONE)
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert not {'chat_carry_forward_failed', 'archive_read_where_listed'} & snapshot.extra_data.keys()
+
+
+DE18E14B_COPY_SOURCE_ELIGIBLE = """s.status::text IN ('COMPLETED','PARTIAL')
+           AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)
+           AND s.extra_data->>'cancelled_at' IS NULL
+           AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
+           AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
+           AND NOT EXISTS (
+               SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id=s.id
+                 AND (cw.state IS DISTINCT FROM 'COMPLETED' OR cw.parent_settle_pending OR EXISTS (
+                     SELECT 1 FROM copy_work_tasks ct WHERE ct.workflow_id=cw.id AND ct.capture_attempt=cw.capture_attempt
+                       AND ct.state IS DISTINCT FROM 'COMPLETED')))"""
+
+
+def dies_at(source, request):
+    """The worker reading ``source`` is lost at its n-th request."""
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        if len(source.log) == request - 1:
+            source.log.append(('lost', url))
+            raise asyncio.CancelledError
+        return await plain(url, params, on_activity, on_page=on_page)
+    source._get = get
+    return plain
+
+
+@pytest.mark.parametrize('first', ['de18e14b', 'this'])
+async def test_old_and_new_workers_taking_turns_on_one_run_never_fail_it_or_hide_a_folder(store, monkeypatch, first):
+    this = SimpleNamespace(ArchiveCapture=ArchiveCapture, archive=archive)
+    with old_build(monkeypatch) as old:
+        order = [old, this, old, this] if first == 'de18e14b' else [this, old, this]
+        source = user_c()
+        await resume(store, source, await capture(store), order[0])
+        whole = len(source.log)
+        for request in range(1, whole + 1, 5):
+            source = user_c()
+            ledger = await capture(store)
+            plain = dies_at(source, request)
+            with pytest.raises(asyncio.CancelledError):
+                await resume(store, source, ledger, order[0])
+            source._get = plain
+            for build in order[1:]:
+                summary = await resume(store, source, ledger, build)
+            assert summary['scopes_pending'] == 0 and summary['items_enumerated'] == source.items, request
+
+
+async def test_a_home_folder_taken_back_after_it_vouched_for_another_id_is_not_covered(store):
+    source = Expanded({'/Inbox': (MAIN, 1), '/P': (AUX1, 3)})
+    ledger = await capture(store)
+    summary = await resume(store, source, ledger)
+    assert (summary['folders_failed'], summary['several_mailboxes']) == (0, True)
+    async with store.factory.begin() as db:
+        row = await db.scalar(select(Folder).where(Folder.snapshot_id == ledger.fence.snapshot_id, Folder.folder_id == 'Aux1.P', Folder.phase == 'items'))
+        row.state = 'excluded'
+        await db.execute(text("""DELETE FROM archive_folder_work WHERE snapshot_id=:s AND phase='membership' AND folder_id='Aux1.P'"""), {'s': row.snapshot_id})
+    summary = await ledger.summary()
+    assert summary['folders_failed'] == 1 and summary['folder_failures'][0]['kind'] == 'required_folder_not_covered'
