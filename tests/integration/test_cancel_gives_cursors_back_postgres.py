@@ -527,31 +527,32 @@ async def test_only_the_channels_the_cancelled_run_read_are_read_in_full(ops, si
     assert marks["channel_modified_since"] == (since and {"waiting": "2020-01-01T00:00:00Z"})
 
 
-@pytest.mark.parametrize("bad", ["a\x00b", "a\ud83db"], ids=["a zero byte", "half a surrogate pair"])
-async def test_a_character_the_database_cannot_read_does_not_stop_the_cancel(ops, bad):
+@pytest.mark.parametrize("bad, path", [("a\x00b", "C:\\u0000"), ("a\ud83db", "C:")], ids=["a zero byte", "half a surrogate pair"])
+async def test_a_character_the_database_cannot_read_does_not_stop_the_cancel(ops, bad, path):
     """resources.metadata is json: it stores such a character, but jsonb, which the cancel needs, refuses it."""
-    rid = await ops.resource(MAIL, note=bad, face="\U0001f600", path="C:\\u0000", mail_delta_tokens_by_folder={"inbox": "moved"})
+    rid = await ops.resource(MAIL, note=bad, face="\U0001f600", path=path, mail_delta_tokens_by_folder={"inbox": "moved"})
     jid = await ops.job(rid)
     await ops.snapshot(jid, rid, SnapshotStatus.IN_PROGRESS, "a", kind="EMAIL")
     await ops.cancel(jid)
     assert (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED
-    assert (await ops.row(models.Resource, rid)).extra_data == {"note": "ab", "face": "\U0001f600", "path": "C:\\u0000"}
+    assert (await ops.row(models.Resource, rid)).extra_data == {"note": "ab", "face": "\U0001f600", "path": path}
 
 
+@pytest.mark.parametrize("gone", [False, True], ids=["tried again next time", "given up"])
 @pytest.mark.parametrize("world", [CHANNEL], indirect=True, ids=["TEAMS_CHANNEL"])
-async def test_replies_waiting_from_an_earlier_run_are_not_lost_with_a_cancelled_full_run(world, monkeypatch):
+async def test_replies_waiting_from_an_earlier_run_are_not_lost_with_a_cancelled_full_run(world, monkeypatch, gone):
     """A full run that cannot read one thread keeps the channel's mark but already drops the threads it could read from the
     list of threads to try again. Cancelled, it had been the only one to hold those."""
     ops, microsoft, module = world.ops, world.microsoft, sys.modules[type(world.worker).__module__]
     async with ops.store.factory.begin() as db:
         resource = await db.get(models.Resource, world.rid)
         resource.extra_data = {**resource.extra_data, "channel_modified_since": {"channel": "2026-12-20T00:00:00Z", "quiet": "2026-12-20T00:00:00Z"},
-                               "channel_history_listed": {"channel": True}, "channel_reply_retry": {"channel": {"waiting": 0}}}
+                               "channel_history_listed": {"channel": True}, "channel_reply_retry": {"channel": {"waiting": 0, **({"unreadable": module._CHANNEL_REPLY_RETRY_RUNS - 1} if gone else {})}}}
     microsoft.times.update(waiting="2026-12-01T00:00:00Z", unreadable="2026-12-01T00:00:00Z")
     microsoft.put("waiting", "unreadable")
 
     async def replies(graph, team, channel, roots, errors):
-        errors.update({root["id"]: (False, "503") for root in roots if root["id"] == "unreadable"})
+        errors.update({root["id"]: (gone, "404" if gone else "503") for root in roots if root["id"] == "unreadable"})
         return {root["id"]: [{"id": f"reply-{root['id']}"}] for root in roots if root["id"] != "unreadable"}
     monkeypatch.setattr(module, "fetch_channel_replies", replies)
     jid = await world.start()
@@ -561,6 +562,8 @@ async def test_replies_waiting_from_an_earlier_run_are_not_lost_with_a_cancelled
     await module.drain_team_channels("w", await ops.row(models.Resource, world.rid), tenant, await ops.row(models.Snapshot, sid),
                                      microsoft, "team", [{"id": "channel", "displayName": "General"}], force_full=True)
     assert "reply-waiting" in await ops.rows(sid)
+    marks = (await ops.row(models.Resource, world.rid)).extra_data
+    assert ("channel" in marks["channel_reply_retry"], "channel" in marks.get("channel_reply_inaccessible", {})) == (not gone, gone)
     await ops.cancel(jid)
     marks = (await ops.row(models.Resource, world.rid)).extra_data
     assert marks["channel_modified_since"] == {"quiet": "2026-12-20T00:00:00Z"}     # "channel" is read in full again

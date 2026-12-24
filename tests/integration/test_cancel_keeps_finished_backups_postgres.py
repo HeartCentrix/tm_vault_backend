@@ -195,12 +195,42 @@ async def test_the_background_cancels_may_use_a_tenth_of_the_connections(ops):
     assert ops.js._finishers._value == max(1, (settings.DB_POOL_SIZE + settings.DB_MAX_OVERFLOW) // 10) == 5
 
 
+async def test_a_cancel_that_ends_in_a_deadlock_is_finished_later_too(ops, monkeypatch):
+    rid, held = await ops.resource(), asyncio.Event()
+    jid = await ops.job(rid)
+    sid, count_items = await ops.snapshot(jid, rid, RUNNING, "a"), ops.js.cancel_copy_work
+
+    async def first(*args, **kwargs):       # the cancel has the job's row now
+        held.set()
+        return await count_items(*args, **kwargs)
+    monkeypatch.setattr(ops.js, "cancel_copy_work", first)
+    async with ops.store.factory() as other:
+        await other.execute(text("SET LOCAL deadlock_timeout = '60s'"))      # so it is the cancel that is thrown out
+        await other.execute(text("SELECT 1 FROM snapshots WHERE id = :s FOR UPDATE"), {"s": sid})
+        cancel = asyncio.create_task(ops.cancel(jid))
+        await held.wait()
+        await asyncio.wait_for(other.execute(text("SELECT 1 FROM jobs WHERE id = :j FOR UPDATE"), {"j": jid}), 20)
+        await other.rollback()
+    assert (await cancel).status_code == 202
+    assert (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED
+    assert (await ops.row(models.Snapshot, sid)).status == FAILED
+
+
 async def test_a_job_left_cancelling_is_finished_without_a_restart(ops, monkeypatch):
-    """Its finisher died with another replica of the service, after this one had started."""
+    """Its finisher died with another replica of the service, after this one had started. A look that fails is not the last."""
     monkeypatch.setattr(ops.js, "RESUME_CANCELS_EVERY_S", 0.2)
+    connect, down = ops.js.cancel_session_factory, [1]
+
+    def factory():
+        if down:
+            down.pop()
+            raise ConnectionError("the database restarted")
+        return connect()
+    monkeypatch.setattr(ops.js, "cancel_session_factory", factory)
     look = asyncio.create_task(ops.js.resume_cancels_forever())
     try:
         await asyncio.sleep(0.5)
+        assert not down
         rid = await ops.resource()
         jid = await left_cancelling(ops, rid)
         sid = await ops.snapshot(jid, rid, RUNNING, "a")
