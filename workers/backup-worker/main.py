@@ -32491,7 +32491,7 @@ class BackupWorker:
                     check_provider_turn()
                     await drive_queue.put(item)
                 # A library listed without a delta token (first run, reset, resync) reports no deletions.
-                full_listings = [d for d in per_drive_out if not per_drive_in.get(d)]
+                full_listings = [d for d, out in per_drive_out.items() if not per_drive_in.get(d) or out.get("resynced")]
                 if full_listings:
                     try:
                         stats["drive_tombstones"] = stats.get("drive_tombstones", 0) + \

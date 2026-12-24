@@ -3713,6 +3713,8 @@ class GraphClient:
             except Exception as e:
                 if _is_resync_gone(e) and delta_token and not resynced:
                     resynced = True
+                    if delta_holder is not None:
+                        delta_holder["resynced"] = True     # a full listing: it reports no deletions
                     url = bare_url
                     params = {"$top": "999"}
                     continue
