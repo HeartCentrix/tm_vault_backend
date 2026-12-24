@@ -1,0 +1,153 @@
+"""A row's own kind says which container holds its bytes, not only its resource's type: the files of SharePoint lists,
+group mail and the files of a group's site are in other containers than the rest of the same backup. The copy to the
+second region, the clean-up of cancelled runs and the daily check all looked in one container per resource."""
+import ast
+import hashlib
+import importlib.util
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select, text
+
+from shared import copy_workflow, models
+from shared.azure_storage import azure_storage_manager
+from shared.models import JobStatus, ResourceType, SnapshotStatus
+from test_chat_catalogue_postgres import store  # noqa: F401  (fixture)
+
+pytestmark = pytest.mark.integration
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def scheduler(*names, **scope):
+    """The scheduler's own functions (importing that module starts its runtime)."""
+    tree = ast.parse((ROOT / "services/backup-scheduler/main.py").read_text())
+    found = {}
+    for node in ast.walk(tree):
+        name = getattr(node, "name", None) or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None))
+        if name in names:
+            found.setdefault(name, node)
+    exec(compile(ast.Module(body=[found[n] for n in names], type_ignores=[]), "backup-scheduler", "exec"), scope)
+    return scope
+
+
+@pytest.fixture
+def world(store, monkeypatch):
+    objects = {}     # (container, path) -> bytes, the primary storage
+
+    class Primary:
+        account_name, account_key = "primary", "key"
+
+        async def download_blob(self, container, path):
+            return objects.get((container, path))
+
+        async def delete(self, container, path):
+            objects.pop((container, path), None)     # like S3 and Azure here: a missing object is no error
+
+    from shared.storage.router import router
+    monkeypatch.setattr(router, "get_store_by_id", lambda backend: Primary())
+    monkeypatch.setattr(azure_storage_manager, "get_default_shard", lambda: Primary())
+    monkeypatch.setattr(azure_storage_manager, "get_shard_for_resource", lambda *a: Primary())
+
+    def container(workload):
+        return azure_storage_manager.get_container_name(str(store.tenant), workload)
+
+    async def snapshot(kind, *rows, rid=None, job_status=JobStatus.COMPLETED, status=SnapshotStatus.COMPLETED, extra=None):
+        """rows: (item_type, name, workload, stored). A path as 'other/path' is another backup's object."""
+        rid, jid, sid = rid or uuid4(), uuid4(), uuid4()
+        async with store.factory.begin() as db:
+            if await db.get(models.Resource, rid) is None:
+                db.add(models.Resource(id=rid, tenant_id=store.tenant, type=kind, external_id=str(rid), display_name="R"))
+                await db.flush()
+            db.add(models.Job(id=jid, type=models.JobType.BACKUP, tenant_id=store.tenant, resource_id=rid, status=job_status))
+            await db.flush()
+            db.add(models.Snapshot(id=sid, resource_id=rid, job_id=jid, backend_id=store.backend, status=status,
+                                   item_count=len(rows), completed_at=datetime.utcnow(), extra_data=extra or {},
+                                   dr_replication_status="pending"))
+            await db.flush()
+            for item_type, name, workload, stored in rows:
+                path = name if "/" in name else f"{sid}/{name}"
+                if stored:
+                    objects[container(workload), path] = path.encode()
+                db.add(models.SnapshotItem(
+                    snapshot_id=sid, tenant_id=store.tenant, backend_id=store.backend, item_type=item_type,
+                    external_id=name, name=name, content_size=len(path), blob_path=path,
+                    content_checksum=None if item_type.startswith("SHAREPOINT_") else hashlib.sha256(path.encode()).hexdigest()))
+        return sid
+
+    async def row(model, key):
+        async with store.factory() as db:
+            return await db.get(model, key)
+    return SimpleNamespace(store=store, objects=objects, container=container, snapshot=snapshot, row=row)
+
+
+GROUP = [("GROUP_META", "meta", "entra", True), ("GROUP_MAILBOX_POST", "post", "group-mailbox", True),
+         ("TEAMS_MESSAGE", "message", "teams", True), ("FILE", "a.docx", "files", True),
+         ("SHAREPOINT_FILE", "Home.aspx", "sharepoint", True)]
+SITE = [("FILE", "a.docx", "files", True), ("SHAREPOINT_LIST_ITEM", "row", "sharepoint", False),
+        ("SHAREPOINT_FILE", "Home.aspx", "sharepoint", True)]
+
+
+# ---- copy to the second region
+
+@pytest.fixture
+def dr(world, monkeypatch):
+    from azure.core.exceptions import ResourceNotFoundError
+    spec = importlib.util.spec_from_file_location("drw_row_container", ROOT / "services/dr-replication-worker/main.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    copied, containers = {}, {world.container(w) + "-dr" for w in ("files", "entra", "teams", "group-mailbox")}
+
+    def split(url):
+        return tuple(url.split("?")[0].split(".net/", 1)[1].split("/", 1))
+
+    class Blob:
+        def __init__(self, url):
+            self.container, self.path = split(url)
+
+        @classmethod
+        def from_blob_url(cls, url, credential=None):
+            return cls(url)
+
+        async def start_copy_from_url(self, source_url, metadata=None):
+            if self.container not in containers:
+                raise ResourceNotFoundError("The specified container does not exist.")
+            if split(source_url) not in world.objects:
+                raise ResourceNotFoundError("The specified blob does not exist.")
+            copied[self.container, self.path] = world.objects[split(source_url)]
+
+        async def get_blob_properties(self):
+            return SimpleNamespace(copy=SimpleNamespace(status="success"))
+
+    class Region:
+        async def ensure_container(self, name):
+            containers.add(name)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(module, "BlobClient", Blob)
+    monkeypatch.setattr(module, "_create_dr_shard", lambda *a: Region())
+    monkeypatch.setattr(module, "generate_blob_sas", lambda **k: "sas")
+    monkeypatch.setattr(module, "decrypt_secret", lambda value: "key")
+    monkeypatch.setattr(module, "async_session_factory", world.store.factory)
+
+    async def scan():
+        async with world.store.factory.begin() as db:
+            await db.execute(text("UPDATE tenants SET dr_region_enabled = true, dr_storage_account_name = 'dr', "
+                                  "dr_storage_account_key_encrypted = 'x'"))
+        await module.scan_and_replicate()
+    return SimpleNamespace(scan=scan, copied=copied)
+
+
+async def test_a_finished_copy_is_recorded(world, dr):
+    """The time on the tenant had a time zone, its column has none: the commit failed, and with it every copy of the
+    scan. Each scan copied everything again and nothing was ever "replicated"."""
+    sid = await world.snapshot(ResourceType.USER_ONEDRIVE, ("FILE", "a.docx", "files", True))
+    await dr.scan()
+    assert (await world.row(models.Snapshot, sid)).dr_replication_status == "replicated"
+    assert (await world.row(models.Tenant, world.store.tenant)).dr_last_replicated_at is not None

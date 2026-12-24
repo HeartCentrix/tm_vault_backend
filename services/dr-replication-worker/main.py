@@ -544,7 +544,7 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
         snapshot.dr_replication_status = "replicated"
         snapshot.dr_blob_path = f"{dr_container}/{snapshot.id}"
         snapshot.dr_replicated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        tenant.dr_last_replicated_at = datetime.now(timezone.utc)
+        tenant.dr_last_replicated_at = snapshot.dr_replicated_at  # naive UTC: an aware time fails the scan's commit
         logger.info(
             "[replicate_snapshot] SUCCESS — snapshot %s replicated: %d items, %d bytes, DR container=%s",
             snapshot.id, replicated_items, total_bytes, dr_container,
