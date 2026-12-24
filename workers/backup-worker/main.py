@@ -28717,6 +28717,7 @@ class BackupWorker:
         uploaded_by_hash: Dict[str, Tuple[str, int]] = {}  # content_hash -> (blob_path, size)
         failed_hashes: set = set()
         pending_db_rows: List[SnapshotItem] = []
+        waiting: List[Tuple] = []   # messages whose upload had not ended when their page was written
 
         async def upload_worker(content_hash: str, blob_path: str, content_bytes: bytes):
             """Upload one message, record outcome for the DB-commit pass."""
@@ -28731,6 +28732,23 @@ class BackupWorker:
                         failed_hashes.add(content_hash)
                 except Exception:
                     failed_hashes.add(content_hash)
+
+        def chat_row(msg_id, msg, content_bytes, content_hash, blob_path, cid, *, dedup):
+            chat_topic = chat_topics.get(cid, cid)
+            return SnapshotItem(
+                snapshot_id=snapshot.id, tenant_id=tenant.id,
+                external_id=msg_id, item_type="TEAMS_CHAT_MESSAGE",
+                name=msg.get("body", {}).get("content", "")[:100] or msg_id,
+                folder_path=f"chats/{chat_topic}",
+                content_hash=content_hash, content_size=len(content_bytes),
+                blob_path=blob_path,
+                extra_data={
+                    "raw": msg, "chatId": cid,
+                    "chatTopic": chat_topic, "exportedVia": user_id,
+                    "dedup": dedup,
+                },
+                content_checksum=content_hash,
+            )
 
         async def flush_pending_db_rows():
             """Commit accumulated SnapshotItem rows, clear the buffer."""
@@ -28826,11 +28844,9 @@ class BackupWorker:
 
             # Build SnapshotItem rows for messages whose upload has completed
             # OR whose content is already in DB (dedup). Messages still uploading
-            # get picked up by subsequent flushes (their content_hash stays
-            # in-flight until upload_worker resolves).
+            # wait for a later page or the end of the stream.
+            prepared, waiting = waiting + prepared, []
             for msg_id, msg, content_bytes, content_hash, blob_path, cid in prepared:
-                chat_topic = chat_topics.get(cid, cid)
-                folder_path = f"chats/{chat_topic}"
                 if content_hash in existing_blobs:
                     final_blob_path = existing_blobs[content_hash]
                     dedup_reused += 1
@@ -28839,26 +28855,10 @@ class BackupWorker:
                     final_blob_path, size = uploaded_by_hash[content_hash]
                     total_bytes += size
                 else:
-                    # Upload still in flight OR failed — skip. A later page's
-                    # dedup SELECT will catch this message's hash as "already
-                    # persisted" and create the SnapshotItem then. For heavy
-                    # users this means rows commit after their uploads finish,
-                    # not per-page.
+                    waiting.append((msg_id, msg, content_bytes, content_hash, blob_path, cid))
                     continue
-                pending_db_rows.append(SnapshotItem(
-                    snapshot_id=snapshot.id, tenant_id=tenant.id,
-                    external_id=msg_id, item_type="TEAMS_CHAT_MESSAGE",
-                    name=msg.get("body", {}).get("content", "")[:100] or msg_id,
-                    folder_path=folder_path,
-                    content_hash=content_hash, content_size=len(content_bytes),
-                    blob_path=final_blob_path,
-                    extra_data={
-                        "raw": msg, "chatId": cid,
-                        "chatTopic": chat_topic, "exportedVia": user_id,
-                        "dedup": content_hash in existing_blobs,
-                    },
-                    content_checksum=content_hash,
-                ))
+                pending_db_rows.append(chat_row(msg_id, msg, content_bytes, content_hash, final_blob_path, cid,
+                                                dedup=content_hash in existing_blobs))
 
             if len(pending_db_rows) >= DB_COMMIT_EVERY:
                 await flush_pending_db_rows()
@@ -28880,15 +28880,13 @@ class BackupWorker:
             )
             await asyncio.gather(*in_flight_uploads, return_exceptions=True)
 
-        # One more pass over messages whose uploads finished AFTER their page
-        # committed: they weren't in uploaded_by_hash during their page's
-        # build-rows step. Pull the complete set of snapshot_items rows by
-        # content_checksum and add any still-missing msgs.
-        # Simplest approach: re-scan all uploaded hashes that aren't already
-        # in pending_db_rows by external_id. For correctness, we rely on
-        # dedup lookup on the next run catching anything we missed here.
-        # In practice the semaphore keeps most uploads quick enough that
-        # nearly everything gets committed on its original page.
+        gaps = CaptureGaps()
+        for msg_id, msg, content_bytes, content_hash, blob_path, cid in waiting:
+            if content_hash not in uploaded_by_hash:
+                gaps.add(f"Message of chat {chat_topics.get(cid, cid)}")
+                continue
+            total_bytes += len(content_bytes)
+            pending_db_rows.append(chat_row(msg_id, msg, content_bytes, content_hash, blob_path, cid, dedup=False))
         await flush_pending_db_rows()
 
         if dedup_reused:
@@ -28897,6 +28895,9 @@ class BackupWorker:
                 f"dedup: {dedup_reused} messages reused existing blobs"
             )
 
+        await self._note_gaps(snapshot, gaps)
+        if gaps.owed:
+            new_delta_link = None   # the next run reads these messages again
         if new_delta_link:
             async with async_session_factory() as session:
                 r = await session.get(Resource, resource.id)
