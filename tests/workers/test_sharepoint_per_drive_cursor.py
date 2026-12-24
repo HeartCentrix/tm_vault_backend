@@ -43,7 +43,9 @@ def test_failure_without_a_drive_id_holds_back_every_drive():
 
 def test_consumer_records_the_failing_drive():
     body = _SRC[_SRC.index("async def drive_item(item):"):_SRC.index("async def rest_item(work):")]
-    assert body.count('stats["drive_fail"] += 1') == body.count('failed_drive_ids", set()).add(item.get("_drive_id"))') == 2
+    assert body.count('stats["drive_fail"] += 1') == 2
+    # the two failures, and a stored file whose sharing permissions the next run still has to read
+    assert body.count('failed_drive_ids", set()).add(item.get("_drive_id"))') == 3
 
 
 def test_both_cursor_writes_use_the_advanceable_tokens():

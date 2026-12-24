@@ -32463,17 +32463,28 @@ class BackupWorker:
         site_targets: List[tuple[str, str, Optional[str]]] = [
             (resource.external_id, resource.display_name, delta_token)
         ]
+        gaps = CaptureGaps()
         try:
-            subsites = await graph_client.get_sharepoint_subsites(resource.external_id) if _sp_owns_inventory else {"value": []}
-            for subsite in subsites.get("value", []):
-                subsite_id = (subsite.get("id") or "").replace(",", "/")
-                if not subsite_id:
+            # Graph lists a site's direct subsites only; theirs are asked for one level at a time.
+            parents, known = [(resource.external_id, resource.display_name)] if _sp_owns_inventory else [], {resource.external_id}
+            while parents:
+                parent_id, parent_label = parents.pop(0)
+                try:
+                    subsites = await graph_client.get_sharepoint_subsites(parent_id)
+                except Exception as exc:
+                    if parent_id == resource.external_id:
+                        raise
+                    gaps.add(f"Subsites of {parent_label}", exc, ref=provider_error.note(
+                        exc, "sharepoint_subsites", snapshot=getattr(snapshot, "id", None), sharepoint_site=parent_id))
                     continue
-                site_targets.append((
-                    subsite_id,
-                    subsite.get("displayName") or subsite.get("name") or subsite_id,
-                    subsite_delta_tokens.get(subsite_id),
-                ))
+                for subsite in subsites.get("value", []):
+                    subsite_id = (subsite.get("id") or "").replace(",", "/")
+                    if not subsite_id or subsite_id in known:
+                        continue
+                    known.add(subsite_id)
+                    label = subsite.get("displayName") or subsite.get("name") or subsite_id
+                    site_targets.append((subsite_id, label, subsite_delta_tokens.get(subsite_id)))
+                    parents.append((subsite_id, label))
         except Exception as exc:
             _subsite_enum_failed = True
             logger.warning("Failed to enumerate SharePoint subsites for %s: %s", resource.display_name, exc)
@@ -32582,7 +32593,6 @@ class BackupWorker:
         # Carried lists stay in the base snapshot instead of being copied (shared.sp_overlay).
         sp_overlay = sp_overlay_plan() if _sp_owns_inventory else None
 
-        gaps = CaptureGaps()
         stats = {
             "drive_ok": 0, "drive_bytes": 0, "drive_fail": 0, "drive_excluded": 0,
             "rest_rows": 0, "rest_files_ok": 0, "rest_bytes": 0, "rest_fail": 0,

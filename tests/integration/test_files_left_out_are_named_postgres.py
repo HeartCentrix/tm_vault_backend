@@ -157,3 +157,31 @@ async def test_libraries_skipped_because_the_drives_were_not_listed_are_named(ru
     ((kind, (count, names)),) = _gaps(extra).items()
     assert (kind, count) == (f"part_not_read_{status}", 1) and names[0].endswith("that are not document drives")
     assert ("degraded_reason" in extra) == owed
+
+
+@pytest.mark.parametrize("closed,gap,owed", [(None, {}, False), (403, "part_not_read_403", False), (503, "part_not_read_503", True)])
+async def test_a_subsite_of_a_subsite_is_backed_up(run, store, closed, gap, owed):
+    """Graph lists a site's direct subsites. The ones below them were in no backup, and nothing said so."""
+    root = (await _resource(store)).external_id
+    below = {root: [{"id": "h,1,1", "displayName": "Projects"}], "h/1/1": [{"id": "h,1,2", "displayName": "Archive"}], "h/1/2": []}
+    request, read = httpx.Request("GET", "https://graph.microsoft.com/v1.0/sites/s/sites"), []
+
+    async def subsites(site):
+        if closed and site == "h/1/1":
+            raise httpx.HTTPStatusError(str(closed), request=request, response=httpx.Response(closed, request=request))
+        return {"value": below[site]}
+
+    async def lists(site, *, strict_rest):
+        read.append(site)
+        return {"_site_web_url": "https://fixture.example/sites/a", "value": []}
+
+    run.site.get_sharepoint_subsites, run.site.get_sharepoint_site_lists = subsites, lists
+    await run.turn()
+    extra = await _extra(store, run.scope.snapshot_id)
+    assert set(read) == {root, "h/1/1"} | (set() if closed else {"h/1/2"})
+    assert _gaps(extra) == ({gap: (1, ["Subsites of Projects"])} if closed else {}) and ("degraded_reason" in extra) == owed
+
+
+async def _resource(store):
+    async with store.factory() as db:
+        return await db.get(models.Resource, store.resource)
