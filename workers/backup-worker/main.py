@@ -29733,8 +29733,7 @@ class BackupWorker:
                 await session.commit()
             print(f"[{self.worker_id}] [METADATA COMPLETE] {resource_type}: {resource.display_name} — 1 item")
             return {"item_count": 1, "bytes_added": len(content_bytes)}
-        print(f"[{self.worker_id}] [METADATA FAILED] {resource_type}: {resource.display_name} — {result.get('error')}")
-        return {"item_count": 0, "bytes_added": 0}
+        raise RuntimeError(f"{resource_type} metadata upload failed: {result.get('error')}")
 
     async def _backup_planner(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                               tenant: Tenant, obj_id: str) -> Dict:
@@ -30391,14 +30390,20 @@ class BackupWorker:
 
         # Non-fatal: also export the full .zip package (includes compiled canvas XAML + assets).
         # If the app type doesn't support package export (e.g. model-driven), export_app_package
-        # returns None; transient failures are logged and counted.
-        package_failed = False
+        # returns None. Either way it is named.
+        gaps = CaptureGaps()
         try:
             pkg_bytes = await client.export_app_package(env_id, app_id, resource.display_name)
         except Exception as e:
             print(f"[{self.worker_id}] [POWER_APP] package export failed for {app_id}: {e}")
             pkg_bytes = None
-            package_failed = True
+            _raise_if_stopped(e)
+            # An operation Microsoft reports as failed is its answer too, without an HTTP status.
+            gaps.add(f"Package of app {resource.display_name}", e, answered=type(e) is RuntimeError, counted=True,
+                     ref=provider_error.note(e, "power_apps", snapshot=snapshot.id, item=app_id))
+        else:
+            if not pkg_bytes:
+                gaps.add(f"Package of app {resource.display_name}", answered=True)
 
         if pkg_bytes:
             pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
@@ -30417,13 +30422,16 @@ class BackupWorker:
                     content_checksum=pkg_hash,
                 ))
                 total_bytes += len(pkg_bytes)
+            else:
+                gaps.add(f"Package of app {resource.display_name}")
 
         async with async_session_factory() as session:
             session.add_all(items_added)
             await session.commit()
 
-        if package_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": 1}
+        snapshot.extra_data = {**(snapshot.extra_data or {}), **gaps.note()}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
         print(f"[{self.worker_id}] [POWER_APP COMPLETE] {resource.display_name} — {len(items_added)} items, {total_bytes} bytes")
         return {"item_count": len(items_added), "bytes_added": total_bytes}
@@ -30444,8 +30452,11 @@ class BackupWorker:
         except httpx.HTTPStatusError as e:
             print(f"[{self.worker_id}] [POWER_FLOW] fetch failed ({e.response.status_code}): {e.response.text[:200]}")
             raise
-        # Connections are advisory — non-fatal if endpoint doesn't return them
+        # Connections are advisory (the definition has the references): not every kind of flow has the endpoint
+        gaps = CaptureGaps()
         connections = await client.get_flow_connections(env_id, flow_id)
+        if connections.get("refused"):
+            gaps.add(f"Connections of flow {resource.display_name}", kind=f"part_not_read_{connections['refused']}")
 
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "power-automate")
@@ -30493,15 +30504,22 @@ class BackupWorker:
                     content_checksum=conn_hash,
                 ))
                 bytes_added += len(conn_bytes)
+            else:
+                gaps.add(f"Connections of flow {resource.display_name}")
 
         # Non-fatal: flow package ZIP (includes connection references + custom connector refs).
-        package_failed = False
         try:
             pkg_bytes = await client.export_flow_package(env_id, flow_id, resource.display_name)
         except Exception as e:
             print(f"[{self.worker_id}] [POWER_FLOW] package export failed for {flow_id}: {e}")
             pkg_bytes = None
-            package_failed = True
+            _raise_if_stopped(e)
+            # An operation Microsoft reports as failed is its answer too, without an HTTP status.
+            gaps.add(f"Package of flow {resource.display_name}", e, answered=type(e) is RuntimeError, counted=True,
+                     ref=provider_error.note(e, "power_automate", snapshot=snapshot.id, item=flow_id))
+        else:
+            if not pkg_bytes:
+                gaps.add(f"Package of flow {resource.display_name}", answered=True)
 
         if pkg_bytes:
             pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
@@ -30520,13 +30538,16 @@ class BackupWorker:
                     content_checksum=pkg_hash,
                 ))
                 bytes_added += len(pkg_bytes)
+            else:
+                gaps.add(f"Package of flow {resource.display_name}")
 
         async with async_session_factory() as session:
             session.add_all(items_added)
             await session.commit()
 
-        if package_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": 1}
+        snapshot.extra_data = {**(snapshot.extra_data or {}), **gaps.note()}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
         print(f"[{self.worker_id}] [POWER_FLOW COMPLETE] {resource.display_name} — {len(items_added)} items, {bytes_added} bytes")
         return {"item_count": len(items_added), "bytes_added": bytes_added}
