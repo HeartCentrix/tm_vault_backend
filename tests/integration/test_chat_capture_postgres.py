@@ -17,7 +17,7 @@ os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 import pytest
 from sqlalchemy import func, select, text
 
-from shared.models import ChatBlobObject, ChatCaptureAttempt, ChatInventory, ChatInventoryItem, ChatItemVersion, SnapshotChatInventory, SnapshotItem
+from shared.models import ChatBlobObject, ChatCaptureAttempt, ChatCataloguePin, ChatInventory, ChatInventoryItem, ChatItemVersion, SnapshotChatInventory, SnapshotItem
 from shared.storage.base import BlobInfo, BlobProps
 
 
@@ -2388,7 +2388,8 @@ async def test_chat_attachment_equal_to_a_onedrive_file_links_its_blob_and_resto
 
 @pytest.mark.parametrize("damage", ["other bytes", "does not decrypt", "missing"])
 async def test_a_linked_file_proven_lost_is_downloaded_and_stored_not_linked_again(store, adapters, onedrive, damage):
-    from shared.chat_capture_storage import prove_content_lost
+    from sqlalchemy import delete
+    from shared.chat_capture_storage import ChatStorageCaptureError, prove_content_lost
     from shared.crypto import envelope
     od = await _onedrive_file(store, onedrive)
     await run_capture(store, adapters)
@@ -2398,11 +2399,26 @@ async def test_a_linked_file_proven_lost_is_downloaded_and_stored_not_linked_aga
     if damage != "missing":
         od.shard.objects[place] = (envelope.encrypt_blob(b"XXX", onedrive.dek, onedrive.key_id.bytes) if damage == "other bytes"
                                    else sealed[:-1] + bytes([sealed[-1] ^ 1]))
+    else:   # nothing else is known of this shard: its "no such object" proves nothing (another shard's files do not count)
+        for shard in (onedrive, od.shard):
+            with pytest.raises(ChatStorageCaptureError):
+                await prove_content_lost(store.factory, onedrive, obj.id)
+            other = (od.container, od.path + "-2")
+            shard.objects[other] = sealed
+            async with store.factory.begin() as session:
+                await session.execute(delete(ChatBlobObject).where(ChatBlobObject.id != obj.id))
+                session.add(ChatBlobObject(tenant_id=od.tenant, backend_id=store.backend, container=other[0], path=other[1], sha256="0" * 64,
+                    size=3, state="LIVE", source_resource_id=od.resource if shard is od.shard else None))
     assert await prove_content_lost(store.factory, onedrive, obj.id)
+    onedrive.containers.add(od.container)
     chat, result = await run_capture(store, adapters)
     assert result.outcome == "complete" and len(onedrive.uploads) == 1
     [restored] = await _attachment_links(store, chat)
     assert restored.blob_path != od.path and await _chat_read(onedrive, restored) == b"PDF"
+    # Those bytes belong to the OneDrive backup: the chat backup never writes there, and its mark stays.
+    assert place not in od.shard.objects or od.shard.objects[place] != sealed
+    async with store.factory() as session:
+        assert (await session.scalars(select(ChatCataloguePin.owner_kind))).all() == ["lost"]
 
 
 async def _chat_read(storage, item):

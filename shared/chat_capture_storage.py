@@ -11,7 +11,7 @@ import time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, delete, exists, func, or_, select, text
+from sqlalchemy import JSON, delete, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -45,10 +45,14 @@ def open_chat_blob_store(storage, backend_id, *, tenant_id=None, source_resource
     return store.shard_for(str(tenant_id), str(source_resource_id))
 
 
+STORAGE_ANSWER_SECONDS = 30   # for one answer about a stored object: the store's own client tries for minutes
+
+
 async def _mark(session_factory, object_id, kind):
-    mark = insert(ChatCataloguePin).values(id=object_id, object_id=object_id, owner_kind=kind, owner_id=object_id, generation=0)
-    mark = (mark.on_conflict_do_nothing() if kind == SUSPECT else
-            mark.on_conflict_do_update(index_elements=["id"], set_={"owner_kind": kind}))
+    """Asked about from ``created_at`` on: a suspicion at once, a loss again in a day."""
+    again = {"owner_kind": kind, "created_at": func.now() + timedelta(days=1 if kind == LOST else 0)}
+    mark = insert(ChatCataloguePin).values(id=object_id, object_id=object_id, owner_id=object_id, generation=0, **again)
+    mark = mark.on_conflict_do_nothing() if kind == SUSPECT else mark.on_conflict_do_update(index_elements=["id"], set_=again)
     await run_catalogue_transaction(session_factory, lambda session: session.execute(mark))
 
 
@@ -62,56 +66,112 @@ async def suspect_content(session_factory, object_id):
         logging.getLogger(__name__).warning("chat_content_suspicion_not_noted object=%s error=%s", object_id, type(exc).__name__)
 
 
-async def _bytes_lost(storage, obj):
-    """Whether the storage itself says the recorded bytes are gone: no such object, or other bytes than were stored.
-    A storage that does not answer raises."""
-    from shared.crypto.envelope import EnvelopeError
+async def _is_stored(storage, obj):
     store = open_chat_blob_store(storage, obj.backend_id, tenant_id=obj.tenant_id, source_resource_id=obj.source_resource_id)
     # Azure's get_properties answers None to any error; head_blob only when the object is not there.
     shard = getattr(store, "_default_shard", None)
-    if await (shard().head_blob if shard else store.get_properties)(obj.container, obj.path) is None:
-        return True
+    async with asyncio.timeout(STORAGE_ANSWER_SECONDS):
+        return await (shard().head_blob if shard else store.get_properties)(obj.container, obj.path) is not None
+
+
+async def _is_intact(storage, obj):
+    """Whether a stored object still is the recorded bytes, all of them read. A storage that does not answer raises."""
+    from shared.crypto.envelope import EnvelopeError
+    store = open_chat_blob_store(storage, obj.backend_id, tenant_id=obj.tenant_id, source_resource_id=obj.source_resource_id)
     digest, size = hashlib.sha256(), 0
     try:
-        async for chunk in store.download_stream(obj.container, obj.path):
-            digest.update(chunk)
-            size += len(chunk)
+        async with asyncio.timeout(STORAGE_ANSWER_SECONDS) as patience:
+            async for chunk in store.download_stream(obj.container, obj.path):
+                patience.reschedule(asyncio.get_running_loop().time() + STORAGE_ANSWER_SECONDS)
+                digest.update(chunk)
+                size += len(chunk)
     except EnvelopeError:   # the key was found, the bytes do not open with it
-        return True
-    return (size, digest.hexdigest()) != (obj.size, obj.sha256)
+        return False
+    return (size, digest.hexdigest()) == (obj.size, obj.sha256)
+
+
+def _beside(obj, *, after):
+    """Up to 4 objects stored next to this one, through the unique index over (backend, container, path)."""
+    path = ChatBlobObject.path
+    near = select(ChatBlobObject.id, ChatBlobObject.state, ChatBlobObject.source_resource_id, path).where(
+        ChatBlobObject.backend_id == obj.backend_id, ChatBlobObject.container == obj.container,
+        path > obj.path if after else path < obj.path).order_by(path if after else path.desc()).limit(200).subquery()
+    return select(ChatBlobObject).join(near, near.c.id == ChatBlobObject.id).where(near.c.state == "LIVE",
+        near.c.source_resource_id.is_not_distinct_from(obj.source_resource_id), ~content_lost(near.c.id)).limit(4)
+
+
+async def _is_missing(session_factory, storage, obj):
+    """Whether this object, and not the whole place, is gone: "no such object" is also what a deleted container, a wrong bucket
+    name or a copy that is behind answers, for good content. Another object of the same container must be there."""
+    if await _is_stored(storage, obj):
+        return False
+    async with session_factory() as session:
+        others = [other for after in (True, False) for other in await session.scalars(_beside(obj, after=after))]
+    for other in others:
+        if await _is_stored(storage, other):
+            return True
+    raise ChatStorageCaptureError(f"none of {len(others) + 1} stored objects of this container is there")
 
 
 async def prove_content_lost(session_factory, storage, object_id) -> bool:
-    """Ask the storage for an object that could not be read, and keep the answer."""
+    """Ask the storage for an object that could not be read, and keep the answer. A storage that gives none raises."""
     async with session_factory() as session:
         obj = await session.get(ChatBlobObject, object_id)
-    if obj is None or obj.state != "LIVE":
-        return False
-    lost = await _bytes_lost(storage, obj)
+    live = obj is not None and obj.state == "LIVE"
+    lost = live and (await _is_missing(session_factory, storage, obj) or not await _is_intact(storage, obj))
     if lost:
         await _mark(session_factory, object_id, LOST)
-    else:
-        unfounded = delete(ChatCataloguePin).where(ChatCataloguePin.id == object_id, ChatCataloguePin.owner_kind == SUSPECT)
-        await run_catalogue_transaction(session_factory, lambda session: session.execute(unfounded))
-    logging.getLogger(__name__).warning("chat_content_checked object=%s lost=%s size=%s", object_id, lost, obj.size)
+    else:   # intact, or retired: nobody's loss
+        await run_catalogue_transaction(session_factory, lambda session: session.execute(
+            delete(ChatCataloguePin).where(ChatCataloguePin.id == object_id, ChatCataloguePin.owner_kind.in_((SUSPECT, LOST)))))
+    logging.getLogger(__name__).warning("chat_content_checked object=%s lost=%s size=%s", object_id, lost, getattr(obj, "size", None))
     return lost
 
 
-async def lost_content_known(session_factory, storage, tenant_id) -> bool:
-    """Whether any stored chat content of the tenant is proven lost, after settling the suspicions readers left.
-    Reads the few rows of chat_catalogue_pins (leases of running readers and these marks), never the objects."""
+async def settle_content_marks(session_factory, storage, *, limit=500, seconds=240):
+    """The clean-up pass asks the storages about the objects readers did not get, and once a day about the lost ones, which
+    may be back. A storage that does not answer is left alone after one question, until the next pass; the object asked for
+    then waits behind the others, so one that cannot be read does not hide them. Backups never wait for any of this."""
+    loop = asyncio.get_running_loop()
+    deadline, asked = loop.time() + seconds, 0
+    due = (ChatCataloguePin.owner_kind.in_((SUSPECT, LOST)), ChatCataloguePin.created_at <= func.clock_timestamp())
     async with session_factory() as session:
-        marks = (await session.execute(select(ChatCataloguePin.object_id, ChatCataloguePin.owner_kind)
-            .join(ChatBlobObject, ChatBlobObject.id == ChatCataloguePin.object_id)
-            .where(ChatCataloguePin.owner_kind.in_((SUSPECT, LOST)), ChatBlobObject.tenant_id == tenant_id))).all()
-    known = any(kind == LOST for _, kind in marks)
-    # ponytail: one after another, and users of one run may check the same object twice; a failed reader leaves one mark.
-    for object_id in (object_id for object_id, kind in marks if kind == SUSPECT):
-        try:
-            known = await prove_content_lost(session_factory, storage, object_id) or known
-        except Exception as exc:   # the storage did not say: asked again by the next backup
-            logging.getLogger(__name__).warning("chat_content_not_checked object=%s error=%s", object_id, type(exc).__name__)
-    return known
+        stores = list(await session.scalars(select(ChatBlobObject.backend_id).join(
+            ChatCataloguePin, ChatCataloguePin.object_id == ChatBlobObject.id).where(*due)
+            .group_by(ChatBlobObject.backend_id).order_by(func.min(ChatCataloguePin.created_at))))
+    for backend_id in stores:
+        async with session_factory() as session:
+            objects = list(await session.scalars(select(ChatCataloguePin.id).join(
+                ChatBlobObject, ChatBlobObject.id == ChatCataloguePin.object_id).where(*due, ChatBlobObject.backend_id == backend_id)
+                .order_by(ChatCataloguePin.owner_kind.desc(), ChatCataloguePin.created_at, ChatCataloguePin.id).limit(limit - asked)))
+        for object_id in objects:
+            if loop.time() >= deadline:
+                return
+            asked += 1
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await prove_content_lost(session_factory, storage, object_id)
+            except SQLAlchemyError:
+                raise
+            except Exception as exc:
+                logging.getLogger(__name__).warning("chat_content_not_checked object=%s backend=%s error=%s", object_id, backend_id,
+                                                    type(exc).__name__)
+                away, late = isinstance(exc, ChatStorageCaptureError), loop.time() >= deadline
+                if away or not late or asked == 1:
+                    # Its whole container is not there: in an hour. No pass can read a file this large to its end: once a day.
+                    wait = timedelta(hours=1) if away else timedelta(days=1 if late else 0)
+                    later = update(ChatCataloguePin).where(ChatCataloguePin.id == object_id).values(created_at=func.now() + wait)
+                    await run_catalogue_transaction(session_factory, lambda session: session.execute(later))
+                if not away:
+                    break
+
+
+async def lost_content_known(session_factory, tenant_id) -> bool:
+    """Whether any stored chat content of the tenant is proven lost: read from the few rows of chat_catalogue_pins (leases of
+    running readers and these marks), never from the objects or the storage."""
+    async with session_factory() as session:
+        return bool(await session.scalar(select(exists().where(ChatCataloguePin.owner_kind == LOST,
+            ChatBlobObject.id == ChatCataloguePin.object_id, ChatBlobObject.tenant_id == tenant_id))))
 
 
 def catalogue_container(tenant_id):

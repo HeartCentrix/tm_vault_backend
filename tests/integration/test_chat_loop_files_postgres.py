@@ -3,9 +3,13 @@ upgrade does with chats an older build completed without them. Only the HTTP edg
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import importlib.util
+import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -17,6 +21,7 @@ from test_chat_catalogue_postgres import store  # noqa: F401  (fixture)
 from test_chat_changed_only_postgres import msg, stamp
 from test_chat_lost_content_postgres import user  # noqa: F401  (fixture)
 from test_chat_page_links_postgres import _links, cycle, microsoft  # noqa: F401  (fixtures)
+from test_graph_admission_redis import redis_client  # noqa: F401  (fixture)
 from test_chat_reask_postgres import now, weekly
 
 sys.modules.setdefault("test_chat_page_links", _links)
@@ -127,12 +132,13 @@ async def test_a_completed_chat_stays_complete_when_its_loop_files_are_first_ask
 
 
 async def test_a_new_loop_card_microsoft_does_not_answer_for_leaves_the_chat_open(chat, microsoft):
+    chat.source.messages["links"][1]["attachments"] = [dict(CARD)]   # nothing else in the chat says its container is closed
     microsoft.answers["driveItem", _loop.CARD_LINK] = (503, "serviceNotAvailable")
     _, result = await chat()
     assert result["outcome"] == "partial" and "1 attachments unresolved" in result["failure_reason"]
     answer(microsoft, opened=True)
     _, result = await chat()
-    assert result["outcome"] == "complete" and by_form(chat.files) == STORED
+    assert result["outcome"] == "complete" and by_form(chat.files) == {"card": STORED["card"]}
 
 
 async def test_a_stored_card_is_carried_shown_and_resumed_like_any_file(store, user):
@@ -149,7 +155,7 @@ async def test_a_stored_card_is_carried_shown_and_resumed_like_any_file(store, u
     assert by_form(user.files) == {"card": STORED["card"]}
     async with store.factory() as session:
         item = await session.scalar(select(models.SnapshotItem).where(models.SnapshotItem.snapshot_id == scope.snapshot_id,
-                                                                      models.SnapshotItem.item_type == "CHAT_ATTACHMENT"))
+            models.SnapshotItem.item_type == "CHAT_ATTACHMENT", models.SnapshotItem.name != "notes.docx"))   # the other chat's file
         assert item is None or item.name == "Plan.loop"
         names = set(await session.scalars(select(models.SnapshotItem.name).where(models.SnapshotItem.item_type == "CHAT_ATTACHMENT",
                                                                                  models.SnapshotItem.content_size == 5)))
@@ -159,3 +165,8 @@ async def test_a_stored_card_is_carried_shown_and_resumed_like_any_file(store, u
     with ChatObservationLedger(scope) as ledger:   # a capture spread over several turns
         await _rebuild_first_pass(store.factory, ledger, inventory)
         assert ledger.required_count(0) == ledger.durable_count(0) == 1
+
+
+FORMS = {"full path": {"id": "f", "contentType": "reference", "contentUrl": _links.LOOP, "name": "Plan.loop"},
+         "copy link": {"id": "f", "contentType": "reference", "contentUrl": _loop.CARD_LINK, "name": "Plan.loop"},
+         "app address": {"id": "f", "contentType": "reference", "contentUrl": APP, "name": "Plan.loop"}, "card": CARD}

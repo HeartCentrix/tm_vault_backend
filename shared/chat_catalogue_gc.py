@@ -189,8 +189,8 @@ _ACTIVE_CAPTURE = {"CREATED", "ENUMERATING", "CONTENT_PENDING", "VERIFYING", "RE
 
 # What is known about an object's stored bytes, as a row beside the read pins (one per object, its id the object's; no
 # lease: it never expires, holds nothing and goes with the object). A reader that did not get the recorded bytes notes a
-# suspicion (chat_capture_storage.suspect_content); the next chat backup asks the storage and makes it a proven loss or
-# drops it. The bytes of a lost object are never reused, and the backups ask Microsoft for its file again.
+# suspicion (chat_capture_storage.suspect_content); the clean-up pass asks the storage and makes it a proven loss or drops
+# it (settle_content_marks). The bytes of a lost object are never reused, and the backups ask Microsoft for its file again.
 SUSPECT, LOST = "suspect", "lost"
 
 
@@ -378,4 +378,6 @@ async def collect_chat_catalogue(*, session_factory, storage, limit=100):
                 ChatBlobObject.state == "DELETING").values(state="DELETED", deleted_at=func.clock_timestamp(),
                                                          deletion_error=None))
         deleted_count += 1
+    from shared.chat_capture_storage import settle_content_marks
+    await settle_content_marks(session_factory, storage)
     return CatalogueGCResult(inventories, versions, deleted_count, failures)
