@@ -1148,7 +1148,7 @@ POLICY = SimpleNamespace(backup_exchange_recoverable=True)
 
 @pytest.mark.parametrize('setting,policy,expected', [
     ('true', None, False), ('true', SimpleNamespace(backup_exchange_recoverable=False), False), ('true', SimpleNamespace(backup_exchange_recoverable=None), False),
-    ('true', POLICY, True), ('1', POLICY, True), ('false', POLICY, False), (None, POLICY, False), ('', POLICY, False)])
+    ('true', POLICY, True), ('1', POLICY, True), ('false', POLICY, False), ('0', POLICY, False), (None, POLICY, True), ('', POLICY, True), (None, None, False)])
 async def test_the_policy_of_the_primary_mailbox_and_the_setting_switch_it(monkeypatch, worker_module, setting, policy, expected):
     import sys
     asked = {}

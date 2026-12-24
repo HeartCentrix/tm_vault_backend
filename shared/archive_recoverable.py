@@ -41,8 +41,8 @@ _REASON = {
 
 
 def switched_on():
-    """ARCHIVE_RECOVERABLE_ITEMS. The policy's "Recoverable Items" (backup_exchange_recoverable) is needed as well."""
-    return os.getenv('ARCHIVE_RECOVERABLE_ITEMS', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+    """ARCHIVE_RECOVERABLE_ITEMS=false switches it off. The policy's "Recoverable Items" (backup_exchange_recoverable) is needed as well."""
+    return (os.getenv('ARCHIVE_RECOVERABLE_ITEMS') or 'true').strip().lower() not in ('0', 'false', 'no', 'off')
 
 
 async def find_recoverable_items(graph, base, progress, root=None, learned=None):
