@@ -176,6 +176,19 @@ async def test_cancelled_parent_cannot_promote_snapshot_or_pending_cursor(factor
     assert job.status == models.JobStatus.CANCELLED
 
 
+async def test_a_partial_backup_kept_by_a_cancel_becomes_complete_with_its_files(factory):
+    ids = await scenario(factory)
+    async with factory.begin() as s:
+        (await s.get(models.Job, ids['job'])).status = models.JobStatus.CANCELLED
+        (await s.get(models.Snapshot, ids['snap'])).status = models.SnapshotStatus.PARTIAL
+    async with factory.begin() as s:
+        assert await settle_rescued_onedrive_snapshot(s, ids['snap'])
+    snap, resource, job = await state(factory, ids)
+    assert snap.status == models.SnapshotStatus.COMPLETED and resource.last_backup_status == "COMPLETED"
+    assert resource.extra_data['onedrive_delta_link'] == 'https://graph/delta?token=new'
+    assert job.status == models.JobStatus.CANCELLED
+
+
 async def test_last_concurrent_rescues_converge_the_parent_job(factory, monkeypatch):
     first, second = await scenario(factory), await scenario(factory)
     async with factory.begin() as s:

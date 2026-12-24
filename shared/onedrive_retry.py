@@ -40,7 +40,8 @@ def _eligible(alias="r"):
         WHERE s.id = {alias}.snapshot_id AND s.resource_id = {alias}.resource_id
           AND j.tenant_id = {alias}.tenant_id
           AND s.status IN ('COMPLETED', 'PARTIAL', 'FAILED')
-          AND j.status NOT IN ('CANCELLED', 'CANCELLING')
+          -- a backup that had finished is kept when its job is cancelled, and still gets its files
+          AND (j.status NOT IN ('CANCELLED', 'CANCELLING') OR s.status IN ('COMPLETED', 'PARTIAL'))
           AND s.extra_data->>'cancelled_at' IS NULL
           AND NOT EXISTS (SELECT 1 FROM snapshot_partitions p
               WHERE p.snapshot_id = s.id AND p.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED'))

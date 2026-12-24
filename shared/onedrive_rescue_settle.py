@@ -17,7 +17,7 @@ from sqlalchemy import text
 # Concurrent settlers and cancellation (FOR UPDATE) still wait.
 _PARENT = text("""
     SELECT j.id FROM jobs j JOIN snapshots s ON s.job_id = j.id
-     WHERE s.id = :sid AND j.status::text NOT IN ('CANCELLED', 'CANCELLING')
+     WHERE s.id = :sid AND (j.status::text NOT IN ('CANCELLED', 'CANCELLING') OR s.status::text = 'PARTIAL')
      FOR NO KEY UPDATE OF j
 """)
 
