@@ -122,6 +122,14 @@ async def fetch_message(item, shard, source_container: ContainerCandidates) -> O
     # inline payload when it's present to skip Azure entirely.
     # Body-in-blob rows (shared/mail_raw.py) read the email container only and raise
     # MailRawUnavailable on any miss, so the item counts as failed instead of exporting a slim body.
+    if getattr(item, "blob_path", None) and getattr(item, "backend_id", None):
+        # ``shard`` is one bucket for the whole export; the body is in the storage and bucket of its row.
+        from shared.azure_storage import azure_storage_manager, with_item_resource
+        from shared.storage.errors import BackendNotFoundError
+        try:
+            shard = azure_storage_manager.get_shard_for_item(await with_item_resource(item))
+        except BackendNotFoundError:
+            pass
     raw_inline = await load_mail_raw(item, email_blob_reader(shard, getattr(item, "tenant_id", None)))
     if raw_inline:
         ext_id = getattr(item, "external_id", "") or ""

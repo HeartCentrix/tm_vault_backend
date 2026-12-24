@@ -1,5 +1,6 @@
 """With several buckets a stored object lies in the bucket of its resource. The downloads looked in one bucket for all
-of them: the files in the others were named "missing in the backup storage"."""
+of them: the files in the others were named "missing in the backup storage", the messages failed."""
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -113,6 +114,22 @@ async def test_a_single_file_is_delivered_from_any_bucket(store, buckets, monkey
         result, got = await zip_of([row], store, monkeypatch, "ORIGINAL")
         assert result["failed_count"] == 0
         assert result["output_mode"] == "raw_single" or list(got.values()) == [b"data"]
+
+
+async def test_a_message_whose_body_is_in_the_storage_is_read_from_its_bucket(store, buckets):
+    """EML, MBOX and PST all read a message through this one function."""
+    from mail_fetch import fetch_message
+    from shared.mail_raw import MARKER
+
+    def a_message(n):
+        data = json.dumps({"id": f"f{n}", "subject": f"S{n}", "body": {"content": "x"}}).encode()
+        return dict(item_type="EMAIL", name=f"S{n}", extra_data={MARKER: True, "raw": {"id": f"f{n}"}},
+                    content_checksum=hashlib.sha256(data).hexdigest()), data
+    for n, row in enumerate(await buckets(["shard-0", "shard-1", "shard-2"], 6, "email", a_message)):
+        message = await fetch_message(row, azure_storage_manager.get_default_shard(), "unused")
+        assert message["subject"] == f"S{n}"
+    row.backend_id, row.extra_data = uuid4(), {"raw": {"id": "f5", "subject": "in the row"}}     # not connected any more
+    assert (await fetch_message(row, None, "unused"))["subject"] == "in the row"
 
 
 async def test_the_pst_download_delivers_every_file(store, buckets, monkeypatch, tmp_path):
