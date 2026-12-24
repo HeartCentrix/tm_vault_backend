@@ -935,18 +935,22 @@ class PstExportOrchestrator:
         # Tenant-scoped container resolver (lazy: built on first use).
         _container_cache: dict = {}
 
+        from shared.azure_storage import azure_storage_manager, with_item_resource, workload_candidates_for_item
+        from shared.storage.errors import BackendNotFoundError
+
         def _resolve_raw_container(item) -> str:
             """The source container of a raw item, by its type."""
-            from shared.azure_storage import azure_storage_manager, workload_candidates_for_item
             workload = (workload_candidates_for_item(item.item_type) or ("files",))[0]
             if workload not in _container_cache:
                 tid = getattr(self, "tenant_id", "") or ""
                 _container_cache[workload] = azure_storage_manager.get_container_name(tid, workload) if tid else workload
             return _container_cache[workload]
 
-        def _list_file(arcname, item) -> None:
+        async def _list_file(arcname, item) -> None:
             """Only what reading and naming the file needs."""
-            fields = {k: getattr(item, k, None) for k in ("id", "external_id", "item_type", "name", "content_size", "blob_path")}
+            item = await with_item_resource(item)
+            fields = {k: getattr(item, k, None) for k in ("id", "external_id", "item_type", "name", "content_size", "blob_path",
+                                                          "tenant_id", "resource_id", "backend_id")}
             raw_list.write(json.dumps([arcname, _resolve_raw_container(item), fields], default=str) + "\n")
 
         def _listed_files():
@@ -961,14 +965,19 @@ class PstExportOrchestrator:
             """A raw member's bytes, read when its turn in the ZIP comes. A missing object reads as nothing, without
             an error: such a file is failed and named, as in the ZIP download (file_export._stored_file)."""
             nonlocal raw_count
-            size = 0
-            async for chunk in self.storage_shard.download_blob_stream(container, path, chunk_size=block_size):
-                size += len(chunk)
-                yield chunk
+            size, why = 0, "missing in the backup storage"
+            try:
+                shard = azure_storage_manager.get_shard_for_item(item)      # the storage and bucket of the row, not today's
+            except BackendNotFoundError:
+                shard, why = None, "the storage it was backed up to is not connected"
+            if shard is not None:
+                async for chunk in shard.download_blob_stream(container, path, chunk_size=block_size):
+                    size += len(chunk)
+                    yield chunk
             if not size and getattr(item, "content_size", 0):
                 raw_count -= 1
                 failed_counts[item.item_type] += 1
-                _name_failed(item, "missing in the backup storage")
+                _name_failed(item, why)
 
         async for batch in self.item_stream_factory():
             for item in batch:
@@ -994,7 +1003,7 @@ class PstExportOrchestrator:
                     assert ".." not in arcname.split("/") and not arcname.startswith("/"), (
                         f"unsafe arcname: {arcname!r}"
                     )
-                    _list_file(arcname, item)
+                    await _list_file(arcname, item)
                     raw_count += 1
                     items_seen += 1
                     continue

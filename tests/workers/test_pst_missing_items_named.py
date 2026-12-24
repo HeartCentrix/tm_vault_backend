@@ -110,6 +110,28 @@ async def test_a_complete_download_names_nothing(download):
     assert out.manifest["failed_items"] == [] and out.result["status"] == "done"
 
 
+async def test_a_file_is_read_from_the_storage_its_row_names(download, monkeypatch):
+    """After a change of the storage, or with several buckets, a file is not where today's backups go."""
+    from shared.azure_storage import azure_storage_manager
+    from shared.storage.errors import BackendNotFoundError
+    old, new = Store(download.store.tenant), download.store
+    old.put("files", "b/Plan.docx", b"PLAN")
+
+    def storage_of(item):
+        if item.backend_id == "gone":
+            raise BackendNotFoundError("backend_id not registered: gone")
+        return {("old", "R1"): old, ("new", "R2"): new}[item.backend_id, item.resource_id]
+    monkeypatch.setattr(azure_storage_manager, "get_shard_for_item", storage_of)
+    new.put("files", "b/New.docx", b"NEW!")
+    rows = []
+    for name, backend, resource in (("Plan.docx", "old", "R1"), ("New.docx", "new", "R2"), ("Lost.docx", "gone", "R1")):
+        rows.append(_file(new, "ONEDRIVE_FILE", name, 4))
+        rows[-1].backend_id, rows[-1].resource_id = backend, resource
+    out = await download.run(*rows)
+    assert (out.files["onedrive/Site/Plan.docx"], out.files["onedrive/Site/New.docx"]) == (b"PLAN", b"NEW!")
+    assert out.named == {"Lost.docx": "the storage it was backed up to is not connected"}
+
+
 async def test_the_list_of_files_does_not_grow_in_memory(download, monkeypatch):
     """A mailbox download may bring hundreds of thousands of files along; each used to hold its whole row."""
     import tracemalloc
