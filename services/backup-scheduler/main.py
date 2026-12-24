@@ -1286,6 +1286,10 @@ async def startup():
         from shared.blob_gc import blobs_safe_to_delete, chat_referenced_paths, container_candidates
         from shared.cursor_rewind import CURSORS_GIVEN_BACK, forget_chat_cursors, give_cursors_back
 
+        # Finished before an older build's cancel: kept. Not when copy and provider work are both off: that build then
+        # deleted files without claiming the run first, so the backup may lack some, and nothing says so.
+        kept = "FALSE" if copy_source_pinned_sql('s.id') == 'TRUE' else (
+            "s.status IN ('COMPLETED', 'PARTIAL') AND (s.extra_data::jsonb ->> 'cancel_phase') = 'completed_before_cancel'")
         try:
             async with async_session_factory() as session:
                 # Find candidates first — keep the destructive work
@@ -1306,7 +1310,8 @@ async def startup():
                            j.status::text   AS job_status,
                            s.status::text   AS status,
                            (s.extra_data::jsonb ->> 'cancel_phase') AS cancel_phase,
-                           (s.extra_data::jsonb ->> 'cancelled_at') AS cancelled_at
+                           (s.extra_data::jsonb ->> 'cancelled_at') AS cancelled_at,
+                           ({kept}) AS kept
                       FROM snapshots s
                       LEFT JOIN resources r ON r.id = s.resource_id
                       LEFT JOIN jobs j      ON j.id = s.job_id
@@ -1326,10 +1331,8 @@ async def startup():
                           )
                        )
                        AND ((
-                          -- Finished before an older build's cancel: kept,
-                          -- so what forbids a deletion does not matter.
-                          s.status IN ('COMPLETED', 'PARTIAL')
-                          AND (s.extra_data::jsonb ->> 'cancel_phase') = 'completed_before_cancel'
+                          -- Kept, so what forbids a deletion does not matter.
+                          {kept}
                        ) OR (
                        -- NEVER hard-delete under a live lease. A renewing
                        -- lease means a worker is actively walking this
@@ -1364,8 +1367,7 @@ async def startup():
                      LIMIT 200
                 """))).all()
 
-            finished = [c.sid for c in candidates if c.cancel_phase == 'completed_before_cancel'
-                        and c.status in ('COMPLETED', 'PARTIAL')]
+            finished = [c.sid for c in candidates if c.kept]
             if finished:
                 async with async_session_factory() as ds:
                     await ds.execute(text("""

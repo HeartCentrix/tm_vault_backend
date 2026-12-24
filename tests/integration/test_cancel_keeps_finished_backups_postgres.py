@@ -176,11 +176,31 @@ async def marked_by_the_old_build(ops, status, *rows):
 
 
 @pytest.mark.parametrize("status", [DONE, PARTIAL])
-async def test_a_finished_backup_the_old_build_had_marked_for_deletion_becomes_a_backup_again(ops, status):
+async def test_a_finished_backup_the_old_build_had_marked_for_deletion_becomes_a_backup_again(ops, status, monkeypatch):
+    monkeypatch.setenv("COPY_WORK_ENABLED", "true")         # as shipped
+    monkeypatch.setenv("PROVIDER_WORK_ENABLED", "true")
     sid = await marked_by_the_old_build(ops, status, "a")
     await ops.sweep()
     await kept(ops, sid, status, "a")
     assert (await ops.row(models.Snapshot, sid)).extra_data["other"] == 1
+
+
+async def test_without_copy_and_provider_work_a_marked_backup_is_deleted_to_the_end(ops, monkeypatch):
+    """With both switched off the older build deleted files without first claiming the run: such a backup may already lack
+    some, and nothing on it says so."""
+    from shared import copy_workflow, provider_work
+    monkeypatch.setenv("COPY_WORK_ENABLED", "false")
+    monkeypatch.setenv("PROVIDER_WORK_ENABLED", "false")
+    monkeypatch.setattr(copy_workflow, "_COPY_GUARDS_ACTIVE", False)
+    monkeypatch.setattr(provider_work, "_GUARDS", False)
+    sid = await marked_by_the_old_build(ops, DONE, "a")
+    rid = (await ops.row(models.Snapshot, sid)).resource_id
+    async with ops.store.factory.begin() as db:
+        db.add(models.SharePointDriveDelta(resource_id=rid, drive_id="drive", delta_token="moved"))
+    await ops.sweep()
+    assert await ops.row(models.Snapshot, sid) is None
+    async with ops.store.factory() as db:
+        assert (await db.scalars(select(models.SharePointDriveDelta.drive_id))).all() == []
 
 
 async def test_a_marked_backup_whose_deletion_had_begun_is_deleted_to_the_end(ops):
