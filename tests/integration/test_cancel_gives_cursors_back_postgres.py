@@ -504,6 +504,34 @@ async def test_a_character_the_database_cannot_read_does_not_stop_the_cancel(ops
     assert (await ops.row(models.Resource, rid)).extra_data == {"note": "ab", "face": "\U0001f600", "path": "C:\\u0000"}
 
 
+@pytest.mark.parametrize("world", [CHANNEL], indirect=True, ids=["TEAMS_CHANNEL"])
+async def test_replies_waiting_from_an_earlier_run_are_not_lost_with_a_cancelled_full_run(world, monkeypatch):
+    """A full run that cannot read one thread keeps the channel's mark but already drops the threads it could read from the
+    list of threads to try again. Cancelled, it had been the only one to hold those."""
+    ops, microsoft, module = world.ops, world.microsoft, sys.modules[type(world.worker).__module__]
+    async with ops.store.factory.begin() as db:
+        resource = await db.get(models.Resource, world.rid)
+        resource.extra_data = {**resource.extra_data, "channel_modified_since": {"channel": "2026-12-20T00:00:00Z", "quiet": "2026-12-20T00:00:00Z"},
+                               "channel_history_listed": {"channel": True}, "channel_reply_retry": {"channel": {"waiting": 0}}}
+    microsoft.times.update(waiting="2026-12-01T00:00:00Z", unreadable="2026-12-01T00:00:00Z")
+    microsoft.put("waiting", "unreadable")
+
+    async def replies(graph, team, channel, roots, errors):
+        errors.update({root["id"]: (False, "503") for root in roots if root["id"] == "unreadable"})
+        return {root["id"]: [{"id": f"reply-{root['id']}"}] for root in roots if root["id"] != "unreadable"}
+    monkeypatch.setattr(module, "fetch_channel_replies", replies)
+    jid = await world.start()
+    sid = await ops.snapshot(jid, world.rid, SnapshotStatus.IN_PROGRESS, ago=timedelta(seconds=5))
+    async with ops.store.factory() as db:
+        tenant = await db.get(models.Tenant, ops.store.tenant)
+    await module.drain_team_channels("w", await ops.row(models.Resource, world.rid), tenant, await ops.row(models.Snapshot, sid),
+                                     microsoft, "team", [{"id": "channel", "displayName": "General"}], force_full=True)
+    assert "reply-waiting" in await ops.rows(sid)
+    await ops.cancel(jid)
+    marks = (await ops.row(models.Resource, world.rid)).extra_data
+    assert marks["channel_modified_since"] == {"quiet": "2026-12-20T00:00:00Z"}     # "channel" is read in full again
+
+
 async def test_deleting_an_expired_backup_leaves_the_cursors_alone(world):
     """The same clean-up finishes what retention has marked: a finished backup whose time is up."""
     sid = await world.ops.snapshot(await world.start(), world.rid, SnapshotStatus.PENDING_DELETION, "old")

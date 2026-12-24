@@ -38,11 +38,14 @@ DELETE FROM mail_folder_fingerprint f USING gone WHERE f.resource_id = gone.reso
 _SITES = f"""WITH {_RUN}
 DELETE FROM sharepoint_drive_delta d USING run WHERE d.resource_id = run.resource_id AND d.updated_at >= run.began"""
 
-# A run writes its own start less the worker's _CHANNEL_SINCE_SLACK (10 minutes) for each channel it has read.
+# A run writes its own start less the worker's _CHANNEL_SINCE_SLACK (10 minutes) for each channel it has read. A full run
+# that could not read every thread's replies leaves that mark, but not the lists of such threads.
 _CHANNELS = f"""WITH {_RUN}, moved AS (
     SELECT r.id, array_agg(c.key) AS channels FROM run JOIN resources r ON r.id = run.resource_id,
            jsonb_each_text(COALESCE(NULLIF(r.metadata::jsonb->'channel_modified_since', 'null'), '{{}}')) c
      WHERE c.value >= to_char(date_trunc('second', run.started - INTERVAL '10 minutes'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+        OR ((r.metadata::jsonb->'channel_reply_retry' ? c.key OR r.metadata::jsonb->'channel_reply_inaccessible' ? c.key)
+            AND EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id = run.id))
      GROUP BY r.id)
 UPDATE resources r SET metadata = (r.metadata::jsonb || jsonb_build_object(
        'channel_modified_since', (r.metadata::jsonb->'channel_modified_since') - moved.channels,
