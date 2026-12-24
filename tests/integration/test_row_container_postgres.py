@@ -1,6 +1,7 @@
 """A row's own kind says which container holds its bytes, not only its resource's type: the files of SharePoint lists,
 group mail and the files of a group's site are in other containers than the rest of the same backup. The copy to the
-second region, the clean-up of cancelled runs and the daily check all looked in one container per resource."""
+second region and the daily check looked in one container per resource. The clean-up of cancelled runs still does:
+what it frees must not grow by the way (a running backup may be about to use such an object)."""
 import ast
 import hashlib
 import importlib.util
@@ -100,6 +101,11 @@ def dr(world, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    signed, held = [], []
+
+    async def hold(container, path, shard=None):
+        held.append((container, path))
+    monkeypatch.setattr(module, "apply_legal_hold", hold)
     copied, containers = {}, {world.container(w) + "-dr" for w in ("files", "entra", "teams", "group-mailbox")}
 
     def split(url):
@@ -132,7 +138,8 @@ def dr(world, monkeypatch):
 
     monkeypatch.setattr(module, "BlobClient", Blob)
     monkeypatch.setattr(module, "_create_dr_shard", lambda *a: Region())
-    monkeypatch.setattr(module, "generate_blob_sas", lambda **k: "sas")
+    monkeypatch.setattr(module, "generate_blob_sas",
+                        lambda **k: signed.append((k["account_name"], k["account_key"])) or "sas")
     monkeypatch.setattr(module, "decrypt_secret", lambda value: "key")
     monkeypatch.setattr(module, "async_session_factory", world.store.factory)
 
@@ -141,7 +148,7 @@ def dr(world, monkeypatch):
             await db.execute(text("UPDATE tenants SET dr_region_enabled = true, dr_storage_account_name = 'dr', "
                                   "dr_storage_account_key_encrypted = 'x'"))
         await module.scan_and_replicate()
-    return SimpleNamespace(scan=scan, copied=copied)
+    return SimpleNamespace(scan=scan, copied=copied, signed=signed, held=held)
 
 
 @pytest.mark.parametrize("kind,rows", [(ResourceType.SHAREPOINT_SITE, SITE), (ResourceType.M365_GROUP, GROUP),
@@ -194,26 +201,41 @@ async def sweep(world):
     await scope["_sweep_cancelled_snapshots"]()
 
 
-async def test_the_clean_up_of_a_cancelled_run_deletes_the_files_of_its_lists_too(world):
-    cancelled = dict(job_status=JobStatus.CANCELLED, status=SnapshotStatus.FAILED,
-                     extra={"cancelled_at": "2026-12-24T10:00:00+00:00"})
-    site = await world.snapshot(ResourceType.SHAREPOINT_SITE, *SITE, **cancelled)
-    group = await world.snapshot(ResourceType.M365_GROUP, *GROUP, **cancelled)
+CANCELLED = dict(job_status=JobStatus.CANCELLED, status=SnapshotStatus.FAILED, extra={"cancelled_at": "2026-12-24T10:00:00+00:00"})
+
+
+@pytest.mark.parametrize("kind,only", [
+    (ResourceType.SHAREPOINT_SITE, "files"), (ResourceType.M365_GROUP, "m365-group"), (ResourceType.ENTRA_GROUP, "entra"),
+    (ResourceType.DYNAMIC_GROUP, "entra"), (ResourceType.ENTRA_USER, "entra"), (ResourceType.TEAMS_CHANNEL, "teams"),
+    (ResourceType.USER_CHATS, "teams"), (ResourceType.USER_ONEDRIVE, "files"), (ResourceType.ONEDRIVE, "files"),
+    (ResourceType.USER_MAIL, "email"), (ResourceType.MAILBOX, "email"), (ResourceType.USER_CONTACTS, "mailbox"),
+    (ResourceType.USER_CALENDAR, "mailbox"), (ResourceType.USER_ARCHIVE, "archive"), (ResourceType.AZURE_SQL_DB, "azure-sql-db"),
+    (ResourceType.POWER_BI, "power-bi")], ids=lambda v: getattr(v, "value", v))
+async def test_the_clean_up_asks_for_one_container_per_backup(world, monkeypatch, kind, only):
+    """Which container per type is a list of what the clean-up deleted at a64217d6; freeing more is a task of its own."""
+    from shared.storage.router import router
+    asked = []
+
+    class Storage:
+        async def delete(self, container, path):
+            asked.append((container, path))
+    monkeypatch.setattr(router, "get_store_by_id", lambda backend: Storage())
+    sid = await world.snapshot(kind, *GROUP, ("CHAT_ATTACHMENT", "pic.png", "teams", True), **CANCELLED)
     await sweep(world)
-    assert await world.row(models.Snapshot, site) is None and await world.row(models.Snapshot, group) is None
-    assert world.objects == {}
+    assert await world.row(models.Snapshot, sid) is None
+    assert sorted(asked) == sorted((world.container(only), f"{sid}/{name}") for name in (*(row[1] for row in GROUP), "pic.png"))
 
 
 async def test_the_clean_up_never_deletes_what_another_backup_still_reads(world):
     """An unchanged list file and an unchanged library file keep the object of the run that stored them."""
     rid = uuid4()
-    first = await world.snapshot(ResourceType.SHAREPOINT_SITE, *SITE, rid=rid, job_status=JobStatus.CANCELLED,
-                                 status=SnapshotStatus.FAILED, extra={"cancelled_at": "2026-12-24T10:00:00+00:00"})
+    first = await world.snapshot(ResourceType.SHAREPOINT_SITE, *SITE, ("FILE", "only.docx", "files", True), rid=rid, **CANCELLED)
     later = await world.snapshot(ResourceType.SHAREPOINT_SITE, ("SHAREPOINT_FILE", f"{first}/Home.aspx", "sharepoint", True),
+                                 ("FILE", f"{first}/a.docx", "files", True),
                                  ("FILE", "b.docx", "files", True), rid=rid)
     await sweep(world)
     assert await world.row(models.Snapshot, first) is None
-    assert set(world.objects) == {(world.container("sharepoint"), f"{first}/Home.aspx"),
+    assert set(world.objects) == {(world.container("sharepoint"), f"{first}/Home.aspx"), (world.container("files"), f"{first}/a.docx"),
                                   (world.container("files"), f"{later}/b.docx")}
 
 

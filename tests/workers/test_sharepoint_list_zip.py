@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 
 
@@ -113,6 +115,15 @@ async def test_site_download_holds_the_files_of_lists_and_of_libraries(monkeypat
         _file(store, "SHAREPOINT_FILE", "Home.aspx", 6), _file(store, "FILE", "Plan.docx", 4)])
     assert files == {"Site/Home.aspx": b"<page>", "Site/Plan.docx": b"PLAN"}
     assert (result["exported_count"], result["failed_count"]) == (2, 0)
+
+
+@pytest.mark.parametrize("kind,workload", [("CHAT_ATTACHMENT", "teams"), ("TEAMS_MESSAGE", "teams"), ("GROUP_MAILBOX_POST", "group-mailbox"),
+                                           ("GROUP_MEMBER", "entra")])
+async def test_a_row_is_read_from_the_container_of_its_kind(monkeypatch, kind, workload):
+    store = Store(str(uuid4()))
+    store.put(workload, "b/thing.bin", b"DATA")
+    _, files, _ = await _export(monkeypatch, store, [_file(store, kind, "thing.bin", 4)])
+    assert files == {"Site/thing.bin": b"DATA"}
 
 
 async def test_single_file_of_a_list_is_streamed_from_its_own_container(monkeypatch):

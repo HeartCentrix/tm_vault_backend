@@ -1025,7 +1025,6 @@ RESOURCE_TYPE_TO_WORKLOADS: Dict[str, Tuple[str, ...]] = {
     "ENTRA_USER": ("entra",),
     "ENTRA_GROUP": ("entra", "group-mailbox"),
     "DYNAMIC_GROUP": ("entra", "group-mailbox"),
-    "M365_GROUP": ("entra", "group-mailbox"),
     "ENTRA_APP": ("entra",),
     "ENTRA_DEVICE": ("entra",),
     "ENTRA_SERVICE_PRINCIPAL": ("entra",),
@@ -1065,9 +1064,11 @@ def workload_candidates_for_resource_type(resource_type: str) -> Tuple[str, ...]
 
 # One backup of a site, a group or a team holds rows of several kinds, each kind in a container of its own, so the
 # resource type alone does not say where a row's object is. Start of the row's item_type -> container.
+# For reading and copying only: the clean-up of cancelled runs deletes by the resource type (container_candidates).
 ITEM_TYPE_PREFIX_TO_WORKLOAD: Dict[str, str] = {
     "SHAREPOINT_": "sharepoint",      # files of lists: site pages, themes, web parts. Library files are FILE rows.
     "GROUP_MAILBOX_": "group-mailbox",
+    "GROUP_": "entra",                # a group's profile, members, owners
     "TEAMS_": "teams",
     "CHAT_": "teams",
     "FILE": "files",
