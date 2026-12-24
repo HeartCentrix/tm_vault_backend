@@ -870,13 +870,14 @@ class ArchiveCapture:
         question.state, question.terminal_page, question.next_url, question.gap_kind = 'complete', True, None, None
         question.evidence = {**question.evidence, 'opened': True}
         for folder in unplaced:
-            await self._note_unplaced(db, folder, parent=question.scope_key)
+            await self._note_unplaced(db, folder, question.scope_key, {'reached': True} if itself or above else {})
 
-    async def _note_unplaced(self, db, folder, parent=None):
-        """``parent``: the question it was opened from (_open_unplaced); None: it was not opened."""
+    async def _note_unplaced(self, db, folder, parent=None, evidence=None):
+        """``parent``: the question it was opened from (_open_unplaced); None: it was not opened. ``reached``: nor is the
+        folder above it left unread (_out_of_reach)."""
         await db.merge(Folder(snapshot_id=self.fence.snapshot_id, capture_generation=self.generation, phase='tree', state='unresolved',
             scope_key=digest(self.main, folder['id'], 'unplaced'), base_url=self.main, folder_id=folder['id'], gap_kind='folder_unplaced',
-            parent_scope_key=parent, display_path='/' + folder['displayName'], logical_attempts=2, evidence={}))
+            parent_scope_key=parent, display_path='/' + folder['displayName'], logical_attempts=2, evidence=evidence or {}))
 
     async def place(self, scope, answer):
         """What the main archive says of a folder without a place (_open_unknown): kept as another entry of its list of all
@@ -1446,6 +1447,11 @@ class ArchiveCapture:
         await self.note_sql('classify', began, 'ok', pages=self._classified[0], items=self._classified[1])
         if not prior_id or (not force_full and await self._point_at_prior(prior_id)) or await self._overlay(prior_id):
             return
+        async with self.factory.begin() as db:
+            await _bounded(db, self.fence.snapshot_id, 'classify')
+            await self.lock(db)
+            if await self._out_of_reach(db):
+                await self._keep_unread(db, prior_id, 'snapshot_items_effective(CAST(:prior AS uuid))')
         self.on_progress('archive carry', done=0)
         after = ''
         while batch := await self.manifest_batch(after=after):
@@ -1455,6 +1461,24 @@ class ArchiveCapture:
                 await self.lock(db)
                 await self._carry(db, prior_id, [r['external_id'] for r in batch], copy_collection)
             self.on_progress(advance=len(batch))
+
+    async def _out_of_reach(self, db):
+        """This run knows that it did not reach every folder: a question about them is open or was refused (judge_children)."""
+        return await db.scalar(text("SELECT EXISTS (SELECT 1 FROM archive_folder_work WHERE snapshot_id=:sid "
+            "AND capture_generation=:gen AND phase='tree' AND state='unresolved' AND evidence->>'reached' IS NULL)"), self.params())
+
+    async def _keep_unread(self, db, prior_id, source):
+        """Items this run did not meet, of folders it did not read, are not removed: the backup keeps them from ``source``,
+        rows of the last one, until a run reaches their folder."""
+        columns = [c.name for c in SnapshotItem.__table__.columns]
+        exprs = ['gen_random_uuid()' if c == 'id' else ':sid' if c == 'snapshot_id' else 'src.' + c for c in columns]
+        await db.execute(text('SET LOCAL enable_nestloop = off'))
+        await db.execute(text(f"""INSERT INTO snapshot_items ({','.join(columns)}) SELECT {','.join(exprs)} FROM {source} src
+            WHERE src.item_type IN ('ARCHIVE_ITEM','ARCHIVE_ATTACHMENT') AND CASE src.item_type WHEN 'ARCHIVE_ITEM' THEN src.external_id
+                ELSE COALESCE(src.parent_external_id, split_part(src.external_id, '::', 1)) END IN (
+                SELECT u.external_id FROM {source} u WHERE u.item_type='ARCHIVE_ITEM' AND {_NOT_REACHED})
+            ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING"""), self.params(prior=prior_id))
+        await db.execute(text('SET LOCAL enable_nestloop = on'))
 
     async def _classify_pages(self, prior_id, force_full):
         after, self._classified = '', [0, 0]
@@ -1630,6 +1654,7 @@ class ArchiveCapture:
                 await db.execute(text('UPDATE snapshots SET overlay_base_id=:base, extra_data=(COALESCE(extra_data::jsonb, '
                                       "'{}'::jsonb) || jsonb_build_object('overlay_prior', CAST(:prior_text AS text)))::json "
                                       'WHERE id=:sid'), {**p, 'prior_text': str(prior.id)})
+                out_of_reach = await self._out_of_reach(db)
                 if prior.overlay_base_id is not None:
                     columns = [c.name for c in SnapshotItem.__table__.columns]
                     exprs = ['gen_random_uuid()' if c == 'id' else ':sid' if c == 'snapshot_id' else 'src.' + c
@@ -1640,8 +1665,8 @@ class ArchiveCapture:
                         AND CASE src.item_type WHEN 'ARCHIVE_ITEM' THEN src.external_id
                             ELSE COALESCE(src.parent_external_id, split_part(src.external_id, '::', 1)) END IN ("""
                         + pending + ') ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING'), p)
-                out_of_reach = await db.scalar(text("SELECT EXISTS (SELECT 1 FROM archive_folder_work WHERE snapshot_id=:sid "
-                    "AND capture_generation=:gen AND phase='tree' AND state='unresolved')"), p)
+                    if out_of_reach:
+                        await self._keep_unread(db, prior.id, '(SELECT * FROM snapshot_items WHERE snapshot_id=:prior)')
                 await db.execute(text("""INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id)
                     SELECT :sid, b.item_type, b.external_id FROM snapshot_items b WHERE b.snapshot_id=:base
                     AND b.item_type IN ('ARCHIVE_ITEM','ARCHIVE_ATTACHMENT') AND NOT EXISTS (
@@ -1649,7 +1674,8 @@ class ArchiveCapture:
                             THEN b.external_id ELSE COALESCE(b.parent_external_id, split_part(b.external_id, '::', 1)) END
                         AND NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id=:sid
                             AND o.item_type='ARCHIVE_ITEM' AND o.external_id=k.external_id))"""
-                    + (_NOT_OF_AN_UNREAD_FOLDER if out_of_reach else '') + " ON CONFLICT DO NOTHING"), p)
+                    + (_NOT_OF_AN_UNREAD_FOLDER.format(shown=_AS_THE_PRIOR_SHOWS_IT if prior.overlay_base_id else '') if out_of_reach else '')
+                    + " ON CONFLICT DO NOTHING"), p)
                 # The reuse UPDATE's twin (_point_at_prior): on statistics from before this census the planner
                 # estimates 1 row and nested-loops the whole inventory per row, holding the snapshot row for
                 # hours across a worker upgrade. A hash join is linear.
@@ -2262,13 +2288,18 @@ _NAMED = """WITH rows AS MATERIALIZED (SELECT * FROM archive_folder_work
     WHERE c.phase='children' AND (c.state='unresolved' AND (c.base_url=:main OR c.evidence->>'home' IS NOT NULL) OR c.evidence->>'redirected' IS NOT NULL)
       OR c.phase='root' AND c.base_url=:main AND c.terminal_page AND c.evidence->>'top_count' IS NOT NULL
     ORDER BY c.scope_key"""
-# For _overlay's removals, in a run that knows it did not reach every folder (phase 'tree' unresolved): an item of the base that
-# this run did not meet, of a folder this run did not read, is not removed.
-_NOT_OF_AN_UNREAD_FOLDER = """ AND NOT EXISTS (SELECT 1 FROM snapshot_items u WHERE u.snapshot_id=:base AND u.item_type='ARCHIVE_ITEM'
-        AND u.external_id = CASE b.item_type WHEN 'ARCHIVE_ITEM' THEN b.external_id ELSE COALESCE(b.parent_external_id, split_part(b.external_id, '::', 1)) END
-        AND NOT EXISTS (SELECT 1 FROM archive_folder_work f WHERE f.snapshot_id=:sid AND f.capture_generation=:gen AND f.phase='items'
+# An item u of an earlier backup that this run did not meet, of a folder it did not read.
+_NOT_REACHED = """NOT EXISTS (SELECT 1 FROM archive_folder_work f WHERE f.snapshot_id=:sid AND f.capture_generation=:gen AND f.phase='items'
             AND f.state='complete' AND f.folder_id=u.parent_external_id)
-        AND NOT EXISTS (SELECT 1 FROM archive_item_work w WHERE w.snapshot_id=:sid AND w.capture_generation=:gen AND w.external_id=u.external_id))"""
+        AND NOT EXISTS (SELECT 1 FROM archive_item_work w WHERE w.snapshot_id=:sid AND w.capture_generation=:gen AND w.external_id=u.external_id)"""
+# For _overlay's removals, in a run that knows it did not reach every folder (_out_of_reach): such an item of the base is not
+# removed, unless the prior, a difference to the same base, removed it or has a version of its own (_keep_unread).
+_NOT_OF_AN_UNREAD_FOLDER = f""" AND NOT EXISTS (SELECT 1 FROM snapshot_items u WHERE u.snapshot_id=:base AND u.item_type='ARCHIVE_ITEM'
+        AND u.external_id = CASE b.item_type WHEN 'ARCHIVE_ITEM' THEN b.external_id ELSE COALESCE(b.parent_external_id, split_part(b.external_id, '::', 1)) END
+        AND {_NOT_REACHED}{{shown}})"""
+_AS_THE_PRIOR_SHOWS_IT = """
+        AND NOT EXISTS (SELECT 1 FROM snapshot_overlay_removals r WHERE r.snapshot_id=:prior AND r.item_type='ARCHIVE_ITEM' AND r.external_id=u.external_id)
+        AND NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id=:prior AND o.item_type='ARCHIVE_ITEM' AND o.external_id=u.external_id)"""
 # Is the archive one of several mailboxes, and does every folder that was read under its home's id instead still have that
 # reading? Folder rows only (thousands), one equality join.
 _FINAL_GATE = """WITH f AS MATERIALIZED (SELECT scope_key, phase, evidence->>'same_as' AS same_as FROM archive_folder_work

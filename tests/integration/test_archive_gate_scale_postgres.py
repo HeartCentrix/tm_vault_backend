@@ -119,3 +119,11 @@ async def test_the_overlay_of_a_large_archive_keeps_what_an_unanswered_list_left
         removed = await db.scalar(text('SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id=:s'), gone)
     print(f'OVERLAY list answered={answered}: removals {took[0]:.1f} s, removed={removed}')
     assert removed == (items // FOLDERS if answered else 0) and took[0] < 60
+    async with store.factory.begin() as db:         # what a full copy takes over of the folder that was not read
+        await ledger.lock(db)
+        begun = monotonic()
+        await ledger._keep_unread(db, first.fence.snapshot_id, 'snapshot_items_effective(CAST(:prior AS uuid))')
+        spent = monotonic() - begun
+        kept = await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), gone)
+    print(f'OVERLAY kept rows of an unread folder: {kept} in {spent:.1f} s')
+    assert kept == items // FOLDERS and spent < 60

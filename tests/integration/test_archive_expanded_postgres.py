@@ -1032,6 +1032,19 @@ async def test_a_folder_below_one_that_lives_elsewhere_is_read_below_it(store, m
         assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_folder_unplaced', 1, 0, ['/A'])])
 
 
+@pytest.mark.parametrize('answer', ['redirects', '404'])
+async def test_a_deleted_folder_is_removed_unless_a_folder_above_one_without_a_place_stays_unread(store, monkeypatch, worker_module, answer):
+    """Every folder was read when the note is only about where A lies. After a 404 for A nobody knows what was in it."""
+    def source(**more):
+        made = lives_elsewhere() if answer == 'redirects' else below_unknown(fails={MAIN + '/M.A': missing})
+        made.tree = {**made.tree, **more}
+        return made
+    await finish(store, monkeypatch, worker_module, source(**{'/Gone': (MAIN, 2)}))
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source())
+    assert [kind for kind, *_ in gaps(api)] == ['archive_folder_unplaced']
+    assert [i for i in await stored(store, snapshot) if 'Gone' in i] == ([] if answer == 'redirects' else ['i.Gone.0', 'i.Gone.1'])
+
+
 @pytest.mark.parametrize('home', [MAIN, AUX1], ids=['asked', 'redirected'])
 async def test_a_list_of_all_folders_without_parent_ids_still_names_folders(store, monkeypatch, worker_module, home):
     source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/P/K': (AUX1, 1), '/Quiet': (home, 2), '/Quiet/Below': (MAIN, 1)}, uncounted=('/Quiet',))

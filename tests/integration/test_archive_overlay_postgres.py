@@ -267,3 +267,70 @@ async def test_overlay_statements_are_bounded_by_the_archive_statement_timeout(s
     assert first_db_sqlstate(caught.value) == '57014'
     async with store.factory() as db:
         assert (await db.get(models.Snapshot, ledger.fence.snapshot_id)).overlay_base_id is None
+
+
+async def _unread_run(store, folders, *, listed=True, attachments=()):
+    """One backup of ``folders`` {id: {item: changeKey}}. Not ``listed``: the main archive's list of all folders, which names
+    more folders, did not answer (judge_children: a scope of phase 'tree' that is unresolved)."""
+    from shared.models import ArchiveFolderWork as Folder
+    ledger = await capture(store)
+    root = await ledger.claim_scope()
+    await ledger.page(root, {'value': [{'id': f, 'childFolderCount': 0} for f in folders]}, BASE)
+    while scope := await ledger.claim_scope():
+        await ledger.page(scope, {'value': [{'id': i, 'changeKey': ck} for i, ck in sorted(folders[scope['folder_id']].items())]}, scope['next_url'])
+    if not listed:
+        async with store.factory.begin() as db:
+            db.add(Folder(snapshot_id=ledger.fence.snapshot_id, capture_generation=ledger.generation, scope_key='tree', phase='tree', base_url=BASE,
+                          folder_id='', state='unresolved', gap_kind='folder_list_unanswered', logical_attempts=2, evidence={}))
+    prior, _ = await ledger.baseline()
+    await ledger.classify(prior)
+    keys = {i: (f, ck) for f, items in folders.items() for i, ck in items.items()}
+    for iid in [r['external_id'] for r in await ledger.manifest_batch(state='export_pending', limit=256)]:
+        folder, ck = keys[iid]
+        await ledger.commit_rows([dict(id=uuid4(), snapshot_id=ledger.fence.snapshot_id, tenant_id=store.tenant,
+            external_id=iid, item_type='ARCHIVE_ITEM', parent_external_id=folder, name=iid, content_hash=f'{iid}-{ck}',
+            content_checksum=f'{iid}-{ck}', content_size=10 + int(ck), blob_path=f'blob/{iid}/{ck}', backend_id=store.backend,
+            metadata={'changeKey': ck}, backup_version=1)])
+        if iid in attachments:
+            async with store.factory.begin() as db:
+                db.add(models.SnapshotItem(id=uuid4(), snapshot_id=ledger.fence.snapshot_id, tenant_id=store.tenant,
+                    external_id=f'{iid}::att{ck}', parent_external_id=iid, item_type='ARCHIVE_ATTACHMENT', name='file',
+                    content_hash=f'att-{ck}', blob_path=f'att/{iid}/{ck}', backend_id=store.backend, content_size=4))
+    async with store.factory.begin() as db:
+        snap = await db.get(models.Snapshot, ledger.fence.snapshot_id)
+        summary = await archive_final_gate(db, snap, generation=ledger.generation)
+        snap.status = models.SnapshotStatus.PARTIAL if summary['files_failed'] else models.SnapshotStatus.COMPLETED
+        snap.item_count, snap.bytes_total = summary['files_succeeded'], summary['bytes_total']
+    inventory = await _inventory(store, ledger.fence.snapshot_id)
+    assert summary['items_failed'] == 0 and summary['bytes_total'] == sum(r[4] for r in inventory)
+    return {i: path.rsplit('/', 1)[1] for _, i, path, *_ in inventory}, (await _shape(store, ledger.fence.snapshot_id))[0], summary
+
+
+@pytest.mark.parametrize('second', ['difference', 'full copy'])
+@pytest.mark.parametrize('why', ['difference', 'too old', 'too much changed', 'switched off'])
+async def test_a_run_that_did_not_reach_a_folder_keeps_what_the_last_backup_shows_of_it(store, monkeypatch, second, why):
+    """Whether it stores a difference or a full copy, and wherever the last backup holds the item: q0 is in the first
+    backup, q1 changed and q3 came in the second, q2 was deleted in the second."""
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'true')
+    quiet = {'q0': '1', 'q1': '1', 'q2': '1'}
+    await _unread_run(store, {'f': ITEMS, 'quiet': quiet}, attachments=('q0', 'q1', 'q2'))
+    monkeypatch.setenv('ARCHIVE_OVERLAY_MAX_RATIO', '0.25' if second == 'difference' else '0')
+    quiet2 = {'q0': '1', 'q1': '2', 'q3': '1'}
+    shown, base, _ = await _unread_run(store, {'f': ITEMS, 'quiet': quiet2}, attachments=('q1', 'q3'))
+    kept = {**quiet2, 'q0::att1': '1', 'q1::att2': '2', 'q3::att1': '1'}
+    assert shown == {**ITEMS, **kept} and bool(base) == (second == 'difference')
+
+    monkeypatch.setenv('ARCHIVE_OVERLAY_MAX_RATIO', '0' if why == 'too much changed' else '0.25')
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'false' if why == 'switched off' else 'true')
+    if why == 'too old':
+        async with store.factory.begin() as db:
+            await db.execute(text("UPDATE snapshots SET created_at = created_at - interval '8 days'"))
+    less = {**{i: ck for i, ck in ITEMS.items() if i != 'm05'}, 'n1': '1'}      # one deleted, one new in the folder that was read
+    for _again in range(2):
+        shown, base, summary = await _unread_run(store, {'f': less}, listed=False)
+        assert shown == {**less, **kept} and summary['files_succeeded'] == 40
+        assert bool(base) == (why == 'difference')
+    shown, _, summary = await _unread_run(store, {'f': less, 'quiet': quiet2})       # there again: nothing of it is exported
+    assert shown == {**less, **kept} and summary['new_item_count'] == 1      # n1: compared with the fullest backup
+    shown, _, _ = await _unread_run(store, {'f': less, 'quiet': {'q3': '1'}})        # read: what is gone is gone
+    assert shown == {**less, 'q3': '1', 'q3::att1': '1'}
