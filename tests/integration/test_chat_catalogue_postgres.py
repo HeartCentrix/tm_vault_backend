@@ -444,6 +444,23 @@ async def test_a_capture_of_an_ended_turn_does_not_hold_the_next_turn(store):
         await store.publish(left)
 
 
+async def test_a_capture_without_lease_tokens_blocks_until_it_expires(store):
+    """An older build's capture says nothing about its turn, so it may be alive."""
+    scope = await store.new_scope()
+    left = await store.begin(scope)
+    async with store.factory.begin() as session:
+        await session.execute(update(models.ChatCaptureAttempt).where(models.ChatCaptureAttempt.id == left.attempt_id)
+                              .values(snapshot_lease_token=None, job_lease_token=None, partition_lease_token=None))
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
+                              .values(lease_token=models.Snapshot.lease_token + 1))
+    with pytest.raises(api().ChatCatalogueConflict, match="already has an active capture"):
+        await store.begin(scope)
+    async with store.factory.begin() as session:
+        await session.execute(update(models.ChatCaptureAttempt).where(models.ChatCaptureAttempt.id == left.attempt_id)
+                              .values(expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+    assert (await store.begin(scope)).generation == left.generation + 1
+
+
 async def test_lease_renewal_is_fenced_and_does_not_revive_an_expired_attempt(store):
     scope = await store.new_scope()
     lease = await store.begin(scope)
