@@ -475,3 +475,36 @@ async def test_resumed_run_resends_a_pending_item_that_did_not_land(monkeypatch)
     out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), receipts=rec).run(_ided("a", "b", "c"))
     assert out == {"created": 3, "failed": 0}
     assert len(calls) == 2 and len(folder) == 3      # b resent, c imported, one copy each
+
+
+@pytest.mark.asyncio
+async def test_recoverable_items_restore_to_a_visible_folder_of_the_active_mailbox(monkeypatch):
+    """In place would put them back into the archive's Recoverable Items, which no mail client shows
+    (dev tenant 2026-12-24: Microsoft takes the import there, HTTP 200)."""
+    prepared, sessions, imports = [], [], []
+
+    async def _fake_session(gc, mailbox_id, **kw):
+        sessions.append(mailbox_id)
+        return ("https://o/import", "2999-01-01T00:00:00Z")
+
+    async def _fake_import(post_json, url, folder_id, blob, **kw):
+        imports.append((blob, folder_id))
+        return {"itemId": blob}
+
+    async def _prepare(self, user_id, name):
+        prepared.append((user_id, name))
+        return "MBX-primary", "VISIBLE"
+    monkeypatch.setattr(archive_graph, "create_import_session", _fake_session)
+    monkeypatch.setattr(archive_graph, "import_item", _fake_import)
+    monkeypatch.setattr(ar.ArchiveRestoreEngine, "_prepare_primary_folder", _prepare)
+    deleted = _Item("gone", "RI-Deletions", blob=b"gone")
+    deleted.extra_data["source_mailbox"] = "recoverable"
+    items = [_Item("a", "F1", blob=b"a"), deleted]
+    eng = ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), post_json=None)
+    assert await eng.run(items, user_id="u1") == {"created": 2, "failed": 0}
+    assert sorted(imports) == [(b"a", "F1"), (b"gone", "VISIBLE")]
+    assert prepared == [("u1", "Recoverable Items")] and sorted(sessions) == ["MBX", "MBX-primary"]
+    # A folder the operator chose takes everything, as before.
+    imports.clear(), prepared.clear()
+    assert await eng.run(items, user_id="u1", target_folder="/Case 7") == {"created": 2, "failed": 0}
+    assert {folder for _, folder in imports} == {"VISIBLE"} and prepared == [("u1", "Case 7")]

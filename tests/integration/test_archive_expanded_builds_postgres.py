@@ -18,11 +18,16 @@ pytestmark = [pytest.mark.integration, pytest.mark.timeout(900)]
 MAIN, ONE = x.MAIN, x.ONE
 
 
+# What decides which backup a run compares itself with, in the build of 2026-12-24.
+ELIGIBLE = {'a64217d6': x.DE18E14B_COPY_SOURCE_ELIGIBLE.replace("COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'",
+    "(COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true' OR s.extra_data->>'archive_read_where_listed' = 'true')")}
+
+
 @contextmanager
 def build(monkeypatch, name):
     with nullcontext() if name == 'this' else x.old_build(monkeypatch, name) as old:
         if old:
-            old.patch.setattr(copy_executor, 'COPY_SOURCE_ELIGIBLE', x.DE18E14B_COPY_SOURCE_ELIGIBLE)
+            old.patch.setattr(copy_executor, 'COPY_SOURCE_ELIGIBLE', ELIGIBLE.get(name, x.DE18E14B_COPY_SOURCE_ELIGIBLE))
         yield
 
 
@@ -151,6 +156,26 @@ async def in_a_row(store, monkeypatch, worker_module, sources, name):
 async def test_an_archive_in_one_mailbox_is_read_exactly_as_before(store, monkeypatch, worker_module, shape):
     before, after = [await in_a_row(store, monkeypatch, worker_module, SHAPES[shape](), name) for name in ('de18e14b', 'this')]
     for old, new in zip(before, after, strict=True):
+        for part in old.keys() | new.keys():
+            assert new.get(part) == old.get(part), part
+
+
+SEVERAL = {
+    'user C, three times': lambda: [x.user_c(), x.user_c(), x.user_c()],
+    'user D, twice': lambda: [x.user_d(), x.user_d()],
+    'C, redirected child listings': lambda: [x.user_c(redirects=True), x.user_c(redirects=True)],
+    'C, list refused': lambda: [x.user_c(), x.user_c(fails={MAIN + '/delta': x.http(403)})],
+    'C, list times out, and back': lambda: [x.user_c(), x.user_c(fails={MAIN + '/delta': x.timeout}), x.user_c()],
+    'C, below 90 percent': lambda: [x.user_c(), x.Expanded({**x.C, '/Old_A/Sent': (x.AUX1, 0), '/Old_B/K3': (x.AUX2, 0)})],
+}
+
+
+@pytest.mark.parametrize('shape', [*SHAPES, *SEVERAL])
+async def test_without_recoverable_items_every_archive_is_read_exactly_as_by_a64217d6(store, monkeypatch, worker_module, shape):
+    make = {**SHAPES, **SEVERAL}[shape]
+    before, after = [await in_a_row(store, monkeypatch, worker_module, make(), name) for name in ('a64217d6', 'this')]
+    for old, new in zip(before, after, strict=True):
+        assert old['requests']
         for part in old.keys() | new.keys():
             assert new.get(part) == old.get(part), part
 

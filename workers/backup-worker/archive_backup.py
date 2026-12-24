@@ -1172,6 +1172,7 @@ async def run_archive_backup(
     archive_fence=None,
     copy_capture=None,
     capture_factory=None,
+    recoverable: bool = False,
 ) -> Dict[str, Any]:
     """Back up one USER_ARCHIVE resource. Returns the standard handler result
     dict (``item_count`` / ``bytes_added`` / ``new_delta_token``) consumed by
@@ -1187,7 +1188,7 @@ async def run_archive_backup(
     if load_prev is None:
         return await _run_durable_archive(graph_client, resource, snapshot, tenant,
             worker_id=worker_id, force_full=force_full, settings=settings, fence=archive_fence,
-            copy_capture=copy_capture, factory=capture_factory, persist_batch=persist_batch)
+            copy_capture=copy_capture, factory=capture_factory, persist_batch=persist_batch, recoverable=recoverable)
     _default_db_collabs = load_prev is None
     if load_prev is None:
         async def load_prev(rid: str, csid: str):  # noqa: PLW0127
@@ -1789,6 +1790,10 @@ class _DurableArchiveWalker:
                         if await self._ask_home(scope):
                             continue
                         asking = False
+                    if scope['phase'] == 'tree' and evidence.get('recoverable'):
+                        from shared.archive_capture import find_recoverable_items
+                        await self.ledger.open_recoverable(scope, *await find_recoverable_items(self.g, scope['base_url'], self.on_progress))
+                        continue
                     if scope['phase'] == 'tree' and scope['folder_id']:     # one folder, not a list
                         from shared.provider_http import response_byte_limit
                         with response_byte_limit(65536):
@@ -1918,6 +1923,8 @@ def _make_durable_persist(resource, snapshot, tenant, ledger, settings):
             row['metadata'] = row.pop('extra_data')
             row['backend_id'] = getattr(snapshot, 'backend_id', None) or getattr(shard, 'backend_id', None)
             row['metadata'].update({'changeKey': entry['changeKey'], 'graph_type': item.get('type'), 'source': 'archive'})
+            if item.get('_recoverable'):        # as the primary mailbox marks its own: restored to a folder one can see
+                row['metadata']['source_mailbox'] = 'recoverable'
             receipts.extend(await ledger.commit_rows([row]))
         return receipts
     return persist
@@ -1931,8 +1938,8 @@ def archive_source_visibility(graph_client):
 
 
 async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, worker_id, force_full,
-                               settings, fence, copy_capture, factory=None, persist_batch=None):
-    from shared.archive_capture import ArchiveCapture, ArchiveConflict, archive_final_gate, canonical_base
+                               settings, fence, copy_capture, factory=None, persist_batch=None, recoverable=False):
+    from shared.archive_capture import ArchiveCapture, ArchiveConflict, RECOVERABLE_PATH, archive_final_gate, canonical_base
     from shared.archive_provider import export_items, export_items_spooled, export_base, item_error, ArchiveExportOversize
     from shared.provider_read import ProviderReadError
     from shared.provider_admission import ProviderDeferred
@@ -1946,7 +1953,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
     mbx = ((resource.extra_data or {}).get('archiveMailboxId')
         or (resource.extra_data or {}).get('archive_mailbox_id') or resource.external_id)
     base = canonical_base(f'https://graph.microsoft.com/{settings.ARCHIVE_GRAPH_VERSION}/admin/exchange/mailboxes/{mbx}/folders')
-    ledger = ArchiveCapture(factory, fence, max_locations=getattr(settings, 'ARCHIVE_MAX_LOCATIONS', None))
+    ledger = ArchiveCapture(factory, fence, max_locations=getattr(settings, 'ARCHIVE_MAX_LOCATIONS', None), recoverable=recoverable)
     from shared import resource_progress
     from shared.archive_capture import statement_limit_s
     from shared.db_retry import first_db_sqlstate
@@ -2033,7 +2040,8 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         summary = await ledger.summary(census_only=True)
         await ledger.log_folder_gaps(summary)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
-        coverage = 100 * summary['items_enumerated'] / baseline if baseline else None
+        # Of the archive itself: what leaves Recoverable Items, by itself or by the policy, is no shrunken archive.
+        coverage = 100 * (summary['items_enumerated'] - summary.get('items_recoverable', 0)) / baseline if baseline else None
         several = summary.get('several_mailboxes')
         if baseline and floor > 0 and coverage < floor:
             # An archive that shrank without a word is refused. One over several mailboxes that can name folders it did not
@@ -2046,7 +2054,8 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
             summary = await ledger.summary(census_only=True)
         if not several and summary['folders_failed'] > getattr(settings, 'ARCHIVE_MAX_FOLDER_FAILURES', 100):
             raise EnumerationFailed('archive coverage gaps exceeded the configured failure cap')
-        if summary['folders_failed'] and not summary['items_enumerated'] and {f['phase'] for f in summary['folder_failures']} != {'tree'}:
+        failed = {'tree' if recoverable and (f.get('path') or '').startswith(RECOVERABLE_PATH) else f['phase'] for f in summary['folder_failures']}
+        if summary['folders_failed'] and not summary['items_enumerated'] and failed != {'tree'}:
             raise EnumerationFailed('archive census has no recoverable items and unresolved folders')
         mark_progress('archive classify', done=0, total=summary['items_enumerated'])
         await ledger.classify(prior_id, force_full=force_full, copy_collection=copy_capture)
@@ -2104,7 +2113,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                             err, 'archive_export_item', snapshot=snapshot.id, request=('POST', url), item=row['external_id'])))
                     continue
                 item = {'id': row['external_id'], 'changeKey': row['change_key'], 'type': row['item_type'],
-                    '_folder_id': row['folder_id'], '_folder_path': row['display_path'],
+                    '_folder_id': row['folder_id'], '_folder_path': row['display_path'], '_recoverable': row['recoverable'],
                     '_mailbox_id': row['location'].split('/mailboxes/', 1)[1].split('/folders')[0]}
                 pairs.append((item, entry))
             if errors:

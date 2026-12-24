@@ -40,6 +40,11 @@ def resolve_target_mailbox_id(items: List[Any]) -> Optional[str]:
     return None
 
 
+def _was_recoverable(it) -> bool:
+    """Backed up from the archive's Recoverable Items (the mark mail_restore reads on the primary mailbox's)."""
+    return (getattr(it, "extra_data", None) or {}).get("source_mailbox") == "recoverable"
+
+
 def _failed(it, reason) -> None:
     """Name a failed item in jobs.result.failed_items (name = the subject when the row has one)."""
     item_failed(getattr(it, "id", None), getattr(it, "external_id", None), getattr(it, "name", None), reason)
@@ -218,6 +223,14 @@ class ArchiveRestoreEngine:
         self, items: List[Any], *, mailbox_id: Optional[str] = None, mode: str = "create",
         target_folder: Optional[str] = None, user_id: Optional[str] = None,
     ) -> Dict[str, int]:
+        # In place would put Recoverable Items back where no mail client shows them: they go to a
+        # visible folder of the active mailbox, as mail_restore does with the primary mailbox's.
+        if not target_folder and any(map(_was_recoverable, items)):
+            shown = await self.run([it for it in items if _was_recoverable(it)], mode=mode,
+                                   target_folder="Recoverable Items", user_id=user_id)
+            rest = [it for it in items if not _was_recoverable(it)]
+            back = await self.run(rest, mailbox_id=mailbox_id, mode=mode, user_id=user_id) if rest else {}
+            return {k: shown[k] + back.get(k, 0) for k in ("created", "failed")}
         # "Recover to a separate folder" → create the named folder in the ACTIVE
         # mailbox and import there. Otherwise (in-place) → back to each item's
         # origin archive folder (parent_external_id) in its archive mailbox.

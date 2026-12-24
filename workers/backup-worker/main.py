@@ -30925,6 +30925,7 @@ class BackupWorker:
         from archive_backup import run_archive_backup
         from shared.archive_capture import ArchiveFence
         from shared.copy_workflow import copy_collection
+        policy = await self.get_sla_policy(resource, message)
         _copy_partition_id = (message or {}).get("partitionId")
         _copy_claim = _partition_lease_record(_copy_partition_id) if _copy_partition_id else None
         with copy_collection(
@@ -30948,6 +30949,8 @@ class BackupWorker:
                         if _copy_claim and _copy_claim["lease"].owner_id is not None else None,
                 ),
                 copy_capture=capture,
+                # As for the primary mailbox (_usermail_recoverable_tier).
+                recoverable=bool(getattr(policy, "backup_exchange_recoverable", False)),
                 force_full=bool((message or {}).get("forceFullBackup") or (message or {}).get("type") == "FULL"),
             )
 
