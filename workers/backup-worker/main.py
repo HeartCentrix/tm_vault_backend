@@ -429,6 +429,20 @@ async def _mail_attachments_to_heal(snapshot, resource_id, message, limit) -> Op
         return None
 
 
+# snapshots.extra_data: the attachments of a message could not be read (a refused or wrong list, or any other error).
+MAIL_ATTACHMENTS_FAILED_KEY = "mail_attachments_failed"
+
+
+async def _mail_attachments_failed_before(resource_id, snapshot) -> bool:
+    """Did this mailbox's last run fail there?"""
+    async with async_session_factory() as session:
+        return await session.scalar(text(
+            f"SELECT s.extra_data->>'{MAIL_ATTACHMENTS_FAILED_KEY}' = 'true' FROM snapshots s WHERE s.resource_id = :r "
+            "AND s.id <> :s AND s.created_at < :t AND s.status IN ('COMPLETED', 'PARTIAL', 'FAILED') "
+            "AND COALESCE(s.extra_data->>'skipped_concurrent', 'false') <> 'true' ORDER BY s.created_at DESC LIMIT 1"),
+            {"r": resource_id, "s": snapshot.id, "t": snapshot.created_at}) is True
+
+
 async def _drop_unresolved_mail_attachments(snapshot_id, message_ids) -> int:
     from shared.mail_snapshot_reuse import drop_unresolved_mail_attachments
     async with async_session_factory() as session:
@@ -5855,7 +5869,7 @@ class _MailboxAttachmentWriter:
         self.small_max = mail_attachment_batch_max_bytes()
 
     async def _list(self, stream, msg):
-        from shared.mail_raw import require_attachment_list
+        from shared.mail_raw import confirm_attachment_list, matches_expanded_attachments
 
         msg_id = msg["id"]
         async with self.sem:
@@ -5864,7 +5878,10 @@ class _MailboxAttachmentWriter:
             except httpx.DecodingError:
                 # A corrupt gzip response is often transient. Retry the list once.
                 attachments = await stream.list_message_attachments(self.resource.external_id, msg_id)
-        require_attachment_list(msg, attachments, EnumerationFailed)
+            if not matches_expanded_attachments(msg, attachments):
+                attachments, gone = await confirm_attachment_list(stream, self.resource.external_id, msg, EnumerationFailed)
+                if gone and not attachments:
+                    self.skipped[str(msg_id)] = gone
         if not isinstance(attachments, list) or any(not isinstance(a, dict) or not a.get("id") for a in attachments):
             raise EnumerationFailed("invalid attachment list")
         return attachments
@@ -5931,11 +5948,18 @@ class _MailboxAttachmentWriter:
             return [], 0
         if not attachments:
             # A deleted parent can legitimately have no attachments. Do not loop on it.
-            self.skipped[str(msg["id"])] = "attachment_list_empty"
+            self.skipped.setdefault(str(msg["id"]), "attachment_list_empty")
             return [], 0
         # Resume treats an existing child as evidence of a finished parent. If any sibling
         # fails, its exception reaches the owner and no partial set of rows becomes visible.
-        rows = [await self._row(stream, msg, att) for att in attachments]
+        try:
+            rows = [await self._row(stream, msg, att) for att in attachments]
+        except httpx.HTTPStatusError as exc:
+            from shared.mail_raw import mail_is_gone
+            if exc.response.status_code not in (404, 410) or not await mail_is_gone(stream, self.resource.external_id, msg["id"]):
+                raise
+            self.skipped[str(msg["id"])] = "message_deleted"
+            return [], 0
         async with async_session_factory() as session:
             await _bulk_upsert_snapshot_items(session, rows)
         return rows, sum(row["content_size"] for row in rows if row["blob_path"] is not None)
@@ -15317,11 +15341,23 @@ class BackupWorker:
                             print(f"[{self.worker_id}] [USER_MAIL] {resource.display_name or resource.id}: "
                                   f"recapturing attachments of {len(_heal)} message(s) an earlier PARTIAL backup missed")
                         if emails_with_att:
+                            # A run that failed here moved no cursor: the next one meets the same message
+                            # again. It names what it cannot read and stores the rest (PARTIAL).
+                            _unread = {} if await _mail_attachments_failed_before(resource.id, snapshot) else None
                             try:
                                 att_items, att_bytes = await self._usermail_backup_attachments(
                                     graph_client, resource, snapshot, tenant, user_id, emails_with_att,
+                                    **({} if _unread is None else {"unread": _unread}),
                                 )
-                            except EnumerationFailed as exc:
+                                if _unread:
+                                    await self._stamp_snapshot_degraded(
+                                        snapshot.id, f"attachments of {len(_unread)} message(s) not read: "
+                                                     f"{next(iter(_unread.values()))}", {MAIL_ATTACHMENTS_FAILED_KEY: True})
+                            except Exception as exc:
+                                _raise_chat_control_signal(exc)
+                                await self._patch_snapshot_extra_data(snapshot.id, {MAIL_ATTACHMENTS_FAILED_KEY: True})
+                                if not isinstance(exc, EnumerationFailed):
+                                    raise
                                 await self._record_enumeration_failure(
                                     snapshot_id=snapshot.id,
                                     reason=str(exc),
@@ -15949,9 +15985,13 @@ class BackupWorker:
         tenant: Tenant,
         user_id: str,
         messages_with_attachments: List[Dict[str, Any]],
+        *, unread: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[SnapshotItem], int]:
         """Capture every attachment from a list of messages as separate
         `EMAIL_ATTACHMENT` SnapshotItems backed by Azure Blob.
+
+        ``unread``: a message that cannot be read fails the mailbox, or is put
+        here ({message id: why}) when the caller asks for that.
 
         Three Graph attachment kinds, each handled:
           - fileAttachment (binary): read `contentBytes` if inline, else
@@ -16000,7 +16040,7 @@ class BackupWorker:
             for start in range(0, len(messages_with_attachments), chunk):
                 part, nbytes = await self._usermail_backup_attachments(
                     graph_client, resource, snapshot, tenant, user_id,
-                    messages_with_attachments[start:start + chunk])
+                    messages_with_attachments[start:start + chunk], **({} if unread is None else {"unread": unread}))
                 resource_progress.progress(advance=len(messages_with_attachments[start:start + chunk]))
                 total += nbytes
                 # Same rule as a paused turn: a message is done once all its files are; the rest
@@ -16354,8 +16394,22 @@ class BackupWorker:
                             f"required mail attachment listing failed: {type(e).__name__}"
                         ) from None
                 att_lists_cache[msg_id] = attachments
-            from shared.mail_raw import listed_attachment_bytes, mail_attachment_fields, require_attachment_list
-            require_attachment_list(msg, attachments, EnumerationFailed)
+            from shared.mail_raw import (
+                confirm_attachment_list, listed_attachment_bytes, mail_attachment_fields, mail_is_gone,
+                matches_expanded_attachments,
+            )
+            gone = None
+            if not matches_expanded_attachments(msg, attachments):
+                async with sem:
+                    try:
+                        attachments, gone = await confirm_attachment_list(graph_client, user_id, msg, EnumerationFailed)
+                    except (ProviderDeferred, ProviderBudgetExhausted, EnumerationFailed):
+                        raise
+                    except Exception as e:
+                        raise EnumerationFailed(
+                            f"required mail attachment listing failed: {type(e).__name__}"
+                        ) from None
+                att_lists_cache[msg_id] = attachments
             if only_att_ids is not None:
                 attachments = [a for a in attachments if a.get("id") in only_att_ids]
 
@@ -16363,8 +16417,8 @@ class BackupWorker:
             local_bytes = 0
             folder_path = msg.get("_full_folder_path") or msg.get("parentFolderName") or None
             # Why this message, if it ends with no row, is not asked for again (None: retried next turn).
-            skip_why = None if attachments else ("attachment_list_404" if msg_id in list_gone
-                                                 else "attachment_list_empty")
+            skip_why = None if attachments else gone or ("attachment_list_404" if msg_id in list_gone
+                                                         else "attachment_list_empty")
 
             # Per-attachment processing (perf #1 2026-05-17):
             # Was a serial `for att in attachments` loop — multi-attachment
@@ -16722,6 +16776,14 @@ class BackupWorker:
                                 f"{recovered}/{len(unresolved)} inline image(s)"
                             )
 
+            if only_att_ids is None and any((i.extra_data or {}).get("permanent") for i in local_items):
+                try:
+                    if await mail_is_gone(graph_client, user_id, msg_id):
+                        local_items, local_bytes, skip_why = [], 0, "message_deleted"
+                except (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred):
+                    raise
+                except Exception:
+                    pass    # not known: the files stay a gap
             if skip_why and not local_items and only_att_ids is None:
                 skipped[msg_id] = skip_why
             return local_items, local_bytes
@@ -16732,11 +16794,21 @@ class BackupWorker:
         results = await gather_bounded(
             [(lambda m=m: _one_message(m)) for m in messages_with_attachments], max(1, sem_concurrency),
         )
+        _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
+        if unread is not None:
+            for m, r in zip(messages_with_attachments, results):
+                if isinstance(r, BaseException) and not isinstance(r, _pauses):
+                    _raise_chat_control_signal(r)
+                    from shared.mail_snapshot_reuse import mail_attachment_heal_max
+                    if len(unread) >= mail_attachment_heal_max():
+                        raise r     # not a message or two: the next run could not catch up on them
+                    unread[m["id"]] = str(r) if isinstance(r, EnumerationFailed) else type(r).__name__
+                    skipped[m["id"]] = "attachments_not_read"
+            results = [r for m, r in zip(messages_with_attachments, results) if m.get("id") not in unread]
         if skipped:   # before a pause too: the resumed turn must not fetch them again
             noted = {m: skip_errors[m] for m, why in skipped.items() if why.startswith("mime_refused") and skip_errors.get(m)}
             await _mark_mail_attachments_skipped(snapshot.id, resource.display_name or resource.id, skipped,
                                                  **({"errors": noted} if noted else {}))
-        _pauses = (ProviderDeferred, ProviderBudgetExhausted, ProviderTurnDeferred)
         _errors = [r for r in results if isinstance(r, BaseException)]
         if _errors and all(isinstance(r, _pauses) for r in _errors):
             # Keep every message this turn captured in full; only those are skipped on resume.
@@ -31391,7 +31463,7 @@ class BackupWorker:
             # Attachment work runs after every folder is stored; keep only what it reads. The
             # cid: test needs the body, so it is decided here (inline images, as USER_MAIL does).
             att_candidates.extend(
-                {k: m.get(k) for k in ("id", "parentFolderName", "_source_mailbox", "_source_folder_id",
+                {k: m.get(k) for k in ("id", "@odata.etag", "parentFolderName", "_source_mailbox", "_source_folder_id",
                                        "_full_folder_path", "_tmvAttachmentHint")}
                 for m in msgs if _mail_needs_attachments(m))
             n, b, failed_fids = await self._persist_tier1_mail_items(

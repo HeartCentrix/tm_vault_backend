@@ -32,7 +32,7 @@ def capture(monkeypatch):
              "EnumerationFailed", "enumeration_failure_extra_data", "reconcile_enumeration_failure_status",
              "mailbox_batch_concurrency", "_mail_needs_attachments", "_mail_attachment_candidates",
              "_mail_attachment_gap", "_degrade_for_attachment_gap", "_maybe_inline_attachment",
-             "small_attachment_reader", "mail_attachment_batch_max_bytes", "gather_bounded"}
+             "small_attachment_reader", "mail_attachment_batch_max_bytes", "gather_bounded", "_raise_chat_control_signal"}
     nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
              and n.name in names]
     snapshot = SimpleNamespace(id=uuid.uuid4(), status=SnapshotStatus.IN_PROGRESS,
@@ -64,15 +64,18 @@ def capture(monkeypatch):
         ProviderTurnDeferred=ProviderTurnDeferred,
         JobCancelledMidFlight=type("JobCancelledMidFlight", (Exception,), {}),
         ChatCatalogueWorkLeaseMoved=type("ChatCatalogueWorkLeaseMoved", (Exception,), {}),
-        RunAbandoned=type("RunAbandoned", (Exception,), {}))
+        RunAbandoned=type("RunAbandoned", (Exception,), {}),
+        SnapshotVanishedError=type("SnapshotVanishedError", (Exception,), {}))
     async def no_parents_done(snapshot_id, ids=()): return set()
     async def mark_nothing(snapshot_id, label, skipped): pass
     async def save_nothing(items): pass
     async def heal_nothing(*args): return []
     async def drop_nothing(snapshot_id, message_ids): return 0
+    async def not_before(resource_id, snapshot): return False
     namespace.update(_mail_attachment_parents_done=no_parents_done, _save_mail_attachment_items=save_nothing,
                      _mail_attachments_to_heal=heal_nothing, _drop_unresolved_mail_attachments=drop_nothing,
-                     _mark_mail_attachments_skipped=mark_nothing, httpx=httpx)
+                     _mark_mail_attachments_skipped=mark_nothing, httpx=httpx,
+                     _mail_attachments_failed_before=not_before, MAIL_ATTACHMENTS_FAILED_KEY="mail_attachments_failed")
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     worker = SimpleNamespace(worker_id="test-mail", ledger={})
     worker._shard_failure_ledger = lambda: worker.ledger

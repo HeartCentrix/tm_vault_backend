@@ -10,6 +10,7 @@ import json
 import pathlib
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from shared import mail_raw
@@ -209,3 +210,44 @@ def test_the_email_body_readers_call_the_helper():
 
 def test_mail_raw_module_is_the_only_definition():
     assert mail_raw.MAIL_BODY_WORKLOAD == "email"
+
+
+GONE = httpx.HTTPStatusError("gone", request=httpx.Request("GET", "https://graph.invalid"), response=httpx.Response(404))
+KNOWN = {"id": "m", "changeKey": "1", "_tmvAttachmentHint": {"ids": ["a", "b"], "minimum": 2}}
+
+
+def now(*ids, version="2", **more):
+    return {"id": "m", "changeKey": version, "attachments": [{"id": i} for i in ids], **more}
+
+
+@pytest.mark.parametrize("message, again, message_now, outcome", [
+    (KNOWN, "ab", None, None),                                              # the list was short that once
+    (KNOWN, "", GONE, "message_deleted"),
+    (KNOWN, "a", now("a"), "attachment_removed"),
+    ({**KNOWN, "changeKey": None, "@odata.etag": 'W/"1"'}, "a", now("a"), "attachment_removed"),
+    (KNOWN, "a", GONE, ValueError),                                         # a list of a message that is gone
+    (KNOWN, "a", now("a", "b"), ValueError),                                # the message still has it
+    (KNOWN, "a", now("a", version="1"), ValueError),                        # nothing changed, yet it is missing
+    ({**KNOWN, "changeKey": None}, "a", now("a"), ValueError),              # changed or not: nobody can tell
+    (KNOWN, "a", now("a", version=None), ValueError),
+    (KNOWN, "a", now("a", **{"attachments@odata.nextLink": "x"}), ValueError),
+])
+async def test_a_list_without_a_known_attachment_is_believed_only_if_the_message_changed(message, again, message_now, outcome):
+    class Client:
+        GRAPH_URL = "https://graph.invalid"
+
+        async def list_message_attachments(self, user_id, message_id):
+            return [{"id": i} for i in again]
+
+        async def _get(self, url, params=None):
+            assert message_now is not None, "a complete list needs no second question"
+            if message_now is GONE:
+                raise GONE
+            return message_now
+
+    ask = mail_raw.confirm_attachment_list(Client(), "u", message, ValueError)
+    if outcome is ValueError:
+        with pytest.raises(ValueError, match="omitted a known attachment"):
+            await ask
+    else:
+        assert await ask == ([{"id": i} for i in again], outcome)

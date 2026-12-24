@@ -20,7 +20,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
 
-from shared import backup_settlement, copy_workflow, models, provider_work
+from shared import backup_settlement, copy_workflow, mail_raw, models, provider_work
 from shared.copy_runtime import CopyWorkRunner
 from shared.graph_batch import BatchResponse
 from shared.graph_client import GraphClient
@@ -608,19 +608,158 @@ async def shared_mailbox(vault):
 KINDS = ["one turn", "in parts", "shared mailbox"]
 
 
-async def test_a_run_that_fails_at_its_attachments_moves_no_cursor(vault, monkeypatch):
-    first = await vault.run()
-    a_day_of_mail(vault.graph)
-    real, vault.worker._usermail_backup_attachments = vault.worker._usermail_backup_attachments, AsyncMock(
-        side_effect=vault.mod.EnumerationFailed("the attachments could not be read"))
+async def up_to_the_second_backup(vault, monkeypatch, kind, first=False):
+    """The run to come is the mailbox's second one, or its first one."""
+    if kind == "shared mailbox":
+        await shared_mailbox(vault)
+    if not first:
+        vault.check_equal(await vault.run())
+        a_day_of_mail(vault.graph)
+    if kind == "in parts":
+        monkeypatch.setattr(vault.mod.settings, "MAIL_PARTITION_MIN_ITEMS", 1)
 
-    failed = await vault.run()
 
-    vault.worker._usermail_backup_attachments = real
-    assert failed.status == "FAILED" and failed.cursors == first.cursors
+def the_code_fails(vault):
+    name = "_backup_message_attachments" if vault.shared else "_usermail_backup_attachments"
+    real = getattr(vault.worker, name)
+    setattr(vault.worker, name, AsyncMock(side_effect=RuntimeError("a defect")))
+    return lambda: setattr(vault.worker, name, real)
+
+
+def the_store_is_full(vault):
+    vault.mod.upload_blob_with_retry.return_value = {"success": False, "error": "no space"}
+    return lambda: setattr(vault.mod.upload_blob_with_retry, "return_value", {"success": True})
+
+
+AT_THE_ATTACHMENTS = {
+    "the list is refused": lambda v: (v.graph.broken.update(list=refused(500)), v.graph.broken.clear)[1],
+    "a file is refused": lambda v: (v.graph.broken.update(content=refused(500)), v.graph.broken.clear)[1],
+    "the store is full": the_store_is_full,
+    "the code fails": the_code_fails,
+}
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["first backup", "later backup"])
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("failure", AT_THE_ATTACHMENTS)
+async def test_what_a_run_listed_before_its_attachments_failed_is_in_the_next_one(vault, monkeypatch, failure, kind, first):
+    """Upgrade rehearsal 2026-12-24: a first backup failed at one attachment. The retry was COMPLETED with 266 of 9,048
+    mails, and so was every run after it: the cursors had moved before the attachments were read."""
+    vault.real_attachments()
+    vault.shared = kind == "shared mailbox"
+    await up_to_the_second_backup(vault, monkeypatch, kind, first)
+    repaired = AT_THE_ATTACHMENTS[failure](vault)
+
+    broken = await vault.run()
+
+    assert broken.status in ("FAILED", "PARTIAL"), broken.status
+    if broken.status == "PARTIAL":
+        vault.check_cursors(broken)
+    repaired()
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
     nxt = await vault.run()
     vault.check_cursors(nxt)
-    assert (nxt.status, set(nxt.mails)) == ("COMPLETED", set(vault.graph.live))
+    vault.check_equal(nxt)
+    assert nxt.status == "COMPLETED"
+    vault.check_equal(await vault.run())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_no_cursor_moves_before_the_attachments_are_stored(vault, monkeypatch, kind):
+    await up_to_the_second_backup(vault, monkeypatch, kind, first=True)
+    vault.check_equal(await vault.run())
+    async with vault.store.factory() as db:
+        before = dict((await db.execute(text("SELECT folder_id, delta_token FROM mail_folder_delta"))).all())
+    a_day_of_mail(vault.graph)
+    vault.stop_at("_backup_message_attachments" if kind == "shared mailbox" else "_usermail_backup_attachments")
+
+    await vault.go_on(await vault.start(), until_stopped=True)
+
+    assert vault.stops == 1
+    async with vault.store.factory() as db:
+        assert before and before == dict((await db.execute(text("SELECT folder_id, delta_token FROM mail_folder_delta"))).all())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("gone", ["the message", "its attachment", "the message, while the file is read"])
+async def test_mail_deleted_while_it_is_backed_up(vault, monkeypatch, gone, kind):
+    """The user deletes a message, or takes the attachment out of it, after its folder was read. That is no failure: the
+    restore point has the message as it was listed, with a note, and the next one what became of it."""
+    vault.real_attachments()
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    listed = "_backup_message_attachments" if kind == "shared mailbox" else "_usermail_backup_attachments"
+
+    def change(g):
+        if gone == "the message":
+            g.delete("a-new")
+        elif gone == "its attachment":
+            g.files["a-new"] = []
+            g.put("inbox", "a-new")
+        else:
+            real = g.get_message_attachment_content
+
+            async def deleted_first(user_id, mid, aid):
+                if mid == "a-new" and mid in g.live:
+                    g.delete("a-new")
+                return await real(user_id, mid, aid)
+            g.get_message_attachment_content = deleted_first
+    vault.just_before(listed, change)
+
+    point = await vault.run()
+
+    assert (point.status, point.job) == ("COMPLETED", "COMPLETED")
+    assert "a-new" in point.mails and "a-new" not in point.attachments
+    assert list(point.notes) == ["a-new"]
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    nxt = await vault.run()
+    vault.check_cursors(nxt)
+    assert set(nxt.mails) == set(vault.graph.live) and nxt.status == "COMPLETED"
+
+
+@pytest.mark.parametrize("kind", ["one turn", "in parts"])
+@pytest.mark.parametrize("error", ["a wrong list", "an error of our own"])
+async def test_a_message_that_cannot_be_read_fails_the_mailbox_once_and_is_named_after_that(vault, monkeypatch, kind, error):
+    """Microsoft leaves out an attachment that the message still has, or our code fails at it. That is an error. If it
+    stays so, the mailbox gets its restore points all the same: PARTIAL, naming it, until it can be read."""
+    vault.real_attachments()
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    if error == "a wrong list":
+        vault.graph.short.add("a-new")
+        why = "mail attachment list omitted a known attachment"
+    else:
+        good, why = mail_raw.matches_expanded_attachments, "ZeroDivisionError"
+        monkeypatch.setattr(mail_raw, "matches_expanded_attachments",
+                            lambda message, listed: 1 / 0 if message["id"] == "a-new" else good(message, listed))
+
+    wrong = await vault.run()
+
+    assert wrong.status == ("FAILED" if kind == "one turn" else "PARTIAL")
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    for _ in range(3):
+        still = await vault.run()
+        vault.check_cursors(still)
+        assert still.status == "PARTIAL" and set(still.mails) == set(vault.graph.live)
+        assert f"attachments of 1 message(s) not read: {why}" in still.extra["degraded_reason"]
+    vault.graph.short.clear()
+    if error != "a wrong list":
+        monkeypatch.setattr(mail_raw, "matches_expanded_attachments", good)
+    right = await vault.run()
+    vault.check_equal(right)
+    assert right.status == "COMPLETED"
+
+
+async def test_attachments_that_cannot_be_read_at_all_stay_an_error(vault, monkeypatch):
+    """Not a message or two but more than one run catches up on: every run fails, and no cursor moves."""
+    vault.real_attachments()
+    first = await vault.run()
+    vault.graph.put("inbox", *[f"a{n}" for n in range(1, 6)])
+    monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "4")
+    vault.graph.broken["list"] = refused(500)
+    for _ in range(3):
+        failed = await vault.run()
+        assert failed.status == "FAILED" and failed.cursors == first.cursors
+    vault.graph.broken.clear()
+    vault.check_equal(await vault.run())
 
 
 @pytest.mark.parametrize("how", ["cancelled", "the database refuses the status"])
