@@ -143,6 +143,7 @@ NOT_EMAIL_BODY = {
     "_replay_memberships": "Entra rows",
     "run": "file export rows",
     "_single_raw_stream_result": "file export rows",
+    "_file_size": "file rows (size Graph listed, PST download)",
     "stream_snapshot_items_by_group": "CALENDAR_EVENT seriesMasterId",
     "restore_in_place": "CALENDAR_EVENT series grouping",
     "export_as_zip": "ARCHIVE_ITEM enrichment check",

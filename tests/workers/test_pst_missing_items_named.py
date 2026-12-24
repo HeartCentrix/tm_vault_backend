@@ -1,0 +1,103 @@
+"""\"Download all\" with PST files: a stored message or file that is not in the storage is failed and named, as in the ZIP
+download. The file was in the ZIP with 0 bytes and nothing said so; the message was only counted."""
+import io
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from uuid import uuid4
+import zipfile
+
+import pytest
+
+from tests.workers.test_sharepoint_list_zip import Store, _file
+
+_WORKER_DIR = Path(__file__).resolve().parents[2] / "workers" / "restore-worker"
+if str(_WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(_WORKER_DIR))
+
+
+@pytest.fixture
+def download(monkeypatch, tmp_path):
+    from shared import azure_storage, pstwriter_cli, restore_passes
+    store = Store(str(uuid4()))
+
+    async def convert(kind, chunk, path, workdir=None):
+        if any(m["subject"] == "too big" for m in chunk):
+            raise pstwriter_cli.PstWriterCliError("subnode overflow")
+        path.write_bytes(json.dumps([m["subject"] for m in chunk]).encode())
+        return len(chunk)
+
+    async def upload(container_name, blob_path, file_path, shard, **kwargs):
+        store.objects[container_name, blob_path] = Path(file_path).read_bytes()
+        return {"success": True}
+    import pst_export
+    monkeypatch.setattr(pstwriter_cli, "convert_to_pst", convert)
+    monkeypatch.setattr(azure_storage, "upload_blob_with_retry_from_file", upload)
+    monkeypatch.setattr(azure_storage.azure_storage_manager, "get_shard_for_item", lambda item: store)
+
+    async def run(*rows, attachments=None):
+        restore_passes.bind_job("job", None)
+
+        async def stream():
+            yield list(rows)
+        orch = pst_export.PstExportOrchestrator(
+            job_id="job", items=[], spec={"pstGranularity": "MAILBOX"}, storage_shard=store, dest_container="exports",
+            source_container="backup-email", tenant_id=store.tenant, item_stream_factory=stream, attachment_index=attachments or {})
+        orch.workdir = tmp_path / "pst"
+        orch.raw_file_types = {"FILE", "ONEDRIVE_FILE", "FILE_VERSION", "SHAREPOINT_FILE"}
+        orch.include_types = {"EMAIL"}
+        result = await orch.run()
+        with zipfile.ZipFile(io.BytesIO(store.objects["exports", "pst-exports/job/job.zip"])) as z:
+            files = {n: z.read(n) for n in z.namelist()}
+        return SimpleNamespace(result=result, files=files, manifest=json.loads(files.pop("_MANIFEST.json")),
+                               named={i["name"]: i["reason"] for i in restore_passes.failed_items()})
+    return SimpleNamespace(store=store, run=run)
+
+
+def _mail(store, subject, **extra):
+    row = _file(store, "EMAIL", subject, 9)
+    row.folder_path, row.blob_path = "Inbox", None
+    row.extra_data = {"raw": {"id": row.external_id, "subject": subject, "body": {"content": "x"}}, **extra}
+    return row
+
+
+async def test_a_file_the_storage_does_not_have_is_failed_and_named(download):
+    store = download.store
+    store.put("files", "b/Plan.docx", b"PLAN")
+    store.put("files", "b/empty.txt", b"")
+    store.put("sharepoint", "b/Home.aspx", b"<page>")
+    lost = _file(store, "ONEDRIVE_FILE", "never-stored.docx", 3000)    # nothing stored: the row's size is its metadata's
+    empty = _file(store, "ONEDRIVE_FILE", "new.txt", 3000)             # an empty file is a row without an object
+    gone = _file(store, "ONEDRIVE_FILE", "deleted.docx", 0)
+    lost.blob_path = empty.blob_path = gone.blob_path = None
+    lost.extra_data, empty.extra_data, gone.is_deleted = {"raw": {"size": 7}}, {"raw": {"size": 0}}, True
+    out = await download.run(_mail(store, "Hello"), _file(store, "FILE", "Plan.docx", 4), _file(store, "FILE", "gone.docx", 9),
+                             _file(store, "FILE", "empty.txt", 0), _file(store, "SHAREPOINT_FILE", "Home.aspx", 6), lost, empty, gone)
+    assert out.files["onedrive/Site/Plan.docx"] == b"PLAN" and out.files["sharepoint/Site/Home.aspx"] == b"<page>"
+    assert out.files["onedrive/Site/new.txt"] == b"" and not [n for n in out.files if "never" in n or "deleted" in n]
+    assert out.named == {"gone.docx": "missing in the backup storage", "never-stored.docx": "not stored by the backup"}
+    assert out.result["failed_counts_by_type"] == out.manifest["failed_counts_by_type"] == {"FILE": 1, "ONEDRIVE_FILE": 1, "EMAIL": 0}
+    assert out.manifest["raw_file_count"] == 4 and sorted(out.manifest["failed_items"]) == ["gone.docx", "never-stored.docx"]
+    assert out.result["item_counts_by_type"] == {"EMAIL": 1}
+
+
+async def test_a_message_that_cannot_be_written_is_named(download):
+    store = download.store
+    broken = _mail(store, "Lost attachment")
+    attachment = _file(store, "EMAIL_ATTACHMENT", "offer.pdf", 5)
+    attachment.extra_data = {"attachment_kind": "#microsoft.graph.fileAttachment"}
+    hollow = _mail(store, "Hollow")
+    hollow.extra_data = {}
+    out = await download.run(_mail(store, "Hello"), broken, _mail(store, "too big"), hollow,
+                             attachments={broken.external_id: [attachment]})
+    assert set(out.named) == {"Lost attachment", "too big", "Hollow"} and out.named["Hollow"] == "the backup holds no content"
+    assert "offer.pdf" in out.named["Lost attachment"] and "subnode overflow" in out.named["too big"]
+    assert out.result["failed_counts_by_type"]["EMAIL"] == 3 and out.result["item_counts_by_type"]["EMAIL"] == 1
+
+
+async def test_a_complete_download_names_nothing(download):
+    download.store.put("files", "b/Plan.docx", b"PLAN")
+    out = await download.run(_mail(download.store, "Hello"), _file(download.store, "FILE", "Plan.docx", 4))
+    assert out.named == {} and sum(out.result["failed_counts_by_type"].values()) == 0
+    assert out.manifest["failed_items"] == [] and out.result["status"] == "done"

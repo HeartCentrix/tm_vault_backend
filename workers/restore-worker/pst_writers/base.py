@@ -70,6 +70,8 @@ class PstWriteResult:
     # in the manifest so the UI / audit log doesn't read intentional
     # skips as data-loss failures.
     skipped_count: int = 0
+    # (row or message, why) of every one counted in failed_count.
+    lost: list = field(default_factory=list)
 
 
 class PstWriterBase:
@@ -161,10 +163,12 @@ class PstWriterBase:
                     ext_id, self.item_type, exc,
                 )
                 result.failed_count += 1
+                result.lost.append((item, str(exc) or type(exc).__name__))
                 continue
             if graph_obj is None:
                 # Permanent skip (None body, missing extra_data, etc.)
                 result.failed_count += 1
+                result.lost.append((item, "the backup holds no content"))
                 continue
             collected.append(graph_obj)
             per_item_bytes.append(self._estimate_item_size(item, graph_obj))
@@ -248,6 +252,7 @@ class PstWriterBase:
                         self.item_type, exc,
                     )
                     result.failed_count += 1
+                    result.lost.append((chunk[0], str(exc) or type(exc).__name__))
 
         return result
 
