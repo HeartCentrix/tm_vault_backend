@@ -498,9 +498,9 @@ async def test_a_database_shaped_like_user_cs_gets_the_missing_folders_back(stor
 
 
 @pytest.mark.parametrize('make,lost', [
-    (lambda: user_c(), 0), (lambda: user_c(redirects=True), 0), (lambda: below_unknown(), 0), (lambda: below_unknown(fails={MAIN + '/M.A': missing}), 4),
+    (lambda: user_c(), 0), (lambda: user_c(redirects=True), 0), (lambda: below_unknown(), 0), (lambda: below_unknown(fails={MAIN + '/M.A': missing}), 1), (lambda: lives_elsewhere(), 0),
     (lambda: documented(), 0), (lambda: quiet(2, fails={MAIN + '/delta': timeout}), 2)],
-    ids=['user C', 'redirects', 'unknown parent', 'no place', 'through the main archive', 'list unanswered'])
+    ids=['user C', 'redirects', 'unknown parent', 'no place', 'below one that lives elsewhere', 'through the main archive', 'list unanswered'])
 async def test_a_worker_lost_at_any_request_is_resumed_without_a_loss(store, make, lost):
     source = make()
     ledger = await capture(store)
@@ -982,9 +982,10 @@ async def test_a_folder_below_one_nobody_names_is_opened_through_its_parent(stor
 
 
 @pytest.mark.parametrize('answer,expected', [
-    (missing, ('COMPLETED', 4, [('archive_folder_unplaced', 2, 0, ['/B', '/C'])])), (timeout, ('PARTIAL', 4, [])), (server_error, ('PARTIAL', 4, []))],
+    (missing, ('COMPLETED', 1, [('archive_folder_unplaced', 1, 0, ['/B'])])), (timeout, ('PARTIAL', 4, [])), (server_error, ('PARTIAL', 4, []))],
     ids=['404', 'timeout', '500'])
-async def test_a_folder_whose_place_the_main_archive_does_not_say_is_named(store, monkeypatch, worker_module, answer, expected):
+async def test_a_folder_whose_place_the_main_archive_does_not_say_is_read_and_named(store, monkeypatch, worker_module, answer, expected):
+    """It is read under its own name, and C where it belongs, below B. A question left open is asked again by the next run."""
     source = below_unknown(fails={MAIN + '/M.A': answer})
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
     assert ran(result, snapshot, api, source) == expected
@@ -992,27 +993,88 @@ async def test_a_folder_whose_place_the_main_archive_does_not_say_is_named(store
     if answer is missing:
         assert (api['archiveProviderGaps'][0]['side'], api['archiveProviderGaps'][0]['reason']) == (
             'microsoft', 'Microsoft names these folders in its list of all folders, but not where they belong')
+        assert await paths(store, snapshot, 'i.A.') == {'i.A.B.0': '/B', 'i.A.B.1': '/B', 'i.A.B.C.0': '/B/C'}
+        assert set(source.listed.values()) == {1}
+        result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+        assert ran(result, snapshot, api, source) == expected and result['new_item_count'] == 0
     else:
         assert '(B)' in snapshot.extra_data['failure_reason']
 
 
-async def test_a_folder_below_one_that_lives_elsewhere_is_named(store, monkeypatch, worker_module):
-    """Asked for A, the main archive redirects to Aux1, which answers with its own ids: no place in the main archive's tree."""
+async def paths(store, snapshot, prefix):
+    """Item -> path of the folder it was listed in."""
+    folders, items = await census(store, snapshot)
+    there = {f['scope_key']: f['display_path'] for f in folders if f['state'] != 'excluded'}
+    return {i['external_id']: there[i['scope_key']] for i in items if i['external_id'].startswith(prefix)}
+
+
+def lives_elsewhere():
     source = Expanded({**A_B, '/A': (AUX1, 1)}, uncounted=('/A',), not_in_tree=('/A',))
     source.silent_roots = {AUX1}
-    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 4, [('archive_folder_unplaced', 2, 0, ['/B', '/C'])])
+    return source
 
 
-@pytest.mark.parametrize('home,expected', [(MAIN, None), (AUX1, ('COMPLETED', 2, [('archive_folder_unplaced', 1, 0, ['/Quiet'])]))], ids=['asked', 'redirected'])
-async def test_a_list_of_all_folders_without_parent_ids_still_names_folders(store, monkeypatch, worker_module, home, expected):
-    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/P/K': (AUX1, 1), '/Quiet': (home, 2)}, uncounted=('/Quiet',))
+@pytest.mark.parametrize('there', ['listed there', 'not listed there'])
+async def test_a_folder_below_one_that_lives_elsewhere_is_read_below_it(store, monkeypatch, worker_module, there):
+    """Asked for A, the main archive redirects to Aux1, which answers with its own id for A: that is where A lives, and B lies
+    below it. Only when Aux1 itself does not list A its place is unknown."""
+    source = lives_elsewhere()
+    if there == 'listed there':
+        source.silent_roots = set()
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert await stored(store, snapshot) == every_item(source) and set(source.listed.values()) == {1}
+    assert await paths(store, snapshot, 'i.A.') == {'i.A.0': '/A', 'i.A.B.0': '/A/B', 'i.A.B.1': '/A/B', 'i.A.B.C.0': '/A/B/C'}
+    if there == 'listed there':
+        assert_complete(result, snapshot, api, source)
+    else:
+        assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_folder_unplaced', 1, 0, ['/A'])])
+
+
+@pytest.mark.parametrize('home', [MAIN, AUX1], ids=['asked', 'redirected'])
+async def test_a_list_of_all_folders_without_parent_ids_still_names_folders(store, monkeypatch, worker_module, home):
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/P/K': (AUX1, 1), '/Quiet': (home, 2), '/Quiet/Below': (MAIN, 1)}, uncounted=('/Quiet',))
     source.no_parents, source.silent_roots = True, {AUX1}
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
-    if expected:
-        assert ran(result, snapshot, api, source) == expected
+    if home == AUX1:
+        assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_folder_unplaced', 1, 0, ['/Quiet'])])
+        assert await paths(store, snapshot, 'i.Quiet.') == {'i.Quiet.0': '/Quiet', 'i.Quiet.1': '/Quiet', 'i.Quiet.Below.0': '/Quiet/Below'}
     else:
         assert_complete(result, snapshot, api, source)
+    assert set(source.listed.values()) == {1}
     assert source.asked[MAIN + '/M.Quiet'] == 1 and not source.asked[MAIN + '/M.P']      # only folders the run does not know
+
+
+async def test_a_folder_read_below_one_that_lives_elsewhere_is_named_by_the_main_archive(store, monkeypatch, worker_module):
+    """Aux1 lists B too and says it lives in the main archive, which answers 404 to Aux1's id for it. The main archive named B in
+    its list of all folders, and there it was read: no note."""
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/A': (AUX1, 1), '/A/B': (MAIN, 2)}, uncounted=('/A',), not_in_tree=('/A',),
+                      ghosts={'/A/B': (AUX1,)})
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+    assert source.asked[MAIN + '/Aux1.A.B'] == 1 and set(source.listed.values()) == {1}
+
+
+async def test_a_folder_without_a_place_does_not_stand_for_a_missing_top_level_folder(store, monkeypatch, worker_module):
+    """The main archive counts three folders at the top and names two; B, which has no place, is none of them."""
+    source = Expanded({**A_B, '/Left_out': (MAIN, 2)}, uncounted=('/A',), not_in_tree=('/A', '/Left_out'), unlisted=('/Left_out',),
+                      fails={MAIN + '/M.A': missing})
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == (
+        'COMPLETED', 3, [('archive_count_gap', 1, 1, ['/']), ('archive_folder_unplaced', 1, 0, ['/B'])])
+
+
+async def test_a_folder_the_list_says_has_no_children_and_names_as_a_parent_is_listed(store, monkeypatch, worker_module):
+    source = below_unknown(fails={MAIN + '/M.A': missing})
+    entry = source.entry
+    source.entry = lambda box, path: {**entry(box, path), **({'childFolderCount': 0} if path == '/A/B' else {})}
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 1, [('archive_folder_unplaced', 1, 0, ['/B'])])
+
+
+async def test_folders_without_a_place_are_not_opened_where_they_may_be_recoverable_items(store, monkeypatch, worker_module):
+    """The main archive refuses to say what lies above its top folder: Recoverable Items cannot be told from other folders."""
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3)}, fails={MAIN + '/M-top': http(403)})
+    source.beside = True
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_folder_unplaced', 2, 0, ['/Deletions', '/Recoverable Items'])])
+    assert [url for url in source.asked if 'M-ri' in url] == []
 
 
 async def test_recoverable_items_are_left_out_on_purpose(store, monkeypatch, worker_module):

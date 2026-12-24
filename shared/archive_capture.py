@@ -254,6 +254,10 @@ _MAX_DELTA_IDENTITIES = 1_000_000
 _MAX_DELTA_ADDITIONS = 10_000
 
 
+def _tree_entry(folder):
+    return {**{k: folder[k] for k in _TREE_ENTRY if k in folder}, 'displayName': str(folder.get('displayName') or folder['id']).replace('\x00', '')}
+
+
 def _elsewhere(row):
     """A child-folder listing of a folder that another mailbox holds. An archive can be spread over several mailboxes: each
     has its own id for a folder, and only the mailbox that issued an id lists the folders below it under that id. The
@@ -700,8 +704,7 @@ class ArchiveCapture:
                 folder_base(entry, row.base_url)
             except ArchivePageError:
                 entry = {**entry, 'parentMailboxUrl': None}
-            latest[entry['id']] = None if '@removed' in entry else {
-                **{k: entry[k] for k in _TREE_ENTRY if k in entry}, 'displayName': str(entry.get('displayName') or entry['id']).replace('\x00', '')}
+            latest[entry['id']] = None if '@removed' in entry else _tree_entry(entry)
         values = [dict(snapshot_id=row.snapshot_id, capture_generation=row.capture_generation,
             scope_key=digest('tree', row.scope_key, row.scope_generation, key), phase='membership', base_url=row.base_url,
             folder_id=key, parent_scope_key=row.scope_key, parent_generation=row.scope_generation, terminal_page=True,
@@ -812,8 +815,9 @@ class ArchiveCapture:
 
     async def _open_unknown(self, db, tree, known, listed, below, unplaced):
         """Plan them: child-folder listings an older worker asked for elsewhere, the folders of the list of all folders whose
-        parent was read, and the question for a folder that has no place yet."""
-        planned = 0
+        parent was read, and the question for a folder that has no place yet. Without a place in the answer the folder is read
+        all the same (_open_unplaced), unless it may belong to Recoverable Items: what lies above the top folder is not known."""
+        planned, root = 0, await db.get(Folder, (tree.snapshot_id, tree.capture_generation, digest(self.main, '', 'root')))
         for parent, folder in known.items():
             if parent not in listed and (parent in below or folder.child_count != '0'):
                 planned += await self._list_children(db, folder)
@@ -823,23 +827,62 @@ class ArchiveCapture:
                                                           self.main, children)
         for asked, entries in unplaced.items():
             key = (tree.snapshot_id, tree.capture_generation, digest(self.main, asked, 'tree'))
-            if await db.get(Folder, key) is None:
+            question = await db.get(Folder, key)
+            if question is None:
                 db.add(Folder(snapshot_id=key[0], capture_generation=key[1], scope_key=key[2], phase='tree', base_url=self.main,
                     folder_id=asked, parent_scope_key=tree.scope_key, parent_generation=tree.scope_generation, state='pending',
                     next_url=self.main + '/' + quote(asked, safe=''), display_path='/' + entries[0]['displayName'], evidence={}))
                 planned += 1
+            elif (question.state in ('complete', 'unresolved') and _answered(question) and 'opened' not in question.evidence
+                  and root.evidence.get('above')):
+                await self._open_unplaced(db, question, entries)
+                planned += 1
         return bool(planned)
+
+    async def _open_unplaced(self, db, question, entries):
+        """The main archive names these folders with their ids, but ``question`` did not tell where they belong: they are
+        opened under their own names, and noted. When the main archive redirected the question, the folder above them lives
+        there: it is opened too if nobody listed it, and they lie below it. (Their listing is this question, not the top
+        level's: they stand for none of the folders the main archive counts there.)"""
+        itself = [e for e in entries if e['id'] == question.folder_id]
+        opened = unplaced = itself or [e for e in entries if e.get('parentFolderId') == question.folder_id]
+        above, path = None if itself else question.evidence.get('lives_at'), ''
+        if above:
+            home, path = folder_base(above, self.main), '/' + above['displayName']
+            there = await db.get(Folder, (question.snapshot_id, question.capture_generation, digest(home, above['id'], 'items')))
+            if there is None or there.state == 'excluded':
+                await self._location(db, home)
+                await self._plan_child(db, question, home, home, above, path=path)
+                unplaced = [above]
+            else:
+                unplaced, path = [], there.display_path
+        question.display_path = path
+        await self._insert_memberships(db, question, self.main, opened)
+        question.state, question.terminal_page, question.next_url, question.gap_kind = 'complete', True, None, None
+        question.evidence = {**question.evidence, 'opened': True}
+        for folder in unplaced:
+            await self._note_unplaced(db, folder, parent=question.scope_key)
+
+    async def _note_unplaced(self, db, folder, parent=None):
+        """``parent``: the question it was opened from (_open_unplaced); None: it was not opened."""
+        await db.merge(Folder(snapshot_id=self.fence.snapshot_id, capture_generation=self.generation, phase='tree', state='unresolved',
+            scope_key=digest(self.main, folder['id'], 'unplaced'), base_url=self.main, folder_id=folder['id'], gap_kind='folder_unplaced',
+            parent_scope_key=parent, display_path='/' + folder['displayName'], logical_attempts=2, evidence={}))
 
     async def place(self, scope, answer):
         """What the main archive says of a folder without a place (_open_unknown): kept as another entry of its list of all
-        folders. An answer under another id is another mailbox's, and says nothing about the main archive's tree."""
+        folders. An answer under another id is another mailbox's: it says nothing about the main archive's tree, but where
+        the folder lives (_open_unplaced)."""
         async with self.factory.begin() as db:
             await self.lock(db)
             row = await self._scope(db, scope)
-            if isinstance(answer, dict) and answer.get('id') == row.folder_id:
+            if isinstance(answer, dict) and isinstance(answer.get('id'), str) and answer['id']:
                 home = folder_base(answer, page_base(answer, self.main))
-                await self._insert_tree(db, await db.get(Folder, (row.snapshot_id, row.capture_generation, row.parent_scope_key)),
-                                        [{**answer, 'parentMailboxUrl': home[:-len('/folders')]}])
+                answer = {**answer, 'parentMailboxUrl': home[:-len('/folders')]}
+                if answer['id'] == row.folder_id:
+                    await self._insert_tree(db, await db.get(Folder, (row.snapshot_id, row.capture_generation, row.parent_scope_key)), [answer])
+                elif home != self.main:
+                    row.evidence = {'lives_at': _tree_entry(answer)}
             row.state, row.terminal_page, row.next_url, row.gap_kind = 'complete', True, None, None
 
     async def _list_children(self, db, member):
@@ -984,21 +1027,22 @@ class ArchiveCapture:
                 row.evidence = evidence
 
     async def _name_the_rest(self, db, tree, answered):
-        """Folders somebody named that this run could not open: those the list of all folders gives no place, and those an
-        auxiliary mailbox says live in the main archive (settle_at_home) that the main archive does not name. Its id for them
-        is unknown, so they are told by their path. The path decides only whether something is said, never what is read."""
+        """Folders somebody named that this run could not open: those the list of all folders gives no place (_open_unplaced
+        noted the ones it opened), and those an auxiliary mailbox says live in the main archive (settle_at_home) that the main
+        archive does not name. Its id for them is unknown, so they are told by their path. The path decides only whether
+        something is said, never what is read."""
+        known, _, _, unplaced = await self._unknown(db, tree)
         for row in (await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                 Folder.capture_generation == self.generation, Folder.phase == 'tree', Folder.gap_kind == 'folder_unplaced'))).all():
-            row.state = 'excluded'
-        for asked, entries in (await self._unknown(db, tree))[-1].items():
+            if row.parent_scope_key is None or row.folder_id in known and known[row.folder_id].parent_scope_key != row.parent_scope_key:
+                row.state = 'excluded'          # said anew below, or a listing named it since
+        for asked, entries in unplaced.items():
             question = await db.get(Folder, (tree.snapshot_id, tree.capture_generation, digest(self.main, asked, 'tree')))
             if not _answered(question):
                 continue        # a cause for PARTIAL itself
             question.state = 'excluded' if question.state == 'unresolved' else question.state
             for entry in entries:
-                await db.merge(Folder(snapshot_id=tree.snapshot_id, capture_generation=tree.capture_generation, phase='tree', state='unresolved',
-                    scope_key=digest(self.main, entry['id'], 'unplaced'), base_url=self.main, folder_id=entry['id'], gap_kind='folder_unplaced',
-                    display_path='/' + entry['displayName'], logical_attempts=2, evidence={}))
+                await self._note_unplaced(db, entry)
         for key, named in (await db.execute(text(_SAID_TO_LIVE_IN_MAIN), self.params(main=self.main))).all():
             row = await db.get(Folder, (tree.snapshot_id, tree.capture_generation, key))
             row.state, row.terminal_page, row.gap_kind = ('complete', True, None) if named else ('unresolved', False, 'enumeration_failed')
@@ -2171,13 +2215,15 @@ _NOTED_ELSEWHERE = {
 _FROM_HOME = ('home_id', 'same_as', 'basis', 'short', 'redirected', 'through_main')
 # What an entry of the main archive's list of all folders is kept for: _plan_child and folder_shape.
 _TREE_ENTRY = ('id', 'parentFolderId', 'parentMailboxUrl', 'childFolderCount', 'totalItemCount', 'type', '@odata.type', 'wellKnownName', 'isHidden')
-# The folders the main archive named under its own ids, with the child count it gave.
+# The folders the main archive named under its own ids, with the child count it gave: in a listing, or in its list of all folders
+# only and without a place, once they are opened (_open_unplaced).
 _KNOWN_TO_MAIN = """SELECT DISTINCT ON (m.folder_id) m.folder_id, m.base_url, m.parent_scope_key, m.parent_generation,
         m.evidence->>'target_key' AS target_key, m.evidence->'child_counts'->>1 AS child_count
     FROM archive_folder_work m JOIN archive_folder_work p ON p.snapshot_id=:sid AND p.capture_generation=:gen
       AND p.scope_key=m.parent_scope_key AND p.scope_generation=m.parent_generation
     WHERE m.snapshot_id=:sid AND m.capture_generation=:gen AND m.phase='membership' AND m.state<>'excluded' AND m.evidence->>'issuer' IS NULL
-      AND p.phase IN ('root','children') AND p.base_url=:main AND p.state<>'excluded' ORDER BY m.folder_id, m.scope_key"""
+      AND (p.phase IN ('root','children') OR p.phase='tree' AND m.evidence->>'target_key' IS NOT NULL)
+      AND p.base_url=:main AND p.state<>'excluded' ORDER BY m.folder_id, p.phase='tree', m.scope_key"""
 # (scope, does the main archive name a folder of this path?) of every folder that another mailbox says lives in the main archive.
 _SAID_TO_LIVE_IN_MAIN = f"""WITH named AS MATERIALIZED (SELECT DISTINCT t.display_path FROM ({_KNOWN_TO_MAIN}) k JOIN archive_folder_work t
           ON t.snapshot_id=:sid AND t.capture_generation=:gen AND t.scope_key=k.target_key AND t.state<>'excluded')
