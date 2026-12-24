@@ -1244,7 +1244,7 @@ class GraphClient:
         token: Optional[str] = None
         migrated = False      # riding a 429-swapped alternate-app token
         current_app = self.client_id
-        refused: Set[str] = set()   # apps that answered this page 429/5xx
+        refused: Set[str] = set()   # apps that answered this page 429/5xx, or 403 after a change of app
         auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
         all_items: List[Dict[str, Any]] = []
         observed_count = 0
@@ -1365,6 +1365,13 @@ class GraphClient:
                     current_app = self.client_id
                     self._access_token = None
                     await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
+                    continue
+
+                if resp.status_code == 403 and migrated:
+                    # The other app of the pool may lack a right this one has: this one's own answer counts. (The other
+                    # is not taken again for this page, so this ends.)
+                    refused.add(current_app)
+                    migrated, current_app = False, self.client_id
                     continue
 
                 _raise_page_status(resp, seen_pages)

@@ -36,7 +36,7 @@ class ProviderReadError(RuntimeError):
             error = response.json().get("error", {})
             if not isinstance(error, dict):
                 error = {}
-        except (ValueError, httpx.ResponseNotRead):
+        except (ValueError, AttributeError, httpx.ResponseNotRead):
             error = {}
         inner = error.get("innerError") or error.get("innererror") or {}
         if not isinstance(inner, dict):

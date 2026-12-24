@@ -47,6 +47,8 @@ _SAYS_IT = {
     "too_large": (BACKUP, "file", "larger than this backup stores"),
     "not_supported": (BACKUP, "item", "of a kind this backup does not store"),
     "part_unfinished": (BACKUP, "item", "not finished"),
+    "permission_missing": (TENANT, "item", "the backup app has no permission to read"),
+    "power_bi_admin_setting": (TENANT, "workspace", "whose permissions and lineage a Power BI tenant setting keeps closed"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
     "folder_list_unanswered": (BACKUP, "folder", "tree of the Online Archive whose complete list Microsoft did not answer"),
     "unlisted": (UNCLASSIFIED, "file", "counted without a stored reason"),

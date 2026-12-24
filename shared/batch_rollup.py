@@ -609,6 +609,9 @@ _PART_SAYS = {
     "malware": "Microsoft flagged these files as malware and does not let them be downloaded; asked for again when they change",
     "too_large": "Larger than the limit of this backup (CHAT_HOSTED_CONTENT_MAX_BYTES); not stored",
     "not_supported": "This backup does not store this kind of content",
+    "permission_missing": "The backup app has no permission for these parts. An administrator can grant it; later backups then read them",
+    "power_bi_admin_setting": "Microsoft gives permissions and lineage only through its admin API, which is closed to the backup app. A Power BI "
+                              "administrator can open it with the tenant setting \"Service principals can access read-only admin APIs\"",
     "no_download": "Microsoft lists these files but offers no download for them; asked for again when they change",
 }
 
