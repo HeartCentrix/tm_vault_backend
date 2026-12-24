@@ -2660,7 +2660,7 @@ class RestoreWorker:
                             session=session,
                         ) or 0
                     elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
-                        await self._restore_file_to_onedrive(graph_client, resource, item, conflict_mode=conflict_mode)
+                        failed_count += await self._restore_file_to_onedrive(graph_client, resource, item, conflict_mode=conflict_mode) or 0
                     elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
                         column_skips = await self._restore_sharepoint_list_item(
                             graph_client, resource, item, target_site_id=sp_target_site_id)
@@ -2985,7 +2985,7 @@ class RestoreWorker:
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
                         source_site_id=await self._item_source_site_id(session, item), session=session) or 0
                 elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
-                    await self._restore_file_to_onedrive(graph_client, target_resource, item)
+                    failed_count += await self._restore_file_to_onedrive(graph_client, target_resource, item) or 0
                 elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
                     column_skips = await self._restore_sharepoint_list_item(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
@@ -3063,7 +3063,7 @@ class RestoreWorker:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif target_resource.type.value == "ONEDRIVE":
-                    await self._restore_file_to_onedrive(graph_client, target_resource, item)
+                    failed_count += await self._restore_file_to_onedrive(graph_client, target_resource, item) or 0
                 elif (target_resource.type.value == "SHAREPOINT_SITE" and item.item_type == "SHAREPOINT_LIST_ITEM"
                       and self._is_sharepoint_list_row(item)):
                     column_skips = await self._restore_sharepoint_list_item(
@@ -4612,6 +4612,9 @@ class RestoreWorker:
         # not-restored file as success.
         if outcome.outcome in ("failed", "skipped"):
             raise RuntimeError(outcome.reason or "onedrive restore failed")
+        if outcome.reason:   # there, without its dates
+            item_failed(outcome.item_id, outcome.external_id, outcome.name, outcome.reason)
+        return int(bool(outcome.reason))
 
     async def _read_sharepoint_file_bytes(self, item: SnapshotItem) -> Optional[bytes]:
         """Fetch a SharePoint item's captured bytes from object storage.

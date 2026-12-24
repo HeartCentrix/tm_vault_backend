@@ -334,6 +334,92 @@ def test_normal_onedrive_run_never_lists_the_target_folder(monkeypatch):
     assert listed == [] and len(uploads) == 4
 
 
+class _Drive:
+    """A drive that, like OneDrive, keeps the name of an upload session that was never finished: it is not listed, but an
+    upload that asks for "rename" gets "name 1.ext" (real tenant, 2026-12-23)."""
+    def __init__(self, files=(), unfinished=()):
+        self.files, self.unfinished, self.dated = dict(files), set(unfinished), {}
+
+    async def list_drive_folder_files(self, drive_id, folder):
+        return {path.rsplit("/", 1)[1].lower(): f for path, f in self.files.items() if path.rsplit("/", 1)[0] == folder}
+
+    async def _put(self, drive_path, body, conflict_behavior):
+        path = drive_path
+        if conflict_behavior == "rename" and (path in self.files or path in self.unfinished):
+            path = path.replace(".", " 1.")
+        self.files[path] = {"id": path, "name": path.rsplit("/", 1)[1], "size": len(body), "file": {},
+                            "fileSystemInfo": {"createdDateTime": "2026-12-24T09:00:00Z", "lastModifiedDateTime": "2026-12-24T09:00:00Z"}}
+        return self.files[path]
+
+    async def upload_small_file_to_drive(self, drive_id, drive_path, body, conflict_behavior):
+        return await self._put(drive_path, body, conflict_behavior)
+
+    async def upload_large_file_to_drive(self, drive_id, drive_path, body, total_size, chunk_size, conflict_behavior):
+        return await self._put(drive_path, body, conflict_behavior)
+
+    async def patch_drive_item_file_system_info(self, drive_id, drive_item_id, created_iso=None, modified_iso=None):
+        self.dated[drive_item_id] = (created_iso, modified_iso)
+
+
+def _drive_run(monkeypatch, drive, sizes, resumed=True):
+    import onedrive_restore
+    restore_passes.bind_job(JOB, None, resumed=resumed)
+    engine = onedrive_restore.OneDriveRestoreEngine(
+        drive, SimpleNamespace(id="r"), "drive-1", "t", onedrive_restore.Mode.SEPARATE_FOLDER, separate_folder_root="Restored")
+
+    async def blob(item):
+        return b"x" * item.content_size
+    monkeypatch.setattr(engine, "_read_blob_bytes", blob)
+    items = [SimpleNamespace(id=name, external_id=name, name=name, folder_path="/drive/root:/Docs", content_size=size,
+                             extra_data={"raw": {"fileSystemInfo": {"createdDateTime": "2020-01-02T03:04:05Z",
+                                                                    "lastModifiedDateTime": "2021-02-03T04:05:06Z"}}})
+             for name, size in sizes.items()]
+    return asyncio.run(engine.run(items))
+
+
+def test_a_big_file_interrupted_in_the_middle_keeps_its_name_after_the_resume(monkeypatch):
+    drive = _Drive(unfinished={"Restored/Docs/big.zip"})
+    summary = _drive_run(monkeypatch, drive, {"big.zip": 5 * 1024 * 1024})
+    assert list(drive.files) == ["Restored/Docs/big.zip"]
+    assert (summary["created"], summary["renamed"], summary["failed"]) == (1, 0, 0)
+
+
+def test_a_resumed_big_file_never_replaces_another_file_at_its_path(monkeypatch):
+    drive = _Drive(files={"Restored/Docs/big.zip": {"id": "theirs", "name": "big.zip", "size": 7, "file": {}}})
+    summary = _drive_run(monkeypatch, drive, {"big.zip": 5 * 1024 * 1024})
+    assert drive.files["Restored/Docs/big.zip"]["id"] == "theirs" and "Restored/Docs/big 1.zip" in drive.files
+    assert (summary["renamed"], summary["failed"]) == (1, 0)
+
+
+def test_a_first_run_still_asks_for_a_free_name(monkeypatch):
+    drive = _Drive(files={"Restored/Docs/big.zip": {"id": "theirs", "name": "big.zip", "size": 7, "file": {}}})
+    _drive_run(monkeypatch, drive, {"big.zip": 5 * 1024 * 1024}, resumed=False)
+    assert drive.files["Restored/Docs/big.zip"]["id"] == "theirs"
+
+
+def test_a_file_uploaded_just_before_the_kill_gets_its_dates_on_the_resume(monkeypatch):
+    """Killed between the upload and its dates: the resumed run took the file as done, with today's date."""
+    today = {"createdDateTime": "2026-12-24T09:00:00Z", "lastModifiedDateTime": "2026-12-24T09:00:00Z"}
+    right = {"createdDateTime": "2020-01-02T03:04:05Z", "lastModifiedDateTime": "2021-02-03T04:05:06Z"}
+    drive = _Drive(files={f"Restored/Docs/{n}": {"id": n, "name": n, "size": 3, "file": {}, "fileSystemInfo": at}
+                          for n, at in (("a.txt", today), ("b.txt", right))})
+    summary = _drive_run(monkeypatch, drive, {"a.txt": 3, "b.txt": 3})
+    assert drive.dated == {"a.txt": ("2020-01-02T03:04:05Z", "2021-02-03T04:05:06Z")} and summary["created"] == 2
+
+
+def test_a_file_whose_dates_microsoft_refuses_is_restored_and_named(monkeypatch):
+    import httpx
+
+    class Refusing(_Drive):
+        async def patch_drive_item_file_system_info(self, **k):
+            req = httpx.Request("PATCH", "https://graph.microsoft.com/v1.0/x")
+            raise httpx.HTTPStatusError("403", request=req, response=httpx.Response(403, request=req))
+    drive = Refusing()
+    summary = _drive_run(monkeypatch, drive, {"a.txt": 3}, resumed=False)
+    assert list(drive.files) == ["Restored/Docs/a.txt"] and (summary["created"], summary["failed"]) == (1, 1)
+    assert [(f["name"], f["reason"]) for f in restore_passes.failed_items()] == [("a.txt", "dates_not_restored: HTTP 403")]
+
+
 def test_list_drive_folder_files_maps_file_names_and_reads_a_missing_folder_as_empty():
     graph = GraphClient.__new__(GraphClient)
     calls = []

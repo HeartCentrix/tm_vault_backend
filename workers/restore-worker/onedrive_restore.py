@@ -240,10 +240,19 @@ class OneDriveRestoreEngine:
             item, self.mode, self.separate_folder_root,
         )
 
-        if self.mode == Mode.SEPARATE_FOLDER and job_resumed() and await self._already_at(drive_path, item, size):
-            # Re-run after a worker restart: the first run put this file there ("rename" would add "name 1").
-            return ItemOutcome(item_id=str(getattr(item, "id", "")), external_id=getattr(item, "external_id", ""),
-                               name=name, outcome="created")
+        metadata = getattr(item, "extra_data", None) or {}
+        if self.mode == Mode.SEPARATE_FOLDER and job_resumed():
+            listed, at = await self._listed_at(drive_path)
+            if at and self._is_copy_of(at, item, size):
+                # Re-run after a worker restart: the first run put this file there ("rename" would add "name 1"),
+                # but may have been killed before it set the dates.
+                return ItemOutcome(item_id=str(getattr(item, "id", "")), external_id=getattr(item, "external_id", ""),
+                                   name=name, outcome="created",
+                                   reason=await restore_file_times(self.graph, self.target_user_id, at, metadata))
+            if listed and not at and size >= SMALL_FILE_MAX_BYTES:
+                # The first run may have been killed inside this upload. Microsoft keeps the name for the unfinished
+                # session without listing a file, and "rename" would make "name 1". Nothing is there to replace.
+                conflict = "replace"
 
         streaming_threshold = getattr(
             settings, "ONEDRIVE_RESTORE_STREAMING_THRESHOLD_BYTES",
@@ -301,48 +310,36 @@ class OneDriveRestoreEngine:
                 reason=f"{type(exc).__name__}: {exc}",
             )
 
-        # Restore captured creation / modification dates. Graph stamps
-        # server-now on upload; without this PATCH the file looks
-        # "modified today" in Explorer.
-        raw = (getattr(item, "extra_data", None) or {}).get("raw") or {}
-        fsi = raw.get("fileSystemInfo") or {}
-        new_item_id = (created or {}).get("id")
-        if new_item_id and (fsi.get("createdDateTime") or fsi.get("lastModifiedDateTime")):
-            try:
-                await self.graph.patch_drive_item_file_system_info(
-                    drive_id=self.target_user_id,
-                    drive_item_id=new_item_id,
-                    created_iso=fsi.get("createdDateTime"),
-                    modified_iso=fsi.get("lastModifiedDateTime"),
-                )
-            except Exception as exc:
-                print(f"[{self.worker_id}] [ONEDRIVE-RESTORE] fileSystemInfo "
-                      f"PATCH failed {name}: {type(exc).__name__}: {exc}", flush=True)
+        dates_lost = await restore_file_times(self.graph, self.target_user_id, created, metadata)
 
-        outcome_label = "overwritten" if conflict == "replace" else (
+        outcome_label = "overwritten" if self.mode == Mode.OVERWRITE else (
             "renamed" if (created or {}).get("name") != name else "created"
         )
         bytes_moved = len(body) if body is not None else size
         return ItemOutcome(
             item_id=str(getattr(item, "id", "")),
             external_id=getattr(item, "external_id", ""),
-            name=name, outcome=outcome_label, size_bytes=bytes_moved,
+            name=name, outcome=outcome_label, size_bytes=bytes_moved, reason=dates_lost,
         )
 
-    async def _already_at(self, drive_path: str, item: Any, size: int) -> bool:
-        """A file of this size (and quickXorHash, when both sides have one) is at ``drive_path``.
-        One listing per target folder, shared by the concurrent uploads into it."""
+    async def _listed_at(self, drive_path: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """(the folder could be listed, the file at ``drive_path``). One listing per target folder, shared by the
+        concurrent uploads into it."""
         folder, _, leaf = drive_path.rpartition("/")
         if folder not in self._target_files:
             self._target_files[folder] = asyncio.ensure_future(
                 self.graph.list_drive_folder_files(self.target_user_id, folder))
         try:
-            at = (await self._target_files[folder]).get(leaf.lower())
+            return True, (await self._target_files[folder]).get(leaf.lower())
         except Exception as exc:
             print(f"[{self.worker_id}] [ONEDRIVE-RESTORE] resumed job: listing {folder!r} failed "
                   f"({type(exc).__name__}: {exc}); its files are uploaded again", flush=True)
-            return False
-        if not at or int(at.get("size") or 0) != size:
+            return False, None
+
+    @staticmethod
+    def _is_copy_of(at: Dict[str, Any], item: Any, size: int) -> bool:
+        """Same size, and same quickXorHash when both sides have one."""
+        if int(at.get("size") or 0) != size:
             return False
         want = (getattr(item, "extra_data", None) or {}).get("quickxor")
         got = ((at.get("file") or {}).get("hashes") or {}).get("quickXorHash")
@@ -424,6 +421,9 @@ class OneDriveRestoreEngine:
             summary["bytes"] += int(o.size_bytes or 0)
             if o.outcome in ("failed", "skipped"):
                 item_failed(o.item_id, o.external_id, o.name, o.reason, error=o.provider_error)
+            elif o.reason:   # the file is there without its dates: restored AND failed, like a mail without its dates
+                summary["failed"] += 1
+                item_failed(o.item_id, o.external_id, o.name, o.reason)
         summary["items"] = [o.__dict__ for o in outcomes]
         print(
             f"[{self.worker_id}] [ONEDRIVE-RESTORE] summary: "
