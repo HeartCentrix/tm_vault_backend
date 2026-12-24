@@ -39,6 +39,7 @@ _SAYS_IT = {
     "chat_refused": (MICROSOFT, "chat", "refused by Microsoft"),
     "chat_external": (MICROSOFT, "chat", "hosted by another organization"),
     # this backup's own unfinished work, done again by the next run
+    "stored_copy_lost": (BACKUP, "file", "lost in the backup storage and no longer at Microsoft"),
     "chat_incomplete": (BACKUP, "chat", "not read completely"),
     "mail_folder_not_read": (BACKUP, "folder", "of the mailbox not read completely"),
     "group_attachments_left": (BACKUP, "conversation", "of the group still to be read"),

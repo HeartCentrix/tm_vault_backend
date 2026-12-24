@@ -187,8 +187,21 @@ class CatalogueGCResult:
 _ACTIVE_CAPTURE = {"CREATED", "ENUMERATING", "CONTENT_PENDING", "VERIFYING", "READY"}
 
 
+# What is known about an object's stored bytes, as a row beside the read pins (one per object, its id the object's; no
+# lease: it never expires, holds nothing and goes with the object). A reader that did not get the recorded bytes notes a
+# suspicion (chat_capture_storage.suspect_content); the next chat backup asks the storage and makes it a proven loss or
+# drops it. The bytes of a lost object are never reused, and the backups ask Microsoft for its file again.
+SUSPECT, LOST = "suspect", "lost"
+
+
+def content_lost(object_id):
+    """SQL: the bytes of this object are proven lost."""
+    return exists().where(ChatCataloguePin.object_id == object_id, ChatCataloguePin.owner_kind == LOST)
+
+
 def _pin_live(now):
-    return or_(ChatCataloguePin.expires_at.is_(None), ChatCataloguePin.expires_at > now)
+    return and_(or_(ChatCataloguePin.expires_at.is_(None), ChatCataloguePin.expires_at > now),
+                ChatCataloguePin.owner_kind.not_in((SUSPECT, LOST)))
 
 
 async def _retire_unused_inventories(session, limit):
@@ -283,6 +296,7 @@ async def _claim_object(session, object_id):
         ChatItemVersion.object_id == obj.id, *_version_unreferenced()).returning(ChatItemVersion.id))).all())
     if await session.scalar(select(exists().where(ChatItemVersion.object_id == obj.id))):
         return None, len(removed)
+    await session.execute(delete(ChatCataloguePin).where(ChatCataloguePin.object_id == obj.id))   # nothing reads it: marks only
     # A linked row from before 0042 has no shard to address: only ever released.
     if linked and (obj.source_resource_id is None or await session.scalar(select(exists().where(
             SnapshotItem.tenant_id == obj.tenant_id, SnapshotItem.content_checksum == obj.sha256,

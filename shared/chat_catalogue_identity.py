@@ -476,6 +476,8 @@ _EXCLUSION_REASONS = {
         "An administrator can unlock or reactivate it."),
     "site_locked": "The SharePoint site that holds this file is locked or archived, " + _CLOSED.format(
         "An administrator can unlock or reactivate it."),
+    "stored_copy_lost": "The saved copy of this file is missing or damaged in the backup storage, and Microsoft 365 no longer returns the "
+                        "file. It is " + _ASKED_AGAIN,
     "repeated_refusal": "Microsoft refused this file the same way on every backup for at least two days. It is " + _ASKED_AGAIN,
 }
 

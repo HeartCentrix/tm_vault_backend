@@ -40,8 +40,8 @@ from shared.chat_capture_graph import (
     effective_capture_scope_hash, pinned_chat_source,
 )
 from shared.graph_file_reference import hash_readings
-from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
-    same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
+from shared.chat_capture_storage import (ChatStorageCaptureError, backed_up_onedrive_version, content_lost, link_onedrive_content,
+    prove_content_lost, require_catalogue_write_encryption, same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
 from shared.db_retry import run_catalogue_transaction
 from shared.lease import run_bounded
@@ -552,7 +552,8 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
                 ChatInventoryItem.version_id == ChatItemVersion.id,
                 or_(ChatInventory.id == keeper.lease.staged_inventory_id, complete_candidate, earlier_attempt)))
         query = select(ChatItemVersion).where(ChatItemVersion.tenant_id == scope.tenant_id,
-            ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.logical_key == key, retained_membership)
+            ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.logical_key == key, retained_membership,
+            ~content_lost(ChatItemVersion.object_id))
         for field, value in source.items():
             # A byte checksum can validate content despite a changed metadata tag.
             if checksum is not None and field in {"source_etag", "source_ctag"}:
@@ -598,10 +599,14 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
         return None
     try:
         await verify_catalogue_content(storage, item.content, factory)
-    except Exception:
+    except Exception as exc:
         if stage:
             await _remove_staged_item(factory, keeper, scope, key)
-        raise
+        if not isinstance(exc, ChatStorageCaptureError) or not await prove_content_lost(factory, storage, item.content.object_id):
+            raise
+        # The storage has lost these bytes: another stored copy, else (None) the file is fetched again.
+        return await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage, item_type=item_type, graph_id=graph_id,
+            parent_id=parent_id, payload=payload, source=source, checksum=checksum, size=size, stage=stage)
     return item
 
 
@@ -725,7 +730,7 @@ async def _kept_record(factory, scope, child, parent_id, error):
     graph_id = child["id"]
 
     async def find(session):   # as this user's last capture has the file, else the newest backup that has it
-        fields = select(ChatItemVersion.payload, ChatItemVersion.object_id)
+        fields = select(ChatItemVersion.payload, ChatItemVersion.object_id, content_lost(ChatItemVersion.object_id).label("lost"))
         last = select(ChatCaptureAttempt.staged_inventory_id).where(*_earlier_captures(scope)).order_by(
             ChatCaptureAttempt.created_at.desc()).limit(1).scalar_subquery()
         return (await session.execute(fields.join(ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
@@ -738,6 +743,9 @@ async def _kept_record(factory, scope, child, parent_id, error):
             ChatItemVersion.graph_id == graph_id, ChatItemVersion.parent_graph_id == parent_id).group_by(ChatItemVersion.id)
             .order_by(func.greatest(ChatItemVersion.created_at, func.max(SnapshotChatInventory.finished_at)).desc()).limit(1))).first()
     row = await run_catalogue_transaction(factory, find)
+    if row is not None and row.lost and _settles_now(error, "CHAT_ATTACHMENT", child):
+        # Stored once, gone from the backup storage, and Microsoft has no file to give for it any more.
+        return {**_file_exclusion(error, child.get("contentUrl")), "reason": "stored_copy_lost"}
     if row is None or row.object_id is not None or (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True:
         return None
     record = dict(row.payload.get(SOURCE_EXCLUSION_FIELD) or {})
@@ -1659,9 +1667,10 @@ class AskAgain(NamedTuple):
     """The files recorded without bytes that this run asks for again."""
     links: bool = True   # recorded missing on their link alone by a build up to 731bba0e
     sites: tuple = ()    # recorded with a closed site (GraphSourceRefused.site) that answers again
+    lost: bool = False   # stored, and their bytes proven lost since (chat_capture_storage.lost_content_known)
 
     def __bool__(self):
-        return bool(self.links or self.sites)
+        return bool(self.links or self.sites or self.lost)
 
 
 _HASH_LINK_DEBT = f"""
@@ -1682,18 +1691,29 @@ _HASH_LINK_DEBT = f"""
             AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL)"""
 
 
+# From the few lost objects through the primary and object-id indexes: nothing grows with the chats or their history.
+_LOST_DEBT = """
+    SELECT DISTINCT v.chat_id, v.parent_graph_id
+      FROM chat_catalogue_pins p JOIN chat_item_versions v ON v.object_id = p.object_id
+      JOIN chat_inventories ci ON ci.id IN ({inventories}) AND ci.tenant_id = v.tenant_id AND ci.chat_id = v.chat_id
+      JOIN chat_inventory_items ii ON ii.inventory_id = ci.id AND ii.logical_key = v.logical_key AND ii.version_id = v.id
+     WHERE p.owner_kind = 'lost'"""
+
+
 async def hash_link_debt(session_factory, again, *, inventory_id=None, snapshot_id=None) -> dict:
     """{chat id: message ids} of files a build up to 731bba0e recorded missing on their link alone (cut at a raw "#",
     or never looked for by the file's own id), in one inventory or in every chat of a backup. Asked for again once:
     the new record has the bytes or link_readings. One index range per chat that has any file without bytes, and
     only until a run begun by this build completes (chat_hash_links). ``again``: also the files of closed sites that
-    answer again (AskAgain.sites), whenever one does."""
+    answer again (AskAgain.sites), whenever one does, and those whose stored bytes are lost (AskAgain.lost)."""
     chosen = ":id" if inventory_id else "SELECT inventory_id FROM snapshot_chat_inventories WHERE snapshot_id = :id"
     debt = {}
 
     async def find(session):
-        return (await session.execute(text(_HASH_LINK_DEBT.format(inventories=chosen)), {
-            "id": inventory_id or snapshot_id, "links": again.links, "sites": list(again.sites)})).all()
+        known = {"id": inventory_id or snapshot_id}
+        owed = (await session.execute(text(_HASH_LINK_DEBT.format(inventories=chosen)), {
+            **known, "links": again.links, "sites": list(again.sites)})).all() if again.links or again.sites else []
+        return owed + ((await session.execute(text(_LOST_DEBT.format(inventories=chosen)), known)).all() if again.lost else [])
     for chat_id, message_id in await run_catalogue_transaction(session_factory, find):
         debt.setdefault(chat_id, set()).add(message_id)
     return debt

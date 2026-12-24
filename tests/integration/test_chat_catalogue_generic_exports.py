@@ -259,8 +259,9 @@ async def test_generic_zip_streams_exact_encrypted_backend_child_and_rejects_bad
                 binary = [name for name in archive.namelist() if not name.endswith(".json")]
                 assert len(binary) == 1 and archive.read(binary[0]) == b"abc"
     assert calls == [(child.content.container, child.content.path)]
-    async with store.factory() as db:
-        assert not list((await db.scalars(select(models.ChatCataloguePin))).all())
+    async with store.factory() as db:   # no lease is left; wrong bytes leave a suspicion for the next chat backup
+        assert [(p.owner_kind, p.object_id) for p in await db.scalars(select(models.ChatCataloguePin))] == (
+            [("suspect", child.content.object_id)] if corrupt else [])
 
 
 @pytest.mark.parametrize("runtime_ready", [True, False])

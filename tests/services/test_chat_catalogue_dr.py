@@ -427,7 +427,9 @@ async def test_dr_failures_leave_primary_ownership_and_never_publish_a_recovery_
     async with store.factory() as session:
         assert (await session.get(ChatBlobObject, binary.content.object_id)).state == "LIVE"
         assert len(list((await session.scalars(select(SnapshotItem))).all())) == 3
-        assert list((await session.scalars(select(ChatCataloguePin))).all()) == []
+        # Only a source object that did not give its recorded bytes is suspected; the next chat backup checks it.
+        assert [(p.owner_kind, p.object_id) for p in await session.scalars(select(ChatCataloguePin))] == (
+            [("suspect", binary.content.object_id)] if fault == "source_checksum" else [])
 
 
 @pytest.mark.asyncio

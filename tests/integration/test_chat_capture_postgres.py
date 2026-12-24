@@ -2386,6 +2386,25 @@ async def test_chat_attachment_equal_to_a_onedrive_file_links_its_blob_and_resto
         assert await session.scalar(select(func.count()).select_from(ChatBlobObject)) == 1
 
 
+@pytest.mark.parametrize("damage", ["other bytes", "does not decrypt", "missing"])
+async def test_a_linked_file_proven_lost_is_downloaded_and_stored_not_linked_again(store, adapters, onedrive, damage):
+    from shared.chat_capture_storage import prove_content_lost
+    from shared.crypto import envelope
+    od = await _onedrive_file(store, onedrive)
+    await run_capture(store, adapters)
+    obj, place = await _linked_object(store), (od.container, od.path)
+    assert not await prove_content_lost(store.factory, onedrive, obj.id)
+    sealed = od.shard.objects.pop(place)
+    if damage != "missing":
+        od.shard.objects[place] = (envelope.encrypt_blob(b"XXX", onedrive.dek, onedrive.key_id.bytes) if damage == "other bytes"
+                                   else sealed[:-1] + bytes([sealed[-1] ^ 1]))
+    assert await prove_content_lost(store.factory, onedrive, obj.id)
+    chat, result = await run_capture(store, adapters)
+    assert result.outcome == "complete" and len(onedrive.uploads) == 1
+    [restored] = await _attachment_links(store, chat)
+    assert restored.blob_path != od.path and await _chat_read(onedrive, restored) == b"PDF"
+
+
 async def _chat_read(storage, item):
     """A chat reader's bytes: the materialized item through open_chat_blob_store."""
     from shared.chat_capture_storage import open_chat_blob_store

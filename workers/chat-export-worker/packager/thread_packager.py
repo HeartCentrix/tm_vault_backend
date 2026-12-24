@@ -61,6 +61,7 @@ def _unique_in_dir(name: str, used: set[str]) -> str:
 
 class AttachmentSource(Protocol):
     async def open(self, blob_path: str | dict) -> tuple[AsyncIterator[bytes], str, int]: ...
+    async def unreadable(self, captured: dict) -> None: ...   # its recorded bytes did not come
 
 
 @dataclass
@@ -123,6 +124,7 @@ class ThreadPackager:
                 if isinstance(src_path, dict) and src_path.get("catalogue"):
                     # A new-format export cannot report success with substituted bytes.
                     zf.close()
+                    await self.attachment_source.unreadable(src_path)
                     raise
                 placeholder = (
                     f"[ATTACHMENT_MISSING]\nblob_path: {src_path}\nerror: {e!r}\n"

@@ -11,12 +11,14 @@ import time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, exists, func, or_, select, text
+from sqlalchemy import JSON, delete, exists, func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.chat_catalogue import ChatCatalogueConflict, renew_capture
+from shared.chat_catalogue_gc import LOST, SUSPECT, content_lost
 from shared.chat_catalogue_identity import ChatContentDescriptor
-from shared.models import (ChatBlobObject, ChatCaptureAttempt, ChatInventoryItem, ChatItemVersion,
+from shared.models import (ChatBlobObject, ChatCaptureAttempt, ChatCataloguePin, ChatInventoryItem, ChatItemVersion,
                            EncryptionConfig, Job, Snapshot, SnapshotItem, SnapshotStatus)
 from shared.db_retry import run_catalogue_transaction
 
@@ -43,6 +45,75 @@ def open_chat_blob_store(storage, backend_id, *, tenant_id=None, source_resource
     return store.shard_for(str(tenant_id), str(source_resource_id))
 
 
+async def _mark(session_factory, object_id, kind):
+    mark = insert(ChatCataloguePin).values(id=object_id, object_id=object_id, owner_kind=kind, owner_id=object_id, generation=0)
+    mark = (mark.on_conflict_do_nothing() if kind == SUSPECT else
+            mark.on_conflict_do_update(index_elements=["id"], set_={"owner_kind": kind}))
+    await run_catalogue_transaction(session_factory, lambda session: session.execute(mark))
+
+
+async def suspect_content(session_factory, object_id):
+    """A download, export or DR copy did not get this object's recorded bytes. Never raises: the reader's own error stands."""
+    if object_id is None:
+        return
+    try:
+        await _mark(session_factory, UUID(str(object_id)), SUSPECT)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("chat_content_suspicion_not_noted object=%s error=%s", object_id, type(exc).__name__)
+
+
+async def _bytes_lost(storage, obj):
+    """Whether the storage itself says the recorded bytes are gone: no such object, or other bytes than were stored.
+    A storage that does not answer raises."""
+    from shared.crypto.envelope import EnvelopeError
+    store = open_chat_blob_store(storage, obj.backend_id, tenant_id=obj.tenant_id, source_resource_id=obj.source_resource_id)
+    # Azure's get_properties answers None to any error; head_blob only when the object is not there.
+    shard = getattr(store, "_default_shard", None)
+    if await (shard().head_blob if shard else store.get_properties)(obj.container, obj.path) is None:
+        return True
+    digest, size = hashlib.sha256(), 0
+    try:
+        async for chunk in store.download_stream(obj.container, obj.path):
+            digest.update(chunk)
+            size += len(chunk)
+    except EnvelopeError:   # the key was found, the bytes do not open with it
+        return True
+    return (size, digest.hexdigest()) != (obj.size, obj.sha256)
+
+
+async def prove_content_lost(session_factory, storage, object_id) -> bool:
+    """Ask the storage for an object that could not be read, and keep the answer."""
+    async with session_factory() as session:
+        obj = await session.get(ChatBlobObject, object_id)
+    if obj is None or obj.state != "LIVE":
+        return False
+    lost = await _bytes_lost(storage, obj)
+    if lost:
+        await _mark(session_factory, object_id, LOST)
+    else:
+        unfounded = delete(ChatCataloguePin).where(ChatCataloguePin.id == object_id, ChatCataloguePin.owner_kind == SUSPECT)
+        await run_catalogue_transaction(session_factory, lambda session: session.execute(unfounded))
+    logging.getLogger(__name__).warning("chat_content_checked object=%s lost=%s size=%s", object_id, lost, obj.size)
+    return lost
+
+
+async def lost_content_known(session_factory, storage, tenant_id) -> bool:
+    """Whether any stored chat content of the tenant is proven lost, after settling the suspicions readers left.
+    Reads the few rows of chat_catalogue_pins (leases of running readers and these marks), never the objects."""
+    async with session_factory() as session:
+        marks = (await session.execute(select(ChatCataloguePin.object_id, ChatCataloguePin.owner_kind)
+            .join(ChatBlobObject, ChatBlobObject.id == ChatCataloguePin.object_id)
+            .where(ChatCataloguePin.owner_kind.in_((SUSPECT, LOST)), ChatBlobObject.tenant_id == tenant_id))).all()
+    known = any(kind == LOST for _, kind in marks)
+    # ponytail: one after another, and users of one run may check the same object twice; a failed reader leaves one mark.
+    for object_id in (object_id for object_id, kind in marks if kind == SUSPECT):
+        try:
+            known = await prove_content_lost(session_factory, storage, object_id) or known
+        except Exception as exc:   # the storage did not say: asked again by the next backup
+            logging.getLogger(__name__).warning("chat_content_not_checked object=%s error=%s", object_id, type(exc).__name__)
+    return known
+
+
 def catalogue_container(tenant_id):
     return "chat-catalogue-" + str(tenant_id).replace("-", "")[:8]
 
@@ -61,7 +132,7 @@ def same_content_object(scope, sha256, size, *, encrypted):
     # Catalogue objects and linked OneDrive blobs alike (link_onedrive_content).
     query = select(ChatBlobObject).where(ChatBlobObject.tenant_id == scope.tenant_id,
         ChatBlobObject.sha256 == sha256, ChatBlobObject.size == size,
-        ChatBlobObject.backend_id == scope.backend_id, ChatBlobObject.state == "LIVE", kept)
+        ChatBlobObject.backend_id == scope.backend_id, ChatBlobObject.state == "LIVE", kept, ~content_lost(ChatBlobObject.id))
     if encrypted:
         query = query.where(ChatBlobObject.encryption_key_id.is_not(None))
     return (query.order_by(ChatBlobObject.created_at, ChatBlobObject.id).limit(1)
@@ -238,7 +309,7 @@ async def link_onedrive_content(*, scope, lease, spooled, storage, session_facto
                 container=container, path=path, sha256=spooled.sha256, size=spooled.size)
             session.add(obj)
         elif (obj.tenant_id != scope.tenant_id or obj.sha256 != spooled.sha256 or obj.size != spooled.size
-              or obj.state not in {"LIVE", "DELETED"}
+              or obj.state not in {"LIVE", "DELETED"} or await session.scalar(select(content_lost(obj.id)))
               or (obj.source_resource_id is not None and obj.source_resource_id != holder.resource_id)):
             return None
         # Released or orphaned: this capture owns it until its version is staged.

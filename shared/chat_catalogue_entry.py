@@ -907,6 +907,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
     from shared.provider_admission import ProviderDeferred
     from shared.provider_runtime import defer_provider
     from shared.chat_capture_graph import pinned_chat_source, effective_capture_scope_hash
+    from shared.chat_capture_storage import lost_content_known
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("chat capture concurrency must be positive")
     if exclude_message is not None and not scope_filter_hash:
@@ -1201,6 +1202,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
             if (snapshot.extra_data or {}).get("chat_reused_prior"):
                 # Delivered again after an earlier turn pointed the whole backup at its unchanged source.
                 completed, keys = completed + len(keys), []
+            lost_content = await lost_content_known(session_factory, storage, tenant_id)
             if partition_id is None and allowed is None:
                 link_source = None
                 delta = await _chat_delta_round(session_factory, source, resource_id=resource_id,
@@ -1225,6 +1227,7 @@ async def _run_chat_turn(*, resource_id, snapshot_id, writer_enabled, graph_clie
                     if prior is not None and hasattr(source, "site_opened"):
                         hash_links = hash_links._replace(sites=await closed_sites_answering(
                             session_factory, source, prior, job_id or snapshot_id, tenant_id))
+                    hash_links = hash_links._replace(lost=lost_content)
                 # A fresh round carries each changed chat's records; a resumed turn only their ids.
                 changed_chats = set(changed or ())
                 feed_records = changed if isinstance(changed, dict) else {}

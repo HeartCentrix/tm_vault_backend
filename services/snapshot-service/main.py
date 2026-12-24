@@ -514,11 +514,12 @@ async def _catalogue_blob_response(db, item, *, download):
             closed = True
             await manager.__aexit__(None, None, None)
     try:
-        from shared.chat_capture_storage import open_chat_blob_store
+        from shared.chat_capture_storage import open_chat_blob_store, suspect_content
         store = open_chat_blob_store(router, item.backend_id, tenant_id=item.tenant_id,
                                      source_resource_id=meta.get("source_resource_id"))
         properties = await store.get_properties(meta["container"], item.blob_path)
         if properties is None:
+            await suspect_content(async_session_factory, meta["object_id"])
             raise HTTPException(404, detail="Captured content is missing from storage")
         snapshot = await db.get(Snapshot, item.snapshot_id)
         lease.assert_valid()
@@ -564,6 +565,9 @@ async def _catalogue_blob_response(db, item, *, download):
                     resource_type=item.item_type, snapshot_id=str(item.snapshot_id),
                     details={"itemId": str(item.id), "filename": item.name, "byteSize": size,
                         "sha256": meta["sha256"]})
+        except Exception:
+            await suspect_content(async_session_factory, meta["object_id"])
+            raise
         finally:
             await close_pin()
     return StreamingResponse(stream(), media_type=media, headers=headers, background=BackgroundTask(close_pin))
