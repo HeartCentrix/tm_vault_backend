@@ -13,13 +13,17 @@ assembly, blob upload, checkpointing, and progress reporting.
 from __future__ import annotations
 
 import asyncio
+import itertools
+import json
 import logging
 import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 # ---------------------------------------------------------------------------
 # Tunables (all env-configurable for production deployment)
@@ -923,8 +927,9 @@ class PstExportOrchestrator:
         cancelled = False
         # Raw-file members for the final zip — populated when raw_file_types
         # is non-empty (e.g. OneDrive files alongside PSTs in a "Download
-        # all" export). Each entry is (arcname, function that reads it).
-        raw_members: list = []
+        # all" export). One JSON line each, on disk: a mailbox can have more
+        # files than fit in memory. Gone when closed.
+        raw_list = tempfile.TemporaryFile("w+", encoding="utf-8", dir=self.workdir)
         raw_count = 0
         block_size = int(os.environ.get("PST_ZIP_BLOCK_SIZE", str(4 * 1024 * 1024)))
         # Tenant-scoped container resolver (lazy: built on first use).
@@ -938,6 +943,19 @@ class PstExportOrchestrator:
                 tid = getattr(self, "tenant_id", "") or ""
                 _container_cache[workload] = azure_storage_manager.get_container_name(tid, workload) if tid else workload
             return _container_cache[workload]
+
+        def _list_file(arcname, item) -> None:
+            """Only what reading and naming the file needs."""
+            fields = {k: getattr(item, k, None) for k in ("id", "external_id", "item_type", "name", "content_size", "blob_path")}
+            raw_list.write(json.dumps([arcname, _resolve_raw_container(item), fields], default=str) + "\n")
+
+        def _listed_files():
+            raw_list.seek(0)
+            for line in raw_list:
+                arcname, container, fields = json.loads(line)
+                file = SimpleNamespace(**fields)
+                yield arcname, (partial(_stored_file, file, container, file.blob_path)
+                                if file.blob_path else b"")       # an empty file is stored without an object
 
         async def _stored_file(item, container, path):
             """A raw member's bytes, read when its turn in the ZIP comes. A missing object reads as nothing, without
@@ -976,8 +994,7 @@ class PstExportOrchestrator:
                     assert ".." not in arcname.split("/") and not arcname.startswith("/"), (
                         f"unsafe arcname: {arcname!r}"
                     )
-                    raw_members.append((arcname, partial(_stored_file, item, _resolve_raw_container(item), blob_path)
-                                        if blob_path else b""))   # an empty file is stored without an object
+                    _list_file(arcname, item)
                     raw_count += 1
                     items_seen += 1
                     continue
@@ -1061,16 +1078,15 @@ class PstExportOrchestrator:
         zip_blob_path = f"pst-exports/{self.job_id}/{self.job_id}.zip"
         total_size = 0
         pst_filenames: list = []
-        members: list = []
+        psts: list = []
         for entry in pst_blob_paths:
-            members.append((entry["filename"], self.dest_container, entry["blob_path"]))
+            psts.append((entry["filename"], self.dest_container, entry["blob_path"]))
             pst_filenames.append(entry["filename"])
             total_size += int(entry.get("size") or 0)
         # Raw-file members go in the same zip — OneDrive/SharePoint files
         # land under their workload subfolder so end-users see a clear
         # tree: `mail.pst`, `calendar.pst`, `onedrive/path/to/file.docx`.
-        for raw in raw_members:
-            members.append(raw)
+        members = itertools.chain(psts, _listed_files())
 
         manifest = {
             "job_id": self.job_id,
@@ -1086,15 +1102,14 @@ class PstExportOrchestrator:
             "skipped_groups": skipped_groups,
             "total_size_bytes": total_size,
         }
-        import json as _json
 
         def _manifest_bytes() -> bytes:
             """Built last: only then is it known which raw files were missing."""
-            return _json.dumps({**manifest, "raw_file_count": raw_count, "failed_counts_by_type": dict(failed_counts),
-                                "failed_items": [i["name"] for i in failed_items()]}, indent=2).encode("utf-8")
+            return json.dumps({**manifest, "raw_file_count": raw_count, "failed_counts_by_type": dict(failed_counts),
+                               "failed_items": [i["name"] for i in failed_items()]}, indent=2).encode("utf-8")
 
         try:
-            if not members:
+            if not psts and not raw_count:
                 # Empty selection — nothing to zip, just record the result.
                 logger.info("[pst_export] no PSTs produced, skipping final ZIP")
                 upload_success = True
@@ -1151,6 +1166,7 @@ class PstExportOrchestrator:
             }
         finally:
             await rate_limit.__aexit__(None, None, None)
+            raw_list.close()
             _cleanup_dir(self.workdir)
             await self._safe_progress(100)
 

@@ -1,6 +1,7 @@
 """\"Download all\" with PST files: a stored message or file that is not in the storage is failed and named, as in the ZIP
 download. The file was in the ZIP with 0 bytes and nothing said so; the message was only counted."""
 import io
+import itertools
 import json
 from pathlib import Path
 import sys
@@ -36,23 +37,29 @@ def download(monkeypatch, tmp_path):
     monkeypatch.setattr(azure_storage, "upload_blob_with_retry_from_file", upload)
     monkeypatch.setattr(azure_storage.azure_storage_manager, "get_shard_for_item", lambda item: store)
 
-    async def run(*rows, attachments=None):
+    async def run(*rows, attachments=None, types=("EMAIL",)):
         restore_passes.bind_job("job", None)
 
         async def stream():
-            yield list(rows)
+            if rows:
+                yield list(rows)
+            while batch := list(itertools.islice(tools.stream, 100)):
+                yield batch
         orch = pst_export.PstExportOrchestrator(
             job_id="job", items=[], spec={"pstGranularity": "MAILBOX"}, storage_shard=store, dest_container="exports",
             source_container="backup-email", tenant_id=store.tenant, item_stream_factory=stream, attachment_index=attachments or {})
         orch.workdir = tmp_path / "pst"
         orch.raw_file_types = {"FILE", "ONEDRIVE_FILE", "FILE_VERSION", "SHAREPOINT_FILE"}
-        orch.include_types = {"EMAIL"}
+        orch.include_types = set(types)
         result = await orch.run()
+        if not tools.unzip:
+            return
         with zipfile.ZipFile(io.BytesIO(store.objects["exports", "pst-exports/job/job.zip"])) as z:
             files = {n: z.read(n) for n in z.namelist()}
         return SimpleNamespace(result=result, files=files, manifest=json.loads(files.pop("_MANIFEST.json")),
                                named={i["name"]: i["reason"] for i in restore_passes.failed_items()})
-    return SimpleNamespace(store=store, run=run)
+    tools = SimpleNamespace(store=store, run=run, stream=iter(()), unzip=True)
+    return tools
 
 
 def _mail(store, subject, **extra):
@@ -101,3 +108,31 @@ async def test_a_complete_download_names_nothing(download):
     out = await download.run(_mail(download.store, "Hello"), _file(download.store, "FILE", "Plan.docx", 4))
     assert out.named == {} and sum(out.result["failed_counts_by_type"].values()) == 0
     assert out.manifest["failed_items"] == [] and out.result["status"] == "done"
+
+
+async def test_the_list_of_files_does_not_grow_in_memory(download, monkeypatch):
+    """A mailbox download may bring hundreds of thousands of files along; each used to hold its whole row."""
+    import tracemalloc
+    import mail_export
+    held, size = {}, 10
+
+    async def zipped(*, members, **kwargs):
+        held[size] = tracemalloc.get_traced_memory()[0]
+        assert sum(1 for _ in members) == size
+    monkeypatch.setattr(mail_export, "stream_zip_to_block_blob", zipped)
+    monkeypatch.setattr(download, "unzip", False)
+
+    def files(count):
+        for n in range(count):
+            row = _file(download.store, "ONEDRIVE_FILE", f"Report {n}.docx", 5)
+            row.extra_data = {"raw": {"size": 5, "webUrl": f"https://contoso.invalid/{n}/" + "x" * 400}}
+            yield row
+    await download.run(*files(size))      # imports and caches
+    tracemalloc.start()
+    try:
+        for size in (500, 3000):
+            download.stream = files(size)
+            await download.run()
+    finally:
+        tracemalloc.stop()
+    assert (held[3000] - held[500]) / 2500 < 100, held      # bytes per file
