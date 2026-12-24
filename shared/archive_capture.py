@@ -39,6 +39,14 @@ def statement_limit_s():
         return 1800.0
 
 
+def knob(name, default):
+    import os
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
 RECOVERABLE_PATH = '/Recoverable Items'
 
 
@@ -1523,12 +1531,6 @@ class ArchiveCapture:
         import os
         if os.getenv('ARCHIVE_OVERLAY_ENABLED', 'true').strip().lower() in ('0', 'false', 'no', 'off'):
             return False
-
-        def knob(name, default):
-            try:
-                return float(os.getenv(name) or default)
-            except ValueError:
-                return default
 
         class Declined(Exception):
             pass

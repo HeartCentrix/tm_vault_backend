@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import or_, select, text
 
 from shared.archive_capture import (ArchiveCapture, ArchivePageError, RECOVERABLE_PATH, _bounded, _lasting, digest, folder_base,
-                                    of_recoverable_items, page_base)
+                                    knob, of_recoverable_items, page_base)
 from shared.models import ArchiveFolderWork as Folder, Snapshot, SnapshotItem
 from shared.provider_http import _give_up_after_s
 
@@ -242,7 +242,6 @@ async def _become_overlay(db, p, root):
     await db.execute(text('UPDATE snapshots SET reuse_of_snapshot_id=NULL, reuse_chain_root_id=NULL, overlay_base_id=:base WHERE id=:sid'),
                      {**p, 'base': base or root})
     if base:
-        # ponytail: a quiet archive keeps this base however old it gets; its own rows are never more than the tree and what changed since
         q = {'sid': p['sid'], 'root': root}
         await db.execute(text(_copied(f"""snapshot_items src WHERE src.snapshot_id=:root AND src.item_type IN ({_ITEM},'ARCHIVE_ATTACHMENT')
             AND NOT EXISTS (SELECT 1 FROM snapshot_items m WHERE m.snapshot_id=:root AND {of_recoverable_items('m')}
@@ -250,6 +249,18 @@ async def _become_overlay(db, p, root):
         await db.execute(text("""INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id)
             SELECT :sid, item_type, external_id FROM snapshot_overlay_removals WHERE snapshot_id=:root ON CONFLICT DO NOTHING"""), q)
     return base or root
+
+
+async def _become_whole(db, p, base, copied):
+    """Rows its base lacks are copied by every backup until one is a base with them. By the rule of ArchiveCapture._overlay for the
+    archive's own changes this one becomes it: it takes over the rows it had from its base."""
+    from shared.retention_cleanup import _copy_base_rows
+    items, age_s = (await db.execute(text("""SELECT COALESCE(b.item_count, 0), EXTRACT(EPOCH FROM s.created_at - b.created_at)
+        FROM snapshots b, snapshots s WHERE b.id=:base AND s.id=:sid"""), {'sid': p['sid'], 'base': base})).one()
+    if copied > knob('ARCHIVE_OVERLAY_MAX_RATIO', 0.25) * items or age_s > knob('ARCHIVE_OVERLAY_MAX_AGE_DAYS', 7.0) * 86400:
+        await _copy_base_rows(db, p['sid'], base)
+        await db.execute(text('UPDATE snapshots SET overlay_base_id=NULL WHERE id=:sid'), {'sid': p['sid']})
+        await db.execute(text('DELETE FROM snapshot_overlay_removals WHERE snapshot_id=:sid'), {'sid': p['sid']})
 
 
 async def _show(db, p):
@@ -289,7 +300,9 @@ async def _show(db, p):
             WHERE NOT w.fresh AND NOT EXISTS (SELECT 1 FROM there t WHERE t.external_id=w.external_id)) w"""
         await db.execute(text(_copied(f"{missing} JOIN snapshot_items src ON src.snapshot_id=w.snapshot_id AND src.snapshot_id=ANY(:homes)"
                                       " AND src.item_type='ARCHIVE_ATTACHMENT' AND src.parent_external_id=w.external_id")), q)
-        await db.execute(text(_copied(f'{missing} JOIN snapshot_items src ON src.id=w.id AND src.snapshot_id=ANY(:homes)')), q)
+        copied = (await db.execute(text(_copied(f'{missing} JOIN snapshot_items src ON src.id=w.id AND src.snapshot_id=ANY(:homes)')), q)).rowcount
+        if base is not None and copied:
+            await _become_whole(db, p, base, copied)
     stored = (await db.execute(text(f"""WITH made AS (UPDATE snapshot_items s SET item_type={_ITEM} WHERE s.snapshot_id=:sid AND s.item_type=:staged
             AND NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id=:sid AND o.item_type={_ITEM} AND o.external_id=s.external_id)
             RETURNING s.content_size) SELECT count(*), COALESCE(sum(content_size), 0) FROM made"""), {**p, 'staged': STAGED})).one()
@@ -311,7 +324,6 @@ def _why(row):
 
 async def _notes(db, p):
     """{kind: {count (folders), missing (items known but not stored), reason, status, code, paths (3)}}, as ArchiveCapture.provider_gaps."""
-    from shared.exclusion_side import BUSY_CODE
     said = {}
 
     def add(kind, path, missing=0, status=None, code=None):
@@ -331,7 +343,7 @@ async def _notes(db, p):
             WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND (f.state<>'excluded' OR i.scope_key='not read')
                 AND NOT {_GONE} AND (i.state NOT IN ('kept','stored','elsewhere') OR i.state='kept' AND i.receipt_item_id IS NULL)
             GROUP BY 1,2,3 ORDER BY 1,2"""), p):
-        add(REFUSED if failed and code and not BUSY_CODE.search(code) else LEFT, path, count, code=code)
+        add(REFUSED if failed and code else LEFT, path, count, code=code)      # one Exchange is too busy for is not failed (item_errors)
     return {kind: {'count': len(note['folders']), 'missing': sum(note['folders'].values()), 'reason': _REASON[kind],
                    'status': note['status'].most_common(1)[0][0], 'code': next((c for c, _ in note['code'].most_common() if c), None),
                    'paths': list(note['folders'])[:3]} for kind, note in said.items()}

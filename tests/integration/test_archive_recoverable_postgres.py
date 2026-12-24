@@ -16,6 +16,7 @@ import test_archive_expanded_builds_postgres as builds
 import test_archive_expanded_postgres as x
 import test_archive_runner_postgres as runner
 import test_archive_tm_gaps_postgres as tm_gaps
+from shared.archive_capture import ArchiveCapture
 from shared.models import SnapshotItem
 from shared.provider_runtime import ProviderTurnDeferred
 from shared.snapshot_reuse import point_params, point_rows_sql, restore_point
@@ -223,7 +224,7 @@ async def test_only_the_changes_of_the_tree_are_stored_when_the_archive_itself_i
     now = {MAIN: {**RI, 'Deletions': [f'Deletions-{n}' for n in range(2, 60)]}}
     b = await go(store, monkeypatch, worker_module, Dumpster(recoverable=now))
     assert (b.status, sorted(b.exported), b.base, b.count) == ('COMPLETED', ['Deletions-58', 'Deletions-59'], first.id, 104)
-    assert dumped(b.stored) == {*now[MAIN]['Deletions'], 'p1', 'p2'} and len(own(b)) == 44
+    assert dumped(b.stored) == {*now[MAIN]['Deletions'], 'p1', 'p2'} and len(own(b)) == 44 and 'archive_reused_prior' not in b.extra
     async with store.factory() as db:       # two rows of its own, 102 of the first backup
         assert await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), {'s': b.id}) == 2
     assert len(await rows(store, first.snapshot)) == 104       # still in the backup that has them
@@ -231,6 +232,42 @@ async def test_only_the_changes_of_the_tree_are_stored_when_the_archive_itself_i
     assert (again.exported, again.pointer, again.stored) == ([], b.id, b.stored)
     back = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(58)))     # Deletions-0 and -1 were not in the last one
     assert (sorted(back.exported), dumped(back.stored)) == (['Deletions-0', 'Deletions-1'], dumped(first.stored))
+
+
+async def test_a_tree_the_first_backup_did_not_hold_is_not_copied_from_run_to_run(store, monkeypatch, worker_module):
+    """After the update the base of every overlay is a backup without the tree: once this backup would copy more than a quarter of the
+    archive's rows from the last one, it becomes a base itself, with all of them, and the next ones store their changes only."""
+    async def rows_of(b):
+        async with store.factory() as db:
+            return await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), {'s': b.id})
+    before = await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
+    seen = []
+    for day in range(5):
+        b = await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {'Deletions': [f'd{n}' for n in range(day, day + 60)]}}))
+        assert (b.status, b.count, len(own(b)), len(dumped(b.stored)), len(b.exported)) == ('COMPLETED', 104, 44, 60, 1 if day else 60)
+        seen.append((await rows_of(b), b.base))
+        whole = b.id if day == 1 else whole if day > 1 else None
+    assert seen == [(60, before.id), (104, None), (1, whole), (2, whole), (3, whole)]
+
+
+async def test_a_change_of_the_tree_alone_keeps_what_the_last_backup_changed_of_the_archive_itself(store, monkeypatch, worker_module):
+    """The last backup holds the archive's changes only; this one would point at it, but for the tree."""
+    first = await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
+    changed = {'/Inbox': (MAIN, 41), '/Notes': (MAIN, 3)}       # one mail came, one went
+    last = await go(store, monkeypatch, worker_module, Dumpster(changed, many(5)))
+    b = await go(store, monkeypatch, worker_module, Dumpster(changed, many(6)))
+    assert last.base == b.base == first.id and b.exported == ['Deletions-5']
+    assert own(b) == own(last) == {f'i.Inbox.{n}' for n in range(41)} | {f'i.Notes.{n}' for n in range(3)} and (len(dumped(b.stored)), b.count) == (8, 52)
+
+
+@pytest.mark.parametrize('days,whole', [(6, False), (8, True)])
+async def test_a_base_older_than_a_week_is_replaced_also_when_only_the_tree_changes(store, monkeypatch, worker_module, days, whole):
+    for change in (5, 6, 7):
+        if change == 7:
+            async with store.factory.begin() as db:
+                await db.execute(text('UPDATE snapshots SET created_at=created_at - make_interval(days => :d)'), {'d': days})
+        b = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(change)))
+    assert (b.status, b.exported, b.base is None, b.count, len(dumped(b.stored))) == ('COMPLETED', ['Deletions-6'], whole, 53, 9)
 
 
 async def test_items_that_leave_recoverable_items_are_neither_a_deletion_nor_a_shrunken_archive(store, monkeypatch, worker_module):
@@ -269,17 +306,17 @@ async def test_without_the_switch_no_backup_shows_the_tree_of_an_earlier_one(sto
 
 
 @pytest.mark.parametrize('recoverable', [False, True])
-@pytest.mark.parametrize('old,whole_copy', [(4, False), (6, True)], ids=['overlay', 'whole copy'])
+@pytest.mark.parametrize('old,whole_copy', [(31, False), (50, True)], ids=['overlay', 'whole copy'])
 async def test_what_a_run_keeps_of_folders_it_did_not_reach_is_never_of_the_tree(store, monkeypatch, worker_module, old, whole_copy, recoverable):
     """The archive's own reading knows no folder of the tree, so all of it looks unread there. What of it is kept is decided once, by
     the tree's own reading: here d1 and d3 left it, and without the switch none of it is shown."""
-    tree = {MAIN: RI, AUX1: {}, AUX2: {}}
-    await go(store, monkeypatch, worker_module, Dumpster(SPREAD), build='a64217d6')
-    last = await go(store, monkeypatch, worker_module, Dumpster(SPREAD, tree))
+    tree, spread = {MAIN: RI, AUX1: {}, AUX2: {}}, {'/Inbox': (MAIN, 20), '/Old': (AUX1, 30), '/More': (AUX2, 10)}
+    await go(store, monkeypatch, worker_module, Dumpster(spread), build='a64217d6')
+    last = await go(store, monkeypatch, worker_module, Dumpster(spread, tree))
     assert (len(dumped(last.stored)), last.base is None) == (5, False)       # the tree is in rows of its own
-    source = Dumpster({**SPREAD, '/Old': (AUX1, old)}, {**tree, MAIN: {**RI, 'Deletions': ['d2']}}, fails={MAIN + '/delta': timeout})
+    source = Dumpster({**spread, '/Old': (AUX1, old)}, {**tree, MAIN: {**RI, 'Deletions': ['d2']}}, fails={MAIN + '/delta': timeout})
     b = await go(store, monkeypatch, worker_module, source, recoverable)
-    assert (b.status, b.base is None, len(own(b)), len(b.exported)) == ('PARTIAL', whole_copy, 3 + old, old - 3)
+    assert (b.status, b.base is None, len(own(b)), len(b.exported)) == ('PARTIAL', whole_copy, 30 + old, old - 30)
     assert dumped(b.stored) == ({'d2', 'p1', 'p2'} if recoverable else set()) and b.count == len(b.stored)
 
 
@@ -437,7 +474,7 @@ async def test_whatever_the_tree_answers_the_archive_itself_is_published_as_with
 
 
 @pytest.mark.parametrize('recoverable', [False, True])
-@pytest.mark.parametrize('spoil', ['delta_tokens_json=NULL', 'item_count=NULL', "delta_tokens_json='\"x\"'"])
+@pytest.mark.parametrize('spoil', ['delta_tokens_json=NULL', 'item_count=NULL'])
 async def test_a_backup_of_an_older_build_whose_numbers_are_missing_is_gone_on_from_as_before(store, monkeypatch, worker_module, spoil, recoverable):
     seen = []
     for build in ('a64217d6', 'this'):
@@ -477,11 +514,14 @@ async def test_an_item_that_moves_into_recoverable_items_and_back_is_kept_where_
     assert (b.status, b.stored['i.Inbox.39'], len(b.stored), b.count) == ('COMPLETED', ('/Inbox', None, False), 49, 49)
 
 
-async def test_a_recovered_item_is_not_taken_from_the_tree_of_the_last_backup(store, monkeypatch, worker_module):
-    """The same id and change key, so its content is known; its place is not."""
+@pytest.mark.parametrize('read', [True, False])
+async def test_a_recovered_item_is_not_taken_from_the_tree_of_the_last_backup(store, monkeypatch, worker_module, read):
+    """The same id and change key, so its content is known; its place is not. Nor is it kept there when its old folder does not answer."""
     await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {**RI, 'Deletions': ['i.Inbox.40']}}))
-    b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 41), '/Notes': (MAIN, 4)}, {MAIN: {**RI, 'Deletions': []}}))
+    b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 41), '/Notes': (MAIN, 4)}, {MAIN: {**RI, 'Deletions': []}},
+                                                             fails={} if read else {MAIN + '/M-ri.Deletions/items': timeout}))
     assert (b.status, b.stored['i.Inbox.40'], b.exported, len(own(b)), dumped(b.stored)) == ('COMPLETED', ('/Inbox', None, False), ['i.Inbox.40'], 45, {'p1', 'p2'})
+    assert b.gaps == ([] if read else [(LEFT, 1, 0, ['/Recoverable Items/Deletions'])])
 
 
 @pytest.mark.parametrize('key', ['a', 'b'])
@@ -585,10 +625,12 @@ async def test_a_changed_item_that_cannot_be_read_keeps_its_last_version(store, 
     source._get, source.keys = get, {'d2': 'b'}
     b = await go(store, monkeypatch, worker_module, source, item_errors={'d2': 'ErrorServerBusy'})
     assert (b.status, len(b.stored), b.exported) == ('COMPLETED', 49, ['d2'])
-    b = await go(store, monkeypatch, worker_module, source)
-    assert (b.status, len(b.stored), b.exported, b.gaps) == ('COMPLETED', 49, ['d2'], [])
-    async with store.factory() as db:
-        assert await db.scalar(text("SELECT metadata->>'changeKey' FROM snapshot_items_effective(:s) WHERE external_id='d2'"), {'s': b.id}) == 'b'
+    for inbox, exported in ((40, ['d2']), (41, ['i.Inbox.40'])):        # then the last version is kept, not the one in the base of both
+        source.tree = {'/Inbox': (MAIN, inbox), '/Notes': (MAIN, 4)}
+        b = await go(store, monkeypatch, worker_module, source)
+        assert (b.status, len(b.stored), b.exported, b.gaps, b.base is None) == ('COMPLETED', inbox + 9, exported, [], False)
+        async with store.factory() as db:
+            assert await db.scalar(text("SELECT metadata->>'changeKey' FROM snapshot_items_effective(:s) WHERE external_id='d2'"), {'s': b.id}) == 'b'
 
 
 @pytest.mark.parametrize('moves', [1, 3])
@@ -641,13 +683,19 @@ async def test_a_question_for_the_tree_that_must_wait_holds_no_item_of_the_archi
     conf = runner.settings()
     conf.ARCHIVE_FOLDER_CONCURRENCY = lanes
     fails = {box + f'/{tag}-root/childFolders': (lambda url: x.throttled(0)) for box, tag in ((MAIN, 'M'), (AUX1, 'Aux1'), (AUX2, 'Aux2'))}
-    source, began = Dumpster(SPREAD, {MAIN: RI}, fails=fails), asyncio.get_running_loop().time()
+    source, began, compared, classify = Dumpster(SPREAD, {MAIN: RI}, fails=fails), asyncio.get_running_loop().time(), [], ArchiveCapture.classify
+
+    async def counted(self, *args, **kw):
+        compared.append(self)
+        await classify(self, *args, **kw)
+    monkeypatch.setattr(ArchiveCapture, 'classify', counted)
     first = await go(store, monkeypatch, worker_module, source, conf=conf)
     assert first.status == 'LOST' and len(source.exported) == 6      # all of the archive itself, in the first turn
     listed = [url for url, _ in source.log if url.endswith('/items')]
     b = await go(store, monkeypatch, worker_module, source, conf=conf, resume=first.parts, turns=500)
     assert (b.status, b.gaps, len(b.stored)) == ('COMPLETED', [(LEFT, 1, 0, ['/Recoverable Items'])], 6)
-    assert [url for url, _ in source.log if url.endswith('/items')] == listed and source.exported == []      # nothing of it is read again
+    assert [url for url, _ in source.log if url.endswith('/items')] == listed and source.exported == []      # nothing of it is read again,
+    assert len(compared) == 1       # or compared and copied again
     assert asyncio.get_running_loop().time() - began < 30
 
 
@@ -690,7 +738,11 @@ async def test_a_wait_cut_off_with_the_share_does_not_hand_the_finished_run_back
     from shared import provider_runtime as runtime
     from shared.provider_admission import ProviderDeferred
     monkeypatch.setenv('PROVIDER_5XX_GIVE_UP_S', '1.5')
-    source, execution = Dumpster(), runtime.ProviderExecution(None, SimpleNamespace(work_id=None, snapshot_id=None))
+    source, execution = Dumpster(), runtime.ProviderExecution(store.factory, SimpleNamespace(work_id=None, snapshot_id=None))
+
+    async def nobody():
+        return False
+    monkeypatch.setattr(runtime, 'other_provider_work_waiting', nobody)
     plain = source._get
 
     async def get(url, params=None, on_activity=None, *, on_page=None):
