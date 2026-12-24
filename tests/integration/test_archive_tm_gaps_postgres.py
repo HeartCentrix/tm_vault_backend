@@ -4,8 +4,8 @@ Activity API) only when Microsoft gave the same answer to every read of this run
 - D: a Conversation History folder declares 1 child folder, both childFolders listings and Microsoft's
   own complete childFolders/delta return none (delta reason incomplete_delta), the count re-read fails
   without an HTTP status;
-- C: an imported '... - Archive/Archive' folder whose items and childFolders listings answer 404 on
-  every read.
+- C: an imported '... - Archive/Archive' folder whose items (at the mailbox that holds it) and childFolders
+  (at the one that listed it) answer 404 on every read.
 C's 13 IPF.Note count gaps (re-read failing without a status, delta inconclusive:
 observation_missing_or_changed) stay PARTIAL, as does any 5xx or status-less listing failure."""
 import logging
@@ -63,7 +63,7 @@ class Tm(Source):
         if url == BASE + '/arch/childFolders':
             return await on_page({'value': [{'id': 'aa', 'displayName': 'Archive', 'childFolderCount': 2,
                                              'totalItemCount': 0, 'parentMailboxUrl': OTHER[:-len('/folders')]}]}, url)
-        if url.startswith(OTHER + '/aa/'):
+        if url in (OTHER + '/aa/items', BASE + '/aa/childFolders'):
             self.listings += 1
             if self.shape == 'timeout':
                 raise httpx.ReadTimeout('timed out')

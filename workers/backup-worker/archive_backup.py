@@ -1733,6 +1733,23 @@ class _DurableArchiveWalker:
             # Newly proved children get an ordinary walk and retry, without recursive delta scans.
             await self.run()
             await self._retry_listings()
+        await self.ledger.judge_elsewhere()
+
+    async def _ask_home(self, scope):
+        """Which folder of its home mailbox is this one, listed by another mailbox? (settle_at_home)"""
+        from shared.archive_capture import ArchivePageError
+        from shared.provider_http import response_byte_limit
+        from shared.provider_read import ProviderReadError
+        answer, gone = None, False
+        try:
+            with response_byte_limit(65536):
+                answer = await self.g._get(f"{scope['base_url']}/{scope['folder_id']}", on_activity=self.on_progress)
+        except Exception as exc:
+            if not isinstance(exc, (httpx.HTTPError, ArchivePageError, ProviderReadError, asyncio.TimeoutError)) \
+                    and type(exc).__name__ != 'GraphRetryExhaustedError':
+                raise
+            gone = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None)) == 404
+        return await self.ledger.settle_at_home(scope, answer, gone=gone)
 
     async def run(self):
         from shared.archive_capture import ArchiveConflict, ArchivePageError
@@ -1758,7 +1775,13 @@ class _DurableArchiveWalker:
                 if scope is None:
                     await changed.wait()
                     continue
+                asking = False
                 try:
+                    evidence = scope.get('evidence') or {}
+                    if asking := 'minted_by' in evidence and 'home_id' not in evidence:
+                        if await self._ask_home(scope):
+                            continue
+                        asking = False
                     async def sink(page, request_url):
                         # scope describes the original claim across every callback in the walk.
                         if (scope['phase'] == 'root' and request_url == scope.get('base_url')
@@ -1797,6 +1820,9 @@ class _DurableArchiveWalker:
                     cause = deferred.__cause__
                     status = getattr(cause, 'status_code', None)
                     if status == 500 or (status in (502, 504) and await self.ledger.gateway_deferral(scope) >= 3):
+                        if asking:      # no answer: the next turn reads the items here
+                            await self.ledger.settle_at_home(scope, None)
+                            raise
                         await self.ledger.fail_scope(scope, ProviderReadError(
                             'provider_server_error' if status == 500 else 'provider_gateway_error',
                             status=status, retry_after=cause.retry_after))
@@ -1904,7 +1930,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
     mbx = ((resource.extra_data or {}).get('archiveMailboxId')
         or (resource.extra_data or {}).get('archive_mailbox_id') or resource.external_id)
     base = canonical_base(f'https://graph.microsoft.com/{settings.ARCHIVE_GRAPH_VERSION}/admin/exchange/mailboxes/{mbx}/folders')
-    ledger = ArchiveCapture(factory, fence, max_locations=getattr(settings, 'ARCHIVE_MAX_LOCATIONS', 8))
+    ledger = ArchiveCapture(factory, fence, max_locations=getattr(settings, 'ARCHIVE_MAX_LOCATIONS', None))
     from shared import resource_progress
     from shared.archive_capture import statement_limit_s
     from shared.db_retry import first_db_sqlstate

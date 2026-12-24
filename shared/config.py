@@ -1,5 +1,6 @@
 """Shared configuration for all microservices"""
 import os
+import sys
 from typing import List
 from urllib.parse import quote, urlparse
 
@@ -371,9 +372,12 @@ class Settings:
         # of the location that serves the call (childFolders declared 23,
         # returned 2, no nextLink, $top-independent — reproduced 3/3). The
         # walk therefore enumerates every discovered location from its own
-        # root and unions the trees. Cap on distinct mailbox locations walked
-        # (primary + auxiliaries), as a runaway guard.
-        self.ARCHIVE_MAX_LOCATIONS = int(os.getenv("ARCHIVE_MAX_LOCATIONS", "8"))
+        # root and unions the trees. No cap by default: an archive has one more
+        # mailbox per ~100 GB, up to 1.5 TB (3 TB from Oct 2026:
+        # learn.microsoft.com/purview/autoexpanding-archiving), and what lies
+        # beyond a cap is missing from the backup. A number here caps the
+        # locations walked (primary + auxiliaries); more than that is PARTIAL.
+        self.ARCHIVE_MAX_LOCATIONS = int(os.getenv("ARCHIVE_MAX_LOCATIONS") or 0) or sys.maxsize
         # Aux locations are only discoverable organically (no Graph API lists
         # them). For prior-snapshot folders that no discovered location
         # serves, the walk may spend up to this many exportItems calls (≤20

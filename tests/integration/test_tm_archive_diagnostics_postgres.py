@@ -18,9 +18,10 @@ async def test_archive_run_keeps_every_gap_folders_facts_without_names(store, mo
     _, snapshot, _ = await finish(store, monkeypatch, worker_module, Tm('404'))
     facts = snapshot.extra_data['archive_folder_diagnostics']
     assert facts['total'] == len(facts['folders']) == 2
-    row = next(f for f in facts['folders'] if f['phase'] == 'children')
-    assert (row['http_status'], row['code'], row['inner_code'], row['recorded_as']) == (
-        404, 'ErrorItemNotFound', 'folderGone', 'archive_folder_gone')
+    for row in facts['folders']:
+        assert (row['http_status'], row['code'], row['inner_code'], row['recorded_as']) == (
+            404, 'ErrorItemNotFound', 'folderGone', 'archive_folder_gone')
+    row = next(f for f in facts['folders'] if f['phase'] == 'items')       # its child folders are asked for where it was listed
     assert row['parent_route_differs'] is True and row['explicit_route'] is True and row['depth'] == 2
     assert row['scope'] and row['missing_reads'] >= 2
     assert 'Jane' not in json.dumps(facts) and 'Archive' not in json.dumps(facts) and 'path' not in row

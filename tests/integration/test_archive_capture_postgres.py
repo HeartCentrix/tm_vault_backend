@@ -292,6 +292,7 @@ async def test_page_context_and_explicit_hint_keep_opaque_case_and_exact_scope(s
 async def test_invalid_shape_rolls_back_page_and_location_cap_is_explicit(store):
     from shared.archive_capture import ArchivePageError
     ledger = await capture(store)
+    ledger.max_locations = 8        # ARCHIVE_MAX_LOCATIONS; no cap by default
     scope = await ledger.claim_scope()
     with pytest.raises(ArchivePageError):
         await ledger.page(scope, {'value': [{'id': 'good'}, {}]}, BASE)
