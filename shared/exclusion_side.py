@@ -33,6 +33,9 @@ _SAYS_IT = {
     "link_no_link": (MICROSOFT, "link", "Microsoft gives no address for"),
     "archive_count_gap": (MICROSOFT, "folder", "of the Online Archive where Microsoft counts more than it lists"),
     "archive_count_unverified": (MICROSOFT, "folder", "of the Online Archive where Microsoft counts more than it lists"),
+    **dict.fromkeys(("archive_list_refused", "folder_list_refused", "archive_list_unusable", "folder_list_unusable"),
+                    (MICROSOFT, "folder", "tree of the Online Archive whose complete list Microsoft does not give")),
+    **dict.fromkeys(("archive_folder_unplaced", "folder_unplaced"), (MICROSOFT, "folder", "of the Online Archive that Microsoft names without their place")),
     "chat_refused": (MICROSOFT, "chat", "refused by Microsoft"),
     "chat_external": (MICROSOFT, "chat", "hosted by another organization"),
     # this backup's own unfinished work, done again by the next run
@@ -41,6 +44,7 @@ _SAYS_IT = {
     "group_attachments_left": (BACKUP, "conversation", "of the group still to be read"),
     "link_left": (BACKUP, "link", "not asked for yet"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
+    "folder_list_unanswered": (BACKUP, "folder", "tree of the Online Archive whose complete list Microsoft did not answer"),
     "unlisted": (UNCLASSIFIED, "file", "counted without a stored reason"),
     **dict.fromkeys((
         "source_changed", "identity_conflict", "upload_failed", "export_change_key_missing", "invalid_export_data", "empty_export_data",

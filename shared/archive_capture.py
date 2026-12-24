@@ -13,7 +13,7 @@ import json
 import logging
 import sys
 import time
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from sqlalchemy import JSON, func, select, text, update
@@ -130,6 +130,13 @@ def validate_cursor(url, base, phase, folder_id, *, delta=False):
             or p.fragment or p.username or p.password):
         raise ArchivePageError('archive continuation changed scope')
     return url
+
+
+def _folder_in(link):
+    """The folder id in the link of a folder's item listing."""
+    parts = _route_key(urlsplit(link).path).rstrip('/').split('/')
+    name = parts[-2] if len(parts) > 1 else ''
+    return name[len("folders('"):-len("')")] if name.startswith("folders('") else name
 
 
 def _lists_another_mailbox(link, base):
@@ -254,11 +261,17 @@ def _elsewhere(row):
     return row.phase == 'children' and bool({'home', 'redirected'} & (row.evidence or {}).keys())
 
 
-def _answered(row):
-    """Microsoft answered this listing: completely, or with a refusal or redirect that asking again does not change."""
+def _lasting(status):
+    """A refusal or redirect that asking again does not change."""
     from shared.exclusion_side import _LATER
-    status = ((row.evidence or {}).get('error') or {}).get('status')
-    return row.terminal_page or type(status) is int and 300 <= status < 500 and status not in _LATER
+    return type(status) is int and 300 <= status < 500 and status not in _LATER
+
+
+def _answered(row):
+    """Microsoft answered this request: completely, or with a refusal or redirect that asking again does not change. The list
+    of all folders also when its answer cannot be used: the counts and the folders themselves are read without it."""
+    error = (row.evidence or {}).get('error') or {}
+    return row.terminal_page or _lasting(error.get('status')) or row.phase == 'tree' and error.get('type') == 'ArchivePageError'
 
 
 def _observation(key, version):
@@ -551,15 +564,18 @@ class ArchiveCapture:
         if len(page['value']) > 10000:
             raise ArchivePageError('archive page descriptor limit exceeded')
         tree = scope['phase'] == 'tree'     # its links name the mailbox, its context need not
-        base = scope['base_url'] if tree else page_base(page, scope['base_url'])
+        through_main = (scope.get('evidence') or {}).get('through_main')        # settle_at_home
+        base = scope['base_url'] if tree else page_base(page, self.main if through_main else scope['base_url'])
         # Redirect context proves the route of this response; no display-name alias.
         nxt = page.get(_NEXT_LINK)
+        if through_main and base == self.main and not page['value'] and nxt is None and request_url == scope['next_url']:
+            raise ArchivePageError('the main archive did not redirect')     # it holds nothing of a folder that lives elsewhere
         if nxt is not None or tree:
             link = nxt or page.get(_DELTA_LINK) or ''
             if tree and _lists_another_mailbox(link, base):
                 from shared.provider_read import ProviderReadError
                 raise ProviderReadError('archive_folder_list_redirected', status=308)
-            validate_cursor(link, base, scope['phase'], scope['folder_id'])
+            validate_cursor(link, base, scope['phase'], _folder_in(link) if through_main else scope['folder_id'])
         fingerprint = digest(page)
         receipt_key = digest('page', scope['scope_key'], scope['scope_generation'], request_url)
         async with self.factory.begin() as db:
@@ -632,27 +648,27 @@ class ArchiveCapture:
         memberships = {}
         if not all(isinstance(child, dict) and isinstance(child.get('id'), str) and child['id'] for child in entries):
             raise ArchivePageError('archive folder identity missing')
-        if row.phase == 'children' and base != row.base_url:
-            # Another mailbox answered, with its own ids. It is walked as a tree of its own: its answer only counts.
-            listed = len({child['id'] for child in entries})
-            row.evidence = {**(row.evidence or {}), 'redirected': (row.evidence or {}).get('redirected', 0) + listed}
-            return listed
-        if row.phase == 'root' and row.base_url == self.main and (away := next(
-                (child for child in entries if folder_base(child, base) != base and child.get('parentFolderId')), None)):
-            row.evidence = {**(row.evidence or {}), 'top': away['parentFolderId']}      # who counts the top level (open_from_main)
+        redirected = row.phase == 'children' and base != row.base_url
+        if redirected:      # another mailbox answered, with its own ids: they are opened there, and are none of this mailbox's
+            row.evidence = {**(row.evidence or {}), 'redirected': True}
+        if row.phase == 'root' and row.base_url == self.main and any(folder_base(child, base) != base for child in entries):
+            # Who counts the top level (open_from_main). A folder that lives elsewhere may carry its home's parent id.
+            if own := next((child for child in entries if folder_base(child, base) == base and child.get('parentFolderId')), None):
+                row.evidence = {**(row.evidence or {}), 'top': own['parentFolderId']}
         for child in entries:
             route = folder_base(child, base)
             if not await self._location(db, route):
                 continue
             target_key = digest(route, child['id'], 'items')
-            member_key = digest('membership', row.scope_key, row.scope_generation, target_key)
+            member_key = digest('membership', row.scope_key, row.scope_generation, target_key, *([base] if redirected else []))
             memberships[member_key] = dict(snapshot_id=self.fence.snapshot_id,
                 capture_generation=self.generation, scope_key=member_key, phase='membership',
                 base_url=route, folder_id=child['id'], parent_scope_key=row.scope_key,
                 parent_generation=row.scope_generation, state='complete', terminal_page=True,
                 evidence={'target_key': target_key,
                     'child_counts': [child.get('totalItemCount'), child.get('childFolderCount')],
-                    'children_key': digest(base, child['id'], 'children') if child.get('childFolderCount') != 0 else None})
+                    'children_key': digest(base, child['id'], 'children') if child.get('childFolderCount') != 0 else None,
+                    **({'issuer': base} if redirected else {})})
             await self._plan_child(db, row, base, route, child)
         values = list(memberships.values())
         for start in range(0, len(values), 200):
@@ -663,8 +679,7 @@ class ArchiveCapture:
 
     async def _insert_tree(self, db, row, entries):
         """Keep the folders of one page of the main archive's list of all folders (phase 'tree'), one row each; a later
-        mention of a folder replaces the earlier one. An entry without id or parent, or with a route that is none, says
-        nothing about any folder: the counts still show what is missing."""
+        mention of a folder replaces the earlier one. A route that is none is left out: the main archive leads there."""
         latest = {}
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get('id'), str) or not entry['id']:
@@ -672,8 +687,8 @@ class ArchiveCapture:
             try:
                 folder_base(entry, row.base_url)
             except ArchivePageError:
-                continue
-            latest[entry['id']] = None if '@removed' in entry or not entry.get('parentFolderId') else {
+                entry = {**entry, 'parentMailboxUrl': None}
+            latest[entry['id']] = None if '@removed' in entry else {
                 **{k: entry[k] for k in _TREE_ENTRY if k in entry}, 'displayName': str(entry.get('displayName') or entry['id']).replace('\x00', '')}
         values = [dict(snapshot_id=row.snapshot_id, capture_generation=row.capture_generation,
             scope_key=digest('tree', row.scope_key, row.scope_generation, key), phase='membership', base_url=row.base_url,
@@ -692,33 +707,34 @@ class ArchiveCapture:
     async def open_from_main(self, read_folder):
         """An archive over several mailboxes: the main archive keeps the complete folder tree (learn.microsoft.com/graph/
         archive-mailbox-mail-api), but its child listings can leave folders out, and some it does not even count. So its
-        list of all folders is read too, once per run (phase 'tree'), and every folder in it with a known parent and an
-        unknown id is opened, one level per call. Returns whether there is anything more to read."""
-        async with self.factory.begin() as db:
-            await _bounded(db, self.fence.snapshot_id, 'open_from_main')
-            await self.lock(db)
-            if not await self._several(db):
-                return False
-            key = (self.fence.snapshot_id, self.generation, digest(self.main, '', 'tree'))
-            tree = await db.get(Folder, key)
-            if tree is None:
-                db.add(Folder(snapshot_id=key[0], capture_generation=key[1], scope_key=key[2], phase='tree',
-                    base_url=self.main, folder_id='', state='pending', next_url=self.main + '/delta', evidence={}))
-                return True
-            opened = await self._open_unknown(db, tree)
-            root = await db.get(Folder, (*key[:2], digest(self.main, '', 'root')))
-            top = root.evidence.get('top')
-        if top and 'top_count' not in root.evidence:
-            count = await self._top_count(top, read_folder)
+        list of all folders is read too, once per run (phase 'tree'), and every folder in it that this run does not know is
+        opened, one level per call; its parent is asked for (phase 'tree' with a folder id) when nobody named that one.
+        Returns whether there is anything more to read."""
+        while True:
+            async with self.factory.begin() as db:
+                await _bounded(db, self.fence.snapshot_id, 'open_from_main')
+                await self.lock(db)
+                if not await self._several(db):
+                    return False
+                key = (self.fence.snapshot_id, self.generation, digest(self.main, '', 'tree'))
+                tree = await db.get(Folder, key)
+                if tree is None:
+                    db.add(Folder(snapshot_id=key[0], capture_generation=key[1], scope_key=key[2], phase='tree',
+                        base_url=self.main, folder_id='', state='pending', next_url=self.main + '/delta', evidence={}))
+                    return True
+                unknown = await self._unknown(db, tree)
+                root = await db.get(Folder, (*key[:2], digest(self.main, '', 'root')), with_for_update=True)
+                if 'top' not in root.evidence or 'top_count' in root.evidence:
+                    return await self._open_unknown(db, tree, *unknown)
+            facts = await self._top_facts(root.evidence['top'], read_folder)
             async with self.factory.begin() as db:
                 await self.lock(db)
-                root = await db.get(Folder, (*key[:2], digest(self.main, '', 'root')), with_for_update=True)
-                root.evidence = {**root.evidence, 'top_count': count}
-        return opened
+                root = await db.get(Folder, (*key[:2], root.scope_key), with_for_update=True)
+                root.evidence = {**root.evidence, **facts}
 
-    async def _top_count(self, top, read_folder):
-        """How many top-level folders the main archive counts; None: it does not say."""
-        from urllib.parse import quote
+    async def _top_facts(self, top, read_folder):
+        """What the main archive says of its top folder: how many folders it counts there (None: it does not say), and the
+        folder above, the mailbox root, where Recoverable Items lies too."""
         import httpx
         from shared.provider_http import response_byte_limit
         from shared.provider_read import ProviderReadError
@@ -729,41 +745,89 @@ class ArchiveCapture:
             if not isinstance(exc, (httpx.HTTPError, ProviderReadError, TimeoutError)) and type(exc).__name__ != 'GraphRetryExhaustedError':
                 raise
             provider_error.note(exc, 'archive_folder_count', snapshot=self.fence.snapshot_id)
-            return None
-        count = parent.get('childFolderCount') if isinstance(parent, dict) and parent.get('id') == top else None
-        return count if type(count) is int and count >= 0 else None
+            parent = None
+        parent = parent if isinstance(parent, dict) and parent.get('id') == top else {}
+        count = parent.get('childFolderCount')
+        return {'top_count': count if type(count) is int and count >= 0 else None, 'above': parent.get('parentFolderId')}
 
-    async def _open_unknown(self, db, tree):
-        """Plan what the main archive names and this run has not met under the main archive's id: child-folder listings an
-        older worker asked for elsewhere, and the folders of its list of all folders whose parent was read."""
+    async def _unknown(self, db, tree):
+        """The folders the main archive names and this run has not met under the main archive's id: (known folders by id, scope
+        of the listing by folder id, {listed or known parent: entries of its list of all folders}, {folder id to ask the main
+        archive for: entries whose place it would show}). Left out on purpose: what lies beside the top folder, directly
+        below the mailbox root (Recoverable Items), and everything in it."""
         await db.execute(text('SET LOCAL enable_nestloop = off'))
         known = {row.folder_id: row for row in await db.execute(text(_KNOWN_TO_MAIN), self.params(main=self.main))}
         listed = dict((await db.execute(select(Folder.folder_id, Folder.scope_key).where(
             Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation, Folder.phase == 'children',
             Folder.base_url == self.main, Folder.state.in_(('complete', 'unresolved'))))).tuples().all())
-        entries = [] if tree.state != 'complete' else (await db.scalars(text("""SELECT evidence->'folder' AS entry FROM archive_folder_work
+        entries = {entry['id']: entry for entry in await db.scalars(text("""SELECT evidence->'folder' AS entry FROM archive_folder_work
             WHERE snapshot_id=:sid AND capture_generation=:gen AND parent_scope_key=:tree AND parent_generation=:tree_gen
               AND phase='membership' AND state='complete' ORDER BY scope_key""").columns(entry=JSON),
-            self.params(tree=tree.scope_key, tree_gen=tree.scope_generation))).all()
+            self.params(tree=tree.scope_key, tree_gen=tree.scope_generation))}
         root = await db.get(Folder, (tree.snapshot_id, tree.capture_generation, digest(self.main, '', 'root')))
-        tops = {entry['parentFolderId'] for entry in entries if entry['id'] in known and known[entry['id']].parent_scope_key == root.scope_key}
-        if len(tops) == 1 and 'top' not in root.evidence:
-            root.evidence = {**root.evidence, 'top': next(iter(tops))}
+        if 'top' not in root.evidence:
+            tops = [(known[key].base_url == self.main, entry['parentFolderId']) for key, entry in entries.items()
+                    if key in known and known[key].parent_scope_key == root.scope_key and entry.get('parentFolderId')]
+            if len(tops := {top for own, top in tops if own} or {top for _, top in tops}) == 1:
+                root.evidence = {**root.evidence, 'top': next(iter(tops))}
         if root.evidence.get('top'):
             listed[root.evidence['top']] = root.scope_key
-        unknown = {}
-        for entry in entries:
-            if entry['id'] not in known and entry['parentFolderId'] in (known.keys() | listed.keys()):
-                unknown.setdefault(entry['parentFolderId'], []).append(entry)
+        inside, above = known.keys() | listed.keys(), root.evidence.get('above')
+
+        def ask(entry):
+            """The id on the way up from ``entry`` that the list gives no place; None: the way ends in a known folder or at the root."""
+            way = set()
+            while entry['id'] != above:
+                parent = entry.get('parentFolderId')
+                if entry['id'] in way or not parent:
+                    return entry['id']
+                if parent in inside or parent == above:
+                    return None
+                if parent not in entries:
+                    return parent
+                way.add(entry['id'])
+                entry = entries[parent]
+        below, unplaced = {}, {}
+        for key, entry in entries.items():
+            if key in known:
+                continue
+            if entry.get('parentFolderId') in inside:
+                below.setdefault(entry['parentFolderId'], []).append(entry)
+            elif key not in inside and (asked := ask(entry)):
+                unplaced.setdefault(asked, []).append(entry)
+        return known, listed, below, unplaced
+
+    async def _open_unknown(self, db, tree, known, listed, below, unplaced):
+        """Plan them: child-folder listings an older worker asked for elsewhere, the folders of the list of all folders whose
+        parent was read, and the question for a folder that has no place yet."""
         planned = 0
         for parent, folder in known.items():
-            if parent not in listed and (parent in unknown or folder.child_count != '0'):
+            if parent not in listed and (parent in below or folder.child_count != '0'):
                 planned += await self._list_children(db, folder)
-        for parent, children in unknown.items():
+        for parent, children in below.items():
             if parent in listed:
                 planned += await self._insert_memberships(db, await db.get(Folder, (tree.snapshot_id, tree.capture_generation, listed[parent])),
                                                           self.main, children)
+        for asked, entries in unplaced.items():
+            key = (tree.snapshot_id, tree.capture_generation, digest(self.main, asked, 'tree'))
+            if await db.get(Folder, key) is None:
+                db.add(Folder(snapshot_id=key[0], capture_generation=key[1], scope_key=key[2], phase='tree', base_url=self.main,
+                    folder_id=asked, parent_scope_key=tree.scope_key, parent_generation=tree.scope_generation, state='pending',
+                    next_url=self.main + '/' + quote(asked, safe=''), display_path='/' + entries[0]['displayName'], evidence={}))
+                planned += 1
         return bool(planned)
+
+    async def place(self, scope, answer):
+        """What the main archive says of a folder without a place (_open_unknown): kept as another entry of its list of all
+        folders. An answer under another id is another mailbox's, and says nothing about the main archive's tree."""
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            row = await self._scope(db, scope)
+            if isinstance(answer, dict) and answer.get('id') == row.folder_id:
+                home = folder_base(answer, page_base(answer, self.main))
+                await self._insert_tree(db, await db.get(Folder, (row.snapshot_id, row.capture_generation, row.parent_scope_key)),
+                                        [{**answer, 'parentMailboxUrl': home[:-len('/folders')]}])
+            row.state, row.terminal_page, row.next_url, row.gap_kind = 'complete', True, None, None
 
     async def _list_children(self, db, member):
         """Ask the main archive for the child folders of a folder it named, if this run has not."""
@@ -818,12 +882,13 @@ class ArchiveCapture:
             elif old.base_url != at or old.folder_id != child['id']:
                 raise ArchiveConflict('archive scope hash collision')
 
-    async def settle_at_home(self, scope, answer, *, gone=False):
+    async def settle_at_home(self, scope, answer, *, gone=None):
         """A folder listed by another mailbox than the one that holds it: what its home answered for it (GET home/folders/{id};
-        None: no usable answer). Home's own folder is planned under home's id and read there, once however many mailboxes
-        list it. The main archive does not know another mailbox's ids: a 404 of its own (``gone``) says nothing about the
-        folder, which it lists itself. Any other answer: the items are read at home under the listed id. Returns whether
-        this scope is settled."""
+        None: no usable answer; ``gone``: its 404). Home's own folder is planned under home's id and read there, once however
+        many mailboxes list it. The main archive does not know another mailbox's ids: a 404 of its own says nothing about the
+        folder, which it names itself (judge_children checks). An auxiliary mailbox that does not know the main archive's
+        id: the main archive is asked for the items and redirects, as Microsoft documents it. Any other answer: items and
+        child folders are read at home under the listed id. Returns whether this scope is settled."""
         home, own = scope['base_url'], None
         if isinstance(answer, dict) and isinstance(answer.get('id'), str) and answer['id'] and (
                 answer.get('parentMailboxUrl') or answer.get('@odata.context')):
@@ -843,22 +908,31 @@ class ArchiveCapture:
                 if settled:
                     evidence['same_as'] = digest(home, own['id'], 'items')
             elif gone and home == self.main:
-                settled, evidence['basis'] = True, 'lives_in_main'
+                settled, evidence['basis'], evidence['error'] = True, 'lives_in_main', gone
             else:
                 evidence['home_id'] = None
+                if gone and evidence['minted_by'] == self.main:
+                    evidence['through_main'], evidence['error'] = True, gone
+                    row.next_url = f'{self.main}/{row.folder_id}/items'
+                elif home != self.main and not gone:
+                    await self._plan_child(db, row, home, home, {'id': row.folder_id, 'childFolderCount':
+                        0 if evidence['folder_shape']['child_count'] == 0 else None}, path=row.display_path)
             row.evidence = evidence
+            scope.update(evidence=evidence, next_url=row.next_url)
             if settled:
                 row.state, row.terminal_page, row.next_url, row.gap_kind = 'complete', True, None, None
             return settled
 
     async def judge_children(self):
-        """The verdict on every short child-folder listing of an archive over several mailboxes, once nothing is left to read.
+        """The verdict on an archive over several mailboxes, once nothing is left to read. The main archive's list of all
+        folders is a question like any other: not answered (timeout, 5xx, throttled), it is a cause for PARTIAL, and no gap is
+        Microsoft's; refused, redirected or useless, it is noted (_NOTED_KIND). Then, for every short child-folder listing:
         - The main archive: complete only when its own two lists (childFolders, the list of all folders) name as many
           children as it counts, for the top level too. It counts folders of its own that nobody else can vouch for.
         - An auxiliary mailbox's listing of a folder that another one holds: complete too when the folder's home names as
           many. (Its listing of its own folders is repaired and judged as in an archive with one mailbox.)
-        Short, and Microsoft answered every question: recorded (_NOTED_KIND). A question open: a cause for PARTIAL, unless
-        the folder's home names as many as the main archive counts."""
+        Short, and Microsoft answered every question: noted. A question open: a cause for PARTIAL.
+        And every folder somebody named and this run did not open is named: _name_the_rest."""
         async with self.factory.begin() as db:
             await _bounded(db, self.fence.snapshot_id, 'judge_children')
             await self.lock(db)
@@ -866,9 +940,12 @@ class ArchiveCapture:
                 return
             await db.execute(text('SET LOCAL enable_nestloop = off'))
             tree = await db.get(Folder, (self.fence.snapshot_id, self.generation, digest(self.main, '', 'tree')))
-            whole = tree is not None and (tree.state == 'complete' or _answered(tree))
-            if tree is not None and tree.state == 'unresolved':
-                tree.state = 'excluded'     # what it did not answer is said on every folder that needed it
+            answered = _answered(tree)
+            if tree.state == 'unresolved':
+                tree.gap_kind = ('folder_list_unanswered' if not answered else 'folder_list_refused'
+                                 if _lasting(((tree.evidence or {}).get('error') or {}).get('status')) else 'folder_list_unusable')
+                tree.logical_attempts = max(2, tree.logical_attempts)
+            await self._name_the_rest(db, tree, answered)
             for key, named, at_home in (await db.execute(text(_NAMED), self.params(main=self.main))).all():
                 row = await db.get(Folder, (self.fence.snapshot_id, self.generation, key))
                 main, evidence = row.base_url == self.main, {k: v for k, v in row.evidence.items() if k != 'short'}
@@ -887,11 +964,35 @@ class ArchiveCapture:
                     row.state, row.gap_kind = 'unresolved', row.gap_kind or 'count_shortfall'
                     # Not listed anew by a later turn: the verdict is on what is there (repair).
                     row.logical_attempts = max(2, row.logical_attempts)
-                    if at_home >= counted or _answered(row) and (whole or not main):
+                    if answered and _answered(row):
                         evidence['short'] = True
                 if main:
                     row.observed_count = named
                 row.evidence = evidence
+
+    async def _name_the_rest(self, db, tree, answered):
+        """Folders somebody named that this run could not open: those the list of all folders gives no place, and those an
+        auxiliary mailbox says live in the main archive (settle_at_home) that the main archive does not name. Its id for them
+        is unknown, so they are told by their path. The path decides only whether something is said, never what is read."""
+        for row in (await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
+                Folder.capture_generation == self.generation, Folder.phase == 'tree', Folder.gap_kind == 'folder_unplaced'))).all():
+            row.state = 'excluded'
+        for asked, entries in (await self._unknown(db, tree))[-1].items():
+            question = await db.get(Folder, (tree.snapshot_id, tree.capture_generation, digest(self.main, asked, 'tree')))
+            if not _answered(question):
+                continue        # a cause for PARTIAL itself
+            question.state = 'excluded' if question.state == 'unresolved' else question.state
+            for entry in entries:
+                await db.merge(Folder(snapshot_id=tree.snapshot_id, capture_generation=tree.capture_generation, phase='tree', state='unresolved',
+                    scope_key=digest(self.main, entry['id'], 'unplaced'), base_url=self.main, folder_id=entry['id'], gap_kind='folder_unplaced',
+                    display_path='/' + entry['displayName'], logical_attempts=2, evidence={}))
+        for key, named in (await db.execute(text(_SAID_TO_LIVE_IN_MAIN), self.params(main=self.main))).all():
+            row = await db.get(Folder, (tree.snapshot_id, tree.capture_generation, key))
+            row.state, row.terminal_page, row.gap_kind = ('complete', True, None) if named else ('unresolved', False, 'enumeration_failed')
+            if not named:       # noted when the main archive answered both questions: this id, and its list of all folders
+                row.evidence, row.logical_attempts = {**row.evidence, 'missing_reads': 2 if answered else 1}, max(2, row.logical_attempts)
+        await db.execute(text("""UPDATE archive_folder_work SET evidence=(evidence::jsonb || '{"short": true}')::json WHERE snapshot_id=:sid
+            AND capture_generation=:gen AND phase='items' AND state='unresolved' AND terminal_page AND evidence->>'through_main'='true'"""), self.params())
 
     @staticmethod
     def _validate_page_cursor(row, scope, page, request_url, delta):
@@ -906,7 +1007,7 @@ class ArchiveCapture:
     @staticmethod
     def _settle_page(row, base, nxt, inserted_count, delta):
         row.observed_count += inserted_count
-        row.evidence = {**(row.evidence or {}), 'response_base': base}
+        row.evidence = {**{k: v for k, v in (row.evidence or {}).items() if k != 'waited_s'}, 'response_base': base}
         if not nxt:
             row.state = 'complete'
             if row.declared_count is not None and row.observed_count < row.declared_count:
@@ -929,6 +1030,17 @@ class ArchiveCapture:
             row.evidence = {**(row.evidence or {}), 'gateway_deferrals': count}
             return count
 
+    async def list_deferral(self, scope, seconds):
+        """Whether the main archive's list of all folders kept this run waiting, at Microsoft's request and without a page, as
+        long as a request that answers 5xx is given (PROVIDER_5XX_GIVE_UP_S): it must not hold the whole backup."""
+        from shared.provider_http import _give_up_after_s
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            row = await self._scope(db, scope)
+            waited = (row.evidence or {}).get('waited_s', 0) + (seconds or 0)
+            row.evidence = {**(row.evidence or {}), 'waited_s': waited}
+            return waited >= _give_up_after_s()
+
     async def fail_scope(self, scope, error):
         gone = getattr(error, 'status_code', getattr(getattr(error, 'response', None), 'status_code', None)) == 404
         noted = None if gone else provider_error.note(error, 'archive_folder', snapshot=self.fence.snapshot_id)
@@ -938,8 +1050,10 @@ class ArchiveCapture:
             row.state, row.gap_kind = 'unresolved', getattr(error, 'stage', 'enumeration_failed')[:64]
             row.error_count += 1
             from shared.archive_diagnostics import graph_error
-            row.evidence = {**(row.evidence or {}), 'error': {
-                'type': type(error).__name__, **graph_error(error), 'message': str(error)[:500], **provider_error.ref(noted)}}
+            failed = {'type': type(error).__name__, **graph_error(error), 'message': str(error)[:500], **provider_error.ref(noted)}
+            if (row.evidence or {}).get('through_main') and (isinstance(error, ArchivePageError) or _lasting(failed['status'])):
+                failed = row.evidence['error']      # that way does not lead there either: the 404 of its home stands
+            row.evidence = {**(row.evidence or {}), 'error': failed}
             if row.evidence['error']['status'] == 404:
                 row.evidence = {**row.evidence, 'missing_reads': row.evidence.get('missing_reads', 0) + 1}
             folder_gap(row, "enumeration")
@@ -965,7 +1079,8 @@ class ArchiveCapture:
             row.restart_count += 1
             row.page_ordinal = row.observed_count = 0
             row.terminal_page = False
-            row.next_url = row.base_url if row.phase == 'root' else row.base_url + '/delta' if row.phase == 'tree' else f'{row.base_url}/{row.folder_id}/{"items" if row.phase == "items" else "childFolders"}'
+            at = self.main if (row.evidence or {}).get('through_main') else row.base_url
+            row.next_url = at if row.phase == 'root' else at + '/' + (quote(row.folder_id, safe='') or 'delta') if row.phase == 'tree' else f'{at}/{row.folder_id}/{"items" if row.phase == "items" else "childFolders"}'
             row.state, row.gap_kind = 'pending', None
             return True
 
@@ -1454,14 +1569,16 @@ class ArchiveCapture:
                         AND CASE src.item_type WHEN 'ARCHIVE_ITEM' THEN src.external_id
                             ELSE COALESCE(src.parent_external_id, split_part(src.external_id, '::', 1)) END IN ("""
                         + pending + ') ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING'), p)
+                out_of_reach = await db.scalar(text("SELECT EXISTS (SELECT 1 FROM archive_folder_work WHERE snapshot_id=:sid "
+                    "AND capture_generation=:gen AND phase='tree' AND state='unresolved')"), p)
                 await db.execute(text("""INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id)
                     SELECT :sid, b.item_type, b.external_id FROM snapshot_items b WHERE b.snapshot_id=:base
                     AND b.item_type IN ('ARCHIVE_ITEM','ARCHIVE_ATTACHMENT') AND NOT EXISTS (
                         SELECT 1 FROM (""" + pending + """) k WHERE k.external_id = CASE b.item_type WHEN 'ARCHIVE_ITEM'
                             THEN b.external_id ELSE COALESCE(b.parent_external_id, split_part(b.external_id, '::', 1)) END
                         AND NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id=:sid
-                            AND o.item_type='ARCHIVE_ITEM' AND o.external_id=k.external_id))
-                    ON CONFLICT DO NOTHING"""), p)
+                            AND o.item_type='ARCHIVE_ITEM' AND o.external_id=k.external_id))"""
+                    + (_NOT_OF_AN_UNREAD_FOLDER if out_of_reach else '') + " ON CONFLICT DO NOTHING"), p)
                 # The reuse UPDATE's twin (_point_at_prior): on statistics from before this census the planner
                 # estimates 1 row and nested-loops the whole inventory per row, holding the snapshot row for
                 # hours across a worker upgrade. A hash join is linear.
@@ -1786,7 +1903,7 @@ class ArchiveCapture:
                 (array_agg(COALESCE(display_path,'') ORDER BY display_path))[1:3] AS paths, max(COALESCE(
                     evidence->'error'->>'providerError', evidence->'count_reconciliation'->>'providerError')) AS noted
                 FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen AND ''' + _FAILED_SCOPE + '''
-                GROUP BY 1,2 ORDER BY count DESC, kind LIMIT 10'''), self.params())).mappings()]
+                GROUP BY 1,2 ORDER BY bool_or(phase='tree') DESC, count DESC, kind LIMIT 10'''), self.params())).mappings()]
         folders += [{'kind': f['kind'], 'status': None, 'count': f['count'], 'paths': []}
                     for f in summary.get('folder_failures', ()) if f.get('phase') == 'membership']
         breakdown = {'items': list(kinds.values()), 'folders': folders}
@@ -1982,12 +2099,14 @@ def failure_reason(breakdown, limit=300):
         return path if len(path) <= 40 else path[:39] + '\u2026'
     def noun(n, word):
         return f"{n:,} {word}{'s' if n != 1 else ''}"
-    parts = [noun(g['count'], 'item') + ' ' + g['kind'] + (' (' + ', '.join(
+    said = [g for g in breakdown['folders'] if g['kind'] in _LIST_SAID]
+    parts = [_LIST_SAID[g['kind']] + (f" (HTTP {g['status']})" if g.get('status') else '') for g in said]
+    parts += [noun(g['count'], 'item') + ' ' + g['kind'] + (' (' + ', '.join(
         f"{short(p['path']) or '(root)'} {p['count']:,}" for p in g['top_paths'][:3]) + ')' if g['top_paths'] else '')
         for g in breakdown['items']]
     parts += [noun(g['count'], 'folder') + ' ' + (f"HTTP {g['status']}" if g.get('status') else g['kind'])
         + (' (' + ', '.join(short(p) or '(root)' for p in g['paths']) + ')' if g['paths'] else '')
-        for g in breakdown['folders']]
+        for g in breakdown['folders'] if g not in said]
     text = '; '.join(parts)
     return text if len(text) <= limit else text[:limit - 1] + '\u2026'
 
@@ -1999,11 +2118,15 @@ def failure_reason(breakdown, limit=300):
 # - archive_count_gap / _unverified: both listings (first and restarted) terminal and short, the count
 #   checks done, and Microsoft's own complete folder delta lists no more (incomplete_delta: it re-saw
 #   every listed entry unchanged and found fewer than missing). _unverified: the count re-read failed;
-# - archive_count_gap also for a folder that another mailbox holds, by judge_children ('short').
+# - archive_count_gap also for a folder that another mailbox holds, by judge_children ('short');
+# - archive_list_refused, archive_list_unusable, archive_folder_unplaced: judge_children, for an archive over several mailboxes.
 # A 5xx, throttle, timeout, a failure with no status, a delta still owed or inconclusive (cut short,
 # changed mid-read, another route...) stays a PARTIAL cause.
 _NOTED_KIND = """(CASE WHEN state<>'unresolved' OR evidence->>'below_baseline'='true' THEN NULL
     WHEN phase='root' AND evidence->>'short'='true' THEN 'archive_count_gap'
+    WHEN phase='tree' AND gap_kind='folder_list_refused' THEN 'archive_list_refused'
+    WHEN phase='tree' AND gap_kind='folder_list_unusable' THEN 'archive_list_unusable'
+    WHEN phase='tree' AND gap_kind='folder_unplaced' THEN 'archive_folder_unplaced'
     WHEN phase NOT IN ('items','children') THEN NULL
     WHEN NOT terminal_page AND COALESCE(gap_kind,'') NOT IN ('count_shortfall','count_metadata_unavailable',
         'count_changed_during_repair','location_cap','count_reconciliation_exhausted','cursor_restart_exhausted')
@@ -2019,14 +2142,20 @@ _NOTED_REASON = {
     'archive_count_gap': 'Microsoft counts more than its listings and its own complete delta return',
     'archive_count_unverified': 'Microsoft counts more than its listings and its own complete delta return;'
                                 ' the count could not be re-read',
+    'archive_list_refused': 'Microsoft refused the list of all folders',
+    'archive_list_unusable': 'Microsoft answers the list of all folders in a form that cannot be used',
+    'archive_folder_unplaced': 'Microsoft names these folders in its list of all folders, but not where they belong',
 }
+# The same as a cause for PARTIAL (failure_reason).
+_LIST_SAID = {'folder_list_unanswered': 'Microsoft did not answer the list of all folders',
+              'folder_list_refused': _NOTED_REASON['archive_list_refused'], 'folder_list_unusable': _NOTED_REASON['archive_list_unusable']}
 # With a folder among them that another mailbox holds: only what was asked there.
 _NOTED_ELSEWHERE = {
     'archive_folder_gone': 'Microsoft lists these folders, but the mailbox it names for their content answers HTTP 404',
     'archive_count_gap': 'Microsoft counts more than it lists',
 }
 # What settle_at_home and judge_children wrote: void once the folder is listed anew.
-_FROM_HOME = ('home_id', 'same_as', 'basis', 'short', 'redirected')
+_FROM_HOME = ('home_id', 'same_as', 'basis', 'short', 'redirected', 'through_main')
 # What an entry of the main archive's list of all folders is kept for: _plan_child and folder_shape.
 _TREE_ENTRY = ('id', 'parentFolderId', 'parentMailboxUrl', 'childFolderCount', 'totalItemCount', 'type', '@odata.type', 'wellKnownName', 'isHidden')
 # The folders the main archive named under its own ids, with the child count it gave.
@@ -2034,17 +2163,24 @@ _KNOWN_TO_MAIN = """SELECT DISTINCT ON (m.folder_id) m.folder_id, m.base_url, m.
         m.evidence->>'target_key' AS target_key, m.evidence->'child_counts'->>1 AS child_count
     FROM archive_folder_work m JOIN archive_folder_work p ON p.snapshot_id=:sid AND p.capture_generation=:gen
       AND p.scope_key=m.parent_scope_key AND p.scope_generation=m.parent_generation
-    WHERE m.snapshot_id=:sid AND m.capture_generation=:gen AND m.phase='membership' AND m.state<>'excluded'
+    WHERE m.snapshot_id=:sid AND m.capture_generation=:gen AND m.phase='membership' AND m.state<>'excluded' AND m.evidence->>'issuer' IS NULL
       AND p.phase IN ('root','children') AND p.base_url=:main AND p.state<>'excluded' ORDER BY m.folder_id, m.scope_key"""
-# (scope, children it names itself, children the folder's home names) of every child-folder listing to judge. An id the main
-# archive answered 404 for is no folder known there.
+# (scope, does the main archive name a folder of this path?) of every folder that another mailbox says lives in the main archive.
+_SAID_TO_LIVE_IN_MAIN = f"""WITH named AS MATERIALIZED (SELECT DISTINCT t.display_path FROM ({_KNOWN_TO_MAIN}) k JOIN archive_folder_work t
+          ON t.snapshot_id=:sid AND t.capture_generation=:gen AND t.scope_key=k.target_key AND t.state<>'excluded')
+    SELECT i.scope_key, n.display_path IS NOT NULL AS named FROM archive_folder_work i LEFT JOIN named n ON n.display_path=i.display_path
+    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.phase='items' AND i.state<>'excluded' AND i.evidence->>'basis'='lives_in_main'
+    ORDER BY i.scope_key"""
+# (scope, children it names itself, children the folder's home names) of every child-folder listing to judge. A listing that
+# another mailbox answered names folders of that one (issuer). An id the main archive answered 404 for is no folder known there.
 _NAMED = """WITH rows AS MATERIALIZED (SELECT * FROM archive_folder_work
         WHERE snapshot_id=:sid AND capture_generation=:gen AND state<>'excluded' AND phase<>'receipt'),
-    members AS MATERIALIZED (SELECT m.parent_scope_key, m.parent_generation, count(DISTINCT m.folder_id) AS named,
-          count(DISTINCT m.folder_id) FILTER (WHERE t.evidence->>'basis' IS DISTINCT FROM 'lives_in_main') AS placed
+    members AS MATERIALIZED (SELECT m.parent_scope_key, m.parent_generation, count(DISTINCT m.folder_id) FILTER (WHERE m.evidence->>'issuer' IS NULL) AS named,
+          count(DISTINCT m.folder_id) FILTER (WHERE t.evidence->>'basis' IS DISTINCT FROM 'lives_in_main') AS placed,
+          count(DISTINCT m.folder_id) FILTER (WHERE m.evidence->>'issuer' IS NOT NULL AND t.evidence->>'basis' IS DISTINCT FROM 'lives_in_main') AS redirected
         FROM rows m LEFT JOIN rows t ON t.scope_key=m.evidence->>'target_key'
         WHERE m.phase='membership' GROUP BY m.parent_scope_key, m.parent_generation)
-    SELECT c.scope_key, COALESCE(own.named,0) AS named, GREATEST(COALESCE((c.evidence->>'redirected')::bigint,0), COALESCE(there.placed,0)) AS at_home
+    SELECT c.scope_key, COALESCE(own.named,0) AS named, GREATEST(COALESCE(own.redirected,0), COALESCE(there.placed,0)) AS at_home
     FROM rows c
     LEFT JOIN members own ON own.parent_scope_key=c.scope_key AND own.parent_generation=c.scope_generation
     LEFT JOIN rows i ON i.phase='items' AND i.base_url=c.evidence->>'home' AND i.folder_id=c.folder_id
@@ -2053,6 +2189,13 @@ _NAMED = """WITH rows AS MATERIALIZED (SELECT * FROM archive_folder_work
     WHERE c.phase='children' AND (c.state='unresolved' AND (c.base_url=:main OR c.evidence->>'home' IS NOT NULL) OR c.evidence->>'redirected' IS NOT NULL)
       OR c.phase='root' AND c.base_url=:main AND c.terminal_page AND c.evidence->>'top_count' IS NOT NULL
     ORDER BY c.scope_key"""
+# For _overlay's removals, in a run that knows it did not reach every folder (phase 'tree' unresolved): an item of the base that
+# this run did not meet, of a folder this run did not read, is not removed.
+_NOT_OF_AN_UNREAD_FOLDER = """ AND NOT EXISTS (SELECT 1 FROM snapshot_items u WHERE u.snapshot_id=:base AND u.item_type='ARCHIVE_ITEM'
+        AND u.external_id = CASE b.item_type WHEN 'ARCHIVE_ITEM' THEN b.external_id ELSE COALESCE(b.parent_external_id, split_part(b.external_id, '::', 1)) END
+        AND NOT EXISTS (SELECT 1 FROM archive_folder_work f WHERE f.snapshot_id=:sid AND f.capture_generation=:gen AND f.phase='items'
+            AND f.state='complete' AND f.folder_id=u.parent_external_id)
+        AND NOT EXISTS (SELECT 1 FROM archive_item_work w WHERE w.snapshot_id=:sid AND w.capture_generation=:gen AND w.external_id=u.external_id))"""
 # Is the archive one of several mailboxes, and does every folder that was read under its home's id instead still have that
 # reading? Folder rows only (thousands), one equality join.
 _FINAL_GATE = """WITH f AS MATERIALIZED (SELECT scope_key, phase, evidence->>'same_as' AS same_as FROM archive_folder_work

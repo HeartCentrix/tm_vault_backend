@@ -1744,9 +1744,10 @@ class _DurableArchiveWalker:
     async def _ask_home(self, scope):
         """Which folder of its home mailbox is this one, listed by another mailbox? (settle_at_home)"""
         from shared.archive_capture import ArchivePageError
+        from shared.archive_diagnostics import graph_error
         from shared.provider_http import response_byte_limit
         from shared.provider_read import ProviderReadError
-        answer, gone = None, False
+        answer = gone = None
         try:
             with response_byte_limit(65536):
                 answer = await self.g._get(f"{scope['base_url']}/{scope['folder_id']}", on_activity=self.on_progress)
@@ -1754,7 +1755,7 @@ class _DurableArchiveWalker:
             if not isinstance(exc, (httpx.HTTPError, ArchivePageError, ProviderReadError, asyncio.TimeoutError)) \
                     and type(exc).__name__ != 'GraphRetryExhaustedError':
                 raise
-            gone = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None)) == 404
+            gone = facts if (facts := graph_error(exc))['status'] == 404 else None
         return await self.ledger.settle_at_home(scope, answer, gone=gone)
 
     async def run(self):
@@ -1788,6 +1789,11 @@ class _DurableArchiveWalker:
                         if await self._ask_home(scope):
                             continue
                         asking = False
+                    if scope['phase'] == 'tree' and scope['folder_id']:     # one folder, not a list
+                        from shared.provider_http import response_byte_limit
+                        with response_byte_limit(65536):
+                            await self.ledger.place(scope, await self.g._get(scope['next_url'], on_activity=self.on_progress))
+                        continue
                     async def sink(page, request_url):
                         # scope describes the original claim across every callback in the walk.
                         if (scope['phase'] == 'root' and request_url == scope.get('base_url')
@@ -1828,12 +1834,13 @@ class _DurableArchiveWalker:
                     # A 502/504 is often transient: a few turns, counted on the folder, then the same.
                     cause = deferred.__cause__
                     status = getattr(cause, 'status_code', None)
-                    if status == 500 or (status in (502, 504) and await self.ledger.gateway_deferral(scope) >= 3):
+                    if (status == 500 or (status in (502, 504) and await self.ledger.gateway_deferral(scope) >= 3)
+                            or status and scope['phase'] == 'tree' and await self.ledger.list_deferral(scope, cause.retry_after)):
                         if asking:      # no answer: the next turn reads the items here
                             await self.ledger.settle_at_home(scope, None)
                             raise
                         await self.ledger.fail_scope(scope, ProviderReadError(
-                            'provider_server_error' if status == 500 else 'provider_gateway_error',
+                            'provider_server_error' if status == 500 else 'provider_throttle' if status == 429 else 'provider_gateway_error',
                             status=status, retry_after=cause.retry_after))
                     raise
                 except (httpx.HTTPError, ArchivePageError, ProviderReadError, asyncio.TimeoutError) as exc:
@@ -2039,7 +2046,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
             summary = await ledger.summary(census_only=True)
         if not several and summary['folders_failed'] > getattr(settings, 'ARCHIVE_MAX_FOLDER_FAILURES', 100):
             raise EnumerationFailed('archive coverage gaps exceeded the configured failure cap')
-        if summary['folders_failed'] and not summary['items_enumerated']:
+        if summary['folders_failed'] and not summary['items_enumerated'] and {f['phase'] for f in summary['folder_failures']} != {'tree'}:
             raise EnumerationFailed('archive census has no recoverable items and unresolved folders')
         mark_progress('archive classify', done=0, total=summary['items_enumerated'])
         await ledger.classify(prior_id, force_full=force_full, copy_collection=copy_capture)

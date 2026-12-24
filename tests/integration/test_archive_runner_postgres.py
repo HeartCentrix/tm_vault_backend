@@ -96,7 +96,8 @@ async def run(store, monkeypatch, source, *, pause=0):
         await asyncio.sleep(pause)
         ledger = ArchiveCapture(store.factory, fence)
         ledger.generation = UUID(snapshot.extra_data['archive_capture']['generation'])
-        receipts = await ledger.commit_rows([content_row(store, ledger, iid=item['id']) for item, _ in pairs])
+        receipts = await ledger.commit_rows([{**content_row(store, ledger, iid=item['id']), 'parent_external_id': item['_folder_id']}
+            for item, _ in pairs])
         stats['export_active'] -= 1
         return receipts
     result = await archive.run_archive_backup(source, resource, snapshot, tenant, settings=settings(),

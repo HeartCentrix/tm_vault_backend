@@ -1,10 +1,10 @@
 """The final gate of an archive over three mailboxes, 1,000 folders and 1.1 million items, next to the build before it
-(de18e14b) on the same rows. Run only against a disposable PostgreSQL instance: TMVAULT_REPEAT_SCALE=1."""
+(de18e14b) on the same rows, and the overlay of its next backup when the list of all folders does not answer. Run only against a disposable PostgreSQL instance: TMVAULT_REPEAT_SCALE=1."""
 import os
 from time import monotonic
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from shared import archive_capture, models
 from test_archive_capture_postgres import BASE as MAIN, capture
@@ -39,24 +39,27 @@ STORED = """
 OBSERVED = """
     INSERT INTO archive_item_work (snapshot_id, capture_generation, scope_key, scope_generation, external_id, location, folder_id, change_key,
         item_type, size, display_path, page_ordinal, state, receipt_item_id, receipt)
-    SELECT :sid, :gen, f.scope_key, 1, s.external_id, f.base_url, f.folder_id, 'a', 'IPM.Note', 3, f.display_path, 1, 'stored', s.id,
-        json_build_object('kind','export','change_key','a','hash',s.content_hash,'size',3,'blob_path',s.blob_path,'backend_id',s.backend_id::text,
-            'encryption_key_id',NULL,'backup_version',1)
-    FROM snapshot_items s JOIN archive_folder_work f ON f.snapshot_id=:sid AND f.phase='items' AND f.folder_id=s.parent_external_id WHERE s.snapshot_id=:sid"""
+    SELECT :sid, :gen, f.scope_key, 1, s.external_id, f.base_url, f.folder_id, 'a', 'IPM.Note', 3, f.display_path, 1, :state, CASE WHEN :state='stored' THEN s.id END,
+        CASE WHEN :state='stored' THEN json_build_object('kind','export','change_key','a','hash',s.content_hash,'size',3,'blob_path',s.blob_path,'backend_id',s.backend_id::text,
+            'encryption_key_id',NULL,'backup_version',1) ELSE '{}'::json END
+    FROM snapshot_items s JOIN archive_folder_work f ON f.snapshot_id=:sid AND f.phase='items' AND f.folder_id=s.parent_external_id WHERE s.snapshot_id=:base"""
+
+
+async def fill(store, ledger, base, state, items=ITEMS):
+    """The census of ``ledger``'s run over the items stored in ``base``."""
+    p = dict(sid=ledger.fence.snapshot_id, gen=ledger.generation, main=MAIN, aux1=AUX1, aux2=AUX2, folders=FOLDERS, items=items, base=base, state=state,
+             tenant=store.tenant, backend=store.backend, root=archive_capture.digest(MAIN, '', 'root'))
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE archive_folder_work SET state='complete', terminal_page=true WHERE snapshot_id=:sid"), {'sid': p['sid']})
+        for sql in (ROWS, *([STORED] if base == p['sid'] else []), OBSERVED):
+            await db.execute(text(sql.replace(':state', "'" + state + "'")), {k: v for k, v in p.items() if k != 'state' and f':{k}' in sql})
 
 
 @pytest.mark.timeout(1800)
 async def test_the_final_gate_of_a_large_archive_costs_what_it_did(store, monkeypatch):
     ledger = await capture(store)
-    p = dict(sid=ledger.fence.snapshot_id, gen=ledger.generation, main=MAIN, aux1=AUX1, aux2=AUX2, folders=FOLDERS, items=ITEMS,
-             tenant=store.tenant, backend=store.backend, root=archive_capture.digest(MAIN, '', 'root'))
-
-    def used(sql):
-        return {k: v for k, v in p.items() if f':{k}' in sql}
-    async with store.factory.begin() as db:
-        await db.execute(text("UPDATE archive_folder_work SET state='complete', terminal_page=true WHERE snapshot_id=:sid"), used(':sid'))
-        for sql in (ROWS, STORED, OBSERVED):
-            await db.execute(text(sql), used(sql))
+    p = {'sid': ledger.fence.snapshot_id, 'gen': ledger.generation}
+    await fill(store, ledger, p['sid'], 'stored')
 
     async def gate(module):
         start = monotonic()
@@ -77,7 +80,42 @@ async def test_the_final_gate_of_a_large_archive_costs_what_it_did(store, monkey
         async with store.factory.begin() as db:
             await db.execute(text('SET LOCAL enable_nestloop = off'))
             start = monotonic()
-            assert (await db.execute(text(archive_capture._FINAL_GATE), used(':sid :gen'))).one() == (True, 0)
+            assert (await db.execute(text(archive_capture._FINAL_GATE), p)).one() == (True, 0)
             alone.append(monotonic() - start)
     print(f'GATE de18e14b={[round(t, 2) for t in old]} this={[round(t, 2) for t in new]} new statement={[round(t, 4) for t in alone]}')
     assert min(alone) < 1 and min(new) <= 1.2 * min(old)
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize('answered', [True, False], ids=['answers', 'does not answer'])
+async def test_the_overlay_of_a_large_archive_keeps_what_an_unanswered_list_left_out(store, answered, items=500_000):
+    """The folder of 500 items is missing in the second run. (Half a million items: the test database has 3 GB.)"""
+    first = await capture(store)
+    async with store.factory.begin() as db:
+        await db.execute(text(STORED), dict(sid=first.fence.snapshot_id, tenant=store.tenant, backend=store.backend, folders=FOLDERS, items=items))
+        await db.execute(text("UPDATE snapshots SET status='COMPLETED', item_count=:n WHERE id=:s"), {'n': items, 's': first.fence.snapshot_id})
+    ledger = await capture(store)
+    await fill(store, ledger, first.fence.snapshot_id, 'copy_pending', items)
+    async with store.factory.begin() as db:
+        gone = {'s': ledger.fence.snapshot_id}
+        await db.execute(text("DELETE FROM archive_item_work WHERE snapshot_id=:s AND folder_id='own1'"), gone)
+        await db.execute(text("DELETE FROM archive_folder_work WHERE snapshot_id=:s AND phase='items' AND folder_id='own1'"), gone)
+        db.add(models.ArchiveFolderWork(snapshot_id=ledger.fence.snapshot_id, capture_generation=ledger.generation, scope_key='list', phase='tree', base_url=MAIN,
+                                        folder_id='', state='complete' if answered else 'unresolved', evidence={}))
+    async with store.factory.begin() as db:
+        await db.execute(text('ANALYZE archive_item_work, snapshot_items'))
+    took, engine = [], store.factory.kw['bind'].sync_engine
+
+    @event.listens_for(engine, 'before_cursor_execute')
+    def begin(conn, cursor, statement, parameters, context, many):
+        context.begun = monotonic()
+
+    @event.listens_for(engine, 'after_cursor_execute')
+    def end(conn, cursor, statement, parameters, context, many):
+        if 'INSERT INTO snapshot_overlay_removals' in statement:
+            took.append(monotonic() - context.begun)
+    assert await ledger._overlay(first.fence.snapshot_id)
+    async with store.factory() as db:
+        removed = await db.scalar(text('SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id=:s'), gone)
+    print(f'OVERLAY list answered={answered}: removals {took[0]:.1f} s, removed={removed}')
+    assert removed == (items // FOLDERS if answered else 0) and took[0] < 60

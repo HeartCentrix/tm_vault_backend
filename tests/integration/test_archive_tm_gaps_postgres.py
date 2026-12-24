@@ -55,6 +55,8 @@ class Tm(Source):
             if self.metadata == 'timeout':
                 raise httpx.ReadTimeout('timed out')
             return {'id': url.rsplit('/', 1)[-1] + '-alias', 'childFolderCount': 1, 'totalItemCount': 0}
+        if url == BASE + '/delta':     # the main archive's list of all folders names nothing new
+            return await on_page({'value': [], '@odata.deltaLink': url + '?$deltatoken=end'}, url)
         if url == OTHER:   # the auxiliary mailbox 'aa' names is walked as its own location
             return await on_page({'value': []}, url)
         if url == BASE:
