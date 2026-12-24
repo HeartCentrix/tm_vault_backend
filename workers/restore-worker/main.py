@@ -22,6 +22,7 @@ from typing import Dict, List, Any, Optional, Sequence, Tuple, NamedTuple
 from pathlib import Path
 from time import monotonic
 from contextlib import asynccontextmanager, suppress
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aio_pika
 from aio_pika import Message, IncomingMessage
 import httpx
@@ -620,6 +621,35 @@ def _all_day_in_series_zone(series: dict, payload: dict) -> dict:
     if not zone or "://" in zone or not payload.get("isAllDay"):    # tzone://...: a zone only Outlook knows
         return payload
     return {**payload, **{k: {**payload[k], "timeZone": zone} for k in ("start", "end") if payload.get(k)}}
+
+
+# A time zone somebody made himself. Microsoft hands it out like this and refuses it back (400, real tenant 2026-12-25).
+_LOST_ZONE = "tzone://Microsoft/Custom"
+
+
+def _series_zone(event: dict) -> str:
+    return ((event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone") or ""
+
+
+def _zone_that_fits(series: dict, starts: List[dict], zones: List[str]) -> Optional[str]:
+    """The first of ``zones`` (Windows names) that explains the days of a series whose own zone is lost: on its first day's
+    date, every day at the same time of day, also right before and after a clock change. Without a clock change between
+    its days nothing tells the zones apart: None."""
+    from tzlocal.windows_tz import win_tz   # Windows name -> IANA name; installed with APScheduler
+    starts = [series.get("start"), *starts]
+    if not all(at and at.get("dateTime") and at.get("timeZone") == "UTC" for at in starts):     # Microsoft's answer to the backup
+        return None
+    days = [datetime.fromisoformat(at["dateTime"][:19]).replace(tzinfo=timezone.utc) for at in starts]
+    for name in zones:
+        try:
+            zone = ZoneInfo(win_tz.get(name, name))
+        except (ZoneInfoNotFoundError, ValueError):
+            continue
+        local = [day.astimezone(zone) for day in sorted(days)]
+        if (len({day.time() for day in local}) == 1 and str(days[0].astimezone(zone).date()) == series["recurrence"]["range"].get("startDate")
+                and any(a.utcoffset() != b.utcoffset() and (b - a).days <= 14 for a, b in zip(local, local[1:]))):
+            return name
+    return None
 
 
 def _occurrence_day(event: dict) -> Optional[str]:
@@ -5521,20 +5551,25 @@ class RestoreWorker:
 
     async def _changed_days_by_series(self, session, resource, items, message, spec) -> Dict[str, List[SnapshotItem]]:
         """{external id of a series in ``items``: its moved and edited days (Graph: exceptions)}. They are rows of their own,
-        so a series picked by hand comes without them: they are read from the restore point it was picked in."""
+        so a series picked by hand comes without them: they are read from the restore point it was picked in. A series
+        whose time zone is lost gets the zone its days fit, of those the other series of the calendar have."""
         def event_of(item):
             found = self._get_item_metadata(item).get("raw") if item.item_type == "CALENDAR_EVENT" else None
             return found if isinstance(found, dict) else {}
         days: Dict[str, List[SnapshotItem]] = {it.external_id: [] for it in items if event_of(it).get("type") == "seriesMaster"}
         if not days:
             return days
-        held, plain = set(), set()
+        held, plain, zones = set(), set(), Counter()
+        lost = {it.external_id: (event_of(it), []) for it in items if _series_zone(event_of(it)) == _LOST_ZONE}
 
         def keep(rows):
             for row in rows:
                 event = event_of(row)
                 if event.get("type") == "occurrence":
                     plain.add(row.external_id)
+                    if event.get("seriesMasterId") in lost:
+                        lost[event["seriesMasterId"]][1].append(event.get("start"))
+                zones[_series_zone(event)] += 1
                 if event.get("type") == "exception" and event.get("seriesMasterId") in days and row.id not in held:
                     held.add(row.id)
                     days[event["seriesMasterId"]].append(row)
@@ -5549,6 +5584,12 @@ class RestoreWorker:
                     item_types={"CALENDAR_EVENT"}, excluded_item_ids=spec.get("excludedItemIds"),
                 ):
                     keep(batch)
+        for series, starts in lost.values():     # from here on it repeats in a zone Microsoft takes; no zone: it is refused, and named
+            zone = "UTC" if series.get("isAllDay") else _zone_that_fits(series, starts, [z for z, _ in zones.most_common() if z])
+            if zone:
+                series["recurrence"]["range"]["recurrenceTimeZone"] = zone      # the row in memory only
+                for key in ("originalStartTimeZone", "originalEndTimeZone"):
+                    series.pop(key, None)
         # Moving a whole series makes its changed days plain again, under the same id.
         return {series: [row for row in rows if row.external_id not in plain] for series, rows in days.items()}
 

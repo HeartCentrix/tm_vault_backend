@@ -41,7 +41,9 @@ rw = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = rw
 _spec.loader.exec_module(rw)
 
-ZONES = {"UTC": "UTC", "Pacific Standard Time": "America/Los_Angeles", "New Zealand Standard Time": "Pacific/Auckland"}
+ZONES = {"UTC": "UTC", "Pacific Standard Time": "America/Los_Angeles", "New Zealand Standard Time": "Pacific/Auckland",
+         "Romance Standard Time": "Europe/Paris", "Eastern Standard Time": "America/New_York"}
+CUSTOM = "tzone://Microsoft/Custom"
 UTC = timezone.utc
 KEY = restore_passes.RESTORE_KEY_PROP
 
@@ -178,6 +180,8 @@ class Exchange:
             self.files.append((path.rsplit("/", 1)[0], body["name"]))
             return httpx.Response(201, json={"id": "file"})
         if request.method == "POST":
+            if CUSTOM in json.dumps(body):       # real tenant, 2026-12-25
+                return httpx.Response(400, json={"error": {"code": "TimeZoneNotSupportedException", "message": "A valid TimeZone value"}})
             return httpx.Response(201, json={"id": self.create(body)})
         if request.method == "PATCH":
             error = self.change(path, body)
@@ -474,7 +478,7 @@ def test_many_days_moved_into_each_others_place_take_a_few_requests_each(days):
     assert target.view() == source.view() and status == "COMPLETED" and len(target.requests) < 6 * n
 
 
-@pytest.mark.parametrize("zone", ["tzone://Microsoft/Custom", "tzone://Microsoft/Utc"])
+@pytest.mark.parametrize("zone", ["tzone://Microsoft/Utc", "tzone://Microsoft/Other"])
 def test_an_all_day_series_in_a_zone_only_outlook_knows_is_sent_as_before(zone):
     times = {"start": {"dateTime": "2026-09-14T00:00:00.0000000", "timeZone": "UTC"}, "end": {"dateTime": "2026-09-15T00:00:00.0000000", "timeZone": "UTC"}}
     raw = {"id": "old", "type": "seriesMaster", "isAllDay": True, "cancelledOccurrences": [], **times,
@@ -524,3 +528,109 @@ def test_a_single_event_is_sent_exactly_as_before():
     _, status, _ = _restore(answer, [item])
     [(method, body)] = seen
     assert (method, body["start"], body["end"], status) == ("POST", raw["start"], raw["end"], "COMPLETED")
+
+
+# ---- a series in a time zone somebody made himself: Microsoft hands it out as tzone://Microsoft/Custom and refuses it back ----
+
+def _custom_zone(first="2026-09-28T17:30:00", last="2026-09-28T18:00:00", zone="Pacific Standard Time", count=10, neighbour="Pacific Standard Time",
+                 **more):
+    """(the calendar, its backup rows): one series whose zone is lost, and one other series of the calendar in ``neighbour``."""
+    source = Exchange()
+    sid = source.create(_weekly(first, last, zone, count=count, **more))
+    items = source.backup(sid, originalStartTimeZone=CUSTOM, originalEndTimeZone=CUSTOM)
+    items[0].extra_data["raw"]["recurrence"] = json.loads(json.dumps(source.series[sid]["body"]["recurrence"]).replace(zone, CUSTOM))
+    if neighbour:
+        other = Exchange()
+        rows = other.backup(other.create(_weekly("2026-09-29T09:00:00", "2026-09-29T09:30:00", neighbour, count=3)))
+        for row in rows:
+            raw = row.extra_data["raw"]
+            row.external_id = raw["id"] = raw["id"].replace("old", "other")
+            raw["seriesMasterId"] = "other" if raw["type"] != "seriesMaster" else None
+            raw["cancelledOccurrences"] = []
+        items += rows
+    return source, sid, items
+
+
+def _of(target, subject_of):
+    return [v for v in target.view() if v[0] in {w[0] for w in subject_of.view()}]
+
+
+def test_a_series_in_a_lost_zone_comes_back_in_the_zone_its_days_fit():
+    source, sid, items = _custom_zone()          # 28 September to 30 November: the clock changes on 1 November
+    target = Exchange()
+    _, status, failed = _restore(target, items)
+    assert (status, failed) == ("COMPLETED", []) and _of(target, source) == source.view()
+    zones = [r[2]["recurrence"]["range"]["recurrenceTimeZone"] for r in target.requests if r[0] == "POST"]
+    assert zones == ["Pacific Standard Time"] * 2 and CUSTOM not in json.dumps([r[2] for r in target.requests])
+
+
+def test_its_moved_and_cancelled_days_come_back_too_also_after_an_interruption():
+    source = Exchange()
+    sid = source.create(_weekly("2026-09-28T17:30:00", "2026-09-28T18:00:00", "Pacific Standard Time", count=10))
+    days = [d["id"] for d in source.series[sid]["days"]]
+    assert source.change(days[1], _at("2026-10-07T08:00:00", "2026-10-07T09:15:00")) is None
+    source.series[sid]["days"][1]["moved"] = True
+    source(httpx.Request("DELETE", f"https://graph.microsoft.com/v1.0/users/u/events/{days[3]}"))
+    _, _, neighbours = _custom_zone()
+    items = [*source.backup(sid), *(i for i in neighbours if i.external_id.startswith("other"))]
+    items[0].extra_data["raw"]["recurrence"] = json.loads(json.dumps(source.series[sid]["body"]["recurrence"]).replace("Pacific Standard Time", CUSTOM))
+    fresh = json.dumps([i.extra_data for i in items])
+    target = Exchange()
+
+    class Killed(BaseException):
+        pass
+
+    def dies(request):
+        if len(target.requests) == 2:
+            raise Killed
+        return target(request)
+    with pytest.raises(Killed):
+        _restore(dies, items)
+    for item, extra in zip(items, json.loads(fresh)):       # the next run reads its rows again
+        item.extra_data = extra
+    _, status, failed = _restore(target, items, resumed=True)
+    assert (status, failed) == ("COMPLETED", []) and _of(target, source) == source.view()
+
+
+@pytest.mark.parametrize("case", [
+    pytest.param({"first": "2026-09-28T10:00:00", "last": "2026-09-28T10:30:00", "neighbour": "Romance Standard Time"},
+                 id="the only zone of the calendar changes its clock a week earlier"),
+    pytest.param({"neighbour": None}, id="no zone in the calendar"),
+    pytest.param({"count": 3}, id="no clock change between its days"),
+])
+def test_a_series_whose_zone_nobody_can_tell_is_named(case):
+    """Half of the year would be an hour wrong, without a word."""
+    source, sid, items = _custom_zone(**case)
+    target = Exchange()
+    _, status, failed = _restore(target, items)
+    assert status in ("PARTIAL", "FAILED") and [f["external_id"] for f in failed] == ["old"] and "400" in failed[0]["reason"]
+    assert len(target.series) == (0 if "neighbour" in case and not case["neighbour"] else 1)
+
+
+@pytest.mark.parametrize("start", [None, {}, {"dateTime": "2026-10-12T17:30:00.0000000", "timeZone": "Pacific Standard Time"}])
+def test_a_day_without_a_usable_time_does_not_stop_the_restore(start):
+    source, sid, items = _custom_zone()
+    items[3].extra_data["raw"]["start"] = start
+    _, status, failed = _restore(Exchange(), items)
+    assert status == "PARTIAL" and [f["external_id"] for f in failed] == ["old"]      # the other series is back
+
+
+def test_a_zone_that_changes_its_clock_on_the_same_day_does_as_well_unless_the_date_differs():
+    """09:00 in New York is 06:00 in Los Angeles all year. But 01:00 on Tuesday is still Monday there: every day would move."""
+    source, sid, items = _custom_zone("2026-09-29T09:00:00", "2026-09-29T09:30:00", "Eastern Standard Time")
+    target = Exchange()
+    _, status, failed = _restore(target, items)
+    assert (status, failed) == ("COMPLETED", []) and _of(target, source) == source.view()
+    source, sid, items = _custom_zone("2026-09-29T01:00:00", "2026-09-29T01:30:00", "Eastern Standard Time")
+    target = Exchange()
+    _, status, failed = _restore(target, items)
+    assert status == "PARTIAL" and [f["external_id"] for f in failed] == ["old"] and len(target.series) == 1
+
+
+def test_an_all_day_series_in_a_lost_zone_has_no_clock_to_miss():
+    source, sid, items = _custom_zone("2026-09-14T00:00:00", "2026-09-15T00:00:00", isAllDay=True, neighbour=None)
+    target = Exchange()
+    _, status, failed = _restore(target, items)
+    assert (status, failed) == ("COMPLETED", []) and target.view() == source.view()
+    assert CUSTOM not in json.dumps([r[2] for r in target.requests])
+
