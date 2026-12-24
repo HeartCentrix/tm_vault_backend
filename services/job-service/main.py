@@ -16,6 +16,7 @@ from shared.copy_workflow import (
 from shared.copy_observability import copy_work_summaries, copy_work_summary
 
 from sqlalchemy import select, func, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from shared.config import settings
 from shared.cursor_rewind import CURSORS_GIVEN_BACK, give_cursors_back
@@ -780,10 +781,7 @@ async def lifespan(app: FastAPI):
     await startup_router()
     from shared.database import async_session_factory as _copy_factory
     await initialize_copy_guards(_copy_factory)
-    try:
-        await resume_requested_cancels()
-    except Exception as e:
-        print(f"[JOB] resuming requested cancels failed (non-fatal): {e}")
+    resume_cancels = asyncio.create_task(resume_cancels_forever())
     # At-rest encryption hook so blob downloads decrypt (no-op unless
     # BACKUP_ENCRYPTION_* env is configured).
     try:
@@ -796,6 +794,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        resume_cancels.cancel()
         await shutdown_router()
         await message_bus.disconnect()
         await close_db()
@@ -1171,6 +1170,9 @@ async def _revert_snapshot_storage(db: AsyncSession, snapshot) -> dict:
 # A backup statement can hold its job/snapshot rows for up to ARCHIVE_STATEMENT_TIMEOUT_S (archive classify).
 # The cancel request waits this long for them, then answers 202 and finishes in the background.
 CANCEL_LOCK_WAIT_S = 5.0
+_ROWS_BUSY = ("55P03", "40P01")     # lock timeout, deadlock: this attempt cancelled nothing, a later one will
+RESUME_CANCELS_EVERY_S = 60.0
+_finishing: set = set()             # jobs this process is finishing the cancel of
 
 
 def cancel_session_factory():
@@ -1183,24 +1185,40 @@ def _cancel_requested(job) -> bool:
 
 
 async def _finish_cancel(jid: UUID) -> None:
-    """Retry the full cancel until the rows are free. Each attempt waits at most CANCEL_LOCK_WAIT_S, so it
+    """Retry the full cancel until it is done: the user was told so. Each attempt waits at most CANCEL_LOCK_WAIT_S, so it
     never holds the batch advisory lock for long (sibling cancels of the batch wait on it)."""
     from shared.db_retry import first_db_sqlstate
+    if jid in _finishing:
+        return
+    _finishing.add(jid)
+    try:
+        while True:
+            try:
+                async with cancel_session_factory()() as db:
+                    await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S)
+                    await db.commit()
+                return
+            except HTTPException:       # the job is gone
+                return
+            except Exception as exc:
+                if first_db_sqlstate(exc) not in _ROWS_BUSY:
+                    print(f"[JOB_SERVICE] cancel finish job={jid} failed, trying again: {type(exc).__name__}: {exc}", flush=True)
+            await asyncio.sleep(CANCEL_LOCK_WAIT_S)
+    finally:
+        _finishing.discard(jid)
+
+
+async def resume_cancels_forever() -> None:
     while True:
         try:
-            async with cancel_session_factory()() as db:
-                await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S)
-                await db.commit()
-            return
-        except Exception as exc:
-            if first_db_sqlstate(exc) != "55P03":
-                print(f"[JOB_SERVICE] cancel finish job={jid} failed: {type(exc).__name__}: {exc}", flush=True)
-                return
-        await asyncio.sleep(CANCEL_LOCK_WAIT_S)
+            await resume_requested_cancels()
+        except Exception as e:
+            print(f"[JOB] resuming requested cancels failed (non-fatal): {e}")
+        await asyncio.sleep(RESUME_CANCELS_EVERY_S)
 
 
 async def resume_requested_cancels() -> None:
-    """A cancel answered 202 whose finisher died with its process: finish it (startup)."""
+    """A cancel answered 202 whose finisher died with its process, this one or another replica: finish it."""
     async with cancel_session_factory()() as db:
         ids = (await db.scalars(select(Job.id).where(Job.status == JobStatus.CANCELLING,
                                                      Job.result["cancel_requested_at"].isnot(None)))).all()
@@ -1220,7 +1238,7 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
         await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S)
         return None
     except Exception as exc:
-        if first_db_sqlstate(exc) != "55P03":
+        if first_db_sqlstate(exc) not in _ROWS_BUSY:
             raise
     await db.rollback()
     jid = _parse_uuid(job_id, "job_id")
@@ -1390,6 +1408,8 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                     f"{batch_id_t} -> CANCELLED (job {job.id} was already "
                     f"{job.status.value if hasattr(job.status, 'value') else job.status})"
                 )
+        except (SQLAlchemyError, OSError):
+            raise       # the transaction is gone and with it the cancel
         except Exception as _be:
             print(
                 f"[JOB_SERVICE] cancel-on-terminal batch flip for "
@@ -1564,6 +1584,8 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                     f"[JOB_SERVICE] cancel force-flipped batch "
                     f"{batch_id} -> CANCELLED (user-initiated cascade)"
                 )
+    except (SQLAlchemyError, OSError):
+        raise       # the transaction is gone and with it the whole cancel, the job's own part too
     except Exception as _be:
         print(
             f"[JOB_SERVICE] cancel batch finalize for job={job.id} "

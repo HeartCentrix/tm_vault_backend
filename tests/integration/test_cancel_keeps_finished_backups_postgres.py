@@ -97,6 +97,72 @@ async def test_a_backup_that_finishes_while_the_cancel_waits_for_it_is_kept(ops,
     await kept(ops, sid, DONE, "a")
 
 
+@pytest.mark.parametrize("lock", ["resources", "snapshots"])
+@pytest.mark.parametrize("clicked", [JobStatus.RUNNING, JobStatus.COMPLETED])
+async def test_a_batch_cancel_that_meets_a_lock_ends_later_not_never(ops, monkeypatch, clicked, lock):
+    """Another job of the batch is being written to. The cancel answered 204 and had cancelled nothing; begun in the
+    background (the clicked job locked too), it ended without a word and its job stayed CANCELLING."""
+    monkeypatch.setattr(ops.js, "CANCEL_LOCK_WAIT_S", 1)
+    batch, one, other = uuid4(), await ops.resource(), await ops.resource(delta_token="x")
+    job, sibling = await ops.job(one, batch=batch, status=clicked), await ops.job(other, batch=batch)
+    own = await ops.snapshot(job, one, DONE if clicked == JobStatus.COMPLETED else RUNNING, "a")
+    theirs = await ops.snapshot(sibling, other, RUNNING, "b")
+    async with ops.store.factory() as first, ops.store.factory() as second:
+        await first.execute(text("SELECT 1 FROM snapshots WHERE id = :s FOR UPDATE"), {"s": own})
+        await second.execute(text(f"SELECT 1 FROM {lock} WHERE id = :i FOR UPDATE"), {"i": other if lock == "resources" else theirs})
+
+        async def later():
+            await asyncio.sleep(1.5)
+            await first.rollback()
+            await asyncio.sleep(3)
+            await second.rollback()
+        _, answer = await asyncio.gather(later(), ops.cancel(job))
+    assert answer is not None and answer.status_code == 202
+    assert (await ops.row(models.Job, sibling)).status == JobStatus.CANCELLED
+    assert (await ops.row(models.Snapshot, theirs)).status == FAILED
+    if clicked == JobStatus.RUNNING:
+        assert (await ops.row(models.Job, job)).status == JobStatus.CANCELLED
+        assert (await ops.row(models.Snapshot, own)).status == FAILED
+
+
+async def test_a_background_cancel_goes_on_after_a_lost_connection(ops, monkeypatch):
+    monkeypatch.setattr(ops.js, "CANCEL_LOCK_WAIT_S", 0.1)
+    rid, real, calls = await ops.resource(), ops.js._cancel_job, []
+    jid = await ops.job(rid)
+
+    async def cancel(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            raise ConnectionError("the database restarted")
+        return await real(*args, **kwargs)
+    monkeypatch.setattr(ops.js, "_cancel_job", cancel)
+    await asyncio.wait_for(ops.js._finish_cancel(jid), 20)
+    assert len(calls) == 3 and (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED
+    await asyncio.wait_for(ops.js._finish_cancel(uuid4()), 20)      # a job that is gone: nothing to try again
+
+
+async def test_a_job_left_cancelling_is_finished_without_a_restart(ops, monkeypatch):
+    """Its finisher died with another replica of the service, after this one had started."""
+    monkeypatch.setattr(ops.js, "RESUME_CANCELS_EVERY_S", 0.2)
+    look = asyncio.create_task(ops.js.resume_cancels_forever())
+    try:
+        await asyncio.sleep(0.5)
+        rid = await ops.resource()
+        jid = await ops.job(rid)
+        sid = await ops.snapshot(jid, rid, RUNNING, "a")
+        async with ops.store.factory.begin() as db:
+            job = await db.get(models.Job, jid)
+            job.status, job.result = JobStatus.CANCELLING, {"cancel_requested_at": "2026-12-24T10:00:00+00:00"}
+        for _ in range(50):
+            await asyncio.sleep(0.2)
+            if (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED:
+                break
+        assert (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED
+        assert (await ops.row(models.Snapshot, sid)).status == FAILED
+    finally:
+        look.cancel()
+
+
 async def marked_by_the_old_build(ops, status, *rows):
     rid = await ops.resource()
     jid = await ops.job(rid, status=JobStatus.CANCELLED)
