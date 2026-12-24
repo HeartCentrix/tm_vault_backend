@@ -716,7 +716,7 @@ def waits(seconds, times):
 
 
 @pytest.mark.parametrize('question', [ROOT_LIST, MAIN + '/M-ri.Purges/items'], ids=['tree', 'items'])
-@pytest.mark.parametrize('seconds,times,share,note', [(0.05, 3, '900', []), (600, 1, '1.5', [LEFT])], ids=['short', 'longer than its share'])
+@pytest.mark.parametrize('seconds,times,share,note', [(0.05, 3, '900', []), (600, 1, '5', [LEFT])], ids=['short', 'longer than its share'])
 async def test_a_wait_microsoft_asks_for_is_waited_out_within_the_share(store, monkeypatch, worker_module, question, seconds, times, share, note):
     monkeypatch.setenv('PROVIDER_5XX_GIVE_UP_S', share)
     source, wait = Dumpster(), waits(seconds, times)
@@ -776,17 +776,16 @@ async def test_the_tree_keeps_its_worker_although_others_wait(store, monkeypatch
 async def test_a_tree_larger_than_its_share_is_completed_by_the_next_backups_and_nothing_is_exported_twice(store, monkeypatch, worker_module):
     """The first backup after the update: the archive itself as ever, of the tree what fits."""
     await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
-    monkeypatch.setenv('PROVIDER_5XX_GIVE_UP_S', '0.6')
-    exported, held = [], 0
+    exported, held, plain = [], 0, recoverable_items.RecoverableCapture.export_batch
     for run in range(1, 30):
-        source = Dumpster(recoverable={MAIN: {'Deletions': [f'd{n}' for n in range(1000)]}})
-        plain = recoverable_items.RecoverableCapture.export_batch
-
-        async def slowly(self, **kw):
-            await asyncio.sleep(0.05)
-            return await plain(self, **kw)
+        source, batches = Dumpster(recoverable={MAIN: {'Deletions': [f'd{n}' for n in range(1000)]}}), []
         with monkeypatch.context() as patch:
-            patch.setattr(recoverable_items.RecoverableCapture, 'export_batch', slowly)
+            async def until_its_share_is_used_up(self, **kw):
+                batches.append(1)
+                if len(batches) > 12:
+                    patch.setenv('PROVIDER_5XX_GIVE_UP_S', '0')
+                return await plain(self, **kw)
+            patch.setattr(recoverable_items.RecoverableCapture, 'export_batch', until_its_share_is_used_up)
             b = await go(store, monkeypatch, worker_module, source)
         assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == ('COMPLETED', None, 44, 2, True)
         assert len(dumped(b.stored)) > held       # every run brings more
