@@ -57,11 +57,12 @@ _COPY_INTO_TARGET = (
 
 
 async def build_mail_overlay(session, *, resource_id, target_snapshot_id, current_job_id, excluded_paths=(),
-                             tombstoned_ids=(), keep_folder_ids=None, exclude_pathless=False):
+                             tombstoned_ids=(), keep_folder_ids=None, exclude_pathless=False, compact=True):
     """Make ``target_snapshot_id`` an overlay. Returns ``(result, reason)``: ``result`` is a dict
     (carried rows, own rows, removals, base rows, base id) when the overlay was written, else None
     and ``reason`` says why the caller must do the full copy instead. Never commits: the caller
-    commits a result and rolls back a None (the threshold check runs after the writes)."""
+    commits a result and rolls back a None (the threshold check runs after the writes).
+    ``compact=False``: overlay even when a full copy is due (the last try had no time for one)."""
     p = {"tsid": str(target_snapshot_id), "rid": str(resource_id),
          "jid": str(current_job_id) if current_job_id else None,
          "excl_paths": sorted({x for x in (excluded_paths or []) if x}),
@@ -86,7 +87,7 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
     if base is None:
         return None, f"base {p['base']} is not a restorable snapshot"
     max_age = _env_float("MAIL_OVERLAY_MAX_AGE_DAYS", 7.0)
-    if (target.created_at - base.created_at).total_seconds() > max_age * 86400:
+    if compact and (target.created_at - base.created_at).total_seconds() > max_age * 86400:
         return None, f"base {p['base']} is older than {max_age:g} days (compaction)"
 
     await session.execute(text("UPDATE snapshots SET overlay_base_id = CAST(:base AS uuid) "
@@ -128,7 +129,7 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
         "        AND i.item_type IN ('EMAIL', 'EMAIL_ATTACHMENT') AND " + _PRIMARY_TIER.format(a="i") + ") AS base_rows"),
         p)).one()
     ratio = _env_float("MAIL_OVERLAY_MAX_RATIO", 0.25)
-    if sizes.own + sizes.removed > ratio * sizes.base_rows:
+    if compact and sizes.own + sizes.removed > ratio * sizes.base_rows:
         return None, (f"{sizes.own} own + {sizes.removed} removed rows exceed {ratio:g} x "
                       f"{sizes.base_rows} base rows (compaction)")
     # The Recovery anchor stamp is inherited from the exact prior this overlay was built from (a column:

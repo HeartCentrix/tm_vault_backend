@@ -997,7 +997,7 @@ class ProviderWorkRunner:
                             await run_db_transaction(self.factory, lambda db: backup_settlement.recover(
                                 db, ProviderWork, claim.work_id, claim.owner_id, claim.generation))
                     else:
-                        await backup_settlement.run_callback(self.settle_callback, claim.work_id, 60)
+                        await backup_settlement.run_callback(self.settle_callback, claim.work_id, backup_settlement.CALLBACK_SECONDS)
             except asyncio.CancelledError:
                 if self._closing or asyncio.current_task().cancelling() != cancellations:
                     raise

@@ -149,6 +149,9 @@ class _Worker:
         # Parent ordering is exercised with real PostgreSQL separately.
         return True
 
+    async def _mailbox_parts_are_done(self, snapshot_id):
+        return False    # no mailbox: nothing to carry before the status
+
 
 class _Dead(Exception):
     """Stands in for the connection drop that exhausts a retry ladder."""

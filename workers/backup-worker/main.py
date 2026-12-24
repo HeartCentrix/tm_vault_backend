@@ -1730,6 +1730,7 @@ async def _carry_forward_prior_mail_snapshot_items(
     tombstoned_ids: Optional[Iterable[str]] = None,
     keep_folder_ids: Optional[Sequence[str]] = None,
     exclude_pathless: bool = False,
+    overlay: Optional[bool] = None,
 ) -> int:
     """Copy EMAIL / EMAIL_ATTACHMENT pointer rows from this resource's
     immediately-prior backup into the new snapshot (the USER_CHATS model,
@@ -1757,6 +1758,7 @@ async def _carry_forward_prior_mail_snapshot_items(
     target (fresh or carried). Blobs are never reaped by retention, so a
     carried row's blob_path (which embeds the old snapshot id) stays valid.
     Runs under carry_forward_slot_session (herd bound).
+    ``overlay``: None = an overlay unless compaction is due; True = also then; False = copy the rows.
     """
     if not tenant_id or not resource_id or not target_snapshot_id:
         return 0
@@ -1766,18 +1768,18 @@ async def _carry_forward_prior_mail_snapshot_items(
     if keep_fids is not None and not keep_fids:
         return 0  # whitelist given but empty → nothing may be carried
     from shared.mail_overlay import mail_overlay_enabled, try_mail_overlay
-    if mail_overlay_enabled():
+    if overlay is not False and mail_overlay_enabled():
         # Own only what changed since a full base; the full copy below runs when the overlay is not
         # applicable (no prior, compaction, error) and logs why (docs/mail-overlay-snapshots.md).
         # One short transaction bounded by the compaction threshold: no giant-lane slot, so a
         # handler never waits behind full copies for it.
-        overlay = await try_mail_overlay(
+        built = await try_mail_overlay(
             async_session_factory, resource_id=resource_id, target_snapshot_id=target_snapshot_id, current_job_id=current_job_id,
             excluded_paths=excl_paths, tombstoned_ids=excl_ids, keep_folder_ids=keep_fids,
-            exclude_pathless=exclude_pathless,
+            exclude_pathless=exclude_pathless, compact=not overlay,
         )
-        if overlay is not None:
-            return overlay["carried"]
+        if built is not None:
+            return built["carried"]
     # Full copy path: before the copy is registered (its manifest freezes row payloads) or runs.
     await _externalize_prior_mail_attachments(tenant_id, resource_id, target_snapshot_id, current_job_id)
     from shared.copy_workflow import defer_current_copy
@@ -1880,9 +1882,13 @@ async def _carry_forward_prior_mail_snapshot_items(
         r2 = await s.execute(text(attachment_sql), params)
         from shared.snapshot_reuse import stamp_from_prior
         await stamp_from_prior(s, target_snapshot_id, prior_id)
-        await s.execute(text(   # mail_turn_resume.mail_read_is_over
+        marked = await s.execute(text(   # mail_turn_resume.mail_read_is_over
             "UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-            "|| jsonb_build_object('mail_carried', true))::json WHERE id = :tsid"), params)
+            "|| jsonb_build_object('mail_carried', true))::json WHERE id = :tsid AND overlay_base_id IS NULL "
+            "AND reuse_of_snapshot_id IS NULL AND extra_data->>'mail_carried' IS NULL"), params)
+        if not marked.rowcount:     # taken for dead and carried by another worker meanwhile
+            await s.rollback()
+            return 0
         await s.commit()
         copied = (r1.rowcount or 0) + (r2.rowcount or 0)
         try:
@@ -3041,6 +3047,12 @@ def name_mail_folders(lost: Dict[str, int]) -> str:
     paths = sorted(lost, key=lambda p: (-lost[p], p))
     return ", ".join(f"{p} (holds {lost[p]:,} items)" if lost[p] else p for p in paths[:3]) + (
         f" +{len(paths) - 3} more" if len(paths) > 3 else "")
+
+
+def _mail_carry_open(snapshot) -> bool:
+    """The carry of a mailbox in parts was begun and is not in: another worker is at it, or was cut off."""
+    extra = getattr(snapshot, "extra_data", None) or {}
+    return bool(extra.get("mail_carry_forward_pending") and not extra.get("mail_carry_forward_failed"))
 
 
 def mail_folder_gaps(lost: Dict[str, int]) -> Dict[str, Any]:
@@ -6892,7 +6904,8 @@ class BackupWorker:
                 await self._finalize_partitioned_snapshot(snapshot.id, job_id=job.id)
             async with async_session_factory() as session:
                 current = await session.get(Snapshot, snapshot.id)
-                if current.status not in (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL, SnapshotStatus.FAILED, SnapshotStatus.SKIPPED):
+                if (current.status not in (SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL, SnapshotStatus.FAILED, SnapshotStatus.SKIPPED)
+                        or _mail_carry_open(current)):
                     return False
                 try:
                     if await resource_progress.first_done(async_session_factory, 'provider_work', work_id):
@@ -20486,7 +20499,8 @@ class BackupWorker:
                     "       s.extra_data->>'mail_carry_forward_pending', "
                     "       s.extra_data->>'cancelled_at', "
                     "       s.extra_data->>'mail_carry_forward_failed', "
-                    "       s.extra_data->>'mail_rewind_keys' "
+                    "       s.extra_data->>'mail_rewind_keys', "
+                    "       s.extra_data->>'copy_required_failed' "
                     "  FROM snapshots s "
                     " WHERE s.resource_id = CAST(:rid AS uuid) "
                     "   AND s.id IS DISTINCT FROM CAST(:cur AS uuid) "
@@ -20501,6 +20515,9 @@ class BackupWorker:
                     "                    WHERE spl.snapshot_id = s.id "
                     "                      AND spl.status IN ('QUEUED', 'CLAIMED', 'IN_PROGRESS')) "
                     "   AND (COALESCE(s.extra_data->>'mail_union_carry_claimed', 'false') <> 'true' "
+                    # no later run copies from it, yet its shards' cursors moved
+                    "        OR (COALESCE(s.extra_data->>'copy_required_failed', 'false') = 'true' "
+                    "            AND COALESCE(s.extra_data->>'mail_carry_forward_failed', 'false') <> 'true') "
                     "        OR (COALESCE(s.extra_data->>'mail_carry_forward_pending', 'false') = 'true' "
                     # claimed+pending is an in-flight carry until the claim is
                     # older than any realistic giant-slot wait + copy
@@ -20528,9 +20545,9 @@ class BackupWorker:
                 f"lookup failed: {type(_q_err).__name__}: {_q_err}"
             )
             return
-        for _sid, _status, _claimed, _pending, _cancelled, _failed, _rewind_keys in rows:
+        for _sid, _status, _claimed, _pending, _cancelled, _failed, _rewind_keys, _no_source in rows:
             try:
-                if _status == "FAILED" or _cancelled or str(_failed) == "true" or _rewind_keys or (
+                if _status == "FAILED" or _cancelled or str(_no_source) == "true" or str(_failed) == "true" or _rewind_keys or (
                     str(_claimed) == "true" and str(_pending) == "true"
                 ):
                     # never a prior (or crashed mid-carry): rewind FIRST; the
@@ -20696,31 +20713,42 @@ class BackupWorker:
         return ok
 
     async def _carry_forward_partitioned_user_mail_inner(
-        self, snapshot_id: uuid.UUID,
+        self, snapshot_id: uuid.UUID, overlay: Optional[bool] = None,
     ) -> int:
         """Body of the winning-finalize union carry; see the wrapper for the
         contract. Claim-FIRST: the one-shot claim also sets
         mail_carry_forward_pending, so from the first statement on the
         snapshot is excluded as a prior until the copy lands (or the marker
-        is cleared on a legitimate no-op exit)."""
+        is cleared on a legitimate no-op exit). A claim still pending after
+        the closing step's time limit was cut off with it, and is taken over:
+        the inputs are fixed once every shard is done, so the carry can be
+        done again, or finished where only its closing is missing."""
+        from shared.backup_settlement import CALLBACK_SECONDS
         async with async_session_factory() as s:
             claimed = (await s.execute(text(
+                "WITH was AS (SELECT id, COALESCE(extra_data->>'mail_union_carry_claimed', 'false') = 'true' AS claimed "
+                "               FROM snapshots WHERE id = CAST(:sid AS uuid) FOR NO KEY UPDATE) "
                 "UPDATE snapshots "
                 "   SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
                 "       || '{\"mail_union_carry_claimed\": true, "
                 "           \"mail_carry_forward_pending\": true}'::jsonb "
                 "       || jsonb_build_object('mail_union_carry_claimed_at', "
                 "            to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')))::json "
-                " WHERE id = CAST(:sid AS uuid) "
-                "   AND COALESCE(extra_data->>'mail_union_carry_claimed', 'false') <> 'true' "
+                "  FROM was WHERE snapshots.id = was.id "
+                "   AND (NOT was.claimed OR ("
+                "        COALESCE(extra_data->>'mail_carry_forward_pending', 'false') = 'true' "
+                "        AND COALESCE(extra_data->>'mail_carry_forward_failed', 'false') <> 'true' "
+                "        AND (extra_data->>'mail_union_carry_claimed_at')::timestamp "
+                "            < (NOW() AT TIME ZONE 'UTC') - make_interval(secs => CAST(:limit AS integer)))) "
                 "   AND EXISTS (SELECT 1 FROM resources r "
                 "                WHERE r.id = snapshots.resource_id "
                 "                  AND r.type::text = 'USER_MAIL') "
-                " RETURNING id"
-            ), {"sid": str(snapshot_id)})).first()
+                " RETURNING was.claimed"
+            ), {"sid": str(snapshot_id), "limit": CALLBACK_SECONDS})).first()
             await s.commit()
         if claimed is None:
             return 0  # a sibling finalizer already owns the union carry
+        taken_over = bool(claimed[0])
         async with async_session_factory() as s:
             head = (await s.execute(text(
                 "SELECT r.tenant_id, s.resource_id, s.job_id, r.type::text, "
@@ -20834,7 +20862,12 @@ class BackupWorker:
             # No shard re-bootstrapped a folder or saw a delete, and no shard
             # wrote a row (checked by the reuse itself): point, don't copy.
             from shared.mail_snapshot_reuse import reuse_if_unchanged
-            _reused = await reuse_if_unchanged(
+            from shared.mail_turn_resume import mail_read_is_over
+            _reused = False
+            if taken_over:   # the copy may be in, and only its closing missing
+                async with async_session_factory() as s:
+                    _reused = mail_read_is_over(await s.get(Snapshot, snapshot_id))
+            _reused = _reused or await reuse_if_unchanged(
                 async_session_factory,
                 unchanged=not union_paths and not union_tombs
                 and all(bool(cf.get("resumed_any")) for cf in recorded),
@@ -20848,6 +20881,8 @@ class BackupWorker:
                 current_job_id=head[2],
                 excluded_paths=sorted(union_paths),
                 tombstoned_ids=union_tombs,
+                # A copy that was cut off can be cut off again: the second try overlays, compaction due or not.
+                overlay=True if taken_over else overlay,
             )
             from shared.copy_workflow import DeferredCopy
             if isinstance(copied, DeferredCopy):
@@ -20898,7 +20933,7 @@ class BackupWorker:
             return 0
 
     async def _carry_forward_partitioned_user_mail(
-        self, snapshot_id: uuid.UUID,
+        self, snapshot_id: uuid.UUID, overlay: Optional[bool] = None,
     ) -> int:
         """Winning-finalize carry for a PARTITIONED USER_MAIL snapshot: union
         every MAIL_FOLDERS shard's recorded exclusions + tombstones and copy the
@@ -20924,7 +20959,7 @@ class BackupWorker:
         if not mail_carry_forward_enabled():
             return 0
         try:
-            return await self._carry_forward_partitioned_user_mail_inner(snapshot_id)
+            return await self._carry_forward_partitioned_user_mail_inner(snapshot_id, overlay)
         except Exception as _pre_err:
             print(
                 f"[{self.worker_id}] [PARTITION FINALIZE] union carry errored for "
@@ -20946,6 +20981,16 @@ class BackupWorker:
                     {"mail_carry_forward_failed": True, "mail_carry_forward_pending": True},
                 )
             return 0
+
+    async def _mailbox_parts_are_done(self, snapshot_id: uuid.UUID) -> bool:
+        """An open USER_MAIL snapshot whose parts are all terminal, at least one of them COMPLETED."""
+        async with async_session_factory() as s:
+            return bool(await s.scalar(text(
+                "SELECT bool_and(sp.status IN ('COMPLETED', 'FAILED')) AND bool_or(sp.status = 'COMPLETED') "
+                "  FROM snapshots s JOIN resources r ON r.id = s.resource_id "
+                "  JOIN snapshot_partitions sp ON sp.snapshot_id = s.id "
+                " WHERE s.id = CAST(:sid AS uuid) AND s.status = 'IN_PROGRESS' AND r.type::text = 'USER_MAIL'"
+            ), {"sid": str(snapshot_id)}))
 
     async def _finalize_partitioned_snapshot(
         self,
@@ -21017,7 +21062,9 @@ class BackupWorker:
                 preempted = copy_snapshot.status != SnapshotStatus.IN_PROGRESS
                 try:
                     if (not preempted and int(counts[2] or 0) > 0
-                        and not (copy_snapshot.extra_data or {}).get("mail_union_carry_claimed")):
+                        and (not (copy_snapshot.extra_data or {}).get("mail_union_carry_claimed")
+                             or _mail_carry_open(copy_snapshot)
+                             or (copy_snapshot.extra_data or {}).get("copy_mail_cursor_states"))):
                         await self._carry_forward_partitioned_user_mail(snapshot_id)
                         waiting = await self._seal_copy_handoff(copy_snapshot, {"resume_kind": "partition_union"})
                         if waiting is not None:
@@ -21045,6 +21092,11 @@ class BackupWorker:
                     await self._publish_copy_mail_state(copy_snapshot, failed=True)
                     if not await self._rewind_failed_partitioned_user_mail(snapshot_id):
                         raise RuntimeError("failed union cursor rewind did not complete")
+            elif await self._mailbox_parts_are_done(snapshot_id):
+                # Before the status, as with copy work: cut off here, the mailbox is
+                # not COMPLETED without its unchanged mail, and the next try goes on.
+                # Copied in full, as a COMPLETED snapshot always was (no overlay on those).
+                await self._carry_forward_partitioned_user_mail(snapshot_id, overlay=False)
         async with async_session_factory() as receipt_session:
             if not await presentation_ready(receipt_session, snapshot_id):
                 return None
@@ -21095,6 +21147,7 @@ class BackupWorker:
                               THEN 'PARTIAL'::snapshotstatus
                             WHEN c.completed = 0 THEN 'FAILED'::snapshotstatus
                             WHEN c.failed > 0 OR c.lossy > 0
+                              OR s.extra_data->>'mail_carry_forward_failed' = 'true'
                               OR s.extra_data->>'copy_required_failed' = 'true'
                               OR ((s.extra_data->>'chat_inventory_format' = '1'
                                    OR s.extra_data->'entra_coverage_gaps' IS NOT NULL)
@@ -21149,6 +21202,9 @@ class BackupWorker:
                                COALESCE(
                                    (s.extra_data->>'partition_reconciled')::bool,
                                    false
+                               -- given up without the unchanged mail (backup_settlement.recover)
+                               ) OR (s.status = 'FAILED' AND s.extra_data->>'copy_required_failed' = 'true'
+                                     AND COALESCE(s.extra_data->>'mail_carry_forward_failed', 'false') = 'true'
                                ) AS already_done
                           FROM snapshots s
                           CROSS JOIN LATERAL (
@@ -21249,6 +21305,10 @@ class BackupWorker:
                         snapshot_id,
                         {"mail_carry_forward_failed": True, "mail_carry_forward_pending": True},
                     )
+            if preempted:
+                async with async_session_factory() as session:
+                    if _mail_carry_open(await session.get(Snapshot, snapshot_id)):
+                        return None     # not closed before the unchanged mail is in
         elif not catalogue_format and (new_status == "FAILED" or (
             preempted and int(partitions_completed or 0) == 0
         )):
