@@ -19,8 +19,9 @@ class CaptureGaps:
     def add(self, name, error=None, *, answered=False, counted=False, ref=None, kind=None):
         """``error``: None when our storage did not take it. ``answered``: Microsoft did answer, but not with an HTTP error.
         ``counted``: a gap that always made the run PARTIAL stays one unless Microsoft refused it. ``ref``: provider_error.note.
-        ``kind``: a reason key of its own (shared/exclusion_side)."""
+        ``kind``: a reason key of its own (shared/exclusion_side), known for good: never owed."""
         status = getattr(getattr(error, "response", None), "status_code", None) or getattr(error, "status_code", None)
+        known = kind is not None
         kind = kind or (f"part_not_read_{status}" if status else
                         "part_not_read" if answered or isinstance(error, ValueError) else "part_unfinished")
         row = self._rows.setdefault(kind, {"count": 0, "names": []})
@@ -30,7 +31,7 @@ class CaptureGaps:
         if ref:
             row.setdefault("providerError", ref)
         side = exclusion_side(kind)
-        self.owed += side == BACKUP or (counted and side == UNCLASSIFIED)
+        self.owed += not known and (side == BACKUP or (counted and side == UNCLASSIFIED))
 
     def note(self):
         return {KEY: self._rows} if self._rows else {}

@@ -18,7 +18,7 @@ Architecture:
 """
 import asyncio
 import contextvars
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import functools
 import json
 import re
@@ -2704,6 +2704,18 @@ def _malware_blocked(err_text: str) -> bool:
     return _extract_http_status(err_text or "") == 403 and MALWARE_DETECTED in err_text
 
 
+@asynccontextmanager
+async def _noted(worker, snapshot, scope: str):
+    """The gaps of a step whose stored work is not read again by a later turn: noted also when this turn is paused, and
+    each turn adds its own."""
+    gaps = CaptureGaps()
+    try:
+        yield gaps
+    finally:
+        if gaps.note():
+            await worker._note_gaps(snapshot, gaps, f"{scope} {uuid.uuid4().hex[:8]}")
+
+
 def _note_file(gaps, result) -> bool:
     """Name what the backup of one file (``result`` of backup_single_file) left out. True: its permissions are still owed,
     so its drive has to be listed again."""
@@ -4564,7 +4576,7 @@ from shared.message_bus import (
     create_onedrive_partition_message,
 )
 from shared.config import settings
-from shared.graph_client import GraphClient
+from shared.graph_client import GraphClient, _http_status
 from shared.graph_ratelimit import GraphRetryExhaustedError
 from shared.multi_app_manager import multi_app_manager
 from shared.metadata_extractor import MetadataExtractor
@@ -5371,7 +5383,7 @@ async def fetch_channel_replies(graph_client, team_id, channel_id, roots,
             if errors is not None:
                 status = (exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
                           else exc.status_code if isinstance(exc, ProviderReadError) else None)
-                errors[mid] = (status in (403, 404, 410), f"{type(exc).__name__}: {exc}"[:200])
+                errors[mid] = (status in (403, 404, 410), (f"HTTP {status} " if status else "") + f"{type(exc).__name__}: {exc}"[:200])
     return replies
 
 
@@ -5394,14 +5406,15 @@ def _channel_since(dt: datetime) -> str:
 
 
 async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_client, team_id,
-                              ch_list, *, force_full: bool = False) -> Tuple[int, int, List[str]]:
+                              ch_list, *, force_full: bool = False, gaps=None) -> Tuple[int, int, List[str]]:
     """Back up every channel in ``ch_list`` (messages, replies) for the TEAMS_CHANNEL and M365_GROUP
     handlers; return (items, bytes, names of channels that failed). Incrementals read the reply chains
     changed since the channel's last read (get_channel_messages ``modified_since``) and re-read only
     those roots' replies, so the cost follows activity, not history. A failed channel keeps its old
     cursor, so the next run reads it again. A root whose replies stay unreadable is kept in
     channel_reply_retry and re-read next run (the channel is reported, so the run settles PARTIAL)
-    until _CHANNEL_REPLY_RETRY_RUNS consecutive permission/not-found failures record it as inaccessible."""
+    until _CHANNEL_REPLY_RETRY_RUNS consecutive permission/not-found failures record it as inaccessible.
+    ``gaps`` (shared/capture_gaps) gets the inaccessible reply chains of every run and the pictures left out."""
     from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferred
 
     shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
@@ -5424,6 +5437,8 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
     new_listed: Dict[str, bool] = {}
     new_retry: Dict[str, Dict[str, int]] = {}
     gave_up: Dict[str, Dict[str, str]] = {}
+    read_whole: Dict[str, Set[str]] = {}
+    gaps = CaptureGaps() if gaps is None else gaps
 
     hosted_sem = asyncio.Semaphore(settings.chat_hosted_content_concurrency)
     graph_url = getattr(graph_client, "GRAPH_URL", GraphClient.GRAPH_URL)
@@ -5449,6 +5464,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
                 except httpx.HTTPStatusError as e:
                     if e.response is not None and e.response.status_code in (404, 410):
                         print(f"[{worker_id}]   [CHANNEL_HC] {ch_name}/{mid}: inline image gone ({e.response.status_code})")
+                        gaps.add(f"Picture in channel {ch_name}", e)
                         return None
                     raise
                 buf = bytearray()
@@ -5463,6 +5479,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
             data = bytes(buf)
             if not data and size:
                 print(f"[{worker_id}]   [CHANNEL_HC] {ch_name}/{mid}: inline image over size cap ({size} B)")
+                gaps.add(f"Picture in channel {ch_name} ({size} bytes)", kind="too_large")
                 return None
             digest = hashlib.sha256(data).hexdigest()
             # Graph IDs can make the leaf exceed SeaweedFS's 255-byte filename limit.
@@ -5582,6 +5599,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
             if msgs.get("@odata.deltaLink"):
                 new_tokens[ch_id] = msgs["@odata.deltaLink"]
             new_since[ch_id] = read_from
+        read_whole[ch_id] = {m.get("id") for m in todo} - set(reply_errors)
         new_retry[ch_id] = {}
         for rid, (permanent, why) in reply_errors.items():
             runs = retry.get(rid, 0) + 1 if permanent else 0
@@ -5612,6 +5630,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
         if not isinstance(r, tuple):
             print(f"[{worker_id}]   [CHANNEL FAIL] {resource.display_name}/{ch.get('displayName')}: "
                   f"{type(r).__name__}: {r}")
+    unreadable: List[Tuple[str, str]] = []
     if new_since or new_retry:
         async with async_session_factory() as sess:
             # Sibling group shards update different channels on the same resource row.
@@ -5631,16 +5650,22 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
                         **(channel_extra.get("channel_history_listed") or {}), **new_listed}
                 retry_map = {**(channel_extra.get("channel_reply_retry") or {}), **new_retry}
                 channel_extra["channel_reply_retry"] = {k: v for k, v in retry_map.items() if v}
-                if gave_up:
-                    lost = dict(channel_extra.get("channel_reply_inaccessible") or {})
-                    for ch_id, roots in gave_up.items():
-                        lost[ch_id] = {**(lost.get(ch_id) or {}), **roots}
-                    channel_extra["channel_reply_inaccessible"] = lost
+                lost = {ch_id: {rid: why for rid, why in roots.items() if rid not in read_whole.get(ch_id, ())}
+                        for ch_id, roots in (channel_extra.get("channel_reply_inaccessible") or {}).items()}
+                for ch_id, roots in gave_up.items():
+                    lost[ch_id] = {**(lost.get(ch_id) or {}), **roots}
+                if lost:
+                    channel_extra["channel_reply_inaccessible"] = {ch_id: roots for ch_id, roots in lost.items() if roots}
+                unreadable = [(ch.get("displayName") or ch.get("id"), why) for ch in ch_list
+                              for why in (lost.get(ch.get("id")) or {}).values()]
                 r.extra_data = channel_extra
                 await sess.commit()
     for result in results:
         if isinstance(result, ProviderTurnDeferred):
             raise result
+    for ch_name, why in unreadable:   # still in no backup, whatever this run read
+        status = _extract_http_status(why)
+        gaps.add(f"Replies in channel {ch_name}", kind=f"part_not_read_{status}" if status else "part_not_read")
     return items, size, failed
 
 
@@ -19455,6 +19480,18 @@ class BackupWorker:
         # The terminal write persists the in-memory extra_data, not row-only keys.
         snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
 
+    async def _note_part_failed(self, snapshot, part: str, exc: Exception) -> None:
+        """A whole part of a group or team (its mail, its channels, its site) was not backed up: named, and PARTIAL unless
+        Microsoft refused it. The parts beside it are kept."""
+        from shared.provider_runtime import ProviderBudgetExhausted
+        if isinstance(exc, (JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned, SnapshotVanishedError,
+                            ProviderBudgetExhausted)):
+            raise exc
+        logger.warning("[%s] %s not backed up: %s: %s", self.worker_id, part, type(exc).__name__, exc)
+        gaps = CaptureGaps()
+        gaps.add(part, exc, ref=provider_error.note(exc, "group_part", snapshot=snapshot.id))
+        await self._note_gaps(snapshot, gaps, part)
+
     async def _refused_hidden_folder(self, graph_client, user_id, snapshot, folder_tree, fid, exc) -> bool:
         """True, and named in the snapshot's details, when Microsoft refuses to read a hidden folder: ``exc``, and the
         same answer when the folder is asked again from its start (so a dead cursor is not a refusal). Such a folder was
@@ -27753,10 +27790,8 @@ class BackupWorker:
                     bytes_added += mailbox_bytes
                     item_count += mbx_count
                 except Exception as mbx_exc:
-                    logger.warning(
-                        "[%s] Group mailbox backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, mbx_exc,
-                    )
+                    if not getattr(mbx_exc, "gap_noted", False):
+                        await self._note_part_failed(snapshot, "Group mailbox", mbx_exc)
             elif backup_group_mailbox and group_mail_enabled and not is_unified:
                 print(f"[{self.worker_id}]   [GROUP_MAILBOX] Skipping {resource.display_name}: mail-enabled but not Unified (classification={meta.get('group_classification')})")
 
@@ -27781,10 +27816,7 @@ class BackupWorker:
                 except ProviderBudgetExhausted:
                     raise
                 except Exception as ch_exc:
-                    logger.warning(
-                        "[%s] Team channels backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, ch_exc,
-                    )
+                    await self._note_part_failed(snapshot, "Team channels", ch_exc)
 
             # Pull the group's SharePoint team-site content so the
             # Recovery "Site" tab has data. Every Unified M365 group has
@@ -27795,6 +27827,7 @@ class BackupWorker:
             # Recovery view sees SHAREPOINT_* rows alongside the mail /
             # channel rows.
             if is_unified:
+                site_ext_id = ""
                 try:
                     site_resp = await graph_client._get(
                         f"{graph_client.GRAPH_URL}/groups/{obj_id}/sites/root",
@@ -27822,10 +27855,10 @@ class BackupWorker:
                         bytes_added += int(sp_result.get("bytes_added", 0))
                         item_count += int(sp_result.get("item_count", 0))
                 except Exception as sp_exc:
-                    logger.warning(
-                        "[%s] Team site SP backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, sp_exc,
-                    )
+                    if not site_ext_id and _http_status(sp_exc) == 404:
+                        print(f"[{self.worker_id}]   [TEAM_SITE] {resource.display_name} has no site (404)")
+                    else:
+                        await self._note_part_failed(snapshot, "Team site", sp_exc)
 
         elif resource_type == "ENTRA_APP":
             # Application registration — fetch via /applications?$filter=id eq '{id}'
@@ -28226,10 +28259,11 @@ class BackupWorker:
             else:
                 print(f"[{self.worker_id}]   [CHANNELS] Found {len(ch_list)} channels — backing up ALL in parallel")
 
-            ch_items, ch_bytes, ch_failed = await drain_team_channels(
-                self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
-                force_full=force_full,
-            )
+            async with _noted(self, snapshot, "channels") as gaps:
+                ch_items, ch_bytes, ch_failed = await drain_team_channels(
+                    self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
+                    force_full=force_full, gaps=gaps,
+                )
             item_count += ch_items
             bytes_added += ch_bytes
             if ch_failed:
@@ -28259,13 +28293,12 @@ class BackupWorker:
                         item_count += mbx_count
                         bytes_added += mbx_bytes
                 except Exception as mbx_exc:
-                    logger.warning(
-                        "[%s] Team group-mailbox backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, mbx_exc,
-                    )
+                    if not getattr(mbx_exc, "gap_noted", False):
+                        await self._note_part_failed(snapshot, "Group mailbox", mbx_exc)
 
                 # SharePoint team-site content (incl. subsites — backup_sharepoint
                 # enumerates them internally).
+                site_ext_id = ""
                 try:
                     site_resp = await graph_client._get(
                         f"{graph_client.GRAPH_URL}/groups/{team_id}/sites/root",
@@ -28290,10 +28323,10 @@ class BackupWorker:
                         bytes_added += int(sp_result.get("bytes_added", 0))
                         item_count += int(sp_result.get("item_count", 0))
                 except Exception as sp_exc:
-                    logger.warning(
-                        "[%s] Team site SP backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, sp_exc,
-                    )
+                    if not site_ext_id and _http_status(sp_exc) == 404:
+                        print(f"[{self.worker_id}]   [TEAM_SITE] {resource.display_name} has no site (404)")
+                    else:
+                        await self._note_part_failed(snapshot, "Team site", sp_exc)
 
         elif resource.type.value == "TEAMS_CHAT":
             item_count, bytes_added = await self._backup_single_chat(resource, tenant, snapshot, graph_client)
@@ -28379,10 +28412,11 @@ class BackupWorker:
                 await _bulk_upsert_snapshot_items(sess, snapshot_item_rows(channel_info_rows))
             total_items += len(channel_info_rows)
 
-        ch_items, ch_bytes, ch_failed = await drain_team_channels(
-            self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
-            force_full=force_full,
-        )
+        async with _noted(self, snapshot, "channels") as gaps:
+            ch_items, ch_bytes, ch_failed = await drain_team_channels(
+                self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
+                force_full=force_full, gaps=gaps,
+            )
         total_items += ch_items
         total_bytes += ch_bytes
         if ch_failed:
@@ -34925,12 +34959,15 @@ class BackupWorker:
 
         try:
             threads = await graph_client.get_group_threads(group_id)
+        except ProviderBudgetExhausted:
+            raise
         except Exception as exc:   # the callers log it and go on: the run must not say it is complete
             if refused_for_good(_http(exc)):
                 await self._patch_snapshot_extra_data(snapshot.id, {"group_post_attachments": {
                     "stored": 0, "refused": [f"all group posts (HTTP {_http(exc)})"], "left": 0}})
             else:
                 await _partial(f"group mailbox not read: {type(exc).__name__}")
+            exc.gap_noted = True
             raise
         thread_list = threads.get("value", []) or []
 

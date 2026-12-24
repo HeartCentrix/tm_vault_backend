@@ -44,6 +44,7 @@ _SAYS_IT = {
     "group_attachments_left": (BACKUP, "conversation", "of the group still to be read"),
     "link_left": (BACKUP, "link", "not asked for yet"),
     "no_download": (MICROSOFT, "file", "Microsoft offers no download for"),
+    "too_large": (BACKUP, "file", "larger than this backup stores"),
     "part_unfinished": (BACKUP, "item", "not finished"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
     "folder_list_unanswered": (BACKUP, "folder", "tree of the Online Archive whose complete list Microsoft did not answer"),

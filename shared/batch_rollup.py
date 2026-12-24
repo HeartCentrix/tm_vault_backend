@@ -607,6 +607,7 @@ _PART_REASON = {BACKUP: "Not read or not stored by this run; the next backup ask
 # Reasons that say more than their side. A drive file is asked for when Microsoft lists it as changed, not by every backup.
 _PART_SAYS = {
     "malware": "Microsoft flagged these files as malware and does not let them be downloaded; asked for again when they change",
+    "too_large": "Larger than the limit of this backup (CHAT_HOSTED_CONTENT_MAX_BYTES); not stored",
     "no_download": "Microsoft lists these files but offers no download for them; asked for again when they change",
 }
 
