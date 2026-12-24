@@ -85,6 +85,42 @@ def _http(monkeypatch, answer):
     return client, asked, waits
 
 
+@pytest.mark.parametrize("headers", [{"Location": OP}, {"Location": REGIONAL}, {"Location": REGIONAL + "/"},
+                                     {"Location": "https://other.invalid/x", "x-ms-operation-id": "test"}])
+@pytest.mark.parametrize("call", ["backup", "restore"])
+async def test_an_operation_is_asked_for_at_our_own_address_only(monkeypatch, headers, call):
+    """Fabric may name a regional host in Location. The token must not go there, and the definition must not be lost."""
+    def answer(request, before):
+        if request.method == "POST":
+            return httpx.Response(202, headers=headers)
+        return httpx.Response(200, json=DEFINITION if request.url.path.endswith("/result") else {"status": "Succeeded"})
+    client, asked, _ = _http(monkeypatch, answer)
+    if call == "backup":
+        assert await client.get_item_definition("w", "report") == DEFINITION
+    else:
+        assert await client.update_item_definition("w", "report", {"parts": []}) == {}
+    assert {r.url.host for r in asked} == {"api.fabric.microsoft.com"}
+    assert [str(r.url) for r in asked if r.method == "GET"] == [OP] + [OP + "/result"] * (call == "backup")
+
+
+@pytest.mark.parametrize("headers", [{}, {"Location": "https://api.fabric.microsoft.com/"}, {"x-ms-operation-id": "a/../b"}])
+async def test_an_operation_without_a_name_is_an_error(monkeypatch, headers):
+    client, asked, _ = _http(monkeypatch, lambda *_: httpx.Response(202, headers=headers))
+    with pytest.raises(RuntimeError, match="names no operation"):
+        await client.get_item_definition("w", "report")
+    assert len(asked) == 1
+
+
+async def test_an_operation_that_ends_without_a_result_is_an_error(monkeypatch):
+    def answer(request, before):
+        if request.method == "POST":
+            return httpx.Response(202, headers={"Location": OP})
+        return httpx.Response(204) if request.url.path.endswith("/result") else httpx.Response(200, json={"status": "Succeeded"})
+    client, _, _ = _http(monkeypatch, answer)
+    with pytest.raises(RuntimeError, match="no result"):
+        await client.get_item_definition("w", "report")
+
+
 @pytest.mark.parametrize("busy,wait", [(httpx.Response(429, headers={"Retry-After": "40"}), 40), (httpx.Response(503), 2),
                                        (httpx.ReadError("reset"), 2)])
 async def test_a_busy_answer_is_repeated(monkeypatch, busy, wait):

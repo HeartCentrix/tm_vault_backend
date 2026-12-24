@@ -6,7 +6,9 @@ import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -228,12 +230,11 @@ class PowerBIClient:
         response = await self._request(method, url, api=api, params=params, json=json, headers=headers)
         return self._json(response)
 
-    async def _poll_lro(self, location: str, api: str, *, expect_result: bool = True) -> Dict[str, Any]:
+    async def _poll_lro(self, operation: str, api: str, *, expect_result: bool = True) -> Dict[str, Any]:
         # Fabric LRO: polling {location} returns only the status envelope
         # ({status, percentComplete, ...}). The actual result lives at
         # {location}/result and must be fetched once status == "Succeeded".
-        if not location.startswith(self.FABRIC_BASE_URL + "/operations/"):
-            raise ValueError("Unexpected Fabric operation URL")
+        location = f"{self.FABRIC_BASE_URL}/operations/{operation}"
         deadline = datetime.utcnow() + timedelta(minutes=3)
         while datetime.utcnow() < deadline:
             response = await self._request("GET", location, api=api)
@@ -254,7 +255,7 @@ class PowerBIClient:
                 if isinstance(payload.get("result"), dict):
                     return payload["result"]
                 result_response = await self._request(
-                    "GET", location.rstrip("/") + "/result", api=api
+                    "GET", location + "/result", api=api
                 )
                 if result_response.status_code in (200, 201) and result_response.content:
                     return self._json(result_response)
@@ -281,13 +282,13 @@ class PowerBIClient:
     ) -> Dict[str, Any]:
         response = await self._request(method, url, api=api, params=params, json=json)
         if response.status_code == 202:
-            location = response.headers.get("Location")
-            if not location:
-                raise RuntimeError(f"Power BI/Fabric LRO response missing Location header for {url}")
-            return await self._poll_lro(location, api, expect_result=expect_result)
-        if response.status_code == 204 or not response.content:
-            return {}
-        return response.json()
+            # Location may name a regional host. Our token goes to our own address only: the operation is asked for there.
+            operation = (response.headers.get("x-ms-operation-id")
+                         or urlsplit(response.headers.get("Location") or "").path.rstrip("/").rpartition("/")[2])
+            if not re.fullmatch(r"[\w-]+", operation):
+                raise RuntimeError(f"Power BI/Fabric LRO response names no operation for {url}")
+            return await self._poll_lro(operation, api, expect_result=expect_result)
+        return self._json(response)
 
     async def list_workspaces(self) -> List[Dict[str, Any]]:
         payload = await self._request_json(
