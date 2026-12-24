@@ -569,14 +569,17 @@ class EntraRestoreEngine:
 
     @staticmethod
     async def _add_group_owners(graph, *, group_id: str, desired_member_ids: List[str], live_member_ids: List[str]) -> Dict[str, int]:
-        result = {"added": 0, "failed": 0}
+        from shared.graph_entra import may_appear
+        result = {"added": 0, "failed": 0, "refused": set()}
         for owner in set(desired_member_ids) - set(live_member_ids):
             try:
                 await graph._post(f"{graph.GRAPH_URL}/groups/{group_id}/owners/$ref",
                                   {"@odata.id": f"{graph.GRAPH_URL}/directoryObjects/{owner}"})
                 result["added"] += 1
-            except Exception:
+            except Exception as exc:
                 result["failed"] += 1
+                if not may_appear(exc):
+                    result["refused"].add(owner)
         return result
 
     async def _reconcile_au_memberships(
@@ -628,6 +631,7 @@ class EntraRestoreEngine:
             work.append((outcome, resolved, legacy, outcome.outcome == "created" or bool(resolved - desired)))
         # Microsoft answers 404 for a user or group it created seconds ago (3-6 s measured), so a recreated group lost
         # its members in every restore. Adding again is safe: each pass reads the live members first.
+        from shared.graph_entra import may_appear
         for wait in (1, 2, 4, 8, 16, 0):
             again = []
             for outcome, desired, legacy, created in work:
@@ -658,12 +662,13 @@ class EntraRestoreEngine:
                         live_member_ids=sorted(live), **{id_arg: object_id},
                     )
                     totals["added"] += result["added"]
-                    failed = result["failed"]
+                    totals["failed"] += len(result["refused"])      # Microsoft's last word: not asked again
+                    failed, desired = result["failed"] - len(result["refused"]), desired - result["refused"]
                     if not (failed and created and wait):
                         totals["preserved"] += len(live - desired)
                         totals["legacy_additive"] += legacy
-                except Exception:
-                    pass
+                except Exception as exc:
+                    created = created and may_appear(exc)
                 if failed and created and wait:
                     again.append((outcome, desired, legacy, created))
                 else:

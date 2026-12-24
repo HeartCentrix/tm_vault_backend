@@ -193,6 +193,11 @@ async def create_group(graph_client: Any, raw: Dict[str, Any]) -> Optional[str]:
     return resp.get("id") if isinstance(resp, dict) else None
 
 
+def may_appear(exc: BaseException) -> bool:
+    """Not a definite refusal of a link to an object made seconds ago: Microsoft answers 404 or 400 until it knows it."""
+    return getattr(getattr(exc, "response", None), "status_code", 404) in (400, 404)
+
+
 async def set_group_members(
     graph_client: Any,
     *,
@@ -201,7 +206,7 @@ async def set_group_members(
     live_member_ids: List[str],
 ) -> Dict[str, int]:
     """Reconcile membership: add missing, remove extras. Returns
-    `{added, removed, failed}` counters."""
+    `{added, removed, failed}` counters, and in `refused` the ids asking again is no use for."""
     desired: Set[str] = set(desired_member_ids)
     live: Set[str] = set(live_member_ids)
 
@@ -209,6 +214,7 @@ async def set_group_members(
     to_remove = live - desired
 
     added = removed = failed = 0
+    refused: Set[str] = set()
     for mid in to_add:
         try:
             await graph_client._post(
@@ -216,8 +222,10 @@ async def set_group_members(
                 {"@odata.id": f"{graph_client.GRAPH_URL}/directoryObjects/{mid}"},
             )
             added += 1
-        except Exception:
+        except Exception as exc:
             failed += 1
+            if not may_appear(exc):
+                refused.add(mid)
     for mid in to_remove:
         try:
             await graph_client._delete(
@@ -226,7 +234,7 @@ async def set_group_members(
             removed += 1
         except Exception:
             failed += 1
-    return {"added": added, "removed": removed, "failed": failed}
+    return {"added": added, "removed": removed, "failed": failed, "refused": refused}
 
 
 # ---- Admin Units ----
@@ -260,6 +268,7 @@ async def set_admin_unit_members(
     desired = set(desired_member_ids)
     live = set(live_member_ids)
     added = removed = failed = 0
+    refused: Set[str] = set()
     for mid in desired - live:
         try:
             await graph_client._post(
@@ -267,8 +276,10 @@ async def set_admin_unit_members(
                 {"@odata.id": f"{graph_client.GRAPH_URL}/directoryObjects/{mid}"},
             )
             added += 1
-        except Exception:
+        except Exception as exc:
             failed += 1
+            if not may_appear(exc):
+                refused.add(mid)
     for mid in live - desired:
         try:
             await graph_client._delete(
@@ -277,7 +288,7 @@ async def set_admin_unit_members(
             removed += 1
         except Exception:
             failed += 1
-    return {"added": added, "removed": removed, "failed": failed}
+    return {"added": added, "removed": removed, "failed": failed, "refused": refused}
 
 
 # ---- Applications / Service Principals ----

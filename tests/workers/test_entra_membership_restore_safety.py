@@ -302,3 +302,46 @@ async def test_a_recreated_microsoft_365_group_writes_no_welcome_mail(kinds, opt
     graph = Mock(GRAPH_URL=BASE, _post=AsyncMock(return_value={"id": "new"}))
     assert await create_group(graph, {"id": GROUP, "displayName": "g", "groupTypes": kinds, "mailEnabled": bool(kinds)}) == "new"
     assert graph._post.await_args.args[1].get("resourceBehaviorOptions") == options
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,relation", [("GROUP", "members"), ("GROUP", "owners"), ("ADMIN_UNIT", "members")])
+async def test_a_refused_member_is_asked_for_once_while_the_others_wait(monkeypatch, kind, relation):
+    from collections import Counter
+    from uuid import uuid4
+    unit, refused, late, bad = [str(uuid4()) for _ in range(4)]
+    raw = {"id": unit, "displayName": "x", "_members_complete": True, "_members": [], f"_{relation}": [{"id": i} for i in (refused, late, bad)]}
+    asked = Counter()
+
+    async def post(url, body):
+        who = body["@odata.id"].rsplit("/", 1)[1]
+        asked[who] += 1
+        if who == refused:
+            raise _refusal(403)
+        if asked[who] < 3:       # not known yet: Microsoft says 404 or 400
+            raise _refusal(404 if who == late else 400)
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    engine = EntraRestoreEngine(Mock(GRAPH_URL=BASE, _post=AsyncMock(side_effect=post), _iter_pages=_no_page), None)
+    engine._sieve_section = AsyncMock(return_value={unit: (False, None)})
+    engine._create_dispatch = AsyncMock(return_value=str(uuid4()))
+    summary = await engine.run([SimpleNamespace(id="row", external_id=unit, item_type="ENTRA_DIR_" + kind, extra_data={"raw": raw})])
+    assert asked == {refused: 1, late: 3, bad: 3}
+    assert (summary["members_added"], summary["members_failed"]) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_member_list_microsoft_refuses_is_asked_for_once(monkeypatch):
+    from uuid import uuid4
+    group, reads = str(uuid4()), []
+
+    async def pages(url, params):
+        reads.append(url)
+        raise _refusal(403)
+        yield
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    engine = EntraRestoreEngine(Mock(GRAPH_URL=BASE, _post=AsyncMock(), _iter_pages=pages), None)
+    engine._sieve_section = AsyncMock(return_value={group: (False, None)})
+    engine._create_dispatch = AsyncMock(return_value=str(uuid4()))
+    summary = await engine.run([SimpleNamespace(id="row", external_id=group, item_type="ENTRA_DIR_GROUP", extra_data={"raw": {
+        "id": group, "displayName": "x", "_members_complete": True, "_members": [{"id": PRESENT}]}})])
+    assert len(reads) == 1 and summary["members_failed"] == 1
