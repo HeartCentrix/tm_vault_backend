@@ -886,7 +886,7 @@ class ArchiveCapture:
             await self.lock(db)
             row = await self._scope(db, scope)
             if isinstance(answer, dict) and isinstance(answer.get('id'), str) and answer['id']:
-                home = folder_base(answer, page_base(answer, self.main))
+                home = folder_base(answer, self.main) if answer.get('parentMailboxUrl') else page_base(answer, self.main)
                 answer = {**answer, 'parentMailboxUrl': home[:-len('/folders')]}
                 if answer['id'] == row.folder_id:
                     await self._insert_tree(db, await db.get(Folder, (row.snapshot_id, row.capture_generation, row.parent_scope_key)), [answer])

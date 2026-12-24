@@ -1063,6 +1063,19 @@ async def test_a_folder_without_a_place_does_not_stand_for_a_missing_top_level_f
         'COMPLETED', 3, [('archive_count_gap', 1, 1, ['/']), ('archive_folder_unplaced', 1, 0, ['/B'])])
 
 
+@pytest.mark.parametrize('context', ['https://graph.microsoft.com/beta/$metadata#mailboxFolder/$entity', None], ids=['names no mailbox', 'none'])
+async def test_a_parents_answer_says_where_it_lives_by_its_mailbox_url_first(store, monkeypatch, worker_module, context):
+    source = below_unknown()
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        answer = await plain(url, params, on_activity, on_page=on_page)
+        return {**answer, '@odata.context': context} if url == MAIN + '/M.A' else answer
+    source._get = get
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+    assert source.asked[MAIN + '/M.A'] == 1
+
+
 async def test_a_folder_the_list_says_has_no_children_and_names_as_a_parent_is_listed(store, monkeypatch, worker_module):
     source = below_unknown(fails={MAIN + '/M.A': missing})
     entry = source.entry
