@@ -4806,7 +4806,7 @@ CONTACT_HAS_PICTURE_EP = "Boolean {00062004-0000-0000-C000-000000000046} Id 0x80
 
 async def _capture_contact_photos(
     graph_client, user_id: str, changed: Dict[str, Dict[str, Any]],
-    folder_ids, photo_store, errors: Optional[List[str]] = None, strict: bool = True,
+    folder_ids, photo_store, errors: Optional[List[str]] = None, strict: bool = True, gaps=None,
 ) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
     """``(photos, unresolved)``: photo metadata ``{cid -> {blob_path, container,
     sha256, size, contentType}}`` for the CHANGED contacts that have a photo,
@@ -4820,7 +4820,9 @@ async def _capture_contact_photos(
     ``(container, blob_path)``. A failure leaves the contact row intact
     and is reported to the optional error sink: every failure when ``strict``
     (a full backup), else only reads Microsoft throttled (the run settles
-    PARTIAL, its delta cursor holds and the next run reads the contact again)."""
+    PARTIAL, its delta cursor holds and the next run reads the contact again). A photo our storage did not
+    take is such a failure too. ``gaps`` (shared/capture_gaps) names the photos Microsoft did not give."""
+    gaps = CaptureGaps() if gaps is None else gaps
     from shared.restore_passes import is_retryable_read_failure
     base = f"{graph_client.GRAPH_URL}/users/{user_id}"
     lists: Dict[str, Set[str]] = {}  # folder listing url -> changed contact ids in it
@@ -4852,6 +4854,8 @@ async def _capture_contact_photos(
                            user_id, url[:120], type(exc).__name__, exc)
         if url and is_retryable_read_failure(listing_exc):
             unresolved |= lists[list_url]
+        elif listing_exc is not None:
+            gaps.add("Photos of contacts", listing_exc)
         if url and errors is not None and (strict or is_retryable_read_failure(listing_exc)):
             errors.append("contact photo listing did not complete")
 
@@ -4863,11 +4867,18 @@ async def _capture_contact_photos(
             async with sem:
                 data, ctype = await graph_client.get_contact_photo(user_id, cid)
             if not data:
+                gaps.add(f"Photo of contact {changed[cid].get('displayName') or cid}", answered=True)
                 if errors is not None and strict:
                     errors.append("flagged contact photo returned no data")
                 return
             sha = hashlib.sha256(data).hexdigest()
-            container, blob_path = await photo_store(sha, data)
+            try:
+                container, blob_path = await photo_store(sha, data)
+            except Exception as exc:
+                unresolved.add(cid)
+                if errors is not None:
+                    errors.append(f"contact photo not stored ({type(exc).__name__})")
+                return
             out[cid] = {"blob_path": blob_path, "container": container, "sha256": sha,
                         "size": len(data), "contentType": ctype or "image/jpeg"}
         except Exception as exc:
@@ -4875,6 +4886,8 @@ async def _capture_contact_photos(
                            user_id, cid, type(exc).__name__, exc)
             if is_retryable_read_failure(exc):
                 unresolved.add(cid)
+            else:
+                gaps.add(f"Photo of contact {changed[cid].get('displayName') or cid}", exc)
             if errors is not None and (strict or is_retryable_read_failure(exc)):
                 errors.append(f"contact photo capture failed ({type(exc).__name__})")
 
@@ -4888,6 +4901,7 @@ async def _backup_contacts_for_user(
     enumeration_errors: Optional[List[str]] = None,
     photo_store=None,
     require_complete: bool = False,
+    gaps=None,
 ):
     """Aggregate a user's contacts from /contactFolders + (optionally)
     Deleted Items + Recoverable Items folders.
@@ -4919,7 +4933,9 @@ async def _backup_contacts_for_user(
     absent from the run and the caller must settle it PARTIAL.
     With ``require_complete``, report incomplete contact walks and photo
     reads to the same sink so an operator's full backup can be retried.
+    ``gaps`` (shared/capture_gaps) names photos and purged contacts that were not read.
     """
+    gaps = CaptureGaps() if gaps is None else gaps
     from shared.config import settings
 
     select_fields = (
@@ -5088,6 +5104,8 @@ async def _backup_contacts_for_user(
                 page_data = await graph_client._get(next_url)
             except Exception as exc:
                 logger.warning("Deleted-contact fetch failed on %s: %s", next_url, exc)
+                if not no_mailbox_reason(exc):
+                    gaps.add("Contacts in Recoverable Items", exc)
                 break
             all_rows.extend(page_data.get("value", []) or [])
             next_url = page_data.get("@odata.nextLink")
@@ -5153,7 +5171,7 @@ async def _backup_contacts_for_user(
     if photo_store is not None and aggregated:
         photos, _photo_unresolved = await _capture_contact_photos(
             graph_client, user_id, dict(aggregated), photo_fids, photo_store,
-            errors=enumeration_errors, strict=require_complete,
+            errors=enumeration_errors, strict=require_complete, gaps=gaps,
         )
         for cid in _photo_unresolved:
             aggregated.pop(cid, None)
@@ -10992,15 +11010,17 @@ class BackupWorker:
                             raise RuntimeError(f"photo upload failed: {(_res or {}).get('error')}")
                         return _container, _path
 
+                    gaps = CaptureGaps()
                     out_rows, _new_contact_deltas, _expired_contact_deltas = await _backup_contacts_for_user(
                         graph_client, user_id, item_limit=ITEM_LIMIT,
                         prior_deltas=_prior_contact_deltas,
                         enumeration_errors=_contact_enum_errors,
                         photo_store=_store_contact_photo if snapshot is not None else None,
-                        require_complete=_full_contacts,
+                        require_complete=_full_contacts, gaps=gaps,
                     )
                     if _contact_enum_errors and not out_rows and await self._note_no_mailbox(graph_client, user_id, snapshot, "USER_CONTACTS"):
                         return []
+                    await self._note_gaps(snapshot, gaps)
                     # A fresh full walk reports no deletions: tombstone what it no longer sees.
                     if _full_contacts and not _contact_enum_errors and snapshot is not None:
                         out_rows += await _unseen_contact_tombstones(snapshot, {r[2] for r in out_rows})

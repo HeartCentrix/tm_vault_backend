@@ -13,6 +13,7 @@ import pathlib
 import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -256,7 +257,7 @@ async def test_contacts_backup_preserves_active_cursors(monkeypatch, full, failu
     async def stamp_degraded(snapshot_id, reason):
         degraded.append(reason)
 
-    worker = SimpleNamespace(worker_id="test", _stamp_snapshot_degraded=stamp_degraded)
+    worker = SimpleNamespace(worker_id="test", _stamp_snapshot_degraded=stamp_degraded, _note_gaps=AsyncMock())
     rows = await scope["capture"](worker, graph, resource, tenant, snapshot,
                                   {"type": "FULL" if full else "INCREMENTAL"})
 
@@ -365,3 +366,55 @@ def test_incremental_reports_a_throttled_photo_listing():
     asyncio.run(_bw._backup_contacts_for_user(Throttled(), "u1", prior_deltas=prior, photo_store=_Store(),
                                               enumeration_errors=errors))
     assert errors
+
+
+def _recoverable(monkeypatch, on):
+    import shared.config
+    for target in {id(_bw.settings): _bw.settings, id(shared.config.settings): shared.config.settings}.values():
+        monkeypatch.setattr(target, "BACKUP_CONTACTS_INCLUDE_RECOVERABLE", on)
+
+
+def _named(graph, store, **kwargs):
+    gaps, errors = _bw.CaptureGaps(), []
+    prior = {"__root__": "https://graph.test/v1.0/users/u1/contacts/delta?$deltatoken=old"}
+    rows, _d, _e = asyncio.run(_bw._backup_contacts_for_user(
+        graph, "u1", prior_deltas=prior, photo_store=store, enumeration_errors=errors, gaps=gaps, **kwargs))
+    return {r[2]: r[3] for r in rows}, errors, {k: g["count"] for k, g in gaps.note().get("capture_gaps", {}).items()}, gaps
+
+
+def test_a_photo_our_storage_did_not_take_is_read_again(monkeypatch):
+    """The contact was stored without its photo, the run was COMPLETED and the cursor moved: gone until the next edit."""
+    _recoverable(monkeypatch, False)
+
+    async def down(sha, data):
+        raise RuntimeError("photo upload failed: storage down")
+    errors, prior = [], {"__root__": "https://graph.test/v1.0/users/u1/contacts/delta?$deltatoken=old"}
+    rows, _d, _e = asyncio.run(_bw._backup_contacts_for_user(
+        _FakeGraph(), "u1", prior_deltas=prior, photo_store=down, enumeration_errors=errors))
+    assert errors and "c2" not in {r[2] for r in rows}   # PARTIAL: the cursor holds, the older row keeps its photo
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_a_photo_microsoft_refuses_is_named(monkeypatch, status):
+    _recoverable(monkeypatch, False)
+
+    class Refused(_FakeGraph):
+        async def get_contact_photo(self, user_id, contact_id):
+            raise _http_error(status)
+    rows, errors, named, gaps = _named(Refused(), _Store())
+    assert "c2" in rows and not errors and set(named) == {f"part_not_read_{status}"} and gaps.owed == 0
+    assert all(n.startswith("Photo of contact ") for g in gaps.note()["capture_gaps"].values() for n in g["names"])
+
+
+@pytest.mark.parametrize("status,owed", [(403, 0), (503, 1)])
+def test_purged_contacts_that_were_not_read_are_named(monkeypatch, status, owed):
+    _recoverable(monkeypatch, True)
+
+    class Refused(_FakeGraph):
+        async def _get(self, url, params=None):
+            if "recoverableitemsdeletions" in url:
+                raise _http_error(status)
+            return await super()._get(url, params)
+    _, errors, _, gaps = _named(Refused(), _Store())
+    assert gaps.note()["capture_gaps"] == {f"part_not_read_{status}": {"count": 1, "names": ["Contacts in Recoverable Items"]}}
+    assert gaps.owed == owed and not errors
