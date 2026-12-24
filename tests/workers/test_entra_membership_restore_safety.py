@@ -290,3 +290,15 @@ async def test_a_user_microsoft_lets_nobody_change_is_still_put_back_into_the_gr
     summary = await engine.run(items)
     assert (summary["failed"], summary.get("members_added"), summary.get("members_skipped")) == ((1, 1, 0) if found else (1, 0, 1))
     assert [c.args[1]["@odata.id"] for c in graph._post.await_args_list] == ([f"{BASE}/directoryObjects/{user}"] if found else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kinds,options", [(["Unified"], ["WelcomeEmailDisabled"]), (["DynamicMembership", "Unified"], ["WelcomeEmailDisabled"]),
+                                           ([], None), (None, None)])
+async def test_a_recreated_microsoft_365_group_writes_no_welcome_mail(kinds, options):
+    """Every member the restore adds would get one; it can be switched off only when the group is made
+    (learn.microsoft.com/graph/group-set-options). Other groups have no such mail and do not take the option."""
+    from shared.graph_entra import create_group
+    graph = Mock(GRAPH_URL=BASE, _post=AsyncMock(return_value={"id": "new"}))
+    assert await create_group(graph, {"id": GROUP, "displayName": "g", "groupTypes": kinds, "mailEnabled": bool(kinds)}) == "new"
+    assert graph._post.await_args.args[1].get("resourceBehaviorOptions") == options

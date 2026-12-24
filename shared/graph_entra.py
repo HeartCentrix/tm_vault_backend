@@ -186,6 +186,9 @@ async def create_group(graph_client: Any, raw: Dict[str, Any]) -> Optional[str]:
     payload.setdefault("mailEnabled", False)
     payload.setdefault("securityEnabled", True)
     payload.setdefault("mailNickname", raw.get("mailNickname") or f"restored-{raw.get('id', 'grp')[-8:]}")
+    if "Unified" in (raw.get("groupTypes") or ()):
+        # Else every member the restore puts back gets a welcome mail; this can be said only when the group is made.
+        payload["resourceBehaviorOptions"] = ["WelcomeEmailDisabled"]
     resp = await graph_client._post(f"{graph_client.GRAPH_URL}/groups", payload)
     return resp.get("id") if isinstance(resp, dict) else None
 
