@@ -32,6 +32,7 @@ _SAYS_IT = {
     "attachment_list_empty": (MICROSOFT, "mail", "whose attachments Microsoft does not list"),
     "link_no_link": (MICROSOFT, "link", "Microsoft gives no address for"),
     "archive_count_gap": (MICROSOFT, "folder", "of the Online Archive where Microsoft counts more than it lists"),
+    "archive_item_refused": (MICROSOFT, "folder", "of the Online Archive with items Microsoft names but does not hand out"),
     "archive_count_unverified": (MICROSOFT, "folder", "of the Online Archive where Microsoft counts more than it lists"),
     **dict.fromkeys(("archive_list_refused", "folder_list_refused", "archive_list_unusable", "folder_list_unusable"),
                     (MICROSOFT, "folder", "tree of the Online Archive whose complete list Microsoft does not give")),

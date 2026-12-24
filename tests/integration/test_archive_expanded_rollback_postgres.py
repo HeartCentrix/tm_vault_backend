@@ -103,8 +103,24 @@ async def test_the_mark_can_be_written_at_any_time_and_for_more_than_one_reason(
     both = await marked(('archive_recoverable',), ())
     assert both[0] == MARK | {'archive_recoverable'}
     assert await marked((), ('archive_recoverable',)) == both       # nothing is written twice
+    beyond = await marked(('archive_items_named_elsewhere',))
+    assert beyond[0] == both[0] - {'archive_read_where_listed'} | {'archive_items_named_elsewhere'}      # a64217d6 would accept it by that key
+    assert await marked(()) == beyond
 
 
 async def test_a_run_this_build_published_itself_does_not_fail_the_old_builds_next_run(store, monkeypatch, worker_module):
     await builds.backup(store, monkeypatch, worker_module, x.user_c(), 'this')
     assert (await builds.backup(store, monkeypatch, worker_module, x.user_c(), '731bba0e')).status == 'PARTIAL'
+
+
+@pytest.mark.parametrize('name', ['731bba0e', 'de18e14b'])
+@pytest.mark.parametrize('elsewhere', [{}, {'/X': (x.AUX1, 1)}], ids=['one mailbox', 'two mailboxes'])
+async def test_a_run_with_items_only_this_build_finds_is_marked_before_it_can_be_taken_over(store, monkeypatch, worker_module, elsewhere, name):
+    """More than a tenth of the archive is named only by the added question. The older build publishes the run with them."""
+    def make():
+        return builds.with_calendar(3, **elsewhere)
+    result, snapshot, _ = await one_run(store, monkeypatch, worker_module, make, ('this', 'export'), (name, None))
+    assert result['item_count'] == make().items
+    for _again in range(2):
+        after = await builds.backup(store, monkeypatch, worker_module, make(), name)
+        assert after.status == 'PARTIAL' and len(after.stored) == make().items - 3, after.error

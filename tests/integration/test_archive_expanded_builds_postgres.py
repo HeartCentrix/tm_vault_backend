@@ -18,11 +18,16 @@ pytestmark = [pytest.mark.integration, pytest.mark.timeout(900)]
 MAIN, ONE = x.MAIN, x.ONE
 
 
+A64217D6_COPY_SOURCE_ELIGIBLE = x.DE18E14B_COPY_SOURCE_ELIGIBLE.replace(
+    "AND COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'", """AND (COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
+                OR s.extra_data->>'archive_read_where_listed' = 'true')""")
+
+
 @contextmanager
 def build(monkeypatch, name):
     with nullcontext() if name == 'this' else x.old_build(monkeypatch, name) as old:
         if old:
-            old.patch.setattr(copy_executor, 'COPY_SOURCE_ELIGIBLE', x.DE18E14B_COPY_SOURCE_ELIGIBLE)
+            old.patch.setattr(copy_executor, 'COPY_SOURCE_ELIGIBLE', A64217D6_COPY_SOURCE_ELIGIBLE if name == 'a64217d6' else x.DE18E14B_COPY_SOURCE_ELIGIBLE)
         yield
 
 
@@ -147,12 +152,43 @@ async def in_a_row(store, monkeypatch, worker_module, sources, name):
     return runs
 
 
+# In these the change listing closes a gap by its number of items. That is checked now: one count, one listing, nothing else.
+PROVEN = {'404': MAIN + '/M.Projects.A', 'a 404 and back': MAIN + '/M.Notes'}
+
+
+def without_the_proof(run, folder):
+    first = next((n for n, r in enumerate(run['requests']) if x.TRACKED in r[0]), None)
+    if first is not None:
+        assert run['requests'][first - 1][0] == folder and all(r[0].startswith(folder + '/items') for r in run['requests'] if x.TRACKED in r[0])
+        run['requests'] = [r for n, r in enumerate(run['requests']) if x.TRACKED not in r[0] and n != first - 1]
+        assert sum(row['evidence'].pop('proof', None) is not None for row in run['census'][0]) == 1
+    return run
+
+
 @pytest.mark.parametrize('shape', SHAPES)
 async def test_an_archive_in_one_mailbox_is_read_exactly_as_before(store, monkeypatch, worker_module, shape):
     before, after = [await in_a_row(store, monkeypatch, worker_module, SHAPES[shape](), name) for name in ('de18e14b', 'this')]
+    if shape in PROVEN:
+        assert sum(any(x.TRACKED in r[0] for r in run['requests']) for run in after) == 1
+        after = [without_the_proof(run, PROVEN[shape]) for run in after]
     for old, new in zip(before, after, strict=True):
         for part in old.keys() | new.keys():
             assert new.get(part) == old.get(part), part
+
+
+async def test_a_folder_with_a_gap_costs_one_more_question_and_only_it_changes(store, monkeypatch, worker_module):
+    """One mailbox, one folder that counts more items than it lists (every run asks it again), beside ordinary ones."""
+    def sources():
+        return [x.Expanded({**ONE, '/Calendar': (MAIN, 5)}, calendar={'/Calendar': ((0, 1), (0, 1), (1,), (0, 1))}) for _ in range(2)]
+    before, after = [await in_a_row(store, monkeypatch, worker_module, sources(), name) for name in ('de18e14b', 'this')]
+    for old, new in zip(before, after, strict=True):
+        added = [r for r in new['requests'] if x.TRACKED in r[0]]
+        assert old['requests'] == [r for r in new['requests'] if r not in added] and [url.partition('?')[0] for url, _ in added] == [
+            MAIN + '/M.Calendar/items' + x.TRACKED, MAIN + '/M.Calendar/items']
+        for part in ('status', 'stored', 'stamp', 'api'):
+            assert new[part] == old[part], part
+        (folders, items), (folders2, items2) = old['census'], new['census']
+        assert items2 == items and [f for f in folders2 if f['display_path'] != '/Calendar'] == [f for f in folders if f['display_path'] != '/Calendar']
 
 
 async def test_the_comparison_sees_a_changed_build(store, monkeypatch, worker_module):
@@ -177,6 +213,33 @@ async def test_upgrade_rollback_and_back(store, monkeypatch, worker_module, user
         assert len(set(run.stored)) == len(run.stored)
         # The upgrade exports what the old build could not reach, and nothing is exported again by any later run.
         assert run.result['new_item_count'] == (reached if step == 0 else source.items - reached if step == 1 else 0), step
+
+
+def with_calendar(inbox, **more):
+    return x.Expanded({**ONE, '/Inbox': (MAIN, inbox), '/Calendar': (MAIN, 5), **more}, calendar={'/Calendar': ((0, 1), (0, 1), (1,), range(5))})
+
+
+MARKS = {'archive_read_where_listed', 'archive_items_named_elsewhere', 'chat_carry_forward_failed'}
+
+
+@pytest.mark.parametrize('elsewhere', [{}, {'/X': (x.AUX1, 1)}], ids=['one mailbox', 'two mailboxes'])
+@pytest.mark.parametrize('inbox', [3, 60], ids=['more than a tenth', 'less than a tenth'])
+async def test_items_only_this_build_finds_in_a_folder_do_not_fail_an_older_build_after_a_rollback(store, monkeypatch, worker_module, inbox, elsewhere):
+    """An older build measures itself against this build's backup, unless it is marked. The mark also costs that build its
+    baseline if it has none of its own, so it is written only where the older build would fail. a64217d6 knows the mark for
+    archives over several mailboxes and accepts it."""
+    marks = []
+    order = ['731bba0e', 'this', 'this', '731bba0e', 'a64217d6', 'a64217d6', 'this', 'de18e14b', 'de18e14b', 'a64217d6', 'this']
+    for step, name in enumerate(order):
+        source = with_calendar(inbox, **elsewhere)
+        run = await backup(store, monkeypatch, worker_module, source, name)
+        found = source.items - (0 if name == 'this' else 3)
+        assert (run.status, len(run.stored)) == ('COMPLETED' if name == 'this' else 'PARTIAL', found), (step, name, getattr(run, 'error', None))
+        assert run.result['new_item_count'] == (found if step == 0 else 3 if step == 1 else 0), step
+        if name == 'this':
+            marks.append(MARKS & run.extra.keys())
+    spread = {'archive_read_where_listed', 'chat_carry_forward_failed'} if elsewhere else set()
+    assert marks == [{'archive_items_named_elsewhere', 'chat_carry_forward_failed'} if inbox == 3 else spread] * 4
 
 
 @pytest.mark.parametrize('order', [('731bba0e', 'this'), ('731bba0e', 'this', '731bba0e'), ('this', '731bba0e', 'this')], ids=' '.join)

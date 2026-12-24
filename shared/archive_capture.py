@@ -11,12 +11,13 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import re
 import sys
 import time
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, func, select, text, update
+from sqlalchemy import JSON, Text, func, select, text, update
 
 logger = logging.getLogger(__name__)
 from sqlalchemy.dialects.postgresql import insert
@@ -278,6 +279,13 @@ def _answered(row):
     return row.terminal_page or _lasting(error.get('status')) or row.phase == 'tree' and error.get('type') == 'ArchivePageError'
 
 
+def _asked_in_vain():
+    """What a repair listing that did not answer raises."""
+    import httpx
+    from shared.provider_read import ProviderReadError
+    return ArchivePageError, ProviderReadError, httpx.HTTPError, TimeoutError
+
+
 def _observation(key, version):
     return bytes.fromhex(digest(key, version))
 
@@ -302,14 +310,16 @@ def _can_check_delta(row):
 
 
 class _FolderDelta:
-    """Bounded proof of one fresh collection, never a reusable sync token."""
+    """Bounded proof of one fresh collection, never a reusable sync token. ``tracked``, ``plain``: _read_items. ``by_id``: ``known``
+    are items without their version, and those met again are marked in it."""
 
-    def __init__(self, scope, request, known):
+    def __init__(self, scope, request, known, *, tracked=False, plain=False, by_id=False):
         self.base = scope['base_url']
         self.parent = scope['folder_id']
         self.phase = scope['phase']
         self.missing = scope['declared_count'] - scope['observed_count']
-        self.known = known
+        self.most = _MAX_DELTA_ADDITIONS if self.phase == 'items' else self.missing
+        self.known, self.tracked, self.plain, self.by_id = known, tracked, plain, by_id
         self.expected = request
         self.seen = set()
         self.child_parents = {}
@@ -322,13 +332,17 @@ class _FolderDelta:
                 or page_base(page, self.base) != self.base):
             raise ArchivePageError('invalid_page')
         self.seen.add(digest(url))
+        if self.plain and _NEXT_LINK not in page:
+            self.expected = None
+            return
         final = _DELTA_LINK in page
+        last = final and not (self.tracked and page['value'])
         link = page.get(_DELTA_LINK if final else _NEXT_LINK)
         if (final == (_NEXT_LINK in page) or not isinstance(link, str) or not link
-                or digest(link) in self.seen):
+                or digest(link) in self.seen and not (self.tracked and last)):
             raise ArchivePageError('invalid_cursor')
-        validate_cursor(link, self.base, self.phase, self.parent, delta=True)
-        self.expected = None if final else link
+        validate_cursor(link, self.base, self.phase, self.parent, delta=not (self.tracked or self.plain))
+        self.expected = None if last else link
 
     def _version(self, key, entry):
         if self.phase == 'items':
@@ -360,13 +374,17 @@ class _FolderDelta:
             raise ArchivePageError('invalid_identity')
         version = self._version(key, entry)
         # A match seen only on the first listing must also be added to the live generation.
-        if version is None or self.known.pop(_observation(key, version), False):
+        if self.by_id:
+            if (item := _observation(key, None)) in self.known:
+                self.known[item] = True
+                return
+        elif version is None or self.known.pop(_observation(key, version), False):
             return
         if key in self.additions and entry != self.additions[key]:
             raise ArchivePageError('conflicting_identity')
         self.remaining -= len(json.dumps(entry))
         self.additions[key] = entry
-        if len(self.additions) > self.missing or self.remaining < 0:
+        if len(self.additions) > self.most or self.remaining < 0:
             raise ArchivePageError('delta_overflow')
 
     async def collect(self, page, url):
@@ -377,17 +395,24 @@ class _FolderDelta:
             if index % 512 == 0:
                 await asyncio.sleep(0)  # Allow cancellation and lease renewal during a large page.
 
-    def verified_additions(self):
+    def named(self):
+        """What the collection, read to its end, names and the last ordinary listing did not."""
         if self.expected is not None:
             raise ArchivePageError('missing_terminal_page')
-        if self.known:
-            raise ArchivePageError('observation_missing_or_changed')
-        if len(self.additions) != self.missing:
-            raise ArchivePageError('incomplete_delta')
         return list(self.additions.values())
 
+    def verified_additions(self):
+        named = self.named()
+        reason = ('delta_overflow' if len(named) > self.missing else 'observation_missing_or_changed' if self.known
+                  else 'incomplete_delta' if len(named) < self.missing else None)
+        if reason:
+            error = ArchivePageError(reason)
+            error.named = named         # an answer all the same (_add_named)
+            raise error
+        return named
 
-async def _read_folder_delta(graph, scope, progress, known):
+
+async def _read_folder_delta(graph, scope, progress, known, *, by_id=False):
     from urllib.parse import quote
     base, parent = scope['base_url'], scope['folder_id']
     if parent in ('.', '..') or not parent:
@@ -396,9 +421,25 @@ async def _read_folder_delta(graph, scope, progress, known):
     tail = 'items' if items else 'childFolders'
     request = f"{base}/{quote(parent, safe='')}/{tail}/delta"
     params = {'$select': 'id,changeKey,size,type', '$top': '200'} if items else {'includeHiddenFolders': 'true'}
-    proof = _FolderDelta(scope, request, known)
+    proof = _FolderDelta(scope, request, known, by_id=by_id)
     await graph._get(request, params, on_activity=progress, on_page=proof.collect)
-    return request, proof.verified_additions()
+    return request, proof.named() if by_id else proof.verified_additions()
+
+
+async def _read_items(graph, scope, progress, known, *, plain=False):
+    """The items a folder's item listing names with ``Prefer: odata.track-changes`` (``plain``: without it) and that are not in
+    ``known``. Asked of the listing itself the header adds items without a received time, which items/delta leaves out with or
+    without it (measured 2026-12-24). Every page has a deltaLink then, though more items follow; an empty page ends it."""
+    from shared.graph_client import prefer_page_size
+    request = f"{scope['base_url']}/{quote(scope['folder_id'], safe='')}/items"
+    params, asked = {'$select': 'id,changeKey,size,type', **({'$top': '1000'} if plain else {})}, None
+    proof = _FolderDelta(scope, request, known, tracked=not plain, plain=plain, by_id=True)
+    with prefer_page_size(None if plain else 200, track_changes=not plain):
+        while proof.expected not in (None, asked):      # _get goes on with a nextLink; a deltaLink is a request of its own
+            asked = proof.expected
+            await graph._get(asked, params, on_activity=progress, on_page=proof.collect)
+            params = None
+    return proof.named()
 
 
 @dataclass(frozen=True)
@@ -517,7 +558,11 @@ class ArchiveCapture:
         the snapshot row (lock)."""
         snap = await db.get(Snapshot, self.fence.snapshot_id)
         extra, mark = snap.extra_data or {}, {'chat_carry_forward_failed': True, reason: True}
-        if not mark.keys() <= extra.keys():
+        if reason == 'archive_read_where_listed' and _BEYOND_OLDER_BUILDS in extra:
+            return          # by that key a64217d6 would accept it
+        if reason == _BEYOND_OLDER_BUILDS:
+            extra = {k: v for k, v in extra.items() if k != 'archive_read_where_listed'}
+        if not mark.keys() <= extra.keys() or extra != (snap.extra_data or {}):
             snap.extra_data = {**extra, **mark}
 
     async def add_location(self, base):
@@ -1308,18 +1353,38 @@ class ArchiveCapture:
                 await trace_sql(db, self.fence.snapshot_id, 'reconcile_short_folders')
                 keys = (await db.scalars(select(Folder.scope_key).where(
                     Folder.snapshot_id == self.fence.snapshot_id, Folder.capture_generation == self.generation,
-                    Folder.state == 'unresolved', Folder.phase.in_(('items', 'children')),
-                    Folder.declared_count > Folder.observed_count, Folder.declared_count <= _MAX_DELTA_IDENTITIES,
-                    Folder.declared_count - Folder.observed_count <= _MAX_DELTA_ADDITIONS,
+                    (Folder.state == 'unresolved') & Folder.phase.in_(('items', 'children'))
+                    & (Folder.declared_count > Folder.observed_count) & (Folder.declared_count <= _MAX_DELTA_IDENTITIES)
+                    & (Folder.declared_count - Folder.observed_count <= _MAX_DELTA_ADDITIONS)
+                    | (Folder.state == 'complete') & (Folder.phase == 'items') & (Folder.restart_count > 0)      # _prove
+                    & (func.coalesce(Folder.evidence['proof']['outcome'].as_string(), 'reading') == 'reading'),
                     Folder.scope_key > after, (Folder.not_before.is_(None) | (Folder.not_before <= func.now())))
                     .order_by(Folder.scope_key).limit(100))).all()
             if not keys:
+                await self._keep_earlier_names()
                 return discovered_children
             for key in keys:
+                if scope := await self._claim_question(key, 'proof', relisted=True):
+                    await self._prove(graph, scope)
                 scope = await self._reserve_delta_read(key)
                 if scope:
                     discovered_children |= await self._repair_from_delta(graph, scope)
+                await self._repair_from_tracked(graph, key)
             after = keys[-1]
+
+    async def _keep_earlier_names(self):
+        """The items only the first listing of a folder named, wherever the second one settled nothing: its count changed
+        meanwhile or could not be read, or it did not answer (_add_named has them for the folders asked another way)."""
+        after = ''
+        while after is not None:
+            async with self.factory.begin() as db:
+                await self.lock(db)
+                rows = (await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
+                    Folder.capture_generation == self.generation, Folder.state == 'unresolved', Folder.phase == 'items',
+                    Folder.restart_count > 0, Folder.scope_key > after).order_by(Folder.scope_key).limit(100))).all()
+                for row in rows:
+                    await self._add_named(db, row, None)
+            after = rows[-1].scope_key if len(rows) == 100 else None
 
     async def _reserve_delta_read(self, key):
         async with self.factory.begin() as db:
@@ -1338,27 +1403,178 @@ class ArchiveCapture:
             return {c.name: getattr(row, c.key) for c in Folder.__table__.columns}
 
     async def _repair_from_delta(self, graph, scope):
-        import httpx
-        from shared.provider_read import ProviderReadError
-
         try:
             url, entries = await _read_folder_delta(graph, scope, self.on_progress,
                 await self._folder_observations(scope))
             await self.page(scope, {'value': entries}, url, delta=True)
             return scope['phase'] == 'children'
-        except (ArchivePageError, ProviderReadError, httpx.HTTPError, TimeoutError) as exc:
-            status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
-            if status in (401, 429) or getattr(exc, 'retry_after', None) is not None:
-                raise
-            noted = provider_error.note(exc, 'archive_folder_repair', snapshot=self.fence.snapshot_id)
+        except _asked_in_vain() as exc:
+            facts, items = self._unconfirmed(exc), scope['phase'] == 'items'
+            if items and hasattr(exc, 'named'):
+                facts['complete'] = True        # it was read to its end
             async with self.factory.begin() as db:
                 await self.lock(db)
                 row = await self._scope(db, scope)
-                from shared.archive_diagnostics import graph_error
-                row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'],
-                    'outcome': 'unconfirmed', 'status': status, 'code': graph_error(exc)['code'],
-                    'reason': str(exc) if isinstance(exc, ArchivePageError) else type(exc).__name__, **provider_error.ref(noted)}}
+                row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'], **facts}}
+                if items:
+                    await self._add_named(db, row, getattr(exc, 'named', ()))
             return False
+
+    def _unconfirmed(self, exc):
+        """The evidence of a repair listing that proved nothing. A throttle or an expired sign-in ends the turn instead."""
+        from shared.archive_diagnostics import graph_error
+        status = getattr(exc, 'status_code', getattr(getattr(exc, 'response', None), 'status_code', None))
+        if status in (401, 429) or getattr(exc, 'retry_after', None) is not None:
+            raise exc
+        noted = provider_error.note(exc, 'archive_folder_repair', snapshot=self.fence.snapshot_id)
+        return {'outcome': 'unconfirmed', 'status': status, 'code': graph_error(exc)['code'],
+                'reason': str(exc) if isinstance(exc, ArchivePageError) else type(exc).__name__, **provider_error.ref(noted)}
+
+    async def _repair_from_tracked(self, graph, key):
+        """A folder of items that counts more than its listings and its change listing name is asked once more another way
+        (_read_items), and what it names is stored. An answer or none, the verdict so far stands. Only when the run now
+        holds as many as were counted, by this listing or by the change listing, is the folder asked whether that is all of it (_prove)."""
+        if scope := await self._claim_question(key, 'tracked'):
+            named = ()
+            facts = {'outcome': 'complete'}
+            try:
+                named = await _read_items(graph, scope, self.on_progress, await self._named_so_far(scope))
+            except _asked_in_vain() as exc:
+                facts = self._unconfirmed(exc)
+            async with self.factory.begin() as db:
+                await self.lock(db)
+                row = await self._scope(db, scope)
+                living = await self._add_named(db, row, named)
+                row.evidence = {**row.evidence, 'tracked': {**row.evidence['tracked'], **facts, 'named': len(named),
+                    'full': living >= row.declared_count}}
+        if scope := await self._claim_question(key, 'proof'):
+            await self._prove(graph, scope)
+
+    async def _claim_question(self, key, name, *, relisted=False):
+        """The scope, when question ``name`` is still open for this folder. It is begun at most twice. ``relisted``: a folder that
+        its second listing closed. No question when both listings named as many items as were counted between them."""
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            row = await db.get(Folder, (self.fence.snapshot_id, self.generation, key), with_for_update=True)
+            past, delta = row.evidence.get(name, {}), row.evidence.get('delta_repair', {}).get('outcome')
+            due = row.state == 'unresolved' and delta == 'unconfirmed' and (name != 'proof' or row.evidence.get('tracked', {}).get('full'))
+            if name == 'proof' and row.state == 'complete':
+                counts = row.evidence.get('count_reconciliation', {})
+                due = delta == 'verified' if not relisted else (delta is None and counts.get('stable') and counts.get('final_count') is not None
+                    and await db.scalar(text(_NAMED_TWICE), self.params(key=key, now=row.scope_generation)) < row.declared_count)
+            elif relisted:
+                return None
+            if row.phase != 'items' or not row.terminal_page or past.get('outcome', 'reading') != 'reading' or not due:
+                return None
+            attempts = past.get('attempts', 0) + 1
+            row.evidence = {**row.evidence, name: {'attempts': attempts, 'outcome': 'reading'} if attempts <= 2
+                            else {**past, 'outcome': 'unconfirmed', 'reason': 'interrupted'}}
+            return {c.name: getattr(row, c.key) for c in Folder.__table__.columns} if attempts <= 2 else None
+
+    async def _prove(self, graph, scope):
+        """As many items as Microsoft counts are no proof that they are the same ones: one that was deleted or came in since can
+        stand for one that no listing names. An item named both before and after a count was there when it was counted. As many
+        of those as the count: they are all of them, and there is no gap. Asked twice, because items come and go meanwhile.
+        A gap that the second listing or the change listing closed by the number stays closed when nothing answers here."""
+        from shared.provider_http import response_byte_limit
+        closed, named, known, count = scope['state'] == 'complete', {}, {}, None
+        verified = closed and 'delta_repair' in scope['evidence']
+        try:
+            known = await self._named_so_far(scope)
+            for _ask in range(2):
+                known = dict.fromkeys(known, False)
+                with response_byte_limit(65536):
+                    folder = await graph._get(f"{scope['base_url']}/{scope['folder_id']}", on_activity=self.on_progress)
+                count = folder.get('totalItemCount') if isinstance(folder, dict) and folder.get('id') == scope['folder_id'] else None
+                if type(count) is not int or count < 0:
+                    count = None
+                    raise ArchivePageError('count proof has no count')
+                new = await _read_items(graph, scope, self.on_progress, known)
+                if closed and sum(known.values()) < count:      # the listing that closed it named them all, this one need not
+                    new += ((await _read_folder_delta(graph, scope, self.on_progress, known, by_id=True))[1] if verified
+                            else await _read_items(graph, scope, self.on_progress, known, plain=True))
+                named.update((item['id'], item) for item in new)
+                again = sum(known.values())
+                if again >= count:
+                    break
+                known.update((_observation(item['id'], None), False) for item in new)
+            facts, proven = {'outcome': 'complete', 'counted': count, 'again': again}, again >= count
+        except _asked_in_vain() as exc:
+            facts, proven = self._unconfirmed(exc), closed and (count is None or count <= len(known))
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            row = await self._scope(db, scope)
+            if count is not None and (closed or facts['outcome'] == 'complete'):
+                row.declared_count = count
+            living = row.observed_count if closed and proven and not named else await self._add_named(db, row, named.values())
+            row.evidence = {**row.evidence, 'proof': {**row.evidence['proof'], **facts}}
+            if proven:
+                row.state, row.gap_kind, row.observed_count = 'complete', None, living
+                if not closed:
+                    row.evidence = {**row.evidence, 'count_reconciliation': {
+                        **row.evidence.get('count_reconciliation', {}), 'stable': True, 'basis': 'named_before_and_after_the_count'}}
+            elif closed and not verified:       # a gap like any other: the change listing is next, and a proof of its own
+                row.state, row.gap_kind = 'unresolved', 'count_shortfall'
+                row.evidence = {k: v for k, v in row.evidence.items() if k != 'proof'}
+            elif closed:
+                row.state, row.gap_kind = 'unresolved', 'count_shortfall'
+                row.evidence = {**row.evidence, 'delta_repair': {**row.evidence['delta_repair'], 'outcome': 'unconfirmed',
+                    'reason': 'incomplete_delta' if living < count else 'observation_missing_or_changed'}}
+
+    async def _named_so_far(self, scope):
+        """The items this run's listings of a folder named, without those only an earlier listing than the last one named."""
+        query = select(Item.external_id).where(Item.snapshot_id == self.fence.snapshot_id, Item.capture_generation == self.generation,
+            Item.scope_key == scope['scope_key'], Item.scope_generation == scope['scope_generation'], Item.page_ordinal != _ONLY_EARLIER)
+        named = {}
+        async with self.factory() as db:
+            await _bounded(db, self.fence.snapshot_id, 'folder_observations')
+            rows = await db.stream(query.execution_options(yield_per=1024))
+            async for batch in rows.partitions():
+                named.update((_observation(key, None), False) for key, in batch)
+                if len(named) > _MAX_DELTA_IDENTITIES:
+                    raise ArchivePageError('observation_changed')
+                self.on_progress()
+        return named
+
+    async def _add_named(self, db, row, entries):
+        """Whatever a listing of this run named is asked for: ``entries`` (None: no listing was read), and what only an earlier
+        listing named. How many of the folder's items are there by now, without the latter: they left it since, or are left
+        out like others; they never count against the gap. The gap itself stays (_prove closes it)."""
+        values = self._item_values(row, row.base_url, _NAMED_ELSEWHERE, entries or ())
+        for start in range(0, len(values), 200):
+            await db.execute(insert(Item).values(values[start:start + 200]).on_conflict_do_update(
+                index_elements=['snapshot_id', 'capture_generation', 'scope_key', 'scope_generation', 'external_id'],
+                set_={'page_ordinal': _NAMED_ELSEWHERE}, where=Item.page_ordinal == _ONLY_EARLIER))
+        await db.execute(text(_FROM_EARLIER_LISTINGS), self.params(key=row.scope_key, now=row.scope_generation))
+        living, added = (await db.execute(text(_HOW_NAMED), self.params(key=row.scope_key, now=row.scope_generation))).one()
+        if entries is not None:
+            row.observed_count = min(living, max(0, row.declared_count - 1))
+        if added:
+            row.evidence = {**row.evidence, 'added': added}
+            await db.flush()
+            total, beyond = (await db.execute(text(_BEYOND_SO_FAR), self.params())).one()
+            if beyond * 10 > total:
+                await self.mark_not_for_older_builds(db, _BEYOND_OLDER_BUILDS)
+        return living
+
+    async def _leave_out_refused(self, db, item, code):
+        """An item that no ordinary listing named and that Microsoft definitely refuses to hand out: it is no unfinished work of
+        this run but noted with its folder (provider_gaps). Returns whether it was one. One that only an earlier listing named
+        and that is not found is deleted since, like any other."""
+        from shared.exclusion_side import MICROSOFT, exclusion_side
+        if not code or re.search('internal', code, re.I) or exclusion_side('export_item_error', code=code) != MICROSOFT:
+            return False
+        rows = (await db.execute(text(_OBSERVED), self.params(item=item))).all()
+        if not rows or any(ordinal > 0 for _, ordinal in rows):
+            return False
+        for key, ordinal in rows:
+            row = await db.get(Folder, (self.fence.snapshot_id, self.generation, key))
+            refused = dict(row.evidence.get('refused') or {})
+            if ordinal != _ONLY_EARLIER or not re.search('notfound', code, re.I):
+                refused[code] = refused.get(code, 0) + 1
+            row.evidence = {**row.evidence, 'added': max(0, row.evidence.get('added', 1) - 1), **({'refused': refused} if refused else {})}
+        await db.execute(text("""DELETE FROM archive_item_work WHERE snapshot_id=:sid AND capture_generation=:gen AND external_id=:item"""), self.params(item=item))
+        return True
 
     async def below_baseline(self):
         """This census is far below the last backup, and folders recorded as Microsoft's (_NOTED_KIND) may be why: they are
@@ -1730,6 +1946,13 @@ class ArchiveCapture:
                 'code': Counter(r.code for r in group).most_common(1)[0][0],
                 'paths': list(dict.fromkeys(r.path or '/' for r in group))[:3],
                 **({'missing': sum(r.missing for r in group), 'delta': group[0].delta} if kind != 'archive_folder_gone' else {})}
+        refused = (await db.execute(text('''SELECT COALESCE(display_path,'') AS path, evidence->'refused' AS codes FROM archive_folder_work
+            WHERE snapshot_id=:sid AND capture_generation=:gen AND phase='items' AND state<>'excluded' AND evidence->'refused' IS NOT NULL
+            ORDER BY path''').columns(path=Text, codes=JSON), self.params())).all()
+        if refused:
+            codes = sum((Counter(r.codes) for r in refused), Counter())
+            gaps['archive_item_refused'] = {'count': len(refused), 'reason': _NOTED_REASON['archive_item_refused'], 'status': None,
+                'code': codes.most_common(1)[0][0], 'paths': [r.path or '/' for r in refused][:3], 'missing': sum(codes.values())}
         return gaps
 
     async def folder_diagnostics(self, db, limit=100):
@@ -1777,6 +2000,9 @@ class ArchiveCapture:
                 wait = steps[min(tries, len(steps) - 1)]
                 facts = {'code': code, 'inner_code': inner}
                 name = (code or 'unknown').rpartition('.')[2]
+                if not later and row.get('page_ordinal', 1) <= 0 and await self._leave_out_refused(db, row['external_id'], name):
+                    seen['noted', code, inner] += 1
+                    continue
                 kind = f'export_item_error:{name}'[:64]
                 if later and waited + wait <= cap:
                     state, receipt = 'export_busy', {'busy': {**facts, 'tries': tries + 1, 'waited_s': waited + wait,
@@ -2170,8 +2396,11 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     gaps = await ledger.provider_gaps(db)
     folders = await ledger.folder_diagnostics(db)
     extra = {k: v for k, v in (snapshot.extra_data or {}).items() if k not in (
-        'archive_provider_gaps', 'archive_folder_diagnostics', *_NOT_FOR_OLDER_BUILDS)}
-    if summary.get('several_mailboxes'):
+        'archive_provider_gaps', 'archive_folder_diagnostics', *_NOT_FOR_OLDER_BUILDS, _BEYOND_OLDER_BUILDS)}
+    _, beyond = (await db.execute(text(_BEYOND_SO_FAR), ledger.params())).one()
+    if beyond * 10 > summary['items_enumerated']:
+        extra.update({'chat_carry_forward_failed': True, _BEYOND_OLDER_BUILDS: True})
+    elif summary.get('several_mailboxes'):
         extra.update(_NOT_FOR_OLDER_BUILDS)
     if gaps:
         extra['archive_provider_gaps'] = gaps
@@ -2239,6 +2468,7 @@ _NOTED_REASON = {
                                 ' the count could not be re-read',
     'archive_list_refused': 'Microsoft refused the list of all folders',
     'archive_list_unusable': 'Microsoft answers the list of all folders in a form that cannot be used',
+    'archive_item_refused': 'Microsoft names these items in one of its listings but does not hand them out',
     'archive_folder_unplaced': 'Microsoft names these folders in its list of all folders, but not where they belong',
 }
 # The same as a cause for PARTIAL (failure_reason).
@@ -2286,6 +2516,30 @@ _NAMED = """WITH rows AS MATERIALIZED (SELECT * FROM archive_folder_work
     WHERE c.phase='children' AND (c.state='unresolved' AND (c.base_url=:main OR c.evidence->>'home' IS NOT NULL) OR c.evidence->>'redirected' IS NOT NULL)
       OR c.phase='root' AND c.base_url=:main AND c.terminal_page AND c.evidence->>'top_count' IS NOT NULL
     ORDER BY c.scope_key"""
+# archive_item_work.page_ordinal of an item that the folder's last ordinary listing (pages 1, 2, ...) left out: another listing
+# named it, or only an earlier ordinary one (_add_named).
+_NAMED_ELSEWHERE, _ONLY_EARLIER = 0, -1
+_CURRENT = """archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
+        AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation AND f.state<>'excluded'"""
+# What an earlier listing of a folder in this run named and the last one (:now) did not. Not what another folder lists by now.
+_FROM_EARLIER_LISTINGS = f"""INSERT INTO archive_item_work (snapshot_id, capture_generation, scope_key, scope_generation, external_id, location, folder_id,
+        change_key, item_type, size, display_path, page_ordinal, state, gap_kind, receipt)
+    SELECT DISTINCT ON (e.external_id) e.snapshot_id, e.capture_generation, e.scope_key, :now, e.external_id, e.location, e.folder_id, e.change_key, e.item_type,
+        e.size, e.display_path, {_ONLY_EARLIER}, CASE WHEN e.gap_kind IS NULL THEN 'discovered' ELSE e.state END, e.gap_kind, '{{}}'::json
+    FROM archive_item_work e WHERE e.snapshot_id=:sid AND e.capture_generation=:gen AND e.scope_key=:key AND e.scope_generation<:now
+      AND NOT EXISTS (SELECT 1 FROM {_CURRENT} WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=e.external_id AND i.scope_key<>:key)
+    ORDER BY e.external_id, e.scope_generation DESC ON CONFLICT DO NOTHING"""
+# (items of a folder without those only an earlier listing named, items the last ordinary listing left out)
+_HOW_NAMED = f"""SELECT count(*) FILTER (WHERE page_ordinal<>{_ONLY_EARLIER}), count(*) FILTER (WHERE page_ordinal<=0) FROM archive_item_work
+    WHERE snapshot_id=:sid AND capture_generation=:gen AND scope_key=:key AND scope_generation=:now"""
+# How many items of a folder its first and its second listing named, both.
+_NAMED_TWICE = """SELECT count(*) FROM archive_item_work i WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.scope_key=:key AND i.scope_generation=:now
+    AND i.page_ordinal>0 AND EXISTS (SELECT 1 FROM archive_item_work e WHERE e.snapshot_id=:sid AND e.capture_generation=:gen AND e.scope_key=:key
+        AND e.scope_generation<:now AND e.external_id=i.external_id)"""
+# (items named in all folders, items of them that no older build stores). Folder rows only.
+_BEYOND_SO_FAR = """SELECT COALESCE(sum(observed_count),0), COALESCE(sum((evidence->>'added')::int),0) FROM archive_folder_work
+    WHERE snapshot_id=:sid AND capture_generation=:gen AND phase='items' AND state<>'excluded'"""
+_OBSERVED = f"SELECT i.scope_key, i.page_ordinal FROM {_CURRENT} WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=:item"
 # An item u of an earlier backup that this run did not meet, of a folder it did not read.
 _NOT_REACHED = """NOT EXISTS (SELECT 1 FROM archive_folder_work f WHERE f.snapshot_id=:sid AND f.capture_generation=:gen AND f.phase='items'
             AND f.state='complete' AND f.folder_id=u.parent_external_id)
@@ -2310,6 +2564,9 @@ _FINAL_GATE = """WITH f AS MATERIALIZED (SELECT scope_key, phase, evidence->>'sa
 # chat_carry_forward_failed (nothing else reads it for an archive); COPY_SOURCE_ELIGIBLE of this build does not when
 # archive_read_where_listed is set.
 _NOT_FOR_OLDER_BUILDS = {'archive_read_where_listed': True, 'chat_carry_forward_failed': True}
+# The same for a backup of which more than a tenth came from _add_named. The builds since 64421934 accept the key above and do
+# not find these items either: a key of its own, which only this build knows.
+_BEYOND_OLDER_BUILDS = 'archive_items_named_elsewhere'
 # A folder scope with a gap; summary() counts it failed unless _NOTED_KIND records it.
 # _point_at_prior compares a PARTIAL prior's failed scopes by (phase, path, gap).
 _GAP_SCOPE = ("phase NOT IN ('receipt','membership') AND state<>'excluded' AND (state<>'complete' OR NOT terminal_page"
