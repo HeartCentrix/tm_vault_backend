@@ -52,7 +52,7 @@ except ImportError:
 
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
 from shared import provider_error, resource_progress  # noqa: E402
-from shared.capture_gaps import CaptureGaps, KEY as CAPTURE_GAPS_KEY, merged as merged_gaps  # noqa: E402
+from shared.capture_gaps import CaptureGaps, KEY as CAPTURE_GAPS_KEY, merged as merged_gaps, persistent  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
 
 # This worker logs via print(); shared.* modules log via logging. Without a
@@ -2725,16 +2725,62 @@ async def _noted(worker, snapshot, scope: str):
             await worker._note_gaps(snapshot, gaps, f"{scope} {uuid.uuid4().hex[:8]}")
 
 
-def _note_file(gaps, result) -> bool:
-    """Name what the backup of one file (``result`` of backup_single_file) left out. True: its permissions are still owed,
-    so its drive has to be listed again."""
+# In the row of a file whose sharing permissions were not read (metadata.structured): {status, runs, since, run[, settled]}.
+# The next run finds these rows through ``<prefix><library id>`` in sharepoint_drive_delta, whose value is the snapshot that
+# has them: one short entry per library, beside its cursor, which moves on. Older workers never look that id up.
+_UNREAD = "permissions_unread"
+_UNREAD_IN = "permissions:"
+
+
+def _unread_mark(error, before, snapshot_id) -> Optional[Dict[str, Any]]:
+    """The mark for ``error``; None when it is Microsoft's definite answer. ``before``: the mark of an earlier run. The same
+    server error on several runs over days (shared/capture_gaps.persistent) is settled: named, and no longer asked for
+    before the file changes."""
+    from shared.exclusion_side import BACKUP, exclusion_side
+    status, now = _http_status(error), datetime.now(timezone.utc)
+    if status is not None and exclusion_side("part_not_read", status) != BACKUP:
+        return None
+    before = before if before and before.get("status") == status else {}
+    mark = {"status": status, "runs": before.get("runs", 0) + (before.get("run") != str(snapshot_id)),
+            "since": before.get("since") or now.isoformat(), "run": str(snapshot_id)}
+    if (status or 0) >= 500 and persistent(mark["runs"], datetime.fromisoformat(mark["since"])):
+        mark["settled"] = True
+    return mark
+
+
+def _listed_drives(items, resource, owed, delta_token) -> Dict[str, Optional[Set[str]]]:
+    """``listed`` of _settle_permissions for a drive read in one listing."""
+    listed: Dict[str, Set[str]] = {drive: set() for drive in owed}
+    for item in items:
+        listed.setdefault(str(item.get("_drive_id") or (item.get("parentReference") or {}).get("driveId") or resource.external_id),
+                          set()).add(str(item.get("id")))
+    return listed if delta_token else dict.fromkeys(listed)
+
+
+def _note_file(gaps, result) -> None:
+    """Name what the backup of one file (``result`` of backup_single_file) left out. Permissions still owed have a mark in
+    the file's row instead."""
     kind = {"skipped_malware": "malware", "skipped_not_downloadable": "no_download"}.get(result.get("method"))
     if kind:
         gaps.add(result.get("file_name"), kind=kind)
-    unread, owed = result.get("permissions_error"), gaps.owed
+    unread = result.get("permissions_error")
     if isinstance(unread, Exception):
         gaps.add(f"Sharing permissions of {result.get('file_name')}", unread)
-    return gaps.owed > owed
+
+
+def _power_bi_right_missing(exc) -> Optional[str]:
+    """The reason key of an answer that is about a right of the backup app: a 401 that came back for a new token too
+    (PowerBIClient._request), or no token at all for this API (Microsoft's sign-in refused it)."""
+    token = _http_status(exc.__cause__) if _http_status(exc) is None else None
+    return "permission_missing" if _http_status(exc) == 401 or token in (400, 401, 403) else None
+
+
+def _once_a_day(key: str, since: datetime, now: datetime) -> bool:
+    """Whether the time of day of ``key`` lies between two runs. Every key has its own, so the runs of a day share the work.
+    For what may change without a word in the listing (the layout of a report)."""
+    second = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % 86400
+    day = [(calendar.timegm(t.utctimetuple()) - second) // 86400 for t in (since, now)]
+    return day[1] > day[0]
 
 
 class OneDriveFilesPartlyFailed(EnumerationFailed):
@@ -6069,6 +6115,12 @@ def _library_has_drive(lst: Dict[str, Any], drive_urls: Set[str]) -> bool:
     library it actually lists is backed up by the drive pass."""
     url = _normal_web_url(lst.get("webUrl"))
     return bool(url) and url in drive_urls
+
+
+def _completes_permissions(new: Dict[str, Any], stored: Dict[str, Any]) -> bool:
+    """The same version of the file, stored by an earlier turn without its sharing permissions, and ``new`` has read them."""
+    return (all(new.get(key) == stored.get(key) for key in ("source_etag", "source_modified")) and not stored.get("permissions")
+            and _UNREAD not in new and bool(new.get("permissions") or _UNREAD in stored))
 
 
 def _newer_file_listing(new: Dict[str, Any], stored: Dict[str, Any]) -> bool:
@@ -25171,7 +25223,9 @@ class BackupWorker:
                     # BACKUP_STARTED emitted once at the outer entry
                     # (_process_single_backup); see comment in
                     # _backup_user_content_parallel for the rationale.
-                    delta_token = (resource.extra_data or {}).get("delta_token")
+                    permissions_owed, relist = await self._permissions_owed(
+                        resource.id, snapshot, await self._load_sharepoint_drive_deltas(resource.id))
+                    delta_token = None if relist else (resource.extra_data or {}).get("delta_token")
 
                     if resource_type == "ONEDRIVE":
                         files = await graph_client.get_drive_items_delta(resource.external_id, delta_token)
@@ -25228,6 +25282,9 @@ class BackupWorker:
                                       f"method={r.get('method','?')} reason={r.get('reason','no reason')}")
                             res_bytes += r.get("size", 0)
 
+                    permissions_in = await self._settle_permissions(
+                        graph_client, snapshot, gaps, _listed_drives(items, resource, permissions_owed, delta_token),
+                        permissions_owed, resumed=False)
                     await self._note_gaps(snapshot, gaps)
                     # Store per-file outcome tracking on snapshot (use delta_tokens_json for JSON storage)
                     snapshot.delta_tokens_json = snapshot.delta_tokens_json or {}
@@ -25244,6 +25301,9 @@ class BackupWorker:
 
                     # Update delta token
                     new_delta = files.get("@odata.deltaLink")
+                    for drive, sid in permissions_in.items():
+                        if not await self._keep_permissions_owed(resource.id, drive, sid):
+                            new_delta = None
                     if new_delta:
                         resource.extra_data = resource.extra_data or {}
                         resource.extra_data["delta_token"] = new_delta
@@ -25822,8 +25882,8 @@ class BackupWorker:
         metadata["source_modified"] = file_item.get("lastModifiedDateTime") or ""
         content_hash = hashes.get("sha256") or hashes.get("quickxor") or ""
 
-        # Permission capture. Failure here doesn't fail the file backup — we'd
-        # rather have the bytes without the ACL than nothing — and is returned.
+        # Permission capture. Failure here doesn't fail the file backup — we'd rather have the
+        # bytes without the ACL than nothing: a refusal is returned, anything else leaves a mark.
         permissions_error = None
         if graph_client and metadata.get("drive_id"):
             try:
@@ -25831,7 +25891,12 @@ class BackupWorker:
                 if perms:
                     metadata["permissions"] = perms
             except Exception as pe:
-                permissions_error = pe
+                mark = _unread_mark(pe, (getattr(snapshot, "_permissions_owed", None) or {}).get(file_id), snapshot.id)
+                if mark:
+                    metadata[_UNREAD] = mark
+                    snapshot._permissions_unread = True
+                else:
+                    permissions_error = pe
                 print(f"[{self.worker_id}]   [PERMS WARN] {file_name}: {type(pe).__name__}: {pe}")
 
         # SharePoint delta pages can return the same file twice (when a file
@@ -25926,8 +25991,122 @@ class BackupWorker:
                 if row["external_id"] in getattr(snapshot, "_listed_deleted", ()):
                     return
             elif not _newer_file_listing(row["metadata"]["structured"], (stored[1] or {}).get("structured") or {}):
-                return
+                if not _completes_permissions(row["metadata"]["structured"], (stored[1] or {}).get("structured") or {}):
+                    return
+                if owned:
+                    await session.execute(sa_update(table).where(*this_file).values(metadata=row["metadata"]))
+                    return
         await session.execute(sa_update(table).where(*this_file).values(**row, is_deleted=False))
+
+    async def _permissions_owed(self, resource_id, snapshot, cursors: Dict[str, str]) -> Tuple[Dict[str, str], Set[str]]:
+        """({library: the snapshot whose rows have marks}, those whose snapshot is no restore point (any more): to be listed
+        in full), taken out of ``cursors`` (the rows of sharepoint_drive_delta)."""
+        owed = {key[len(_UNREAD_IN):]: cursors.pop(key) for key in [k for k in cursors if k.startswith(_UNREAD_IN)]}
+        if not owed:
+            return {}, set()
+        async with async_session_factory() as session:
+            there = {str(i) for i in await session.scalars(select(Snapshot.id).where(
+                Snapshot.resource_id == resource_id, Snapshot.id.in_([uuid.UUID(i) for i in owed.values()]),
+                or_(Snapshot.id == snapshot.id, Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]))))}
+            marks = await session.execute(text(
+                f"SELECT external_id, metadata->'structured'->'{_UNREAD}' FROM snapshot_items WHERE snapshot_id = ANY(CAST(:ids AS uuid[])) "
+                f"AND item_type = 'FILE' AND metadata->'structured'->'{_UNREAD}' IS NOT NULL"), {"ids": sorted(there)})
+            snapshot._permissions_owed = {i: json.loads(m) if isinstance(m, str) else m for i, m in marks}
+        return owed, {d for d, i in owed.items() if i not in there}
+
+    async def _settle_permissions(self, graph_client, snapshot, gaps, listed, owed, *, resumed) -> Dict[str, Optional[str]]:
+        """After the files. Asks again for the permissions an earlier run could not read, of the files this run's listing did
+        not bring (``listed``: {library: ids, None when it was listed in full}), and names every file that still has a mark.
+        Returns {library: the snapshot that now has its marks, None for none} where that changed: to be stored before the
+        library's cursor. ``resumed``: an earlier turn of this run stored files."""
+        from shared.provider_read import ProviderReadError
+        for drive, before in owed.items():
+            if listed.get(drive) is not None:
+                await self._ask_permissions_again(graph_client, snapshot, gaps, drive, before, listed[drive])
+        owing = {}
+        if resumed or getattr(snapshot, "_permissions_unread", False):
+            async with async_session_factory() as session:
+                rows = (await session.execute(text(
+                    f"SELECT name, metadata->'structured'->>'drive_id', metadata->'structured'->'{_UNREAD}' FROM snapshot_items "
+                    f"WHERE snapshot_id = :sid AND item_type = 'FILE' AND metadata->'structured'->'{_UNREAD}' IS NOT NULL "
+                    "AND is_deleted IS NOT TRUE AND metadata->'structured'->>'drive_id' = ANY(:drives) ORDER BY external_id"),
+                    {"sid": str(snapshot.id), "drives": sorted(map(str, listed))})).all()
+            for name, drive, mark in rows:
+                mark = json.loads(mark) if isinstance(mark, str) else mark
+                if mark.get("settled"):
+                    gaps.add(f"Sharing permissions of {name}", kind="permissions_unreadable")
+                    continue
+                gaps.add(f"Sharing permissions of {name}", ProviderReadError("permissions", status=mark.get("status")))
+                owing[drive] = str(snapshot.id)
+        return {**{drive: None for drive in owed if drive in listed}, **owing}
+
+    async def _ask_permissions_again(self, graph_client, snapshot, gaps, drive, before, listed) -> None:
+        """The marked files of ``drive`` in the snapshot ``before``, but for those ``listed`` now or stored again since. Each
+        gets a row in this restore point: its last one, with the permissions or with the mark of one more try."""
+        from shared.provider_runtime import check_provider_turn
+        from sqlalchemy.dialects.postgresql import insert as _pg_insert
+        table, sem, after = SnapshotItem.__table__, asyncio.Semaphore(8), ""
+        marked = text(f"""metadata->'structured'->'{_UNREAD}' IS NOT NULL AND metadata->'structured'->'{_UNREAD}'->>'settled' IS NULL
+            AND metadata->'structured'->>'drive_id' = :drive AND NOT EXISTS (
+                SELECT 1 FROM snapshots o JOIN snapshots s ON s.resource_id = o.resource_id AND s.created_at > o.created_at
+                  JOIN snapshot_items n ON n.snapshot_id = s.id AND n.external_id = snapshot_items.external_id AND n.item_type = 'FILE'
+                 WHERE o.id = snapshot_items.snapshot_id
+                   AND (s.id <> CAST(:now AS uuid) OR n.metadata->'structured'->'{_UNREAD}' IS NULL))""")
+
+        async def ask(row):
+            structured = dict(row["metadata"]["structured"])
+            mark = structured.pop(_UNREAD)
+            async with sem:
+                try:
+                    if found := await graph_client.list_file_permissions(drive, row["external_id"]):
+                        structured["permissions"] = found
+                except Exception as exc:
+                    mark = _unread_mark(exc, mark, snapshot.id)
+                    if mark is None:
+                        gaps.add(f"Sharing permissions of {row['name']}", exc)
+                        return None
+                    structured[_UNREAD], snapshot._permissions_unread = mark, True
+            return {**row, "id": uuid.uuid4(), "snapshot_id": snapshot.id, "created_at": datetime.utcnow(),
+                    "metadata": {**row["metadata"], "structured": structured}}
+
+        while True:
+            check_provider_turn()
+            async with async_session_factory() as session:
+                page = [dict(r) for r in (await session.execute(select(table).where(
+                    table.c.snapshot_id == uuid.UUID(before), table.c.item_type == "FILE", table.c.is_deleted.is_not(True),
+                    table.c.external_id > after, marked).order_by(table.c.external_id).limit(500),
+                    {"drive": drive, "now": str(snapshot.id)})).mappings()]
+            if not page:
+                return
+            after = page[-1]["external_id"]
+            rows = [r for r in await asyncio.gather(*(ask(r) for r in page if r["external_id"] not in listed)) if r]
+            if not rows:
+                continue
+            async with async_session_factory() as session:
+                await _verify_turn_owner(session)
+                new = _pg_insert(table).values(rows)
+                await session.execute(new.on_conflict_do_update(   # an earlier turn of this run asked, without an answer
+                    index_elements=["snapshot_id", "external_id", "item_type"], set_={"metadata": new.excluded["metadata"]},
+                    where=text(f"snapshot_items.metadata->'structured'->'{_UNREAD}' IS NOT NULL")))
+                await session.commit()
+
+    async def _keep_permissions_owed(self, resource_id, drive, snapshot_id: Optional[str]) -> bool:
+        """Store where the next run finds the marks of a library. False: not stored, so its cursor must not move."""
+        key = {"rid": str(resource_id), "did": _UNREAD_IN + drive}
+        try:
+            async with async_session_factory() as session:
+                if snapshot_id is None:
+                    await session.execute(text("DELETE FROM sharepoint_drive_delta WHERE resource_id = :rid AND drive_id = :did"), key)
+                else:
+                    await session.execute(text(
+                        "INSERT INTO sharepoint_drive_delta (resource_id, drive_id, delta_token, updated_at) VALUES (:rid, :did, :tok, NOW()) "
+                        "ON CONFLICT (resource_id, drive_id) DO UPDATE SET delta_token = EXCLUDED.delta_token, updated_at = NOW()"),
+                        {**key, "tok": snapshot_id})
+                await session.commit()
+            return True
+        except Exception as exc:
+            logger.warning("[%s] unread permissions of library %s not remembered, its cursor stays: %s", self.worker_id, drive, exc)
+            return False
 
     # Default 0 — version capture is DISABLED by design.
     #
@@ -32222,7 +32401,9 @@ class BackupWorker:
         """Backup a single OneDrive with parallel file downloads"""
         print(f"[{self.worker_id}] [ONEDRIVE START] {resource.display_name} (drive: {resource.external_id})")
 
-        delta_token = (resource.extra_data or {}).get("delta_token")
+        permissions_owed, relist = await self._permissions_owed(
+            resource.id, snapshot, await self._load_sharepoint_drive_deltas(resource.id))
+        delta_token = None if relist else (resource.extra_data or {}).get("delta_token")
         print(f"[{self.worker_id}]   [FILES] Fetching drive items (paginated, delta)...")
         try:
             files = await graph_client.get_drive_items_delta(resource.external_id, delta_token)
@@ -32379,8 +32560,14 @@ class BackupWorker:
 
         print(f"[{self.worker_id}]   [FILES] Done — {total_items} uploaded, {failed} failed, {total_bytes} bytes")
 
+        permissions_in = await self._settle_permissions(
+            graph_client, snapshot, gaps, _listed_drives(files.get("value", []), resource, permissions_owed, delta_token),
+            permissions_owed, resumed=False)
         await self._note_gaps(snapshot, gaps)
-        new_delta = files.get("@odata.deltaLink") if not gaps.owed else None
+        new_delta = files.get("@odata.deltaLink")
+        for drive, sid in permissions_in.items():
+            if not failed and not await self._keep_permissions_owed(resource.id, drive, sid):
+                new_delta = None
         if failed:
             # Honest terminal state + cursor gate. Previously this Tier-1
             # path counted failures only in the log: complete_snapshot saw
@@ -32450,9 +32637,12 @@ class BackupWorker:
         # ignore the legacy {site_id: {drive_id: tok}} nesting and
         # pass a flat {drive_id: tok} into the producer; iter_
         # sharepoint_site_all_drive_items only looks up by drive_id.
-        _new_table_drive_tokens = {} if force_full else await self._load_sharepoint_drive_deltas(
+        _new_table_drive_tokens = await self._load_sharepoint_drive_deltas(
             resource.id,
         )
+        permissions_owed, _relist = await self._permissions_owed(resource.id, snapshot, _new_table_drive_tokens)
+        if force_full:
+            _new_table_drive_tokens = {}
         _legacy_nested = delta_state.get("drive_delta_tokens_by_site") or {}
         # Flatten the legacy nested map so call sites that lookup by
         # drive_id alone (the new path) get a uniform shape.
@@ -32464,7 +32654,7 @@ class BackupWorker:
                         _legacy_flat[str(_did)] = str(_tok)
         # Merge: new table wins on conflict (more recent + atomic).
         _merged_drive_tokens: Dict[str, str] = {
-            **_legacy_flat, **_new_table_drive_tokens,
+            **_legacy_flat, **_new_table_drive_tokens, **{d: "" for d in _relist},
         }
         drive_delta_tokens_by_site: Dict[str, Dict[str, str]] = _legacy_nested
 
@@ -32616,6 +32806,7 @@ class BackupWorker:
             # Per-(site, drive) delta tokens written by the multi-drive
             # producer. Shape: {site_id: {drive_id: deltaLink}}.
             "new_drive_tokens": {},
+            "listed": {},   # _settle_permissions
         }
 
         # --- Producers ----------------------------------------------------
@@ -32698,6 +32889,7 @@ class BackupWorker:
                     await drive_queue.put(item)
                 # A library listed without a delta token (first run, reset, resync) reports no deletions.
                 full_listings = [d for d in per_drive_out if not per_drive_in.get(d)]
+                stats["listed"].update({d: None if d in full_listings else seen_by_drive.get(d) or set() for d in per_drive_out})
                 if full_listings:
                     try:
                         stats["drive_tombstones"] = stats.get("drive_tombstones", 0) + \
@@ -33111,8 +33303,7 @@ class BackupWorker:
                 except Exception as exc:
                     logger.warning("SharePoint deletion record for %s failed: %s", item.get("id"), exc)
             if isinstance(r, dict):
-                if _note_file(gaps, r):
-                    stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
+                _note_file(gaps, r)
                 if r.get("success"):
                     stats["drive_ok"] += 1
                     stats["drive_bytes"] += r.get("size", 0)
@@ -33185,6 +33376,8 @@ class BackupWorker:
             # After the marks: an own list row identical to its base row is dropped there.
             await self._finish_sp_overlay(snapshot.id, sp_overlay)
 
+        permissions_in = await self._settle_permissions(graph_client, snapshot, gaps, stats["listed"], permissions_owed,
+                                                        resumed=_sp_earlier_files)
         await self._note_gaps(snapshot, gaps, str((_PARTITION_LEASE_CTX.get() or {}).get("partition_id") or "site"))
         total_items = stats["drive_ok"] + stats["list_folders"] + stats["rest_rows"]
         total_bytes = stats["drive_bytes"] + stats["rest_bytes"]
@@ -33299,7 +33492,11 @@ class BackupWorker:
                   f"but the drive delta is unaffected — "
                   f"advancing drive delta cursors")
         for _site_id_key, _per_drive in _sp_advance_tokens.items():
-            for _drive_id, _tok in _per_drive.items():
+            for _drive_id, _tok in list(_per_drive.items()):
+                if _drive_id in permissions_in and not await self._keep_permissions_owed(
+                        resource.id, _drive_id, permissions_in[_drive_id]):
+                    del _per_drive[_drive_id]
+                    continue
                 await self._upsert_sharepoint_drive_delta(
                     resource.id, str(_drive_id), str(_tok),
                 )

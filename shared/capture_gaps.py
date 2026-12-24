@@ -6,6 +6,9 @@ What Microsoft refuses, or answers with nothing usable, is recorded and the run 
 for now (storage, connection, throttle, server error) is owed: the caller adds ``owed`` to files_failed, the run is PARTIAL."""
 from __future__ import annotations
 
+import os
+from datetime import datetime, timedelta, timezone
+
 from shared.exclusion_side import BACKUP, UNCLASSIFIED, exclusion_side
 from shared.provider_read import ProviderReadError
 
@@ -58,3 +61,13 @@ def merged(notes):
             into["count"] += row["count"]
             into["names"] = (into["names"] + row["names"])[:_NAMES_KEPT]
     return out
+
+
+def persistent(runs: int, since: datetime) -> bool:
+    """The same answer on ``runs`` runs since ``since`` is Microsoft's last word: the rule for files of chats
+    (shared/chat_capture._repeated_refusal), PROVIDER_PERSISTENT_RUNS (3, 0 = off) over PROVIDER_PERSISTENT_HOURS (48)."""
+    try:
+        least, hours = int(os.getenv("PROVIDER_PERSISTENT_RUNS") or 3), float(os.getenv("PROVIDER_PERSISTENT_HOURS") or 48)
+    except ValueError:
+        least, hours = 3, 48.0
+    return 0 < least <= runs and datetime.now(timezone.utc) - since >= timedelta(hours=hours)

@@ -44,6 +44,7 @@ _SAYS_IT = {
     "group_attachments_left": (BACKUP, "conversation", "of the group still to be read"),
     "link_left": (BACKUP, "link", "not asked for yet"),
     "no_download": (MICROSOFT, "file", "Microsoft offers no download for"),
+    "permissions_unreadable": (MICROSOFT, "file", "whose sharing permissions Microsoft answered with the same error on several backups"),
     "too_large": (BACKUP, "file", "larger than this backup stores"),
     "not_supported": (BACKUP, "item", "of a kind this backup does not store"),
     "part_unfinished": (BACKUP, "item", "not finished"),

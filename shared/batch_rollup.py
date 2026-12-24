@@ -607,6 +607,8 @@ _PART_REASON = {BACKUP: "Not read or not stored by this run; the next backup ask
 # Reasons that say more than their side. A drive file is asked for when Microsoft lists it as changed, not by every backup.
 _PART_SAYS = {
     "malware": "Microsoft flagged these files as malware and does not let them be downloaded; asked for again when they change",
+    "permissions_unreadable": "The files are stored. Microsoft answered for their sharing permissions with the same server error on several "
+                              "backups over at least two days; asked for again when they change",
     "too_large": "Larger than the limit of this backup (CHAT_HOSTED_CONTENT_MAX_BYTES); not stored",
     "not_supported": "This backup does not store this kind of content",
     "permission_missing": "The backup app has no permission for these parts. An administrator can grant it; later backups then read them",

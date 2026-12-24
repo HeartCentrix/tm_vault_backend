@@ -6362,11 +6362,20 @@ class GraphClient:
 
     async def list_file_permissions(self, drive_id: str, item_id: str) -> List[Dict[str, Any]]:
         """List ACL grants on a OneDrive/SharePoint item. A refusal raises: no permissions and unread ones are not the same."""
-        url = f"{self.GRAPH_URL}/drives/{drive_id}/items/{item_id}/permissions"
-        result = await self._get(url, params={"$top": "200"})
+        async def page(url, **more):
+            """_get waits out 429 and gateway errors, but gives a plain 500 back at once: here it gets two more tries."""
+            for attempt in range(3):
+                try:
+                    return await self._get(url, **more)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 500 or attempt == 2:
+                        raise
+                    await asyncio.sleep(1 + attempt)
+
+        result = await page(f"{self.GRAPH_URL}/drives/{drive_id}/items/{item_id}/permissions", params={"$top": "200"})
         items = result.get("value", []) or []
         while "@odata.nextLink" in result:
-            result = await self._get(result["@odata.nextLink"])
+            result = await page(result["@odata.nextLink"])
             items.extend(result.get("value", []))
         return items
 

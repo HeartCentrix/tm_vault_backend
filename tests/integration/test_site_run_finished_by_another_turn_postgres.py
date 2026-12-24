@@ -175,7 +175,7 @@ async def run(store, bw, monkeypatch):
             if value is not None:
                 db.add(models.SharePointDriveDelta(resource_id=store.resource, drive_id=DRIVE, delta_token=value))
                 return
-            return await db.scalar(select(models.SharePointDriveDelta.delta_token))
+            return await db.scalar(select(models.SharePointDriveDelta.delta_token).where(models.SharePointDriveDelta.drive_id == DRIVE))
 
     async def seed(snapshot_id, key, drive=DRIVE):
         """A file row another worker stored."""
