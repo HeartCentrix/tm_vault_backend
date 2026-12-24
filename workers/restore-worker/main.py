@@ -611,6 +611,16 @@ def _series_children_restored_by_master(items, raw_of):
             if it.item_type == "CALENDAR_EVENT" and (raw_of(it) or {}).get("seriesMasterId") in masters}
 
 
+def _all_day_in_series_zone(series: dict, payload: dict) -> dict:
+    """``payload`` of an all-day series, or of an all-day day of it, with its midnights in the time zone the series repeats
+    in. Microsoft answers them as midnight UTC; sent back like that with another zone in the recurrence, every day of the
+    series became two or three days long (real tenant, 2026-12-24)."""
+    zone = ((series.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
+    if not zone or not payload.get("isAllDay"):
+        return payload
+    return {**payload, **{k: {**payload[k], "timeZone": zone} for k in ("start", "end") if payload.get(k)}}
+
+
 def _occurrence_day(event: dict) -> Optional[str]:
     """The date a day of a series was first planned for, however it was moved: the end of its occurrenceId."""
     found = re.fullmatch(r"OID\..+\.(\d{4}-\d\d-\d\d)", event.get("occurrenceId") or "", re.S)
@@ -624,7 +634,7 @@ _CHANGED_DAY_FIELDS = ("subject", "body", "location", "locations", "isAllDay", "
 
 def _changed_day_payload(day: dict, series: dict) -> dict:
     """The PATCH that makes an occurrence of the restored series the changed ``day`` of the backup."""
-    payload = _afi_transform_event_for_restore(day)
+    payload = _all_day_in_series_zone(series, _afi_transform_event_for_restore(day))
     changes = {k: payload[k] for k in _CHANGED_DAY_FIELDS if k in day and day[k] != series.get(k)}
     if "body" in day and any(day.get(k) != series.get(k) for k in ("attendees", "organizer")):
         changes["body"] = payload["body"]   # its text names who was invited to this day
@@ -5397,7 +5407,8 @@ class RestoreWorker:
         # fields so Graph accepts the POST, and prevent an invitation
         # storm to every original attendee. See
         # _afi_transform_event_for_restore for the full rationale.
-        restore_payload = with_restore_key(_afi_transform_event_for_restore(raw_event), event_item.id)
+        restore_payload = with_restore_key(
+            _all_day_in_series_zone(raw_event, _afi_transform_event_for_restore(raw_event)), event_item.id)
         # One transactionId per (job, item, target): Graph dedupes a resent create carrying it, so a
         # 5xx / lost answer can be resent without a duplicate event (also on a re-run of this job).
         tx_id = str(uuid.uuid5(uuid.NAMESPACE_URL,

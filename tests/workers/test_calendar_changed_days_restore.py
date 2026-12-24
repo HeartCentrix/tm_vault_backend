@@ -296,6 +296,21 @@ def test_the_restore_invites_nobody():
     assert "bo@example.com" in json.dumps([r[2] for r in target.requests if r[0] == "PATCH"])
 
 
+@pytest.mark.parametrize("zone", ["New Zealand Standard Time", "Pacific Standard Time", "UTC"])
+def test_a_moved_day_of_an_all_day_series(zone):
+    source = Exchange()
+    sid = source.create(_weekly("2026-09-14T00:00:00", "2026-09-15T00:00:00", zone, isAllDay=True))
+    day = source.series[sid]["days"][2]
+    assert source.change(day["id"], {**_at("2026-09-30T00:00:00", "2026-10-02T00:00:00", zone), "isAllDay": True}) is None
+    day["moved"] = True
+    for row in (items := source.backup(sid)):
+        assert row.extra_data["raw"]["start"]["timeZone"] == "UTC"      # as Microsoft answers, whatever the zone
+    target = Exchange()
+    result, status, _ = _restore(target, items)
+    assert target.view() == source.view() and ("2026-09-30T00:00:00+00:00" in [v[0] for v in target.view()])
+    assert (status, result["failed_count"]) == ("COMPLETED", 0)
+
+
 def test_days_moved_past_each_others_old_place():
     """14 October became the 22nd and the 21st became the 27th: the first is refused until the second has moved."""
     source = Exchange()
