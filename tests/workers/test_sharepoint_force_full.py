@@ -167,6 +167,7 @@ async def test_failed_full_drive_keeps_its_old_cursor(setup, monkeypatch):
     instance, resource, snapshot, tenant, _ = setup
     instance._mark_sp_lists_complete = AsyncMock()
     instance._tombstone_unseen_library_files = AsyncMock(return_value=0)
+    instance._tombstone_library_files_of_earlier_turns = AsyncMock(return_value=0)
     instance._backup_sp_rest_row = AsyncMock()
     instance._upsert_sharepoint_drive_delta = AsyncMock()
     instance.backup_single_file = AsyncMock(

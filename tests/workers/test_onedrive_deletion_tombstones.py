@@ -43,7 +43,7 @@ def test_unnamed_deletion_falls_back_to_its_id():
 
 def test_walk_records_deletions_only_when_enabled():
     assert 'os.getenv( "ONEDRIVE_RECORD_DELETIONS", "true")' in _FLAT
-    assert "deleted_items.append(f)" in _FLAT
+    assert "gone[_id] = f" in _FLAT and "deleted_items = list(gone.values())" in _FLAT
     assert "await self._insert_snapshot_item_rows([ _onedrive_tombstone_row(snapshot, resource.tenant_id, d)" in _FLAT
 
 

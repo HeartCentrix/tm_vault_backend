@@ -15,7 +15,8 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, select
+from asyncpg.exceptions import ConnectionDoesNotExistError
+from sqlalchemy import event, func, select
 
 from test_chat_catalogue_postgres import store
 from test_copy_worker_handoff_postgres import bw
@@ -119,7 +120,7 @@ async def run(store, bw, monkeypatch):
         async with store.factory.begin() as db:
             return await provider_work.claim_due_work(db, owner_id=uuid4())
 
-    async def turn(owner=None, *, stop_at=None):
+    async def turn(owner=None, *, stop_at=None, message=None):
         """One worker turn over the site. ``stop_at``: the worker is stopped once it stored that many files."""
         owner = owner or await claim()
         async with store.factory() as db:
@@ -128,7 +129,7 @@ async def run(store, bw, monkeypatch):
         if stop_at:
             site.pages = [asyncio.Event().wait]
         with provider_work.work_scope(owner):
-            task = asyncio.create_task(worker._backup_sharepoint_site(site, *args, {}))
+            task = asyncio.create_task(worker._backup_sharepoint_site(site, *args, message or {}))
         if stop_at:
             async with asyncio.timeout(20):
                 while await stored(func.count(models.SnapshotItem.id)) < stop_at:
@@ -157,7 +158,24 @@ async def run(store, bw, monkeypatch):
                 return
             return await db.scalar(select(models.SharePointDriveDelta.delta_token))
 
-    return SimpleNamespace(site=site, turn=turn, claim=claim, files=files, cursor=cursor, stored=stored)
+    async def seed(snapshot_id, key, drive=DRIVE):
+        """A file row another worker stored."""
+        blobs[f"seed-{key}"] = f"{key}-v1".encode()
+        async with store.factory.begin() as db:
+            db.add(models.SnapshotItem(snapshot_id=snapshot_id, tenant_id=store.tenant, backend_id=store.backend,
+                external_id=key, item_type="FILE", name=key, folder_path="/", content_size=1, blob_path=f"seed-{key}",
+                extra_data={"structured": {"drive_id": drive}}))
+
+    async def earlier_backup(*keys):
+        point = await store.new_scope()
+        async with store.factory.begin() as db:
+            snapshot = await db.get(models.Snapshot, point.snapshot_id)
+            snapshot.status, snapshot.created_at = models.SnapshotStatus.COMPLETED, datetime.utcnow() - timedelta(days=1)
+        for key in keys:
+            await seed(point.snapshot_id, key)
+
+    return SimpleNamespace(site=site, turn=turn, claim=claim, files=files, cursor=cursor, stored=stored, worker=worker,
+                           scope=scope, seed=seed, earlier_backup=earlier_backup, engine=store.engine.sync_engine)
 
 
 @pytest.mark.parametrize("incremental", [False, True], ids=["first_backup", "from_a_cursor"])
@@ -244,6 +262,144 @@ async def test_the_last_word_of_one_listing_wins(run):
 
     assert result["files_failed"] == 0
     assert await run.files() == {"deleted": None, "back": "back-v2"}
+
+
+async def test_a_deletion_written_late_does_not_hide_the_file_listed_after_it(run):
+    await run.cursor("0")
+    run.site.put("back", "back-v1")
+    run.site.delete("back")
+    record = run.worker._insert_snapshot_item_rows
+
+    async def late(rows, *rest):            # the database is slow: the restored file is stored first
+        while not await run.stored(func.count(models.SnapshotItem.id)):
+            await asyncio.sleep(0.02)
+        await record(rows, *rest)
+
+    async def later_page():
+        await asyncio.sleep(0.3)            # the deletion is on its way
+        run.site.put("back", "back-v2")
+        return [run.site.log[-1][1]]
+
+    run.worker._insert_snapshot_item_rows, run.site.pages = late, [later_page]
+    await run.turn()
+
+    assert await run.files() == {"back": "back-v2"}
+
+
+async def test_an_older_occurrence_that_finishes_last_does_not_replace_the_newer(run):
+    await run.cursor("0")
+    run.site.put("edited", "edited-v1")
+    calls = count()
+
+    async def first_is_slow():
+        if next(calls) == 0:
+            while not await run.stored(func.count(models.SnapshotItem.id)):
+                await asyncio.sleep(0.02)
+
+    async def later_page():
+        await asyncio.sleep(0.3)
+        run.site.put("edited", "edited-v2")
+        return [run.site.log[-1][1]]
+
+    run.site.downloads, run.site.pages = {"edited": first_is_slow}, [later_page]
+    await run.turn()
+
+    assert await run.stored(models.SnapshotItem.extra_data["structured"]["source_etag"].as_string()) == '"{GUID-edited},2"'
+
+
+# --- a full listing reports no deletions: what it no longer returns is looked up ---
+
+OWN_ROWS = "SELECT external_id, name, folder_path, metadata->'structured'->>'drive_id' FROM snapshot_items"
+
+
+@pytest.fixture
+def broken_read(run):
+    """The read of this run's own rows loses its connection the first ``times`` times."""
+    seen = []
+
+    def start(times):
+        def lose(conn, cursor, statement, *_):
+            if OWN_ROWS in statement:
+                seen.append(1)
+                if len(seen) <= times:
+                    raise ConnectionDoesNotExistError("connection was closed in the middle of operation")
+        event.listen(run.engine, "before_cursor_execute", lose)
+        return seen
+    return start
+
+
+async def test_an_uninterrupted_run_does_not_depend_on_the_read_of_its_own_rows(run, broken_read):
+    """Review 2026-12-24: that read failed once and every deletion of the listing was lost, COMPLETED, cursor moved."""
+    await run.earlier_backup("kept", "gone-1", "gone-2")
+    run.site.put("kept", "kept-v1")
+    reads = broken_read(99)
+
+    result = await run.turn()
+
+    assert await run.files() == {"kept": "kept-v1", "gone-1": None, "gone-2": None}
+    assert result["files_failed"] == 0 and await run.cursor() and not reads
+
+
+async def test_deletions_that_could_not_be_looked_up_keep_the_cursor(run, broken_read):
+    await run.earlier_backup("gone")
+    run.site.put("kept", "kept-v1")
+    run.site.put("deleted", "deleted-v1")
+    await run.turn(stop_at=2)
+    run.site.delete("deleted")
+    broken_read(99)
+
+    result = await run.turn()
+
+    assert result["files_failed"] == 1 and await run.cursor() is None
+    assert (await run.files())["gone"] is None      # what needs no such read is recorded all the same
+
+
+async def test_a_lost_connection_during_that_read_is_tried_again(run, broken_read):
+    run.site.put("kept", "kept-v1")
+    run.site.put("deleted", "deleted-v1")
+    await run.turn(stop_at=2)
+    run.site.delete("deleted")
+    reads = broken_read(1)
+
+    result = await run.turn()
+
+    assert await run.files() == {"kept": "kept-v1", "deleted": None}
+    assert result["files_failed"] == 0 and len(reads) == 2
+
+
+async def test_one_part_of_a_site_leaves_the_files_of_other_libraries_alone(run):
+    """Every part lists only its own libraries in full; its siblings store theirs in the same restore point."""
+    run.site.put("mine", "mine-v1")
+    await run.seed(run.scope.snapshot_id, "sibling", drive="drive-2")
+    await run.seed(run.scope.snapshot_id, "mine-gone")
+
+    await run.turn(message={"partitionFilter": {"driveIds": [DRIVE], "ownsSiteInventory": True}})
+
+    assert await run.files() == {"mine": "mine-v1", "sibling": "sibling-v1", "mine-gone": None}
+
+
+async def test_the_first_turn_of_a_part_reads_none_of_its_siblings_files(run, broken_read, store):
+    """They are no earlier turn's: an uninterrupted part must not depend on that read, nor pay for it."""
+    run.site.put("mine", "mine-v1")
+    await run.seed(run.scope.snapshot_id, "sibling", drive="drive-2")
+    reads, part = broken_read(99), uuid4()
+    async with store.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, run.scope.snapshot_id)
+        db.add(models.SnapshotPartition(id=part, snapshot_id=snapshot.id, job_id=snapshot.job_id, tenant_id=store.tenant,
+            resource_id=store.resource, partition_index=1, partition_type="SHAREPOINT_DRIVES", status="QUEUED",
+            payload={"drive_ids": [DRIVE]}))
+        await db.flush()
+        await provider_work.ensure_work(db, snapshot_id=snapshot.id, snapshot_token=snapshot.lease_token, job_token=0,
+                                        partition_id=part, partition_token=0, continuation={"kind": "part"})
+    owner = None
+    while owner is None or owner.partition_id != part:
+        async with store.factory.begin() as db:
+            owner = await provider_work.claim_due_work(db, owner_id=uuid4())
+
+    result = await run.turn(owner, message={"partitionFilter": {"driveIds": [DRIVE], "ownsSiteInventory": False}})
+
+    assert result["files_failed"] == 0 and not reads
+    assert await run.files() == {"mine": "mine-v1", "sibling": "sibling-v1"}
 
 
 async def test_a_file_listed_twice_unchanged_keeps_its_first_row(run):
