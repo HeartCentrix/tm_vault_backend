@@ -1,4 +1,4 @@
-# TM Vault diagnostics 4-9 build 5e (backend 731bba0 and the diagnostics hotfix)
+# TM Vault diagnostics 4-9 build 5f (backend 731bba0e, 016ed26c, 4b24f41d or de18e14b)
 
 ### Run once
 
@@ -13,15 +13,24 @@ Nothing is written to the database, storage, queues or Microsoft 365, and no bac
 
 **The two named checks** ask Microsoft Graph why it refuses what the backup could not read. Both run inside one backup-worker
 pod (`kubectl exec`, with your existing permission) with TM Vault's existing app access. Each: GET requests only, at most 200, at
-most 2 per second, Retry-After honoured, stops at the first 401, ends after 240 s. The banner shows the numbers before they start
+most 2 per second, Retry-After honoured, stops at the first 401, ends after 240 s. Anything but a GET is refused by the script itself (the
+one exception is the sign-in for the app's own token). The banner shows the numbers before they start
 (5 s to press Ctrl-C). Ctrl-C during a check ends the checks; what was answered is kept and the ZIP is written. They keep only
 HTTP status, Graph error codes, request ids, yes/no answers and counts. No names, ids or addresses.
 
 - `--archive-probe`: at most 50 archive folders that the pilot users' newest finished archive run could not fully list. For each, the
   folder itself, its child-folder list and its change listing, at the mailbox route the backup used and at the mailbox of the
-  listing that named it. Then at most 60 more requests (usually 25 to 45) for the **archive item count**: for each mailbox that holds a
-  part of such an archive, how many folders and items Microsoft counts there, how many of them are in folders the backup did not open,
-  and how many items are under Recoverable Items; next to the number of items the backup holds. Numbers only.
+  listing that named it. Then the **archive questions**, for the newest finished archive run of every pilot user: at most 400 more requests in
+  at most 10 minutes (usually 3 to 6), each question with a limit of its own; a limit that is hit is printed. The answers stand on the first page under
+  "Archive: what this run found" and in full in archive_probe.json (what_this_run_found). Mailboxes are called m1 (main archive), m2 ...
+  - how many folders and items Microsoft counts in each mailbox of the archive, next to what the backup stored there;
+  - whether the main archive answers its list of all folders, and whether it names the child folders that the ordinary listing leaves out;
+  - for at most 4 folders where Microsoft counts more items than it lists: eight ways to read the folder, compared with each other;
+  - whether an auxiliary mailbox accepts the main archive's folder ids, and where the main archive redirects to;
+  - Recoverable Items of the archive: where they are, how many, and whether Microsoft lists their items to the app (one item id is asked for, no content; an export is not
+    tried).
+  Only numbers, yes/no, HTTP status, Graph error codes and request ids leave the pod. Item ids are compared in the pod's memory. As in every backup, a
+  change listing can make Exchange keep a small sync record of its own in a hidden system folder.
 - `--link-probe`: chat file links that failed, at most 10 addresses per kind of failure. The request the backup makes; whether
   the link opens a SharePoint page, list or site instead of a file; for a locked OneDrive, whether its owner's account exists, is enabled
   and has a SharePoint plan (reads the directory by the sign-in name in the address, and the deleted users if the app may).
@@ -34,6 +43,16 @@ HTTP status, Graph error codes, request ids, yes/no answers and counts. No names
   Add `--no-chat-probe` to leave it out, or use `--chat-probe` alone.
 
 `--no-exec` still skips the reads of `/proc` in every worker pod; it does not switch the two named checks off.
+
+What is new in build 5f:
+- The archive questions above. They replace the archive item count of 5e, whose number for Recoverable Items never came: Microsoft's list of all folders does not
+  name the top folder it started from.
+- START-HERE says in its first lines which backend build it found (from the code in the worker pod, else the image tags, else what the runs left in the database)
+  and whether that build has the fixes for cards, locked files, links and refused chats. On a build that has them the chat list shows what has settled and what is
+  still open, and how that ends; "expected to settle with the next build" stays for the older build.
+- Newer builds write names in two more places, which are masked now: mail folders after a dash or semicolon in a run's reason, and Microsoft's whole answer in the
+  log line `provider_error_unclassified` (the line is counted, not kept).
+- With `--no-chat-probe` the page says which option to drop to get the refused-chat check.
 
 What is new in build 5 (5e adds the archive item count, names the refused-chat check when it was left out, and keeps folder names out of
 run reasons, where a lower-case name passed the mask; 5c and 5d add the refused chats; 5b adds, for each archive folder, what changed since the backup):

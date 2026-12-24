@@ -190,7 +190,7 @@ def build(data):
                               "ours = admission_wait_s (our pacing/admission) and the wall gaps between provider_turn_ended/deferred "
                               "and the next provider_turn_started. throttle/admission seconds are SUMMED over parallel requests, "
                               "so they are given per wall second (2.0 = on average two requests waiting at any time)",
-                              "missing": "731bba0 does not log per-request in-flight time, DB time or storage time per snapshot, "
+                              "missing": "the backend does not log per-request in-flight time, DB time or storage time per snapshot, "
                                          "so WORK and UNACCOUNTED cannot be separated"}
     out["logging_gaps"].add("per-snapshot request in-flight / DB / storage seconds are not logged (time accounting remainder)")
     pace = _rows(logs.get("chat_pace_wait"))

@@ -18,6 +18,7 @@ import re
 import threading
 import time
 
+import builds
 import incident
 import review
 import workers
@@ -51,7 +52,7 @@ PRELUDE = r'''
 import asyncio, base64, hashlib, json, os, re, sys, time
 ITEMS, EXTRA = json.loads(__ITEMS__), json.loads(__EXTRA__)
 ALLOW = re.compile(__ALLOW__, re.I)
-START, MAX_REQ, GAP, WALL = time.monotonic(), __MAX__, 0.5, __WALL__
+START, MAX_REQ, GAP, WALL, PATIENCE = time.monotonic(), __MAX__, 0.5, __WALL__, __PATIENCE__
 def out(**kw):
     print(json.dumps(kw), flush=True)
 try:
@@ -67,6 +68,31 @@ except Exception as e:
 if not settings.GRAPH_APPS:
     out(kind="fatal", status="no_app_registration"); sys.exit(0)
 out(kind="start", pid=os.getpid())
+try:
+    import httpx
+except ImportError:
+    out(kind="fatal", status="no_http_client"); sys.exit(0)
+class READ_ONLY(Exception):
+    pass
+HTTPX_SEND = httpx.AsyncClient.send
+async def only_get(self, request, **kw):
+    """Whatever this script or a module of the product tries: nothing but a GET is sent, and the sign-in for the app's own token."""
+    if request.method != "GET" and request.url.host != "login.microsoftonline.com":
+        raise READ_ONLY()
+    return await HTTPX_SEND(self, request, **kw)
+httpx.AsyncClient.send = only_get
+def code(files, marks):
+    """Which build runs here: hashes of a few files and whether a name occurs in them. The code itself is not reported."""
+    at, text = os.path.dirname(sys.modules["shared.config"].__file__), {}
+    for name in files:
+        try:
+            with open(os.path.join(at, name), "rb") as f:
+                text[name] = f.read()
+        except OSError:
+            pass
+    out(kind="code", blobs={k: hashlib.sha1(b"blob %d\0" % len(v) + v).hexdigest()[:12] for k, v in text.items()},
+        marks={fix: mark.encode() in text.get(name, b"") for fix, name, mark in marks})
+code(*json.loads(__CODE__))
 class Stop(Exception):
     pass
 def inner(err):
@@ -85,8 +111,9 @@ async def client(tid):
         c = GraphClient(app["client_id"], app["client_secret"], tid)
         CLIENTS[tid] = (c, await c._get_token())
     return CLIENTS[tid]
-async def get(tid, url, prefer=None):
-    """One bounded GET: (what may leave the pod, body). A request without an answer is an answer too (outcome)."""
+async def get(tid, url, prefer=None, follow=True, timeout=20):
+    """One bounded GET: (what may leave the pod, body). A request without an answer is an answer too (outcome). With follow=False a
+    redirect is not followed: its address is body["@location"], for this script only."""
     if not ALLOW.match(url):
         return {"status": None, "outcome": "path_not_allow_listed"}, {}
     for attempt in (1, 2):
@@ -97,12 +124,14 @@ async def get(tid, url, prefer=None):
         COUNT["last"] = began = time.monotonic(); COUNT["sent"] += 1
         try:
             async with c._http_session() as http:
-                r = await http.request("GET", url, headers={"Authorization": "Bearer " + tok, **({"Prefer": prefer} if prefer else {})}, timeout=20)
+                http = getattr(http, "raw", http)       # not through the workers' shared request budget: nothing is written there, and Retry-After comes to us
+                r = await http.request("GET", url, headers={"Authorization": "Bearer " + tok, **({"Prefer": prefer} if prefer else {})}, timeout=timeout,
+                                       **({} if follow else {"follow_redirects": False}))
         except Exception as e:
             return {"status": None, "outcome": "timeout" if "Timeout" in type(e).__name__ else "no_answer", "error": type(e).__name__,
                     "seconds": round(time.monotonic() - began, 1)}, {}
         wait = r.headers.get("retry-after")
-        if r.status_code in (429, 503) and attempt == 1 and wait and wait.isdigit() and int(wait) <= __PATIENCE__:
+        if r.status_code in (429, 503) and attempt == 1 and wait and wait.isdigit() and int(wait) <= PATIENCE:
             await asyncio.sleep(int(wait))
             continue
         break
@@ -111,6 +140,8 @@ async def get(tid, url, prefer=None):
     except Exception:
         body = {}
     body = body if isinstance(body, dict) else {}
+    if not follow and 300 <= r.status_code < 400:
+        body = {"@location": r.headers.get("location")}
     err = body.get("error") if r.status_code >= 400 and isinstance(body.get("error"), dict) else {}
     res = {"status": r.status_code, "outcome": "answered", "code": (err.get("code") or None) and str(err["code"])[:60],
            "inner_codes": inner(err), "request_id": r.headers.get("request-id"), "retry_after": wait,
@@ -197,7 +228,7 @@ def build(allow, body, sent, extra, requests=MAX_REQUESTS, seconds=WALL, patienc
     """A complete in-pod script: the shared bounded GET, one allow list, one body."""
     text = PRELUDE + body
     for mark, value in (("__ITEMS__", repr(json.dumps(sent))), ("__EXTRA__", repr(json.dumps(extra))), ("__ALLOW__", repr(allow)),
-                        ("__MAX__", str(int(requests))), ("__WALL__", str(int(seconds))), ("__PATIENCE__", str(patience))):
+                        ("__MAX__", str(int(requests))), ("__WALL__", str(int(seconds))), ("__PATIENCE__", str(patience)), ("__CODE__", repr(json.dumps([builds.FILES, builds.MARKS])))):
         text = text.replace(mark, value, 1)
     return text
 
@@ -243,6 +274,7 @@ def run(k, names, text, seconds=WALL, progress=None):
             if proc.poll() is None:
                 proc.kill()
         raw = b"".join(lines)
+        builds.note(raw)
         pid = re.search(rb'"kind": "start", "pid": (\d+)', raw)
         if pid and b'"kind": "done"' not in raw:
             workers.command(short + ["-n", NS, "exec", pod, "-c", "backup-worker", "--", "python", "-c", STOP, pid[1].decode()], 15)

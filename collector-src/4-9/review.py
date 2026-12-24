@@ -102,8 +102,12 @@ def _word(m):
 NAME_LIST = re.compile(r'(\b\d[\d,]* (?:items?|folders?) (?:HTTP \d+|[\w.:]+)) \(.*?(?=; \d[\d,]* (?:items?|folders?) |"(?:\s|$)|$)', re.S)
 
 
+# Newer builds name mail folders after a dash or a semicolon: "3 mail folder(s) not read completely \u2014 /Sent Items (holds 19,012 items), /Old".
+FOLDER_LIST = re.compile(r'(?:(?<=\u2014 )/|(?<=; )/|(?<=\u2014 )(?=[^\u2014]*\(holds [\d,]+ items\))).*?(?="(?:\s|$)|$)', re.S)
+
+
 def no_name_lists(text):
-    return NAME_LIST.sub(r"\1 ([names])", text)
+    return FOLDER_LIST.sub("[names]", NAME_LIST.sub(r"\1 ([names])", text))
 
 
 def scrub(text, limit=700):
@@ -388,6 +392,10 @@ class Logs:
                 st = self.state.get(stream)
                 if st and (st.get("dump") or st.get("traceback")):
                     self._continuation(raw.decode("utf-8", "replace"), when, stream, st)
+            return
+        if b"provider_error_unclassified" in raw:     # newer builds: Microsoft's whole answer, names included. The database keeps its status and code
+            with self.lock:
+                self.lines += 1
             return
         text = raw.decode("utf-8", "replace").rstrip("\n")
         body = text.split(" ", 1)[1] if text[:4].isdigit() and " " in text else text
@@ -1014,7 +1022,7 @@ def pods(k, names, allow_exec):
     for entry in result["configmaps"].values():
         seen.update(entry.get("tuning", {}))
     result["known_knobs_not_set"] = sorted(knobs.KNOWN - seen)
-    result["set_knobs_not_known_to_731bba0"] = sorted(n for n in seen if n not in knobs.KNOWN)
+    result["set_knobs_not_known_to_the_backend"] = sorted(n for n in seen if n not in knobs.KNOWN)
     result["open_files"] = open_files(k, [n for n in names], names) if allow_exec else {"status": "exec_not_attempted"}
     return result
 
@@ -1358,13 +1366,13 @@ def chat_detail(since, mapping, tenant):
                  WHERE c.capture_attempt_id=a.id AND c.coverage_status='PARTIAL') LIMIT 20001)
             SELECT b.pilot,b.sid::text AS sid,e.obj->>'phase' AS phase,
               coalesce(e.obj->>'status_code',e.obj->>'lookup_status') AS http,e.obj->>'provider_code' AS code,
-              e.obj->>'error_type' AS error_class,e.obj->>'lookup_stage' AS lookup_stage,count(*) AS errors,count(DISTINCT b.chat_id) AS chats,
+              e.obj->>'error_type' AS error_class,e.obj->>'lookup_stage' AS lookup_stage,e.obj->>'settled_as' AS settled_as,count(*) AS errors,count(DISTINCT b.chat_id) AS chats,
               min(t.chat_type) AS some_chat_type,count(DISTINCT t.chat_type) AS chat_types,
               (array_agg(DISTINCT left(e.obj->>'provider_request_id',64)) FILTER (WHERE e.obj->>'provider_request_id' IS NOT NULL))[1:5] AS request_ids
             FROM bad b CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(b.evidence_history)='array' THEN b.evidence_history ELSE '[]'::json END) h(obj)
             CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(h.obj->'capture_errors')='array' THEN h.obj->'capture_errors' ELSE '[]'::json END) e(obj)
             LEFT JOIN chat_threads t ON t.tenant_id=b.tenant_id AND t.chat_id=b.chat_id
-            GROUP BY 1,2,3,4,5,6,7 ORDER BY 8 DESC LIMIT 2001""",
+            GROUP BY 1,2,3,4,5,6,7,8 ORDER BY 9 DESC LIMIT 2001""",
         "denied_chat_types": """, denied AS MATERIALIZED (
               SELECT DISTINCT n.tenant_id,a.chat_id FROM snaps n JOIN chat_capture_attempts a ON a.snapshot_id=n.id
               CROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(a.evidence_history)='array' THEN a.evidence_history ELSE '[]'::json END) h(obj)
@@ -1388,7 +1396,7 @@ def chat_detail(since, mapping, tenant):
         for x in r["rows"][:2000]:
             if "sid" in x:
                 x["snapshot"] = anon(x.pop("sid"))
-            for f in ("failure_kind", "phase", "code", "error_class", "lookup_stage", "last_reason", "item_type", "chat_type", "some_chat_type"):
+            for f in ("failure_kind", "phase", "code", "error_class", "lookup_stage", "settled_as", "last_reason", "item_type", "chat_type", "some_chat_type"):
                 if f in x and x[f] is not None:
                     x[f] = _label(str(x[f]))
             if "request_ids" in x:
@@ -1582,7 +1590,7 @@ def assess(data):
     why_logs = "no worker log lines in the window" if not logs_ok else "0 lines in window"
     item("a", "Chat timing per snapshot", [
         ("chat_turn_phases log lines: %d" % fam["chat_turn_phases"], fam["chat_turn_phases"] > 0, why_logs),
-        ("731bba0 link/overlay/busy events: " + ", ".join("%s=%d" % (n, fam.get(n, 0)) for n in NEW_731), logs_ok,
+        ("link/overlay/busy events: " + ", ".join("%s=%d" % (n, fam.get(n, 0)) for n in NEW_731), logs_ok,
          why_logs + "; zero counts mean the event was not emitted (older build or path not taken)"),
         ("chat_probe_shared/overlay_built: %d/%d" % (fam["chat_probe_shared"], fam["chat_overlay_built"]), logs_ok, why_logs),
         ("per-user wall time from the database", _st(runs_) == "ok", _st(runs_)),
@@ -1690,7 +1698,7 @@ def start_here(data, assessment, edition, version):
     logs = data.get("review_logs") or {}
     pods_ = data.get("review_pods") or {}
     w = data.get("window") or {}
-    lines = ["TM Vault | backend 731bba0 follow-up | collector " + version + " (" + edition + ")",
+    lines = ["TM Vault | archive, chat and link follow-up | collector " + version + " (" + edition + ")",
              "Window  " + str(w.get("since_utc")) + " to " + str(data.get("finished_utc")) + " UTC  (" + str(w.get("basis")) + ")"
              + ("  capped at %s h" % w["capped_to_hours"] if w.get("capped_to_hours") else ""),
              "Access  " + ", ".join("%s=%s" % kv for kv in (data.get("access") or {}).items() if kv[0] != "section_seconds"),
@@ -1743,6 +1751,7 @@ def start_here(data, assessment, edition, version):
               "  review_database.json  current sessions, locks, settings, table stats, all runs in the window, pilot runs, chat and archive detail",
               "  review_logs.json      every log family: counts, per pod/hour, parsed groups, and redacted first/last/random lines",
               "  review_pods.json      all pods: restarts, OOM, images, resources, tuning knobs, open-file limits",
+              "  archive_probe.json    the archive folder check; what_this_run_found has every number behind 'Archive: what this run found'",
               "  review_coverage.json  the table above with reasons",
               "  other *.json          the earlier 4-8 report sections (unchanged)"]
     return lines

@@ -10,9 +10,9 @@ lines), so every open chat/archive question is answered from what the backend ke
   H  group threads, posts and post attachments stored per run, and the storage backend in use
   checklist  per user: what still keeps chats PARTIAL in the newest finished run, and how it ends (START-HERE)
 
-Works on backend 731bba0e (fields it does not keep are reported as "not_recorded_by_this_build") and on the
-diagnostics build (fix/tm-diagnostics), which keeps chat_turns, capture_error_groups, attachment_shapes,
-archive_folder_diagnostics and archive_sql. Read-only, bounded, one psql client (review.q). Never exported: message
+Works on backend 731bba0e (fields it does not keep are reported as "not_recorded_by_this_build") and on 016ed26c, 4b24f41d and
+de18e14b, which keep chat_turns, capture_error_groups, attachment_shapes, archive_folder_diagnostics, archive_sql and what a chat run
+settled (source_exclusion_totals). Read-only, bounded, one psql client (review.q). Never exported: message
 text, file or folder names, URLs, user names, tokens. Chats appear as chat-<12 hex> keys (same as the log sections).
 """
 
@@ -153,6 +153,9 @@ SNAPSHOTS = """SELECT n.pilot,n.kind,n.id::text AS sid,s.status::text AS status,
     'export_empty',c->'export_fallback_empty','export_sweep',c->'export_sweep','unavailable_items',c->'source_unavailable_items',
     'exclusions',(SELECT json_agg(json_build_object('chat_id',x->>'chat_id','reasons',x->'reasons'))
                   FROM json_array_elements(CASE WHEN json_typeof(c->'source_exclusion_chats')='array' THEN c->'source_exclusion_chats' ELSE '[]'::json END) x),
+    'settled',(SELECT json_agg(json_build_object('reason',x->>'reason','status',x->>'http_status','code',x->>'code','sub_reason',x->>'sub_reason',
+                 'files',x->'files','chats',x->'chats','first_seen',x->>'first_seen','times_asked',x->'times_asked'))
+               FROM json_array_elements(CASE WHEN json_typeof(c->'source_exclusion_totals')='array' THEN c->'source_exclusion_totals' ELSE '[]'::json END) x),
     'started_at',c->'started_at','finished_at',c->'finished_at','complete',c->'complete') AS chat_scope,
   s.extra_data->'archive_folder_diagnostics' AS archive_folders,s.extra_data->'archive_sql' AS archive_sql,
   (SELECT json_object_agg(g.key,json_build_object('count',g.value->'count','status',g.value->'status','code',g.value->'code',
@@ -424,9 +427,23 @@ def open_chats(chat_snaps, failures, places):
     for user, r in newest_finished(chat_snaps).items():
         listed = (r.get("chat_scope") or {}).get("incomplete")
         out[user] = {"snapshot": r["snapshot"], "status": r["status"], "started": r.get("started_at"),
+                     # Only a build with the fixes for cards, locked files, links and refused chats keeps its turns.
+                     "run_of_a_build_with_the_fixes": bool(r.get("turns")), "settled": settled_totals(r),
                      "chats": NOT_RECORDED if listed is None and r["status"] == "PARTIAL" else
                      {chat(x["chat_id"]): {"reason": review.reason_class(x.get("reason")), "causes": causes_of.get(x["chat_id"], [])}
                       for x in listed or [] if isinstance(x, dict) and x.get("chat_id")}}
+    return out
+
+
+def settled_totals(run):
+    """What the run recorded as settled, per reason: [{what, status, code, files, chats ...}]. The build's fixed reason words only."""
+    out = []
+    for x in (run.get("chat_scope") or {}).get("settled") or []:
+        if isinstance(x, dict):
+            status, sub = num(x.get("status")), x.get("sub_reason") if x.get("sub_reason") in OWNER else None
+            out.append({"what": SETTLED.get(x.get("reason"), "another reason") + (" (%s)" % ", ".join(str(v) for v in (status, sub) if v) if status or sub else ""),
+                        "reason": x["reason"] if x.get("reason") in SETTLED else "other", "status": status, "files": num(x.get("files")) or 0, "chats": num(x.get("chats")) or 0,
+                        "first_seen": when(x.get("first_seen")), "times_asked": num(x.get("times_asked"))})
     return out
 
 
@@ -546,7 +563,7 @@ def certificate_lookup(failures, rows):
     """Files left unknown because the app reading the chat does not hold the SharePoint certificate."""
     if not any(r.get("lookup_stage") for r in failures) and any(r.get("error_type") == "ChatFileLookupIncomplete" for r in failures):
         return NOT_RECORDED
-    hit = [x for x in rows if x["lookup_stage"] == "sharing_certificate" and not is_settled(x)]
+    hit = [x for x in rows if (x["lookup_stage"] == "sharing_certificate" or x["code"] in NO_CERTIFICATE) and not is_settled(x)]
     return {"files": len({(x["chat"], x["attachment"]) for x in hit}), "chats": len({x["chat"] for x in hit}),
             "users": sorted({u for x in hit for u in x["users"]})}
 
@@ -880,6 +897,17 @@ def sizing_facts(snaps, sizing, tenant_rows):
 NEXT = "expected to settle with the next build"
 ADMIN = "chat expected to settle with the next build, the file itself needs an administrator"
 UNKNOWN = "unknown"
+# On a build that has the fixes nothing waits for a next build. How an open file ends there:
+WAITS = "settles by itself after the same answer from Microsoft on 3 backups over 2 days"
+ASKS = "the next backup asks again"
+CERTIFICATE = "an administrator has to add or check the backup app's certificate for SharePoint"
+NO_CERTIFICATE = ("sharePointCertificateNotConfigured", "sharePointTokenUnavailable")
+SETTLED = {"sharepoint_page": "link to a SharePoint page, not a file", "sharepoint_list": "link to a SharePoint list, not a file", "sharepoint_site": "link to a SharePoint site, not a file",
+           "no_reference_url": "card without a link", "onedrive_owner_left": "file in the locked OneDrive of someone who left", "onedrive_locked": "file in a locked OneDrive",
+           "site_locked": "file on a locked SharePoint site", "loop_component": "Loop component the backup app has no access to", "repeated_refusal": "the same answer from Microsoft for two days",
+           "not_found": "file deleted or moved", "not_listed": "file deleted or moved, its folder does not list it", "app_content_denied": "file Microsoft shows but does not hand out",
+           "external_reference": "link to a web page", "external_tenant": "link to a file of another organization", "malware": "file blocked by Microsoft as malware"}
+OWNER = ("deleted", "no_account", "disabled", "unlicensed")
 PAGES = {"SitePages": "page", "Lists": "list", "site_root": "site", "tenant_root": "site"}
 PROVEN = {"sharepoint_page": "page", "sharepoint_list": "list", "sharepoint_site": "site"}
 
@@ -909,40 +937,86 @@ def settle(cause, proof):
                                 + (", asked again: " + known if known else "")), UNKNOWN
 
 
-def checklist(f, probe):
-    """Per user: every reason that keeps chats PARTIAL in the newest finished run, with counts, and how each ends."""
+def settle_now(cause, proof):
+    """settle(), for a file that a build with the fixes left open: what it is, and what ends it there."""
+    what, status = settle(cause, proof)[0], cause["status"]
+    if cause["code"] in NO_CERTIFICATE or cause["lookup_stage"] == "sharing_certificate":
+        return what, CERTIFICATE
+    if proof == "resolves_now" or not isinstance(status, int) or status in (401, 408, 425, 429) or status >= 500:
+        return what, ASKS if cause["rule"] != "missing_url" else UNKNOWN      # a card without a link should have settled
+    return what, WAITS
+
+
+def settled_part(f, user, run, now):
+    """What a run of a build with the fixes settled, and what is open: the counterpart of the older build's expectations."""
+    ends = Counter(now.values())
+    kinds = (((f.get("B_refused_chats") or {}).get("by_user") or {}).get(user) or {}).get("newest_run_record") or {}
+    return {"run_of_a_build_with_the_fixes": True, "settled": run["settled"], "settled_files": sum(x["files"] for x in run["settled"]), "settles_by_itself": ends[WAITS],
+            "asked_again": ends[ASKS], "needs_admin": ends[CERTIFICATE], "unknown": ends[UNKNOWN],
+            "refused_chats_settled": (kinds.get("other_organization") or 0) + (kinds.get("export_empty") or 0), "refused_chats_open": kinds.get("keeps_run_partial") or 0}
+
+
+def checklist(f, probe, fixed=False):
+    """Per user: every reason that keeps chats PARTIAL in the newest finished run, with counts, and how each ends. ``fixed``: the build that
+    runs now has the fixes. A run of such a build says what it settled; a run from before the update is judged by what the next run will do."""
     proofs, users = (probe or {}).get("proofs") or {}, {}
     for user, run in sorted((f.get("open_chats") or {}).items()):
         if not isinstance(run["chats"], dict):
             users[user] = {"open_chats": NOT_RECORDED, "status": run["status"], "started": run["started"], "left": []}
             continue
-        groups, ends = defaultdict(lambda: (set(), set())), Counter()
+        groups, ends, new = defaultdict(lambda: (set(), set())), Counter(), run.get("run_of_a_build_with_the_fixes")
+        how_it_ends, now = settle_now if new else settle, {}
         for key, c in run["chats"].items():
-            found = [(settle(x, proofs.get(x["attachment"])), x["attachment"]) for x in c["causes"]] or [
-                (("no saved cause: %s" % c["reason"], UNKNOWN), None)]
+            found = [(how_it_ends(x, proofs.get(x["attachment"])), x["attachment"]) for x in c["causes"]] or [
+                (("no saved cause: %s" % c["reason"], ASKS if new else UNKNOWN), None)]
             for what, attachment in found:
                 groups[what][0].update({(key, attachment)} if attachment else ())
                 groups[what][1].add(key)
             how = {what[1] for what, _ in found}
+            now[key] = next((x for x in (UNKNOWN, CERTIFICATE, ASKS, WAITS) if x in how), None)
             ends[UNKNOWN if UNKNOWN in how else ADMIN if ADMIN in how else NEXT] += 1
         users[user] = {"open_chats": len(run["chats"]), "next_build": ends[NEXT], "needs_admin": ends[ADMIN], "unknown": ends[UNKNOWN],
                        "status": run["status"], "started": run["started"], "left": sorted((
                            {"what": what, "outcome": how, "files": len(files), "chats": len(chats)} for (what, how), (files, chats) in groups.items()),
                            key=lambda r: (r["outcome"], -r["chats"], r["what"]))}
+        if new:
+            users[user].pop("next_build")
+            users[user].update(settled_part(f, user, run, now))
+        elif fixed:
+            users[user]["older_than_the_update"] = True
+            for r in users[user]["left"]:
+                r["outcome"] = r["outcome"].replace("next build", "next run")
     return {"users": users}
+
+
+def new_build_lines(user, u):
+    """A user whose newest run is one of a build with the fixes: what settled, what is open."""
+    out = ["User %s: %s, started %s: %s files settled, %s" % (user, u["status"], str(u["started"])[:19], format(u["settled_files"], ","),
+                                                              "%d chats still open" % u["open_chats"] if u["open_chats"] else "nothing open")]
+    out += ["  settled: %d files in %d chats: %s" % (x["files"], x["chats"], x["what"]) for x in u["settled"][:12]]
+    if len(u["settled"]) > 12:
+        out.append("  +%d more settled reasons in db_facts.json checklist" % (len(u["settled"]) - 12))
+    if u["refused_chats_settled"] or u["refused_chats_open"]:
+        out.append("  refused chats: %d settled, %d still keep the run PARTIAL" % (u["refused_chats_settled"], u["refused_chats_open"]))
+    return out + ["  open: %d files in %d chats: %s -> %s" % (r["files"], r["chats"], r["what"], r["outcome"]) for r in u["left"][:12]] + (
+        ["  +%d more open reasons in db_facts.json checklist" % (len(u["left"]) - 12)] if len(u["left"]) > 12 else [])
 
 
 def checklist_lines(sheet):
     out = ["What still keeps chats PARTIAL (each user's newest finished run; a chat with several reasons counts under each)"]
     for user, u in sheet["users"].items():
+        if u.get("run_of_a_build_with_the_fixes"):
+            out += new_build_lines(user, u)
+            continue
         if not u["open_chats"]:
             out.append("User %s: nothing open (%s, started %s)" % (user, u["status"], str(u["started"])[:19]))
             continue
         if u["open_chats"] == NOT_RECORDED:
             out.append("User %s: %s, list of open chats %s" % (user, u["status"], NOT_RECORDED))
             continue
-        out.append("User %s: %d chats open (%s, started %s) = %d expected to settle with the next build + %d expected to settle, but a file in them "
-                   "needs an administrator + %d unknown" % (user, u["open_chats"], u["status"], str(u["started"])[:19], u["next_build"], u["needs_admin"], u["unknown"]))
+        out.append("User %s: %d chats open (%s, started %s%s) = %d expected to settle with the next %s + %d expected to settle, but a file in them "
+                   "needs an administrator + %d unknown" % (user, u["open_chats"], u["status"], str(u["started"])[:19], ", older than the update" if u.get("older_than_the_update") else "",
+                                                            u["next_build"], "run" if u.get("older_than_the_update") else "build", u["needs_admin"], u["unknown"]))
         out += ["  %d files in %d chats: %s -> %s" % (r["files"], r["chats"], r["what"], r["outcome"]) for r in u["left"][:12]]
         if len(u["left"]) > 12:
             out.append("  +%d more reasons in db_facts.json checklist" % (len(u["left"]) - 12))

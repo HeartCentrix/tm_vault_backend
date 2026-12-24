@@ -11,6 +11,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 
+import builds
 import database_signals
 import lock_evidence
 import threading
@@ -36,9 +37,9 @@ import verdicts
 
 INTERVAL = 60
 LIVE_TAGS = focus.LIVE
-EDITION = "TM-1223-DIAGNOSTICS-E"
+EDITION = "TM-1224-DIAGNOSTICS-F"
 VERSION = "4-9"
-BUILD = "4-9 build 5e (2026-12-24)"
+BUILD = "4-9 build 5f (2026-12-24)"
 
 
 RUN_STARTED = time.monotonic()
@@ -809,6 +810,7 @@ def active(args, data, k, names, crashed):
                   "    credentials, for up to 20 already-failing items per family (max 150 requests, 2/s, stops at the first 429).\n"
                   if steps["graph_probe"] == "planned" else "")
     if steps["archive_probe"] == "planned":
+        import archive_count
         import archive_probe
         try:
             _, folders, skipped, planned = archive_probe.plan(*review.PILOTS)
@@ -817,8 +819,9 @@ def active(args, data, k, names, crashed):
         probe_text += (" 3. Archive folder check (--archive-probe): makes at most %d read-only Microsoft Graph requests (GET) with\n"
                        "    TM Vault's existing app access, for %d archive gap folders (%d more skipped over the cap of %d):\n"
                        "    each folder, its child-folder list and its change listing, at the route the backup used and at the listing's mailbox.\n"
-                       "    Then at most 60 more (GET) for the folder and item counts of these archives, mailbox by mailbox (numbers only).\n"
-                       % (planned, len(folders), skipped, archive_probe.MAX_FOLDERS))
+                       "    Then the archive questions: at most %d more (GET) in at most %d minutes, usually 3 to 6: counts per mailbox against the\n"
+                       "    backup, the list of all folders, folders with items short, folder ids across mailboxes, Recoverable Items. Numbers only.\n"
+                       % (planned, len(folders), skipped, archive_probe.MAX_FOLDERS, archive_count.MAX_REQUESTS, archive_count.WALL // 60))
     if steps["link_probe"] == "planned":
         import link_probe
         try:
@@ -876,7 +879,7 @@ def active(args, data, k, names, crashed):
         import archive_count
         ac = data["archive_count"] = guarded("archive_count", archive_count.collect, k, names, errors=crashed)
         record["archive_count"] = {"status": ac.get("status"), "requests": ac.get("requests_sent")}
-        ran.append("archive item count (%s, %s GET requests)" % (ac.get("status"), ac.get("requests_sent")))
+        ran.append("archive questions (%s, %s GET requests)" % (ac.get("status"), ac.get("requests_sent")))
         halted(ac)
     if steps["link_probe"] == "planned":
         import link_probe
@@ -905,6 +908,8 @@ def name_what_did_not_run(args, data):
             data[name] = {"status": "not_run", "why": data["active_steps"].get("summary")}
     if args.archive_probe and "archive_count" not in data:
         data["archive_count"] = {"status": "not_run"}
+    if args.archive_probe:      # the reader gets three files: these answers belong in archive_probe.json
+        data["archive_probe"]["what_this_run_found"] = data["archive_count"]
     if args.chat_probe is False:
         data["chat_probe"] = {"status": "left_out"}
 
@@ -968,6 +973,7 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
     data["flags"] = sorted(issues)
     lines = review.start_here(data, assessment, EDITION, BUILD)
     db_facts = (data.get("review_database") or {}).pop("facts", {"status": "not_collected"})
+    build = db_facts["build_found"] = data["build_found"] = builds.found(data.get("review_pods"), db_facts)
     try:
         lines[5:5] = verdicts.table(data["verdicts"]) + [""]
     except Exception as exc:
@@ -984,11 +990,12 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
             except Exception as exc:
                 lines[5:5] = ["Check result unavailable (" + type(exc).__name__ + "). See " + name + ".json.", ""]
     try:
-        db_facts["checklist"] = facts.checklist(db_facts, data.get("link_probe"))
+        db_facts["checklist"] = facts.checklist(db_facts, data.get("link_probe"), build["all_chat_fixes"])
         lines[5:5] = facts.checklist_lines(db_facts["checklist"]) + [""]
         lines[1:1] = facts.alert_lines(db_facts)
     except Exception as exc:
         lines[1:1] = ["Checklist unavailable (" + type(exc).__name__ + "). See db_facts.json.", ""]
+    lines[1:1] = builds.lines(build)
     data["db_facts"] = db_facts
     lines += ["", "=== Earlier report sections (4-8) ==="] + data.pop("_incident_lines", ["Not collected. See collection.json flags."])
     lines += ["", "Other collection flags", *sorted(issues)]
@@ -1047,7 +1054,8 @@ if __name__ == "__main__":
     parser.add_argument("--archive-probe", action="store_true",
                         help="Opt in (off by default, runs with --read-only too): makes up to 200 read-only Microsoft Graph "
                              "requests (GET) with TM Vault's existing app access, from one backup-worker pod, to re-read up to "
-                             "50 archive gap folders of the pilot users at the backup's route and at the listing's mailbox. "
+                             "50 archive gap folders of the pilot users at the backup's route and at the listing's mailbox, and up to "
+                             "400 more for the archive questions (counts per mailbox, list of all folders, Recoverable Items). "
                              "Only status, Graph codes, request ids and counts are kept")
     parser.add_argument("--link-probe", action="store_true",
                         help="Opt in (off by default, runs with --read-only too): makes up to 200 read-only Microsoft Graph "

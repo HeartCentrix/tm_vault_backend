@@ -191,7 +191,8 @@ LAST = (("none", "no message"), ("user_message", "a user message"), ("system_eve
 def lines(result):
     if result.get("status") == "left_out":
         return ["Refused-chat check: left out with --no-chat-probe. It could ask Microsoft about %d refused chats of the newest finished runs (whose chat, is "
-                "there a message; never why it refuses)" % len(pick(facts.REFUSED_NOW))]
+                "there a message; never why it refuses)" % len(pick(facts.REFUSED_NOW)),
+                "  To run it, drop --no-chat-probe from the command and start the collector again."]
     if result.get("status") == "no_refused_chat":
         return ["Refused-chat check: no refused chat in the newest finished runs, nothing asked"]
     if result.get("status") != "ok":

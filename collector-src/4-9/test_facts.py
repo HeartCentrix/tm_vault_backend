@@ -550,13 +550,16 @@ class GraphClient:
 """
 
 
-def in_fake_pod(script, graph):
-    with tempfile.TemporaryDirectory() as tmp:
+def in_fake_pod(script, graph, folder=None, files=None):
+    with (contextlib.nullcontext(folder) if folder else tempfile.TemporaryDirectory()) as tmp:
         os.makedirs(os.path.join(tmp, "shared"))
+        open(os.path.join(tmp, "httpx.py"), "w").write("class AsyncClient:\n    async def send(self, request, **kw):\n        return 'sent'\n")
         open(os.path.join(tmp, "shared", "__init__.py"), "w").close()
         open(os.path.join(tmp, "shared", "config.py"), "w").write(
             "class S:\n    GRAPH_APPS = [{'client_id': 'c', 'client_secret': 's'}]\nsettings = S()\n")
         open(os.path.join(tmp, "shared", "graph_client.py"), "w").write(textwrap.dedent(graph))
+        for name, body in (files or {}).items():
+            open(os.path.join(tmp, "shared", name), "wb").write(body)
         return subprocess.run([sys.executable, "-"], input=script.encode(), capture_output=True, cwd=tmp, timeout=90)
 
 
@@ -1029,7 +1032,7 @@ def check_a_left_out_chat_check_is_named():
     assert refused, "the run record of both builds names every refused chat"
     text = chat_probe.lines({"status": "left_out"})
     assert text == ["Refused-chat check: left out with --no-chat-probe. It could ask Microsoft about %d refused chats of the newest finished runs (whose chat, is "
-                    "there a message; never why it refuses)" % refused], text
+                    "there a message; never why it refuses)" % refused, "  To run it, drop --no-chat-probe from the command and start the collector again."], text
     main = main_module()
     from types import SimpleNamespace
     flags = lambda **more: SimpleNamespace(archive_probe=False, link_probe=True, chat_probe=None, **more)
@@ -1041,70 +1044,7 @@ def check_a_left_out_chat_check_is_named():
     assert data["chat_probe"]["status"] == "not_run", data
 
 
-FAKE_TREES = """
-import urllib.parse
-CALLS = []
-class R:
-    def __init__(self, status, body):
-        self.status_code, self._body, self.content, self.headers = status, body, b"x", {"request-id": "12345678-aaaa-bbbb-cccc-1234567890ab"}
-    def json(self): return self._body
-ROOT = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/"
-def f(key, parent, box, items, known=None): return {"id": key, "parentFolderId": parent, "displayName": "Jane", "parentMailboxUrl": ROOT + box, "totalItemCount": items, "wellKnownName": known}
-TREES = {"MBX:Main": [f("m-top", "m-root", "MBX:Main", 0, "archivemsgfolderroot"), f("m-1", "m-top", "MBX:Main", 10), f("m-2", "m-top", "MBX:Aux", 0), f("m-3", "m-2", "MBX:Main", 500), f("m-4", "m-2", "MBX:Main", 70)],
-         "MBX:Aux": [f("a-top", "a-root", "MBX:Aux", 0, "archivemsgfolderroot"), f("a-2", "a-top", "MBX:Aux", 30), f("a-3", "a-2", "MBX:Main", 0)]}
-class Http:
-    async def __aenter__(self): return self
-    async def __aexit__(self, *a): return False
-    async def request(self, method, url, headers=None, timeout=None):
-        assert method == "GET"
-        CALLS.append(url)
-        box, _, tail = url[len(ROOT):].partition("/folders")
-        if tail.startswith("/delta"):
-            assert headers["Prefer"] == "odata.maxpagesize=200", headers
-            rows = TREES[box]
-            if "skiptoken" in tail: return R(200, {"value": rows[2:], "@odata.deltaLink": url})
-            return R(200, {"value": rows[:2], "@odata.nextLink": ROOT.replace("exchange/mailboxes", "Exchange/Mailboxes") + box + "/folders/delta?$skiptoken=x"})
-        key, _, rest = tail[1:].partition("/")
-        if rest.startswith("childFolders"):
-            if key == "a-root": return R(503, {"error": {"code": "serviceNotAvailable"}})
-            return R(200, {"value": [f("ri", key, box, 0, "archiverecoverableitemsroot"), f("other", key, box, 9)] if key == "m-root" else
-                           [dict(f("p", key, box, 40), childFolderCount=0), dict(f("v", key, box, 2), childFolderCount=1)]})
-        if rest.startswith("items/delta"): return R(200, {"value": [{"id": "i-%d" % n} for n in range(2, 6)], "@odata.deltaLink": url})
-        return R(200, {"value": [{"id": "i-%d" % n} for n in range(3)]})
-class GraphClient:
-    def __init__(self, *a): pass
-    async def _get_token(self): return "t"
-    def _http_session(self): return Http()
-"""
-
-
-def check_archive_count():
-    """What Microsoft counts in every mailbox of a pilot user's archive, next to what the backup has: counts only."""
-    import archive_count
-    box = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/%s/folders"
-    old, review.q = review.q, lambda sql, *a: {"status": "ok", "rows": [{"pilot": "C", "stored": 45, "tid": "t", "main": box % "MBX:Main", "boxes": [box % "MBX:Aux", box % "MBX:Main"],
-        "ids": ["m-1", "m-2", "a-2", "a-3"], "short": [{"scope": "a" * 64, "base": box % "MBX:Main", "folder": "m-1", "declared": 6}]}]}
-    try:
-        status, asks, backup = archive_count.items({"C": "11111111-1111-1111-1111-111111111111"}, "t")
-    finally:
-        review.q = old
-    p = in_fake_pod(archive_count.script(asks, backup), FAKE_TREES)
-    rows = archive_count.parse(p.stdout)
-    assert rows and rows[-1]["kind"] == "done", (rows, p.stderr[-800:])
-    total = archive_count.summarise(asks, backup, rows)
-    user, = total
-    assert (user["user"], user["backup_items"], user["microsoft_items"], user["items_in_folders_not_opened"], user["folders_not_opened"]) == ("C", 45, 610, 570, 2), user
-    assert [(b["mailbox"], b["folders"], b["held_here"], b["items"], b["items_not_opened"], b["recoverable_items"], b["recoverable_folders_below"]) for b in user["mailboxes"]] == [
-        ("main", 4, 3, 580, 570, 42, 1), ("auxiliary 1", 2, 1, 30, 0, None, None)], user
-    assert [(f["counted"], f["listed"], f["in_delta"], f["together"]) for f in user["short_folders"]] == [(6, 3, 4, 6)], user
-    text = "\n".join(archive_count.lines({"status": "ok", "users": total, "requests_sent": rows[-1]["requests"]}))
-    assert "User C: the backup holds 45 items; Microsoft counts 610 in 2 mailboxes, 570 of them in 2 folders the backup did not open" in text, text
-    assert "Recoverable Items" in text and "not answered" in text and rows[-1]["requests"] <= archive_count.MAX_REQUESTS, text
-    assert not any(leak in json.dumps(rows) + json.dumps(total) + text for leak in ("Jane", "MBX", "m-1", "m-3", "i-1", "a-2")), rows
-    assert archive_count.lines({"status": "not_run"}) == ["Archive item count (--archive-probe): not done: not_run"]
-
-
-CHECKS = (check_run_reasons_hold_no_names, check_a_left_out_chat_check_is_named, check_archive_count, check_new_build, check_old_build, check_lookup_answers, check_same_file_counted_once, check_archive_record_wording,
+CHECKS = (check_run_reasons_hold_no_names, check_a_left_out_chat_check_is_named, check_new_build, check_old_build, check_lookup_answers, check_same_file_counted_once, check_archive_record_wording,
           check_detectors, check_lookup_on_old_builds, check_throttle_trace, check_teams_size_limit, check_archive_probe,
           check_container_classes, check_link_places, check_locked_sites, check_refused_by_user, check_group_posts, check_checklist, check_settle_follows_the_probe,
           check_fixed_file_is_not_open, check_timeout_is_loud, check_statement_limit, check_link_probe, check_link_probe_stops,

@@ -1,6 +1,6 @@
 """Opt-in (--stack-dump): the ONE action that is not read-only.
 
-Sends SIGUSR1 to the backup-worker process in each worker container. 731bba0 handles SIGUSR1 by printing
+Sends SIGUSR1 to the backup-worker process in each worker container. The backend (731bba0e to de18e14b) handles SIGUSR1 by printing
 every asyncio task with the frames it is parked on to its own log and keeps running. Two samples about
 20 s apart tell a moving task from a stuck one. Only file:line:function, coroutine names and an
 anonymous task key leave this module.
