@@ -166,6 +166,61 @@ async def test_a_job_is_taken_in_whole_although_the_database_restarts(store, gat
     assert broker.dead == [] and len(broker.acked) == 1
 
 
+async def read_only(store):
+    """The same database, as it answers during a switch-over: it reads, but refuses every write."""
+    async with store.factory() as db:
+        url, schema = db.bind.url, await db.scalar(text("SELECT current_schema()"))
+    return create_async_engine(url, connect_args={"statement_cache_size": 0, "server_settings": {
+        "search_path": schema, "default_transaction_read_only": "on"}})
+
+
+async def test_a_job_waits_while_the_database_only_reads(store, monkeypatch, worker_module):
+    """A database that is being switched over answers a question and refuses the write: both deliveries were used up."""
+    job, rids = await bulk_job(store, 3)
+    engine = await read_only(store)
+    factories = {True: async_sessionmaker(engine, expire_on_commit=False), False: store.factory}
+    switching = True
+
+    class Factory:
+        __call__ = lambda self: factories[switching]()
+        begin = lambda self: factories[switching].begin()
+    broker = Broker({"jobId": str(job), "resourceIds": [str(r) for r in rids]})
+    worker = make_worker(worker_module, monkeypatch, Factory(), broker, store.backend)
+    monkeypatch.setattr(worker_module.settings, "MAX_RETRIES", 1)       # it lasts longer than the retries
+
+    async def done():
+        nonlocal switching
+        await asyncio.sleep(5)
+        switching = False
+    after = asyncio.create_task(done())
+    await asyncio.wait_for(worker.consume_queue("backup.urgent", 4), 60)
+    await after
+    await engine.dispose()
+    async with store.factory() as db:
+        work = list(await db.scalars(select(models.ProviderWork.resource_id).where(models.ProviderWork.job_id == job)))
+    assert sorted(work) == sorted(rids) and broker.dead == [] and len(broker.acked) == 1
+
+
+@pytest.mark.parametrize("error,sqlstate", [
+    ("a pooler without a server", "08006"), ("read-only", "25006"), ("disk full", "53100"), ("too many connections", "53300"),
+    ("table locked by a migration", "55P03"), ("stopped by an operator", "57P01"), ("stopped by a crash", "57P02")])
+async def test_an_answer_that_passes_does_not_use_up_the_message(store, monkeypatch, worker_module, error, sqlstate):
+    from sqlalchemy.exc import DBAPIError
+    job, rids = await bulk_job(store, 1)
+    broker = Broker({"jobId": str(job), "resourceIds": [str(r) for r in rids]})
+    worker = make_worker(worker_module, monkeypatch, store.factory, broker, store.backend)
+    real, tries = worker._enqueue_provider_message, []
+
+    async def refused(message):
+        tries.append(1)
+        if len(tries) < 3:
+            raise DBAPIError("INSERT", {}, type("Refused", (Exception,), {"sqlstate": sqlstate})(error))
+        return await real(message)
+    worker._enqueue_provider_message = refused
+    await asyncio.wait_for(worker.consume_queue("backup.urgent", 4), 60)
+    assert broker.dead == [] and len(broker.acked) == 1 and len(tries) == 3
+
+
 async def test_a_message_that_fails_with_the_database_up_still_ends_with_the_dead_letters(store, monkeypatch, worker_module):
     broker = Broker({"jobId": str(uuid4()), "resourceIds": [str(uuid4())]})
     worker = make_worker(worker_module, monkeypatch, store.factory, broker, store.backend)
@@ -180,26 +235,32 @@ async def test_a_message_that_fails_with_the_database_up_still_ends_with_the_dea
     assert len(broker.dead) == 1 and broker.acked == [] and len(tries) == 4
 
 
-async def test_a_dead_letter_waits_for_the_database_and_is_written_down(store, gated, monkeypatch):
+@pytest.mark.parametrize("state", ["away", "only reads"])
+async def test_a_dead_letter_waits_for_the_database_and_is_written_down(store, gated, monkeypatch, state):
     """The scheduler's reader of the dead letters (importing that module starts its runtime)."""
     from typing import List, Optional
     tree = ast.parse((Path(__file__).resolve().parents[2] / "services/backup-scheduler/main.py").read_text())
     node = next(n for n in tree.body if getattr(n, "name", None) == "consume_backup_dlq")
     body = {"jobId": str(uuid4()), "tenantId": str(store.tenant), "type": "FULL"}
     broker, naps = Broker(body), []
+    engine = await read_only(store)
+    half = async_sessionmaker(engine, expire_on_commit=False)
 
     async def nap(seconds):
         """The reader's own waits; the database is back after the first."""
         if seconds >= 1:
             naps.append(seconds)
-            await gated.gate.up()
+            if state == "away":
+                await gated.gate.up()
         await asyncio.sleep(0.01)
     scope = {"asyncio": SimpleNamespace(sleep=nap, gather=asyncio.gather), "json": json, "uuid": __import__("uuid"),
-             "Optional": Optional, "List": List, "async_session_factory": gated.factory, "message_bus": SimpleNamespace(channel=broker),
+             "Optional": Optional, "List": List, "async_session_factory": lambda: (half if state == "only reads" and not naps else gated.factory)(), "message_bus": SimpleNamespace(channel=broker),
              "backup_dlq_queue_names": lambda: ["backup.urgent.dlq"]}
     exec(compile(ast.Module(body=[node], type_ignores=[]), "backup-scheduler", "exec"), scope)
-    gated.gate.down()
+    if state == "away":
+        gated.gate.down()
     await asyncio.wait_for(scope["consume_backup_dlq"](), 60)
+    await engine.dispose()
     async with store.factory() as db:
         alerts = list(await db.scalars(select(models.Alert.details)))
     assert [a["job_id"] for a in alerts] == [body["jobId"]] and len(broker.acked) == 1

@@ -6789,13 +6789,12 @@ class BackupWorker:
         from shared.db_retry import is_database_away
         from shared.lease import run_bounded
 
-        async def answers():
+        async def takes_work():
             async def ask():
                 async with async_session_factory() as session:
-                    await session.execute(text("SELECT 1"))
+                    return await session.scalar(text("SELECT current_setting('transaction_read_only')"))
             try:
-                await run_bounded(ask(), 10)
-                return True
+                return await run_bounded(ask(), 10) == "off"
             except Exception:
                 return False
         tries = 0
@@ -6804,7 +6803,7 @@ class BackupWorker:
                 return await self._enqueue_provider_message(message)
             except Exception as exc:
                 tries += 1
-                if (tries > settings.MAX_RETRIES or not is_database_away(exc)) and await answers():
+                if (tries > settings.MAX_RETRIES or not is_database_away(exc)) and await takes_work():
                     raise
                 wait = min(30, 2 ** min(tries - 1, 5))
                 print(f"[{self.worker_id}] [INTAKE] database away, message kept, trying again in {wait}s: "
