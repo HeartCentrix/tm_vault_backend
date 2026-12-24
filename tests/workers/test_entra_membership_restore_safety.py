@@ -208,3 +208,55 @@ async def test_members_of_a_recreated_group_wait_until_microsoft_knows_it(monkey
     summary = await engine.run([item])
     assert (summary["members_added"], summary["members_failed"], summary["members_preserved"]) == (added, failed, kept)
     assert sleep.await_count == waits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [True, False])
+async def test_a_recreated_group_gets_its_owners_back(monkeypatch, deleted):
+    """The backup has them (raw["_owners"]) and nothing ever put them back: a restored group had no owner."""
+    from uuid import uuid4
+    group, target, gone, stays = [str(uuid4()) for _ in range(4)]
+    owner_new = str(uuid4())
+    items = [SimpleNamespace(id=str(uuid4()), external_id=group, item_type="ENTRA_DIR_GROUP", extra_data={"raw": {
+                 "id": group, "displayName": "g", "_members_complete": True, "_members": [], "_owners": [{"id": gone}, {"id": stays}]}}),
+             SimpleNamespace(id=str(uuid4()), external_id=gone, item_type="ENTRA_DIR_USER", extra_data={"raw": {"id": gone, "displayName": "u"}})]
+    answers = [RuntimeError("404 Request_ResourceNotFound"), RuntimeError("404 Request_ResourceNotFound")]
+    owners = set()
+
+    async def post(url, body):
+        if answers:
+            raise answers.pop(0)
+        owners.add((url, body["@odata.id"].rsplit("/", 1)[1]))
+
+    async def pages(url, params):
+        yield {"value": []}
+    graph = Mock(GRAPH_URL=BASE, _post=AsyncMock(side_effect=post), _patch=AsyncMock(), _delete=AsyncMock())
+    graph._iter_pages = pages
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    engine = EntraRestoreEngine(graph, None)
+    engine._sieve_section = AsyncMock(return_value={group: (not deleted, None), gone: (False, None)})
+    engine._create_dispatch = AsyncMock(side_effect=lambda kind, raw: target if kind == "ENTRA_DIR_GROUP" else owner_new)
+    summary = await engine.run(items)
+    # a group that was not deleted keeps the owners it has now
+    assert owners == ({(f"{BASE}/groups/{target}/owners/$ref", o) for o in (owner_new, stays)} if deleted else set())
+    assert (summary["members_failed"], summary["members_added"]) == (0, 2 if deleted else 0)
+
+
+@pytest.mark.asyncio
+async def test_an_owner_that_cannot_be_added_is_reported(monkeypatch):
+    from uuid import uuid4
+    group = str(uuid4())
+    item = SimpleNamespace(id=str(uuid4()), external_id=group, item_type="ENTRA_DIR_GROUP", extra_data={"raw": {
+        "id": group, "displayName": "g", "_members_complete": True, "_members": [], "_owners": [{"id": str(uuid4())}]}})
+
+    async def pages(url, params):
+        yield {"value": []}
+    graph = Mock(GRAPH_URL=BASE, _post=AsyncMock(side_effect=RuntimeError("404")), _patch=AsyncMock(), _delete=AsyncMock())
+    graph._iter_pages = pages
+    sleep = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    engine = EntraRestoreEngine(graph, None)
+    engine._sieve_section = AsyncMock(return_value={group: (False, None)})
+    engine._create_dispatch = AsyncMock(return_value=str(uuid4()))
+    summary = await engine.run([item])
+    assert summary["members_failed"] == 1 and sum(c.args[0] for c in sleep.await_args_list) <= 31

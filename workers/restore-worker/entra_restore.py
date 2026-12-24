@@ -552,9 +552,31 @@ class EntraRestoreEngine:
         self, group_outcomes: List[EntraOutcome], snap_items: List[Any],
     ) -> Dict[str, int]:
         from shared.graph_entra import set_group_members
-        return await self._replay_memberships(
+        totals = await self._replay_memberships(
             group_outcomes, snap_items, "/groups", set_group_members, "group_id",
         )
+        # A group made anew has no owner. One that was not deleted keeps the owners it has now.
+        captured = {s.external_id for s in snap_items
+                    if isinstance(raw := (s.extra_data or {}).get("raw"), dict) and raw.get("_owners")}
+        owners = await self._replay_memberships(
+            [o for o in group_outcomes if o.outcome == "created" and o.external_id in captured], snap_items,
+            "/groups", self._add_group_owners, "group_id", relation="owners",
+        )
+        for key in ("added", "failed", "skipped"):
+            totals[key] += owners[key]
+        return totals
+
+    @staticmethod
+    async def _add_group_owners(graph, *, group_id: str, desired_member_ids: List[str], live_member_ids: List[str]) -> Dict[str, int]:
+        result = {"added": 0, "failed": 0}
+        for owner in set(desired_member_ids) - set(live_member_ids):
+            try:
+                await graph._post(f"{graph.GRAPH_URL}/groups/{group_id}/owners/$ref",
+                                  {"@odata.id": f"{graph.GRAPH_URL}/directoryObjects/{owner}"})
+                result["added"] += 1
+            except Exception:
+                result["failed"] += 1
+        return result
 
     async def _reconcile_au_memberships(
         self, au_outcomes: List[EntraOutcome], snap_items: List[Any],
@@ -566,7 +588,7 @@ class EntraRestoreEngine:
 
     async def _replay_memberships(
         self, outcomes: List[EntraOutcome], snap_items: List[Any], collection: str,
-        set_members, id_arg: str,
+        set_members, id_arg: str, relation: str = "members",
     ) -> Dict[str, int]:
         """Add captured missing members after verifying both inventories.
 
@@ -586,8 +608,8 @@ class EntraRestoreEngine:
             raw = (getattr(snap, "extra_data", None) or {}).get("raw")
             desired = None
             legacy = False
-            if isinstance(raw, dict) and "_members" in raw:
-                desired = self._membership_ids(raw.get("_members"))
+            if isinstance(raw, dict) and f"_{relation}" in raw:
+                desired = self._membership_ids(raw.get(f"_{relation}"))
                 legacy = raw.get("_members_complete") is not True
             if desired is None:
                 not_captured = (collection == "/directory/administrativeUnits"
@@ -611,7 +633,7 @@ class EntraRestoreEngine:
                 failed = 1
                 try:
                     object_id = str(UUID(outcome.graph_id or outcome.external_id))
-                    url = f"{self.graph.GRAPH_URL}{collection}/{object_id}/members"
+                    url = f"{self.graph.GRAPH_URL}{collection}/{object_id}/{relation}"
                     live: set[str] = set()
                     next_links: set[str] = set()
                     complete = False
