@@ -6782,6 +6782,35 @@ class BackupWorker:
         except Exception as audit_err:
             print(f"[{self.worker_id}] [AuditLogger] lifecycle emit failed: {audit_err}")
 
+    async def _take_in(self, message):
+        """Persist a delivery as work, however long the database is away. A restart used up both deliveries of a
+        message within milliseconds: it went to the dead letters and what was not yet taken in was never worked on.
+        Intake only writes rows and can be repeated, and the message stays unacknowledged meanwhile."""
+        from shared.db_retry import is_database_away
+        from shared.lease import run_bounded
+
+        async def answers():
+            async def ask():
+                async with async_session_factory() as session:
+                    await session.execute(text("SELECT 1"))
+            try:
+                await run_bounded(ask(), 10)
+                return True
+            except Exception:
+                return False
+        tries = 0
+        while True:
+            try:
+                return await self._enqueue_provider_message(message)
+            except Exception as exc:
+                tries += 1
+                if (tries > settings.MAX_RETRIES or not is_database_away(exc)) and await answers():
+                    raise
+                wait = min(30, 2 ** min(tries - 1, 5))
+                print(f"[{self.worker_id}] [INTAKE] database away, message kept, trying again in {wait}s: "
+                      f"{type(exc).__name__}: {str(exc)[:200]}")
+                await asyncio.sleep(wait)
+
     async def _enqueue_provider_message(self, message):
         """Persist intake before acknowledging; polling survives broker loss."""
         from shared import provider_work
@@ -7797,7 +7826,7 @@ class BackupWorker:
         # resourceIds / resourceId — they identify work via partitionId.
         from shared.provider_work import enabled as provider_enabled, current_claim
         if provider_enabled() and current_claim() is None:
-            if await self._enqueue_provider_message(message):
+            if await self._take_in(message):
                 return {'provider_waiting': True}
         if message.get("messageType") == "BACKUP_ONEDRIVE_PARTITION":
             await self._process_onedrive_partition_message(message)

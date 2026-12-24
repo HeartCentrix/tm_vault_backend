@@ -266,6 +266,13 @@ def is_retryable_catalogue_transaction_error(exc: Optional[BaseException]) -> bo
     return is_retryable_db_transaction_error(exc)
 
 
+def is_database_away(exc: Optional[BaseException]) -> bool:
+    """For work that talks to the database only: True when it was not reachable. Adds to ``is_transient_db_error``
+    the refused or cut socket itself and what a pooler answers for a server it cannot reach (SQLSTATE class 08)."""
+    return (is_transient_db_error(exc) or isinstance(exc, OSError)
+            or str(first_db_sqlstate(exc) or "").startswith("08"))
+
+
 async def run_owned_db_operation(operation, attempts=3):
     """Retry a DB-only operation that owns and closes a fresh transaction.
 

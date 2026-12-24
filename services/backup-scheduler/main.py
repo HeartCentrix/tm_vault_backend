@@ -4483,6 +4483,14 @@ async def consume_backup_dlq():
                         await session.commit()
                     await msg.ack()
                 except Exception as e:
+                    from shared.db_retry import is_database_away
+                    if is_database_away(e):
+                        # The message stays here and is written down once the
+                        # database is back.
+                        print(f"[DLQ] database away, message kept: {type(e).__name__}: {e}")
+                        await asyncio.sleep(30)
+                        await msg.reject(requeue=True)
+                        continue
                     # Ack anyway — this is a DLQ, so rejecting would either
                     # re-queue in a tight loop or (with no onward route) drop
                     # the message regardless. The raw body was already
