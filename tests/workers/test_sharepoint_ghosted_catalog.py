@@ -32,6 +32,8 @@ except Exception as exc:  # pragma: no cover - import guard
 
 _CATALOG_URL = "/sites/projects/_catalogs/wp/FilterActions.dwp"
 _NORMAL_URL = "/sites/projects/Shared Documents/budget.xlsx"
+#: SP.File.CustomizedPageStatus 1: served from the site definition, never changed (VisioWebAccess.dwp, dev tenant 2026-12-23).
+_UNTOUCHED = {"CustomizedPageStatus": 1}
 
 
 def _http_error(status: int, srv_rel: str) -> httpx.HTTPStatusError:
@@ -52,14 +54,14 @@ def _http_error(status: int, srv_rel: str) -> httpx.HTTPStatusError:
 def test_404_under_catalogs_is_a_ghost():
     """The exact production case: 19 Web Part Gallery files, 404 forever."""
     assert _bw.is_ghosted_catalog_file(
-        _CATALOG_URL, _http_error(404, _CATALOG_URL),
+        _CATALOG_URL, _http_error(404, _CATALOG_URL), _UNTOUCHED,
     ) is True
 
 
 def test_404_outside_catalogs_is_a_real_failure():
     """A missing document is data loss — it must keep failing the run."""
     assert _bw.is_ghosted_catalog_file(
-        _NORMAL_URL, _http_error(404, _NORMAL_URL),
+        _NORMAL_URL, _http_error(404, _NORMAL_URL), _UNTOUCHED,
     ) is False
 
 
@@ -67,14 +69,14 @@ def test_non_404_on_a_catalog_path_is_a_real_failure():
     """403/500 on a catalog file is an error, not a ghost."""
     for status in (403, 500, 503):
         assert _bw.is_ghosted_catalog_file(
-            _CATALOG_URL, _http_error(status, _CATALOG_URL),
+            _CATALOG_URL, _http_error(status, _CATALOG_URL), _UNTOUCHED,
         ) is False
 
 
 def test_non_http_exception_is_a_real_failure():
     """A timeout or disk error must never be swallowed as a ghost."""
     assert _bw.is_ghosted_catalog_file(
-        _CATALOG_URL, OSError("no space left on device"),
+        _CATALOG_URL, OSError("no space left on device"), _UNTOUCHED,
     ) is False
 
 
@@ -90,8 +92,8 @@ def test_template_file_size_mismatch_in_a_catalog_is_a_ghost():
     """Local run 2026-11-04: _catalogs/masterpage .js files served a different length than declared."""
     from shared.provider_read import ProviderReadError
     path = "/sites/projects/_catalogs/masterpage/Display Templates/Search/Item_Default.js"
-    assert _bw.is_ghosted_catalog_file(path, ProviderReadError("content_length_mismatch")) is True
-    assert _bw.is_ghosted_catalog_file(_NORMAL_URL, ProviderReadError("content_length_mismatch")) is False
+    assert _bw.is_ghosted_catalog_file(path, ProviderReadError("content_length_mismatch"), _UNTOUCHED) is True
+    assert _bw.is_ghosted_catalog_file(_NORMAL_URL, ProviderReadError("content_length_mismatch"), _UNTOUCHED) is False
 
 
 def test_real_failures_still_count_alongside_ghosts():
@@ -108,7 +110,7 @@ def test_real_failures_still_count_alongside_ghosts():
 def test_recording_a_ghost_increments_only_the_ghost_bucket():
     stats = {"rest_fail": 0}
     bucket = _bw.record_sp_rest_failure(
-        stats, _CATALOG_URL, _http_error(404, _CATALOG_URL),
+        stats, _CATALOG_URL, _http_error(404, _CATALOG_URL), _UNTOUCHED,
     )
     assert bucket == "ghosted"
     assert stats["rest_ghosted"] == 1
@@ -130,7 +132,7 @@ def test_recording_accumulates_across_calls():
     stats: dict = {}
     for _ in range(19):
         _bw.record_sp_rest_failure(
-            stats, _CATALOG_URL, _http_error(404, _CATALOG_URL),
+            stats, _CATALOG_URL, _http_error(404, _CATALOG_URL), _UNTOUCHED,
         )
     for _ in range(2):
         _bw.record_sp_rest_failure(
@@ -144,5 +146,16 @@ def test_recording_accumulates_across_calls():
 
 def test_catalog_404_is_recorded_as_ghosted_not_as_a_failure():
     stats = {}
-    _bw.record_sp_rest_failure(stats, _CATALOG_URL, _http_error(404, _CATALOG_URL))
+    _bw.record_sp_rest_failure(stats, _CATALOG_URL, _http_error(404, _CATALOG_URL), _UNTOUCHED)
     assert stats["rest_ghosted"] == 1 and _bw.sharepoint_total_failures(stats) == 0
+
+
+@pytest.mark.parametrize("file", [None, {}, {"CustomizedPageStatus": 0}, {"CustomizedPageStatus": 2}], ids=["no metadata", "not said", "own file", "customized"])
+def test_a_catalog_file_that_may_be_the_customers_own_is_a_failure(file):
+    """The page design a customer made lies under _catalogs too (CustomizedPageStatus 2, or 0 for a file that never was a
+    template). Without its content the site is not complete."""
+    from shared.provider_read import ProviderReadError
+    for exc in (_http_error(404, _CATALOG_URL), ProviderReadError("content_length_mismatch")):
+        stats = {}
+        assert _bw.record_sp_rest_failure(stats, _CATALOG_URL, exc, file) == "failed"
+        assert _bw.sharepoint_total_failures(stats) == 1

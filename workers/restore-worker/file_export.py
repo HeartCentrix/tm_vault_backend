@@ -39,16 +39,18 @@ def _container(item, default: str) -> str:
 
 
 def listed_without_content(item) -> bool:
-    """A file of a site's own template (_catalogs) that Microsoft lists but has no content for (the backup stores the row
-    with ``ghosted``). Nothing of the customer is missing: every site gets these files from Microsoft."""
+    """A file of SharePoint's own template (_catalogs) the backup got no content for (its row has ``ghosted``). Nothing of the
+    customer is missing, because SharePoint says nobody changed it (CustomizedPageStatus 1). Without that it can be a page
+    design of the customer: older builds marked those as well."""
     extra = getattr(item, "extra_data", None)
-    return isinstance(extra, dict) and extra.get("ghosted") is True and not getattr(item, "blob_path", None)
+    return (isinstance(extra, dict) and extra.get("ghosted") is True and not getattr(item, "blob_path", None)
+            and (extra.get("file") or {}).get("CustomizedPageStatus") == 1)
 
 
 def without_content_note(names: List[str]) -> str:
     more = f" and {len(names) - 5} more" if len(names) > 5 else ""
-    return (f"{len(names)} SharePoint template file(s) left out: Microsoft lists them but hands out no content for them "
-            f"({', '.join(str(n) for n in names[:5])}{more}).")
+    return (f"{len(names)} SharePoint template file(s) left out: they are Microsoft's own, nobody changed them on this site, and "
+            f"Microsoft gave the backup no usable content for them ({', '.join(str(n) for n in names[:5])}{more}).")
 
 
 @dataclass

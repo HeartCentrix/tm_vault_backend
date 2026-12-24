@@ -112,7 +112,10 @@ def test_only_a_stored_or_ghosted_copy_of_the_same_version_is_reused():
     version = _bw._sp_row_version(ROW)
     stored = {"row_version": version, "blob_path": "b/1", "ghosted": False}
     assert _bw._reusable_sp_copy(stored, version)
-    assert _bw._reusable_sp_copy({**stored, "blob_path": None, "ghosted": True}, version)
+    ghost = {**stored, "blob_path": None, "ghosted": True}
+    assert _bw._reusable_sp_copy({**ghost, "file": {"CustomizedPageStatus": 1}}, version)
+    for file in (None, {}, {"CustomizedPageStatus": 0}, {"CustomizedPageStatus": 2}):   # perhaps the customer's own: ask again
+        assert not _bw._reusable_sp_copy({**ghost, "file": file}, version)
     assert not _bw._reusable_sp_copy({**stored, "blob_path": None}, version)      # failed before: try again
     assert not _bw._reusable_sp_copy({**stored, "row_version": "old"}, version)
     assert not _bw._reusable_sp_copy(None, version) and not _bw._reusable_sp_copy(stored, None)

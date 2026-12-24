@@ -5239,14 +5239,11 @@ _SHAREPOINT_CATALOG_MARKER = "/_catalogs/"
 
 
 def is_ghosted_catalog_file(
-    server_relative_url: Optional[str], exc: BaseException,
+    server_relative_url: Optional[str], exc: BaseException, file_info: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Classify a possible template-backed catalog file for diagnostics only.
-
-    A catalog path and404cannot distinguish unavailable content from a
-    template-backed file. This classification never proves backup coverage.
-    """
-    if _SHAREPOINT_CATALOG_MARKER not in (server_relative_url or ""):
+    """A template file of SharePoint itself: under _catalogs, no usable content, and SharePoint says nobody changed it
+    (CustomizedPageStatus 1). Customers keep page designs of their own there (2, or 0): those are failures."""
+    if _SHAREPOINT_CATALOG_MARKER not in (server_relative_url or "") or (file_info or {}).get("CustomizedPageStatus") != 1:
         return False
     response = getattr(exc, "response", None)
     # Template-served gallery files 404, or stream a body whose length differs from the
@@ -5257,14 +5254,14 @@ def is_ghosted_catalog_file(
 
 def record_sp_rest_failure(
     stats: Dict[str, Any], server_relative_url: Optional[str],
-    exc: BaseException,
+    exc: BaseException, file_info: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Count missing required bytes, separating possible catalog templates.
+    """Count missing required bytes, separating catalog templates.
 
     Both buckets count toward incomplete coverage; neither advances a drive
     delta cursor because this is the independent REST list traversal.
     """
-    if is_ghosted_catalog_file(server_relative_url, exc):
+    if is_ghosted_catalog_file(server_relative_url, exc, file_info):
         stats["rest_ghosted"] = int(stats.get("rest_ghosted", 0) or 0) + 1
         return "ghosted"
     stats["rest_fail"] = int(stats.get("rest_fail", 0) or 0) + 1
@@ -6195,12 +6192,14 @@ def _sp_content_key(file_info: Any) -> Optional[tuple]:
 
 def _reusable_sp_copy(previous: Optional[Dict[str, Any]], version: Optional[str], file_info: Any = None) -> bool:
     """Reuse the previous restore point's copy of the same version: stored bytes, or a ghosted file that has
-    no content stream (retried 28,660 times in TM's 30 days). A copy that failed before is tried again.
+    no content stream (retried 28,660 times in TM's 30 days). A copy that failed before is tried again, and so is a
+    file older builds called ghosted without SharePoint saying it is untouched.
     Stored bytes are also reused when only the item version moved and the content did not (SharePoint
     re-stamped Site Assets' __siteIcon__ on 6 sites in one second, Railway 2026-11-06)."""
     if not previous:
         return False
-    if version and previous.get("row_version") == version and (previous.get("blob_path") or previous.get("ghosted")):
+    ghosted = previous.get("ghosted") and (previous.get("file") or {}).get("CustomizedPageStatus") == 1
+    if version and previous.get("row_version") == version and (previous.get("blob_path") or ghosted):
         return True
     key = _sp_content_key(file_info)
     return bool(key and previous.get("blob_path") and _sp_content_key(previous.get("file")) == key)
@@ -33309,7 +33308,7 @@ class BackupWorker:
                     content_hash = None
                     # Record possible template-backed files separately; missing
                     # required bytes still leave incomplete coverage.
-                    if record_sp_rest_failure(stats, srv_rel, exc) == "ghosted":
+                    if record_sp_rest_failure(stats, srv_rel, exc, file_info) == "ghosted":
                         ghosted = True
                         print(f"[{self.worker_id}]   [SP_LIST_GHOSTED] "
                               f"{site_label}/{display}/{name}: no content "
