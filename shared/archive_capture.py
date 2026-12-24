@@ -39,6 +39,16 @@ def statement_limit_s():
         return 1800.0
 
 
+RECOVERABLE_PATH = '/Recoverable Items'
+
+
+def of_recoverable_items(row):
+    """SQL: ``row`` of snapshot_items is one of the archive's Recoverable Items. The path spares every other row its metadata;
+    alone it proves nothing, a user can have a folder of that name."""
+    return (f"({row}.item_type='ARCHIVE_ITEM' AND COALESCE({row}.folder_path,'') LIKE '{RECOVERABLE_PATH}%' "
+            f"AND COALESCE({row}.metadata->>'source_mailbox','')='recoverable')")
+
+
 async def _bounded(db, snapshot_id=None, phase="archive"):
     # SET LOCAL: this transaction only; worker sessions keep no global timeout.
     row = await db.execute(text("SELECT set_config('statement_timeout', :ms, true), pg_backend_pid()"),
@@ -397,34 +407,6 @@ async def _read_folder_delta(graph, scope, progress, known):
     return request, proof.verified_additions()
 
 
-async def find_recoverable_items(graph, base, progress):
-    """The Recoverable Items folder of the mailbox at ``base`` and the mailbox that named it. No listing of the archive's
-    folders shows it. The way to it is Microsoft's (learn.microsoft.com/graph/work-with-archive-mailboxes): a listed folder
-    names the top folder, that one the mailbox root, whose child folders hold it. Its well-known name is
-    ``recoverableitemsroot`` there; both archives of our developer tenant answered ``archiverecoverableitemsroot``."""
-    def text_of(folder, name):
-        value = folder.get(name) if isinstance(folder, dict) else None
-        return value if isinstance(value, str) else ''
-
-    async def listing(url):
-        named = []
-
-        async def keep(page, _url):
-            if not isinstance(page, dict) or not isinstance(page.get('value'), list):
-                raise ArchivePageError('archive collection is malformed')
-            named.extend((page_base(page, base), folder) for folder in page['value'] if text_of(folder, 'id'))
-        await graph._get(url, {'$top': '200', 'includeHiddenFolders': 'true'}, on_activity=progress, on_page=keep)
-        return named
-    top = next((text_of(f, 'parentFolderId') for at, f in await listing(base) if folder_base(f, at) == base and text_of(f, 'parentFolderId')), None)
-    root = top and text_of(await graph._get(f"{base}/{quote(top, safe='')}", on_activity=progress), 'parentFolderId')
-    beside = await listing(f"{base}/{quote(root, safe='')}/childFolders") if root else []
-    for own in (lambda f: text_of(f, 'wellKnownName').lower().endswith('recoverableitemsroot'),
-                lambda f: text_of(f, 'displayName') == 'Recoverable Items'):
-        if found := next(((at, f) for at, f in beside if own(f)), None):
-            return found
-    raise ArchivePageError('Microsoft does not show the Recoverable Items folder')
-
-
 @dataclass(frozen=True)
 class ArchiveFence:
     snapshot_id: UUID
@@ -442,7 +424,7 @@ class ArchiveFence:
 class ArchiveCapture:
     def __init__(self, factory, fence, *, max_locations=None, recoverable=False):
         self.factory, self.fence = factory, fence
-        self.recoverable = recoverable      # the policy's backup_exchange_recoverable: Recoverable Items too (open_recoverable)
+        self.recoverable = recoverable      # this run reads Recoverable Items too, afterwards and apart (shared/archive_recoverable.py)
         self.generation = self.main = None
         self.max_locations = max_locations or sys.maxsize     # Microsoft names every one of them; none by default is left out
         self.on_progress = lambda step=None, **kw: None    # the runner's progress clock + resource_progress
@@ -530,9 +512,6 @@ class ArchiveCapture:
         db.add(Folder(snapshot_id=self.fence.snapshot_id, capture_generation=self.generation, scope_key=key,
             phase='root', base_url=base, folder_id='', next_url=base,
             state='unresolved' if over else 'pending', gap_kind='location_cap' if over else None))
-        if self.recoverable and not over:       # one question per mailbox: each has a tree of its own
-            db.add(Folder(snapshot_id=self.fence.snapshot_id, capture_generation=self.generation, scope_key=digest(base, base, 'tree'),
-                phase='tree', base_url=base, folder_id=base, next_url=base, display_path=RECOVERABLE_PATH, evidence={'recoverable': True}))
         await db.flush()
         return not over
 
@@ -691,19 +670,17 @@ class ArchiveCapture:
             route = folder_base(child, base)
             if not await self._location(db, route):
                 continue
-            counted_only = (row.evidence or {}).get('recoverable') and child.get('displayName') in _SEARCH_FOLDERS
-            target_key = None if counted_only else digest(route, child['id'], 'items')
-            member_key = digest('membership', row.scope_key, row.scope_generation, target_key or child['id'], *([base] if redirected else []))
+            target_key = digest(route, child['id'], 'items')
+            member_key = digest('membership', row.scope_key, row.scope_generation, target_key, *([base] if redirected else []))
             memberships[member_key] = dict(snapshot_id=self.fence.snapshot_id,
                 capture_generation=self.generation, scope_key=member_key, phase='membership',
                 base_url=route, folder_id=child['id'], parent_scope_key=row.scope_key,
                 parent_generation=row.scope_generation, state='complete', terminal_page=True,
                 evidence={'target_key': target_key,
                     'child_counts': [child.get('totalItemCount'), child.get('childFolderCount')],
-                    'children_key': digest(base, child['id'], 'children') if target_key and child.get('childFolderCount') != 0 else None,
+                    'children_key': digest(base, child['id'], 'children') if child.get('childFolderCount') != 0 else None,
                     **({'issuer': base} if redirected else {})})
-            if target_key:
-                await self._plan_child(db, row, base, route, child)
+            await self._plan_child(db, row, base, route, child)
         values = list(memberships.values())
         for start in range(0, len(values), 200):
             inserted = await db.execute(insert(Folder).values(values[start:start + 200])
@@ -863,17 +840,6 @@ class ArchiveCapture:
                                         [{**answer, 'parentMailboxUrl': home[:-len('/folders')]}])
             row.state, row.terminal_page, row.next_url, row.gap_kind = 'complete', True, None, None
 
-    async def open_recoverable(self, scope, at, folder):
-        """Plan the Recoverable Items folder that ``at`` named (find_recoverable_items). From here on it is read as any folder
-        of the archive; its scopes carry ``recoverable``, which marks its items and keeps them out of the coverage check."""
-        async with self.factory.begin() as db:
-            await self.lock(db)
-            row = await self._scope(db, scope)
-            home = folder_base(folder, at)
-            await self._location(db, home)
-            await self._plan_child(db, row, at, home, folder, path=row.display_path)
-            row.state, row.terminal_page, row.next_url, row.gap_kind = 'complete', True, None, None
-
     async def _list_children(self, db, member):
         """Ask the main archive for the child folders of a folder it named, if this run has not."""
         key = (self.fence.snapshot_id, self.generation, digest(self.main, member.folder_id, 'children'))
@@ -885,7 +851,6 @@ class ArchiveCapture:
             display_path=items.display_path, declared_count=member.child_count and int(member.child_count),
             next_url=f'{self.main}/{member.folder_id}/childFolders',
             evidence={'request_base': self.main, 'response_base': self.main, 'explicit_route': True, 'folder_shape': items.evidence.get('folder_shape'),
-                      **({'recoverable': True} if items.evidence.get('recoverable') else {}),
                       **({} if member.base_url == self.main else {'home': member.base_url})}))
         return 1
 
@@ -911,7 +876,6 @@ class ArchiveCapture:
                     next_url=url,
                     evidence={'request_base': row.base_url, 'response_base': base, 'explicit_route': bool(child.get('parentMailboxUrl')),
                               'folder_shape': folder_shape(child),
-                              **({'recoverable': True} if (row.evidence or {}).get('recoverable') else {}),
                               **({} if base == route else {'minted_by': base} if phase == 'items' else {'home': route})}))
                 continue
             if not parent:
@@ -1101,8 +1065,6 @@ class ArchiveCapture:
             if (row.evidence or {}).get('through_main') and (isinstance(error, ArchivePageError) or _lasting(failed['status'])):
                 failed = row.evidence['error']      # that way does not lead there either: the 404 of its home stands
             row.evidence = {**(row.evidence or {}), 'error': failed}
-            if row.phase == 'tree' and row.evidence.get('recoverable') and (isinstance(error, ArchivePageError) or _lasting(failed['status'])):
-                row.gap_kind = 'recoverable_not_given'
             if row.evidence['error']['status'] == 404:
                 row.evidence = {**row.evidence, 'missing_reads': row.evidence.get('missing_reads', 0) + 1}
             folder_gap(row, "enumeration")
@@ -1368,8 +1330,7 @@ class ArchiveCapture:
             eligible = '''s.resource_id=:rid AND s.id<>:tsid AND ''' + COPY_SOURCE_ELIGIBLE + '''
                 AND (s.overlay_base_id IS NOT NULL
                      OR EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id=s.id AND i.item_type='ARCHIVE_ITEM'))'''
-            # Recoverable Items count for nothing here (items_recoverable): they come and go by themselves, and a policy
-            # can stop asking for them. The backup with the most of the archive itself is compared with, the newest of equals.
+            # Without the Recoverable Items a backup holds too: they are no part of the archive itself.
             own = "s.item_count - COALESCE((s.delta_tokens_json->>'items_recoverable')::bigint, 0)"
             # Recent snapshots sort first, so the richest one of the last :days is read from that range
             # alone (0031 index); the whole-history statement runs only when it has none. Same row.
@@ -1384,10 +1345,8 @@ class ArchiveCapture:
                 {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id, 'days': days})).first()
             chosen = (result[0], int(result[1] or 0)) if result else (None, 0)
             if chosen[0]:
-                retained = await db.scalar(text('''SELECT count(DISTINCT external_id) FROM
-                    snapshot_items_effective(CAST(:p AS uuid)) WHERE item_type='ARCHIVE_ITEM'
-                    AND NOT (COALESCE(folder_path,'') LIKE :folder AND COALESCE(metadata->>'source_mailbox','')='recoverable')'''),
-                    {'p': chosen[0], 'folder': RECOVERABLE_PATH + '%'})     # the path spares every other row its metadata
+                retained = await db.scalar(text(f'''SELECT count(DISTINCT external_id) FROM
+                    snapshot_items_effective(CAST(:p AS uuid)) p WHERE item_type='ARCHIVE_ITEM' AND NOT {of_recoverable_items('p')}'''), {'p': chosen[0]})
                 chosen = (chosen[0], max(chosen[1], int(retained or 0)))
             context.update(prior_snapshot_id=str(chosen[0]) if chosen[0] else None, baseline_count=chosen[1])
             snap.extra_data = {**snap.extra_data, 'archive_capture': context}
@@ -1449,7 +1408,7 @@ class ArchiveCapture:
                 # that page for conflicting observations, including already processed ones.
                 # Pick and transition the page under one fence. A restart need only scan
                 # for the remaining discovered rows, without transferring descriptors.
-                after, advanced = (await db.execute(text('''WITH page AS (
+                after, advanced = (await db.execute(text(f'''WITH page AS (
                     SELECT DISTINCT i.external_id
                     FROM archive_item_work i JOIN archive_folder_work f
                       ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
@@ -1468,7 +1427,8 @@ class ArchiveCapture:
                         WHEN NOT :full AND i.change_key ~ '[^[:space:]]' AND EXISTS (
                           SELECT 1 FROM snapshot_items_effective(CAST(:prior AS uuid)) p WHERE p.item_type='ARCHIVE_ITEM'
                           AND p.external_id=i.external_id AND COALESCE(p.metadata->>'changeKey',p.metadata->>'change_key')=i.change_key
-                          AND p.blob_path IS NOT NULL AND p.content_hash IS NOT NULL AND NOT COALESCE(p.is_deleted,false))
+                          AND p.blob_path IS NOT NULL AND p.content_hash IS NOT NULL AND NOT COALESCE(p.is_deleted,false)
+                          AND NOT {of_recoverable_items('p')})
                           THEN 'copy_pending' ELSE 'export_pending' END,
                         gap_kind=CASE WHEN c.proofs>1 OR c.failed THEN 'identity_conflict' ELSE NULL END
                     FROM current c WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=c.external_id
@@ -1520,13 +1480,19 @@ class ArchiveCapture:
                 FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id
                   AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
                 WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' '''), self.params())).one()
-            prior_items = await db.scalar(text('''SELECT count(*) FROM snapshot_items_effective(CAST(:prior AS uuid))
-                WHERE item_type='ARCHIVE_ITEM' '''), {'prior': prior_id})
+            # Its Recoverable Items are no difference when this run brings its own: archive_recoverable.publish shows those.
+            prior_items = await db.scalar(text('''SELECT count(*) FROM snapshot_items_effective(CAST(:prior AS uuid)) p
+                WHERE item_type='ARCHIVE_ITEM' ''' + (f"AND NOT {of_recoverable_items('p')}" if self.recoverable else '')), {'prior': prior_id})
             if counts.changed or counts.items != prior_items:
                 return False
             if not await point_at(db, target_snapshot_id=self.fence.snapshot_id, prior_snapshot_id=prior_id,
                                   marker='archive_reused_partial_prior' if gaps else 'archive_reused_prior'):
                 return False
+            if (prior.extra_data or {}).get('archive_recoverable') and (held := prior.delta_tokens_json.get('items_recoverable')):
+                # From now on it shows that backup's tree, whoever ends the run, so it says so as that one does.
+                await db.execute(text("""UPDATE snapshots SET extra_data=(extra_data::jsonb || CAST(:marks AS jsonb))::json,
+                    delta_tokens_json=(COALESCE(delta_tokens_json::jsonb, '{}'::jsonb) || CAST(:held AS jsonb))::json WHERE id=:sid"""),
+                    {'sid': self.fence.snapshot_id, 'marks': json.dumps(dict.fromkeys(_WITH_RECOVERABLE, True)), 'held': json.dumps({'items_recoverable': held})})
             if gaps:
                 logger.warning('[ARCHIVE] reused PARTIAL prior %s: unchanged items and the same %d failed folder(s) '
                                'as last run (%s); the gap stays recorded on this backup', prior_id, len(gaps),
@@ -1589,7 +1555,8 @@ class ArchiveCapture:
                     return False
                 base_id = prior.overlay_base_id or prior.id
                 # KEY SHARE: retention's DELETE of the base waits for this transaction, then sees the dependent.
-                base = (await db.execute(text("""SELECT created_at, item_count FROM snapshots WHERE id=:base
+                base = (await db.execute(text("""SELECT created_at, item_count,
+                    COALESCE((delta_tokens_json->>'items_recoverable')::bigint, 0) AS recoverable FROM snapshots WHERE id=:base
                     AND status IN ('COMPLETED','PARTIAL') AND extra_data->>'cancelled_at' IS NULL FOR KEY SHARE"""),
                     {'base': base_id})).first()
                 if base is None or (snap.created_at - base.created_at).total_seconds() > knob(
@@ -1633,6 +1600,13 @@ class ArchiveCapture:
                         AND NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id=:sid
                             AND o.item_type='ARCHIVE_ITEM' AND o.external_id=k.external_id))"""
                     + (_NOT_OF_AN_UNREAD_FOLDER if out_of_reach else '') + " ON CONFLICT DO NOTHING"), p)
+                if base.recoverable:        # none of them is the archive's own (archive_recoverable.publish shows the ones still there)
+                    await db.execute(text(f"""WITH r AS MATERIALIZED (SELECT b.external_id FROM snapshot_items b WHERE b.snapshot_id=:base
+                            AND {of_recoverable_items('b')})
+                        INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) SELECT CAST(:sid AS uuid), 'ARCHIVE_ITEM', external_id FROM r
+                        UNION ALL SELECT CAST(:sid AS uuid), a.item_type, a.external_id FROM snapshot_items a WHERE a.snapshot_id=:base AND a.item_type='ARCHIVE_ATTACHMENT'
+                            AND COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1)) IN (SELECT external_id FROM r)
+                        ON CONFLICT DO NOTHING"""), {'sid': p['sid'], 'base': base_id})
                 # The reuse UPDATE's twin (_point_at_prior): on statistics from before this census the planner
                 # estimates 1 row and nested-loops the whole inventory per row, holding the snapshot row for
                 # hours across a worker upgrade. A hash join is linear.
@@ -1651,9 +1625,10 @@ class ArchiveCapture:
                     UNION SELECT external_id FROM snapshot_overlay_removals WHERE snapshot_id=:sid AND item_type='ARCHIVE_ITEM'
                     UNION SELECT external_id FROM archive_item_work WHERE snapshot_id=:sid AND capture_generation=:gen
                       AND state='export_pending') changed"""), p)
+                churn, items = max(0, churn - base.recoverable), (base.item_count or 0) - base.recoverable
                 ratio = knob('ARCHIVE_OVERLAY_MAX_RATIO', 0.25)
-                if churn > ratio * (base.item_count or 0):
-                    raise Declined(f'{churn} changed items exceed {ratio:g} x {base.item_count} base items')
+                if churn > ratio * items:
+                    raise Declined(f'{churn} changed items exceed {ratio:g} x {items} base items')
                 logger.info('[ARCHIVE] snapshot %s overlays base %s: %d changed items',
                             self.fence.snapshot_id, base_id, churn)
                 return True
@@ -1790,7 +1765,7 @@ class ArchiveCapture:
                         o.state, o.gap_kind = 'failed', 'source_changed'
                     continue
                 prior = await db.scalar(select(SnapshotItem).where(SnapshotItem.snapshot_id == self.fence.snapshot_id,
-                    SnapshotItem.item_type == 'ARCHIVE_ITEM', SnapshotItem.external_id == iid))
+                    SnapshotItem.item_type == row['item_type'], SnapshotItem.external_id == iid))
                 if prior is None:
                     await db.execute(insert(SnapshotItem.__table__).values(row))
                     prior = await db.get(SnapshotItem, row['id'])
@@ -1814,8 +1789,8 @@ class ArchiveCapture:
             # This new generation has no statistics yet. A nested loop can rescan the
             # entire census for every prior ID. This session owns only the probe.
             await db.execute(text('SET LOCAL enable_nestloop = off'))
-            return list((await db.scalars(text('''SELECT external_id FROM (SELECT p.external_id, p.folder_path, row_number() OVER (PARTITION BY p.folder_path ORDER BY p.external_id) AS ordinal FROM snapshot_items_effective(CAST(:prior AS uuid)) p
-                WHERE p.item_type='ARCHIVE_ITEM' AND NOT EXISTS (
+            return list((await db.scalars(text(f'''SELECT external_id FROM (SELECT p.external_id, p.folder_path, row_number() OVER (PARTITION BY p.folder_path ORDER BY p.external_id) AS ordinal FROM snapshot_items_effective(CAST(:prior AS uuid)) p
+                WHERE p.item_type='ARCHIVE_ITEM' AND NOT {of_recoverable_items('p')} AND NOT EXISTS (
                     SELECT 1 FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
                     AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
                     WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=p.external_id AND f.state<>'excluded')
@@ -1839,7 +1814,6 @@ class ArchiveCapture:
             count(*) FILTER (WHERE not_before>NOW()) AS scopes_deferred,
             count(*) FILTER (WHERE {_FAILED_SCOPE}) AS folders_failed,
             count(*) FILTER (WHERE {_NOTED_KIND} IS NOT NULL) AS folders_noted,
-            count(*) FILTER (WHERE evidence->>'recoverable'='true') AS recoverable,
             count(*) AS scopes_planned FROM archive_folder_work WHERE snapshot_id=:sid AND capture_generation=:gen
             AND phase NOT IN ('receipt','membership') AND state<>'excluded' '''), self.params())).mappings().one()
         samples = (await db.execute(text(f'''SELECT phase, COALESCE(gap_kind,'count_reconciliation_pending') AS kind, folder_id, display_path AS path, observed_count, declared_count,
@@ -1851,12 +1825,6 @@ class ArchiveCapture:
                 AND COALESCE(evidence->'count_reconciliation'->>'stable','false')<>'true'))
             AND {_NOTED_KIND} IS NULL ORDER BY scope_key LIMIT 20'''), self.params())).mappings()
         result = {**dict(folder), 'folder_failures': [dict(r) for r in samples]}
-        if result.pop('recoverable'):       # this run was asked for Recoverable Items
-            result['items_recoverable'] = await db.scalar(text('''SELECT count(DISTINCT i.external_id)
-                FROM archive_folder_work f JOIN archive_item_work i ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
-                  AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
-                WHERE f.snapshot_id=:sid AND f.capture_generation=:gen AND f.phase='items' AND f.state<>'excluded'
-                  AND f.evidence->>'recoverable'='true' '''), self.params())
         # Shared child work can have observations from multiple parent lists.
         # A restarted parent must not silently erase another list's required child.
         missing_members = await db.scalar(text('''SELECT count(DISTINCT required.key)
@@ -2097,7 +2065,7 @@ class ArchiveCapture:
         async with self.factory.begin() as db:
             await self.lock(db)
             # Serialize claims with the parent fence. A small ID batch is the only resident frontier.
-            candidates = (await db.execute(text('''SELECT DISTINCT ON(i.external_id) i.*, f.evidence->>'recoverable' AS recoverable FROM archive_item_work i
+            candidates = (await db.execute(text('''SELECT DISTINCT ON(i.external_id) i.* FROM archive_item_work i
                 JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
                  AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
                 WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.state='export_pending' AND f.state<>'excluded'
@@ -2137,9 +2105,7 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     folders = await ledger.folder_diagnostics(db)
     extra = {k: v for k, v in (snapshot.extra_data or {}).items() if k not in (
         'archive_provider_gaps', 'archive_folder_diagnostics', *_NOT_FOR_OLDER_BUILDS, *_WITH_RECOVERABLE)}
-    if 'items_recoverable' in summary:
-        extra.update(_WITH_RECOVERABLE)
-    elif summary.get('several_mailboxes'):
+    if summary.get('several_mailboxes'):
         extra.update(_NOT_FOR_OLDER_BUILDS)
     if gaps:
         extra['archive_provider_gaps'] = gaps
@@ -2182,8 +2148,7 @@ def failure_reason(breakdown, limit=300):
 #   checks done, and Microsoft's own complete folder delta lists no more (incomplete_delta: it re-saw
 #   every listed entry unchanged and found fewer than missing). _unverified: the count re-read failed;
 # - archive_count_gap also for a folder that another mailbox holds, by judge_children ('short');
-# - archive_list_refused, archive_list_unusable, archive_folder_unplaced: judge_children, for an archive over several mailboxes;
-# - archive_recoverable_not_given: the way to a mailbox's Recoverable Items was refused, or did not lead there (fail_scope).
+# - archive_list_refused, archive_list_unusable, archive_folder_unplaced: judge_children, for an archive over several mailboxes.
 # A 5xx, throttle, timeout, a failure with no status, a delta still owed or inconclusive (cut short,
 # changed mid-read, another route...) stays a PARTIAL cause.
 _NOTED_KIND = """(CASE WHEN state<>'unresolved' OR evidence->>'below_baseline'='true' THEN NULL
@@ -2191,7 +2156,6 @@ _NOTED_KIND = """(CASE WHEN state<>'unresolved' OR evidence->>'below_baseline'='
     WHEN phase='tree' AND gap_kind='folder_list_refused' THEN 'archive_list_refused'
     WHEN phase='tree' AND gap_kind='folder_list_unusable' THEN 'archive_list_unusable'
     WHEN phase='tree' AND gap_kind='folder_unplaced' THEN 'archive_folder_unplaced'
-    WHEN phase='tree' AND gap_kind='recoverable_not_given' THEN 'archive_recoverable_not_given'
     WHEN phase NOT IN ('items','children') THEN NULL
     WHEN NOT terminal_page AND COALESCE(gap_kind,'') NOT IN ('count_shortfall','count_metadata_unavailable',
         'count_changed_during_repair','location_cap','count_reconciliation_exhausted','cursor_restart_exhausted')
@@ -2210,12 +2174,7 @@ _NOTED_REASON = {
     'archive_list_refused': 'Microsoft refused the list of all folders',
     'archive_list_unusable': 'Microsoft answers the list of all folders in a form that cannot be used',
     'archive_folder_unplaced': 'Microsoft names these folders in its list of all folders, but not where they belong',
-    'archive_recoverable_not_given': 'Microsoft does not show the Recoverable Items folder of this archive mailbox',
 }
-RECOVERABLE_PATH = '/Recoverable Items'
-# Below DiscoveryHolds. Microsoft: "internal search-processing folders", they "don't store recoverable mailbox content"
-# (learn.microsoft.com/exchange/security-and-compliance/recoverable-items-folder/recoverable-items-folder).
-_SEARCH_FOLDERS = ('SearchDiscoveryHoldsItemFolder', 'SearchDiscoveryHoldsUnindexedItemFolder')
 # The same as a cause for PARTIAL (failure_reason).
 _LIST_SAID = {'folder_list_unanswered': 'Microsoft did not answer the list of all folders',
               'folder_list_refused': _NOTED_REASON['archive_list_refused'], 'folder_list_unusable': _NOTED_REASON['archive_list_unusable']}
@@ -2278,8 +2237,8 @@ _FINAL_GATE = """WITH f AS MATERIALIZED (SELECT scope_key, phase, evidence->>'sa
 # chat_carry_forward_failed (nothing else reads it for an archive); COPY_SOURCE_ELIGIBLE of this build does not when
 # archive_read_where_listed is set.
 _NOT_FOR_OLDER_BUILDS = {'archive_read_where_listed': True, 'chat_carry_forward_failed': True}
-# The same for a backup that was asked for Recoverable Items: every earlier build counts them as the archive's own items.
-_WITH_RECOVERABLE = {'archive_recoverable': True, 'chat_carry_forward_failed': True}
+# The same for a backup that shows Recoverable Items (archive_recoverable.publish): earlier builds count them as the archive's own.
+_WITH_RECOVERABLE = ('archive_recoverable', 'chat_carry_forward_failed')
 # A folder scope with a gap; summary() counts it failed unless _NOTED_KIND records it.
 # _point_at_prior compares a PARTIAL prior's failed scopes by (phase, path, gap).
 _GAP_SCOPE = ("phase NOT IN ('receipt','membership') AND state<>'excluded' AND (state<>'complete' OR NOT terminal_page"

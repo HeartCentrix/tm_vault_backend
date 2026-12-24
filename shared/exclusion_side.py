@@ -36,8 +36,8 @@ _SAYS_IT = {
     **dict.fromkeys(("archive_list_refused", "folder_list_refused", "archive_list_unusable", "folder_list_unusable"),
                     (MICROSOFT, "folder", "tree of the Online Archive whose complete list Microsoft does not give")),
     **dict.fromkeys(("archive_folder_unplaced", "folder_unplaced"), (MICROSOFT, "folder", "of the Online Archive that Microsoft names without their place")),
-    **dict.fromkeys(("archive_recoverable_not_given", "recoverable_not_given"),
-                    (MICROSOFT, "folder", "with the Recoverable Items of the Online Archive that Microsoft does not show")),
+    "archive_recoverable_not_given": (MICROSOFT, "folder", "with the Recoverable Items of the Online Archive that Microsoft does not show"),
+    "archive_recoverable_refused": (MICROSOFT, "folder", "in the Recoverable Items of the Online Archive that Microsoft does not hand out completely"),
     "chat_refused": (MICROSOFT, "chat", "refused by Microsoft"),
     "chat_external": (MICROSOFT, "chat", "hosted by another organization"),
     # this backup's own unfinished work, done again by the next run
@@ -46,6 +46,7 @@ _SAYS_IT = {
     "group_attachments_left": (BACKUP, "conversation", "of the group still to be read"),
     "link_left": (BACKUP, "link", "not asked for yet"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
+    "archive_recoverable_left": (BACKUP, "folder", "in the Recoverable Items of the Online Archive not read completely"),
     "folder_list_unanswered": (BACKUP, "folder", "tree of the Online Archive whose complete list Microsoft did not answer"),
     "unlisted": (UNCLASSIFIED, "file", "counted without a stored reason"),
     **dict.fromkeys((

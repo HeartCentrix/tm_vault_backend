@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 import test_archive_expanded_postgres as x
 import test_archive_runner_postgres as runner
-from shared import copy_executor
+from shared import archive_recoverable, copy_executor
 from test_archive_receipt_regressions import worker_module
 from test_archive_runner_postgres import store
 
@@ -28,6 +28,10 @@ def build(monkeypatch, name):
     with nullcontext() if name == 'this' else x.old_build(monkeypatch, name) as old:
         if old:
             old.patch.setattr(copy_executor, 'COPY_SOURCE_ELIGIBLE', ELIGIBLE.get(name, x.DE18E14B_COPY_SOURCE_ELIGIBLE))
+
+            async def unknown(*args):       # it ends a run without this module
+                return {}
+            old.patch.setattr(archive_recoverable, 'publish', unknown)
         yield
 
 

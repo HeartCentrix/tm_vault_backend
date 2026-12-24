@@ -58,6 +58,7 @@ async def test_bulk_and_single_archive_routes_share_pipeline_and_snapshot(monkey
     worker.complete_snapshot = AsyncMock()
     worker._stamp_resource_from_snapshot_row = AsyncMock()
     worker.fail_snapshot = AsyncMock()
+    monkeypatch.setenv("ARCHIVE_RECOVERABLE_ITEMS", "true")
     worker.get_sla_policy = AsyncMock(return_value=SimpleNamespace(backup_exchange_recoverable=force_full))
 
     assert worker._HANDLER_TABLE["USER_ARCHIVE"] == "backup_archive"

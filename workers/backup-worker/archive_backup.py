@@ -1720,8 +1720,9 @@ async def run_archive_backup(
 
 class _DurableArchiveWalker:
     """A fixed local pool consumes the durable folder frontier."""
-    def __init__(self, graph, ledger, settings, on_progress):
+    def __init__(self, graph, ledger, settings, on_progress, *, fair=True):
         self.g, self.ledger, self.settings, self.on_progress = graph, ledger, settings, on_progress
+        self.fair = fair        # hands its provider turn over after a page when others wait
 
     async def _retry_listings(self):
         await self.ledger.repair(read_folder=self.g._get)
@@ -1791,7 +1792,7 @@ class _DurableArchiveWalker:
                             continue
                         asking = False
                     if scope['phase'] == 'tree' and evidence.get('recoverable'):
-                        from shared.archive_capture import find_recoverable_items
+                        from shared.archive_recoverable import find_recoverable_items
                         await self.ledger.open_recoverable(scope, *await find_recoverable_items(self.g, scope['base_url'], self.on_progress))
                         continue
                     if scope['phase'] == 'tree' and scope['folder_id']:     # one folder, not a list
@@ -1812,7 +1813,7 @@ class _DurableArchiveWalker:
                         self.on_progress()
                         changed.set()
                         from shared.provider_runtime import other_provider_work_waiting, yield_provider_turn
-                        if await other_provider_work_waiting():
+                        if self.fair and await other_provider_work_waiting():
                             yield_provider_turn()
                     params = None
                     if scope['phase'] == 'tree':        # its page size is a header; $top is refused
@@ -1923,8 +1924,6 @@ def _make_durable_persist(resource, snapshot, tenant, ledger, settings):
             row['metadata'] = row.pop('extra_data')
             row['backend_id'] = getattr(snapshot, 'backend_id', None) or getattr(shard, 'backend_id', None)
             row['metadata'].update({'changeKey': entry['changeKey'], 'graph_type': item.get('type'), 'source': 'archive'})
-            if item.get('_recoverable'):        # as the primary mailbox marks its own: restored to a folder one can see
-                row['metadata']['source_mailbox'] = 'recoverable'
             receipts.extend(await ledger.commit_rows([row]))
         return receipts
     return persist
@@ -1939,7 +1938,7 @@ def archive_source_visibility(graph_client):
 
 async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, worker_id, force_full,
                                settings, fence, copy_capture, factory=None, persist_batch=None, recoverable=False):
-    from shared.archive_capture import ArchiveCapture, ArchiveConflict, RECOVERABLE_PATH, archive_final_gate, canonical_base
+    from shared.archive_capture import ArchiveCapture, ArchiveConflict, archive_final_gate, canonical_base
     from shared.archive_provider import export_items, export_items_spooled, export_base, item_error, ArchiveExportOversize
     from shared.provider_read import ProviderReadError
     from shared.provider_admission import ProviderDeferred
@@ -2016,6 +2015,43 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
             snapshot.extra_data = dict(persisted.extra_data or {})
         mark_progress('archive baseline')
         prior_id, baseline = await ledger.baseline(getattr(settings, 'ARCHIVE_BASELINE_LOOKBACK_DAYS', 30))
+
+        async def finish(coverage):
+            if recoverable:     # only now: nothing about them can hold or fail an item of the archive itself
+                await _run_recoverable(graph_client, tree, _make_durable_persist(resource, snapshot, tenant, tree, settings), settings, mark_progress)
+            if guard_error:
+                raise guard_error[0]
+            mark_progress('archive finalize')
+            from shared.archive_capture import _bounded
+            async with factory.begin() as db:
+                await _bounded(db, snapshot.id, 'receipt_gate')
+                current = await ledger.lock(db)
+                summary = await archive_final_gate(db, current, generation=ledger.generation)
+                if guard_error:
+                    raise guard_error[0]
+                summary.update(items_baseline=baseline, coverage_pct=coverage)
+                current.delta_tokens_json = {**(current.delta_tokens_json or {}), **summary}
+                snapshot.delta_tokens_json = dict(current.delta_tokens_json)
+            result = {'item_count': summary['files_succeeded'], 'bytes_added': summary['bytes_added'],
+                'bytes_total': summary['bytes_total'], 'new_item_count': summary['new_item_count'], 'new_delta_token': None,
+                'files_total': summary['items_enumerated'], 'files_succeeded': summary['files_succeeded'],
+                'files_failed': summary['files_failed'], 'archive_capture_version': 1,
+                'archive_capture_generation': str(ledger.generation),
+                'archive_snapshot_token': fence.snapshot_token, 'archive_job_token': fence.job_token}
+            if await ledger.has_copies():
+                waiting = await seal_current_copy({'resume_kind': 'archive', 'archive_capture_version': 1,
+                    'archive_capture_generation': str(ledger.generation), 'result': result, 'delta_tokens': summary})
+                if waiting is None:
+                    raise ArchiveConflict('archive required copy has no durable continuation')
+                return waiting
+            return result
+
+        if recoverable:
+            from shared.archive_recoverable import RecoverableCapture
+            tree = RecoverableCapture(ledger)
+            if await tree.begun():      # by an earlier turn, which had stored all of the archive itself
+                listed = (await ledger.summary(census_only=True))['items_enumerated']
+                return await finish(100 * listed / baseline if baseline else None)
         walker = _DurableArchiveWalker(graph_client, ledger, settings, mark_progress)
         mark_progress('archive census')
         await walker.run()
@@ -2040,8 +2076,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         summary = await ledger.summary(census_only=True)
         await ledger.log_folder_gaps(summary)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
-        # Of the archive itself: what leaves Recoverable Items, by itself or by the policy, is no shrunken archive.
-        coverage = 100 * (summary['items_enumerated'] - summary.get('items_recoverable', 0)) / baseline if baseline else None
+        coverage = 100 * summary['items_enumerated'] / baseline if baseline else None
         several = summary.get('several_mailboxes')
         if baseline and floor > 0 and coverage < floor:
             # An archive that shrank without a word is refused. One over several mailboxes that can name folders it did not
@@ -2054,8 +2089,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
             summary = await ledger.summary(census_only=True)
         if not several and summary['folders_failed'] > getattr(settings, 'ARCHIVE_MAX_FOLDER_FAILURES', 100):
             raise EnumerationFailed('archive coverage gaps exceeded the configured failure cap')
-        failed = {'tree' if recoverable and (f.get('path') or '').startswith(RECOVERABLE_PATH) else f['phase'] for f in summary['folder_failures']}
-        if summary['folders_failed'] and not summary['items_enumerated'] and failed != {'tree'}:
+        if summary['folders_failed'] and not summary['items_enumerated'] and {f['phase'] for f in summary['folder_failures']} != {'tree'}:
             raise EnumerationFailed('archive census has no recoverable items and unresolved folders')
         mark_progress('archive classify', done=0, total=summary['items_enumerated'])
         await ledger.classify(prior_id, force_full=force_full, copy_collection=copy_capture)
@@ -2113,7 +2147,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                             err, 'archive_export_item', snapshot=snapshot.id, request=('POST', url), item=row['external_id'])))
                     continue
                 item = {'id': row['external_id'], 'changeKey': row['change_key'], 'type': row['item_type'],
-                    '_folder_id': row['folder_id'], '_folder_path': row['display_path'], '_recoverable': row['recoverable'],
+                    '_folder_id': row['folder_id'], '_folder_path': row['display_path'],
                     '_mailbox_id': row['location'].split('/mailboxes/', 1)[1].split('/folders')[0]}
                 pairs.append((item, entry))
             if errors:
@@ -2156,32 +2190,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                 defer_provider(ProviderDeferred(None, max(1.0, wait), stage='archive_item_busy'))
             mark_progress()
             await asyncio.sleep(0 if due else wait)
-        if guard_error:
-            raise guard_error[0]
-        mark_progress('archive finalize')
-        from shared.archive_capture import _bounded
-        async with factory.begin() as db:
-            await _bounded(db, snapshot.id, 'receipt_gate')
-            current = await ledger.lock(db)
-            summary = await archive_final_gate(db, current, generation=ledger.generation)
-            if guard_error:
-                raise guard_error[0]
-            summary.update(items_baseline=baseline, coverage_pct=coverage)
-            current.delta_tokens_json = {**(current.delta_tokens_json or {}), **summary}
-            snapshot.delta_tokens_json = dict(current.delta_tokens_json)
-        result = {'item_count': summary['files_succeeded'], 'bytes_added': summary['bytes_added'],
-            'bytes_total': summary['bytes_total'], 'new_item_count': summary['new_item_count'], 'new_delta_token': None,
-            'files_total': summary['items_enumerated'], 'files_succeeded': summary['files_succeeded'],
-            'files_failed': summary['files_failed'], 'archive_capture_version': 1,
-            'archive_capture_generation': str(ledger.generation),
-            'archive_snapshot_token': fence.snapshot_token, 'archive_job_token': fence.job_token}
-        if await ledger.has_copies():
-            waiting = await seal_current_copy({'resume_kind': 'archive', 'archive_capture_version': 1,
-                'archive_capture_generation': str(ledger.generation), 'result': result, 'delta_tokens': summary})
-            if waiting is None:
-                raise ArchiveConflict('archive required copy has no durable continuation')
-            return waiting
-        return result
+        return await finish(coverage)
     except asyncio.CancelledError:
         if guard_error:
             raise guard_error[0] from None
@@ -2198,3 +2207,109 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
     finally:
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
+
+
+class _Until:
+    """``graph`` for the reading of the tree: a request that still waits when its share is used up ends as a timeout. A page that
+    came is stored all the same."""
+
+    def __init__(self, graph, seconds_left):
+        self.graph, self.seconds_left = graph, seconds_left
+
+    async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+        limit, clock = asyncio.timeout(max(0, self.seconds_left())), asyncio.get_running_loop().time
+
+        async def stored(page, link):
+            limit.reschedule(None)
+            await on_page(page, link)
+            limit.reschedule(clock() + max(0, self.seconds_left()))
+        try:
+            async with limit:
+                return await self.graph._get(url, params, on_activity, on_page=on_page and stored)
+        except Exception as exc:
+            if limit.expired():
+                raise TimeoutError('the share of Recoverable Items in this backup is used up') from exc
+            raise
+
+
+async def _run_recoverable(graph_client, tree, persist, settings, on_progress):
+    """The archive's Recoverable Items (shared/archive_recoverable.py), once the archive itself is stored: listed, compared, and
+    what is new exported, for as long as their share of the run lasts. Microsoft's waits are waited out here, so its worker keeps
+    the run. What is left is read by the next backup. A lost worker or lease ends the run as ever; anything else ends only this."""
+    from shared.archive_capture import ArchiveConflict
+    from shared.archive_provider import export_base, export_items_spooled, item_error
+    from shared.provider_read import ProviderReadError
+    from shared.provider_runtime import ProviderTurnDeferred, current_execution, provider_hold_turn_scope, provider_transfer_scope
+    byte_limit = max(1024, int(getattr(settings, 'ARCHIVE_EXPORT_RESPONSE_BYTES', 16 * 1024 * 1024)))
+
+    async def export(rows, url, hops=0):
+        ids, moved, limit = [row['external_id'] for row in rows], {}, asyncio.timeout(max(0, tree.export_seconds()))
+        try:
+            async with (limit, provider_transfer_scope(),
+                        export_items_spooled(graph_client, url, ids, timeout=settings.ARCHIVE_IMPORT_TIMEOUT_S) as response):
+                limit.reschedule(None)      # what came is stored
+                entries = {entry.get('itemId'): entry for entry in response['value'] if isinstance(entry, dict)}
+                pairs, errors = [], []
+                for row in rows:
+                    entry = entries.get(row['external_id'])     # None: not answered, left to the next backup
+                    error = entry and (entry.get('Error') or entry.get('error'))
+                    if error and hops < MAX_EXPORT_HOPS and (target := _export_redirect_url(error)):
+                        moved.setdefault(target, []).append(row)
+                    elif error:
+                        code, inner, later = item_error(error)
+                        errors.append((row, code, inner, later, None if later else provider_error.note(
+                            error, 'archive_export_item', snapshot=tree.fence.snapshot_id, request=('POST', url), item=row['external_id'])))
+                    elif entry:
+                        pairs.append(({'id': row['external_id'], 'changeKey': row['change_key'], 'type': row['item_type'], '_folder_id': row['folder_id'],
+                            '_folder_path': row['display_path'], '_mailbox_id': row['location'].split('/mailboxes/', 1)[1].split('/folders')[0]}, entry))
+                if errors:
+                    await tree.item_errors(errors)
+                await persist(pairs)
+                on_progress(advance=len(pairs))
+            for target, there in moved.items():
+                export_base(target, tree.main)
+                await export(there, target, hops + 1)
+        except (ProviderReadError, ValueError, httpx.HTTPError) as exc:
+            await tree.fail_items(ids, getattr(exc, 'stage', 'export_failed'), provider_error.note(
+                exc, 'archive_export', snapshot=tree.fence.snapshot_id, request=('POST', url)))
+        except Exception:
+            if not limit.expired():
+                raise       # else cut off by the end of the share, however it says so
+
+    async def lane():
+        while tree.export_seconds() > 0 and (rows := await tree.export_batch(byte_budget=byte_limit)):
+            routes = {}
+            for row in rows:
+                routes.setdefault(row['location'], []).append(row)
+            for location, there in routes.items():
+                await export(there, location[:-len('/folders')] + '/exportItems')
+
+    execution = current_execution()
+    waiting = set(execution.unwaited) if execution else set()
+    walker = _DurableArchiveWalker(_Until(graph_client, tree.listing_seconds), tree, settings, on_progress, fair=False)
+    on_progress('archive recoverable items', done=0)
+    await tree.begin()
+    try:
+        async with provider_hold_turn_scope():
+            if not tree.context['compared']:
+                try:
+                    await walker.run()
+                    if tree.listing_seconds() > 0:
+                        await walker.repair()
+                except TimeoutError:
+                    pass
+                await tree.compare()
+            tasks = [asyncio.create_task(lane()) for _ in range(max(1, settings.ARCHIVE_EXPORT_CONCURRENCY))]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    except (ArchiveConflict, ProviderTurnDeferred):
+        raise
+    except Exception as exc:
+        print(f"[ARCHIVE] recoverable_items_left snapshot_id={tree.fence.snapshot_id} error={type(exc).__name__}: {exc}")
+    for key in (execution.unwaited.keys() - waiting if execution else ()):
+        execution.unwaited.pop(key, None)       # a request cut off while it waited: nobody asks it again in this run

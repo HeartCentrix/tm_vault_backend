@@ -27,7 +27,7 @@ class CopySourceUnavailable(ValueError):
 # own copy work settled, older than the target :tsid. Code that picks a prior for a copy uses
 # this same predicate, so the prior it reads maps from is one the pin accepts.
 # archive_read_where_listed: a whole archive backup, marked for older builds only (archive_capture._NOT_FOR_OLDER_BUILDS);
-# archive_recoverable likewise (_WITH_RECOVERABLE).
+# archive_recoverable likewise (archive_recoverable.publish).
 COPY_SOURCE_ELIGIBLE = """s.status::text IN ('COMPLETED','PARTIAL')
            AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)
            AND s.extra_data->>'cancelled_at' IS NULL
