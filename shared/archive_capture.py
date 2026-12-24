@@ -1478,7 +1478,6 @@ class ArchiveCapture:
                 ELSE COALESCE(src.parent_external_id, split_part(src.external_id, '::', 1)) END IN (
                 SELECT u.external_id FROM {source} u WHERE u.item_type='ARCHIVE_ITEM' AND {_NOT_REACHED})
             ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING"""), self.params(prior=prior_id))
-        await db.execute(text('SET LOCAL enable_nestloop = on'))
 
     async def _classify_pages(self, prior_id, force_full):
         after, self._classified = '', [0, 0]
@@ -1622,6 +1621,9 @@ class ArchiveCapture:
                 # Plan each statement with its literal ids: a cached generic plan of the removals INSERT
                 # (fast hash anti-join with literals) ran 12 min live for 14 changed items.
                 await db.execute(text('SET LOCAL plan_cache_mode = force_custom_plan'))
+                # On statistics from before this census the planner takes its rows for a handful: every statement below would
+                # compare the whole inventory with the whole census row by row, holding the snapshot row for hours. Hash joins are linear.
+                await db.execute(text('SET LOCAL enable_nestloop = off'))
                 prior = (await db.execute(text("""SELECT id, overlay_base_id FROM snapshots WHERE id=:prior
                     AND resource_id=:rid AND status IN ('COMPLETED','PARTIAL') AND extra_data->>'cancelled_at' IS NULL
                     AND COALESCE(extra_data->>'copy_required_failed','false')<>'true' FOR SHARE"""),
@@ -1676,10 +1678,6 @@ class ArchiveCapture:
                             AND o.item_type='ARCHIVE_ITEM' AND o.external_id=k.external_id))"""
                     + (_NOT_OF_AN_UNREAD_FOLDER.format(shown=_AS_THE_PRIOR_SHOWS_IT if prior.overlay_base_id else '') if out_of_reach else '')
                     + " ON CONFLICT DO NOTHING"), p)
-                # The reuse UPDATE's twin (_point_at_prior): on statistics from before this census the planner
-                # estimates 1 row and nested-loops the whole inventory per row, holding the snapshot row for
-                # hours across a worker upgrade. A hash join is linear.
-                await db.execute(text('SET LOCAL enable_nestloop = off'))
                 await db.execute(text("""UPDATE archive_item_work i SET state='stored', receipt_item_id=s.id,
                     receipt=json_build_object('kind','overlay','change_key',i.change_key,'hash',s.content_hash,
                         'size',s.content_size,'blob_path',s.blob_path,'backend_id',s.backend_id::text,

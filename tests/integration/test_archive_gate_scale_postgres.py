@@ -127,3 +127,39 @@ async def test_the_overlay_of_a_large_archive_keeps_what_an_unanswered_list_left
         kept = await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), gone)
     print(f'OVERLAY kept rows of an unread folder: {kept} in {spent:.1f} s')
     assert kept == items // FOLDERS and spent < 60
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize('before', ['a full backup', 'a difference'])
+async def test_a_difference_is_stored_in_time_on_statistics_from_before_the_run(store, monkeypatch, before):
+    """850,000 items, 3,000 of them new, no autovacuum in between: the planner takes the run's rows for a handful. The first
+    statement that compares the whole backup with the whole census was planned as a nested loop and never ended."""
+    items = int(os.getenv('ARCHIVE_OVERLAY_TEST_ROWS', '850000'))
+    monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '120')
+    async with store.factory.begin() as db:
+        for table in ('archive_item_work', 'archive_folder_work', 'snapshot_items', 'snapshot_overlay_removals'):
+            await db.execute(text(f'ALTER TABLE {table} SET (autovacuum_enabled = false)'))
+            await db.execute(text(f'ANALYZE {table}'))
+    first = await capture(store)
+    async with store.factory.begin() as db:
+        await db.execute(text(STORED), dict(sid=first.fence.snapshot_id, tenant=store.tenant, backend=store.backend, folders=FOLDERS, items=items))
+        await db.execute(text("UPDATE snapshots SET status='COMPLETED', item_count=:n WHERE id=:s"), {'n': items, 's': first.fence.snapshot_id})
+    prior = first
+    if before == 'a difference':        # it owns every hundredth item
+        prior = await capture(store)
+        async with store.factory.begin() as db:
+            await db.execute(text(STORED.replace('generate_series(1,:items) g', 'generate_series(1,:items,100) g')),
+                             dict(sid=prior.fence.snapshot_id, tenant=store.tenant, backend=store.backend, folders=FOLDERS, items=items))
+            await db.execute(text("UPDATE snapshots SET status='COMPLETED', item_count=:n, overlay_base_id=:b WHERE id=:s"),
+                             {'n': items, 's': prior.fence.snapshot_id, 'b': first.fence.snapshot_id})
+    ledger = await capture(store)
+    await fill(store, ledger, first.fence.snapshot_id, 'copy_pending', items)
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE archive_item_work SET state='export_pending' WHERE snapshot_id=:s AND external_id <= 'i000003000'"), {'s': ledger.fence.snapshot_id})
+    begun = monotonic()
+    assert await ledger._overlay(prior.fence.snapshot_id)
+    spent = monotonic() - begun
+    async with store.factory() as db:
+        removed = await db.scalar(text('SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id=:s'), {'s': ledger.fence.snapshot_id})
+    print(f'OVERLAY on old statistics, after {before}: {items} items, {removed} removed or changed, {spent:.1f} s')
+    assert removed >= 3000 and spent < 400          # 52 s and 107 s on a busy machine; no single statement over 120 s
