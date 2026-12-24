@@ -698,6 +698,25 @@ async def test_a_cancelled_run_never_becomes_a_backup_again(world, late):
     assert {"post-new", "post-new::att"} <= await world.shown()
 
 
+@pytest.mark.parametrize("world", [(ResourceType.ONEDRIVE, False)], indirect=True, ids=["ONEDRIVE"])
+async def test_the_older_file_path_does_not_take_the_cancels_mark_away(world):
+    """BACKUP_FANOUT_ENABLED=false: it wrote its whole copy of the run back, IN_PROGRESS and without the mark."""
+    ops, worker, jid = world.ops, world.worker, await world.start()
+
+    async def listed(drive, token):
+        await ops.cancel(jid)
+        return {"value": []}
+    world.microsoft.get_drive_items_delta = listed
+    async with ops.store.factory() as db:
+        tenant = await db.get(models.Tenant, ops.store.tenant)
+    await worker._backup_files_parallel([await ops.row(models.Resource, world.rid)], world.microsoft, tenant,
+                                        {"jobId": str(jid), "resourceId": str(world.rid)}, jid)
+    async with ops.store.factory() as db:
+        run = await db.scalar(select(models.Snapshot).where(models.Snapshot.job_id == jid))
+    assert run.status == SnapshotStatus.FAILED and run.extra_data["cancelled_at"]
+    assert run.delta_tokens_json["files_total"] == 0
+
+
 async def test_a_cancelled_run_an_older_build_had_made_a_backup_is_nobodys_last_backup(world):
     """During an upgrade such a row can still be there: COMPLETED, cancelled, and about to be deleted."""
     from shared.group_post_attachments import PostAttachments

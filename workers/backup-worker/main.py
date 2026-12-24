@@ -25159,7 +25159,9 @@ class BackupWorker:
                     if failed_items:
                         snapshot.delta_tokens_json["failed_items"] = failed_items[:100]  # cap at 100
                     async with async_session_factory() as sess:
-                        await sess.merge(snapshot)
+                        # Only this column: a cancel may have changed the rest of the row meanwhile.
+                        await sess.execute(sa_update(Snapshot).where(Snapshot.id == snapshot.id).values(
+                            delta_tokens_json=snapshot.delta_tokens_json))
                         await sess.commit()
 
                     # Update delta token
