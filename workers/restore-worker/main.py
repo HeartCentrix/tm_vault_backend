@@ -2298,6 +2298,7 @@ class RestoreWorker:
         mail_attachment_failures = 0
         links_in_body = 0
         incomplete_calendar_series = 0
+        recoverable_left_out = 0
         sp_list_skips: Counter = Counter()
 
         for resource_id, resource_items in resource_groups.items():
@@ -2576,7 +2577,11 @@ class RestoreWorker:
             archive_items = [it for it in resource_items if it.item_type == "ARCHIVE_ITEM"]
             if archive_items:
                 resource_items = [it for it in resource_items if it.item_type != "ARCHIVE_ITEM"]
-                from archive_restore import ArchiveRestoreEngine, ImportReceipts
+                from archive_restore import ArchiveRestoreEngine, ImportReceipts, without_recoverable_items
+                fetched = len(archive_items)
+                archive_items = without_recoverable_items(archive_items, message.get("itemIds"), spec.get("folderPaths"))
+                recoverable_left_out += fetched - len(archive_items)
+            if archive_items:
                 a_engine = ArchiveRestoreEngine(
                     graph_client,
                     download_blob=self._download_archive_blob,
@@ -2711,6 +2716,11 @@ class RestoreWorker:
             manual_actions.append(
                 f"Cancellation replay was incomplete for {incomplete_calendar_series} restored calendar "
                 "series. Review the series for extra occurrences."
+            )
+        if recoverable_left_out:
+            manual_actions.append(
+                f"{recoverable_left_out} item(s) from the archive's Recoverable Items were not restored: a restore brings them back "
+                "only when they or their folder are selected."
             )
         if total_entra_skipped:
             manual_actions.append(f"{total_entra_skipped} selected Entra item(s) are download-only. Export them as JSON.")

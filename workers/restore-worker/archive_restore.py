@@ -45,6 +45,18 @@ def _was_recoverable(it) -> bool:
     return (getattr(it, "extra_data", None) or {}).get("source_mailbox") == "recoverable"
 
 
+def without_recoverable_items(items: List[Any], item_ids: Optional[List[str]], folder_paths: Optional[List[str]]) -> List[Any]:
+    """``items`` as an operator means them: what the user had deleted, also for good, comes back only when it, or a folder of
+    Recoverable Items, was selected, not with a restore of the whole archive."""
+    ids = {str(i) for i in item_ids or ()}
+    folders = [path for raw in folder_paths or () if (path := str(raw).strip("/ "))]
+
+    def selected(it):
+        path = (getattr(it, "folder_path", None) or "").strip("/")
+        return str(getattr(it, "id", None)) in ids or any(path == f or path.startswith(f + "/") for f in folders)
+    return [it for it in items if not _was_recoverable(it) or selected(it)]
+
+
 def _failed(it, reason) -> None:
     """Name a failed item in jobs.result.failed_items (name = the subject when the row has one)."""
     item_failed(getattr(it, "id", None), getattr(it, "external_id", None), getattr(it, "name", None), reason)
@@ -109,6 +121,7 @@ class ArchiveRestoreEngine:
         self.worker_id = worker_id
         self.refresh_margin_s = refresh_margin_s
         self.receipts = receipts
+        self._created: set = set()
 
     def _near_expiry(self, exp_dt: Optional[datetime]) -> bool:
         if exp_dt is None:
@@ -225,11 +238,22 @@ class ArchiveRestoreEngine:
     ) -> Dict[str, int]:
         # In place would put Recoverable Items back where no mail client shows them: they go to a
         # visible folder of the active mailbox, as mail_restore does with the primary mailbox's.
-        if not target_folder and any(map(_was_recoverable, items)):
-            shown = await self.run([it for it in items if _was_recoverable(it)], mode=mode,
-                                   target_folder="Recoverable Items", user_id=user_id)
+        # Last, and whatever the active mailbox answers costs only them.
+        deleted = [it for it in items if _was_recoverable(it)]
+        if deleted and not (target_folder and user_id):
             rest = [it for it in items if not _was_recoverable(it)]
-            back = await self.run(rest, mailbox_id=mailbox_id, mode=mode, user_id=user_id) if rest else {}
+            back = await self.run(rest, mailbox_id=mailbox_id, mode=mode, target_folder=target_folder, user_id=user_id) if rest else {}
+            self._created = set()
+            try:
+                if not user_id:
+                    raise LookupError("the archive's user has no known active mailbox")
+                shown = await self.run(deleted, mode=mode, target_folder="Recoverable Items", user_id=user_id)
+            except Exception as e:
+                print(f"[{self.worker_id}] [ARCHIVE_RESTORE] Recoverable Items not restored: {type(e).__name__}: {e}")
+                left = [it for it in deleted if id(it) not in self._created]
+                for it in left:
+                    _failed(it, f"{type(e).__name__}: {e}")
+                shown = {"created": len(deleted) - len(left), "failed": len(left)}
             return {k: shown[k] + back.get(k, 0) for k in ("created", "failed")}
         # "Recover to a separate folder" → create the named folder in the ACTIVE
         # mailbox and import there. Otherwise (in-place) → back to each item's
@@ -268,6 +292,7 @@ class ArchiveRestoreEngine:
         async for it in passes:
             if str(getattr(it, "id", None)) in done:
                 created += 1
+                self._created.add(id(it))
                 continue
             # Refresh the preauth session before it lapses mid-restore.
             if self._near_expiry(exp_dt):
@@ -291,6 +316,7 @@ class ArchiveRestoreEngine:
                 await self._receipt(it, "pending")
                 await self._receipt(it, "done", await self._import(import_url, mailbox_id, folder_id, blob, mode, ours))
                 created += 1
+                self._created.add(id(it))
             except Exception as e:
                 if passes.retry_later(it, e):
                     continue
