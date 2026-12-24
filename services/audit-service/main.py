@@ -35,7 +35,7 @@ from shared.database import async_session_factory, Base
 from shared.db_retry import first_db_sqlstate
 from shared.models import AuditEvent, Resource, Tenant, Organization, Job, JobStatus, SlaPolicy, ResourceType
 from shared.config import settings
-from shared.batch_rollup import (SNAPSHOT_ISSUE_SQL, SNAPSHOT_REASON_SQL, added_up_sql, job_issues_sql, left_out_sql,
+from shared.batch_rollup import (SNAPSHOT_ISSUE_SQL, SNAPSHOT_REASON_SQL, added_up_sql, is_uuid, job_issues_sql, left_out_sql,
                                  snapshot_issue_details)
 from shared.job_outcome import job_outcome
 from shared.graph_client import GraphClient
@@ -898,6 +898,12 @@ ACTIVITY_SCAN_CAP = int(os.environ.get("ACTIVITY_SCAN_CAP", "5000"))
 # stacked up behind it (catalogue #20). The rollup takes 0.5-0.8 s on TM's 30 days and ~9 s at 10x.
 ACTIVITY_ROLLUP_TIMEOUT_MS = int(os.environ.get("ACTIVITY_ROLLUP_TIMEOUT_MS", "20000"))
 
+
+def _rollup_limits():
+    """For the transaction that reads the rollup. No jit: compiling it takes 2-4 s, more than running it."""
+    return text("SELECT set_config('statement_timeout', '%d', true), set_config('jit', 'off', true)" % int(ACTIVITY_ROLLUP_TIMEOUT_MS))
+
+
 M365_RESOURCE_TYPES = {
     ResourceType.MAILBOX,
     ResourceType.SHARED_MAILBOX,
@@ -1060,10 +1066,20 @@ def _activity_event_query(actions, *, tenant_id, start_date, end_date, limit,
     )
 
 
-async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, limit, status):
-    from shared.batch_rollup import build_batch_rollup_query, shape_batch_row
+def _bare_batch_row(batch_id, started_at):
+    """A backup of the feed before its details are read: enough to count and order it."""
+    return {"id": batch_id, "batchId": batch_id, "operation": "BACKUP", "bare": True,
+            "start_time": started_at.isoformat() if started_at else ""}
+
+
+async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, limit, status, bare=False, batch_ids=None):
+    from shared.batch_rollup import build_batch_keys_query, build_batch_rollup_query, shape_batch_row
 
     items = []
+    if bare:
+        stmt = build_batch_keys_query(tenant_id=tenant_id, start_date=start_date, end_date=end_date, limit=limit)
+        rows = (await activity_phase("batch_db_including_pool", db.execute(stmt))).all()
+        return [_bare_batch_row(r.batch_id, r.started_at) for r in rows]
     stmt = build_batch_rollup_query(
         tenant_id=tenant_id,
         start_date=start_date,
@@ -1071,6 +1087,7 @@ async def _batch_backup_activity_rows(db, *, tenant_id, start_date, end_date, li
         operation="BACKUP",
         size=limit,
         offset=0,
+        **({"batch_ids": batch_ids} if batch_ids else {}),
     )
     rows = (await activity_phase("batch_db_including_pool", db.execute(stmt))).all()
     for r in rows:
@@ -1251,8 +1268,9 @@ async def _list_activities_batch(
     status: Optional[str],
     page: int,
     size: int,
+    bare: bool = False,
 ) -> Dict[str, Any]:
-    """Batch-aggregated Activity feed.
+    """Batch-aggregated Activity feed. ``bare``: its backups as _bare_batch_row.
 
     Delegates SQL + row shaping to ``shared.batch_rollup``. One row per
     ``spec.batch_id`` (or per job_id for legacy single-Job rows that
@@ -1297,7 +1315,7 @@ async def _list_activities_batch(
     backup_timed_out = False
 
     async with async_session_factory() as db:
-        await db.execute(text(f"SET LOCAL statement_timeout = {int(ACTIVITY_ROLLUP_TIMEOUT_MS)}"))
+        await db.execute(_rollup_limits())
         if include_backup:
             # A timed-out rollup costs only the backup rows: the savepoint keeps the
             # transaction usable for the warning and discovery sources.
@@ -1305,7 +1323,7 @@ async def _list_activities_batch(
                 async with db.begin_nested():
                     rows = await _batch_backup_activity_rows(
                         db, tenant_id=tenantId, start_date=start_date,
-                        end_date=end_date, limit=fetch_limit, status=status,
+                        end_date=end_date, limit=fetch_limit, status=status, bare=bare,
                     )
                 items.extend(rows)
             except DBAPIError as exc:
@@ -1363,8 +1381,10 @@ async def _list_activities_batch_v2(
     operation: Optional[str],
     status: Optional[str],
     limit: int,
+    bare: bool = False,
+    batch_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """BACKUP rows read directly from backup_batches.
+    """BACKUP rows read directly from backup_batches: all, those of ``batch_ids``, or ``bare`` (_bare_batch_row).
 
     Active when settings.BATCH_ROW_REDESIGN_ENABLED. Returns the same
     row shape as the legacy CTE rollup so the caller can union them.
@@ -1387,6 +1407,13 @@ async def _list_activities_batch_v2(
         if end_date:
             where_clauses.append("b.created_at <= cast(cast(:ed AS text) AS timestamp)")
             params["ed"] = end_date
+        if batch_ids is not None:
+            where_clauses.append("b.id = ANY(CAST(:batch_ids AS uuid[]))")
+            params["batch_ids"] = [i for i in batch_ids if is_uuid(i)]   # a job without a batch is its own: not here
+        if bare:
+            return [_bare_batch_row(r.id, r.created_at) for r in (await session.execute(text(
+                f"SELECT b.id::text AS id, b.created_at FROM backup_batches b WHERE {' AND '.join(where_clauses)} "
+                "ORDER BY b.created_at DESC LIMIT :size"), params)).all()]
         rows = (await session.execute(text(f"""
             SELECT
               b.id::text                AS batch_id,
@@ -1395,7 +1422,12 @@ async def _list_activities_batch_v2(
               b.status,
               b.source,
               b.actor_email,
-              b.scope_user_ids,
+              cardinality(b.scope_user_ids) AS scope_count,
+              CASE cardinality(b.scope_user_ids)
+                WHEN 0 THEN NULL
+                WHEN 1 THEN ARRAY[COALESCE((SELECT NULLIF(r.display_name, '') FROM resources r WHERE r.id = b.scope_user_ids[1]),
+                                           b.scope_user_ids[1]::text)]
+                ELSE (SELECT array_agg(r.type::text) FROM resources r WHERE r.id = ANY(b.scope_user_ids)) END AS scope,
               b.bytes_expected,
               (SELECT COALESCE(SUM(s.bytes_added), 0)
                  FROM snapshots s
@@ -1436,20 +1468,12 @@ async def _list_activities_batch_v2(
                 continue
 
             # Friendly object label: one user name for single-user, "N users" else.
-            ids = list(r.scope_user_ids or [])
-            if len(ids) == 1:
-                name_row = (await session.execute(text("""
-                    SELECT display_name AS dn
-                      FROM resources WHERE id = cast(:rid AS uuid) LIMIT 1
-                """), {"rid": str(ids[0])})).first()
-                object_label = (name_row.dn if name_row and name_row.dn else str(ids[0]))
-            elif len(ids) == 0:
+            if not r.scope_count:
                 object_label = "No scope"
+            elif r.scope_count == 1:
+                object_label = r.scope[0]
             else:
-                types = (await session.execute(text(
-                    "SELECT array_agg(type::text) FROM resources WHERE id = ANY(cast(:ids AS uuid[]))"),
-                    {"ids": [str(i) for i in ids]})).scalar()
-                object_label = _ab_mod.scope_label(len(ids), types)
+                object_label = _ab_mod.scope_label(r.scope_count, r.scope)
 
             out.append({
                 "id": r.batch_id,
@@ -1535,6 +1559,26 @@ async def _attach_activity_copy_work(payload, *, session=None):
     return payload
 
 
+async def _with_batch_details(rows, tenant_id, start_date, end_date):
+    """(the rows of one page, its backups with everything the feed shows of them; whether their rollup timed out)"""
+    ids, legacy, timed_out = [row["batchId"] for row in rows if row.get("bare")], [], False
+    if not ids:
+        return rows, False
+    window = dict(start_date=start_date, end_date=end_date, status=None, limit=len(ids), batch_ids=ids)
+    async with async_session_factory() as db:
+        await db.execute(_rollup_limits())
+        try:
+            legacy = await _batch_backup_activity_rows(db, tenant_id=tenant_id, **window)
+        except DBAPIError as exc:   # as in _list_activities_batch: only the backups without a click row are missing
+            if first_db_sqlstate(exc) != "57014":
+                raise
+            timed_out = True
+    clicks = await _list_activities_batch_v2(tenantId=tenant_id, operation=None, **window)
+    details = {row["batchId"]: row for row in merge_backup_batch_rows(legacy, clicks)}
+    return [details[row["batchId"]] if row.get("bare") else row
+            for row in rows if not row.get("bare") or row["batchId"] in details], timed_out
+
+
 @app.get("/api/v1/activity", dependencies=[Depends(require_principal)])
 @trace_activity
 async def list_activities(
@@ -1566,6 +1610,9 @@ async def list_activities(
     if group is None:
         group = os.environ.get("ACTIVITY_GROUP_DEFAULT", "batch")
     if group == "batch":
+        # A status is known only once a run's details are read. Without that filter
+        # they are read for the shown page alone, not for the whole history.
+        page_only = settings.BATCH_ROW_REDESIGN_ENABLED and not status
         legacy = await _list_activities_batch(
             tenantId=tenantId, serviceType=serviceType,
             start_date=start_date, end_date=end_date,
@@ -1574,6 +1621,7 @@ async def list_activities(
             # Slicing legacy first loses rows and makes total request-dependent.
             page=1 if settings.BATCH_ROW_REDESIGN_ENABLED else page,
             size=ACTIVITY_SCAN_CAP if settings.BATCH_ROW_REDESIGN_ENABLED else size,
+            bare=page_only,
         )
         if not settings.BATCH_ROW_REDESIGN_ENABLED:
             return await _attach_activity_copy_work(legacy)
@@ -1587,20 +1635,25 @@ async def list_activities(
             # Same fixed cap as the legacy slice — deriving this from
             # page/size is what made `total` grow with the request.
             limit=ACTIVITY_SCAN_CAP,
+            bare=page_only,
         )
         legacy_items = legacy.get("items", []) if isinstance(legacy, dict) else []
         merged: List[Dict[str, Any]] = merge_backup_batch_rows(legacy_items, v2_rows)
         merged.sort(key=lambda r: r.get("start_time") or "", reverse=True)
         total = len(merged)
         start_idx = (page - 1) * size
+        shown, timed_out = merged[start_idx:start_idx + size], bool(legacy.get("backup_rollup_timed_out"))
+        if page_only:
+            shown, late = await _with_batch_details(shown, tenantId, start_date, end_date)
+            timed_out = timed_out or late
         return await _attach_activity_copy_work({
-            "items": merged[start_idx:start_idx + size],
+            "items": shown,
             "total": total,
             "total_capped": bool(legacy.get("total_capped")) or total >= ACTIVITY_SCAN_CAP,
             "page": page,
             "size": size,
             "has_more": (page * size) < total,
-            "backup_rollup_timed_out": bool(legacy.get("backup_rollup_timed_out")),
+            "backup_rollup_timed_out": timed_out,
         })
     # Fall through to the legacy per-Job rollup below.
     async with async_session_factory() as db:

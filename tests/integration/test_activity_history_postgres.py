@@ -1,14 +1,16 @@
-"""The Activity list with a date filter."""
+"""The Activity list over a long history, and with a date filter."""
 import importlib.util
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 import sys
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import event
 
 from shared import models
-from test_activity_rollup_cost_postgres import db  # noqa: F401  (db: fixture)
+from test_activity_rollup_cost_postgres import _seed_feed, db  # noqa: F401  (db: fixture)
 
 pytestmark = pytest.mark.integration
 ASK = dict(serviceType=None, start_date=None, end_date=None, operation=None, status=None, page=1, size=50, group="batch")
@@ -49,3 +51,71 @@ async def test_a_date_filter_answers(db, activity):
     month = (datetime.utcnow() - timedelta(days=30)).isoformat()
     assert [row["id"] for row in (await activity(start_date=month))["items"]] == [new]
     assert [row["id"] for row in (await activity(end_date=month[:10]))["items"]] == [old]
+
+
+async def whole_feed(activity, tenant):
+    """The feed with every run read in full, as a status filter still reads it."""
+    ask = {k: v for k, v in ASK.items() if k not in ("page", "size", "group")} | {"tenantId": str(tenant)}
+    legacy = await activity.api._list_activities_batch(**ask, page=1, size=5000)
+    ask.pop("serviceType")
+    rows = activity.api.merge_backup_batch_rows(legacy["items"], await activity.api._list_activities_batch_v2(**ask, limit=5000))
+    return sorted(rows, key=lambda row: row.get("start_time") or "", reverse=True)
+
+
+async def test_the_pages_show_what_the_whole_feed_shows(db, activity):
+    """Scheduled runs, runs of one job without a batch, clicks of every outcome, a restore and a discovery."""
+    await _seed_feed(db)
+    for n, (status, job, snapshot) in enumerate([("COMPLETED", "COMPLETED", "COMPLETED"), ("PARTIAL", "PARTIAL", "PARTIAL"),
+                                                 ("FAILED", "FAILED", "FAILED"), ("IN_PROGRESS", "RUNNING", "IN_PROGRESS")]):
+        await click(db, timedelta(hours=5 + n), status, 1 + n % 3, job, snapshot)
+    user = await db.resource("ENTRA_USER")
+    await db.job("restore", ago=timedelta(hours=6, minutes=30), resource_id=user, type="RESTORE")
+    async with db.factory.begin() as session:
+        session.add(models.AuditEvent(action="DISCOVERY_STARTED", tenant_id=db.tenant, resource_type="M365",
+                                      occurred_at=datetime.utcnow() - timedelta(hours=7, minutes=30)))
+    full = await whole_feed(activity, db.tenant)
+    assert len(full) >= 9 and {"BACKUP", "RESTORE", "DISCOVERY"} == {row["operation"] for row in full}
+    shown = []
+    for page in range(1, len(full) // 3 + 2):
+        got = await activity(page=page, size=3)
+        assert got["total"] == len(full) and not got["backup_rollup_timed_out"]
+        shown += got["items"]
+    assert [(row["id"], row["start_time"]) for row in shown] == [(row["id"], row["start_time"]) for row in full]
+    for got, row in zip(shown, full):       # jobs of one second have no order of their own
+        assert {**got, "jobIds": sorted(got.get("jobIds") or [])} == {**row, "jobIds": sorted(row.get("jobIds") or [])}
+
+
+async def test_a_page_costs_the_same_however_long_the_history_is(db, activity):
+    """500,000 jobs: 18 s for the newest 50 rows, because every run was read in full, and the name of each click by a
+    statement of its own."""
+    log = []
+    engine = db.factory.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", lambda conn, cur, stmt, params, ctx, many: log.append((stmt, params)))
+
+    async def cost():
+        log.clear()
+        assert len((await activity(size=2))["items"]) == 2
+        statements, snapshots = [s for s in log if s[0].lstrip().startswith(("SELECT", "WITH"))], 0
+        async with db.factory.kw["bind"].connect() as conn:
+            raw = (await conn.get_raw_connection()).driver_connection
+            await raw.execute("ANALYZE jobs, snapshots, backup_batches, resources")
+            for way in ("seqscan", "hashjoin", "mergejoin", "material"):        # as on big tables
+                await raw.execute(f"SET enable_{way} = off")
+            for stmt, params in statements:
+                plan = await raw.fetchval("EXPLAIN (ANALYZE, FORMAT JSON) " + stmt, *params)
+                plan = (json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"]
+                nodes = [plan]
+                while nodes:
+                    node = nodes.pop()
+                    nodes += node.get("Plans", [])
+                    if node.get("Relation Name") == "snapshots":
+                        snapshots += node["Actual Rows"] * node["Actual Loops"]
+        return len(statements), snapshots
+    for n in range(3):
+        await click(db, timedelta(hours=n), users=2)
+    async with db.factory.kw["bind"].begin() as conn:
+        await conn.exec_driver_sql("CREATE INDEX ix_snapshots_job_id ON snapshots (job_id)")
+    few = await cost()
+    for n in range(3, 30):
+        await click(db, timedelta(hours=n), users=2)
+    assert await cost() == few

@@ -27,7 +27,8 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from uuid import UUID
 
 from shared.chat_catalogue_identity import EXCLUSION_EXAMPLES, EXCLUSION_LABEL, exclusion_text
 from shared.copy_workflow import pending_copy_sql
@@ -832,6 +833,42 @@ _SLA_SKIPPED_COMMENT = """\
         -- with any workload flag off is covered."""
 
 
+_JOB_WINDOW_SQL = """(CAST(:tid AS UUID) IS NULL OR j.tenant_id = CAST(:tid AS UUID))
+          AND (CAST(:start_date AS TIMESTAMP) IS NULL OR j.created_at >= CAST(:start_date AS TIMESTAMP))
+          AND (CAST(:end_date   AS TIMESTAMP) IS NULL OR j.created_at <= CAST(:end_date AS TIMESTAMP))"""
+
+
+def build_batch_keys_query(*, tenant_id: Optional[str], start_date: Optional[str], end_date: Optional[str],
+                           limit: int) -> Any:
+    """The newest ``limit`` batches (batch_id, started_at) of build_batch_rollup_query without any of their
+    details: enough to count and order the feed, so that details are read for the shown page only."""
+    return text(f"""
+        SELECT COALESCE(j.spec->>'batch_id', j.id::text) AS batch_id, MIN(j.created_at) AS started_at
+          FROM jobs j
+         WHERE {_JOB_WINDOW_SQL} AND j.type = 'BACKUP'
+         GROUP BY 1, j.tenant_id
+         ORDER BY 2 DESC NULLS LAST
+         LIMIT :limit
+    """).bindparams(tid=tenant_id, start_date=start_date, end_date=end_date, limit=limit)
+
+
+def is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _batches_filter_sql(batch_ids) -> str:
+    """Only the jobs of ``batch_ids``, found through ix_jobs_spec_batch_id or, for a job that is its own batch, its id."""
+    if batch_ids is None:
+        return ""
+    return """AND (COALESCE(j.spec::jsonb->>'batch_id', '') = ANY(CAST(:batch_ids AS text[]))
+               OR j.id = ANY(CAST(:batch_uuids AS uuid[])))
+          AND COALESCE(j.spec->>'batch_id', j.id::text) = ANY(CAST(:batch_ids AS text[]))"""
+
+
 def build_batch_rollup_query(
     *,
     tenant_id: Optional[str],
@@ -840,8 +877,10 @@ def build_batch_rollup_query(
     operation: Optional[str],
     size: int,
     offset: int,
+    batch_ids: Optional[List[str]] = None,
 ) -> Any:
-    """Build the single CTE-driven query that returns one row per batch.
+    """Build the single CTE-driven query that returns one row per batch,
+    of all batches or of ``batch_ids`` only.
 
     Returns a SQLAlchemy ``text()`` clause with named bind params:
         :tid, :start_date, :end_date, :op, :size, :off
@@ -922,10 +961,8 @@ def build_batch_rollup_query(
         -- and re-parsing the whole json spec each time (catalogue #20).
         SELECT j.*, COALESCE(j.spec->>'batch_id', j.id::text) AS batch_key
         FROM jobs j
-        WHERE (CAST(:tid AS UUID) IS NULL OR j.tenant_id = CAST(:tid AS UUID))
-          AND (CAST(:start_date AS TIMESTAMP) IS NULL OR j.created_at >= CAST(:start_date AS TIMESTAMP))
-          AND (CAST(:end_date   AS TIMESTAMP) IS NULL OR j.created_at <= CAST(:end_date AS TIMESTAMP))
-          {op_filter}
+        WHERE {_JOB_WINDOW_SQL}
+          {op_filter} {_batches_filter_sql(batch_ids)}
           AND j.type = 'BACKUP'
     ),
     batches_all AS (
@@ -1495,6 +1532,8 @@ def build_batch_rollup_query(
         off=offset,
         batch_cap=size + offset,
     )
+    if batch_ids is not None:
+        binds.update(batch_ids=list(batch_ids), batch_uuids=[b for b in batch_ids if is_uuid(b)])
     # No :op bind — the operation is allow-listed and inlined as an enum
     # literal above, so binding it here would raise ArgumentError on an
     # unused parameter.
