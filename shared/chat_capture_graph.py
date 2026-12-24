@@ -28,7 +28,7 @@ from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget, _sharepoint_quick_budget
 from shared.graph_file_reference import (
     _guid, embedded_share_url, file_reference_path, graph_file_path, hash_readings, is_sharing_link, item_metadata_path,
-    library_target, matches_file_reference, share_path as _share_path, sharing_guid, sharing_site,
+    library_target, loop_app_target, loop_file, matches_file_reference, share_path as _share_path, sharing_guid, sharing_site,
 )
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
@@ -309,7 +309,10 @@ def _absent(error: ChatGraphError) -> bool:
 
 
 def _teams_file_link(url):
-    """Teams' documented file deep link (/l/file/{id}?...&objectUrl=<file URL>) names the file in objectUrl."""
+    """Teams' documented file deep link (/l/file/{id}?...&objectUrl=<file URL>) names the file in objectUrl; the Loop
+    app's address holds the SharePoint one."""
+    if loop := loop_app_target(url):
+        return loop
     if isinstance(url, str):
         try:
             parsed = urlsplit(url.strip(" "))
@@ -1068,6 +1071,8 @@ class StrictChatGraphSource:
         parsed = urlsplit(link)
         if not is_sharing_link(parsed):
             return await self._moved_file(parsed, file_id, error)
+        if missing and loop_file(parsed) and not self._client._load_sharepoint_cert():
+            raise error   # asked for by the id in the link, in every library of its site (_recover_share); no other way to look
         segments = sharing_site(parsed)
         if segments is None:
             # Nobody asked for the file: never "missing". A 400 keeps Microsoft's own codes, and stays open as it is.
@@ -1176,7 +1181,10 @@ class StrictChatGraphSource:
             if error.status_code == 404:
                 raise ChatFileLookupIncomplete("viewer_selector", error) from None
             raise _route_end(error, "viewer_selector") from None
-        if not segments and (site := sharing_site(parsed)) and (error.status_code == 423 or site[0].lower() == "contentstorage"):
+        loop = None if segments else loop_file(parsed)
+        if loop:
+            segments, guid = loop   # the link carries its file's own id: no certificate is needed to look for it
+        elif not segments and (site := sharing_site(parsed)) and (error.status_code == 423 or site[0].lower() == "contentstorage"):
             # Which file is locked or refused is unknown, but not in which site. A container (Loop) is asked at once: when
             # it is closed, it is the reason for any answer to a link into it, and what the next runs ask for.
             segments = site
@@ -1189,7 +1197,7 @@ class StrictChatGraphSource:
             external.code = EXTERNAL_TENANT_FILE
             raise external from None
         try:
-            return await self._resolve_by_path(parsed, segments, guid, error)
+            return await self._resolve_by_path(parsed, segments, guid, _absent_file() if loop else error)
         except ChatGraphError as failure:
             if failure is error and _reference_denied(error) and error.status_code == 400 and not is_sharing_link(parsed):
                 await self._refuse_page(source_url, error)

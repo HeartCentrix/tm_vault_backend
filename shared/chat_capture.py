@@ -39,7 +39,7 @@ from shared.chat_capture_graph import (
     StrictChatGraphSource,
     effective_capture_scope_hash, pinned_chat_source,
 )
-from shared.graph_file_reference import hash_readings
+from shared.graph_file_reference import hash_readings, loop_app_target
 from shared.chat_capture_storage import (ChatStorageCaptureError, backed_up_onedrive_version, content_lost, link_onedrive_content,
     prove_content_lost, require_catalogue_write_encryption, same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
@@ -750,14 +750,20 @@ async def _kept_record(factory, scope, child, parent_id, error):
         return None
     record = dict(row.payload.get(SOURCE_EXCLUSION_FIELD) or {})
     link_only = record.get("reason", "not_found") in ("not_found", "not_listed") and not record.keys() & {"link_readings", "asked_again"}
+    # A Loop file an older build never asked for: Microsoft's first verdict is its record. Until there is one the chat stays
+    # as complete as that build left it, and the note says so.
+    never_asked = record.get("reason") in ("external_reference", "loop_unanswered") and loop_app_target(child.get("contentUrl")) is not None
     settles, refused = _settles_now(error, "CHAT_ATTACHMENT", child), isinstance(error, GraphSourceRefused)
     if settles or refused:
         verdict = _file_exclusion(error, child.get("contentUrl"))
         # A refusal nobody could explain, and now its cause: with the closed container in it every run asks (closed_sites_answering).
         explained = record.get("reason") == "repeated_refusal" and verdict["reason"] == "loop_component"
-        if link_only or explained or verdict == record:
+        if link_only or explained or never_asked or verdict == record:
             return None if settles else verdict   # None: recorded as on a first backup
     details, code = getattr(error, "target_diagnostics", None) or {}, _identifier(getattr(error, "code", None))
+    if never_asked:
+        status = next((value for value in (error.status_code, details.get("lookup_status")) if type(value) is int), None)
+        return {"reason": "loop_unanswered", "http_status": status, "code": code}
     # These answers to a link come after its site was asked, and answered (_recover_share).
     reopened = "site" in record and not refused and "asked_again" not in record and error.status_code in (None, 400, 403, 404)
     if (link_only or reopened) and not getattr(error, "retry_after", None) and _definite_answer(error.status_code, details, code):

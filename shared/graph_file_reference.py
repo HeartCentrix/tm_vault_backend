@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import re
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from uuid import UUID
@@ -236,6 +237,50 @@ def sharing_site(parsed) -> list[str] | None:
             or not re.fullmatch(r"[a-zA-Z0-9_-]{1,2048}", token)):
         return None
     return site
+
+
+_LOOP_APPS = {"loop.cloud.microsoft", "loop.microsoft.com"}
+
+
+def _base64_text(value: str) -> str:
+    value = value.replace("-", "+").replace("_", "/").replace(" ", "+")   # URL-safe, or a "+" read as a query's space
+    if len(value) > 8192:
+        raise ValueError("not a Loop address")
+    return base64.b64decode(value + "=" * (-len(value) % 4), validate=True).decode("utf-8")
+
+
+def loop_file(parsed) -> tuple[list[str], str] | None:
+    """([area, site], drive item id) of the file a Loop link carries in its ``nav``, the base64 of s=<site path>&d=<drive>
+    &f=<item>&c=... (live and documented 2026-12), else None. Text from a chat message: the address must be of SharePoint
+    and name that very site itself, and the id is only ever asked for inside the site's own libraries."""
+    if parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9-]+[.]sharepoint[.](?:com|us)", parsed.netloc.lower()):
+        return None
+    try:
+        nav, = [value for key, value in parse_qsl(parsed.query) if key == "nav"]
+        fields = dict(parse_qsl(_base64_text(nav)))
+        own = sharing_site(parsed) or [unquote(part, errors="strict") for part in parsed.path.split("/") if part]
+    except ValueError:
+        return None
+    site, item = fields.get("s", ""), fields.get("f", "")
+    if (len(own) != 2 or "/" + "/".join(own).lower() != site.lower() or not re.fullmatch(r"01[A-Z2-7]{32}", item)
+            or not re.fullmatch(r"/(?:personal|sites|teams|contentstorage)/[a-z0-9_][a-z0-9_.-]{0,190}", site, re.I)):
+        return None
+    return own, item
+
+
+def loop_app_target(url) -> str | None:
+    """The SharePoint address inside the Loop app's own one, https://loop.cloud.microsoft/p/<base64 of {"u": address}>:
+    what Graph gives as a .loop file's webUrl (live 2026-12-24). None: any other link, or one that names no file there."""
+    try:
+        parsed = urlsplit(url.strip(" ")) if isinstance(url, str) else None
+        if parsed is None or parsed.scheme != "https" or parsed.netloc.lower() not in _LOOP_APPS or not parsed.path.startswith("/p/"):
+            return None
+        address = json.loads(_base64_text(unquote(parsed.path[3:])))["u"]
+        if not isinstance(address, str) or re.search(r"[\x00-\x20\x7f\\]", address) or not loop_file(urlsplit(address)):
+            return None
+    except (ValueError, TypeError, KeyError, RecursionError):   # whatever somebody typed behind /p/
+        return None
+    return address
 
 
 def sharing_guid(data: dict) -> str | None:

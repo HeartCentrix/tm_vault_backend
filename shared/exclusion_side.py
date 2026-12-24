@@ -62,6 +62,7 @@ _WITH_ANSWER = {
     "source_gone": (NONE, "mail", "deleted before the attachments were read"),
     "app_content_denied": (MICROSOFT, "file", "Microsoft shows but does not hand out"),
     "repeated_refusal": (MICROSOFT, "file", "Microsoft refused on every backup"),
+    "loop_unanswered": (MICROSOFT, "file", "of Loop that Microsoft has not handed out"),
     "hidden_folder_refused": (MICROSOFT, "folder", "hidden in the mailbox that Microsoft refuses"),
     "mime_refused": (MICROSOFT, "mail", "whose pictures Microsoft refuses"),
     "archive_folder_gone": (MICROSOFT, "folder", "of the Online Archive that Microsoft lists but cannot open"),
