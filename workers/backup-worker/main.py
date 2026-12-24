@@ -6092,15 +6092,16 @@ async def _stored_by_an_earlier_turn(snapshot_id, item_type: str) -> bool:
 
 
 async def _stored_but_not_listed(snapshot_id, item_type: str, seen: Set[str], drives=None) -> list:
-    """(id, name, folder, drive) of live files an earlier turn of this run stored and this full listing no longer
-    returned; ``drives``: only these libraries were listed in full, a site's other parts store theirs here too.
+    """(id, name, folder, drive, waits for its bytes) of live files an earlier turn of this run stored and this listing
+    did not return; ``drives``: only these libraries were listed in full, a site's other parts store theirs here too.
     Streamed and compared here: an anti-join on the listed ids ran for minutes under a nested-loop plan."""
     from shared.db_retry import run_with_db_retry
 
     async def read():
         async with async_session_factory() as sess:
             rows = await sess.stream(text("""
-                SELECT external_id, name, folder_path, metadata->'structured'->>'drive_id' FROM snapshot_items
+                SELECT external_id, name, folder_path, metadata->'structured'->>'drive_id',
+                       blob_path IS NULL AND COALESCE(metadata->'raw'->>'size', '0') <> '0' FROM snapshot_items
                  WHERE snapshot_id = :sid AND item_type = :type AND is_deleted IS NOT TRUE"""),
                 {"sid": snapshot_id, "type": item_type}, execution_options={"yield_per": 5000})
             return [tuple(r) async for r in rows if r[0] not in seen and (drives is None or r[3] in drives)]
@@ -10893,6 +10894,12 @@ class BackupWorker:
                     if _record_deletions and not saved_delta and not resume_link:
                         await self._tombstone_unseen_onedrive_files(
                             snapshot, resource.tenant_id, {r[2] for r in out})
+                    # A listing from a cursor that does not name a file an earlier turn was still to read proves no
+                    # deletion, another run may have moved the cursor: PARTIAL, and the next run lists again.
+                    elif snapshot is not None and not resume_link and any(r[4] for r in await _stored_but_not_listed(
+                            snapshot.id, "ONEDRIVE_FILE", {r[2] for r in out})):
+                        await self._stamp_snapshot_degraded(
+                            snapshot.id, "a file listed before this run was interrupted is missing in its last listing")
 
                     if saved_delta:
                         print(
@@ -15051,6 +15058,9 @@ class BackupWorker:
 
         async def _capture_one(resource: Resource, snapshot: Snapshot) -> Dict:
             async with semaphore:
+                if resource.type == ResourceType.USER_ONEDRIVE and await self._onedrive_handed_out_before(
+                        snapshot, resource, tenant, job_id):
+                    return {"item_count": 0, "bytes_added": 0, "partitioned": True}
                 try:
                     items_data = await _fetch_for(resource, snapshot)
                 except EnumerationFailed as enum_exc:
@@ -17901,6 +17911,20 @@ class BackupWorker:
             return 0, requeue
         return max((r.partition_index for r in rows), default=-1) + 1, None
 
+    async def _onedrive_handed_out_before(self, snapshot: Snapshot, resource: Resource, tenant: Tenant, job_id) -> bool:
+        """An earlier turn of this run listed the drive, handed out its parts and was cut off. That listing is stored in
+        full and its cursor is the one that waits, so the drive is not listed again: a file only a second listing names
+        belongs to no part. What changed since then comes with the next run. The parts nobody took are published again."""
+        async with async_session_factory() as session:
+            drive_id = (await session.execute(select(SnapshotPartition.drive_id).where(
+                SnapshotPartition.snapshot_id == snapshot.id,
+                SnapshotPartition.partition_type == "ONEDRIVE_FILES").limit(1))).scalar_one_or_none()
+        if drive_id is None:
+            return False
+        await self._fanout_onedrive_partitions(
+            snapshot=snapshot, resource=resource, tenant=tenant, drive_id=drive_id, file_items=[], job_id=job_id)
+        return True
+
     async def _fanout_onedrive_partitions(
         self,
         *,
@@ -17956,12 +17980,22 @@ class BackupWorker:
                 shards = []
                 partition_msgs = [(pid, str(snapshot.id), drive_id) for pid in requeue]
             snap = await session.get(Snapshot, snapshot.id)
+            # The row is locked, so no turn takes the run over until the parts are there for it to see. Not
+            # _verify_turn_owner: its lock on the work row deadlocks with a lease renewal under this one.
+            from shared.provider_work import current_claim
+            claim = current_claim()
+            if claim is not None and snap is not None and snap.lease_token != claim.snapshot_token:
+                raise ChatCatalogueWorkLeaseMoved("another worker turn owns this backup")
             if snap is not None and requeue is None:
                 ed = dict(snap.extra_data or {})
                 ed["partitioned"] = True
                 ed["partition_count"] = len(shards)
                 ed["partition_total_bytes_est"] = total_bytes
                 snap.extra_data = ed
+            elif snap is not None and file_items:
+                # Another turn handed the parts out while this one listed: files of this listing may belong to none.
+                snap.extra_data = {**(snap.extra_data or {}), SNAPSHOT_DEGRADED_REASON_KEY:
+                                   "the drive was split while another worker turn listed it again"}
             for idx, shard in enumerate(shards):
                 shard_bytes = sum(int(f.get("size") or 0) for f in shard)
                 file_ids = [f["id"] for f in shard if f.get("id")]
@@ -25306,7 +25340,7 @@ class BackupWorker:
 
     async def _record_library_deletions(self, snapshot: Snapshot, tenant: Tenant, files) -> int:
         rows = []
-        for ext_id, name, folder, drive in files:
+        for ext_id, name, folder, drive, *_ in files:
             row = _library_tombstone_row(snapshot, tenant.id, {"id": ext_id, "name": name, "_drive_id": drive})
             row["folder_path"] = folder
             rows.append(row)
