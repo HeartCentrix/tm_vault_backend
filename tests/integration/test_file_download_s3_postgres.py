@@ -130,6 +130,18 @@ async def test_file_of_a_sharepoint_list_downloads_from_its_own_container(drive,
         _assert_file(await drive.api.get_item_content(str(sid), str(row), download=True, db=db))
 
 
+@pytest.mark.parametrize("resource_type", ["M365_GROUP", "TEAMS_CHANNEL"])
+async def test_library_file_of_a_groups_site_downloads(drive, resource_type):
+    """A group's or a team's backup holds the files of its site too, in the container of all library files."""
+    sid = await drive.snapshot(5)
+    async with drive.factory.begin() as db:
+        snapshot = await db.get(models.Snapshot, sid)
+        (await db.get(models.Resource, snapshot.resource_id)).type = models.ResourceType(resource_type)
+    row = await drive.item(sid, "01ABC", "FILE", DOCX, {"raw": DRIVE_ITEM})
+    async with drive.factory() as db:
+        _assert_file(await drive.api.get_item_content(str(sid), str(row), download=True, db=db))
+
+
 async def test_unchanged_file_downloads_its_blob_at_a_later_incremental_point(drive):
     full = await drive.snapshot(5)
     row = await drive.item(full, "01ABC", "FILE", DOCX, {"raw": DRIVE_ITEM})

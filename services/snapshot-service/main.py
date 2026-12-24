@@ -34,7 +34,9 @@ try:
 except Exception:  # noqa: BLE001
     message_bus = None
 from shared.power_bi_snapshot import assemble_power_bi_items
-from shared.azure_storage import azure_storage_manager, workload_candidates_for_resource_type
+from shared.azure_storage import (
+    azure_storage_manager, workload_candidates_for_item, workload_candidates_for_resource_type,
+)
 from shared.mail_raw import (HEAVY_RAW_KEYS, MARKER as MAIL_RAW_MARKER, MailRawUnavailable, email_blob_reader,
                              load_mail_raw, raw_in_blob)
 from shared.schemas import (
@@ -4849,10 +4851,8 @@ async def get_item_content(
     if data is None and item.blob_path and (azure_storage_manager.shards or _binary or not _row_raw
                                             or _archive_download):
         shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
-        if (item.item_type or "").startswith("GROUP_MAILBOX_"):
-            candidates = ("group-mailbox",)   # a unified group has no entry in the container map
-        elif (item.item_type or "").startswith("SHAREPOINT_"):
-            candidates = ("sharepoint", *candidates)   # files of lists; the map knows only the libraries' container
+        # Group mail and the files of a group's site or of SharePoint lists are in their own containers.
+        candidates = tuple(dict.fromkeys((*workload_candidates_for_item(item.item_type), *candidates)))
         try:
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
             source = "blob"

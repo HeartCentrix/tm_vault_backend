@@ -144,6 +144,17 @@ def dr(world, monkeypatch):
     return SimpleNamespace(scan=scan, copied=copied)
 
 
+@pytest.mark.parametrize("kind,rows", [(ResourceType.SHAREPOINT_SITE, SITE), (ResourceType.M365_GROUP, GROUP),
+                                       (ResourceType.TEAMS_CHANNEL, GROUP[1:])])
+async def test_every_stored_file_of_a_backup_reaches_the_second_region(world, dr, kind, rows):
+    rows = [r for r in rows if r[3]]
+    sid = await world.snapshot(kind, *rows)
+    await dr.scan()
+    snap = await world.row(models.Snapshot, sid)
+    assert (snap.dr_replication_status, snap.dr_error) == ("replicated", None)
+    assert set(dr.copied) == {(world.container(workload) + "-dr", f"{sid}/{name}") for _t, name, workload, _s in rows}
+
+
 async def test_a_finished_copy_is_recorded(world, dr):
     """The time on the tenant had a time zone, its column has none: the commit failed, and with it every copy of the
     scan. Each scan copied everything again and nothing was ever "replicated"."""
@@ -151,3 +162,79 @@ async def test_a_finished_copy_is_recorded(world, dr):
     await dr.scan()
     assert (await world.row(models.Snapshot, sid)).dr_replication_status == "replicated"
     assert (await world.row(models.Tenant, world.store.tenant)).dr_last_replicated_at is not None
+
+
+async def test_the_copy_names_what_it_could_not_copy(world, dr):
+    lost = [("SHAREPOINT_FILE", f"Page{n}.aspx", "sharepoint", False) for n in range(7)]
+    sid = await world.snapshot(ResourceType.SHAREPOINT_SITE, ("FILE", "a.docx", "files", True), *lost)
+    await dr.scan()
+    snap = await world.row(models.Snapshot, sid)
+    assert snap.dr_replication_status == "failed"
+    assert snap.dr_error.startswith("Partial: 7/8 blobs failed") and "Page0.aspx" in snap.dr_error
+    assert "The specified blob does not exist" in snap.dr_error and snap.dr_error.endswith("and 2 more")
+    assert "a.docx" not in snap.dr_error
+
+
+async def test_a_later_copy_that_gets_everything_no_longer_names_anything(world, dr):
+    sid = await world.snapshot(ResourceType.SHAREPOINT_SITE, ("SHAREPOINT_FILE", "Home.aspx", "sharepoint", False))
+    await dr.scan()
+    assert "Home.aspx" in (await world.row(models.Snapshot, sid)).dr_error
+    world.objects[world.container("sharepoint"), f"{sid}/Home.aspx"] = b"page"
+    await dr.scan()
+    snap = await world.row(models.Snapshot, sid)
+    assert (snap.dr_replication_status, snap.dr_error) == ("replicated", None)
+
+
+# ---- clean-up of cancelled runs
+
+async def sweep(world):
+    scope = scheduler("CANCELLED_SWEEP_BLOBS_SQL", "_sweep_cancelled_snapshots", text=text,
+                      async_session_factory=world.store.factory,
+                      copy_source_pinned_sql=copy_workflow.copy_source_pinned_sql)
+    await scope["_sweep_cancelled_snapshots"]()
+
+
+async def test_the_clean_up_of_a_cancelled_run_deletes_the_files_of_its_lists_too(world):
+    cancelled = dict(job_status=JobStatus.CANCELLED, status=SnapshotStatus.FAILED,
+                     extra={"cancelled_at": "2026-12-24T10:00:00+00:00"})
+    site = await world.snapshot(ResourceType.SHAREPOINT_SITE, *SITE, **cancelled)
+    group = await world.snapshot(ResourceType.M365_GROUP, *GROUP, **cancelled)
+    await sweep(world)
+    assert await world.row(models.Snapshot, site) is None and await world.row(models.Snapshot, group) is None
+    assert world.objects == {}
+
+
+async def test_the_clean_up_never_deletes_what_another_backup_still_reads(world):
+    """An unchanged list file and an unchanged library file keep the object of the run that stored them."""
+    rid = uuid4()
+    first = await world.snapshot(ResourceType.SHAREPOINT_SITE, *SITE, rid=rid, job_status=JobStatus.CANCELLED,
+                                 status=SnapshotStatus.FAILED, extra={"cancelled_at": "2026-12-24T10:00:00+00:00"})
+    later = await world.snapshot(ResourceType.SHAREPOINT_SITE, ("SHAREPOINT_FILE", f"{first}/Home.aspx", "sharepoint", True),
+                                 ("FILE", "b.docx", "files", True), rid=rid)
+    await sweep(world)
+    assert await world.row(models.Snapshot, first) is None
+    assert set(world.objects) == {(world.container("sharepoint"), f"{first}/Home.aspx"),
+                                  (world.container("files"), f"{later}/b.docx")}
+
+
+# ---- the daily check of stored files
+
+async def check(world):
+    from sqlalchemy import and_, func
+    scope = scheduler("run_backup_verification", "_raise_verification_alert", and_=and_, func=func, select=select,
+                      datetime=datetime, timedelta=timedelta, async_session_factory=world.store.factory,
+                      BACKUP_VERIFY_LOOKBACK_HOURS=24, BACKUP_VERIFY_SAMPLE_SIZE=50)
+    await scope["run_backup_verification"]()
+    async with world.store.factory() as db:
+        return list(await db.scalars(select(models.Alert.type)))
+
+
+@pytest.mark.parametrize("item", GROUP[1:4])
+async def test_the_daily_check_finds_a_groups_mail_channels_and_files(world, item):
+    await world.snapshot(ResourceType.M365_GROUP, item)
+    assert await check(world) == []
+
+
+async def test_the_daily_check_still_reports_a_missing_file(world):
+    await world.snapshot(ResourceType.M365_GROUP, ("FILE", "a.docx", "files", False))
+    assert await check(world) == ["BACKUP_VERIFICATION_FAILED"]

@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List
 from uuid import UUID, uuid4
 
+from azure.core.exceptions import ResourceNotFoundError
 from azure.storage.blob.aio import BlobClient
 from azure.storage.blob import generate_blob_sas, BlobSasPermissions
 from sqlalchemy import and_, func, or_, select
@@ -34,7 +35,7 @@ from shared.database import async_session_factory, init_db
 from shared.models import Tenant, Resource, Snapshot, SnapshotItem, SlaPolicy, SnapshotStatus
 from shared.azure_storage import (
     azure_storage_manager, apply_legal_hold, apply_lifecycle_policy, AzureStorageShard,
-    RESOURCE_TYPE_TO_WORKLOADS,
+    RESOURCE_TYPE_TO_WORKLOADS, workload_candidates_for_item,
 )
 from shared.security import decrypt_secret
 
@@ -50,7 +51,9 @@ logger = logging.getLogger("dr-replication-worker")
 # "azure-sql" while backup-worker writes "azure-sql-db") and caused silent 404s on every
 # DR replication. The canonical map is:
 #   resource_type -> (primary_workload, *fallback_workloads)
-# For DR purposes we use the primary (first) workload per type.
+# One backup's rows can be in several containers (files of SharePoint lists, group mail,
+# team channels): each row is copied from its own, workload_candidates_for_item. The
+# primary (first) workload per type names the snapshot's DR location.
 
 def _primary_workload(resource_type: str) -> str:
     """Return the primary container-workload suffix for a resource type.
@@ -447,6 +450,9 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
     failed = 0
     total_bytes = 0
     replicated_items = 0
+    dr_region = _create_dr_shard(dr_account_name, dr_account_key)
+    ensured = set()  # DR containers known to exist
+    not_copied = []  # the first few, by name, for dr_error
 
     for item in snapshot_items:
         if not item.blob_path:
@@ -460,38 +466,54 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
         item_start = time.monotonic()
 
         try:
-            # Generate SAS URL for source blob (read-only, 4 hour expiry)
-            source_sas = generate_blob_sas(
-                account_name=source_shard.account_name,
-                container_name=source_container,
-                blob_name=blob_path,
-                account_key=source_shard.account_key,
-                permission=BlobSasPermissions(read=True),
-                expiry=datetime.utcnow() + timedelta(hours=4),
-            )
-            source_url = (
-                f"https://{source_shard.account_name}.blob.core.windows.net/"
-                f"{source_container}/{blob_path}?{source_sas}"
-            )
+            missing = None
+            for workload in workload_candidates_for_item(item.item_type, resource_type) or ("files",):
+                source_container = azure_storage_manager.get_container_name(str(tenant.id), workload)
+                item_container = f"{source_container}-dr"
+                if item_container not in ensured:
+                    ensured.add(item_container)
+                    await dr_region.ensure_container(item_container)
 
-            # DR blob URL
-            dr_blob_url = f"https://{dr_account_name}.blob.core.windows.net/{dr_container}/{blob_path}"
-            dr_blob_client = BlobClient.from_blob_url(dr_blob_url, credential=dr_account_key)
+                # Generate SAS URL for source blob (read-only, 4 hour expiry)
+                source_sas = generate_blob_sas(
+                    account_name=source_shard.account_name,
+                    container_name=source_container,
+                    blob_name=blob_path,
+                    account_key=source_shard.account_key,
+                    permission=BlobSasPermissions(read=True),
+                    expiry=datetime.utcnow() + timedelta(hours=4),
+                )
+                source_url = (
+                    f"https://{source_shard.account_name}.blob.core.windows.net/"
+                    f"{source_container}/{blob_path}?{source_sas}"
+                )
 
-            logger.info(
-                "[replicate_snapshot] Copying blob %s → DR...",
-                blob_path,
-            )
+                # DR blob URL
+                dr_blob_url = f"https://{dr_account_name}.blob.core.windows.net/{item_container}/{blob_path}"
+                dr_blob_client = BlobClient.from_blob_url(dr_blob_url, credential=dr_account_key)
 
-            # Server-side copy — bytes flow via Azure backbone
-            poller = await dr_blob_client.start_copy_from_url(
-                source_url=source_url,
-                metadata={
-                    "source_snapshot_id": str(snapshot.id),
-                    "source_region": "primary",
-                    "replicated_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
+                logger.info(
+                    "[replicate_snapshot] Copying blob %s → DR...",
+                    blob_path,
+                )
+
+                # Server-side copy — bytes flow via Azure backbone
+                try:
+                    await dr_blob_client.start_copy_from_url(
+                        source_url=source_url,
+                        metadata={
+                            "source_snapshot_id": str(snapshot.id),
+                            "source_region": "primary",
+                            "replicated_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+                except ResourceNotFoundError as exc:
+                    missing = missing or exc
+                    continue
+                missing = None
+                break
+            if missing is not None:
+                raise missing
 
             # Wait for copy to complete
             await _wait_for_copy(dr_blob_client, timeout_seconds=COPY_TIMEOUT_SECONDS)
@@ -512,7 +534,7 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
                         account_name=dr_account_name,
                         account_key=dr_account_key,
                     )
-                    await apply_legal_hold(dr_container, blob_path, shard=dr_shard)
+                    await apply_legal_hold(item_container, blob_path, shard=dr_shard)
                     logger.info(
                         "[replicate_snapshot] Legal hold applied to DR blob %s",
                         blob_path,
@@ -526,24 +548,30 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
 
         except TimeoutError as te:
             failed += 1
+            not_copied.append(_not_copied(item, te))
             logger.error(
                 "[replicate_snapshot] TIMEOUT — blob %s copy exceeded %ds: %s",
                 blob_path, COPY_TIMEOUT_SECONDS, te,
             )
         except Exception as e:
             failed += 1
+            not_copied.append(_not_copied(item, e))
             logger.error(
                 "[replicate_snapshot] FAILED — blob %s: %s\n%s",
                 blob_path, e, traceback.format_exc(),
             )
 
+    await dr_region.close()
+
     # Determine final status
     total_items = len([i for i in snapshot_items if i.blob_path])
+    named = "; ".join(not_copied[:5]) + (f"; and {failed - 5} more" if failed > 5 else "")
 
     if failed == 0:
         snapshot.dr_replication_status = "replicated"
         snapshot.dr_blob_path = f"{dr_container}/{snapshot.id}"
         snapshot.dr_replicated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        snapshot.dr_error = None
         tenant.dr_last_replicated_at = snapshot.dr_replicated_at  # naive UTC: an aware time fails the scan's commit
         logger.info(
             "[replicate_snapshot] SUCCESS — snapshot %s replicated: %d items, %d bytes, DR container=%s",
@@ -551,14 +579,14 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
         )
     elif failed < total_items:
         snapshot.dr_replication_status = "failed"
-        snapshot.dr_error = f"Partial: {failed}/{total_items} blobs failed"
+        snapshot.dr_error = f"Partial: {failed}/{total_items} blobs failed: {named}"
         logger.warning(
             "[replicate_snapshot] PARTIAL FAILURE — snapshot %s: %d/%d blobs failed",
             snapshot.id, failed, total_items,
         )
     else:
         snapshot.dr_replication_status = "failed"
-        snapshot.dr_error = f"All {total_items} blobs failed replication"
+        snapshot.dr_error = f"All {total_items} blobs failed replication: {named}"
         logger.error(
             "[replicate_snapshot] TOTAL FAILURE — snapshot %s: all %d blobs failed",
             snapshot.id, total_items,
@@ -571,6 +599,11 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
             snapshot.id, snapshot.dr_replication_attempts,
         )
         snapshot.dr_error = f"Permanently failed after {MAX_REPLICATION_ATTEMPTS} attempts: {snapshot.dr_error}"
+
+
+def _not_copied(item, exc) -> str:
+    """One row the copy could not take, for people: its name, its kind and why."""
+    return f"{item.name or item.external_id} ({item.item_type}, {(str(exc) or type(exc).__name__).splitlines()[0][:120]})"
 
 
 async def _catalogue_dr_target(tenant, container):

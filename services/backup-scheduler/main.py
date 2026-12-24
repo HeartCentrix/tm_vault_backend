@@ -131,7 +131,7 @@ SLA_FLAG_DISPLAY_NAMES: Dict[str, str] = {
 # \u0000 escape anywhere in a row's json must not fail the ->> filter.
 # ponytail: reclaim them with an orphan GC if cancelled initial backups become common.
 CANCELLED_SWEEP_BLOBS_SQL = (
-    "SELECT blob_path, backend_id "
+    "SELECT blob_path, backend_id, item_type "
     "  FROM snapshot_items "
     " WHERE snapshot_id = :sid "
     "   AND blob_path IS NOT NULL "
@@ -1277,6 +1277,7 @@ async def startup():
     #      handler (see workers/backup-worker/main.py).
     async def _sweep_cancelled_snapshots() -> None:
         from shared.storage.router import router as _storage_router
+        from shared.azure_storage import workload_candidates_for_item
         from shared.blob_gc import blobs_safe_to_delete, chat_referenced_paths, container_candidates
 
         try:
@@ -1361,10 +1362,9 @@ async def startup():
                 # written under the workload suffix (ONEDRIVE -> "files" ->
                 # backup-files-<t>), NOT the raw resource_type — deriving the
                 # container from resource_type ("backup-onedrive-<t>") targets an
-                # empty bucket and silently orphans the blob. Primary candidate
-                # is the correct workload container; legacy split-container rows
-                # fall through to the remaining candidates.
-                containers = container_candidates(row.resource_type, row.tenant_id)
+                # empty bucket and silently orphans the blob. The row's own kind
+                # decides (files of lists, group mail): deleting a missing object
+                # is no error, so only the first candidate is ever tried.
 
                 # Step 0 — ATOMIC CLAIM before any destruction. The
                 # candidate SELECT's lease check is stale by the time we
@@ -1427,8 +1427,9 @@ async def startup():
                     # / carried-forward) with a SURVIVING snapshot. Physically
                     # deleting a shared blob would corrupt that live snapshot, so
                     # only delete blob_paths no other snapshot still references.
-                    doomed_paths = [bp for bp, _ in items]
-                    backend_by_path = {bp: bid for bp, bid in items}
+                    doomed_paths = [bp for bp, _, _ in items]
+                    backend_by_path = {bp: bid for bp, bid, _ in items}
+                    kind_by_path = {bp: kind for bp, _, kind in items}
                     safe_paths: set = set()
                     if doomed_paths:
                         async with async_session_factory() as ds:
@@ -1461,7 +1462,9 @@ async def startup():
                         # Delete is idempotent (S3/SeaweedFS 404 == success), so
                         # attempting each candidate container is safe: the wrong
                         # ones no-op, the right one frees the blob.
-                        for container in containers:
+                        for container in container_candidates(
+                                row.resource_type, row.tenant_id,
+                                workload_candidates_for_item(kind_by_path[blob_path], row.resource_type)):
                             try:
                                 store = _storage_router.get_store_by_id(str(backend_id))
                                 await store.delete(container, blob_path)
@@ -4185,7 +4188,7 @@ async def run_backup_verification():
     import hashlib as _hashlib
     import random
     from shared.models import Snapshot, SnapshotStatus, SnapshotItem, Resource, Alert
-    from shared.azure_storage import azure_storage_manager, workload_candidates_for_resource_type
+    from shared.azure_storage import azure_storage_manager, workload_candidates_for_item
 
     print("[VERIFY] === START: backup integrity sample ===")
     cutoff = datetime.utcnow() - timedelta(hours=BACKUP_VERIFY_LOOKBACK_HOURS)
@@ -4240,7 +4243,7 @@ async def run_backup_verification():
                 # Find the right container for this item — same workload mapping
                 # the backup worker uses on write.
                 rtype = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
-                workloads = workload_candidates_for_resource_type(rtype) or ("entra",)
+                workloads = workload_candidates_for_item(item.item_type, rtype) or ("entra",)
                 shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(resource.tenant_id))
 
                 content: bytes | None = None

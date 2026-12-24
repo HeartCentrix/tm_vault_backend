@@ -1025,6 +1025,7 @@ RESOURCE_TYPE_TO_WORKLOADS: Dict[str, Tuple[str, ...]] = {
     "ENTRA_USER": ("entra",),
     "ENTRA_GROUP": ("entra", "group-mailbox"),
     "DYNAMIC_GROUP": ("entra", "group-mailbox"),
+    "M365_GROUP": ("entra", "group-mailbox"),
     "ENTRA_APP": ("entra",),
     "ENTRA_DEVICE": ("entra",),
     "ENTRA_SERVICE_PRINCIPAL": ("entra",),
@@ -1060,6 +1061,24 @@ def workload_candidates_for_resource_type(resource_type: str) -> Tuple[str, ...]
     if not resource_type:
         return ()
     return RESOURCE_TYPE_TO_WORKLOADS.get(str(resource_type).upper(), ())
+
+
+# One backup of a site, a group or a team holds rows of several kinds, each kind in a container of its own, so the
+# resource type alone does not say where a row's object is. Start of the row's item_type -> container.
+ITEM_TYPE_PREFIX_TO_WORKLOAD: Dict[str, str] = {
+    "SHAREPOINT_": "sharepoint",      # files of lists: site pages, themes, web parts. Library files are FILE rows.
+    "GROUP_MAILBOX_": "group-mailbox",
+    "TEAMS_": "teams",
+    "CHAT_": "teams",
+    "FILE": "files",
+}
+
+
+def workload_candidates_for_item(item_type: str, resource_type: str = "") -> Tuple[str, ...]:
+    """Container-workload suffixes one stored row's object may live in: its own kind's first, then its resource's."""
+    kind = str(item_type or "").upper()
+    own = [workload for prefix, workload in ITEM_TYPE_PREFIX_TO_WORKLOAD.items() if kind.startswith(prefix)]
+    return tuple(dict.fromkeys([*own, *workload_candidates_for_resource_type(resource_type)]))
 
 
 async def server_side_copy_with_retry(source_url: str, container_name: str, 
