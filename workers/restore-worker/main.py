@@ -617,7 +617,7 @@ def _all_day_in_series_zone(series: dict, payload: dict) -> dict:
     in. Microsoft answers them as midnight UTC; sent back like that with another zone in the recurrence, every day of the
     series became two or three days long (real tenant, 2026-12-24)."""
     zone = ((series.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
-    if not zone or not payload.get("isAllDay"):
+    if not zone or "://" in zone or not payload.get("isAllDay"):    # tzone://...: a zone only Outlook knows
         return payload
     return {**payload, **{k: {**payload[k], "timeZone": zone} for k in ("start", "end") if payload.get(k)}}
 
@@ -5574,7 +5574,7 @@ class RestoreWorker:
                     item_failed(item.id, item.external_id, item.name,
                                 f"changed day of a series not restored ({planned}): {_graph_reason(exc)}",
                                 error=provider_error.note(exc, "restore_changed_day", item=item.id))
-            waiting = [] if last else again
+            waiting = [] if last else again[::-1]   # each waits for the one after it: the last one first
         return failed
 
     async def _replay_changed_day(self, session, graph, user_id, series_id, series, item) -> int:
@@ -5597,7 +5597,7 @@ class RestoreWorker:
             return 0
         changes = _changed_day_payload(day, series)
         await MailRestoreEngine._throttled(lambda: graph.update_event(user_id, found, changes), resend_5xx=True)
-        if not self._get_item_metadata(item).get("event_attachment_ids"):
+        if self._get_item_metadata(item).get("event_attachment_ids") == []:   # None: a row of an older build, look for its files
             return 0
         return await self._replay_event_attachments(session, graph, user_id, item, found, check_existing=True)
 
@@ -5659,8 +5659,8 @@ class RestoreWorker:
                 return
             if not meta.get("source_url"):
                 raise ValueError("link attachment not restored: the backup has no address for it")
-            await graph.post_link_attachment(
-                user_id, event_id, row.name or "attachment", meta["source_url"], meta.get("link"), parent="events")
+            await MailRestoreEngine._throttled(lambda: graph.post_link_attachment(
+                user_id, event_id, row.name or "attachment", meta["source_url"], meta.get("link"), parent="events"))
             return
         content = await self._download_blob_content(row)
         if content is None:
@@ -5675,7 +5675,6 @@ class RestoreWorker:
         options = {"content_type": meta.get("content_type"), "is_inline": inline}
         if meta.get("content_id"):
             options["content_id"] = meta["content_id"]
-        from mail_restore import MailRestoreEngine
         if len(content) >= 3 * 1024 * 1024:
             await MailRestoreEngine._throttled(lambda: graph.upload_large_attachment(
                 user_id, event_id, name, len(content), content, parent="events", **options,

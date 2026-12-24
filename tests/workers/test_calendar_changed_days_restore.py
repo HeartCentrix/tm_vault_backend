@@ -10,6 +10,7 @@ read back as the backup stores it, restored into an empty calendar, and both cal
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -166,7 +167,9 @@ class Exchange:
                  **({} if select else {"occurrenceId": f"OID.{sid}.{d['day']}"})}
                 for d in s["days"] if d["start"] < hi and d["end"] > lo]})
         if request.method == "GET" and path.endswith("/attachments"):
-            return httpx.Response(200, json={"value": []})
+            return httpx.Response(200, json={"value": [
+                {"id": name, "name": name, "@odata.type": "#microsoft.graph.fileAttachment", "isInline": False,
+                 "contentBytes": base64.b64encode(b"file").decode()} for owner, name in self.files if f"{owner}/attachments" == path]})
         if request.method == "GET":
             s = self.series[path]
             return httpx.Response(200, json={"id": path, "type": "seriesMaster",
@@ -367,17 +370,46 @@ def test_a_restore_killed_at_any_request_and_resumed(stopped_after, answered):
     assert (status, result["restored_count"], failed) == ("COMPLETED", 1, [])
 
 
-def test_the_own_file_of_a_changed_day_is_attached_to_that_day():
+@pytest.mark.parametrize("listed", [True, False], ids=["", "row of an older build"])
+def test_the_own_file_of_a_changed_day_is_attached_to_that_day(listed):
     source, sid = _changed_series()
     items = source.backup(sid)
     day = next(i for i in items if i.external_id == "old-2")
-    day.extra_data["event_attachment_ids"] = ["f"]
+    del day.extra_data["event_attachment_ids"]      # older builds stored the files without a list of them
+    if listed:
+        day.extra_data["event_attachment_ids"] = ["f"]
     row = SimpleNamespace(id="row", external_id="old-2::f", name="numbers.xlsx", blob_path="b", content_size=4,
                           extra_data={"attachment_kind": "#microsoft.graph.fileAttachment"})
     target = Exchange()
     _, status, _ = _restore(target, items, files=[row])
     [(owner, name)] = target.files
     assert name == "numbers.xlsx" and target._day(owner)[1]["day"] == date(2026, 11, 2) and status == "COMPLETED"
+    _restore(target, items, files=[row], resumed=True)      # killed after it: the file is there already
+    assert len(target.files) == 1
+
+
+def test_a_day_without_files_costs_nothing_for_them():
+    class Files(list):
+        read = 0
+
+        def __iter__(self):
+            self.read += 1
+            return super().__iter__()
+    source, sid = _changed_series()
+    target, files = Exchange(), Files()
+    _restore(target, source.backup(sid), files=files)
+    assert files.read == 1 and not [r for r in target.requests if r[1].endswith("/attachments")]     # the series' own
+
+
+def test_a_link_attachment_refused_while_exchange_writes_is_sent_again():
+    source, sid = _changed_series()
+    items = source.backup(sid)
+    items[0].extra_data["event_attachment_ids"] = ["f"]
+    row = SimpleNamespace(id="row", external_id="old::f", name="plan.docx", blob_path=None, content_size=0, extra_data={
+        "attachment_kind": "#microsoft.graph.referenceAttachment", "source_url": "https://x.test/plan.docx", "link": {}})
+    target = Exchange(refuse={("POST", "/attachments"): [412, 429]})
+    _, status, failed = _restore(target, items, files=[row])
+    assert [n for _, n in target.files] == ["plan.docx"] and (status, failed) == ("COMPLETED", [])
 
 
 # ---- a changed day the series no longer has: its row can still be in the backup ----
@@ -427,6 +459,36 @@ def test_a_lookup_microsoft_does_not_answer_is_no_missing_day():
     target = Exchange(refuse={("GET", "/instances"): [404] * 9})
     _, status, failed = _restore(target, source.backup(sid))
     assert status == "PARTIAL" and [f["external_id"] for f in failed] == ["old-1", "old-2"]
+
+
+@pytest.mark.parametrize("days", [1, -1])
+def test_many_days_moved_into_each_others_place_take_a_few_requests_each(days):
+    source, n = Exchange(), 40
+    daily = _weekly("2026-10-05T09:00:00", "2026-10-05T09:15:00", "UTC", count=n)
+    daily["recurrence"]["pattern"] = {"type": "daily", "interval": 1}
+    sid = source.create(daily)
+    for d in source.series[sid]["days"]:
+        d["start"], d["end"], d["moved"] = d["start"] + timedelta(days=days), d["end"] + timedelta(days=days), True
+    target = Exchange()
+    _, status, _ = _restore(target, source.backup(sid))
+    assert target.view() == source.view() and status == "COMPLETED" and len(target.requests) < 6 * n
+
+
+@pytest.mark.parametrize("zone", ["tzone://Microsoft/Custom", "tzone://Microsoft/Utc"])
+def test_an_all_day_series_in_a_zone_only_outlook_knows_is_sent_as_before(zone):
+    times = {"start": {"dateTime": "2026-09-14T00:00:00.0000000", "timeZone": "UTC"}, "end": {"dateTime": "2026-09-15T00:00:00.0000000", "timeZone": "UTC"}}
+    raw = {"id": "old", "type": "seriesMaster", "isAllDay": True, "cancelledOccurrences": [], **times,
+           "recurrence": {"pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday"]},
+                          "range": {"type": "noEnd", "startDate": "2026-09-14", "recurrenceTimeZone": zone}}}
+    item = SimpleNamespace(id=uuid.uuid4(), external_id="old", name="Holiday", item_type="CALENDAR_EVENT", snapshot_id=SNAPSHOT,
+                           folder_path=None, extra_data={"raw": raw, "event_attachment_ids": []})
+    seen = []
+
+    def answer(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(201, json={"id": "new"})
+    _restore(answer, [item])
+    assert {k: seen[0][k] for k in times} == times
 
 
 def test_a_changed_day_whose_date_the_backup_lacks_is_named():
