@@ -31129,75 +31129,28 @@ class BackupWorker:
             for d in entra_devices:
                 d["_intune_bucket"] = "Devices"
 
-            # Bulk-resolve device owners via /v1.0/$batch (perf #7
-            # 2026-05-17): was 1 serial Graph call per device (N
-            # devices = N round-trips). graph_client.batch chunks
-            # at GRAPH_BATCH_MAX_SIZE internally; a tenant with 500
-            # devices goes from 500 sequential calls to ~25 \$batch
-            # posts. We only need the first registered owner per
-            # device for the "_owner_display" / "_owner_upn" hints.
-            from shared.graph_batch import BatchRequest as _BReq
-            _dids = [d.get("id") for d in entra_devices if d.get("id")]
-            _downers_by_did: Dict[str, List[Dict[str, Any]]] = {}
-            if _dids:
-                _dbt0 = time.monotonic()
-                _d_reqs = [
-                    _BReq(
-                        id=_did, method="GET",
-                        url=(
-                            f"/devices/{_did}/registeredOwners?$top=1"
-                            f"&$select=id,displayName,userPrincipalName"
-                        ),
-                    )
-                    for _did in _dids
-                ]
-                try:
-                    _d_resp = await graph_client.batch(_d_reqs)
-                    for _did, _r in _d_resp.items():
-                        if 200 <= _r.status < 300:
-                            _downers_by_did[_did] = (
-                                (_r.body or {}).get("value") or []
-                            )
-                        else:
-                            _record_coverage_gap(
-                                "/devices/{id}/registeredOwners", "INTUNE",
-                                httpx.HTTPStatusError(str(_r.status), request=None, response=httpx.Response(_r.status)),
-                                optional=True, relation=True, optional_statuses=frozenset({403, 404}))
-                    print(
-                        f"[{self.worker_id}] [PERF] entra devices owners "
-                        f"$batch: {len(_dids)} devices in "
-                        f"{time.monotonic() - _dbt0:.2f}s"
-                    )
-                except Exception as _de:
-                    logger.warning(
-                        "[%s] [ENTRA_DIR] devices $batch owners failed "
-                        "(%s) — falling back to parallel per-device "
-                        "(asyncio.gather sem=8)",
-                        self.worker_id, _de,
-                    )
-                    _dsem = asyncio.Semaphore(8)
+            # The first registered owner of each device, eight devices at a time. (A $batch of these was refused by
+            # graph_batch before it was sent: an owner list may have more pages.)
+            _dsem = asyncio.Semaphore(8)
 
-                    async def _one_did(_did: str):
-                        async with _dsem:
-                            return _did, await _safe_fetch(
-                                f"{base}/devices/{_did}/registeredOwners",
-                                {"$top": "1", "$select": "id,displayName,userPrincipalName"},
-                            )
-
-                    _d_par_results = await asyncio.gather(
-                        *(_one_did(_d) for _d in _dids),
-                        return_exceptions=True,
-                    )
-                    for _r in _d_par_results:
-                        if isinstance(_r, tuple):
-                            _did, _o = _r
-                            _downers_by_did[_did] = _o
-
-            for d in entra_devices:
-                owners = _downers_by_did.get(d.get("id"), [])
+            async def _device_owner(device: Dict[str, Any]) -> None:
+                async with _dsem:
+                    try:
+                        owners = (await graph_client._get(f"{base}/devices/{device['id']}/registeredOwners", params={
+                            "$top": "1", "$select": "id,displayName,userPrincipalName"})).get("value") or []
+                    except (ProviderBudgetExhausted, ProviderTurnDeferred):
+                        raise
+                    except Exception as exc:
+                        logger.warning("[%s] [ENTRA_DIR] device %s owners → %s", self.worker_id, device["id"], exc)
+                        return _record_coverage_gap("/devices/{id}/registeredOwners", "INTUNE", exc, optional=True, relation=True,
+                                                    optional_statuses=frozenset({403, 404}))
                 if owners:
-                    d["_owner_display"] = owners[0].get("displayName")
-                    d["_owner_upn"] = owners[0].get("userPrincipalName")
+                    device["_owner_display"] = owners[0].get("displayName")
+                    device["_owner_upn"] = owners[0].get("userPrincipalName")
+
+            for result in await asyncio.gather(*(_device_owner(d) for d in entra_devices if d.get("id")), return_exceptions=True):
+                if isinstance(result, BaseException):
+                    raise result
             # Without an Intune license these answer 400 "not applicable to target tenant".
             _intune_unlicensed = frozenset({400, 403})
             comp_policies = await _safe_fetch(f"{base}/deviceManagement/deviceCompliancePolicies", category="INTUNE",

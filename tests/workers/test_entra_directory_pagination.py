@@ -120,6 +120,10 @@ def client(monkeypatch, request):
             return httpx.Response(200, json={"value": [{"id": "d1"}, {"id": "d2"}]})
         if path.startswith("/deviceManagement/") and scenario == "device-owners":
             return httpx.Response(200, json={"value": []})
+        if path == "/devices/d1/registeredOwners":
+            return httpx.Response(200, json={"value": [{"id": "o", "displayName": "A", "userPrincipalName": "a@x.invalid"}]})
+        if path == "/devices/d2/registeredOwners":
+            return httpx.Response(c.owners_of_d2, json={"error": {"code": "x"}})
         if http_request.url.path.endswith("/groups/g0/members"):
             if scenario == "partial-members" and http_request.url.params.get("page") == "1":
                 return httpx.Response(403, json={"error": {"code": "Forbidden"}})
@@ -338,13 +342,13 @@ def test_unlicensed_intune_400_is_optional_but_other_optional_400_stays_required
 
 
 @pytest.mark.parametrize("client", ["device-owners"], indirect=True)
-@pytest.mark.parametrize("status,required", [(403, False), (404, False), (503, True)])
-def test_owners_of_devices_that_were_not_read_are_a_named_gap(directory_capture, client, monkeypatch, status, required):
-    async def batch(requests):
-        return {"d1": SimpleNamespace(status=200, body={"value": [{"displayName": "A"}]}), "d2": SimpleNamespace(status=status, body={})}
-    monkeypatch.setattr(client, "batch", batch)
+@pytest.mark.parametrize("status,required", [(403, False), (404, False), (500, True)])
+def test_owners_of_devices_that_were_not_read_are_a_named_gap(directory_capture, client, status, required):
+    """Asked as production asks: the $batch the owners were meant for is refused by our own client, before it is sent."""
+    client.owners_of_d2 = status
     rows, result = directory_capture("INTUNE")
-    assert len(rows) == 2 and result["entra_coverage_gaps"] == {"/devices/{id}/registeredOwners": {
+    assert {r.external_id: r.extra_data["raw"].get("_owner_display") for r in rows} == {"d1": "A", "d2": None}
+    assert result["entra_coverage_gaps"] == {"/devices/{id}/registeredOwners": {
         "category": "INTUNE", "httpStatus": status, "optional": not required, "affectedObjects": 1}}
     assert result["entra_capture_incomplete"] is required
 
