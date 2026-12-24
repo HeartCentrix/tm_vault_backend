@@ -984,7 +984,10 @@ async def sweep_orphans(session) -> SweepStats:
                            WHEN pa.any_failed OR pa.any_lossy
                                 OR coalesce(s.extra_data ->> 'degraded_reason', '') <> ''
                                                  THEN 'PARTIAL'::snapshotstatus
-                           WHEN pa.all_completed THEN 'COMPLETED'::snapshotstatus
+                           -- A mailbox whose unchanged mail was not carried over is
+                           -- not complete, which its COMPLETED shards cannot know.
+                           WHEN pa.all_completed AND coalesce(s.extra_data ->> 'mail_carry_forward_failed', 'false') <> 'true'
+                                                 THEN 'COMPLETED'::snapshotstatus
                            ELSE s.status
                        END,
                        lease_owner_id   = NULL,
@@ -1060,7 +1063,10 @@ async def sweep_orphans(session) -> SweepStats:
                            WHEN pa.any_failed OR pa.any_lossy
                                 OR coalesce(s.extra_data ->> 'degraded_reason', '') <> ''
                                                  THEN 'PARTIAL'::snapshotstatus
-                           WHEN pa.all_completed THEN 'COMPLETED'::snapshotstatus
+                           -- A mailbox whose unchanged mail was not carried over is
+                           -- not complete, which its COMPLETED shards cannot know.
+                           WHEN pa.all_completed AND coalesce(s.extra_data ->> 'mail_carry_forward_failed', 'false') <> 'true'
+                                                 THEN 'COMPLETED'::snapshotstatus
                            ELSE s.status
                        END)
                 RETURNING s.id, s.status::text AS new_status

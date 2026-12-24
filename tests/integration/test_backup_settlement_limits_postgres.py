@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from shared import copy_workflow, models, provider_work as work
@@ -116,6 +116,79 @@ async def test_settlement_waits_for_active_partition_then_fails_unpublished_snap
         assert snap.status == models.SnapshotStatus.FAILED and snap.extra_data['copy_required_failed']
         assert (await db.get(models.Job, receipt.job_id)).status.value == 'FAILED'
         assert not (await db.get(models.ProviderWork, receipt.work_id)).parent_settle_pending
+
+
+async def shards_done(store, receipt, resource_type, partition_type, payload):
+    """Every shard of the backup is COMPLETED; the step that closes it has not run."""
+    async with store.factory.begin() as db:
+        (await db.get(models.Resource, store.resource)).type = resource_type
+        snap = await db.get(models.Snapshot, receipt.snapshot_id)
+        snap.status, snap.extra_data = models.SnapshotStatus.IN_PROGRESS, {'partitioned': True}
+        snap.lease_owner_id = snap.lease_expires_at = None
+        db.add(models.SnapshotPartition(id=uuid4(), snapshot_id=snap.id, job_id=snap.job_id, tenant_id=store.tenant,
+            resource_id=store.resource, partition_index=0, partition_type=partition_type, status='COMPLETED',
+            payload=payload))
+
+
+async def minute_sweep(store):
+    from shared.reconciler import sweep_orphans
+    async with store.factory.begin() as db:     # a table outside the ORM metadata
+        await db.execute(text('CREATE TABLE IF NOT EXISTS worker_heartbeats (worker_id uuid, last_seen_at timestamp)'))
+    async with store.factory() as db:
+        await sweep_orphans(db)
+
+
+async def test_a_mailbox_whose_last_step_was_cut_off_stays_failed_and_gives_its_cursors_back(store, bw, monkeypatch):
+    """Rollout rehearsal 2026-12-24: the 60 s limit cut the step that carries a mailbox's unchanged messages over from
+    the last backup. Its snapshot was settled FAILED, then the minute sweep saw only COMPLETED shards and wrote
+    COMPLETED. A retry read on from the shards' cursors: the mail of the failed run was in no backup."""
+    from shared import backup_settlement
+    receipt = await completed(store)
+    await shards_done(store, receipt, models.ResourceType.USER_MAIL, 'MAIL_FOLDERS', {'folder_ids': ['inbox'],
+        'carry_forward': {'resumed_any': True, 'drained_keys': ['inbox'], 'excluded_paths': [], 'tombstoned_ids': ['m-9']}})
+    async with store.factory.begin() as db:
+        db.add(models.MailFolderDelta(resource_id=store.resource, folder_id='inbox', delta_token='after-the-new-mail'))
+    monkeypatch.setenv('COPY_WORK_ENABLED', 'true')        # the default outside the tests
+    monkeypatch.setattr(bw, 'async_session_factory', store.factory)
+    monkeypatch.setattr(copy_workflow, 'async_session_factory', store.factory)
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id = 'cut-off-carry'
+    carries, run_callback = [], backup_settlement.run_callback
+
+    async def slow_carry(**_):
+        carries.append(1)
+        await asyncio.sleep(60)
+
+    async def short_limit(callback, work_id, seconds):
+        try:
+            return await run_callback(callback, work_id, 1)
+        except TimeoutError:
+            raise TimeoutError('injected fault')
+
+    monkeypatch.setattr(bw, '_carry_forward_prior_mail_snapshot_items', slow_carry)
+    monkeypatch.setattr(backup_settlement, 'run_callback', short_limit)
+    await retry_provider(store, receipt, worker._settle_provider_parent)
+    assert carries == [1]
+    await minute_sweep(store)
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, receipt.snapshot_id)).status == models.SnapshotStatus.FAILED
+
+    await worker._reconcile_stale_mail_carry_state(store.resource)      # what the next run does first
+    async with store.factory() as db:
+        assert await db.scalar(select(models.MailFolderDelta.delta_token)) is None
+    await minute_sweep(store)
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, receipt.snapshot_id)).status == models.SnapshotStatus.FAILED
+
+
+async def test_a_drive_whose_last_step_was_cut_off_is_still_completed_by_its_shards(store):
+    """Nothing but a mailbox's carry is left to that step: every file is stored, the cursor was never promoted."""
+    receipt = await completed(store)
+    await shards_done(store, receipt, models.ResourceType.USER_ONEDRIVE, 'ONEDRIVE_FILES', {})
+    await retry_provider(store, receipt, never)
+    await minute_sweep(store)
+    async with store.factory() as db:
+        assert (await db.get(models.Snapshot, receipt.snapshot_id)).status == models.SnapshotStatus.COMPLETED
 
 
 async def test_copy_callback_errors_do_not_loop_on_a_finished_snapshot(store):

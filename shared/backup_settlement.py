@@ -213,6 +213,10 @@ async def recover(db, model, work_id, owner, generation):
         snap.status, snap.completed_at = m.SnapshotStatus.FAILED, now
         snap.extra_data = {**(snap.extra_data or {}), 'copy_required_failed': True,
                            'failure_reason': 'Snapshot finalization exhausted before publication'}
+        if snap.extra_data.get('mail_carry_forward_pending'):
+            # The shards' cursors moved on and the mailbox's unchanged mail was not carried over: never COMPLETED
+            # (reconciler STEP D), and the next run gives those cursors back first, however soon it starts.
+            snap.extra_data = {**snap.extra_data, 'mail_carry_forward_failed': True}
         snap.lease_owner_id = snap.lease_expires_at = None
         await db.flush()
 
