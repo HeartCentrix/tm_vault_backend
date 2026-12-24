@@ -449,3 +449,13 @@ async def test_unknown_competing_parent_cannot_prove_a_legacy_childs_chat(store,
         with pytest.raises(ChatSelectionError, match='CHAT_CHILD_IDENTITY_UNAVAILABLE'):
             await export_scope.resolve(db, resource_id=scope.resource_id,
                 snapshot_ids=[scope.snapshot_id], thread_path=None, item_ids=[], chat_id='chat-a')
+
+
+async def test_the_message_list_of_all_chats_in_an_older_backup(store, snapshot_api, monkeypatch):
+    """Without a chat id the older storage format is read directly."""
+    monkeypatch.setattr(snapshot_api, "_count_session_factory", store.factory)
+    scope = await legacy(store, [("chat-a", "chats/Planning", {}), ("chat-b", "chats/Other", {})])
+    async with store.factory.begin() as db:
+        result = await snapshot_api.list_snapshot_messages(str(scope.snapshot_id), page=1, size=50,
+            chatId=None, folder=None, search=None, presentation=False, db=db)
+    assert {row["externalId"] for row in result["content"]} == {"message-0", "message-1"} and result["totalElements"] == 2
