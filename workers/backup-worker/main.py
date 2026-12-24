@@ -19488,26 +19488,37 @@ class BackupWorker:
 
     async def _note_gaps(self, snapshot, gaps, scope: str = "") -> None:
         """Name ``gaps`` (shared/capture_gaps) on the snapshot; what is owed settles it PARTIAL. ``scope``: the shard or step
-        that found them, whose repeated note replaces its first one. The row is locked: shards add to one note."""
-        if not gaps.note() or snapshot is None:
+        that found them, whose repeated note replaces its first one, also with nothing. The row is locked: shards add to
+        one note."""
+        if snapshot is None or not (gaps.note() or scope in ((getattr(snapshot, "extra_data", None) or {}).get("capture_gap_scopes") or {})):
             return
         async with async_session_factory() as s:
             from shared.copy_workflow import verify_copy_resume
             if not await verify_copy_resume(s):
                 raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before the note of a gap")
-            raw = await s.scalar(text("SELECT extra_data::jsonb->'capture_gap_scopes' FROM snapshots "
-                                      "WHERE id = :sid FOR NO KEY UPDATE"), {"sid": str(snapshot.id)})
-            scopes = {**((json.loads(raw) if isinstance(raw, str) else raw) or {}), scope: gaps.note()[CAPTURE_GAPS_KEY]}
-            note = {"capture_gap_scopes": scopes, CAPTURE_GAPS_KEY: merged_gaps(scopes.values())}
+            stored = await s.scalar(text("SELECT extra_data FROM snapshots WHERE id = :sid FOR NO KEY UPDATE"), {"sid": str(snapshot.id)})
+            stored = (json.loads(stored) if isinstance(stored, str) else stored) or {}
+            scopes, owed = dict(stored.get("capture_gap_scopes") or {}), dict(stored.get("capture_gap_owed") or {})
+            # A partial reason of somebody else stays in front of ours. (By scope: jsonb keeps no order.)
+            ours = "; ".join(owed[key] for key in sorted(owed))
+            known = stored.get(SNAPSHOT_DEGRADED_REASON_KEY) or (getattr(snapshot, "extra_data", None) or {}).get(SNAPSHOT_DEGRADED_REASON_KEY)
+            reason = str(known or "").removesuffix(ours).removesuffix("; ")
+            scopes.pop(scope, None), owed.pop(scope, None)
+            if gaps.note():
+                scopes[scope] = gaps.note()[CAPTURE_GAPS_KEY]
             if gaps.owed:
-                names = [name for row in gaps.note()[CAPTURE_GAPS_KEY].values() for name in row["names"]]
-                note[SNAPSHOT_DEGRADED_REASON_KEY] = (f"{gaps.owed} part(s) not captured, asked for again by the next backup: "
-                                                      f"{', '.join(names)}")[:300]
-            await s.execute(text("UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                                 "|| CAST(:note AS jsonb))::json WHERE id = :sid"), {"sid": str(snapshot.id), "note": json.dumps(note)})
+                names = [name for row in scopes[scope].values() for name in row["names"]]
+                owed[scope] = f"{gaps.owed} part(s) not captured, asked for again by the next backup: {', '.join(names)}"[:300]
+            note = {"capture_gap_scopes": scopes, CAPTURE_GAPS_KEY: merged_gaps(scopes.values()), "capture_gap_owed": owed,
+                    SNAPSHOT_DEGRADED_REASON_KEY: "; ".join(filter(None, [reason, *(owed[key] for key in sorted(owed))]))}
+            gone = [key for key, value in note.items() if not value]
+            note = {key: value for key, value in note.items() if value}
+            await s.execute(text("UPDATE snapshots SET extra_data = ((COALESCE(extra_data::jsonb, '{}'::jsonb) - CAST(:gone AS text[])) "
+                                 "|| CAST(:note AS jsonb))::json WHERE id = :sid"),
+                            {"sid": str(snapshot.id), "note": json.dumps(note), "gone": gone})
             await s.commit()
         # The terminal write persists the in-memory extra_data, not row-only keys.
-        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
+        snapshot.extra_data = {**{k: v for k, v in (getattr(snapshot, "extra_data", None) or {}).items() if k not in gone}, **note}
 
     async def _note_part_failed(self, snapshot, part: str, exc: Exception) -> None:
         """A whole part of a group or team (its mail, its channels, its site) was not backed up: named, and PARTIAL unless
