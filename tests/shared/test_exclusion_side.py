@@ -24,8 +24,9 @@ def _written_keys():
     folders = set(re.findall(r'kind="([a-z_]+)"', worker)) | set(re.findall(r'f"(hidden_folder_refused_)', worker))
     gaps = set(re.findall(r"gap_kind = '\w+', '(\w+)'|gap_kind='(\w+)'|fail_items\([^\n]*'(\w+)'\)|(?<!row\.)gap_kind,?'?,? ?'(\w+)'", archive))
     gaps = {k for found in gaps for k in found if k}
-    assert len(mail) >= 5 and len(gaps) >= 12 and len(_EXCLUSION_REASONS) >= 8, (mail, gaps)   # the patterns still find them
-    return {*_EXCLUSION_REASONS, *_NOTED_REASON, *mail, *folders, *gaps}
+    parts = set(re.findall(r'"(part_\w+)', _source("shared/capture_gaps.py")))
+    assert len(mail) >= 5 and len(gaps) >= 12 and len(_EXCLUSION_REASONS) >= 8 and len(parts) >= 2, (mail, gaps, parts)   # the patterns still find them
+    return {*_EXCLUSION_REASONS, *_NOTED_REASON, *mail, *folders, *gaps, *parts}
 
 
 def test_every_reason_the_code_can_write_has_a_side_and_a_label():
@@ -46,6 +47,8 @@ def test_every_reason_the_code_can_write_has_a_side_and_a_label():
     ("sharepoint_page", 400, "invalidRequest", NONE), ("external_reference", None, None, NONE), ("not_found", 404, "itemNotFound", NONE),
     ("teams_compliance_copies", None, None, NONE), ("source_gone_404", None, None, NONE), ("link_kept", None, None, NONE),
     ("group_attachments_left", None, None, BACKUP), ("upload_failed", None, None, BACKUP), ("chat_incomplete", None, None, BACKUP),
+    ("part_not_read_403", None, None, MICROSOFT), ("part_not_read_400", None, None, UNCLASSIFIED), ("part_not_read", None, None, UNCLASSIFIED),
+    ("part_not_read_503", None, None, BACKUP), ("part_not_read_401", None, None, BACKUP), ("part_unfinished", None, None, BACKUP),
 ])
 def test_sides(key, status, code, side):
     assert exclusion_side(key, status, code) == side

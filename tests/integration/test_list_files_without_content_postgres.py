@@ -7,6 +7,7 @@ from test_chat_catalogue_postgres import store
 from test_copy_worker_handoff_postgres import bw
 from test_site_run_finished_by_another_turn_postgres import run
 from shared import models, provider_work
+from shared.batch_rollup import snapshot_issue_details
 from shared.storage_bootstrap import _NOTIFY_TRIGGER_STATEMENTS
 
 pytestmark = pytest.mark.integration
@@ -106,3 +107,21 @@ async def test_a_file_that_was_not_read_is_asked_for_by_every_run_until_it_is_th
     assert (await backup())[::2] == ("COMPLETED", True)
     library.asked = 0
     assert (await backup())[::2] == ("COMPLETED", True) and library.asked == 0      # read once, as before
+
+
+@pytest.mark.parametrize("page_status", [0, 2, None])
+async def test_a_page_design_microsoft_lists_and_does_not_have_is_named_and_the_run_is_complete(run, backup, page_status):
+    Library(MASTER, page_status).install(run.site).answer = _status(404)
+    status, extra, stored = await backup()
+    assert (status, stored) == ("COMPLETED", False)
+    assert extra["capture_gaps"] == {"part_not_read_404": {"count": 1, "names": [MASTER]}}
+    shown = snapshot_issue_details({"status": status, "capture_gaps": extra["capture_gaps"]}, None)
+    assert [(r["side"], r["examples"], r["count"]) for r in shown["archiveItemErrors"]] == [("microsoft", [MASTER], 1)]
+    assert "1 item refused or limited by Microsoft" in shown["exclusionSummary"]
+
+
+async def test_an_untouched_template_is_left_out_without_a_word_as_before(run, backup):
+    library = Library(MASTER, 1).install(run.site)
+    library.answer = _status(404)
+    status, extra, _ = await backup()
+    assert status == "COMPLETED" and "capture_gaps" not in extra

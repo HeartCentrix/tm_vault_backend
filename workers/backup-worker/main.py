@@ -52,6 +52,7 @@ except ImportError:
 
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
 from shared import provider_error, resource_progress  # noqa: E402
+from shared.capture_gaps import CaptureGaps, KEY as CAPTURE_GAPS_KEY, merged as merged_gaps, persistent  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
 
 # This worker logs via print(); shared.* modules log via logging. Without a
@@ -5261,7 +5262,7 @@ def record_sp_rest_failure(
     stats: Dict[str, Any], server_relative_url: Optional[str],
     exc: BaseException, file_info: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Count missing required bytes, separating catalog templates.
+    """Count missing required bytes, separating catalog templates and catalog files Microsoft does not have.
 
     Both buckets count toward incomplete coverage; neither advances a drive
     delta cursor because this is the independent REST list traversal.
@@ -5269,6 +5270,9 @@ def record_sp_rest_failure(
     if is_ghosted_catalog_file(server_relative_url, exc, file_info):
         stats["rest_ghosted"] = int(stats.get("rest_ghosted", 0) or 0) + 1
         return "ghosted"
+    if (_SHAREPOINT_CATALOG_MARKER in (server_relative_url or "")
+            and getattr(getattr(exc, "response", None), "status_code", None) == 404):
+        return "refused"   # listed, and Microsoft says it is not there: its last word, named on the run
     stats["rest_fail"] = int(stats.get("rest_fail", 0) or 0) + 1
     return "failed"
 
@@ -19443,6 +19447,40 @@ class BackupWorker:
         snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
         return True
 
+    async def _note_gaps(self, snapshot, gaps, scope: str = "") -> None:
+        """Name ``gaps`` (shared/capture_gaps) on the snapshot; what is owed settles it PARTIAL. ``scope``: the shard or step
+        that found them, whose repeated note replaces its first one, also with nothing. The row is locked: shards add to
+        one note."""
+        if snapshot is None or not (gaps.note() or scope in ((getattr(snapshot, "extra_data", None) or {}).get("capture_gap_scopes") or {})):
+            return
+        async with async_session_factory() as s:
+            from shared.copy_workflow import verify_copy_resume
+            if not await verify_copy_resume(s):
+                raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before the note of a gap")
+            stored = await s.scalar(text("SELECT extra_data FROM snapshots WHERE id = :sid FOR NO KEY UPDATE"), {"sid": str(snapshot.id)})
+            stored = (json.loads(stored) if isinstance(stored, str) else stored) or {}
+            scopes, owed = dict(stored.get("capture_gap_scopes") or {}), dict(stored.get("capture_gap_owed") or {})
+            # A partial reason of somebody else stays in front of ours. (By scope: jsonb keeps no order.)
+            ours = "; ".join(owed[key] for key in sorted(owed))
+            known = stored.get(SNAPSHOT_DEGRADED_REASON_KEY) or (getattr(snapshot, "extra_data", None) or {}).get(SNAPSHOT_DEGRADED_REASON_KEY)
+            reason = str(known or "").removesuffix(ours).removesuffix("; ")
+            scopes.pop(scope, None), owed.pop(scope, None)
+            if gaps.note():
+                scopes[scope] = gaps.note()[CAPTURE_GAPS_KEY]
+            if gaps.owed:
+                names = [name for row in scopes[scope].values() for name in row["names"]]
+                owed[scope] = f"{gaps.owed} part(s) not captured, asked for again by the next backup: {', '.join(names)}"[:300]
+            note = {"capture_gap_scopes": scopes, CAPTURE_GAPS_KEY: merged_gaps(scopes.values()), "capture_gap_owed": owed,
+                    SNAPSHOT_DEGRADED_REASON_KEY: "; ".join(filter(None, [reason, *(owed[key] for key in sorted(owed))]))}
+            gone = [key for key, value in note.items() if not value]
+            note = {key: value for key, value in note.items() if value}
+            await s.execute(text("UPDATE snapshots SET extra_data = ((COALESCE(extra_data::jsonb, '{}'::jsonb) - CAST(:gone AS text[])) "
+                                 "|| CAST(:note AS jsonb))::json WHERE id = :sid"),
+                            {"sid": str(snapshot.id), "note": json.dumps(note), "gone": gone})
+            await s.commit()
+        # The terminal write persists the in-memory extra_data, not row-only keys.
+        snapshot.extra_data = {**{k: v for k, v in (getattr(snapshot, "extra_data", None) or {}).items() if k not in gone}, **note}
+
     async def _refused_hidden_folder(self, graph_client, user_id, snapshot, folder_tree, fid, exc) -> bool:
         """True, and named in the snapshot's details, when Microsoft refuses to read a hidden folder: ``exc``, and the
         same answer when the folder is asked again from its start (so a dead cursor is not a refusal). Such a folder was
@@ -32388,6 +32426,7 @@ class BackupWorker:
         # (site id, list id) whose REST read or a row failed this run: not marked complete, so a PARTIAL
         # snapshot's next run re-reads only these lists (_previous_sp_lists).
         sp_lists_incomplete: Set[Tuple[str, str]] = set()
+        refused_files = CaptureGaps()
         # Files whose last occurrence in this turn's listing is a deletion (_replace_older_file_row).
         snapshot._listed_deleted = set()
         _sp_earlier_files = await _stored_by_an_earlier_turn(snapshot.id, "FILE")
@@ -32928,6 +32967,8 @@ class BackupWorker:
                       f"{type(exc).__name__}: {exc}")
             if work.get("failed"):
                 sp_lists_incomplete.add((work["site_id"], work["lst_id"]))
+            if work.get("refused"):
+                refused_files.add(work["refused"], kind="part_not_read_404")
 
         # --- Orchestrate --------------------------------------------------
         # Drive consumers: big pool — each one blocks on self.backup_semaphore
@@ -32956,6 +32997,7 @@ class BackupWorker:
             if isinstance(result, BaseException):
                 stats["enum_fail"] += 1
                 logger.warning("SharePoint producer failed: %s", type(result).__name__)
+        await self._note_gaps(snapshot, refused_files, f"{(_PARTITION_LEASE_CTX.get() or {}).get('partition_id') or 'site'} lists")
         if _sp_owns_inventory:
             try:
                 await self._mark_sp_lists_complete(snapshot.id, sp_lists_incomplete)
@@ -33334,12 +33376,15 @@ class BackupWorker:
                     content_hash = None
                     # Record possible template-backed files separately; missing
                     # required bytes still leave incomplete coverage.
-                    if record_sp_rest_failure(stats, srv_rel, exc, file_info) == "ghosted":
+                    kind = record_sp_rest_failure(stats, srv_rel, exc, file_info)
+                    if kind == "ghosted":
                         ghosted = True
                         print(f"[{self.worker_id}]   [SP_LIST_GHOSTED] "
                               f"{site_label}/{display}/{name}: no content "
                               f"stream — metadata captured; required "
                               f"content remains unavailable")
+                    elif kind == "refused":
+                        work["refused"] = srv_rel
                     else:
                         work["failed"] = True   # the list is incomplete: re-read next run
                         print(f"[{self.worker_id}]   [SP_LIST_STREAM FAIL] "

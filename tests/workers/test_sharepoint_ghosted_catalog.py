@@ -153,9 +153,14 @@ def test_catalog_404_is_recorded_as_ghosted_not_as_a_failure():
 @pytest.mark.parametrize("file", [None, {}, {"CustomizedPageStatus": 0}, {"CustomizedPageStatus": 2}], ids=["no metadata", "not said", "own file", "customized"])
 def test_a_catalog_file_that_may_be_the_customers_own_is_a_failure(file):
     """The page design a customer made lies under _catalogs too (CustomizedPageStatus 2, or 0 for a file that never was a
-    template). Without its content the site is not complete."""
+    template). Cut short or not answered, it is asked for again and the site is not complete. A 404 for a file Microsoft
+    lists is its last word: the run names the file and stays complete."""
     from shared.provider_read import ProviderReadError
-    for exc in (_http_error(404, _CATALOG_URL), ProviderReadError("content_length_mismatch")):
+    for exc in (ProviderReadError("content_length_mismatch"), _http_error(403, _CATALOG_URL), _http_error(503, _CATALOG_URL),
+                httpx.ReadTimeout("")):
         stats = {}
         assert _bw.record_sp_rest_failure(stats, _CATALOG_URL, exc, file) == "failed"
         assert _bw.sharepoint_total_failures(stats) == 1
+    stats = {}
+    assert _bw.record_sp_rest_failure(stats, _CATALOG_URL, _http_error(404, _CATALOG_URL), file) == "refused"
+    assert _bw.sharepoint_total_failures(stats) == 0
