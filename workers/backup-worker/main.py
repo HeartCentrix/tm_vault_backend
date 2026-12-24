@@ -7637,7 +7637,7 @@ class BackupWorker:
                     from shared.copy_workflow import verify_copy_resume
                     if not await verify_copy_resume(_s):
                         raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before cursor mirror write")
-                    if (gated or drained_fids) and not await _may_move_cursor(_s):
+                    if not await _may_move_cursor(_s):
                         gated, drained_fids = {}, set()
                     r = await _s.get(Resource, resource_id)
                     if r is None and _evicted:

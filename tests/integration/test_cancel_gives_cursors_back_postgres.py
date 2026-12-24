@@ -364,6 +364,48 @@ async def test_a_worker_that_has_not_noticed_the_cancel_moves_no_mail_cursor(wor
     assert "moved" not in str((await world.ops.row(models.Resource, world.rid)).extra_data)
 
 
+@pytest.mark.parametrize("world", [MAIL], indirect=True)
+async def test_throwing_a_bad_mail_cursor_away_does_not_bring_the_cancelled_runs_back(world, monkeypatch):
+    """That write puts back the whole of resources.metadata as it was read; the cancel had taken cursors out meanwhile."""
+    worker, module = world.worker, sys.modules[type(world.worker).__module__]
+    monkeypatch.setattr(world.ops.js, "CANCEL_LOCK_WAIT_S", 1)
+    jid, cancels = await world.start(), []
+    sid = await world.ops.snapshot(jid, world.rid, SnapshotStatus.IN_PROGRESS, "new", ago=timedelta(minutes=1), kind="EMAIL")
+
+    async def write(tokens, **more):
+        with module._cursor_run(sid):
+            await worker._persist_mail_delta_state(world.rid, new_tokens=tokens, ok_token_keys=set(tokens), drained_fids=set(tokens),
+                                                   fingerprints_now=dict.fromkeys(tokens, "1|0|0"), **more)
+    await write({"a": "moved", "b": "moved"})
+
+    class Session:
+        """The cancel comes when the write has read the resource and has not written it yet."""
+        def __init__(self):
+            self.session = world.ops.store.factory()
+
+        async def __aenter__(self):
+            session = await self.session.__aenter__()
+            get = session.get
+
+            async def read(model, *args, **kwargs):
+                row = await get(model, *args, **kwargs)
+                if model is models.Resource and not cancels:
+                    cancels.append(asyncio.create_task(world.ops.cancel(jid)))
+                    await asyncio.sleep(0.5)
+                return row
+            session.get = read
+            return session
+
+        async def __aexit__(self, *args):
+            return await self.session.__aexit__(*args)
+    monkeypatch.setattr(module, "async_session_factory", Session)
+    await write({}, evicted_token_keys={"a"})
+    await cancels[0]
+    assert (await world.ops.row(models.Job, jid)).status == JobStatus.CANCELLED
+    assert "moved" not in str((await world.ops.row(models.Resource, world.rid)).extra_data)
+    assert await worker._load_mail_folder_deltas(world.rid) == {}
+
+
 @pytest.mark.parametrize("stored", [True, False])
 @pytest.mark.parametrize("key, kind, item", [
     ("delta_token", ResourceType.TEAMS_CHAT_EXPORT, "TEAMS_CHAT_MESSAGE"), ("chat_delta_tokens", ResourceType.TEAMS_CHAT, "TEAMS_CHAT_MESSAGE"),
