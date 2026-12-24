@@ -60,6 +60,7 @@ def _assert_graph_target(url: str) -> None:
         raise ValueError(f"refusing credentialed request to non-allowlisted host {h}")
 
 from shared import resource_progress
+from shared.exclusion_side import BACKUP, exclusion_side
 from shared.provider_read import ProviderReadBudget, ProviderReadError
 from shared.power_bi_client import PowerBIClient
 from shared.graph_ratelimit import (
@@ -326,6 +327,15 @@ LINK_PROVIDERS = ("other", "oneDriveBusiness", "oneDriveConsumer", "dropbox")
 
 
 
+class Discovered(list):
+    """Discovery rows. ``incomplete``: the resource types a list of which failed, so a row that is missing proves nothing:
+    the resource must not be taken for gone, or its backups stop without a word."""
+
+    def __init__(self):
+        super().__init__()
+        self.incomplete: Set[str] = set()
+
+
 def _http_status(exc: BaseException):
     """HTTP status carried by a Graph error (httpx.HTTPStatusError or ProviderReadError), else None."""
     code = getattr(exc, "status_code", None)
@@ -333,6 +343,11 @@ def _http_status(exc: BaseException):
         code = getattr(getattr(exc, "response", None), "status_code", None)
     return code if isinstance(code, int) else None
 
+
+def _unproven(result) -> bool:
+    """A probe that ended in a passing failure (connection, throttle, sign-in, server error), not in an answer."""
+    status = _http_status(result) if isinstance(result, BaseException) else 404
+    return status is None or exclusion_side("part_not_read", status) == BACKUP
 
 
 async def _expanded_files(graph, url, parent_id, *, mail=False, select=None):
@@ -2670,7 +2685,7 @@ class GraphClient:
         Power BI is orthogonal and still uses PowerBIClient (different REST
         surface, different scope)."""
         from shared.power_platform_client import PowerPlatformClient
-        resources = []
+        resources = Discovered()
 
         pp = PowerPlatformClient(
             client_id=self.client_id,
@@ -2684,6 +2699,7 @@ class GraphClient:
             environments = envs_data.get("value", []) if isinstance(envs_data, dict) else []
         except Exception as e:
             print(f"[discover_power_platform] list_environments failed: {e}")
+            resources.incomplete |= {"POWER_APPS", "POWER_AUTOMATE"}
             environments = []
 
         for env in environments:
@@ -2733,6 +2749,7 @@ class GraphClient:
                     })
             except Exception as e:
                 print(f"[discover_power_platform] list_apps failed for env {env_id}: {e}")
+                resources.incomplete.add("POWER_APPS")
 
             # 3. Power Automate flows in this environment
             try:
@@ -2756,6 +2773,7 @@ class GraphClient:
                     })
             except Exception as e:
                 print(f"[discover_power_platform] list_flows failed for env {env_id}: {e}")
+                resources.incomplete.add("POWER_AUTOMATE")
 
         # 4. Tenant-level DLP policies
         try:
@@ -2780,6 +2798,7 @@ class GraphClient:
                 })
         except Exception as e:
             print(f"[discover_power_platform] list_dlp_policies failed: {e}")
+            resources.incomplete.add("POWER_DLP")
 
         # 5. Discover Power BI workspaces via Power BI REST API
         try:
@@ -2812,12 +2831,13 @@ class GraphClient:
                 })
         except Exception as e:
             print(f"Error discovering Power BI workspaces: {e}")
+            resources.incomplete.add("POWER_BI")
 
         return resources
 
     async def discover_planner(self) -> List[Dict[str, Any]]:
         """Discover Planner-capable group containers that actually have plans."""
-        resources = []
+        resources = Discovered()
         groups = await self.discover_groups()
         semaphore = asyncio.Semaphore(8)
 
@@ -2840,8 +2860,6 @@ class GraphClient:
                     if exc.response.status_code in (403, 404):
                         return None
                     raise
-                except Exception:
-                    return None
 
             plan_list = plans.get("value", [])
             if not plan_list:
@@ -2868,11 +2886,13 @@ class GraphClient:
         for result in results:
             if isinstance(result, dict):
                 resources.append(result)
+            elif _unproven(result):
+                resources.incomplete.add("PLANNER")
         return resources
 
     async def discover_todo(self) -> List[Dict[str, Any]]:
         """Discover users whose To Do workload is accessible."""
-        resources = []
+        resources = Discovered()
         users = await self.discover_users()
         semaphore = asyncio.Semaphore(10)
 
@@ -2888,8 +2908,6 @@ class GraphClient:
                     if exc.response.status_code in (403, 404):
                         return None
                     raise
-                except Exception:
-                    return None
 
             list_items = lists.get("value", [])
             if not list_items:
@@ -2920,6 +2938,8 @@ class GraphClient:
         for result in results:
             if isinstance(result, dict):
                 resources.append(result)
+            elif _unproven(result):
+                resources.incomplete.add("TODO")
         return resources
     
     async def discover_all(self) -> List[Dict[str, Any]]:
