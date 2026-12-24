@@ -1382,10 +1382,10 @@ async def _list_activities_batch_v2(
             where_clauses.append("b.tenant_id = cast(:tid AS uuid)")
             params["tid"] = tenantId
         if start_date:
-            where_clauses.append("b.created_at >= cast(:sd AS timestamp)")
+            where_clauses.append("b.created_at >= cast(cast(:sd AS text) AS timestamp)")   # bound as it came: text
             params["sd"] = start_date
         if end_date:
-            where_clauses.append("b.created_at <= cast(:ed AS timestamp)")
+            where_clauses.append("b.created_at <= cast(cast(:ed AS text) AS timestamp)")
             params["ed"] = end_date
         rows = (await session.execute(text(f"""
             SELECT
