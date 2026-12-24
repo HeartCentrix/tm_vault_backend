@@ -7866,6 +7866,10 @@ class GraphClient:
                         nxt = await self._upload_session_next_offset(client, upload_url)
                         if nxt is not None and nxt >= end + 1:
                             break
+                    if r.status_code == 412:
+                        # It overlapped a write of Exchange itself on the new message, as other writes do. Nothing
+                        # was attached: the caller sends the attachment again, in a new session.
+                        r.raise_for_status()
                     if r.status_code not in (200, 201, 202):
                         raise RuntimeError(
                             f"uploadSession chunk failed at {start}-{end}: HTTP {r.status_code}"

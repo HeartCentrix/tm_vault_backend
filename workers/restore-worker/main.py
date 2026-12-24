@@ -4486,18 +4486,18 @@ class RestoreWorker:
                     if not isinstance(inner, dict) or not inner:
                         att_failed += 1
                         continue
-                    await graph_client.post_small_attachment(user_id, new_id, {
+                    await MailRestoreEngine._throttled(lambda: graph_client.post_small_attachment(user_id, new_id, {
                         "@odata.type": "#microsoft.graph.itemAttachment",
                         "name": att.name or "attachment",
                         "item": inner,
-                    })
+                    }))
                 elif "referenceattachment" in kind:
                     source_url = ed.get("source_url")
                     if not source_url:
                         att_failed += 1
                         continue
-                    await graph_client.post_link_attachment(
-                        user_id, new_id, att.name or "attachment", source_url, ed.get("link"))
+                    await MailRestoreEngine._throttled(lambda: graph_client.post_link_attachment(
+                        user_id, new_id, att.name or "attachment", source_url, ed.get("link")))
                 else:
                     import base64 as _b64
                     att_payload = {
@@ -4510,7 +4510,8 @@ class RestoreWorker:
                     cid = ed.get("content_id") or ed.get("contentId")
                     if cid:
                         att_payload["contentId"] = cid.strip("<>")
-                    await graph_client.post_small_attachment(user_id, new_id, att_payload)
+                    await MailRestoreEngine._throttled(
+                        lambda: graph_client.post_small_attachment(user_id, new_id, att_payload))
             except Exception as e:
                 print(f"[{self.worker_id}] attachment replay failed {att.name}: {type(e).__name__}: {e}")
                 provider_error.note(e, "restore_mail_attachment", item=getattr(att, "id", None))
@@ -5644,14 +5645,15 @@ class RestoreWorker:
         options = {"content_type": meta.get("content_type"), "is_inline": inline}
         if meta.get("content_id"):
             options["content_id"] = meta["content_id"]
+        from mail_restore import MailRestoreEngine
         if len(content) >= 3 * 1024 * 1024:
-            await graph.upload_large_attachment(
+            await MailRestoreEngine._throttled(lambda: graph.upload_large_attachment(
                 user_id, event_id, name, len(content), content, parent="events", **options,
-            )
+            ))
             return
-        result = await graph.attach_file_to_event(
+        result = await MailRestoreEngine._throttled(lambda: graph.attach_file_to_event(
             user_id=user_id, event_id=event_id, name=name, content_bytes=content, **options,
-        )
+        ))
         if result is None:
             raise RuntimeError("Microsoft refused the attachment upload")
 
