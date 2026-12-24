@@ -33341,6 +33341,7 @@ class BackupWorker:
                               f"stream — metadata captured; required "
                               f"content remains unavailable")
                     else:
+                        work["failed"] = True   # the list is incomplete: re-read next run
                         print(f"[{self.worker_id}]   [SP_LIST_STREAM FAIL] "
                               f"{site_label}/{display}/{name}: "
                               f"{type(exc).__name__}: {exc}")
