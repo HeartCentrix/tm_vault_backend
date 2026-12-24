@@ -221,6 +221,19 @@ async def test_an_answer_that_passes_does_not_use_up_the_message(store, monkeypa
     assert broker.dead == [] and len(broker.acked) == 1 and len(tries) == 3
 
 
+async def test_a_fault_of_the_message_itself_is_not_repeated_in_place(store, monkeypatch, worker_module):
+    broker = Broker({"jobId": str(uuid4()), "resourceIds": [str(uuid4())]})
+    worker = make_worker(worker_module, monkeypatch, store.factory, broker, store.backend)
+    tries = []
+
+    async def fails(message):
+        tries.append(1)
+        raise ValueError("the message is wrong")
+    worker._enqueue_provider_message = fails
+    await asyncio.wait_for(worker.consume_queue("backup.urgent", 4), 60)
+    assert len(broker.dead) == 1 and len(tries) == 2        # once per delivery, as before
+
+
 async def test_a_message_that_fails_with_the_database_up_still_ends_with_the_dead_letters(store, monkeypatch, worker_module):
     broker = Broker({"jobId": str(uuid4()), "resourceIds": [str(uuid4())]})
     worker = make_worker(worker_module, monkeypatch, store.factory, broker, store.backend)

@@ -192,6 +192,22 @@ async def test_a_later_copy_that_gets_everything_no_longer_names_anything(world,
     assert (snap.dr_replication_status, snap.dr_error) == ("replicated", None)
 
 
+async def test_an_object_of_an_older_backup_in_the_other_container_is_copied_too(world, dr):
+    """Mail has moved from one container to another over time: the copy looks in the second when the first has nothing."""
+    sid = await world.snapshot(ResourceType.USER_MAIL, ("EMAIL_ATTACHMENT", "old.pdf", "mailbox", True))
+    await dr.scan()
+    assert (await world.row(models.Snapshot, sid)).dr_replication_status == "replicated"
+    assert set(dr.copied) == {(world.container("mailbox") + "-dr", f"{sid}/old.pdf")}
+
+
+async def test_the_legal_hold_is_set_where_the_copy_is(world, dr):
+    sid = await world.snapshot(ResourceType.SHAREPOINT_SITE, ("SHAREPOINT_FILE", "Home.aspx", "sharepoint", True))
+    async with world.store.factory.begin() as db:
+        (await db.get(models.Tenant, world.store.tenant)).extra_data = {"legal_hold_enabled": True}
+    await dr.scan()
+    assert dr.held == [(world.container("sharepoint") + "-dr", f"{sid}/Home.aspx")] == list(dr.copied)
+
+
 @pytest.fixture
 async def loaded_router(world, monkeypatch):
     """The storage router, loaded from the database as the worker loads it when it starts."""
@@ -275,6 +291,16 @@ async def test_the_clean_up_asks_for_one_container_per_backup(world, monkeypatch
     await sweep(world)
     assert await world.row(models.Snapshot, sid) is None
     assert sorted(asked) == sorted((world.container(only), f"{sid}/{name}") for name in (*(row[1] for row in GROUP), "pic.png"))
+
+
+async def test_the_clean_up_keeps_a_file_a_chat_links(world):
+    sid = await world.snapshot(ResourceType.USER_ONEDRIVE, ("ONEDRIVE_FILE", "linked.docx", "files", True),
+                               ("ONEDRIVE_FILE", "own.docx", "files", True), **CANCELLED)
+    async with world.store.factory.begin() as db:
+        db.add(models.ChatBlobObject(tenant_id=world.store.tenant, backend_id=world.store.backend, state="LIVE", size=1,
+                                     container=world.container("files"), path=f"{sid}/linked.docx", sha256="0" * 64))
+    await sweep(world)
+    assert set(world.objects) == {(world.container("files"), f"{sid}/linked.docx")}
 
 
 async def test_the_clean_up_never_deletes_what_another_backup_still_reads(world):

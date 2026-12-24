@@ -110,6 +110,24 @@ async def test_a_complete_download_names_nothing(download):
     assert out.manifest["failed_items"] == [] and out.result["status"] == "done"
 
 
+async def test_a_whole_part_that_cannot_be_written_is_named(download, monkeypatch):
+    import pst_export
+
+    async def broken(self, **kwargs):
+        raise RuntimeError("no space left on device")
+    monkeypatch.setattr(pst_export.MailPstWriter, "write", broken)
+    out = await download.run(_mail(download.store, "One"), _mail(download.store, "Two"), _file(download.store, "FILE", "gone.docx", 9))
+    assert out.named == {"One": "no space left on device", "Two": "no space left on device", "gone.docx": "missing in the backup storage"}
+
+
+async def test_an_archive_message_that_was_not_converted_is_named(download):
+    raw = _file(download.store, "ARCHIVE_ITEM", "Old letter", 900)      # still the archive's own format, no message in the row
+    download.store.put("files", "b/Plan.docx", b"PLAN")
+    out = await download.run(raw, _file(download.store, "FILE", "Plan.docx", 4), types={"EMAIL", "ARCHIVE_ITEM"})
+    assert out.named == {"Old letter": "could not be converted from the archive format"}
+    assert out.manifest["failed_counts_by_type"]["ARCHIVE_ITEM"] == 1
+
+
 async def test_a_file_is_read_from_the_storage_its_row_names(download, monkeypatch):
     """After a change of the storage, or with several buckets, a file is not where today's backups go."""
     from shared.azure_storage import azure_storage_manager

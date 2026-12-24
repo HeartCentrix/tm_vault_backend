@@ -82,6 +82,52 @@ async def csv_rows(activity, db, day):
     return len(list(csv.reader(io.StringIO(body)))) - 1
 
 
+async def test_a_status_filter_finds_a_run_far_down_the_list(db, activity):
+    for n in range(4):
+        await click(db, timedelta(hours=n))
+    failed = await click(db, timedelta(days=9), "FAILED", 1, "FAILED", "FAILED")
+    got = await activity(status="Failed", size=2)
+    assert [row["id"] for row in got["items"]] == [failed] and got["total"] == 1
+
+
+async def test_the_details_count_only_the_jobs_of_the_date_range(db, activity):
+    """One run with a job on each side of the start date."""
+    batch, user = str(uuid4()), await db.resource("ENTRA_USER")
+    early, late = [await db.job("B", ago=timedelta(days=days), resource_ids=[user], spec={"batch_id": batch}) for days in (9, 2)]
+    start = (datetime.utcnow() - timedelta(days=5)).date().isoformat()
+    [row] = (await activity(start_date=start))["items"]
+    assert row["id"] == batch and row["jobIds"] == [str(late)]
+    [row] = (await activity())["items"]
+    assert sorted(row["jobIds"]) == sorted([str(early), str(late)])
+
+
+async def test_a_slow_read_of_the_details_is_said(db, activity, monkeypatch):
+    """The page then lacks its backups; the page shows a note for it."""
+    from shared import batch_rollup
+    real = batch_rollup.build_batch_rollup_query
+    monkeypatch.setattr(activity.api, "ACTIVITY_ROLLUP_TIMEOUT_MS", 300)
+    monkeypatch.setattr(batch_rollup, "build_batch_rollup_query",
+                        lambda **ask: text("SELECT 1 FROM pg_sleep(5) WHERE random() < 0") if ask.get("batch_ids") else real(**ask))
+    await db.job("B", ago=timedelta(hours=1), resource_ids=[await db.resource("ENTRA_USER")], spec={"batch_id": str(uuid4())})
+    got = await activity()
+    assert got["items"] == [] and got["total"] == 1 and got["backup_rollup_timed_out"] is True
+
+
+async def test_a_run_of_one_user_has_the_users_name(db, activity):
+    one, two = await click(db, timedelta(hours=1)), await click(db, timedelta(hours=2), users=2)
+    named = {row["id"]: row["object"] for row in (await activity())["items"]}
+    assert named == {one: "ENTRA_USER 1", two: "2 users"}
+
+
+async def test_beyond_the_limit_the_newest_runs_are_shown(db, activity, monkeypatch):
+    monkeypatch.setattr(activity.api, "ACTIVITY_SCAN_CAP", 5)
+    user, runs = await db.resource("ENTRA_USER"), [str(uuid4()) for _ in range(40)]
+    for n, batch in sorted(enumerate(runs), key=lambda pair: pair[1]):      # stored in no order
+        await db.job("B", ago=timedelta(hours=n), resource_ids=[user], spec={"batch_id": batch})
+    got = await activity()
+    assert [row["id"] for row in got["items"]] == runs[:5] and got["total_capped"]
+
+
 async def test_the_details_are_planned_for_the_shown_runs_each_time(db, activity, monkeypatch):
     """From the 6th use on Postgres may reuse one plan for any ids, made for many: a page of 500 took 11 s, not 0.2 s."""
     for n in range(3):
