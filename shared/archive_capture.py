@@ -491,6 +491,8 @@ class ArchiveCapture:
                 Item.capture_generation == self.generation, Item.state == 'exporting').values(state='export_pending'))
 
     async def _location(self, db, base):
+        if base != self.main:
+            await self.mark_not_for_older_builds(db)
         key = digest(base, '', 'root')
         existing = await db.get(Folder, (self.fence.snapshot_id, self.generation, key))
         if existing:
@@ -503,6 +505,16 @@ class ArchiveCapture:
             state='unresolved' if over else 'pending', gap_kind='location_cap' if over else None))
         await db.flush()
         return not over
+
+    async def mark_not_for_older_builds(self, db, reason='archive_read_where_listed'):
+        """Older builds must not measure themselves against this run (_NOT_FOR_OLDER_BUILDS). Marked as soon as it is known,
+        not when the run is published: after a rollback an older build may publish it. ``reason``: the extra_data key by which
+        COPY_SOURCE_ELIGIBLE of this build still accepts the backup. Any number of times, with any reason; the caller holds
+        the snapshot row (lock)."""
+        snap = await db.get(Snapshot, self.fence.snapshot_id)
+        extra, mark = snap.extra_data or {}, {'chat_carry_forward_failed': True, reason: True}
+        if not mark.keys() <= extra.keys():
+            snap.extra_data = {**extra, **mark}
 
     async def add_location(self, base):
         async with self.factory.begin() as db:
@@ -716,6 +728,7 @@ class ArchiveCapture:
                 await self.lock(db)
                 if not await self._several(db):
                     return False
+                await self.mark_not_for_older_builds(db)    # an older build may have found the second mailbox
                 key = (self.fence.snapshot_id, self.generation, digest(self.main, '', 'tree'))
                 tree = await db.get(Folder, key)
                 if tree is None:
