@@ -697,7 +697,8 @@ async def test_the_older_chat_writers_cursors_go_with_the_run(ops):
 
 
 # ── Azure databases export the rows changed since resources.last_backup_at ──
-async def test_a_cancelled_azure_database_export_does_not_move_its_starting_point(ops, monkeypatch):
+async def azure_worker(ops, monkeypatch, backup):
+    """The Azure worker; ``backup`` stands in for the PostgreSQL export."""
     handlers = {"vm_handler": "VmBackupHandler", "sql_handler": "SqlBackupHandler", "sql_restore_handler": "SqlRestoreHandler",
                 "vm_restore_handler": "VmRestoreHandler", "postgres_handler": "PostgresBackupHandler",
                 "postgres_restore_handler": "PostgresRestoreHandler"}
@@ -712,19 +713,50 @@ async def test_a_cancelled_azure_database_export_does_not_move_its_starting_poin
     monkeypatch.setattr(azure, "async_session_factory", ops.store.factory)
     async with ops.store.engine.begin() as db:      # as in an upgraded database: this worker names no storage backend
         await db.execute(text("ALTER TABLE snapshots ALTER COLUMN backend_id DROP NOT NULL"))
+    worker = azure.AzureWorkloadWorker.__new__(azure.AzureWorkloadWorker)
+    worker.worker_id, worker.pg_handler = "test", SimpleNamespace(backup=backup)
+    return worker
+
+
+@pytest.mark.parametrize("counting", [0.5, 2.5], ids=lambda s: f"the cancel holds the job for {s} s")
+async def test_an_azure_export_that_ends_while_its_job_is_cancelled_does_not_block_the_cancel(ops, monkeypatch, counting):
+    """Both write the job and the snapshot. In different order that is a deadlock: the cancel answered 500, or the export's
+    outcome was written over it."""
+    rid = await ops.resource(ResourceType.AZURE_POSTGRESQL)
+    jid, tasks, holds = await ops.job(rid, status=JobStatus.QUEUED), [], asyncio.Event()
+    count_items = ops.js.cancel_copy_work
+
+    async def slowly(*args, **kwargs):      # the first thing the cancel does once it has the job
+        holds.set()
+        await asyncio.sleep(counting)
+        return await count_items(*args, **kwargs)
+    monkeypatch.setattr(ops.js, "cancel_copy_work", slowly)
+
+    async def backup(resource, tenant, snapshot, message):
+        resource.extra_data = {**(resource.extra_data or {}), "last_full_backup_at": "now"}     # as both database handlers do
+        snapshot.extra_data = {"server_name": "s"}
+        tasks.append(asyncio.create_task(ops.cancel(jid)))
+        await holds.wait()
+        return {"success": True, "tables_exported": 1, "total_size_bytes": 1}
+    await (await azure_worker(ops, monkeypatch, backup)).process_backup_message({"jobId": str(jid), "resourceId": str(rid)})
+    assert await tasks[0] is None
+    assert (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED
+    async with ops.store.factory() as db:
+        assert await db.scalar(select(models.Snapshot.status).where(models.Snapshot.job_id == jid)) == SnapshotStatus.FAILED
+    assert (await ops.row(models.Resource, rid)).last_backup_at is None
+
+
+async def test_a_cancelled_azure_database_export_does_not_move_its_starting_point(ops, monkeypatch):
     rid = await ops.resource(ResourceType.AZURE_POSTGRESQL)
 
     async def export(cancel):
         jid = await ops.job(rid, status=JobStatus.QUEUED)
 
-        class Database:
-            async def backup(self, resource, tenant, snapshot, message):
-                if cancel:
-                    await ops.cancel(jid)
-                return {"success": True, "tables_exported": 1, "total_size_bytes": 1}
-        worker = azure.AzureWorkloadWorker.__new__(azure.AzureWorkloadWorker)
-        worker.worker_id, worker.pg_handler = "test", Database()
-        await worker.process_backup_message({"jobId": str(jid), "resourceId": str(rid)})
+        async def backup(resource, tenant, snapshot, message):
+            if cancel:
+                await ops.cancel(jid)
+            return {"success": True, "tables_exported": 1, "total_size_bytes": 1}
+        await (await azure_worker(ops, monkeypatch, backup)).process_backup_message({"jobId": str(jid), "resourceId": str(rid)})
         await ops.sweep()
         async with ops.store.factory() as db:
             kept = await db.scalar(select(models.Snapshot.status).where(models.Snapshot.job_id == jid))
