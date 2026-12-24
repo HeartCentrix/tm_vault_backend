@@ -1429,7 +1429,7 @@ async def _list_activities_batch_v2(
             bytes_done = int(r.bytes_done or 0)
             bytes_expected = int(r.bytes_expected) if r.bytes_expected else None
             progress_pct = None
-            if bytes_expected and bytes_expected > 0:
+            if bytes_expected and bytes_expected > 0 and r.status != "CANCELLED":   # that one: kept of planned (rollup)
                 progress_pct = min(100, int(100 * bytes_done / bytes_expected))
             status_label = status_label_map.get(r.status, r.status)
             if status and status_label != status:

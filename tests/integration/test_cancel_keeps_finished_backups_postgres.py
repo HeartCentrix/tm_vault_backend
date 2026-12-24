@@ -263,22 +263,60 @@ async def test_the_resource_list_shows_a_kept_backup_as_what_it_is(ops):
     assert shown == {str(done): "COMPLETED", str(partial): "PARTIAL", str(running): "CANCELLED"}
 
 
-async def test_activity_shows_the_kept_backups_of_a_cancelled_run(ops, monkeypatch):
-    """The run's own row: "Canceled" when nothing was kept, else what was kept, with a warning."""
-    async def shown(statuses):
-        batch, rids = uuid4(), [await ops.resource() for _ in range(3)]
-        jid = await ops.job(*rids, batch=batch)
-        for rid, status in zip(rids, statuses):
-            await ops.snapshot(jid, rid, status, "a")
-        await ops.cancel(jid)
+@pytest.mark.parametrize("jobs", [1, 2])
+@pytest.mark.parametrize("statuses, text_shown, warnings, percent", [
+    ([DONE, PARTIAL, RUNNING, None], "Cancelled: 2 finished backups kept (3.0 KiB), 2 not backed up", {"partial": 1, "failed": 0}, 50),
+    ([DONE, FAILED, RUNNING, None], "Cancelled: 1 finished backup kept (2.0 KiB), 3 not backed up", {"partial": 0, "failed": 1}, 25),
+    ([DONE, DONE, DONE, DONE], "Cancelled: 4 finished backups kept (8.0 KiB)", None, 100),
+    ([RUNNING, None, None, None], "Cancelled", None, 0),
+], ids=["two kept", "one kept, one had failed", "all had finished", "nothing kept"])
+async def test_activity_says_what_a_cancelled_run_kept_and_what_it_did_not_back_up(ops, monkeypatch, statuses, text_shown,
+                                                                                   warnings, percent, jobs):
+    """As shipped (BATCH_ROW_REDESIGN_ENABLED on): the row said "2.0 KiB backed up", 100 %, done 2 of 2."""
+    batch, rids = uuid4(), [await ops.resource() for _ in range(4)]
+    jids = [await ops.job(*rids, batch=batch)] if jobs == 1 else [await ops.job(*rids[:2], batch=batch), await ops.job(*rids[2:], batch=batch)]
+    async with ops.store.factory.begin() as db:
+        await db.execute(text("INSERT INTO backup_batches (id, tenant_id, source, scope_user_ids, status, created_at) "
+                              "VALUES (:b, :t, 'manual', :u, 'IN_PROGRESS', now() - interval '2 hours')"),
+                         {"b": batch, "t": ops.store.tenant, "u": rids})
+    for n, (rid, status) in enumerate(zip(rids, statuses)):
+        if status:
+            await ops.snapshot(jids[n // 2 if jobs == 2 else 0], rid, status, "a")
+    async with ops.store.factory.begin() as db:
+        await db.execute(text("UPDATE snapshots SET bytes_added = CASE status::text WHEN 'COMPLETED' THEN 2048 ELSE 1024 END"))
+        await db.execute(text("UPDATE snapshots SET bytes_added = 0 WHERE status = 'FAILED'"))
+    await ops.cancel(jids[0])
+    audit = service("audit-service")
+    monkeypatch.setattr(audit, "async_session_factory", ops.store.factory)
+    monkeypatch.setattr(audit.settings, "BATCH_ROW_REDESIGN_ENABLED", True)
+    for when in ("at once", "cleaned up"):
+        for wanted in (None, "Canceled"):
+            feed = await audit.list_activities(tenantId=str(ops.store.tenant), serviceType=None, start_date=None, end_date=None,
+                                               operation=None, status=wanted, page=1, size=50, group=None)
+            [row] = feed["items"]
+            assert (row["status"], row["details"], row.get("warnings"), row["progressPct"]) == ("Canceled", text_shown, warnings, percent), when
+            done = sum(s in (DONE, PARTIAL) for s in statuses)
+            assert row["counts"]["total"] == 4 and row["counts"]["done"] + row["counts"]["partial"] == done and not row["cancellable"]
         await ops.sweep()
-        audit = service("audit-service")
-        monkeypatch.setattr(audit, "async_session_factory", ops.store.factory)
-        children = {r["resourceId"]: r.get("status") for r in (await audit.get_batch_children(str(batch)))["resources"]}
-        async with ops.store.factory() as db:
-            [row] = [r for r in await audit._batch_backup_activity_rows(
-                db, tenant_id=str(ops.store.tenant), start_date=None, end_date=None, limit=50, status=None)
-                if str(batch) in map(str, r.values())]
-        return row["status"], bool(row.get("warnings")), [children.get(str(rid)) for rid in rids]
-    assert await shown([DONE, PARTIAL, RUNNING]) == ("Done", True, ["COMPLETED", "PARTIAL", None])
-    assert (await shown([RUNNING]))[0] == "Canceled"
+    shown = {r["resourceId"]: r.get("status") for r in (await audit.get_batch_children(str(batch)))["resources"]}
+    assert [shown.get(str(rid)) for rid in rids] == [s.value if s in (DONE, PARTIAL, FAILED) else None for s in statuses]
+
+
+async def test_activity_of_a_users_run_cancelled_before_the_users_mail_and_files_were_started(ops, monkeypatch):
+    """The run is over for these too: nobody will start them."""
+    batch, user = uuid4(), await ops.resource(ResourceType.ENTRA_USER)
+    mail, drive = await ops.resource(ResourceType.USER_MAIL), await ops.resource(ResourceType.USER_ONEDRIVE)
+    jid = await ops.job(user, batch=batch)
+    async with ops.store.factory.begin() as db:
+        await db.execute(text("UPDATE resources SET parent_resource_id = :u, status = 'ACTIVE' WHERE id = ANY(:c)"), {"u": user, "c": [mail, drive]})
+        await db.execute(text("INSERT INTO backup_batches (id, tenant_id, source, scope_user_ids, status, created_at) "
+                              "VALUES (:b, :t, 'manual', :u, 'IN_PROGRESS', now() - interval '2 hours')"),
+                         {"b": batch, "t": ops.store.tenant, "u": [user]})
+    await ops.snapshot(jid, user, DONE, "a")
+    await ops.cancel(jid)
+    audit = service("audit-service")
+    monkeypatch.setattr(audit, "async_session_factory", ops.store.factory)
+    monkeypatch.setattr(audit.settings, "BATCH_ROW_REDESIGN_ENABLED", True)
+    [row] = (await audit.list_activities(tenantId=str(ops.store.tenant), serviceType=None, start_date=None, end_date=None,
+                                         operation=None, status=None, page=1, size=50, group=None))["items"]
+    assert (row["status"], row["details"]) == ("Canceled", "Cancelled: 1 finished backup kept, 2 not backed up")

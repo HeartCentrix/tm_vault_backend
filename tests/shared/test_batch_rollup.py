@@ -96,13 +96,19 @@ def test_all_cancelled_means_canceled():
     assert derive_batch_status(r) == ("Canceled", None)
 
 
-def test_cancelled_but_partial_success_is_done_with_warnings():
-    # Operator cancelled mid-run; 3 snapshots completed before cancel landed.
-    r = _r(any_cancelled=True, snap_done=3, snap_total=10)
-    status, warnings = derive_batch_status(r)
-    assert status == "Done"
-    assert warnings is not None
-    assert warnings["failed"] == 0
+def test_cancelled_is_canceled_whatever_had_finished_before():
+    # The text says what was kept; the chip names only backups that are partial or failed on their own.
+    assert derive_batch_status(_r(any_cancelled=True, snap_done=3, snap_total=10)) == ("Canceled", None)
+    assert derive_batch_status(_r(any_cancelled=True, snap_done=3, snap_partial=1, snap_failed=2, snap_total=10)) == (
+        "Canceled", {"partial": 1, "failed": 2})
+
+
+def test_a_cancelled_batch_waits_only_for_what_still_runs():
+    for left in ({"parts_pending": 2}, {"missing_t2": 5}, {"discovery_pending": True}):
+        assert derive_batch_status(_r(any_cancelled=True, snap_done=1, snap_total=1, **left))[0] == "Canceled"
+        assert derive_batch_status(_r(snap_done=1, snap_total=1, **left))[0] == "In Progress"
+    assert derive_batch_status(_r(any_cancelled=True, snap_pending=1, snap_total=1))[0] == "In Progress"
+    assert derive_batch_status(_r(any_cancelled=True, all_jobs_terminal=False))[0] == "In Progress"
 
 
 def test_all_failed_means_failed():
