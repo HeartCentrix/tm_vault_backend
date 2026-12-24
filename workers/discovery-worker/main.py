@@ -1098,6 +1098,7 @@ async def _discover_and_stage_scopes(
         async with sem:
             try:
                 # Paged method hook (Task 4 forward compatibility)
+                unproven: Set[str] = set()
                 paged_method_name = spec.get("paged_method")
                 if paged_method_name and hasattr(graph, paged_method_name):
                     paged_method = getattr(graph, paged_method_name)
@@ -1108,12 +1109,12 @@ async def _discover_and_stage_scopes(
                             await _stage_rows(scope_db, run_id, tenant_id, rows)
                             await scope_db.commit()
                             batch_fetched += len(batch)
+                            unproven |= getattr(batch, "incomplete", set())
                     logger.info(
                         "Scoped discovery '%s' (paged) returned %d resource(s)",
                         scope_name, batch_fetched,
                     )
                     fetched_count += batch_fetched
-                    successful_types.update(spec["resource_types"])
                 else:
                     # Standard list-returning method
                     method = getattr(graph, spec["method"])
@@ -1125,15 +1126,15 @@ async def _discover_and_stage_scopes(
                     rows = _prepare_staging_rows(tenant_id, result)
                     scope_count = len(result)
                     unproven = getattr(result, "incomplete", set())
-                    if unproven:
-                        logger.warning("Scoped discovery '%s' could not read every list of %s: none of them is marked gone",
-                                       scope_name, sorted(unproven))
                     del result  # free memory before staging
                     async with async_session_factory() as scope_db:
                         await _stage_rows(scope_db, run_id, tenant_id, rows)
                         await scope_db.commit()
                     fetched_count += scope_count
-                    successful_types.update(t for t in spec["resource_types"] if t.value not in unproven)
+                if unproven:
+                    logger.warning("Scoped discovery '%s' got no answer to every list or check of %s: none of them is marked gone",
+                                   scope_name, sorted(unproven))
+                successful_types.update(t for t in spec["resource_types"] if t.value not in unproven)
             except Exception as exc:
                 logger.warning("Scoped discovery '%s' failed: %s", scope_name, exc)
                 # Do NOT add to successful_types — matches _safe_discover behaviour

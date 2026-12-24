@@ -1,4 +1,4 @@
-"""A list Microsoft was too busy for made a group's plans, a user's To Do or every app of an environment look gone: discovery
+"""A list Microsoft was too busy for made a shared mailbox, a group's plans or every app of an environment look gone: discovery
 marked them INACCESSIBLE and their backups stopped without a word."""
 import asyncio
 import importlib.util
@@ -72,19 +72,44 @@ def test_a_probe_that_failed_marks_nobody_as_gone(monkeypatch, scope, kind, list
     assert (kind in found) == proven and "a" in staged
 
 
-def test_an_environment_whose_apps_could_not_be_listed_marks_no_app_as_gone(monkeypatch):
-    class Platform:
-        def __init__(self, **_):
-            self.list_environments = AsyncMock(return_value={"value": [{"name": "e", "properties": {}}]})
-            self.list_apps = AsyncMock(side_effect=_error(503))
-            self.list_flows = AsyncMock(return_value={"value": [{"name": "f", "properties": {}}]})
-            self.list_dlp_policies = AsyncMock(return_value={"value": []})
+@pytest.mark.parametrize("settings,messages,proven", [
+    (404, None, True), (403, 200, True), (403, 403, True), (400, None, True), (429, 404, True),
+    (429, 200, False), (503, 403, False), (403, 503, False), (408, None, False)])
+def test_a_shared_mailbox_microsoft_was_too_busy_for_is_not_marked_as_gone(monkeypatch, settings, messages, proven):
+    graph = graph_client.GraphClient.__new__(graph_client.GraphClient)
 
-    monkeypatch.setattr(power_platform_client, "PowerPlatformClient", Platform)
-    monkeypatch.setattr(graph_client, "PowerBIClient", lambda **_: SimpleNamespace(
-        list_workspaces=AsyncMock(side_effect=_error(403)), refresh_token=None))
+    async def users(url, params=None):
+        yield {"value": [{"id": i, "displayName": i, "mail": f"{i}@x.invalid"} for i in ("a", "b")]}
+
+    async def batch(requests):
+        def answer(r):
+            if r.id == "a":
+                return 200, {"userPurpose": "shared"}
+            return (settings, {}) if "mailboxSettings" in r.url else (messages, {"value": [{"id": "m"}]})
+        return {r.id: SimpleNamespace(status=answer(r)[0], body=answer(r)[1]) for r in requests}
+
+    monkeypatch.setattr(graph, "_iter_pages", users, raising=False)
+    monkeypatch.setattr(graph, "batch", batch, raising=False)
+    found, staged = _scan(monkeypatch, "mailboxes", graph)
+    assert found == ({"MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX"} if proven else set()) and staged == ["a"]
+
+
+@pytest.mark.parametrize("status,failing,kept", [
+    (503, "list_environments", {"POWER_BI"}), (503, "list_apps", {"POWER_BI", "POWER_AUTOMATE"}),
+    (503, "list_flows", {"POWER_BI", "POWER_APPS"}), (503, "list_workspaces", {"POWER_APPS", "POWER_AUTOMATE"}),
+    (403, "list_apps", {"POWER_BI", "POWER_APPS", "POWER_AUTOMATE"})])
+def test_a_platform_list_that_failed_marks_none_of_its_kind_as_gone(monkeypatch, status, failing, kept):
+    def client(**_):
+        rows = {"list_environments": [{"name": "e", "properties": {}}], "list_apps": [{"name": "a", "properties": {}}],
+                "list_flows": [{"name": "f", "properties": {}}], "list_dlp_policies": []}
+        calls = {name: AsyncMock(return_value={"value": value}) for name, value in rows.items()}
+        calls["list_workspaces"] = AsyncMock(return_value=[{"id": "w"}])
+        calls[failing].side_effect = _error(status)
+        return SimpleNamespace(refresh_token=None, **calls)
+
+    monkeypatch.setattr(power_platform_client, "PowerPlatformClient", client)
+    monkeypatch.setattr(graph_client, "PowerBIClient", client)
     graph = graph_client.GraphClient.__new__(graph_client.GraphClient)
     graph.client_id = graph.client_secret = graph.tenant_id = "x"
     graph.power_bi_refresh_token = None
-    found, staged = _scan(monkeypatch, "power_platform", graph)
-    assert found == {"POWER_AUTOMATE"} and "flow_f" in staged
+    assert _scan(monkeypatch, "power_platform", graph)[0] == kept

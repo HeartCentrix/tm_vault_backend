@@ -328,12 +328,19 @@ LINK_PROVIDERS = ("other", "oneDriveBusiness", "oneDriveConsumer", "dropbox")
 
 
 class Discovered(list):
-    """Discovery rows. ``incomplete``: the resource types a list of which failed, so a row that is missing proves nothing:
-    the resource must not be taken for gone, or its backups stop without a word."""
+    """Discovery rows. ``incomplete``: the resource types a list or check of which got no answer, so a row that is missing
+    proves nothing: the resource must not be taken for gone, or its backups stop without a word."""
 
     def __init__(self):
         super().__init__()
         self.incomplete: Set[str] = set()
+
+    def unread(self, answer, *types):
+        """``answer``: the error or HTTP status (None: no response) a list or check ended with. "Not found" and a refusal
+        settle it; a throttle, an expired sign-in, a server error or a broken connection do not."""
+        status = _http_status(answer) if isinstance(answer, BaseException) else answer
+        if status is None or exclusion_side("part_not_read", status) == BACKUP:
+            self.incomplete.update(types)
 
 
 def _http_status(exc: BaseException):
@@ -343,11 +350,6 @@ def _http_status(exc: BaseException):
         code = getattr(getattr(exc, "response", None), "status_code", None)
     return code if isinstance(code, int) else None
 
-
-def _unproven(result) -> bool:
-    """A probe that ended in a passing failure (connection, throttle, sign-in, server error), not in an answer."""
-    status = _http_status(result) if isinstance(result, BaseException) else 404
-    return status is None or exclusion_side("part_not_read", status) == BACKUP
 
 
 async def _expanded_files(graph, url, parent_id, *, mail=False, select=None):
@@ -2118,6 +2120,7 @@ class GraphClient:
 
         skipped_guest = 0
         skipped_system = 0
+        mailbox_types = ("MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX")
         skipped_no_mail = 0
         skipped_404 = 0
         skipped_other = 0
@@ -2149,7 +2152,7 @@ class GraphClient:
 
             by_id: Dict[str, Dict[str, Any]] = {u["id"]: u for u in page_users}
 
-            page_results: List[Dict[str, Any]] = []
+            page_results = Discovered()
             page_probed = 0
 
             if page_users:
@@ -2188,6 +2191,7 @@ class GraphClient:
                         fallback_ids.append(uid)
                     else:
                         skipped_other += 1
+                        page_results.unread(status, *mailbox_types)
 
                 # --- Fallback: batched /messages existence probe for the
                 # ambiguous 401/403/429/5xx users. NO $top (validator rejects
@@ -2209,6 +2213,10 @@ class GraphClient:
                             if not (kinds and res["type"] not in kinds):
                                 page_results.append(res)
                         # else: no mailbox / still unreadable → skip.
+                        # A mailbox whose kind Microsoft was too busy to tell may be a shared one or a room: only
+                        # "not found" settles it.
+                        first, probed = settings_resp[uid].status, resp.status if resp is not None else None
+                        page_results.unread(probed if probed == 404 or first in (401, 403) else first, *mailbox_types)
 
             total_found += len(page_results)
             total_probed += page_probed
@@ -2699,7 +2707,7 @@ class GraphClient:
             environments = envs_data.get("value", []) if isinstance(envs_data, dict) else []
         except Exception as e:
             print(f"[discover_power_platform] list_environments failed: {e}")
-            resources.incomplete |= {"POWER_APPS", "POWER_AUTOMATE"}
+            resources.unread(e, "POWER_APPS", "POWER_AUTOMATE")
             environments = []
 
         for env in environments:
@@ -2749,7 +2757,7 @@ class GraphClient:
                     })
             except Exception as e:
                 print(f"[discover_power_platform] list_apps failed for env {env_id}: {e}")
-                resources.incomplete.add("POWER_APPS")
+                resources.unread(e, "POWER_APPS")
 
             # 3. Power Automate flows in this environment
             try:
@@ -2773,7 +2781,7 @@ class GraphClient:
                     })
             except Exception as e:
                 print(f"[discover_power_platform] list_flows failed for env {env_id}: {e}")
-                resources.incomplete.add("POWER_AUTOMATE")
+                resources.unread(e, "POWER_AUTOMATE")
 
         # 4. Tenant-level DLP policies
         try:
@@ -2798,7 +2806,6 @@ class GraphClient:
                 })
         except Exception as e:
             print(f"[discover_power_platform] list_dlp_policies failed: {e}")
-            resources.incomplete.add("POWER_DLP")
 
         # 5. Discover Power BI workspaces via Power BI REST API
         try:
@@ -2831,7 +2838,7 @@ class GraphClient:
                 })
         except Exception as e:
             print(f"Error discovering Power BI workspaces: {e}")
-            resources.incomplete.add("POWER_BI")
+            resources.unread(e, "POWER_BI")
 
         return resources
 
@@ -2886,8 +2893,8 @@ class GraphClient:
         for result in results:
             if isinstance(result, dict):
                 resources.append(result)
-            elif _unproven(result):
-                resources.incomplete.add("PLANNER")
+            elif isinstance(result, BaseException):
+                resources.unread(result, "PLANNER")
         return resources
 
     async def discover_todo(self) -> List[Dict[str, Any]]:
@@ -2938,8 +2945,8 @@ class GraphClient:
         for result in results:
             if isinstance(result, dict):
                 resources.append(result)
-            elif _unproven(result):
-                resources.incomplete.add("TODO")
+            elif isinstance(result, BaseException):
+                resources.unread(result, "TODO")
         return resources
     
     async def discover_all(self) -> List[Dict[str, Any]]:
