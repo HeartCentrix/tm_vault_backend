@@ -750,21 +750,30 @@ class ArchiveCapture:
 
     async def _top_facts(self, top, read_folder):
         """What the main archive says of its top folder: how many folders it counts there (None: it does not say), and the
-        folder above, the mailbox root, where Recoverable Items lies too."""
+        folder above, the mailbox root, where Recoverable Items lies too. Asked once more when nothing is answered;
+        ``top_error``: nothing the second time either (_name_the_rest)."""
         import httpx
+        from shared.archive_diagnostics import graph_error
         from shared.provider_http import response_byte_limit
         from shared.provider_read import ProviderReadError
-        try:
-            with response_byte_limit(65536):
-                parent = await read_folder(self.main + '/' + quote(top, safe=''))
-        except Exception as exc:
-            if not isinstance(exc, (httpx.HTTPError, ProviderReadError, TimeoutError)) and type(exc).__name__ != 'GraphRetryExhaustedError':
-                raise
-            provider_error.note(exc, 'archive_folder_count', snapshot=self.fence.snapshot_id)
-            parent = None
+        parent, error = None, None
+        for _ask in range(2):
+            try:
+                with response_byte_limit(65536):
+                    parent, error = await read_folder(self.main + '/' + quote(top, safe='')), None
+                break
+            except Exception as exc:
+                if not isinstance(exc, (httpx.HTTPError, ProviderReadError, TimeoutError)) and type(exc).__name__ != 'GraphRetryExhaustedError':
+                    raise
+                noted = provider_error.note(exc, 'archive_folder_count', snapshot=self.fence.snapshot_id)
+                error = {'type': type(exc).__name__, **graph_error(exc), 'message': str(exc)[:500], **provider_error.ref(noted)}
+                if _lasting(error['status']):
+                    error = None
+                    break
         parent = parent if isinstance(parent, dict) and parent.get('id') == top else {}
         count = parent.get('childFolderCount')
-        return {'top_count': count if type(count) is int and count >= 0 else None, 'above': parent.get('parentFolderId')}
+        return {'top_count': count if type(count) is int and count >= 0 else None, 'above': parent.get('parentFolderId'),
+                **({'top_error': error} if error else {})}
 
     async def _unknown(self, db, tree):
         """The folders the main archive names and this run has not met under the main archive's id: (known folders by id, scope
@@ -793,7 +802,7 @@ class ArchiveCapture:
         def ask(entry):
             """The id on the way up from ``entry`` that the list gives no place; None: the way ends in a known folder or at the root."""
             way = set()
-            while entry['id'] != above:
+            while entry['id'] != above and not str(entry.get('wellKnownName') or '').lower().endswith('recoverableitemsroot'):
                 parent = entry.get('parentFolderId')
                 if entry['id'] in way or not parent:
                     return entry['id']
@@ -1032,6 +1041,7 @@ class ArchiveCapture:
         archive does not name. Its id for them is unknown, so they are told by their path. The path decides only whether
         something is said, never what is read."""
         known, _, _, unplaced = await self._unknown(db, tree)
+        unsaid = (await db.get(Folder, (tree.snapshot_id, tree.capture_generation, digest(self.main, '', 'root')))).evidence.get('top_error')
         for row in (await db.scalars(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                 Folder.capture_generation == self.generation, Folder.phase == 'tree', Folder.gap_kind == 'folder_unplaced'))).all():
             if row.parent_scope_key is None or row.folder_id in known and known[row.folder_id].parent_scope_key != row.parent_scope_key:
@@ -1040,6 +1050,10 @@ class ArchiveCapture:
             question = await db.get(Folder, (tree.snapshot_id, tree.capture_generation, digest(self.main, asked, 'tree')))
             if not _answered(question):
                 continue        # a cause for PARTIAL itself
+            if unsaid:          # they may be Recoverable Items, left out on purpose: that question is the open one
+                question.state, question.terminal_page, question.gap_kind = 'unresolved', False, 'enumeration_failed'
+                question.evidence, question.logical_attempts = {**question.evidence, 'error': unsaid}, max(2, question.logical_attempts)
+                continue
             question.state = 'excluded' if question.state == 'unresolved' else question.state
             for entry in entries:
                 await self._note_unplaced(db, entry)

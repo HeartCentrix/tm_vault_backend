@@ -75,7 +75,7 @@ class Expanded(Source):
         self.tree_redirects = None      # the mailbox that answers for the main archive's list of all folders
         self.page_size, self.tree_adds, self.noise = 0, 0, False    # of the list of all folders: pages, other counts, a tombstone and a short context
         self.no_parents = False         # its entries lack parentFolderId, as Microsoft's example shows them
-        self.beside = False             # it names Recoverable Items too, beside the top folder
+        self.beside = False             # it names Recoverable Items too, beside the top folder ('well known': by its well-known name)
         self.top_of_home = False        # a top-level folder carries its home's parent id
         self.silent_roots = set()       # mailboxes whose top level lists nothing
         self.not_at_home = set()        # paths whose auxiliary mailbox does not know the main archive's id: only the redirect leads there
@@ -162,6 +162,8 @@ class Expanded(Source):
         if self.beside:
             entries += [{'id': i, 'displayName': name, 'parentFolderId': parent, 'childFolderCount': 1, 'totalItemCount': 5}
                         for i, name, parent in (('M-ri-1', 'Deletions', 'M-ri'), ('M-ri', 'Recoverable Items', 'M-root'))]
+            if self.beside == 'well known':
+                entries[-1]['wellKnownName'] = 'archiverecoverableitemsroot'
         if self.no_parents:
             entries = [{k: v for k, v in entry.items() if k != 'parentFolderId'} for entry in entries]
         if self.noise:
@@ -1066,6 +1068,29 @@ async def test_a_folder_the_list_says_has_no_children_and_names_as_a_parent_is_l
     entry = source.entry
     source.entry = lambda box, path: {**entry(box, path), **({'childFolderCount': 0} if path == '/A/B' else {})}
     assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 1, [('archive_folder_unplaced', 1, 0, ['/B'])])
+
+
+@pytest.mark.parametrize('beside,why', [
+    ('nothing', None), ('well known', None), ('unnamed', None), ('unnamed', timeout), ('unnamed', server_error), ('nothing', timeout), ('well known', timeout)],
+    ids=lambda v: v if isinstance(v, str) else getattr(v, '__name__', 'answered the second time'))
+async def test_a_timeout_of_the_question_for_the_top_folder_is_no_note_on_recoverable_items(store, monkeypatch, worker_module, beside, why):
+    """What lies beside the top folder is left out on purpose; which folders those are only that question says, unless
+    Microsoft gives Recoverable Items its well-known name. Asked twice without an answer it is a question left open."""
+    def once(url):
+        del source.fails[url]
+        return timeout(url)
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3)}, fails={MAIN + '/M-top': why or once})
+    source.beside = '' if beside == 'nothing' else beside
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert gaps(api) == [] and [url for url in source.asked if 'M-ri' in url] == []
+    if why and beside == 'unnamed':
+        assert ran(result, snapshot, api, source) == ('PARTIAL', 0, [])
+        assert snapshot.extra_data['failure_reason'].startswith('1 folder ' + ('HTTP 500' if why is server_error else 'enumeration_failed'))
+        source.fails.clear()
+        result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    else:
+        assert source.asked[MAIN + '/M-top'] == 2
+    assert_complete(result, snapshot, api, source)
 
 
 async def test_folders_without_a_place_are_not_opened_where_they_may_be_recoverable_items(store, monkeypatch, worker_module):
