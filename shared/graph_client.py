@@ -328,19 +328,24 @@ LINK_PROVIDERS = ("other", "oneDriveBusiness", "oneDriveConsumer", "dropbox")
 
 
 class Discovered(list):
-    """Discovery rows. ``incomplete``: the resource types a list or check of which got no answer, so a row that is missing
-    proves nothing: the resource must not be taken for gone, or its backups stop without a word."""
+    """Discovery rows, and what is not known about missing ones: a list or check that got no answer proves nothing, and a
+    resource taken for gone is never backed up again. ``unlisted``: the types a list of which failed. ``unanswered``: the
+    single resources, as "TYPE:external id", whose own check failed."""
 
     def __init__(self):
         super().__init__()
-        self.incomplete: Set[str] = set()
+        self.unlisted: Set[str] = set()
+        self.unanswered: Set[str] = set()
 
-    def unread(self, answer, *types):
-        """``answer``: the error or HTTP status (None: no response) a list or check ended with. "Not found" and a refusal
-        settle it; a throttle, an expired sign-in, a server error or a broken connection do not."""
+    def unread(self, answer, *types, id=None):
+        """``answer``: the error or HTTP status (None: no response) a list, or the check of the resource ``id``, ended with.
+        "Not found" and a refusal settle it; a throttle, an expired sign-in, a server error or a broken connection do not."""
         status = _http_status(answer) if isinstance(answer, BaseException) else answer
         if status is None or exclusion_side("part_not_read", status) == BACKUP:
-            self.incomplete.update(types)
+            if id is None:
+                self.unlisted.update(types)
+            else:
+                self.unanswered.update(f"{kind}:{id}" for kind in types)
 
 
 def _http_status(exc: BaseException):
@@ -2198,7 +2203,7 @@ class GraphClient:
                         fallback_ids.append(uid)
                     else:
                         skipped_other += 1
-                        page_results.unread(status, *mailbox_types)
+                        page_results.unread(status, *mailbox_types, id=uid)
 
                 # --- Fallback: batched /messages existence probe for the
                 # ambiguous 401/403/429/5xx users. NO $top (validator rejects
@@ -2223,7 +2228,7 @@ class GraphClient:
                         # A mailbox whose kind Microsoft was too busy to tell may be a shared one or a room: only
                         # "not found" settles it.
                         first, probed = settings_resp[uid].status, resp.status if resp is not None else None
-                        page_results.unread(probed if probed == 404 or first in (401, 403) else first, *mailbox_types)
+                        page_results.unread(probed if probed == 404 or first in (401, 403) else first, *mailbox_types, id=uid)
 
             total_found += len(page_results)
             total_probed += page_probed
@@ -2897,11 +2902,11 @@ class GraphClient:
             *[_probe_group(group) for group in groups],
             return_exceptions=True,
         )
-        for result in results:
+        for group, result in zip(groups, results):
             if isinstance(result, dict):
                 resources.append(result)
             elif isinstance(result, BaseException):
-                resources.unread(result, "PLANNER")
+                resources.unread(result, "PLANNER", id=group["external_id"])
         return resources
 
     async def discover_todo(self) -> List[Dict[str, Any]]:
@@ -2949,11 +2954,11 @@ class GraphClient:
             *[_probe_user(user) for user in users],
             return_exceptions=True,
         )
-        for result in results:
+        for user, result in zip(users, results):
             if isinstance(result, dict):
                 resources.append(result)
             elif isinstance(result, BaseException):
-                resources.unread(result, "TODO")
+                resources.unread(result, "TODO", id=user["external_id"])
         return resources
     
     async def discover_all(self) -> List[Dict[str, Any]]:

@@ -30,7 +30,7 @@ def _error(status):
 
 
 def _scan(monkeypatch, scope, graph):
-    """The resource types this scan may mark as gone, and the ids it staged."""
+    """The resource types this scan may mark as gone, the ids it staged and the resources whose own check got no answer."""
     staged = []
 
     class Session:
@@ -49,15 +49,16 @@ def _scan(monkeypatch, scope, graph):
 
     monkeypatch.setattr(_dw, "async_session_factory", Session)
     monkeypatch.setattr(_dw, "_stage_rows", stage)
-    _, proven, _ = asyncio.run(_dw._discover_and_stage_scopes(graph, [scope], uuid.uuid4(), uuid.uuid4()))
-    return {t.value for t in proven}, staged
+    _, proven, answered, unanswered = asyncio.run(_dw._discover_and_stage_scopes(graph, [scope], uuid.uuid4(), uuid.uuid4()))
+    assert answered == 1   # the scan of one scope is not "all scopes failed"
+    return {t.value for t in proven}, staged, unanswered
 
 
 @pytest.mark.parametrize("scope,kind,listing,call", [
     ("planner", "PLANNER", "discover_groups", "get_planner_plans_for_group"),
     ("todo", "TODO", "discover_users", "get_user_todo_lists")])
 @pytest.mark.parametrize("error,proven", [(None, True), (_error(403), True), (_error(400), True), (_error(503), False), (httpx.ReadTimeout("slow"), False)])
-def test_a_probe_that_failed_marks_nobody_as_gone(monkeypatch, scope, kind, listing, call, error, proven):
+def test_a_probe_that_failed_leaves_only_its_own_resource_open(monkeypatch, scope, kind, listing, call, error, proven):
     graph = graph_client.GraphClient.__new__(graph_client.GraphClient)
     monkeypatch.setattr(graph, listing, AsyncMock(return_value=[
         {"external_id": i, "display_name": i, "metadata": {"mail_enabled": True}} for i in ("a", "b")]), raising=False)
@@ -68,8 +69,7 @@ def test_a_probe_that_failed_marks_nobody_as_gone(monkeypatch, scope, kind, list
         return {"value": [{"id": "x"}]}
 
     monkeypatch.setattr(graph, call, probe, raising=False)
-    found, staged = _scan(monkeypatch, scope, graph)
-    assert (kind in found) == proven and "a" in staged
+    assert _scan(monkeypatch, scope, graph) == ({kind}, ["a"] + ["b"] * (error is None), set() if proven else {f"{kind}:b"})
 
 
 @pytest.mark.parametrize("settings,messages,proven", [
@@ -90,13 +90,14 @@ def test_a_shared_mailbox_microsoft_was_too_busy_for_is_not_marked_as_gone(monke
 
     monkeypatch.setattr(graph, "_iter_pages", users, raising=False)
     monkeypatch.setattr(graph, "batch", batch, raising=False)
-    found, staged = _scan(monkeypatch, "mailboxes", graph)
-    assert found == ({"MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX"} if proven else set()) and staged == ["a"]
+    kinds = {"MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX"}
+    assert _scan(monkeypatch, "mailboxes", graph) == (kinds, ["a"], set() if proven else {f"{kind}:b" for kind in kinds})
 
 
 @pytest.mark.parametrize("status,failing,kept", [
     (503, "list_environments", {"POWER_BI"}), (503, "list_apps", {"POWER_BI", "POWER_AUTOMATE"}),
     (503, "list_flows", {"POWER_BI", "POWER_APPS"}), (503, "list_workspaces", {"POWER_APPS", "POWER_AUTOMATE"}),
+    (503, "every list", set()),
     (403, "list_apps", {"POWER_BI", "POWER_APPS", "POWER_AUTOMATE"})])
 def test_a_platform_list_that_failed_marks_none_of_its_kind_as_gone(monkeypatch, status, failing, kept):
     def client(**_):
@@ -104,7 +105,8 @@ def test_a_platform_list_that_failed_marks_none_of_its_kind_as_gone(monkeypatch,
                 "list_flows": [{"name": "f", "properties": {}}], "list_dlp_policies": []}
         calls = {name: AsyncMock(return_value={"value": value}) for name, value in rows.items()}
         calls["list_workspaces"] = AsyncMock(return_value=[{"id": "w"}])
-        calls[failing].side_effect = _error(status)
+        for name in calls if failing == "every list" else [failing]:
+            calls[name].side_effect = _error(status)
         return SimpleNamespace(refresh_token=None, **calls)
 
     monkeypatch.setattr(power_platform_client, "PowerPlatformClient", client)
