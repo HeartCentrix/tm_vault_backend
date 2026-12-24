@@ -680,6 +680,25 @@ async def test_no_cursor_moves_before_the_attachments_are_stored(vault, monkeypa
         assert before and before == dict((await db.execute(text("SELECT folder_id, delta_token FROM mail_folder_delta"))).all())
 
 
+@pytest.mark.parametrize("kind", ["one turn", "shared mailbox"])
+async def test_a_run_nobody_could_finish_after_its_cursors_moved(vault, monkeypatch, kind):
+    """The worker is gone between the cursors and the status, and the run is given up: the next one reads anew."""
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    vault.stop_at("complete_snapshot" if kind == "shared mailbox" else "_settle_inline_snapshot_finalize", "before", lost=True)
+    job = await vault.start()
+    await vault.go_on(job, until_stopped=True)
+    async with vault.store.factory.begin() as db:
+        for statement in ("UPDATE provider_work SET state = 'FAILED', parent_settle_pending = false, completed_at = now() WHERE state = 'RESUMING'",
+                          "UPDATE snapshots SET status = 'FAILED', completed_at = now(), lease_owner_id = NULL WHERE status = 'IN_PROGRESS'",
+                          "UPDATE jobs SET status = 'FAILED' WHERE status = 'RUNNING'"):
+            await db.execute(text(statement))
+    lost = await vault.point(job)
+
+    assert lost.status == "FAILED" and lost.cursors["inbox"] > 82
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    vault.check_equal(await vault.run())
+
+
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("gone", ["the message", "its attachment", "the message, while the file is read"])
 async def test_mail_deleted_while_it_is_backed_up(vault, monkeypatch, gone, kind):
@@ -714,6 +733,97 @@ async def test_mail_deleted_while_it_is_backed_up(vault, monkeypatch, gone, kind
     nxt = await vault.run()
     vault.check_cursors(nxt)
     assert set(nxt.mails) == set(vault.graph.live) and nxt.status == "COMPLETED"
+
+
+LOST_MAIL = """
+    INSERT INTO mail_folder_delta (resource_id, folder_id, delta_token, updated_at)
+    SELECT s.resource_id, f.key, f.value->>'token', s.completed_at FROM snapshots s, LATERAL (
+        SELECT * FROM jsonb_each(COALESCE(s.extra_data::jsonb->'mail_drained_folders', '{}'))
+        UNION ALL SELECT * FROM jsonb_each(COALESCE(s.extra_data::jsonb->'mail_drained_with_deletions', '{}'))) f
+    WHERE s.status = 'FAILED'
+    ON CONFLICT (resource_id, folder_id) DO UPDATE SET delta_token = EXCLUDED.delta_token, updated_at = EXCLUDED.updated_at"""
+
+
+@pytest.mark.parametrize("runs_since", [0, 1, 2])
+@pytest.mark.parametrize("first", [True, False], ids=["first backup", "later backup"])
+async def test_a_mailbox_that_lost_mail_to_an_older_build_is_listed_once_more(vault, monkeypatch, first, runs_since):
+    """That build moved the cursors of a run that then failed. If it is the last run, this build's first one reads those
+    folders from the start. If COMPLETED runs without that mail came after it, the nightly re-baseline takes the mailbox
+    first (a few mailboxes a night), marked as a full inventory or not, and one full listing closes the gap. So does a full
+    backup that somebody starts (``runs_since`` 1)."""
+    await up_to_the_second_backup(vault, monkeypatch, "one turn", first)
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    repaired = the_code_fails(vault)
+    assert (await vault.run()).status == "FAILED"
+    repaired()
+    async with vault.store.factory.begin() as db:
+        await db.execute(text(LOST_MAIL))
+    assert await tonight(vault) == []       # nothing after it yet: the next run sees to it
+    full = {}
+    with monkeypatch.context() as older_build:
+        older_build.setattr(vault.worker, "_give_back_cursors_of_failed_runs", AsyncMock())
+        for n in range(runs_since):         # every folder gets mail, so every cursor is saved again
+            for fid in ("inbox", "sub", "quiet"):
+                vault.graph.put(fid, f"{fid}-since-{n}")
+            gap = await vault.run()
+            assert gap.status == "COMPLETED" and set(vault.graph.live) - set(gap.mails)
+            await a_day_goes_by(vault)
+
+    if runs_since:
+        vault.graph.put("inbox", "i-one-more")
+        assert set(vault.graph.live) - set((await vault.run()).mails), "a cycle must not list everybody again"
+        await a_day_goes_by(vault)
+        if runs_since == 2:
+            assert await tonight(vault) == [vault.store.resource]
+        full = {"forceFullBackup": True}    # as the scheduler sends it
+
+    vault.check_equal(await vault.run(**full))
+
+    await a_day_goes_by(vault)
+    if runs_since != 1:     # retention may remove the full listing before the failed run
+        async with vault.store.factory.begin() as db:
+            await db.execute(text("UPDATE snapshots SET extra_data = (extra_data::jsonb - 'mail_bootstrap_origin')::json"))
+    assert await tonight(vault) == []
+    vault.graph.requests.clear()
+    vault.check_equal(await vault.run())
+    assert not [r for r in vault.graph.requests if r[1] is None], "listed from the start again"
+
+
+async def tonight(vault):
+    """The mailboxes that the nightly re-baseline takes because mail is missing, on a resource with a policy."""
+    from shared.mail_rebaseline import queue_rebaseline
+    async with vault.store.factory.begin() as db:
+        policy = await db.scalar(select(models.SlaPolicy.id))
+        if policy is None:
+            policy = uuid4()
+            db.add(models.SlaPolicy(id=policy, tenant_id=vault.store.tenant, name="gold", enabled=True))
+            await db.flush()
+            await db.execute(text("UPDATE tenants SET status = 'ACTIVE'"))
+            await db.execute(text("UPDATE resources SET sla_policy_id = :p"), {"p": policy})
+        return await queue_rebaseline(db, limit=20, max_attempts=0)     # no try left for the other reason
+
+
+async def a_day_goes_by(vault):
+    async with vault.store.factory.begin() as db:
+        await db.execute(text("UPDATE snapshots SET created_at = created_at - interval '8 hours', completed_at = completed_at - interval '8 hours'"))
+        await db.execute(text("UPDATE mail_folder_delta SET updated_at = updated_at - interval '8 hours'"))
+
+
+@pytest.mark.parametrize("kind", ["one turn", "shared mailbox"])
+async def test_a_failed_run_of_this_build_costs_no_new_listing(vault, monkeypatch, kind):
+    """Its cursors did not move: the next run asks from where the last good one ended."""
+    vault.shared = kind == "shared mailbox"
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    repaired = the_code_fails(vault)
+    assert (await vault.run()).status in ("FAILED", "PARTIAL")
+    repaired()
+    vault.graph.requests.clear()
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+
+    vault.check_equal(await vault.run())
+
+    assert not [r for r in vault.graph.requests if r[1] is None]
+    assert await tonight(vault) == []
 
 
 @pytest.mark.parametrize("kind", ["one turn", "in parts"])

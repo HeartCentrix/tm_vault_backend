@@ -77,6 +77,7 @@ def _walk(monkeypatch, n_folders, latency=0.02):
     worker.worker_id = "t"
     worker.get_sla_policy = lambda resource, message: asyncio.sleep(0, None)
     worker._load_mail_folder_deltas = lambda rid: asyncio.sleep(0, {})
+    worker._give_back_cursors_of_failed_runs = lambda *a: asyncio.sleep(0)
     worker._persist_tier1_mail_items = lambda *a, **k: asyncio.sleep(0, (0, 0, set()))
     resource = SimpleNamespace(id=uuid.uuid4(), external_id="mbx", display_name="Shared")
     snapshot = SimpleNamespace(id=uuid.uuid4(), job_id=None)

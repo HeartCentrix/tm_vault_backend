@@ -9305,6 +9305,7 @@ class BackupWorker:
                         # this ran); a shard-side reconcile would race its
                         # siblings' cursor loads.
                         try:
+                            await self._give_back_cursors_of_failed_runs(resource.id, getattr(snapshot, "id", None))
                             await self._reconcile_stale_mail_carry_state(
                                 resource.id, getattr(snapshot, "id", None),
                             )
@@ -20515,6 +20516,20 @@ class BackupWorker:
                 f"evictions: {type(_e).__name__}: {_e}"
             )
 
+    async def _give_back_cursors_of_failed_runs(self, resource_id: Any, current_snapshot_id: Optional[Any]) -> None:
+        """Before a mailbox run loads its cursors: read again what a failed run had read, if its cursors moved."""
+        from shared.mail_turn_resume import cursors_a_failed_run_moved, failed_runs_checked
+        async with async_session_factory() as s:
+            runs, keys = await cursors_a_failed_run_moved(s, resource_id, current_snapshot_id)
+        if not runs or not await self._rewind_partitioned_mail_state(resource_id, keys):
+            return
+        if keys:
+            print(f"[{self.worker_id}] [USER_MAIL] {resource_id}: a failed run had moved the cursors of {len(keys)} "
+                  f"folder(s) — reading them from the start")
+        async with async_session_factory() as s:
+            await failed_runs_checked(s, runs)
+            await s.commit()
+
     async def _reconcile_stale_mail_carry_state(
         self, resource_id: Any, current_snapshot_id: Optional[Any] = None,
     ) -> None:
@@ -31407,6 +31422,7 @@ class BackupWorker:
         # Load the saved cursors even on force-full: they are handed to the
         # eviction arm below so a forced bootstrap that FAILS does not leave a
         # stale cursor behind (the next run would resume past the gap).
+        await self._give_back_cursors_of_failed_runs(resource.id, snapshot.id)
         saved_before: Dict[str, str] = await self._load_mail_folder_deltas(resource.id)
         saved: Dict[str, str] = {} if force_full else saved_before
         fids = list(primary_tree.keys())

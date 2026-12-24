@@ -85,6 +85,32 @@ async def cursors_moved_by_an_open_turn(session, snapshot_id) -> set:
         "WHERE s.id = CAST(:sid AS uuid) AND d.updated_at > s.created_at"), {"sid": str(snapshot_id)}))
 
 
+async def cursors_a_failed_run_moved(session, resource_id, current_snapshot_id):
+    """``(runs that FAILED since the mailbox's last good one, folder keys whose cursor was saved since the first of
+    them began)``. No restore point holds what those runs read, so these folders are read from the start. A mailbox in
+    parts gives its cursors back when it is closed. Failed runs before the last good one: shared/mail_rebaseline.py."""
+    runs = (await session.execute(text("""
+        SELECT f.id, f.created_at FROM snapshots f
+         WHERE f.resource_id = CAST(:rid AS uuid) AND f.id IS DISTINCT FROM CAST(:current AS uuid) AND f.status = 'FAILED'
+           AND NOT (COALESCE(f.extra_data::jsonb, '{}'::jsonb) ? 'mail_cursors_checked')
+           AND NOT EXISTS (SELECT 1 FROM snapshot_partitions p WHERE p.snapshot_id = f.id)
+           AND NOT EXISTS (SELECT 1 FROM snapshots u WHERE u.resource_id = f.resource_id AND u.created_at > f.created_at
+                AND u.status IN ('COMPLETED', 'PARTIAL') AND COALESCE(u.extra_data->>'skipped_concurrent', '') <> 'true')"""),
+        {"rid": str(resource_id), "current": current_snapshot_id})).all()
+    keys = set(await session.scalars(text(
+        "SELECT folder_id FROM mail_folder_delta WHERE resource_id = CAST(:rid AS uuid) AND updated_at >= :since"),
+        {"rid": str(resource_id), "since": min(r.created_at for r in runs)})) if runs else set()
+    return [r.id for r in runs], keys
+
+
+async def failed_runs_checked(session, snapshot_ids) -> None:
+    """Their cursors are right: the nightly re-baseline need not list the mailbox again because of them."""
+    await session.execute(text(
+        "UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+        "|| jsonb_build_object('mail_cursors_checked', true))::json WHERE id = ANY(CAST(:ids AS uuid[]))"),
+        {"ids": [str(i) for i in snapshot_ids]})
+
+
 async def drop_mail_rows(session, snapshot_id, ids) -> None:
     """Messages this run stored and then found deleted, with their attachments."""
     await session.execute(text("""
