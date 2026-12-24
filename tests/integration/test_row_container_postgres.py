@@ -192,6 +192,57 @@ async def test_a_later_copy_that_gets_everything_no_longer_names_anything(world,
     assert (snap.dr_replication_status, snap.dr_error) == ("replicated", None)
 
 
+@pytest.fixture
+async def loaded_router(world, monkeypatch):
+    """The storage router, loaded from the database as the worker loads it when it starts."""
+    from shared.azure_storage import AzureStorageManager
+    from shared.storage.router import StorageRouter, router
+    from shared.storage.startup import shutdown_router, startup_router
+    monkeypatch.setattr(router, "get_store_by_id", StorageRouter.get_store_by_id.__get__(router))
+    for name in ("get_default_shard", "get_shard_for_resource"):
+        monkeypatch.setattr(azure_storage_manager, name, getattr(AzureStorageManager, name).__get__(azure_storage_manager))
+    for name in ("_backends", "_active_backend_id"):
+        monkeypatch.setattr(router, name, getattr(router, name))        # put back after the test
+
+    async def load(kind, config):
+        async with world.store.factory.begin() as db:
+            backend = await db.get(models.StorageBackend, world.store.backend)
+            backend.kind, backend.config, backend.endpoint, backend.secret_ref = kind, config, "http://storage.invalid", "env://TEST_KEY"
+            db.add(models.SystemConfig(id=1, active_backend_id=world.store.backend))
+        async with world.store.factory() as db:
+            url = db.bind.url.set(drivername="postgresql").render_as_string(hide_password=False)
+            monkeypatch.setenv("DB_SCHEMA", await db.scalar(text("SELECT current_schema()")))
+        monkeypatch.setenv("DATABASE_URL", url)
+        assert await startup_router()
+        return router
+    monkeypatch.setenv("TEST_KEY", "a2V5")
+    monkeypatch.setenv("ONPREM_S3_ACCESS_KEY", "a")
+    yield load
+    await shutdown_router()
+
+
+@pytest.mark.parametrize("accounts", [["one"], ["one", "two", "three"]], ids=["one account", "three accounts"])
+async def test_the_copy_reads_from_the_account_the_backup_was_written_to(world, dr, loaded_router, accounts):
+    """The router hands out wrappers without a key: every copy failed with "no attribute 'account_key'"."""
+    router = await loaded_router("azure_blob", {"shards": [{"account": a, "key_ref": "env://TEST_KEY"} for a in accounts]})
+    written_to = set()
+    for _ in range(6):
+        rid = uuid4()
+        sid = await world.snapshot(ResourceType.USER_ONEDRIVE, ("FILE", "a.docx", "files", True), rid=rid)
+        written_to.add((router.get_active_store().shard_for(str(world.store.tenant), str(rid))._default_shard().account_name, "a2V5"))
+    await dr.scan()
+    snap = await world.row(models.Snapshot, sid)
+    assert (snap.dr_replication_status, snap.dr_error) == ("replicated", None)
+    assert set(dr.signed) == written_to and len(dr.signed) == 6
+
+
+async def test_the_copy_says_when_the_main_storage_is_not_azure(world, dr, loaded_router):
+    await loaded_router("seaweedfs", {"buckets": ["b"]})
+    sid = await world.snapshot(ResourceType.USER_ONEDRIVE, ("FILE", "a.docx", "files", True))
+    await dr.scan()
+    assert "works only with Azure as main storage" in (await world.row(models.Snapshot, sid)).dr_error
+
+
 # ---- clean-up of cancelled runs
 
 async def sweep(world):

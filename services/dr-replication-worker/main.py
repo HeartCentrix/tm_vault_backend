@@ -35,7 +35,7 @@ from shared.database import async_session_factory, init_db
 from shared.models import Tenant, Resource, Snapshot, SnapshotItem, SlaPolicy, SnapshotStatus
 from shared.azure_storage import (
     azure_storage_manager, apply_legal_hold, apply_lifecycle_policy, AzureStorageShard,
-    RESOURCE_TYPE_TO_WORKLOADS, workload_candidates_for_item,
+    RESOURCE_TYPE_TO_WORKLOADS, with_item_resource, workload_candidates_for_item,
 )
 from shared.security import decrypt_secret
 
@@ -350,18 +350,11 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
     snapshot.dr_replication_attempts = (snapshot.dr_replication_attempts or 0) + 1
     await session.flush()
 
-    # Get source shard and container. The source container depends on the snapshot's
+    # Get the source container. It depends on the snapshot's
     # resource type — backup-worker writes each workload to its own container, so DR
     # must replicate from the matching one. Previously hardcoded to "files", which
     # only worked for OneDrive/SharePoint and silently 404'd everything else.
     try:
-        source_shard = azure_storage_manager.get_default_shard()
-        if not source_shard:
-            snapshot.dr_replication_status = "failed"
-            snapshot.dr_error = "No source storage shard available"
-            logger.error("[replicate_snapshot] No source storage shard available for snapshot %s", snapshot.id)
-            return
-
         # Resolve the resource type for this snapshot to pick the right workload suffix.
         resource = await session.get(Resource, snapshot.resource_id)
         resource_type = resource.type.value if resource and hasattr(resource.type, "value") else (str(resource.type) if resource else "")
@@ -370,8 +363,8 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
         dr_container = f"{source_container}-dr"
     except Exception as e:
         snapshot.dr_replication_status = "failed"
-        snapshot.dr_error = f"Failed to resolve storage shard: {e}"
-        logger.error("[replicate_snapshot] Failed to resolve storage shard: %s", e)
+        snapshot.dr_error = f"Failed to resolve source container: {e}"
+        logger.error("[replicate_snapshot] Failed to resolve source container: %s", e)
         return
 
     # Get DR credentials
@@ -466,6 +459,7 @@ async def replicate_snapshot(snapshot: Snapshot, tenant: Tenant, session):
         item_start = time.monotonic()
 
         try:
+            source_shard = await _source_account(item)
             missing = None
             for workload in workload_candidates_for_item(item.item_type, resource_type) or ("files",):
                 source_container = azure_storage_manager.get_container_name(str(tenant.id), workload)
@@ -745,6 +739,19 @@ async def _replicate_catalogue_snapshot(snapshot, tenant, session):
         lambda db: mark(db, archived=archived, error=error))
     for name in fields:
         set_committed_value(snapshot, name, saved[name])
+
+
+async def _source_account(item) -> AzureStorageShard:
+    """The storage account a row's object is in, with its key: the copy signs the source address with it. The loaded
+    storage router hands out wrappers without a key, so ask the wrapped store for its account."""
+    from shared.storage.router import router
+    item = await with_item_resource(item, factory=async_session_factory)
+    if not router.active_backend_id():
+        return azure_storage_manager.get_shard_for_resource(str(item.resource_id), str(item.tenant_id))
+    store = router.get_store_for_item(item).shard_for(str(item.tenant_id), str(item.resource_id))
+    if store.kind != "azure_blob":
+        raise RuntimeError("the copy to a second region works only with Azure as main storage")
+    return store._default_shard()
 
 
 def _create_dr_shard(account_name: str, account_key: str) -> AzureStorageShard:
