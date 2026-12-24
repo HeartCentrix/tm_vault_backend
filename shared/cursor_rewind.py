@@ -8,6 +8,9 @@ one afterwards. (OneDrive, contacts and calendar cursors move only with a finish
 compare with the last backup itself.)"""
 from __future__ import annotations
 
+import json
+import re
+
 from sqlalchemy import text
 
 # extra_data.cancel_phase of a snapshot whose cursors were given back when it was cancelled. One without it (cancelled by
@@ -62,6 +65,13 @@ _UNDATED_CURSORS = (
      ["GROUP_MAILBOX_THREAD", "GROUP_MAILBOX_POST", "GROUP_MAILBOX_ATTACHMENT"]),
 )
 
+# resources.metadata is json, which stores a zero byte or half a surrogate pair; jsonb, used above, refuses the document.
+_UNREADABLE = text(r"""
+    SELECT r.id, r.metadata::text FROM resources r
+     WHERE r.id IN (SELECT s.resource_id FROM snapshots s WHERE s.id = ANY(CAST(:ids AS uuid[])))
+       AND r.metadata::text ~ '\\u(0000|[dD][89a-fA-F])' ORDER BY r.id FOR UPDATE""")
+_ZERO_BYTE = re.compile(r"(?<!\\)((?:\\\\)*)\\u0000")
+
 # The older chat writer's cursors belong to the chat, not to the run, and move whatever happens to it. While the failed run
 # exists the next one reads past them (backup-worker _CHAT_GAP_SQL); this is for when it is gone.
 _CHATS = text("""
@@ -85,6 +95,11 @@ async def give_cursors_back(session, snapshot_ids) -> None:
     ids = [str(s) for s in snapshot_ids]
     if not ids:
         return
+    for rid, stored in (await session.execute(_UNREADABLE, {"ids": ids})).all():
+        clean = _ZERO_BYTE.sub(r"\1", json.dumps(json.loads(stored), ensure_ascii=False)).encode(errors="ignore").decode()
+        if json.loads(clean) != json.loads(stored):
+            await session.execute(text("UPDATE resources SET metadata = CAST(:clean AS json) WHERE id = :rid"),
+                                  {"clean": clean, "rid": rid})
     for statement in (_MAIL, _SITES, _CHANNELS):
         await session.execute(text(statement), {"ids": ids})
     for keys, types in _UNDATED_CURSORS:
