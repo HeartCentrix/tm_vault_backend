@@ -43,6 +43,36 @@ class ItemOutcome:
     provider_error: Optional[str] = None   # id of its shared/provider_error record
 
 
+def _captured_times(metadata: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    """A backed-up file's own dates, whichever pass stored its row: OneDrive, a site's library, a list (SharePoint REST)."""
+    raw, structured, listed = (metadata.get(k) or {} for k in ("raw", "structured", "file"))
+    dates = raw.get("fileSystemInfo") or {}
+    return {"createdDateTime": dates.get("createdDateTime") or structured.get("created_at") or listed.get("TimeCreated"),
+            "lastModifiedDateTime": (dates.get("lastModifiedDateTime") or structured.get("last_modified_at")
+                                     or listed.get("TimeLastModified"))}
+
+
+async def restore_file_times(graph, drive_id: Optional[str], file: Optional[Dict[str, Any]], metadata: Dict[str, Any]) -> Optional[str]:
+    """Microsoft stamps an uploaded file with today: put the original dates back on ``file``, unless it shows them.
+    Returns why they could not be set; the caller reports such a file, never counts it clean."""
+    want, have = _captured_times(metadata), (file or {}).get("fileSystemInfo") or {}
+    if all(not at or at[:19] == (have.get(field) or "")[:19] for field, at in want.items()):
+        return None
+    if not (drive_id and (file or {}).get("id")):
+        return "dates_not_restored: Microsoft did not say which file it created"
+    try:
+        from mail_restore import MailRestoreEngine
+        await MailRestoreEngine._throttled(lambda: graph.patch_drive_item_file_system_info(
+            drive_id=drive_id, drive_item_id=file["id"],
+            created_iso=want["createdDateTime"], modified_iso=want["lastModifiedDateTime"]), resend_5xx=True)
+        return None
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        print(f"[restore] original dates of a file not set: {type(exc).__name__}: {exc}", flush=True)
+        provider_error.note(exc, "restore_file_dates")
+        return f"dates_not_restored: {f'HTTP {status}' if status else type(exc).__name__}"
+
+
 class OneDriveRestoreEngine:
     """Per-(job, target drive) orchestrator."""
 

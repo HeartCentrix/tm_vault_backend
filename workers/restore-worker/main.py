@@ -2641,12 +2641,12 @@ class RestoreWorker:
                             failed_count += 1
                             mail_attachment_failures += att_failed
                     elif self._is_sharepoint_file(resource, item):
-                        await self._restore_file_to_sharepoint(
+                        failed_count += await self._restore_file_to_sharepoint(
                             graph_client, resource, item,
                             conflict_mode=conflict_mode,
                             target_site_id=sp_target_site_id,
                             session=session,
-                        )
+                        ) or 0
                     elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
                         await self._restore_file_to_onedrive(graph_client, resource, item, conflict_mode=conflict_mode)
                     elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
@@ -2655,12 +2655,12 @@ class RestoreWorker:
                         sp_list_skips.update(column_skips)
                         failed_count += _sp_list_row_partially_restored(column_skips)
                     elif item.item_type in ("SHAREPOINT_FILE", "SHAREPOINT_LIST_ITEM"):
-                        await self._restore_file_to_sharepoint(
+                        failed_count += await self._restore_file_to_sharepoint(
                             graph_client, resource, item,
                             conflict_mode=conflict_mode,
                             target_site_id=sp_target_site_id,
                             session=session,
-                        )
+                        ) or 0
                     elif item.item_type == "CALENDAR_EVENT":
                         if item.id in series_children:
                             continue  # its series master recreates this occurrence, changed or not
@@ -2969,9 +2969,9 @@ class RestoreWorker:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif self._is_sharepoint_file(target_resource, item):
-                    await self._restore_file_to_sharepoint(
+                    failed_count += await self._restore_file_to_sharepoint(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
-                        source_site_id=await self._item_source_site_id(session, item), session=session)
+                        source_site_id=await self._item_source_site_id(session, item), session=session) or 0
                 elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
                     await self._restore_file_to_onedrive(graph_client, target_resource, item)
                 elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
@@ -2981,7 +2981,7 @@ class RestoreWorker:
                     sp_list_skips.update(column_skips)
                     failed_count += _sp_list_row_partially_restored(column_skips)
                 elif item.item_type in ("SHAREPOINT_FILE",):
-                    await self._restore_file_to_sharepoint(graph_client, target_resource, item, session=session)
+                    failed_count += await self._restore_file_to_sharepoint(graph_client, target_resource, item, session=session) or 0
                 else:
                     print(f"[{self.worker_id}] Cross-user restore not supported for: {item.item_type}")
                     failed_count += 1
@@ -3060,9 +3060,9 @@ class RestoreWorker:
                     sp_list_skips.update(column_skips)
                     failed_count += _sp_list_row_partially_restored(column_skips)
                 elif target_resource.type.value == "SHAREPOINT_SITE":
-                    await self._restore_file_to_sharepoint(
+                    failed_count += await self._restore_file_to_sharepoint(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
-                        source_site_id=await self._item_source_site_id(session, item), session=session)
+                        source_site_id=await self._item_source_site_id(session, item), session=session) or 0
                 else:
                     failed_count += 1
                     continue
@@ -5122,8 +5122,8 @@ class RestoreWorker:
         target_site_id: Optional[str] = None,
         source_site_id: Optional[str] = None,
         session=None,
-    ):
-        """Restore file to SharePoint site via Graph API.
+    ) -> int:
+        """Restore file to SharePoint site via Graph API. Returns 1 when the file came back without its dates.
 
         Preserves the captured folder structure (``item.folder_path``) so
         restored files land in their original location instead of the drive
@@ -5202,6 +5202,12 @@ class RestoreWorker:
 
         # Round 1.1 — replay captured ACLs onto the restored item.
         await self._replay_file_permissions(graph_client, item, result)
+        from onedrive_restore import restore_file_times
+        dates_lost = await restore_file_times(
+            graph_client, ((result or {}).get("parentReference") or {}).get("driveId") or drive_id, result, metadata)
+        if dates_lost:   # the file is there without its dates: restored AND failed, like a mail without its dates
+            item_failed(item.id, item.external_id, item.name, dates_lost)
+        return int(bool(dates_lost))
 
     async def _resolve_sharepoint_target_site(
         self,
