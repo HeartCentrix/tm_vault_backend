@@ -3650,14 +3650,17 @@ class GraphClient:
                 return None
             raise
 
-    async def list_drive_folder_files(self, drive_id: str, folder_path: str) -> Dict[str, Dict[str, Any]]:
+    async def list_drive_folder_files(self, drive_id: str, folder_path: str, name: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """Files directly in a drive folder ('' = root): lower-cased name -> driveItem (name, size,
-        file.hashes). A missing folder is empty. All pages."""
+        file.hashes). A missing folder is empty. All pages. ``name``: only that file, if it is there. An upload that was
+        never finished is not listed; asked for by its path it looks like an empty file (real tenant, 2026-12-25)."""
         from urllib.parse import quote as _qseg
         quoted = "/".join(_qseg(seg, safe="") for seg in folder_path.split("/") if seg)
         url = f"{self.GRAPH_URL}/drives/{drive_id}/root" + (f":/{quoted}:" if quoted else "") + "/children"
         try:
-            resp = await self._get(url, params={"$select": "id,name,size,file,fileSystemInfo", "$top": "1000"})
+            resp = await self._get(url, params={
+                "$select": "id,name,size,file,fileSystemInfo", "$top": "1000",
+                **({"$filter": "name eq '" + name.replace("'", "''") + "'"} if name else {})})
         except Exception as exc:
             if getattr(getattr(exc, "response", None), "status_code", 0) == 404 or "itemnotfound" in str(exc).lower():
                 return {}

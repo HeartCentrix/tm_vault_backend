@@ -104,6 +104,7 @@ class OneDriveRestoreEngine:
         self.worker_id = worker_id
         self.is_cross_user = is_cross_user
         self._target_files: Dict[str, Any] = {}   # resumed job: folder path -> listing task
+        self._replaces: Dict[str, Any] = {}   # resumed job: path -> the one item that may be uploaded with "replace"
 
     # ---------- path derivation ----------
 
@@ -256,9 +257,9 @@ class OneDriveRestoreEngine:
                 return ItemOutcome(item_id=str(getattr(item, "id", "")), external_id=getattr(item, "external_id", ""),
                                    name=name, outcome="created",
                                    reason=await restore_file_times(self.graph, self.target_user_id, at, metadata))
-            if listed and not at and size >= SMALL_FILE_MAX_BYTES:
+            if listed and not at and size >= SMALL_FILE_MAX_BYTES and await self._nothing_at(drive_path, item):
                 # The first run may have been killed inside this upload. Microsoft keeps the name for the unfinished
-                # session without listing a file, and "rename" would make "name 1". Nothing is there to replace.
+                # session without listing a file, and "rename" would make "name 1".
                 conflict = "replace"
 
         streaming_threshold = getattr(
@@ -342,6 +343,17 @@ class OneDriveRestoreEngine:
             print(f"[{self.worker_id}] [ONEDRIVE-RESTORE] resumed job: listing {folder!r} failed "
                   f"({type(exc).__name__}: {exc}); its files are uploaded again", flush=True)
             return False, None
+
+    async def _nothing_at(self, drive_path: str, item: Any) -> bool:
+        """No file is at ``drive_path`` this minute (the job's listing can be hours old, and a user saves there too), and no
+        other file of this run is on its way there: a file deleted and made again is two files of the backup with one path."""
+        if self._replaces.setdefault(drive_path.lower(), item.id) != item.id:
+            return False
+        folder, _, leaf = drive_path.rpartition("/")
+        try:
+            return not await self.graph.list_drive_folder_files(self.target_user_id, folder, leaf)
+        except Exception:
+            return False
 
     @staticmethod
     def _is_copy_of(at: Dict[str, Any], item: Any, size: int) -> bool:

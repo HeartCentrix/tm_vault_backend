@@ -338,10 +338,11 @@ class _Drive:
     """A drive that, like OneDrive, keeps the name of an upload session that was never finished: it is not listed, but an
     upload that asks for "rename" gets "name 1.ext" (real tenant, 2026-12-23)."""
     def __init__(self, files=(), unfinished=()):
-        self.files, self.unfinished, self.dated = dict(files), set(unfinished), {}
+        self.files, self.unfinished, self.dated, self.asked = dict(files), set(unfinished), {}, []
 
-    async def list_drive_folder_files(self, drive_id, folder):
-        return {path.rsplit("/", 1)[1].lower(): f for path, f in self.files.items() if path.rsplit("/", 1)[0] == folder}
+    async def list_drive_folder_files(self, drive_id, folder, name=None):
+        return {path.rsplit("/", 1)[1].lower(): f for path, f in self.files.items()
+                if path.rsplit("/", 1)[0] == folder and name in (None, path.rsplit("/", 1)[1])}
 
     async def _put(self, drive_path, body, conflict_behavior):
         path = drive_path
@@ -352,29 +353,37 @@ class _Drive:
         return self.files[path]
 
     async def upload_small_file_to_drive(self, drive_id, drive_path, body, conflict_behavior):
+        self.asked.append(conflict_behavior)
         return await self._put(drive_path, body, conflict_behavior)
 
     async def upload_large_file_to_drive(self, drive_id, drive_path, body, total_size, chunk_size, conflict_behavior):
+        self.asked.append(conflict_behavior)
         return await self._put(drive_path, body, conflict_behavior)
 
     async def patch_drive_item_file_system_info(self, drive_id, drive_item_id, created_iso=None, modified_iso=None):
         self.dated[drive_item_id] = (created_iso, modified_iso)
 
 
-def _drive_run(monkeypatch, drive, sizes, resumed=True):
+def _drive_run(monkeypatch, drive, sizes, resumed=True, root="Restored", first=None):
     import onedrive_restore
     restore_passes.bind_job(JOB, None, resumed=resumed)
     engine = onedrive_restore.OneDriveRestoreEngine(
-        drive, SimpleNamespace(id="r"), "drive-1", "t", onedrive_restore.Mode.SEPARATE_FOLDER, separate_folder_root="Restored")
+        drive, SimpleNamespace(id="r"), "drive-1", "t", onedrive_restore.Mode.SEPARATE_FOLDER, separate_folder_root=root)
 
     async def blob(item):
         return b"x" * item.content_size
     monkeypatch.setattr(engine, "_read_blob_bytes", blob)
-    items = [SimpleNamespace(id=name, external_id=name, name=name, folder_path="/drive/root:/Docs", content_size=size,
+    sizes = [(n, s) for n, both in sizes.items() for s in (both if isinstance(both, tuple) else (both,))]
+    items = [SimpleNamespace(id=f"{name}/{size}", external_id=name, name=name, folder_path="/drive/root:/Docs", content_size=size,
                              extra_data={"raw": {"fileSystemInfo": {"createdDateTime": "2020-01-02T03:04:05Z",
                                                                     "lastModifiedDateTime": "2021-02-03T04:05:06Z"}}})
-             for name, size in sizes.items()]
-    return asyncio.run(engine.run(items))
+             for name, size in sizes]
+
+    async def go():
+        if first:
+            await first(engine)
+        return await engine.run(items)
+    return asyncio.run(go())
 
 
 def test_a_big_file_interrupted_in_the_middle_keeps_its_name_after_the_resume(monkeypatch):
@@ -389,6 +398,76 @@ def test_a_resumed_big_file_never_replaces_another_file_at_its_path(monkeypatch)
     summary = _drive_run(monkeypatch, drive, {"big.zip": 5 * 1024 * 1024})
     assert drive.files["Restored/Docs/big.zip"]["id"] == "theirs" and "Restored/Docs/big 1.zip" in drive.files
     assert (summary["renamed"], summary["failed"]) == (1, 0)
+
+
+BIG = 5 * 1024 * 1024
+
+
+def test_two_backed_up_files_of_one_path_both_come_back_on_a_resume(monkeypatch):
+    """Deleted and made again under its old name: two files of the backup, one path."""
+    drive = _Drive()
+    summary = _drive_run(monkeypatch, drive, {"big.zip": (BIG, BIG + 1)})
+    assert sorted(f["size"] for f in drive.files.values()) == [BIG, BIG + 1]
+    assert (summary["created"], summary["renamed"], summary["failed"]) == (1, 1, 0) and sorted(drive.asked) == ["rename", "replace"]
+
+
+def test_two_files_of_one_path_are_told_apart_before_the_first_is_there(monkeypatch):
+    """Both uploads run at the same time: neither finds the other at the path."""
+    class Slow(_Drive):
+        async def list_drive_folder_files(self, drive_id, folder, name=None):
+            await asyncio.sleep(0)
+            return {}
+    drive = Slow()
+    _drive_run(monkeypatch, drive, {"big.zip": (BIG, BIG + 1)})
+    assert sorted(drive.asked) == ["rename", "replace"]
+
+
+def test_a_file_added_after_the_folder_was_listed_is_not_replaced(monkeypatch):
+    """The folder is listed once per job; into the original folder a user can save at any time."""
+    drive = _Drive()
+
+    async def saved_meanwhile(engine):
+        await engine._listed_at("Docs/other.txt")
+        drive.files["Docs/big.zip"] = {"id": "theirs", "name": "big.zip", "size": 7, "file": {}}
+    _drive_run(monkeypatch, drive, {"big.zip": BIG}, root=None, first=saved_meanwhile)
+    assert drive.files["Docs/big.zip"]["id"] == "theirs" and "Docs/big 1.zip" in drive.files
+
+
+@pytest.mark.parametrize("asked", ["the folder", "the file"])
+def test_nothing_is_replaced_when_microsoft_does_not_say_what_is_there(monkeypatch, asked):
+    class Silent(_Drive):
+        async def list_drive_folder_files(self, drive_id, folder, name=None):
+            if (name is None) == (asked == "the folder"):
+                raise RuntimeError("503")
+            return {}
+    drive = Silent()
+    summary = _drive_run(monkeypatch, drive, {"big.zip": BIG})
+    assert drive.asked == ["rename"] and summary["created"] == 1
+
+
+def test_a_small_file_is_never_sent_with_replace(monkeypatch):
+    """It has no session that could hold its name."""
+    drive = _Drive()
+    _drive_run(monkeypatch, drive, {"a.txt": 3})
+    assert drive.asked == ["rename"]
+
+
+def test_a_throttled_big_file_keeps_its_right_to_its_name(monkeypatch):
+    import httpx
+
+    class Busy(_Drive):
+        async def _put(self, drive_path, body, conflict_behavior):
+            if len(self.asked) == 1:
+                req = httpx.Request("PUT", "https://graph.microsoft.com/v1.0/x")
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            return await super()._put(drive_path, body, conflict_behavior)
+
+    async def sleep(_):
+        return None
+    monkeypatch.setattr(restore_passes.asyncio, "sleep", sleep)
+    drive = Busy()
+    _drive_run(monkeypatch, drive, {"big.zip": BIG})
+    assert drive.asked == ["replace", "replace"]
 
 
 def test_a_first_run_still_asks_for_a_free_name(monkeypatch):
@@ -446,10 +525,11 @@ def test_a_note_names_the_first_files_and_counts_the_rest():
 
 def test_list_drive_folder_files_maps_file_names_and_reads_a_missing_folder_as_empty():
     graph = GraphClient.__new__(GraphClient)
-    calls = []
+    calls, asked = [], []
 
     async def get(url, params=None):
         calls.append(url)
+        asked.append(params)
         if "Gone" in url:
             raise RuntimeError("404 itemNotFound")
         return {"value": [{"name": "A b.txt", "size": 3, "file": {}}, {"name": "Sub", "folder": {}}]}
@@ -457,6 +537,8 @@ def test_list_drive_folder_files_maps_file_names_and_reads_a_missing_folder_as_e
     assert asyncio.run(graph.list_drive_folder_files("d", "R/x y")) == {"a b.txt": {"name": "A b.txt", "size": 3, "file": {}}}
     assert asyncio.run(graph.list_drive_folder_files("d", "")) .keys() == {"a b.txt"}
     assert asyncio.run(graph.list_drive_folder_files("d", "Gone")) == {}
+    assert asyncio.run(graph.list_drive_folder_files("d", "x", "O'Neil #1.txt")) and asked[-1]["$filter"] == "name eq 'O''Neil #1.txt'"
+    assert not any("$filter" in p for p in asked[:-1])
     assert calls[:2] == [f"{GraphClient.GRAPH_URL}/drives/d/root:/R/x%20y:/children",
                          f"{GraphClient.GRAPH_URL}/drives/d/root/children"]
 
