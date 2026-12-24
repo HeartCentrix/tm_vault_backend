@@ -753,7 +753,9 @@ async def _kept_record(factory, scope, child, parent_id, error):
     settles, refused = _settles_now(error, "CHAT_ATTACHMENT", child), isinstance(error, GraphSourceRefused)
     if settles or refused:
         verdict = _file_exclusion(error, child.get("contentUrl"))
-        if link_only or verdict == record:
+        # A refusal nobody could explain, and now its cause: with the closed container in it every run asks (closed_sites_answering).
+        explained = record.get("reason") == "repeated_refusal" and verdict["reason"] == "loop_component"
+        if link_only or explained or verdict == record:
             return None if settles else verdict   # None: recorded as on a first backup
     details, code = getattr(error, "target_diagnostics", None) or {}, _identifier(getattr(error, "code", None))
     # These answers to a link come after its site was asked, and answered (_recover_share).

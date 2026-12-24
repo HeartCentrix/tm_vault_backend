@@ -1176,10 +1176,12 @@ class StrictChatGraphSource:
             if error.status_code == 404:
                 raise ChatFileLookupIncomplete("viewer_selector", error) from None
             raise _route_end(error, "viewer_selector") from None
+        if not segments and (site := sharing_site(parsed)) and (error.status_code == 423 or site[0].lower() == "contentstorage"):
+            # Which file is locked or refused is unknown, but not in which site. A container (Loop) is asked at once: when
+            # it is closed, it is the reason for any answer to a link into it, and what the next runs ask for.
+            segments = site
         if error.status_code == 404 and not segments:
             raise error
-        if error.status_code == 423 and not segments:
-            segments = sharing_site(parsed) or []   # which file is locked is unknown, but not in which site
         # A 423 already establishes a lock. Do not infer a foreign tenant
         # from an additional host probe or convert this lock to a missing file.
         if error.status_code != 423 and await self._foreign_host(parsed.hostname):

@@ -231,7 +231,7 @@ def sharing_site(parsed) -> list[str] | None:
         site, token = area + parts[2:-1], parts[-1]
     else:
         return None
-    if (site and (len(site) < 2 or site[0].lower() not in {"personal", "sites", "teams"})
+    if (site and (len(site) < 2 or site[0].lower() not in {"personal", "sites", "teams", "contentstorage"})
             or not all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,190}", part) for part in site)
             or not re.fullmatch(r"[a-zA-Z0-9_-]{1,2048}", token)):
         return None
