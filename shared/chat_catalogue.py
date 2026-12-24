@@ -325,8 +325,12 @@ async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | 
         raise ValueError("folder_path must be a nonempty string")
     parents, previous = await _latest_attempt(session, scope)
     now = await session.scalar(select(func.clock_timestamp()))
+    tokens = await _fence_tokens(session, scope, parents)
     if previous and previous.state in _ACTIVE:
-        if previous.expires_at > now:
+        # Alive only under the lease that began it (as resume_capture; no token: an older build's, until it expires).
+        # What a stopped worker or a turn that gave up left open held the chat's next turns for five minutes each.
+        if previous.expires_at > now and all(value is None or getattr(previous, name) in (None, value)
+                                             for name, value in tokens.items()):
             raise ChatCatalogueConflict("snapshot chat already has an active capture")
         previous.state = "SUPERSEDED"
         # A crashed writer may have committed provisional links. Replace only
@@ -344,8 +348,7 @@ async def begin_capture(session, *, scope: ChatCaptureScope, folder_path: str | 
         resource_id=scope.resource_id, tenant_id=scope.tenant_id, chat_id=scope.chat_id, folder_path=folder_path,
         principal_id=scope.principal_id, permission_scope_hash=scope.permission_scope_hash,
         authentication_context_sha256=auth, backend_id=scope.backend_id, partition_id=scope.partition_id,
-        **await _fence_tokens(session, scope, parents),
-        generation=generation, expires_at=expires, staged_inventory_id=inventory_id))
+        **tokens, generation=generation, expires_at=expires, staged_inventory_id=inventory_id))
     await session.flush()
     session.add(ChatInventory(id=inventory_id, capture_attempt_id=attempt_id, tenant_id=scope.tenant_id,
                               chat_id=scope.chat_id, authentication_context_sha256=auth,

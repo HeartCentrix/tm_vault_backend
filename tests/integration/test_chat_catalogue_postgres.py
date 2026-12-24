@@ -424,6 +424,26 @@ async def test_expired_and_superseded_fences_cannot_stage_or_publish(store):
         await store.publish(lease)
 
 
+async def test_a_capture_of_an_ended_turn_does_not_hold_the_next_turn(store):
+    """A stopped or killed worker leaves its chats' captures open for up to five minutes. The turn that takes the backup
+    over has a newer lease: the old writer can commit nothing any more, so its capture is replaced at once."""
+    scope = await store.new_scope()
+    left = await store.begin(scope)
+    with pytest.raises(api().ChatCatalogueConflict, match="already has an active capture"):
+        await store.begin(scope)                # the same turn: its capture is alive
+    async with store.factory.begin() as session:
+        await session.execute(update(models.Snapshot).where(models.Snapshot.id == scope.snapshot_id)
+                              .values(lease_token=models.Snapshot.lease_token + 1))
+    with pytest.raises(api().ChatCatalogueWorkLeaseMoved):
+        await store.stage(left, [message()])
+
+    taken = await store.begin(scope)
+
+    assert taken.generation == left.generation + 1
+    with pytest.raises(api().ChatCatalogueWorkLeaseMoved):
+        await store.publish(left)
+
+
 async def test_lease_renewal_is_fenced_and_does_not_revive_an_expired_attempt(store):
     scope = await store.new_scope()
     lease = await store.begin(scope)
