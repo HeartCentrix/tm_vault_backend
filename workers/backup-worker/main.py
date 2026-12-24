@@ -4449,7 +4449,7 @@ async def _unseen_contact_tombstones(snapshot, seen_ids) -> List[tuple]:
             if not deleted and ext not in seen_ids and folder not in ("Deleted Items", "Recoverable Items")]
 
 
-async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapshot_id, rows, win_start, win_end):
+async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapshot_id, rows, win_start, win_end, listed=None):
     """Deletion rows for occurrences a recurring series no longer has, and for a deleted series.
 
     Deleting one occurrence can reach the delta only as the re-expanded series (Railway 2026-11-06: 131
@@ -4457,8 +4457,10 @@ async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapsh
     For every series this run's rows touch (live occurrences, or @removed ids whose stored row names one),
     the series' /instances over the view window is its authoritative occurrence list: a stored live
     occurrence inside the window it omits is deleted; a 404 on the master means the whole series (master and
-    every occurrence) is. Any other Graph error leaves that series alone."""
-    run_ids = {r[2] for r in rows}
+    every occurrence) is. Any other Graph error leaves that series alone.
+    ``listed``: every id of a view this run read completely. Only a series with a stored day missing there is asked for, and
+    a 404 leaves it alone too: the view shows it, so it is there (a calendar somebody shared, say)."""
+    run_ids = listed or {r[2] for r in rows}
     series = {r[3].get("seriesMasterId") for r in rows if r[3].get("seriesMasterId") and not r[3].get("is_deleted")}
     removed = [r[2] for r in rows if r[3].get("is_deleted")]
     if not series and not removed:
@@ -4487,8 +4489,13 @@ async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapsh
                AND si.external_id IN (SELECT external_id FROM members)
              ORDER BY si.external_id, si.created_at DESC"""),
             {"r": resource_id, "cur": snapshot_id, "series": sorted(series), "removed": removed})).all()
+
+    def unlisted(s):
+        # occurrences only, strictly inside the window by date (start is in the event's own time zone)
+        return (not s.is_deleted and s.external_id != s.series and s.external_id not in run_ids
+                and win_start[:10] < (s.start or "")[:10] < win_end[:10])
     out = []
-    for sid in sorted({s.series for s in stored if not s.is_deleted}):
+    for sid in sorted({s.series for s in stored if (unlisted(s) if listed else not s.is_deleted)}):
         try:
             instances = {i.get("id") async for page in graph_client._iter_pages(
                 f"{graph_client.GRAPH_URL}/users/{user_id}/events/{sid}/instances"
@@ -4496,15 +4503,13 @@ async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapsh
                 for i in page.get("value", []) or []}
             gone = False
         except Exception as e:
-            if getattr(getattr(e, "response", None), "status_code", None) != 404:
+            if listed or getattr(getattr(e, "response", None), "status_code", None) != 404:
                 continue
             instances, gone = set(), True
         for s in stored:
             if s.series != sid or s.is_deleted or s.external_id in run_ids:
                 continue
-            # occurrences only, strictly inside the window by date (start is in the event's own time zone)
-            in_window = s.external_id != sid and win_start[:10] < (s.start or "")[:10] < win_end[:10]
-            if gone or (in_window and s.external_id not in instances):
+            if gone or (unlisted(s) and s.external_id not in instances):
                 out.append(("CALENDAR_EVENT", s.name, s.external_id,
                             {"raw": {"id": s.external_id, "@removed": {"reason": "deleted"}},
                              "removed": True, "is_deleted": True, "removed_reason": "series"},
@@ -11071,6 +11076,7 @@ class BackupWorker:
                         calendar_state.get("calendar_events_swept_at") or {}
                     )
                     new_swept_map: Dict[str, str] = {}
+                    _whole_views: Set[str] = set()     # calendars read completely, without a cursor
 
                     # 1) Enumerate calendars owned by the user.
                     try:
@@ -11245,6 +11251,8 @@ class BackupWorker:
                         # this run missed.
                         if cal_delta_link and not cal_stream_failed:
                             new_delta_map[cal_id] = cal_delta_link
+                        if not (saved_delta and is_default) and not cal_stream_failed:
+                            _whole_views.add(cal_id)
 
                         # A resumed delta reports a deleted occurrence as its re-expanded series and a
                         # deleted series as bare @removed ids: tombstone what the series no longer has.
@@ -11313,6 +11321,7 @@ class BackupWorker:
 
                     # Unchanged events already stored need no new row (sub-calendar re-pulls,
                     # events sweep). A failed lookup stores everything, as before.
+                    _listed = {r[2] for r in out_rows}
                     _keyed = [r[2] for r in out_rows if ((r[3] or {}).get("raw") or {}).get("changeKey")]
                     if _keyed and not full_calendar:
                         try:
@@ -11325,6 +11334,23 @@ class BackupWorker:
                         except Exception as _ue:
                             print(f"[{self.worker_id}]   [USER_CALENDAR] unchanged-event check failed: "
                                   f"{type(_ue).__name__}: {_ue}")
+
+                    # A calendar read without a cursor does not say which days a changed series lost (moved as a
+                    # whole, one day deleted): they stayed in every later restore point.
+                    _changed_series = [
+                        (*r[:3], {"seriesMasterId": r[3].get("seriesMasterId") or r[2]}) for r in out_rows
+                        if r[3].get("calendarId") in _whole_views and not r[3].get("is_deleted")
+                        and (r[3].get("seriesMasterId") or r[3].get("type") == "seriesMaster")
+                    ]
+                    if _changed_series and snapshot is not None and _records_deletion("CALENDAR_EVENT", {"is_deleted": True}):
+                        try:
+                            out_rows.extend(await _calendar_series_tombstones(
+                                graph_client, user_id, resource.id, snapshot.id, _changed_series, win_start, win_end,
+                                listed=_listed,
+                            ))
+                        except Exception as _ste:
+                            print(f"[{self.worker_id}]   [USER_CALENDAR] series deletion check failed: "
+                                  f"{type(_ste).__name__}: {_ste}")
 
                     _cal_retry = await _capture_calendar_cancellations(graph_client, user_id, out_rows)
                     if _cal_retry and snapshot is not None:
