@@ -525,7 +525,7 @@ async def stage_versions(session, *, lease: CaptureLease, items: list[CapturedCh
             text_content = body.get("content") if isinstance(body, Mapping) else None
             name = text_content[:120] if isinstance(text_content, str) and text_content else item.graph_id
         else:
-            name = item.payload.get("name") or item.graph_id
+            name = item.payload.get("name") or item.payload.get("captured_name") or item.graph_id   # a Loop card has no name
         links.append(dict(id=uuid4(), snapshot_id=scope.snapshot_id, tenant_id=scope.tenant_id,
             external_id=key, parent_external_id=_parent_key(scope, item, parents, allow_missing=True),
             item_type=item.item_type, name=str(name)[:255], folder_path=attempt.folder_path,
@@ -780,7 +780,7 @@ async def _staged(session, inventory, scope):
         durable += int(content is not None and (content.object_id is None or obj.state == "LIVE"))
         with_content += int(content is not None)
         item_required += int(item.item_type in _CHILD_TYPES and (
-            item.item_type == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(item.payload))
+            content is not None or item.item_type == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(item.payload))
             and item.payload.get(SOURCE_UNAVAILABLE_FIELD) is not True)
         digest.add(key, observation_semantic(item, hash_version), version.version_sha256)
         logical_bytes += size

@@ -240,6 +240,7 @@ def sharing_site(parsed) -> list[str] | None:
 
 
 _LOOP_APPS = {"loop.cloud.microsoft", "loop.microsoft.com"}
+_SHAREPOINT = re.compile(r"[a-z0-9-]+[.]sharepoint[.](?:com|us)")
 
 
 def _base64_text(value: str) -> str:
@@ -253,7 +254,7 @@ def loop_file(parsed) -> tuple[list[str], str] | None:
     """([area, site], drive item id) of the file a Loop link carries in its ``nav``, the base64 of s=<site path>&d=<drive>
     &f=<item>&c=... (live and documented 2026-12), else None. Text from a chat message: the address must be of SharePoint
     and name that very site itself, and the id is only ever asked for inside the site's own libraries."""
-    if parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9-]+[.]sharepoint[.](?:com|us)", parsed.netloc.lower()):
+    if parsed.scheme != "https" or not _SHAREPOINT.fullmatch(parsed.netloc.lower()):
         return None
     try:
         nav, = [value for key, value in parse_qsl(parsed.query) if key == "nav"]
@@ -281,6 +282,22 @@ def loop_app_target(url) -> str | None:
     except (ValueError, TypeError, KeyError, RecursionError):   # whatever somebody typed behind /p/
         return None
     return address
+
+
+def loop_card_link(payload) -> str | None:
+    """The address of the file behind a Loop card, or None. The card's content is {"componentUrl": ...} (teams-messaging-overview),
+    written by whoever sent it: only an address of SharePoint counts, or the Loop app's own around one."""
+    if payload.get("contentType") != "application/vnd.microsoft.card.fluidEmbedCard":
+        return None
+    try:
+        url = json.loads(payload.get("content"))["componentUrl"]
+        if isinstance(url, str) and not re.search(r"[\x00-\x1f\x7f\\]", url):
+            parsed = urlsplit(url)
+            if (parsed.scheme == "https" and _SHAREPOINT.fullmatch(parsed.netloc.lower())) or loop_app_target(url):
+                return url
+    except (ValueError, TypeError, KeyError, RecursionError):
+        pass
+    return None
 
 
 def sharing_guid(data: dict) -> str | None:

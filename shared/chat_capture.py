@@ -39,7 +39,7 @@ from shared.chat_capture_graph import (
     StrictChatGraphSource,
     effective_capture_scope_hash, pinned_chat_source,
 )
-from shared.graph_file_reference import hash_readings, loop_app_target
+from shared.graph_file_reference import hash_readings, loop_app_target, loop_card_link
 from shared.chat_capture_storage import (ChatStorageCaptureError, backed_up_onedrive_version, content_lost, link_onedrive_content,
     prove_content_lost, require_catalogue_write_encryption, same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
@@ -86,6 +86,16 @@ def _file_exclusion(error, url=None):
     if evidence["reason"] in ("not_found", "not_listed"):
         evidence["link_readings"] = len(hash_readings(url))
     return evidence
+
+
+def _attachment_link(payload):
+    """Where Microsoft says the attachment's file is: its link, or the one inside a Loop card."""
+    return payload.get("contentUrl") or loop_card_link(payload)
+
+
+def _inline_card(payload):
+    """A card or pointer that is all there is. A Loop card stays a card, for builds that kept it alone too, but it has a file."""
+    return metadata_only_attachment(payload) and loop_card_link(payload) is None
 
 
 def _content_type_label(value):
@@ -742,20 +752,22 @@ async def _kept_record(factory, scope, child, parent_id, error):
             ChatItemVersion.item_type == "CHAT_ATTACHMENT", func.md5(ChatItemVersion.graph_id) == hashlib.md5(graph_id.encode()).hexdigest(),
             ChatItemVersion.graph_id == graph_id, ChatItemVersion.parent_graph_id == parent_id).group_by(ChatItemVersion.id)
             .order_by(func.greatest(ChatItemVersion.created_at, func.max(SnapshotChatInventory.finished_at)).desc()).limit(1))).first()
-    row = await run_catalogue_transaction(factory, find)
+    row, link = await run_catalogue_transaction(factory, find), _attachment_link(child)
     if row is not None and row.lost and _settles_now(error, "CHAT_ATTACHMENT", child):
         # Stored once, gone from the backup storage, and Microsoft has no file to give for it any more.
-        return {**_file_exclusion(error, child.get("contentUrl")), "reason": "stored_copy_lost"}
-    if row is None or row.object_id is not None or (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True:
+        return {**_file_exclusion(error, link), "reason": "stored_copy_lost"}
+    if row is None or row.object_id is not None or (
+            (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True and loop_card_link(child) is None):
         return None
     record = dict(row.payload.get(SOURCE_EXCLUSION_FIELD) or {})
     link_only = record.get("reason", "not_found") in ("not_found", "not_listed") and not record.keys() & {"link_readings", "asked_again"}
     # A Loop file an older build never asked for: Microsoft's first verdict is its record. Until there is one the chat stays
     # as complete as that build left it, and the note says so.
-    never_asked = record.get("reason") in ("external_reference", "loop_unanswered") and loop_app_target(child.get("contentUrl")) is not None
+    never_asked = record.get("reason") in (None, "external_reference", "loop_unanswered") and bool(
+        loop_card_link(child) or loop_app_target(link))
     settles, refused = _settles_now(error, "CHAT_ATTACHMENT", child), isinstance(error, GraphSourceRefused)
     if settles or refused:
-        verdict = _file_exclusion(error, child.get("contentUrl"))
+        verdict = _file_exclusion(error, link)
         # A refusal nobody could explain, and now its cause: with the closed container in it every run asks (closed_sites_answering).
         explained = record.get("reason") == "repeated_refusal" and verdict["reason"] == "loop_component"
         if link_only or explained or never_asked or verdict == record:
@@ -776,8 +788,9 @@ async def _kept_record(factory, scope, child, parent_id, error):
 async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload):
     """Resolve the current reference first. A rejected or stale link can still have
     a verified drive/item ID for this exact tenant, chat, message and attachment."""
+    link = _attachment_link(payload)
     try:
-        return await source_client.resolve_file(payload.get("contentUrl"))
+        return await source_client.resolve_file(link)
     except ChatGraphError as exc:
         code = getattr(exc, "code", None)
         can_lookup = (isinstance(exc, ChatFileLookupIncomplete) or code == UNTRUSTED_TARGET
@@ -790,7 +803,7 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
             # Not a type test: an incremental reads the feed's messages through a wrapper (_FeedMessages), and a type
             # test sent every new file of a changed chat past this lookup, its 404 recorded as "not found".
             if hasattr(source_client, "recover_first_share"):
-                return await source_client.recover_first_share(payload.get("contentUrl"), graph_id, exc)
+                return await source_client.recover_first_share(link, graph_id, exc)
             raise
         drive_id, item_id, etag = known
         try:
@@ -799,7 +812,7 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
             except ChatGraphError as gone:
                 if gone.status_code != 404 or getattr(gone, "retry_after", None):
                     raise
-                return await source_client.find_stored_file(payload.get("contentUrl"), drive_id, etag, gone)
+                return await source_client.find_stored_file(link, drive_id, etag, gone)
         except ChatGraphError as failure:
             raise failure.after_alternate(exc) from None
 
@@ -1077,7 +1090,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             stats.unresolved += 1
             shape(child, "locked")
             return
-        with chat_trace.reference(scope.snapshot_id, scope.chat_id, identifier, child["id"], child.get("contentUrl")) as trace:
+        with chat_trace.reference(scope.snapshot_id, scope.chat_id, identifier, child["id"], _attachment_link(child)) as trace:
             try:
                 captured = await _binary(scope=scope, keeper=keeper, factory=factory, storage=storage,
                     source_client=source, item_type=kind, graph_id=child["id"], parent_id=identifier,
@@ -1238,7 +1251,8 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                         for child in values:
                             required = kind == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(child)
                             manifest.append({"item_type": kind, "graph_id": child["id"], "requires_content": required})
-                            ledger.expect(observation, kind, child["id"], identifier, required=required)
+                            # A Loop card's file counts for the bytes, never in the manifest: older rows have the card alone.
+                            ledger.expect(observation, kind, child["id"], identifier, required=required or not _inline_card(child))
                     parent["chat_catalogue_expected_children"] = {"complete": hosted_complete and valid, "items": manifest}
                     parent_item = CapturedChatItem("TEAMS_CHAT_MESSAGE", identifier, None, parent, None, from_source=True)
                     if ledger.record(observation, parent_item) and observation == 0:
@@ -1262,7 +1276,7 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                     for child in values:
                         if kind == "CHAT_HOSTED_CONTENT" and observation == 0 and gone is None:
                             gone = await _known_unavailable(factory, scope)
-                        if kind == "CHAT_ATTACHMENT" and metadata_only_attachment(child):
+                        if kind == "CHAT_ATTACHMENT" and _inline_card(child):
                             if observation == 0:
                                 ledger.shape(child, "inline")
                             captured = CapturedChatItem(kind, child["id"], identifier, child, None, from_source=True)
@@ -1358,6 +1372,8 @@ async def _rebuild_first_pass(factory, ledger, inventory_id):
             if item.item_type in catalogue._MESSAGE_TYPES:
                 for entry in (item.payload.get("chat_catalogue_expected_children") or {}).get("items") or ():
                     ledger.expect(0, entry["item_type"], entry["graph_id"], item.graph_id, required=entry["requires_content"])
+            elif item.content is not None:
+                ledger.expect(0, item.item_type, item.graph_id, item.parent_graph_id, required=True)
             elif item.payload.get(SOURCE_UNAVAILABLE_FIELD) is True:
                 unavailable.append((item.item_type, item.graph_id, item.parent_graph_id,
                                     item.payload.get(SOURCE_EXCLUSION_FIELD)))
@@ -2661,7 +2677,7 @@ async def _refetch_changed_files(*, scope, keeper, factory, storage, source, led
     those files again instead of the whole chat (Railway 2026-11-05: one .xlsx edit re-read a
     3,955-message chat, 12.5 min). True only when every re-fetch matches what pass 2 saw."""
     changed = ledger.changed_files()
-    if not changed or any(metadata_only_attachment(payload) for _, _, _, payload, _ in changed):
+    if not changed or any(_inline_card(payload) for _, _, _, payload, _ in changed):
         return False
     try:
         for key, graph_id, parent_id, payload, seen in changed:

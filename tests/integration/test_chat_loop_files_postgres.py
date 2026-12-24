@@ -8,41 +8,49 @@ from pathlib import Path
 import sys
 
 import pytest
+from sqlalchemy import select
 
+from shared import models
 from shared.chat_capture_graph import StrictChatGraphSource
 from test_chat_catalogue_entry_postgres import source_adapter  # noqa: F401  (fixture)
 from test_chat_catalogue_postgres import store  # noqa: F401  (fixture)
+from test_chat_changed_only_postgres import msg, stamp
+from test_chat_lost_content_postgres import user  # noqa: F401  (fixture)
 from test_chat_page_links_postgres import _links, cycle, microsoft  # noqa: F401  (fixtures)
-from test_chat_reask_postgres import weekly
+from test_chat_reask_postgres import now, weekly
 
 sys.modules.setdefault("test_chat_page_links", _links)
 _spec = importlib.util.spec_from_file_location("loop_links", Path(__file__).parents[1] / "shared" / "test_chat_loop_links.py")
 _loop = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_loop)
 AT, CLOSED, CONTAINER = _loop.AT, _loop.CLOSED, _loop.CONTAINER
-APP = _loop.app_link()
+APP, CARD = _loop.app_link(), _loop.card(_loop.CARD_LINK)
 
 pytestmark = pytest.mark.integration
 FILE = {**_loop.FILE, "eTag": "v1", "size": 5, "@microsoft.graph.downloadUrl": f"https://{_links.MY}/download"}
 
 
 def attached():
-    return [{"id": "app", "contentType": "reference", "contentUrl": APP, "name": "Plan.loop"}]
+    return [{"id": "app", "contentType": "reference", "contentUrl": APP, "name": "Plan.loop"}, dict(CARD)]
 
 
 def answer(edge, *, opened):
     """The container and every way to its file: closed as Microsoft closes it, or open."""
-    edge.answers.update({AT: _links.REFUSED,
+    edge.answers.update({("driveItem", _loop.CARD_LINK): FILE if opened else _links.NO_SUCH_FILE, AT: _links.REFUSED,
                          ("driveItem", f"{CONTAINER}?nav={_loop.nav()}"): _links.NOT_A_DRIVE_ITEM})
     if opened:
         edge.answers.update({**_loop.OPEN, ("graph", f"/drives/lib/items/{_loop.ITEM}"): FILE})
 
 
+def by_form(files):
+    return {"card" if name.startswith("card:") else name: value for name, value in files.items()}
+
+
 def notes(files):
-    return {name: record and record["reason"] for name, (_, record, _) in files.items()}
+    return {name: record and record["reason"] for name, (_, record, _) in by_form(files).items()}
 
 
-STORED = {"app": (b"bytes", None, None)}
+STORED = {"app": (b"bytes", None, None), "card": (b"bytes", None, "Plan.loop")}
 
 
 @pytest.fixture
@@ -57,33 +65,33 @@ async def chat(cycle, microsoft, monkeypatch):
 
 async def test_loop_files_are_noted_while_closed_and_stored_by_the_first_run_after_the_grant(chat, microsoft):
     _, result = await chat()
-    assert result["outcome"] == "complete" and chat.files == dict.fromkeys(STORED, (None, CLOSED, None)), result["failure_reason"]
+    assert result["outcome"] == "complete" and by_form(chat.files) == dict.fromkeys(STORED, (None, CLOSED, None)), result["failure_reason"]
     _, result = await chat()   # one question for the container, no message and no file
     assert result["outcome"] == "complete" and [q for q in microsoft.asked if q[0] != "host"] == [AT] and chat.single == []
     answer(microsoft, opened=True)
     _, result = await chat()
-    assert result["outcome"] == "complete" and len(chat.single) == 1 and chat.files == STORED, result["failure_reason"]
+    assert result["outcome"] == "complete" and len(chat.single) == 1 and by_form(chat.files) == STORED, result["failure_reason"]
     _, result = await chat()
-    assert result["outcome"] == "complete" and microsoft.asked == [] and chat.files == STORED
+    assert result["outcome"] == "complete" and microsoft.asked == [] and by_form(chat.files) == STORED
 
 
 @contextmanager
 def older_build():
-    """Before this change: the app's address is a web page."""
+    """Before this change: the app's address is a web page, the card only a card."""
     from shared import chat_capture, chat_capture_graph
     with pytest.MonkeyPatch.context() as patch:
         for module, name in ((chat_capture_graph, "loop_file"), (chat_capture_graph, "loop_app_target"),
-                             (chat_capture, "loop_app_target")):
+                             (chat_capture, "loop_app_target"), (chat_capture, "loop_card_link")):
             patch.setattr(module, name, lambda *_: None)
         yield
 
 
 @pytest.fixture
 async def upgraded(store, chat, monkeypatch):
-    """A user whose chat the older build completed: a web link."""
+    """A user whose chat the older build completed: a web link and a card."""
     with older_build():
         assert (await chat())[1]["outcome"] == "complete"
-        assert notes(chat.files) == {"app": "external_reference"}
+        assert notes(chat.files) == {"app": "external_reference", "card": None}
     yield chat
 
 
@@ -96,10 +104,10 @@ async def test_an_upgrade_asks_for_nothing_at_once_and_learns_the_container_at_t
         weekly(due)
         _, result = await upgraded()
         assert result["outcome"] == "complete", result["failure_reason"]
-        assert upgraded.files == dict.fromkeys(STORED, (None, CLOSED, None))
+        assert by_form(upgraded.files) == dict.fromkeys(STORED, (None, CLOSED, None))
     answer(microsoft, opened=True)   # from here on the every-run question has them
     _, result = await upgraded()
-    assert result["outcome"] == "complete" and upgraded.files == STORED, result["failure_reason"]
+    assert result["outcome"] == "complete" and by_form(upgraded.files) == STORED, result["failure_reason"]
 
 
 @pytest.mark.parametrize("refusal", [(503, "serviceNotAvailable"), (429, "activityLimitReached"), (415, "notSupported")])
@@ -112,7 +120,42 @@ async def test_a_completed_chat_stays_complete_when_its_loop_files_are_first_ask
         _, result = await upgraded()
         assert result["outcome"] == "complete", result["failure_reason"]
         assert notes(upgraded.files) == dict.fromkeys(STORED, "loop_unanswered")
-        assert upgraded.files["app"][1] == {"reason": "loop_unanswered", "http_status": refusal[0], "code": refusal[1]}
+        assert by_form(upgraded.files)["app"][1] == {"reason": "loop_unanswered", "http_status": refusal[0], "code": refusal[1]}
     answer(microsoft, opened=True)
     _, result = await upgraded()
-    assert result["outcome"] == "complete" and upgraded.files == STORED, result["failure_reason"]
+    assert result["outcome"] == "complete" and by_form(upgraded.files) == STORED, result["failure_reason"]
+
+
+async def test_a_new_loop_card_microsoft_does_not_answer_for_leaves_the_chat_open(chat, microsoft):
+    microsoft.answers["driveItem", _loop.CARD_LINK] = (503, "serviceNotAvailable")
+    _, result = await chat()
+    assert result["outcome"] == "partial" and "1 attachments unresolved" in result["failure_reason"]
+    answer(microsoft, opened=True)
+    _, result = await chat()
+    assert result["outcome"] == "complete" and by_form(chat.files) == STORED
+
+
+async def test_a_stored_card_is_carried_shown_and_resumed_like_any_file(store, user):
+    from shared.chat_capture import ChatObservationLedger, _rebuild_first_pass
+    answer(user.edge, opened=True)
+    user.message.update(attachments=[dict(CARD)], lastModifiedDateTime=stamp(now(-3600)), etag="with a card")
+    await user.run(dict(user.message))
+    assert user.result["outcome"] == "complete" and by_form(user.files) == {"card": STORED["card"]}, user.result["failure_reason"]
+    added = {**msg(500, modified=now()), "chatId": "links", "createdDateTime": stamp(now())}
+    user.source.messages["links"].append(added)
+    user.edge.asked.clear()
+    scope = await user.run(added)   # another message: the card's message is copied, not read
+    assert user.result["outcome"] == "complete" and user.source.message_calls == [] and user.edge.asked == []
+    assert by_form(user.files) == {"card": STORED["card"]}
+    async with store.factory() as session:
+        item = await session.scalar(select(models.SnapshotItem).where(models.SnapshotItem.snapshot_id == scope.snapshot_id,
+                                                                      models.SnapshotItem.item_type == "CHAT_ATTACHMENT"))
+        assert item is None or item.name == "Plan.loop"
+        names = set(await session.scalars(select(models.SnapshotItem.name).where(models.SnapshotItem.item_type == "CHAT_ATTACHMENT",
+                                                                                 models.SnapshotItem.content_size == 5)))
+        inventory = await session.scalar(select(models.SnapshotChatInventory.inventory_id).where(
+            models.SnapshotChatInventory.snapshot_id == scope.snapshot_id))
+    assert "Plan.loop" in names
+    with ChatObservationLedger(scope) as ledger:   # a capture spread over several turns
+        await _rebuild_first_pass(store.factory, ledger, inventory)
+        assert ledger.required_count(0) == ledger.durable_count(0) == 1

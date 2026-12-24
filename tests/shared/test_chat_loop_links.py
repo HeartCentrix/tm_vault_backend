@@ -109,3 +109,33 @@ def raw(token):
 async def test_an_address_that_names_no_loop_file_stays_a_web_link(capture, link):
     edge = Edge()
     assert await capture(edge, link) == {"reason": "external_reference"} and edge.asked == []
+
+
+def card(address, content_type="application/vnd.microsoft.card.fluidEmbedCard", **more):
+    return {"id": "rotates", "contentType": content_type, "contentUrl": None, "teamsAppId": "FluidEmbedCard", "name": None,
+            "content": json.dumps({"componentUrl": address, "sourceType": "Compose"}, indent=2), **more}
+
+
+CARD_LINK = f"{SHARE}?nav={quote(nav(fluid=1, a='Teams'))}"
+
+
+def test_a_loop_card_names_its_component_file_and_stays_a_card():
+    from shared.chat_catalogue_identity import metadata_only_attachment, source_reference_url
+    from shared.graph_file_reference import loop_card_link
+    assert loop_card_link(card(CARD_LINK)) == CARD_LINK and loop_card_link(card(app_link())) == app_link()
+    # Rows of builds that kept the card alone stay valid, and the card keeps its content as identity (Graph rotates the id).
+    assert metadata_only_attachment(card(CARD_LINK))
+    assert chat_capture.stable_attachment_identity(card(CARD_LINK)).startswith("card:")
+    assert source_reference_url(card(CARD_LINK)) == SHARE
+
+
+@pytest.mark.parametrize("attachment", [
+    card(CARD_LINK, content_type="application/vnd.microsoft.card.adaptive"), card(None), card(7), card(""), card("Plan"),
+    card("https://evil.example/:fl:/g/contentstorage/CSP_1/T"), card(f"http://{HOST}/:fl:/g/contentstorage/CSP_1/T"),
+    card(f"https://{HOST}@evil.example/x"), card(f"https://evil@{HOST}/x"), card(f"https://{HOST}.evil.example/x"),
+    card(f"https://{HOST}:8443/x"), card(f"https://{HOST}/x\n"), card(f"https://{HOST}\\x"),
+    card("https://loop.cloud.microsoft/p/junk"), card(CARD_LINK, content=None), card(CARD_LINK, content="{"),
+    card(CARD_LINK, content="[" * 100000), card(CARD_LINK, content="[]"), {"id": "x", "contentType": None}])
+def test_any_other_card_is_only_a_card(attachment):
+    from shared.graph_file_reference import loop_card_link
+    assert loop_card_link(attachment) is None

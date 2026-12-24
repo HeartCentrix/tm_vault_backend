@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 from shared.exclusion_side import UNCLASSIFIED, exclusion_side
+from shared.graph_file_reference import loop_card_link
 
 
 _CHILD_TYPES = {"CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT"}
@@ -505,7 +506,7 @@ def exclusion_text(info) -> str:
 
 def source_reference_url(payload):
     """Text for an authorized export, never a download target. Also sanitize older stored metadata."""
-    raw = payload.get("contentUrl") or payload.get("content_url")
+    raw = payload.get("contentUrl") or payload.get("content_url") or loop_card_link(payload)
     if not isinstance(raw, str):
         return None
     cleaned = _without_url_credentials(raw, from_source=True)
