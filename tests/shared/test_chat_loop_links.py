@@ -2,7 +2,9 @@
 Microsoft gives them (live 2026-12-24, teams-messaging-overview); all of it is text somebody typed or sent."""
 from __future__ import annotations
 
+import asyncio
 import base64
+from collections import Counter
 import json
 from urllib.parse import quote, urlencode
 
@@ -141,3 +143,78 @@ def test_a_loop_card_names_its_component_file_and_stays_a_card():
 def test_any_other_card_is_only_a_card(attachment):
     from shared.graph_file_reference import loop_card_link
     assert loop_card_link(attachment) is None
+
+
+@pytest.mark.parametrize("path,container", [
+    ("/contentstorage/CSP_1/Document%20Library/LoopAppData/Plan.loop", "/contentstorage/CSP_1"), ("/contentstorage/CSP_1", "/contentstorage/CSP_1"),
+    ("/:fl:/g/contentstorage/CSP_1/IQDtoken", "/contentstorage/CSP_1"), ("/:fl:/r/ContentStorage/CSP_1/x/Plan.loop", "/ContentStorage/CSP_1"),
+    ("/sites/contentstorage/CSP_1", None), ("/contentstorage", None), ("/contentstorage/../sites/Payroll", None), ("/contentstorage/a%2fb", "/contentstorage/a"),
+    ("/:x:/g/personal/jane/T", None), ("", None)])
+def test_the_container_an_address_leads_into(path, container):
+    from shared.graph_file_reference import container_of
+    assert container_of(path) == container
+
+
+def link_of(form, n):
+    site = f"/contentstorage/CSP_{n % 6}"
+    if form == "copy link":
+        return f"https://{HOST}/:fl:/g{site}/IQD{n}"
+    if form == "copy link with nav":
+        return f"https://{HOST}/:fl:/g{site}/IQD{n}?nav={quote(nav(site))}"
+    if form == "full path":
+        return f"https://{HOST}{site}/Document%20Library/LoopAppData/Plan{n}.loop"
+    return app_link(f"https://{HOST}{site}?nav={quote(nav(site))}&n={n}")
+
+
+ANSWERS = {"closed": REFUSED, "gone": MISSING, "expired sign-in": (401, "InvalidAuthenticationToken"), "locked": (423, "notAllowed", "resourceLocked"),
+           "throttled, wait": (429, "activityLimitReached", None, {"Retry-After": "1"}), "throttled": (429, "activityLimitReached"),
+           "outage": (503, "serviceNotAvailable"), "error": (500, "generalException"), "another refusal": (403, "generalException"),
+           "open, no libraries": {"id": "csp"}, "open, libraries fail": {"id": "csp"}, "open, libraries gone": {"id": "csp"}}
+
+
+@pytest.mark.parametrize("form", ["copy link", "copy link with nav", "app address", "full path"])
+@pytest.mark.parametrize("state", ANSWERS)
+async def test_a_container_is_asked_about_once_in_a_run_whatever_it_answers(monkeypatch, capture, form, state):
+    """60 links into 6 containers, 8 at a time as a chat reads them, then 60 more: thousands of messages can hold such links."""
+    edge = Edge()
+    questions = edge.question
+    edge.question = lambda request: ("link",) if (found := questions(request))[0] == "driveItem" else (
+        ("container", found[1]) if found[0] == "site at" else ("libraries",) if found[0] == "drives" else found)
+    edge.answers.update({("link",): NOT_A_DRIVE_ITEM if form == "app address" else NO_SUCH_FILE,
+                         ("libraries",): {"open, libraries fail": (503, "serviceNotAvailable"), "open, libraries gone": MISSING}.get(state, {"value": []})})
+    edge.answers.update({("container", f"/contentstorage/CSP_{n}"): ANSWERS[state] for n in range(6)})
+    one = len(await one_question(monkeypatch, ANSWERS[state]))   # a question is repeated a few times on a throttle or an outage
+    original, slots = httpx.AsyncClient, asyncio.Semaphore(8)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: original(*a, **dict(k, transport=httpx.MockTransport(edge))))
+
+    async def ask(source, n):
+        async with slots:
+            with pytest.raises(ChatGraphError) as caught:
+                await chat_capture._resolve_attachment(None, None, source, "att", "m", {"contentUrl": link_of(form, n)})
+        return caught.value
+    async with reader() as source:
+        first = await asyncio.gather(*(ask(source, n) for n in range(60)))
+        tried = Counter(question for question in edge.asked if question[0] == "container")
+        edge.asked.clear()
+        later = await asyncio.gather(*(ask(source, n) for n in range(60, 120)))
+    assert set(tried.values()) == {one}
+    assert not [question for question in edge.asked if question[0] in ("container", "libraries")]
+    assert len([question for question in edge.asked if question == ("link",)]) == (0 if state in ("closed", "locked") else 60)
+    seen = {(error.status_code, getattr(error, "code", None), chat_capture._source_unavailable(error, "CHAT_ATTACHMENT")) for error in (*first, *later)}
+    if state == "closed":
+        assert {error.site for error in (*first, *later)} == {f"https://{HOST}/contentstorage/CSP_{n}" for n in range(6)}
+    assert len(seen) == 1, seen   # the last link gets the answer the first one got
+    assert {settled for *_, settled in seen} == {state in ("closed", "gone")}
+
+
+async def one_question(monkeypatch, answer):
+    edge, original = Edge(answers={AT: answer}), httpx.AsyncClient
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "AsyncClient", lambda *a, **k: original(*a, **dict(k, transport=httpx.MockTransport(edge))))
+        async with reader() as source:
+            for _ in range(2):
+                try:
+                    await source.site_opened(CONTAINER)
+                except ChatGraphError:
+                    pass
+    return edge.asked

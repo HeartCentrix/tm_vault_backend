@@ -219,6 +219,35 @@ async def test_a_loop_file_never_stored_is_still_a_note_and_one_gone_with_its_co
     assert result["outcome"] == "complete" and notes(chat.files) == {"card": "not_found"}
 
 
+@pytest.mark.parametrize("form", FORMS)
+async def test_each_app_asks_for_itself_whether_a_container_is_open(store, chat, redis_client, monkeypatch, form):
+    """The answers are shared by all users of a run: one app's must not be handed to the users read as another."""
+    from shared.chat_capture import closed_sites_answering
+    from shared.graph_rate_limiter import graph_rate_limiter
+
+    async def shared():
+        return redis_client
+    monkeypatch.setattr(graph_rate_limiter, "redis", shared)
+    chat.source.messages["links"][1]["attachments"] = [dict(FORMS[form])]
+    scope, _ = await chat()
+    assert notes(chat.files) == {"card" if form == "card" else "f": "loop_component"}
+    asked = []
+
+    def source(app):
+        async def site_opened(site):
+            asked.append((app, site))
+            return datetime.now(timezone.utc) if app == "allowed" else None
+        return SimpleNamespace(site_opened=site_opened, _initial_app=app)
+    for order in (("allowed", "refused"), ("refused", "allowed")):
+        asked.clear()
+        run = uuid4()
+        for _ in range(2):   # the second user of each app reads the first one's answer
+            for app in order:
+                found = await closed_sites_answering(store.factory, source(app), scope.snapshot_id, run, store.tenant)
+                assert found == ((CONTAINER,) if app == "allowed" else ())
+        assert asked == [(app, CONTAINER) for app in order]
+
+
 async def test_a_card_with_an_address_nobody_can_be_asked_about_stays_a_card(chat, microsoft, monkeypatch):
     """Half a character (a lone surrogate) is plain ASCII in the card's JSON. It must not keep a chat open for ever."""
     broken = f"{CONTAINER}?nav={_loop.quote(_loop.nav())}&x=\ud800"

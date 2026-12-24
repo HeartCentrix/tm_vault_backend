@@ -1808,7 +1808,8 @@ async def hash_link_debt(session_factory, again, *, inventory_id=None, snapshot_
 
 async def closed_sites_answering(session_factory, source, prior_snapshot_id, run_key, tenant_id) -> tuple:
     """The sites the prior backup recorded files as closed with (source_exclusion_totals) that Microsoft serves again:
-    unlocked, reactivated, access granted, or gone. One request per site and run, shared by every user's backup."""
+    unlocked, reactivated, access granted, or gone. One request per site, app and run, shared by the backups of every user read
+    as that app: an administrator opens a Loop container for one app, not for the pool."""
     from shared.models import Snapshot
     async with session_factory() as session:
         extra = (await session.get(Snapshot, prior_snapshot_id)).extra_data or {}
@@ -1816,7 +1817,7 @@ async def closed_sites_answering(session_factory, source, prior_snapshot_id, run
     sites = sorted({entry["site"] for entry in totals if entry.get("site")})
     if not sites:
         return ()
-    answers = await _shared_latest_changes(run_key, tenant_id, sites, source.site_opened)
+    answers = await _shared_latest_changes(f"{run_key}|{getattr(source, '_initial_app', '')}", tenant_id, sites, source.site_opened)
     return tuple(site for site in sites if answers[site])
 
 

@@ -239,6 +239,12 @@ def sharing_site(parsed) -> list[str] | None:
     return site
 
 
+def container_of(path: str) -> str | None:
+    """The site path of the embedded container (Loop) an address's path leads into, directly or as a sharing link, else None."""
+    found = re.match(rf"(?:/{_LINK_TYPE}/[a-z])?(/contentstorage/[a-z0-9_][a-z0-9_.-]{{0,190}})(?:/|$)", unquote(path), re.I)
+    return found[1] if found else None
+
+
 _LOOP_APPS = {"loop.cloud.microsoft", "loop.microsoft.com"}
 _SHAREPOINT = re.compile(r"[a-z0-9-]+[.]sharepoint[.](?:com|us)")
 
