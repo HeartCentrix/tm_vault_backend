@@ -6389,6 +6389,26 @@ class GraphClient:
                     raise
                 await asyncio.sleep(retry_wait(status, None, attempt))
 
+    async def get_restored_series(self, user_id: str, master_id: str) -> dict:
+        """Read the destination master's cancellation evidence before resuming."""
+        return await self._get(
+            f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}",
+            params={"$select": "id,type,cancelledOccurrences"},
+        )
+
+    async def list_series_days(self, user_id: str, master_id: str, start: datetime, end: datetime) -> List[Dict[str, Any]]:
+        """The occurrences of a series between two instants, changed ones too. No $select: with one, Microsoft leaves out
+        occurrenceId even when it is asked for (2026-12-24)."""
+        url = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}/instances"
+        rows: List[Dict[str, Any]] = []
+        async for page in self._iter_pages(url, params={
+                "startDateTime": start.isoformat(), "endDateTime": end.isoformat()}):
+            rows += page.get("value") or []
+        return rows
+
+    async def update_event(self, user_id: str, event_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._patch(f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(event_id, safe='')}", changes)
+
     async def cancel_restored_calendar_occurrence(
         self, user_id: str, master_id: str, day: date, series_zone: Optional[str],
     ) -> bool:

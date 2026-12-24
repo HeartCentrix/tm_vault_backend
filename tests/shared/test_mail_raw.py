@@ -153,6 +153,8 @@ NOT_EMAIL_BODY = {
     "with_attachments": "GROUP_MAILBOX_POST rows", "post_file": "GROUP_MAILBOX_POST rows",
     "_restore_event_to_calendar": "CALENDAR_EVENT rows",
     "_replay_event_attachments": "CALENDAR_EVENT rows",
+    "_changed_days_by_series": "CALENDAR_EVENT rows", "event_of": "CALENDAR_EVENT rows",
+    "_replay_changed_days": "CALENDAR_EVENT rows", "_replay_changed_day": "CALENDAR_EVENT rows",
     "_restore_contact_to_mailbox": "CONTACT rows",
     "_restore_entra_user": "Entra rows", "_restore_entra_group": "Entra rows",
     "_restore_entra_app": "Entra rows", "_restore_entra_sp": "Entra rows",

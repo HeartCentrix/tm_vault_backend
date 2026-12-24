@@ -18,7 +18,7 @@ import hashlib
 import tempfile
 from datetime import datetime, timedelta, timezone
 from collections import Counter
-from typing import Dict, List, Any, Optional, Tuple, NamedTuple
+from typing import Dict, List, Any, Optional, Sequence, Tuple, NamedTuple
 from pathlib import Path
 from time import monotonic
 from contextlib import asynccontextmanager, suppress
@@ -609,6 +609,26 @@ def _series_children_restored_by_master(items, raw_of):
                if it.item_type == "CALENDAR_EVENT" and (raw_of(it) or {}).get("type") == "seriesMaster"}
     return {it.id for it in items
             if it.item_type == "CALENDAR_EVENT" and (raw_of(it) or {}).get("seriesMasterId") in masters}
+
+
+def _occurrence_day(event: dict) -> Optional[str]:
+    """The date a day of a series was first planned for, however it was moved: the end of its occurrenceId."""
+    found = re.fullmatch(r"OID\..+\.(\d{4}-\d\d-\d\d)", event.get("occurrenceId") or "", re.S)
+    return found[1] if found else None
+
+
+# What a changed day can have of its own. Attendees are left out as for every restored event: they would be invited.
+_CHANGED_DAY_FIELDS = ("subject", "body", "location", "locations", "isAllDay", "showAs", "importance", "sensitivity",
+                       "categories", "isReminderOn", "reminderMinutesBeforeStart")
+
+
+def _changed_day_payload(day: dict, series: dict) -> dict:
+    """The PATCH that makes an occurrence of the restored series the changed ``day`` of the backup."""
+    payload = _afi_transform_event_for_restore(day)
+    changes = {k: payload[k] for k in _CHANGED_DAY_FIELDS if k in day and day[k] != series.get(k)}
+    if "body" in day and any(day.get(k) != series.get(k) for k in ("attendees", "organizer")):
+        changes["body"] = payload["body"]   # its text names who was invited to this day
+    return {**changes, "start": payload["start"], "end": payload["end"]}
 
 
 def _ics_recurrence_rule(event: dict, start_ics: str, start_tz: str) -> Optional[str]:
@@ -2601,6 +2621,7 @@ class RestoreWorker:
             # Re-run after a worker restart: events its first run created carry their restore key.
             events_done = await self._restored_event_keys(graph_client, resource) if job_resumed() and any(
                 it.item_type == "CALENDAR_EVENT" for it in resource_items) else {}
+            changed_days = await self._changed_days_by_series(session, resource, resource_items, message, spec)
             passes = ThrottlePasses(resource_items)
             async for item in passes:
                 try:
@@ -2632,17 +2653,22 @@ class RestoreWorker:
                         )
                     elif item.item_type == "CALENDAR_EVENT":
                         if item.id in series_children:
-                            continue  # its series master recreates this occurrence
+                            continue  # its series master recreates this occurrence, changed or not
                         existing = events_done.get(restore_key(item.id))
+                        changed = changed_days.get(item.external_id, [])
                         if existing:
-                            cancellation_failed = 0
+                            user_id = _calendar_graph_user_id(resource)
+                            cancellation_failed = await self._replay_event_cancellations(
+                                graph_client, user_id, existing, self._get_item_metadata(item).get("raw") or {},
+                                check_existing=True)
                             attachment_failures = await self._replay_event_attachments(
-                                session, graph_client, _calendar_graph_user_id(resource),
-                                item, existing, check_existing=True,
+                                session, graph_client, user_id, item, existing, check_existing=True,
                             )
+                            attachment_failures += await self._replay_changed_days(
+                                session, graph_client, user_id, existing, item, changed)
                         else:
                             cancellation_failed, attachment_failures = await self._restore_event_to_calendar(
-                                session, graph_client, resource, item,
+                                session, graph_client, resource, item, changed,
                             )
                         failed_count += attachment_failures
                         if cancellation_failed:
@@ -5350,10 +5376,11 @@ class RestoreWorker:
         graph_client: GraphClient,
         resource: Resource,
         event_item: SnapshotItem,
+        changed_days: Sequence[SnapshotItem] = (),
     ) -> Tuple[int, int]:
-        """Create an event, then replay its cancellations and attachments against the new ID.
+        """Create an event, then replay its cancellations, attachments and changed days against the new ID.
 
-        Return separate counts of failed cancellations and failed attachments.
+        Return separate counts of failed cancellations, and of failed attachments and changed days.
         """
         meta = self._get_item_metadata(event_item)
         raw_event = meta.get("raw") or {}
@@ -5407,31 +5434,130 @@ class RestoreWorker:
                 f"{raw_event.get('subject', event_item.id)}"
             )
 
-        cancellation_failures = 0
-        if raw_event.get("type") == "seriesMaster" and raw_event.get("cancelledOccurrences") is not None:
-            cancelled_dates = _calendar_cancelled_dates(raw_event)
-            series_zone = (
-                ((raw_event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
-                or raw_event.get("originalStartTimeZone")
-                or (raw_event.get("start") or {}).get("timeZone")
-            )
-            if cancelled_dates is None:
-                cancellation_failures = 1
-            for day in sorted(set(cancelled_dates or [])):
-                try:
-                    if await graph_client.cancel_restored_calendar_occurrence(
-                        graph_user_id, new_event_id, day, series_zone,
-                    ):
-                        continue
-                except Exception as exc:
-                    print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
-                cancellation_failures += 1
-
+        cancellation_failures = await self._replay_event_cancellations(
+            graph_client, graph_user_id, new_event_id, raw_event, check_existing=job_resumed())
         missing = await self._replay_event_attachments(
             session, graph_client, graph_user_id, event_item, new_event_id,
             check_existing=job_resumed(),
         )
+        missing += await self._replay_changed_days(
+            session, graph_client, graph_user_id, new_event_id, event_item, changed_days)
         return cancellation_failures, missing
+
+    async def _replay_event_cancellations(self, graph, user_id, master_id, raw_event, *, check_existing):
+        if raw_event.get("type") != "seriesMaster" or raw_event.get("cancelledOccurrences") is None:
+            return 0
+        dates = _calendar_cancelled_dates(raw_event)
+        if dates is None:
+            return 1
+        pending = set(dates)
+        if pending and check_existing:
+            # A worker can stop after any single deletion. Never infer that a
+            # missing instance was cancelled from an empty instances page.
+            try:
+                current = await graph.get_restored_series(user_id, master_id)
+            except Exception as exc:
+                print(f"[{self.worker_id}] calendar series lookup failed: {type(exc).__name__}")
+                return 1
+            if (not isinstance(current, dict) or current.get("id") != master_id
+                    or current.get("type") != "seriesMaster"):
+                return 1
+            applied = _calendar_cancelled_dates(current)
+            if applied is None:
+                return 1
+            pending.difference_update(applied)
+
+        series_zone = (
+            ((raw_event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
+            or raw_event.get("originalStartTimeZone")
+            or (raw_event.get("start") or {}).get("timeZone")
+        )
+        failures = 0
+        for day in sorted(pending):
+            try:
+                if await graph.cancel_restored_calendar_occurrence(user_id, master_id, day, series_zone):
+                    continue
+            except Exception as exc:
+                print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
+            failures += 1
+        return failures
+
+    async def _changed_days_by_series(self, session, resource, items, message, spec) -> Dict[str, List[SnapshotItem]]:
+        """{external id of a series in ``items``: its moved and edited days (Graph: exceptions)}. They are rows of their own,
+        so a series picked by hand comes without them: they are read from the restore point it was picked in."""
+        def event_of(item):
+            found = self._get_item_metadata(item).get("raw") if item.item_type == "CALENDAR_EVENT" else None
+            return found if isinstance(found, dict) else {}
+        days: Dict[str, List[SnapshotItem]] = {it.external_id: [] for it in items if event_of(it).get("type") == "seriesMaster"}
+        if not days:
+            return days
+        held = set()
+
+        def keep(rows):
+            for row in rows:
+                event = event_of(row)
+                if event.get("type") == "exception" and event.get("seriesMasterId") in days and row.id not in held:
+                    held.add(row.id)
+                    days[event["seriesMasterId"]].append(row)
+        keep(items)
+        if message.get("itemIds") and message.get("snapshotIds"):
+            points = (await session.execute(select(Snapshot.id).where(
+                Snapshot.id.in_([uuid.UUID(str(i)) for i in message["snapshotIds"]]), Snapshot.resource_id == resource.id,
+            ))).scalars().all()
+            if points:
+                async for batch in self.stream_snapshot_items_by_group(
+                    async_session_factory, snapshot_ids=[str(p) for p in points], item_ids=[],
+                    item_types={"CALENDAR_EVENT"}, excluded_item_ids=spec.get("excludedItemIds"),
+                ):
+                    keep(batch)
+        return days
+
+    async def _replay_changed_days(self, session, graph, user_id, series_id, series_item, days) -> int:
+        """Put the moved and edited days of a series back on the restored one. Returns how many could not be; each is named.
+        A day cannot be moved past its neighbour (400), and the neighbour may have moved as well: tried again after it."""
+        series = self._get_item_metadata(series_item).get("raw") or {}
+        failed, waiting = 0, list(days)
+        while waiting:
+            refused = []
+            for item in waiting:
+                try:
+                    failed += await self._replay_changed_day(session, graph, user_id, series_id, series, item)
+                except Exception as exc:
+                    refused.append((item, exc))
+            again = [item for item, exc in refused if getattr(getattr(exc, "response", None), "status_code", None) == 400]
+            last = len(refused) == len(waiting)   # none moved out of the way
+            for item, exc in refused:
+                if last or item not in again:
+                    failed += 1
+                    planned = _occurrence_day(self._get_item_metadata(item).get("raw") or {}) or "day unknown"
+                    item_failed(item.id, item.external_id, item.name,
+                                f"changed day of a series not restored ({planned}): {_graph_reason(exc)}",
+                                error=provider_error.note(exc, "restore_changed_day", item=item.id))
+            waiting = [] if last else again
+        return failed
+
+    async def _replay_changed_day(self, session, graph, user_id, series_id, series, item) -> int:
+        """Returns how many of the day's own files could not be attached (each is named)."""
+        from mail_restore import MailRestoreEngine
+        day = self._get_item_metadata(item).get("raw") or {}
+        planned = _occurrence_day(day)
+        if not planned:
+            raise ValueError("the backup does not say which day it was")
+
+        async def find(around):
+            around = datetime.fromisoformat(around[:10]).replace(tzinfo=timezone.utc)   # its date in any time zone
+            rows = await MailRestoreEngine._throttled(lambda: graph.list_series_days(
+                user_id, series_id, around - timedelta(hours=14), around + timedelta(hours=38)), resend_5xx=True)
+            return next((r["id"] for r in rows if r.get("id") and _occurrence_day(r) == planned), None)
+        # A resumed job may have moved it already: then it is at its new time.
+        found = await find(planned) or await find(day["start"]["dateTime"])
+        if not found:
+            raise LookupError("the restored series has no such day")
+        changes = _changed_day_payload(day, series)
+        await MailRestoreEngine._throttled(lambda: graph.update_event(user_id, found, changes), resend_5xx=True)
+        if not self._get_item_metadata(item).get("event_attachment_ids"):
+            return 0
+        return await self._replay_event_attachments(session, graph, user_id, item, found, check_existing=True)
 
     @staticmethod
     async def _existing_event_files(graph, user_id, event_id):
