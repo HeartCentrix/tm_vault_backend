@@ -1173,6 +1173,8 @@ CANCEL_LOCK_WAIT_S = 5.0
 _ROWS_BUSY = ("55P03", "40P01")     # lock timeout, deadlock: this attempt cancelled nothing, a later one will
 RESUME_CANCELS_EVERY_S = 60.0
 _finishing: set = set()             # jobs this process is finishing the cancel of
+# So many of them at work at a time: the others wait without a connection, which the API needs too.
+_finishers = asyncio.Semaphore(max(1, (settings.DB_POOL_SIZE + settings.DB_MAX_OVERFLOW) // 10))
 
 
 def cancel_session_factory():
@@ -1185,25 +1187,30 @@ def _cancel_requested(job) -> bool:
 
 
 async def _finish_cancel(jid: UUID) -> None:
-    """Retry the full cancel until it is done: the user was told so. Each attempt waits at most CANCEL_LOCK_WAIT_S, so it
-    never holds the batch advisory lock for long (sibling cancels of the batch wait on it)."""
+    """Retry the full cancel until it is done: the user was told so. An attempt waits only a fifth of CANCEL_LOCK_WAIT_S for
+    a lock: sibling cancels wait for the batch's lock meanwhile, and other jobs for their turn (``_finishers``). A lock is
+    looked at again after CANCEL_LOCK_WAIT_S; after any other error the wait doubles, up to RESUME_CANCELS_EVERY_S."""
     from shared.db_retry import first_db_sqlstate
     if jid in _finishing:
         return
     _finishing.add(jid)
+    wait = 0.0
     try:
         while True:
             try:
-                async with cancel_session_factory()() as db:
-                    await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S)
+                async with _finishers, cancel_session_factory()() as db:
+                    await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S / 5)
                     await db.commit()
                 return
             except HTTPException:       # the job is gone
                 return
             except Exception as exc:
-                if first_db_sqlstate(exc) not in _ROWS_BUSY:
-                    print(f"[JOB_SERVICE] cancel finish job={jid} failed, trying again: {type(exc).__name__}: {exc}", flush=True)
-            await asyncio.sleep(CANCEL_LOCK_WAIT_S)
+                if first_db_sqlstate(exc) in _ROWS_BUSY:
+                    wait = CANCEL_LOCK_WAIT_S
+                else:
+                    wait = min(2 * wait, RESUME_CANCELS_EVERY_S) or CANCEL_LOCK_WAIT_S
+                    print(f"[JOB_SERVICE] cancel finish job={jid} failed, trying again in {wait:.0f} s: {type(exc).__name__}: {exc}", flush=True)
+            await asyncio.sleep(wait)
     finally:
         _finishing.discard(jid)
 
@@ -1327,21 +1334,16 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
         _lock_key = job.spec.get("batch_id")
     if not _lock_key:
         _lock_key = str(job.id)
-    try:
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
-            {"k": str(_lock_key)},
-        )
-    except Exception as _le:
-        # Lock acquisition is best-effort — falling through without it
-        # is safer than 500-ing the cancel button.
-        print(f"[JOB_SERVICE] cancel advisory_xact_lock failed (continuing): {_le}")
-
-    # FOR UPDATE: in-flight writers hold KEY SHARE on the parent, so cancellation
-    # waits for their commit instead of racing it (at most lock_wait_s, for this
-    # and every later row lock of the cancel).
+    # At most lock_wait_s for this lock and for every row lock of the cancel.
     if lock_wait_s:
         await db.execute(text("SELECT set_config('lock_timeout', :t, true)"), {"t": f"{int(lock_wait_s * 1000)}ms"})
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+        {"k": str(_lock_key)},
+    )
+
+    # FOR UPDATE: in-flight writers hold KEY SHARE on the parent, so cancellation
+    # waits for their commit instead of racing it.
     job = (await db.execute(select(Job).where(Job.id == job.id).with_for_update()
                             .execution_options(populate_existing=True))).scalar_one_or_none()
     if not job:

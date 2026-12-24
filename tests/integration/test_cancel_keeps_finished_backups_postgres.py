@@ -125,20 +125,74 @@ async def test_a_batch_cancel_that_meets_a_lock_ends_later_not_never(ops, monkey
         assert (await ops.row(models.Snapshot, own)).status == FAILED
 
 
-async def test_a_background_cancel_goes_on_after_a_lost_connection(ops, monkeypatch):
+async def test_a_background_cancel_tries_again_ever_more_slowly_but_soon_after_a_lock(ops, monkeypatch):
     monkeypatch.setattr(ops.js, "CANCEL_LOCK_WAIT_S", 0.1)
+    monkeypatch.setattr(ops.js, "RESUME_CANCELS_EVERY_S", 0.8)
     rid, real, calls = await ops.resource(), ops.js._cancel_job, []
     jid = await ops.job(rid)
 
+    class Locked(Exception):
+        sqlstate = "55P03"
+    errors = [ConnectionError("the database restarted")] * 5 + [Locked()] * 2
+
     async def cancel(*args, **kwargs):
-        calls.append(1)
-        if len(calls) < 3:
-            raise ConnectionError("the database restarted")
+        calls.append(asyncio.get_running_loop().time())
+        if len(calls) <= len(errors):
+            raise errors[len(calls) - 1]
         return await real(*args, **kwargs)
     monkeypatch.setattr(ops.js, "_cancel_job", cancel)
     await asyncio.wait_for(ops.js._finish_cancel(jid), 20)
-    assert len(calls) == 3 and (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED
+    assert (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED
+    waits = [later - before for before, later in zip(calls, calls[1:])]
+    assert [w > least for w, least in zip(waits, (0.09, 0.19, 0.39, 0.79, 0.79))] == [True] * 5
+    assert max(waits) < 1.5 and max(waits[5:]) < 0.6        # bounded; a lock is looked at again soon
     await asyncio.wait_for(ops.js._finish_cancel(uuid4()), 20)      # a job that is gone: nothing to try again
+
+
+async def left_cancelling(ops, *resources, batch=None):
+    jid = await ops.job(*resources, batch=batch)
+    async with ops.store.factory.begin() as db:
+        job = await db.get(models.Job, jid)
+        job.status, job.result = JobStatus.CANCELLING, {"cancel_requested_at": "2026-12-24T10:00:00+00:00"}
+    return jid
+
+
+async def test_many_background_cancels_leave_connections_free_and_a_locked_batch_holds_up_no_other(ops, monkeypatch):
+    monkeypatch.setattr(ops.js, "CANCEL_LOCK_WAIT_S", 1)
+    monkeypatch.setattr(ops.js, "_finishers", asyncio.Semaphore(5), raising=False)      # a loop of its own for each test
+    batch, stuck, real, now, most = uuid4(), await ops.resource(delta_token="x"), ops.js._cancel_job, [], []
+
+    async def cancel(*args, **kwargs):
+        now.append(1)
+        most.append(len(now))
+        try:
+            return await real(*args, **kwargs)
+        finally:
+            now.pop()
+    monkeypatch.setattr(ops.js, "_cancel_job", cancel)
+    sibling = await ops.job(stuck, batch=batch)
+    await ops.snapshot(sibling, stuck, RUNNING, "a")
+    waiting = [await left_cancelling(ops, await ops.resource(), batch=batch) for _ in range(20)]
+    free = await left_cancelling(ops, await ops.resource())
+
+    async def ended(*jobs):
+        for _ in range(100):
+            if {(await ops.row(models.Job, j)).status for j in jobs} == {JobStatus.CANCELLED}:
+                return True
+            await asyncio.sleep(0.1)
+    async with ops.store.factory() as holder:
+        await holder.execute(text("SELECT 1 FROM resources WHERE id = :r FOR UPDATE"), {"r": stuck})
+        await ops.js.resume_requested_cancels()
+        assert await ended(free)
+        assert not [j for j in waiting if (await ops.row(models.Job, j)).status == JobStatus.CANCELLED]
+        await holder.rollback()
+    assert await ended(sibling, *waiting)
+    assert max(most) <= 5
+
+
+async def test_the_background_cancels_may_use_a_tenth_of_the_connections(ops):
+    from shared.config import settings
+    assert ops.js._finishers._value == max(1, (settings.DB_POOL_SIZE + settings.DB_MAX_OVERFLOW) // 10) == 5
 
 
 async def test_a_job_left_cancelling_is_finished_without_a_restart(ops, monkeypatch):
@@ -148,11 +202,8 @@ async def test_a_job_left_cancelling_is_finished_without_a_restart(ops, monkeypa
     try:
         await asyncio.sleep(0.5)
         rid = await ops.resource()
-        jid = await ops.job(rid)
+        jid = await left_cancelling(ops, rid)
         sid = await ops.snapshot(jid, rid, RUNNING, "a")
-        async with ops.store.factory.begin() as db:
-            job = await db.get(models.Job, jid)
-            job.status, job.result = JobStatus.CANCELLING, {"cancel_requested_at": "2026-12-24T10:00:00+00:00"}
         for _ in range(50):
             await asyncio.sleep(0.2)
             if (await ops.row(models.Job, jid)).status == JobStatus.CANCELLED:
