@@ -45,6 +45,7 @@ _SAYS_IT = {
     "link_left": (BACKUP, "link", "not asked for yet"),
     "no_download": (MICROSOFT, "file", "Microsoft offers no download for"),
     "too_large": (BACKUP, "file", "larger than this backup stores"),
+    "not_supported": (BACKUP, "item", "of a kind this backup does not store"),
     "part_unfinished": (BACKUP, "item", "not finished"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
     "folder_list_unanswered": (BACKUP, "folder", "tree of the Online Archive whose complete list Microsoft did not answer"),

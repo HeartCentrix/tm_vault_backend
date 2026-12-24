@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 
+from shared.capture_gaps import CaptureGaps
 from shared.database import Base
 import shared.models as models
 
@@ -105,7 +106,7 @@ async def env():
 
     tree = ast.parse(MAIN.read_text())
     nodes = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name in ("_backup_todo", "_backup_planner")]
-    ns = dict(asyncio=asyncio, json=json, hashlib=hashlib, uuid=uuid, time=time, Dict=Dict, List=List,
+    ns = dict(CaptureGaps=CaptureGaps, asyncio=asyncio, json=json, hashlib=hashlib, uuid=uuid, time=time, Dict=Dict, List=List,
               GraphClient=object, Resource=object, Snapshot=object, Tenant=object, SnapshotItem=models.SnapshotItem,
               async_session_factory=factory, upload_blob_with_retry=upload,
               azure_storage_manager=SimpleNamespace(get_shard_for_resource=lambda *a: None,

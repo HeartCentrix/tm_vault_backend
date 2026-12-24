@@ -793,8 +793,8 @@ def _raise_if_stopped(error):
     """Cancelled, another owner, or this turn's budget is spent: no content gap. A deferred request is one, the next
     backup asks again."""
     from shared.provider_runtime import ProviderBudgetExhausted
-    if isinstance(error, (JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned, SnapshotVanishedError,
-                          ProviderBudgetExhausted)):
+    if not isinstance(error, Exception) or isinstance(error, (
+            JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned, SnapshotVanishedError, ProviderBudgetExhausted)):
         raise error
 
 
@@ -29745,24 +29745,33 @@ class BackupWorker:
           PLANNER_BUCKET       - bucket (name, orderHint): restore recreates it and maps task bucketIds
           PLANNER_TASK         - task summary
           PLANNER_TASK_DETAILS - description / checklist / references (may 404 on stale tasks)
-        Per-task failures are counted and stored in snapshot.delta_tokens_json['files_failed'];
+        What could not be read or stored is named (shared/capture_gaps); what is owed is counted in
+        snapshot.delta_tokens_json['files_failed'];
         fatal plan-listing errors propagate to the parent for FAILED marking."""
         print(f"[{self.worker_id}] [PLANNER START] {resource.display_name} ({obj_id})")
         bytes_added = 0
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "planner")
         db_items: List[SnapshotItem] = []
-        files_failed = 0
         # Unchanged items reuse the prior full snapshot's blob; a wholly unchanged run points at it.
         from shared.item_reuse import PriorItems
         prior_items = await PriorItems.load(async_session_factory, resource.id, snapshot.id)
 
-        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str):
+        gaps = CaptureGaps()
+
+        def _gap(name: str, error, item: str) -> None:
+            _raise_if_stopped(error)
+            gaps.add(name, error, counted=True, ref=provider_error.note(error, "planner", snapshot=snapshot.id, item=item))
+
+        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str, name: str):
             reused = prior_items.blob(item_type, ext_id, digest)
             if reused:
                 return reused
             r = await upload_blob_with_retry(container, path, data, shard)
-            return path if r.get("success") else None
+            if not r.get("success"):
+                gaps.add(name)
+                return None
+            return path
 
         plans = await graph_client.get_planner_plans_for_group(obj_id)
         plan_list = plans.get("value", [])
@@ -29778,14 +29787,14 @@ class BackupWorker:
             async with _task_sem:
                 _items: List[SnapshotItem] = []
                 _bytes = 0
-                _failed = 0
                 task_id = task.get("id", str(uuid.uuid4()))
+                task_name = task.get("title") or task_id
                 tb = json.dumps(task).encode()
                 th = hashlib.sha256(tb).hexdigest()
                 tp = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}"
                 )
-                tp = await _put("PLANNER_TASK", task_id, tp, tb, th)
+                tp = await _put("PLANNER_TASK", task_id, tp, tb, th, f"Task {task_name}")
                 if tp:
                     _items.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29800,10 +29809,9 @@ class BackupWorker:
                 try:
                     details = await graph_client.get_planner_task_details(task_id)
                 except Exception as e:
-                    _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Task details failed for {task_id}: {e}")
-                    provider_error.note(e, "planner", snapshot=snapshot.id, item=task_id)
-                    return _items, _bytes, _failed
+                    _gap(f"Details of task {task_name}", e, task_id)
+                    return _items, _bytes
 
                 if details:
                     db = json.dumps(details).encode()
@@ -29811,7 +29819,7 @@ class BackupWorker:
                     dp = azure_storage_manager.build_blob_path(
                         str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}_details"
                     )
-                    dp = await _put("PLANNER_TASK_DETAILS", f"{task_id}:details", dp, db, dh)
+                    dp = await _put("PLANNER_TASK_DETAILS", f"{task_id}:details", dp, db, dh, f"Details of task {task_name}")
                     if dp:
                         _items.append(SnapshotItem(
                             snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29822,20 +29830,20 @@ class BackupWorker:
                             content_checksum=dh,
                         ))
                         _bytes += len(db)
-                return _items, _bytes, _failed
+                return _items, _bytes
 
         async def _process_plan(plan: Dict):
             async with _plan_sem:
                 _items: List[SnapshotItem] = []
                 _bytes = 0
-                _failed = 0
                 plan_id = plan.get("id", str(uuid.uuid4()))
+                plan_name = plan.get("title") or plan_id
                 content_bytes = json.dumps(plan).encode()
                 content_hash = hashlib.sha256(content_bytes).hexdigest()
                 blob_path = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"plan_{plan_id}"
                 )
-                blob_path = await _put("PLANNER_PLAN", plan_id, blob_path, content_bytes, content_hash)
+                blob_path = await _put("PLANNER_PLAN", plan_id, blob_path, content_bytes, content_hash, f"Plan {plan_name}")
                 if blob_path:
                     _items.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29850,9 +29858,8 @@ class BackupWorker:
                     buckets = (await graph_client.get_planner_buckets(plan_id)).get("value") or []
                 except Exception as e:
                     buckets = []
-                    _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Buckets list failed for plan {plan_id}: {e}")
-                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
+                    _gap(f"Buckets of plan {plan_name}", e, plan_id)
                 for bucket in buckets:
                     bucket_id = bucket.get("id")
                     bb = json.dumps(bucket).encode()
@@ -29860,7 +29867,7 @@ class BackupWorker:
                     bp = azure_storage_manager.build_blob_path(
                         str(tenant.id), str(resource.id), str(snapshot.id), f"bucket_{bucket_id}"
                     )
-                    bp = await _put("PLANNER_BUCKET", bucket_id, bp, bb, bh)
+                    bp = await _put("PLANNER_BUCKET", bucket_id, bp, bb, bh, f"Bucket {bucket.get('name') or bucket_id}")
                     if bp:
                         _items.append(SnapshotItem(
                             snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29874,10 +29881,9 @@ class BackupWorker:
                 try:
                     tasks = await graph_client.get_planner_tasks(plan_id=plan_id)
                 except Exception as e:
-                    _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Tasks list failed for plan {plan_id}: {e}")
-                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
-                    return _items, _bytes, _failed
+                    _gap(f"Tasks of plan {plan_name}", e, plan_id)
+                    return _items, _bytes
 
                 _task_list = tasks.get("value", []) or []
                 if _task_list:
@@ -29889,11 +29895,10 @@ class BackupWorker:
                         if isinstance(_tr, tuple):
                             _items.extend(_tr[0])
                             _bytes += _tr[1]
-                            _failed += _tr[2]
                         else:
-                            _failed += 1
+                            _gap(f"Task of plan {plan_name}", _tr, plan_id)
                             print(f"[{self.worker_id}]   [PLANNER] Task task error: {_tr}")
-                return _items, _bytes, _failed
+                return _items, _bytes
 
         if plan_list:
             _plan_results = await asyncio.gather(
@@ -29904,14 +29909,14 @@ class BackupWorker:
                 if isinstance(_pr, tuple):
                     db_items.extend(_pr[0])
                     bytes_added += _pr[1]
-                    files_failed += _pr[2]
                 else:
-                    files_failed += 1
+                    _gap("Plan", _pr, str(resource.id))
                     print(f"[{self.worker_id}]   [PLANNER] Plan task error: {_pr}")
             if len(plan_list) >= 2:
                 print(f"[PERF][PLANNER] processed {len(plan_list)} plans in {time.time()-_t0_planner:.2f}s")
 
-        if not files_failed:
+        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **gaps.note()}
+        if not gaps.owed:
             pointed = await prior_items.point_if_unchanged(async_session_factory, snapshot.id, db_items, "planner_reused_prior")
             if pointed:
                 print(f"[{self.worker_id}] [PLANNER COMPLETE] {resource.display_name} — unchanged, reusing prior snapshot")
@@ -29921,10 +29926,10 @@ class BackupWorker:
                 session.add_all(db_items)
                 await session.commit()
 
-        if files_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": files_failed}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
-        print(f"[{self.worker_id}] [PLANNER COMPLETE] {resource.display_name} — {len(db_items)} items, {files_failed} failures")
+        print(f"[{self.worker_id}] [PLANNER COMPLETE] {resource.display_name} — {len(db_items)} items, {gaps.owed} failures")
         return {"item_count": len(db_items), "bytes_added": bytes_added}
 
     async def _backup_todo(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
@@ -29936,41 +29941,48 @@ class BackupWorker:
           TODO_TASK               - task summary (title, body, dueDate, reminders)
           TODO_TASK_CHECKLIST     - nested subtasks
           TODO_TASK_LINKED        - attached URLs / app references
-        Per-task failures counted in snapshot.delta_tokens_json['files_failed'];
+        What could not be read or stored is named (shared/capture_gaps); what is owed is counted in
+        snapshot.delta_tokens_json['files_failed'];
         fatal list errors propagate."""
         print(f"[{self.worker_id}] [TODO START] {resource.display_name} ({obj_id})")
         bytes_added = 0
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "todo")
         db_items: List[SnapshotItem] = []
-        files_failed = 0
         # Unchanged items reuse the prior full snapshot's blob; a wholly unchanged run points at it.
         from shared.item_reuse import PriorItems
         prior_items = await PriorItems.load(async_session_factory, resource.id, snapshot.id)
 
-        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str):
+        gaps = CaptureGaps()
+
+        def _gap(name: str, error, item: str) -> None:
+            _raise_if_stopped(error)
+            gaps.add(name, error, counted=True, ref=provider_error.note(error, "todo", snapshot=snapshot.id, item=item))
+
+        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str, name: str):
             reused = prior_items.blob(item_type, ext_id, digest)
             if reused:
                 return reused
             r = await upload_blob_with_retry(container, path, data, shard)
-            return path if r.get("success") else None
+            if not r.get("success"):
+                gaps.add(name)
+                return None
+            return path
 
         async def backup_task_extras(list_id: str, task_id: str, task_title: str):
             """Fetch checklistItems and linkedResources for a task; return (items, bytes)."""
-            nonlocal files_failed
             extras: List[SnapshotItem] = []
             extras_bytes = 0
 
-            for kind, fetch_fn, item_type in (
-                ("checklist", graph_client.get_user_todo_task_checklist, "TODO_TASK_CHECKLIST"),
-                ("linked",    graph_client.get_user_todo_task_linked_resources, "TODO_TASK_LINKED"),
+            for kind, fetch_fn, item_type, part in (
+                ("checklist", graph_client.get_user_todo_task_checklist, "TODO_TASK_CHECKLIST", "Checklist"),
+                ("linked",    graph_client.get_user_todo_task_linked_resources, "TODO_TASK_LINKED", "Links"),
             ):
                 try:
                     payload = await fetch_fn(obj_id, list_id, task_id)
                 except Exception as e:
-                    files_failed += 1
                     print(f"[{self.worker_id}]   [TODO] {kind} fetch failed for task {task_id}: {e}")
-                    provider_error.note(e, "todo", snapshot=snapshot.id, item=task_id)
+                    _gap(f"{part} of task {task_title}", e, task_id)
                     continue
                 values = payload.get("value", []) if isinstance(payload, dict) else []
                 if not values:
@@ -29980,7 +29992,7 @@ class BackupWorker:
                 path = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}_{kind}"
                 )
-                path = await _put(item_type, f"{task_id}:{kind}", path, data, h)
+                path = await _put(item_type, f"{task_id}:{kind}", path, data, h, f"{part} of task {task_title}")
                 if path:
                     extras.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29994,8 +30006,8 @@ class BackupWorker:
             return extras, extras_bytes
 
         async def backup_todo_list(lst):
-            nonlocal files_failed
             list_id = lst.get("id", str(uuid.uuid4()))
+            list_name = lst.get("displayName") or list_id
             local_items: List[SnapshotItem] = []
             local_bytes = 0
 
@@ -30004,7 +30016,7 @@ class BackupWorker:
             lp = azure_storage_manager.build_blob_path(
                 str(tenant.id), str(resource.id), str(snapshot.id), f"list_{list_id}"
             )
-            lp = await _put("TODO_LIST", list_id, lp, lb, lh)
+            lp = await _put("TODO_LIST", list_id, lp, lb, lh, f"List {list_name}")
             if lp:
                 local_items.append(SnapshotItem(
                     snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -30018,9 +30030,8 @@ class BackupWorker:
             try:
                 tasks = await graph_client.get_user_todo_tasks(obj_id, list_id)
             except Exception as e:
-                files_failed += 1
                 print(f"[{self.worker_id}]   [TODO] Tasks fetch failed for list {list_id}: {e}")
-                provider_error.note(e, "todo", snapshot=snapshot.id, item=list_id)
+                _gap(f"Tasks of list {list_name}", e, list_id)
                 return local_items, local_bytes
 
             for task in tasks.get("value", []):
@@ -30030,7 +30041,7 @@ class BackupWorker:
                 tp = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}"
                 )
-                tp = await _put("TODO_TASK", task_id, tp, tb, th)
+                tp = await _put("TODO_TASK", task_id, tp, tb, th, f"Task {task.get('title') or task_id}")
                 if tp:
                     local_items.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -30042,6 +30053,8 @@ class BackupWorker:
                     ))
                     local_bytes += len(tb)
 
+                if task.get("hasAttachments"):
+                    gaps.add(f"Attached files of task {task.get('title') or task_id}", kind="not_supported")
                 extras, extras_bytes = await backup_task_extras(list_id, task_id, task.get("title", task_id))
                 local_items.extend(extras)
                 local_bytes += extras_bytes
@@ -30058,9 +30071,11 @@ class BackupWorker:
                 db_items.extend(r[0])
                 bytes_added += r[1]
             else:
+                _gap("List", r, str(resource.id))
                 print(f"[{self.worker_id}]   [TODO] List task error: {r}")
 
-        if not files_failed:
+        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **gaps.note()}
+        if not gaps.owed:
             pointed = await prior_items.point_if_unchanged(async_session_factory, snapshot.id, db_items, "todo_reused_prior")
             if pointed:
                 print(f"[{self.worker_id}] [TODO COMPLETE] {resource.display_name} — unchanged, reusing prior snapshot")
@@ -30070,10 +30085,10 @@ class BackupWorker:
                 session.add_all(db_items)
                 await session.commit()
 
-        if files_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": files_failed}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
-        print(f"[{self.worker_id}] [TODO COMPLETE] {resource.display_name} — {len(db_items)} items, {files_failed} failures")
+        print(f"[{self.worker_id}] [TODO COMPLETE] {resource.display_name} — {len(db_items)} items, {gaps.owed} failures")
         return {"item_count": len(db_items), "bytes_added": bytes_added}
 
     async def _backup_onenote(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
