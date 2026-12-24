@@ -356,9 +356,11 @@ class _Drive:
         self.asked.append(conflict_behavior)
         return await self._put(drive_path, body, conflict_behavior)
 
-    async def upload_large_file_to_drive(self, drive_id, drive_path, body, total_size, chunk_size, conflict_behavior):
+    async def upload_large_file_to_drive(self, drive_id, drive_path, body, total_size, chunk_size, conflict_behavior, file_system_info=None):
         self.asked.append(conflict_behavior)
-        return await self._put(drive_path, body, conflict_behavior)
+        file = await self._put(drive_path, body, conflict_behavior)
+        file["fileSystemInfo"].update(file_system_info or {})
+        return file
 
     async def patch_drive_item_file_system_info(self, drive_id, drive_item_id, created_iso=None, modified_iso=None):
         self.dated[drive_item_id] = (created_iso, modified_iso)
@@ -468,6 +470,15 @@ def test_a_throttled_big_file_keeps_its_right_to_its_name(monkeypatch):
     drive = Busy()
     _drive_run(monkeypatch, drive, {"big.zip": BIG})
     assert drive.asked == ["replace", "replace"]
+
+
+def test_a_big_file_brings_its_dates_with_the_upload(monkeypatch):
+    """Set afterwards they are a second version of the file (real tenant, 2026-12-24)."""
+    drive = _Drive()
+    summary = _drive_run(monkeypatch, drive, {"big.zip": BIG, "a.txt": 3}, resumed=False)
+    assert drive.files["Restored/Docs/big.zip"]["fileSystemInfo"] == {"createdDateTime": "2020-01-02T03:04:05Z",
+                                                                      "lastModifiedDateTime": "2021-02-03T04:05:06Z"}
+    assert list(drive.dated) == ["Restored/Docs/a.txt"] and summary["failed"] == 0
 
 
 def test_a_first_run_still_asks_for_a_free_name(monkeypatch):

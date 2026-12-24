@@ -290,6 +290,7 @@ class OneDriveRestoreEngine:
                     total_size=size,
                     chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
                     conflict_behavior=conflict,
+                    file_system_info=captured_times(metadata),
                 )
             elif size < SMALL_FILE_MAX_BYTES:
                 created = await self.graph.upload_small_file_to_drive(
@@ -306,6 +307,7 @@ class OneDriveRestoreEngine:
                     total_size=len(body),
                     chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
                     conflict_behavior=conflict,
+                    file_system_info=captured_times(metadata),
                 )
         except Exception as exc:
             if is_throttle_failure(exc):

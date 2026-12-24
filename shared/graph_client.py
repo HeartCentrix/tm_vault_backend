@@ -7318,6 +7318,18 @@ class GraphClient:
         except Exception:
             return None
 
+    @staticmethod
+    async def _open_upload_session(c, url, headers, payload, file_system_info):
+        """``file_system_info``: the file's own dates (Graph's fileSystemInfo). Set after the upload they are a second
+        version of the file. A date Microsoft does not take must not cost the file: then without. It answers 400, or
+        404 for one long ago (1899), as if the place were missing (real tenant, 2026-12-25)."""
+        if file_system_info:
+            dated = {"item": {**payload["item"], "fileSystemInfo": file_system_info}}
+            resp = await resend_on_429(lambda: c.post(url, headers=headers, json=dated))
+            if resp.status_code == 429 or not 400 <= resp.status_code < 500:
+                return resp
+        return await resend_on_429(lambda: c.post(url, headers=headers, json=payload))
+
     async def upload_large_file_to_drive(
         self,
         drive_id: str,
@@ -7326,6 +7338,7 @@ class GraphClient:
         total_size: int,
         chunk_size: int = 10 * 1024 * 1024,
         conflict_behavior: str = "rename",
+        file_system_info: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Resumable upload for files >= 4 MB via Graph's uploadSession.
 
@@ -7355,7 +7368,7 @@ class GraphClient:
             }
         }
         async with self._http_session() as c:
-            session_resp = await resend_on_429(lambda: c.post(create_url, headers=create_headers, json=create_payload))
+            session_resp = await self._open_upload_session(c, create_url, create_headers, create_payload, file_system_info)
             if session_resp.status_code == 429:
                 raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:
@@ -7426,6 +7439,7 @@ class GraphClient:
         total_size: int,
         chunk_size: int = 10 * 1024 * 1024,
         conflict_behavior: str = "rename",
+        file_system_info: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Streaming analogue of upload_large_file_to_drive: takes an
         async byte iterator instead of a fully-buffered `bytes`.
@@ -7470,9 +7484,7 @@ class GraphClient:
         aligned = max(CHUNK_ALIGN, (chunk_size // CHUNK_ALIGN) * CHUNK_ALIGN)
 
         async with self._http_session() as c:
-            session_resp = await resend_on_429(lambda: c.post(
-                create_url, headers=create_headers, json=create_payload,
-            ))
+            session_resp = await self._open_upload_session(c, create_url, create_headers, create_payload, file_system_info)
             if session_resp.status_code == 429:
                 raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:

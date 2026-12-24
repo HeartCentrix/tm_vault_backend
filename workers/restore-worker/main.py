@@ -5092,6 +5092,7 @@ class RestoreWorker:
     async def _upload_sharepoint_file_stream(
         self, graph_client, item, site_id, target_path, file_name, stream_plan, drive_id=None,
     ):
+        from onedrive_restore import captured_times
         container, total_size = stream_plan
         drive_id = drive_id or await self._sharepoint_default_drive_id(graph_client, site_id)
         print(
@@ -5112,6 +5113,7 @@ class RestoreWorker:
                 total_size=total_size,
                 chunk_size=settings.SHAREPOINT_RESTORE_CHUNK_BYTES,
                 conflict_behavior="replace",
+                file_system_info=captured_times(self._get_item_metadata(item)),
             )
         if not result:
             # A final chunk that resolved through the 416/409
