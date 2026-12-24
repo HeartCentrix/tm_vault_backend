@@ -32663,7 +32663,9 @@ class BackupWorker:
                     if not subsite_id or subsite_id in known:
                         continue
                     known.add(subsite_id)
-                    label = subsite.get("displayName") or subsite.get("name") or subsite_id
+                    # Below the first level the path tells two "Archive" apart; the first level keeps the name it always had.
+                    label = "/".join(([] if parent_id == resource.external_id else [parent_label])
+                                     + [subsite.get("displayName") or subsite.get("name") or subsite_id])
                     site_targets.append((subsite_id, label, subsite_delta_tokens.get(subsite_id)))
                     parents.append((subsite_id, label))
         except Exception as exc:
@@ -33142,8 +33144,7 @@ class BackupWorker:
                         # record instead of logged 357 times per run.
                         stats["list_dupes"] = stats.get("list_dupes", 0) + 1
                 except Exception as exc:
-                    stats["rest_fail"] += 1
-                    sp_lists_incomplete.add((site_id, lst_id))
+                    stats["rest_fail"] += 1   # no row, so nothing says the list was read: the next run reads it again
                     logger.warning("list-folder persist failed for %s/%s: %s", site_label, display, exc)
 
                 if is_library and not is_catalog and (drive_urls is None or _library_has_drive(lst, drive_urls)):
