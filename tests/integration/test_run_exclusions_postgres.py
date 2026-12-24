@@ -69,8 +69,12 @@ async def test_every_recorded_note_reaches_the_drilldown_of_a_completed_run(stor
         T.USER_ARCHIVE: (S.COMPLETED, {"archive_folder_diagnostics": {"folders": [], "total": 0, "items": [
             {"kind": "export_item_error:ItemNotFound", "code": "ItemNotFound", "inner_code": None, "items": 7, "waited_s": 0.0}]}}),
         T.M365_GROUP: (S.COMPLETED, {"group_post_attachments": {"stored": 1, "left": 0, "refused": ["a.pdf (HTTP 404)"], "refused_count": 1}}),
+        T.ONENOTE: (S.COMPLETED, {"capture_gaps": {"part_not_read_403": {"count": 1, "names": ["Section Plans"]}}}),
         T.USER_CALENDAR: (S.COMPLETED, {}),
     })
+    (part,) = shown[T.ONENOTE]["archiveItemErrors"]
+    assert (part["count"], part["side"], part["httpStatus"], part["examples"]) == (1, "microsoft", 403, ["Section Plans"])
+    assert shown[T.ONENOTE]["exclusionUnits"] == {"microsoft": {"item": 1}}
     assert [r["kind"] for r in shown[T.USER_MAIL]["attachmentLinks"]] == ["link_kept", "link_refused_403"]
     assert shown[T.USER_CONTACTS]["noMailbox"][0]["httpStatus"] == 404
     assert shown[T.USER_ARCHIVE]["archiveItemErrors"][0]["code"] == "ItemNotFound"
@@ -83,7 +87,7 @@ async def test_every_recorded_note_reaches_the_drilldown_of_a_completed_run(stor
 async def test_the_worker_counts_what_the_drilldown_shows(store, state):
     """The worker settles from the document in memory, the API reads it with SQL: one projection, written twice."""
     from test_run_exclusions import EVERYTHING, SKIPPED
-    documents = [EVERYTHING, SCOPES, {}, {"chat_catalogue_scopes": {"a": None, "b": {"external_tenant_chats": "x"}}, "archive_folder_diagnostics": []},
+    documents = [EVERYTHING, SCOPES, {}, {"capture_gaps": {"part_not_read_403": {"count": 2, "names": ["A"]}, "part_unfinished": {"count": 1}}}, {"chat_catalogue_scopes": {"a": None, "b": {"external_tenant_chats": "x"}}, "archive_folder_diagnostics": []},
                  {"chat_catalogue_scopes": {"a": {"external_tenant_chats": ["x"] * 60}, "b": {"incomplete_chats": [{"chat_id": "1"}]}}}]
     for extra in documents:
         async with store.factory() as db:
