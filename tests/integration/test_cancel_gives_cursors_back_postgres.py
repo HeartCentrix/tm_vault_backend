@@ -439,6 +439,40 @@ async def test_a_cursor_that_is_being_written_when_the_cancel_comes_is_forgotten
         assert not await may_move_cursor(late, sid)
 
 
+@pytest.mark.parametrize("why", ["the run carries the cancel's mark", "the run began after the cancel"])
+async def test_each_sign_of_a_cancel_alone_stops_a_cursor(world, why):
+    """A COMPLETED run with the mark comes from an older build; a worker can also create its run in a job cancelled a moment ago."""
+    from shared.cursor_rewind import may_move_cursor
+    marked = why.startswith("the run carries")
+    rid, jid = world.rid, await world.start()
+    ordinary = await world.ops.snapshot(jid, rid, SnapshotStatus.COMPLETED if marked else SnapshotStatus.IN_PROGRESS, "new")
+    async with world.ops.store.factory() as db:
+        assert await may_move_cursor(db, ordinary)
+    if marked:
+        async with world.ops.store.factory.begin() as db:
+            (await db.get(models.Snapshot, ordinary)).extra_data = {"cancelled_at": "2026-12-24T10:00:00+00:00"}
+    else:
+        async with world.ops.store.factory.begin() as db:
+            (await db.get(models.Job, jid)).status = JobStatus.CANCELLED
+    with sys.modules[type(world.worker).__module__]._cursor_run(ordinary):
+        await world.worker._upsert_sharepoint_drive_delta(rid, "drive", "moved")
+    assert (await world.cursors())[1] == {}
+
+
+async def test_a_cursor_stamped_a_little_before_the_run_began_is_forgotten_too(world):
+    """The clocks of worker and database differ. Five minutes are allowed for that, not more: the rest is read as before."""
+    jid = await world.start()
+    sid = await world.ops.snapshot(jid, world.rid, SnapshotStatus.IN_PROGRESS, "new", ago=timedelta(minutes=30))
+    began = (await world.ops.row(models.Snapshot, sid)).started_at
+    for drive, minutes in (("clock", 3), ("earlier", 10)):
+        await world.worker._upsert_sharepoint_drive_delta(world.rid, drive, "token")
+        async with world.ops.store.factory.begin() as db:
+            await db.execute(text("UPDATE sharepoint_drive_delta SET updated_at = :at WHERE drive_id = :d"),
+                             {"at": began - timedelta(minutes=minutes), "d": drive})
+    await world.ops.cancel(jid)
+    assert (await world.cursors())[1] == {"earlier": "token"}
+
+
 async def test_an_orphan_of_a_failed_job_gives_its_cursors_back_too(world):
     """Not cancelled by anybody: the clean-up deletes a running backup nobody owns when its job has failed."""
     jid = await world.start()
