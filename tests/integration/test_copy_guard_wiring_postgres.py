@@ -31,7 +31,7 @@ async def copy_guard_db(monkeypatch):
             "created_at timestamp DEFAULT NOW()-INTERVAL '3 days', scope_user_ids uuid[], completed_at timestamp)",
             "CREATE TABLE jobs (id uuid PRIMARY KEY, type text DEFAULT 'BACKUP', resource_id uuid, status jobstatus DEFAULT 'RUNNING', "
             "lease_owner_id uuid, lease_expires_at timestamp, lease_token bigint DEFAULT 0, "
-            "created_at timestamp DEFAULT NOW()-INTERVAL '2 days', completed_at timestamp, spec json DEFAULT '{}', batch_resource_ids uuid[])",
+            "created_at timestamp DEFAULT NOW()-INTERVAL '2 days', completed_at timestamp, spec json DEFAULT '{}', batch_resource_ids uuid[], retry_reason text)",
             "CREATE TABLE snapshots (id uuid PRIMARY KEY, resource_id uuid, job_id uuid, "
             "status snapshotstatus DEFAULT 'IN_PROGRESS', lease_owner_id uuid, lease_expires_at timestamp, "
             "lease_token bigint DEFAULT 0, started_at timestamp DEFAULT NOW()-INTERVAL '2 days', "

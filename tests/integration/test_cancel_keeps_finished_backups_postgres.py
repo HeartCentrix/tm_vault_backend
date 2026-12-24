@@ -371,3 +371,34 @@ async def test_activity_of_a_users_run_cancelled_before_the_users_mail_and_files
     [row] = (await audit.list_activities(tenantId=str(ops.store.tenant), serviceType=None, start_date=None, end_date=None,
                                          operation=None, status=None, page=1, size=50, group=None))["items"]
     assert (row["status"], row["details"]) == ("Canceled", "Cancelled: 1 finished backup kept, 2 not backed up")
+
+
+@pytest.mark.parametrize("second", ["finished", "cancelled by the user"])
+async def test_activity_of_a_run_the_storage_switch_started_again(ops, monkeypatch, second):
+    """The switch sets a job that does not end to CANCELLED and queues the same job again in the same batch. Nobody
+    cancelled the run: what the second job did counts."""
+    from shared.batch_rollup import _finalize_batch_if_complete
+    batch, rids = uuid4(), [await ops.resource() for _ in range(3)]
+    first = await ops.job(*rids, batch=batch, status=JobStatus.CANCELLED)
+    again = await ops.job(*rids, batch=batch, status=JobStatus.COMPLETED if second == "finished" else JobStatus.RUNNING)
+    async with ops.store.factory.begin() as db:
+        await db.execute(text("UPDATE jobs SET retry_reason = 'aborted_by_toggle_7' WHERE id = :j"), {"j": first})
+        await db.execute(text("UPDATE jobs SET retry_reason = 'toggle_retry_from_event_7' WHERE id = :j"), {"j": again})
+        await db.execute(text("INSERT INTO backup_batches (id, tenant_id, source, scope_user_ids, status, created_at) "
+                              "VALUES (:b, :t, 'manual', :u, 'IN_PROGRESS', now() - interval '2 hours')"),
+                         {"b": batch, "t": ops.store.tenant, "u": rids})
+    for rid in rids[:3 if second == "finished" else 1]:
+        await ops.snapshot(again, rid, DONE, "a")
+    if second == "finished":
+        async with ops.store.factory() as db:
+            assert await _finalize_batch_if_complete(batch, db) == "COMPLETED"
+    else:
+        await ops.cancel(again)
+    audit = service("audit-service")
+    monkeypatch.setattr(audit, "async_session_factory", ops.store.factory)
+    for shipped in (True, False):
+        monkeypatch.setattr(audit.settings, "BATCH_ROW_REDESIGN_ENABLED", shipped)
+        [row] = (await audit.list_activities(tenantId=str(ops.store.tenant), serviceType=None, start_date=None, end_date=None,
+                                             operation=None, status=None, page=1, size=50, group=None))["items"]
+        assert (row["status"], row["details"]) == (("Done", "Completed") if second == "finished" else
+                                                   ("Canceled", "Cancelled: 1 finished backup kept, 2 not backed up"))

@@ -78,7 +78,8 @@ CREATE TABLE jobs (
     batch_resource_ids uuid[],
     spec json,
     created_at timestamp,
-    completed_at timestamp
+    completed_at timestamp,
+    retry_reason text
 );
 CREATE TABLE snapshots (
     id uuid PRIMARY KEY,

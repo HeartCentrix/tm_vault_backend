@@ -51,6 +51,11 @@ _ALLOWED_OPERATIONS = frozenset(
 )
 
 
+# The storage switch cancelled this job (``j``) and queued it again in the same batch (storage_toggle_worker/drain.py):
+# nobody cancelled the run, and the second job says how it ended.
+_STARTED_AGAIN = "(j.status::text = 'CANCELLED' AND COALESCE(j.retry_reason, '') LIKE 'aborted_by_toggle_%')"
+
+
 @dataclass
 class RollupCounts:
     """Pre-computed rollup counts for one batch.
@@ -939,7 +944,7 @@ def build_batch_rollup_query(
             MIN(j.created_at)                                      AS started_at,
             MAX(j.completed_at)                                    AS jobs_max_completed_at,
             ARRAY_AGG(j.id ORDER BY j.created_at)                  AS job_ids,
-            BOOL_OR(j.status::text = 'CANCELLED')                  AS any_cancelled,
+            BOOL_OR(j.status::text = 'CANCELLED' AND NOT {_STARTED_AGAIN}) AS any_cancelled,
             BOOL_OR(j.status::text = 'FAILED')                     AS any_job_failed,
             BOOL_OR(j.status::text IN ('COMPLETED','PARTIAL'))     AS any_job_completed,
             BOOL_AND(j.status::text IN ('COMPLETED','PARTIAL','FAILED','CANCELLED'))
@@ -2097,10 +2102,10 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
            AND s.status::text IN ('PARTIAL','FAILED')
          LIMIT 1
     """), binds)).first()
-    failed_job = (await session.execute(text("""
+    failed_job = (await session.execute(text(f"""
         SELECT max(CASE j.status::text WHEN 'CANCELLED' THEN 2 ELSE 1 END) FROM jobs j
          WHERE j.spec::jsonb->>'batch_id' = :bid AND j.type::text = 'BACKUP'
-           AND j.status::text IN ('PARTIAL','FAILED','CANCELLED')
+           AND j.status::text IN ('PARTIAL','FAILED','CANCELLED') AND NOT {_STARTED_AGAIN}
     """), {"bid": str(batch_id)})).scalar()
     incomplete = any_partial or never_snapshotted or failed_job or "DISCOVERY_FAILED" in pending_states
     new_status = "CANCELLED" if failed_job == 2 else "PARTIAL" if incomplete else "COMPLETED"
