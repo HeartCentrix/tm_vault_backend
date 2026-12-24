@@ -144,6 +144,8 @@ async def test_a_package_that_is_not_in_the_backup_is_named(back_up, kind, what)
 async def test_connections_microsoft_does_not_list_for_a_flow_are_named(back_up):
     run = await back_up(T.POWER_AUTOMATE, _platform(b"zip", 404))
     assert (run.status, run.gaps) == (S.COMPLETED, {"part_not_read_404": (1, ["Connections of flow Thing"])})
+    lost = await back_up(T.POWER_AUTOMATE, _platform(b"zip"), "_connections")
+    assert (lost.status, lost.gaps) == (S.PARTIAL, {"part_unfinished": (1, ["Connections of flow Thing"])})
 
 
 async def test_an_object_none_of_which_could_be_stored_does_not_pass_for_an_empty_backup(back_up):

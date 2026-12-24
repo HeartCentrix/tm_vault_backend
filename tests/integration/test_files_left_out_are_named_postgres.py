@@ -77,8 +77,15 @@ async def test_a_run_that_reads_everything_notes_nothing(run, store):
     assert not {"capture_gaps", "capture_gap_scopes", "degraded_reason"} & set(await _extra(store, run.scope.snapshot_id) or {})
 
 
-async def test_the_shards_of_a_onedrive_name_their_files_together(store, bw, monkeypatch):
-    monkeypatch.setattr(shards, "LENGTH_CHANGED", {"success": False, "error": MALWARE})
+class _Raised(dict):
+    """A download that raises instead of returning its failure."""
+    def get(self, *_):
+        raise OSError(MALWARE)
+
+
+@pytest.mark.parametrize("failure", [{"success": False, "error": MALWARE}, _Raised()], ids=["returned", "raised"])
+async def test_the_shards_of_a_onedrive_name_their_files_together(store, bw, monkeypatch, failure):
+    monkeypatch.setattr(shards, "LENGTH_CHANGED", failure)
 
     def described(file_id):
         if "board" in file_id:
@@ -157,6 +164,13 @@ async def test_libraries_skipped_because_the_drives_were_not_listed_are_named(ru
     ((kind, (count, names)),) = _gaps(extra).items()
     assert (kind, count) == (f"part_not_read_{status}", 1) and names[0].endswith("that are not document drives")
     assert ("degraded_reason" in extra) == owed
+    async with store.factory() as db:   # an unmarked list is read again by the next run
+        assert await db.scalar(text("SELECT metadata->>'rest_complete' FROM snapshot_items WHERE item_type = 'SHAREPOINT_LIST'")) is None
+
+
+async def test_a_list_whose_own_record_was_not_stored_counts_as_failed(run):
+    _with_list(run.site, [])   # without ``backends`` the database refuses the row
+    assert (await run.turn())["files_failed"] == 1
 
 
 @pytest.mark.parametrize("closed,gap,owed", [(None, {}, False), (403, "part_not_read_403", False), (503, "part_not_read_503", True)])

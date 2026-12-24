@@ -406,6 +406,25 @@ def test_a_photo_microsoft_refuses_is_named(monkeypatch, status):
     assert all(n.startswith("Photo of contact ") for g in gaps.note()["capture_gaps"].values() for n in g["names"])
 
 
+def test_an_empty_photo_and_a_refused_photo_list_are_named(monkeypatch):
+    _recoverable(monkeypatch, False)
+
+    class Empty(_FakeGraph):
+        async def get_contact_photo(self, user_id, contact_id):
+            return b"", None
+
+    class Refused(_FakeGraph):
+        async def _get(self, url, params=None):
+            if url.endswith("/users/u1/contacts"):
+                raise _http_error(403)
+            return await super()._get(url, params)
+    rows, errors, named, gaps = _named(Empty(), _Store())
+    assert "c2" in rows and not errors and set(named) == {"part_not_read"} and gaps.owed == 0
+    rows, errors, _, gaps = _named(Refused(), _Store())
+    assert "c2" in rows and not errors and gaps.owed == 0
+    assert gaps.note()["capture_gaps"]["part_not_read_403"]["names"] == ["Photos of contacts"]
+
+
 @pytest.mark.parametrize("status,owed", [(403, 0), (503, 1)])
 def test_purged_contacts_that_were_not_read_are_named(monkeypatch, status, owed):
     _recoverable(monkeypatch, True)

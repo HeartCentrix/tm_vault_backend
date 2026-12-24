@@ -88,3 +88,11 @@ async def test_a_mail_listing_noted_by_the_mail_backup_is_not_named_twice(back_u
     error = _error(403)
     error.gap_noted = True
     assert await back_up(models.ResourceType.M365_GROUP, "backup_group_mailbox_content", error) == (S.COMPLETED, {}, None)
+
+
+@pytest.mark.parametrize("part", [p[0] for p in GROUP])
+async def test_a_stop_inside_a_part_is_no_gap(back_up, bw, part):
+    """A cancel or a lost lease ends the turn. Named as a lost part, the group would go on without the lease."""
+    for stop in (bw.JobCancelledMidFlight, bw.ChatCatalogueWorkLeaseMoved):
+        with pytest.raises(stop):
+            await back_up(models.ResourceType.M365_GROUP, part, stop("stop"))
