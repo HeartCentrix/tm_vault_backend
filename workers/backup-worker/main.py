@@ -6005,6 +6005,78 @@ def _library_has_drive(lst: Dict[str, Any], drive_urls: Set[str]) -> bool:
     return bool(url) and url in drive_urls
 
 
+def _newer_file_listing(new: Dict[str, Any], stored: Dict[str, Any]) -> bool:
+    """Is ``new`` a later version of the file than ``stored`` (both a FILE row's ``structured`` metadata)?
+    SharePoint's eTag counts every change of an item: "{GUID},12"."""
+    etags = [str(m.get("source_etag") or "") for m in (new, stored)]
+    if etags[0] == etags[1]:
+        return False
+    counts = [re.search(r',(\d+)"?$', etag) for etag in etags]
+    if all(counts):
+        return int(counts[0][1]) > int(counts[1][1])
+    return str(new.get("source_modified") or "") >= str(stored.get("source_modified") or "")
+
+
+async def _verify_turn_owner(session) -> None:
+    """Raise unless this worker turn still owns its backup, and hold that until the transaction ends: a turn that
+    lost its lease may not replace what the next one stored."""
+    from shared.provider_work import current_claim, _owned, ProviderWorkConflict
+    claim = current_claim()
+    if claim is not None:
+        try:
+            await _owned(session, claim, share_job=True)
+        except ProviderWorkConflict as exc:
+            raise ChatCatalogueWorkLeaseMoved("another worker turn owns this backup") from exc
+
+
+async def _refresh_relisted_onedrive_rows(session, snapshot_id, rows: List[Dict[str, Any]]) -> None:
+    """A later turn of a run listed the drive again: rows an earlier turn stored take the name, folder and raw item
+    of this listing. Their bytes keep their own receipt (_useronedrive_backup_files reads an edited file again); an
+    emptied file has nothing to download, so its old content goes here."""
+    latest = {row["external_id"]: row for row in rows}
+    etag = lambda row: str((row["extra_data"].get("raw") or {}).get("eTag") or "")
+    changed, listed = [], list(latest.values())
+    for start in range(0, len(listed), 5000):
+        chunk = listed[start:start + 5000]
+        changed += (await session.scalars(text("""
+            SELECT si.external_id FROM snapshot_items si
+              JOIN unnest(CAST(:ids AS text[]), CAST(:names AS text[]), CAST(:folders AS text[]), CAST(:etags AS text[]))
+                   AS v(id, name, folder, etag) ON si.external_id = v.id
+             WHERE si.snapshot_id = :sid AND si.item_type = 'ONEDRIVE_FILE' AND NOT si.is_deleted
+               AND (si.name, si.folder_path, COALESCE(si.metadata->'raw'->>'eTag', '')) IS DISTINCT FROM (v.name, v.folder, v.etag)
+        """), {"sid": snapshot_id, "ids": [r["external_id"] for r in chunk], "names": [r["name"] for r in chunk],
+               "folders": [r["folder_path"] for r in chunk], "etags": [etag(r) for r in chunk]})).all()
+    if not changed:
+        return
+    await _verify_turn_owner(session)
+    await session.execute(text("""
+        UPDATE snapshot_items SET name = :name, folder_path = :folder,
+               metadata = CASE WHEN :emptied THEN CAST(:extra AS text)::json
+                               ELSE (metadata::jsonb || CAST(:extra AS text)::jsonb)::json END,
+               blob_path = CASE WHEN :emptied THEN NULL ELSE blob_path END,
+               content_size = CASE WHEN :emptied THEN :size ELSE content_size END,
+               content_hash = CASE WHEN :emptied THEN :hash ELSE content_hash END,
+               content_checksum = CASE WHEN :emptied THEN NULL ELSE content_checksum END
+         WHERE snapshot_id = :sid AND item_type = 'ONEDRIVE_FILE' AND external_id = :id AND NOT is_deleted
+    """), [{"sid": snapshot_id, "id": row["external_id"], "name": row["name"], "folder": row["folder_path"],
+            "extra": json.dumps(row["extra_data"], default=str), "size": row["content_size"], "hash": row["content_hash"],
+            "emptied": not int((row["extra_data"].get("raw") or {}).get("size") or 0)}
+           for row in (latest[key] for key in changed)])
+    await session.commit()
+
+
+async def _stored_but_not_listed(snapshot_id, item_type: str, seen: Set[str], drives=None) -> list:
+    """(id, name, folder, drive) of live files an earlier turn of this run stored and this full listing no longer
+    returned. Streamed and compared here: a first backup of a large library reads all its own rows to find none, and
+    an anti-join on the listed ids ran for minutes under a nested-loop plan."""
+    async with async_session_factory() as sess:
+        rows = await sess.stream(text("""
+            SELECT external_id, name, folder_path, metadata->'structured'->>'drive_id' FROM snapshot_items
+             WHERE snapshot_id = :sid AND item_type = :type AND is_deleted IS NOT TRUE"""),
+            {"sid": snapshot_id, "type": item_type}, execution_options={"yield_per": 5000})
+        return [tuple(r) async for r in rows if r[0] not in seen and (drives is None or r[3] in drives)]
+
+
 def _library_tombstone_row(snapshot, tenant_id, item: Dict[str, Any]) -> Dict[str, Any]:
     """A library file Graph reports deleted. The Site view merges library files across restore points
     (delta stores only changes), so without this row an older copy would keep showing."""
@@ -10775,6 +10847,9 @@ class BackupWorker:
                     # newest-wins dedup (db41c62). ONEDRIVE_RECORD_DELETIONS=false turns it off.
                     _record_deletions = snapshot is not None and os.getenv(
                         "ONEDRIVE_RECORD_DELETIONS", "true").strip().lower() in ("1", "true", "yes", "on")
+                    # A file this listing also shows live (deleted and restored meanwhile) keeps its row.
+                    _live_ids = {r[2] for r in out}
+                    deleted_items = [d for d in deleted_items if d["id"] not in _live_ids]
                     if deleted_items and _record_deletions:
                         for _i in range(0, len(deleted_items), 1000):
                             await self._insert_snapshot_item_rows([
@@ -10785,7 +10860,7 @@ class BackupWorker:
                     # tombstone what the last restore point shows but this complete walk did not return.
                     if _record_deletions and not saved_delta and not resume_link:
                         await self._tombstone_unseen_onedrive_files(
-                            snapshot, resource.tenant_id, {r[2] for r in out})
+                            snapshot, resource.tenant_id, _live_ids)
 
                     if saved_delta:
                         print(
@@ -15128,6 +15203,8 @@ class BackupWorker:
                             await _persist_chat_snapshot_items(db_rows)
                         else:
                             await _bulk_upsert_snapshot_items(session, db_rows)
+                            if resource.type == ResourceType.USER_ONEDRIVE:
+                                await _refresh_relisted_onedrive_rows(session, snapshot.id, db_rows)
 
                 # Second pass: per-message attachment capture. The main
                 # snapshot items hold the raw Graph objects; attachments are
@@ -25137,13 +25214,32 @@ class BackupWorker:
                 for r in rows}
 
     async def _insert_snapshot_item_rows(self, rows: List[Dict[str, Any]]) -> None:
+        """Record deleted files. One this run already stored (an earlier turn, or this listing before the deletion)
+        becomes the deletion: the cursor moves past it, so no later run would report it again."""
         if not rows:
             return
         from sqlalchemy.dialects.postgresql import insert as _pg_insert
-        async with async_session_factory() as sess:
-            await sess.execute(_pg_insert(SnapshotItem.__table__).values(rows).on_conflict_do_nothing(
-                index_elements=["snapshot_id", "external_id", "item_type"]))
-            await sess.commit()
+        from shared.db_retry import run_with_db_retry
+        table, key = SnapshotItem.__table__, ["snapshot_id", "external_id", "item_type"]
+        latest = {r["external_id"]: r for r in rows}
+        stored = (table.c.snapshot_id == rows[0]["snapshot_id"], table.c.item_type == rows[0]["item_type"],
+                  table.c.external_id.in_(list(latest)), table.c.is_deleted.is_not(True))
+
+        async def write():
+            async with async_session_factory() as sess:
+                new = await sess.execute(_pg_insert(table).values(rows).on_conflict_do_nothing(index_elements=key))
+                await sess.commit()
+                if new.rowcount == len(rows) or not (
+                        live := (await sess.scalars(select(table.c.external_id).where(*stored))).all()):
+                    return
+                await _verify_turn_owner(sess)
+                again = _pg_insert(table).values([latest[i] for i in live])
+                await sess.execute(again.on_conflict_do_update(index_elements=key, set_={c: again.excluded[c] for c in (
+                    "name", "folder_path", "content_size", "content_hash", "content_checksum", "blob_path", "is_deleted",
+                    "metadata")}))
+                await sess.commit()
+
+        await run_with_db_retry(write, label="deleted_files")
 
     async def _tombstone_unseen_library_files(self, snapshot: Snapshot, tenant: Tenant,
                                               drive_ids: List[str], seen_by_drive: Dict[str, Set[str]]) -> int:
@@ -25159,9 +25255,11 @@ class BackupWorker:
                 ORDER BY si.external_id, s.created_at DESC, si.id DESC"""),
                 {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at,
                  "drives": list(drive_ids)})).all()
-        unseen = _unseen_library_files([tuple(r) for r in prior], seen_by_drive)
+        unseen = [(r[0], r[1], r[2], r[4]) for r in _unseen_library_files([tuple(r) for r in prior], seen_by_drive)]
+        listed = set().union(*(seen_by_drive.get(d, ()) for d in drive_ids))
+        unseen += await _stored_but_not_listed(snapshot.id, "FILE", listed, drive_ids)
         rows = []
-        for ext_id, name, folder, _deleted, drive in unseen:
+        for ext_id, name, folder, drive in {r[0]: r for r in unseen}.values():
             row = _library_tombstone_row(snapshot, tenant.id, {"id": ext_id, "name": name, "_drive_id": drive})
             row["folder_path"] = folder
             rows.append(row)
@@ -25181,10 +25279,10 @@ class BackupWorker:
                   AND s.status IN ('COMPLETED', 'PARTIAL') AND si.item_type = 'ONEDRIVE_FILE'
                 ORDER BY si.external_id, s.created_at DESC, si.id DESC"""),
                 {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at})).all()
+        unseen = [r[:3] for r in prior if not r[3] and r[0] not in seen_ids]
+        unseen += [r[:3] for r in await _stored_but_not_listed(snapshot.id, "ONEDRIVE_FILE", seen_ids)]
         rows = []
-        for ext_id, name, folder, deleted in prior:
-            if deleted or ext_id in seen_ids:
-                continue
+        for ext_id, name, folder in {r[0]: r for r in unseen}.values():
             row = _onedrive_tombstone_row(snapshot, tenant_id, {"id": ext_id, "name": name})
             row["folder_path"] = folder
             rows.append(row)
@@ -25536,8 +25634,9 @@ class BackupWorker:
         # version transition emits the live row on consecutive pages). Two
         # concurrent _backup_file_one_drive calls then race the INSERT and the
         # loser hits uq_snapshot_items_snap_ext_type → spurious "FILE FAIL".
-        # Use a single-row UPSERT instead so the second writer is a no-op
-        # (the row is already correct — same external_id, same blob_path).
+        # Use a single-row UPSERT instead so the second writer of the same
+        # version is a no-op; a newer version replaces the row
+        # (_replace_older_file_row).
         from sqlalchemy.dialects.postgresql import insert as _pg_insert
         # IMPORTANT: pg_insert(SnapshotItem.__table__) uses DB column names,
         # not ORM attribute names. SnapshotItem.extra_data maps to the DB
@@ -25588,7 +25687,8 @@ class BackupWorker:
 
         async def _persist_item_row():
             async with async_session_factory() as session:
-                await session.execute(stmt)
+                if (await session.execute(stmt)).rowcount == 0:
+                    await self._replace_older_file_row(session, snapshot, row)
                 await session.commit()
 
         await _db_retry(
@@ -25600,6 +25700,28 @@ class BackupWorker:
                 flush=True,
             ),
         )
+
+    async def _replace_older_file_row(self, session, snapshot, row) -> None:
+        """This snapshot already has a row of the file: an earlier turn's, or this listing's first occurrence of it.
+        The newer version stays. The library's cursor moves past it when this turn ends, so no later run would list a
+        version dropped here (rollout rehearsal 2026-12-24: 80 files old and 7 deleted ones back, COMPLETED).
+        The replaced blob is left: nothing of this row points at it, but another row may."""
+        table = SnapshotItem.__table__
+        this_file = [table.c[key] == row[key] for key in ("snapshot_id", "item_type", "external_id")]
+        for owned in (False, True):         # look first: a file listed twice unchanged takes no lock
+            query = select(table.c.is_deleted, table.c.metadata).where(*this_file)
+            if owned:
+                await _verify_turn_owner(session)
+                query = query.with_for_update()
+            stored = (await session.execute(query)).first()
+            if stored is None:
+                return
+            if stored[0]:                   # recorded as deleted: restored since, unless this listing deleted it
+                if row["external_id"] in getattr(snapshot, "_listed_deleted", ()):
+                    return
+            elif not _newer_file_listing(row["metadata"]["structured"], (stored[1] or {}).get("structured") or {}):
+                return
+        await session.execute(sa_update(table).where(*this_file).values(**row, is_deleted=False))
 
     # Default 0 — version capture is DISABLED by design.
     #
@@ -32160,6 +32282,8 @@ class BackupWorker:
         # (site id, list id) whose REST read or a row failed this run: not marked complete, so a PARTIAL
         # snapshot's next run re-reads only these lists (_previous_sp_lists).
         sp_lists_incomplete: Set[Tuple[str, str]] = set()
+        # Files whose last occurrence in this turn's listing is a deletion (_replace_older_file_row).
+        snapshot._listed_deleted = set()
         # Carried lists stay in the base snapshot instead of being copied (shared.sp_overlay).
         sp_overlay = sp_overlay_plan() if _sp_owns_inventory else None
 
@@ -32246,6 +32370,10 @@ class BackupWorker:
                     item["_site_label"] = site_label
                     if item.get("_drive_id") and item.get("id"):
                         seen_by_drive.setdefault(item["_drive_id"], set()).add(str(item["id"]))
+                        if item.get("deleted"):
+                            snapshot._listed_deleted.add(str(item["id"]))
+                        else:
+                            snapshot._listed_deleted.discard(str(item["id"]))
                     if compiled_exclusions and self._item_is_excluded_compiled("FILE", item, compiled_exclusions):
                         stats["drive_excluded"] += 1
                         continue
@@ -32639,7 +32767,8 @@ class BackupWorker:
                         f"queue_depth={drive_queue.qsize()}/{drive_queue.maxsize}"
                     )
                     _consume_stats["last_log"] = _now
-            if isinstance(r, dict) and r.get("method") == "skipped_deleted" and item.get("_site_label"):
+            if (isinstance(r, dict) and r.get("method") == "skipped_deleted" and item.get("_site_label")
+                    and str(item.get("id")) in snapshot._listed_deleted):
                 try:
                     await self._insert_snapshot_item_rows([_library_tombstone_row(snapshot, tenant.id, item)])
                     stats["drive_tombstones"] = stats.get("drive_tombstones", 0) + 1

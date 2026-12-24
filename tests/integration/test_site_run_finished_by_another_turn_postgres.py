@@ -1,0 +1,270 @@
+"""A site whose run was interrupted and is finished by another worker turn: files changed in between.
+
+Rollout rehearsal 2026-12-24: the first turn had stored 3,750 of 4,175 files, the second listed the site
+again. Its row for a file already there was dropped (on conflict do nothing) and the library's cursor moved:
+80 files kept their old version and 7 deleted ones stayed, COMPLETED, in every later backup too."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import tempfile
+from datetime import datetime, timedelta, timezone
+from itertools import count
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import func, select
+
+from test_chat_catalogue_postgres import store
+from test_copy_worker_handoff_postgres import bw
+from shared import models, provider_work
+
+pytestmark = pytest.mark.integration
+DRIVE = "drive-1"
+
+
+class Site:
+    """Microsoft's side of one library: a change log, read from a cursor like Graph's delta."""
+
+    def __init__(self):
+        self.log, self.live, self.versions = [], {}, count(1)
+        self.pages, self.downloads = [], {}
+
+    def put(self, key, body, name=None):
+        self.live[key] = {
+            "id": key, "name": name or f"{key}.bin", "size": len(body), "eTag": f'"{{GUID-{key}}},{next(self.versions)}"',
+            "lastModifiedDateTime": "2026-12-24T03:00:00Z", "file": {}, "body": body,
+            "parentReference": {"driveId": DRIVE, "path": f"/drives/{DRIVE}/root:"}}
+        self.log.append((key, dict(self.live[key])))
+
+    def delete(self, key):
+        self.live.pop(key)
+        self.log.append((key, {"id": key, "deleted": {"state": "deleted"}, "parentReference": {"driveId": DRIVE}}))
+
+    async def get_sharepoint_subsites(self, site):
+        return {"value": []}
+
+    async def list_sharepoint_site_drives(self, site):
+        return [{"id": DRIVE, "name": "Documents", "webUrl": "https://fixture.example/sites/a/Documents"}]
+
+    async def iter_sharepoint_site_all_drive_items(self, site, tokens, holder, *, allowed_drive_ids):
+        cursor = tokens.get(DRIVE)
+        latest = {key: item for key, item in self.log[int(cursor or 0):]}
+        for item in latest.values():
+            if cursor or "deleted" not in item:
+                yield {**item, "_drive_id": DRIVE, "_drive_name": "Documents"}
+        for page in self.pages:             # what a page fetched later in the same listing says
+            for item in await page():
+                yield {**item, "_drive_id": DRIVE, "_drive_name": "Documents"}
+        holder[DRIVE] = {"deltaLink": str(len(self.log))}
+
+    async def get_sharepoint_site_lists(self, site, *, strict_rest):
+        return {"_site_web_url": "https://fixture.example/sites/a", "value": []}
+
+    async def get_download_url(self, drive, key):
+        if key in self.downloads:
+            await self.downloads[key]()
+        body = self.live[key]["body"]
+        return f"https://download.invalid/{body}", len(body), ""
+
+    async def list_file_permissions(self, drive, key):
+        return []
+
+
+@pytest.fixture
+async def run(store, bw, monkeypatch):
+    blobs, paths, site = {}, count(), Site()
+    scope = await store.new_scope()
+
+    async def head(container, path):
+        return {"size": len(blobs[path])} if path in blobs else None
+
+    async def upload(container_name, blob_path, content=None, shard=None, file_path=None, **_):
+        if file_path:
+            with open(file_path, "rb") as f:
+                content = f.read()
+        blobs[blob_path] = content
+        return {"success": True}
+
+    async def download(*, download_url, file_name, **_):
+        body = download_url.rsplit("/", 1)[1].encode()
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(body)
+        return f.name, hashlib.sha256(body).hexdigest()
+
+    monkeypatch.setattr(bw, "async_session_factory", store.factory)
+    monkeypatch.setattr(bw, "upload_blob_with_retry", upload)
+    monkeypatch.setattr(bw, "upload_blob_with_retry_from_file", upload)
+    monkeypatch.setattr(bw, "azure_storage_manager", SimpleNamespace(
+        get_shard_for_resource=lambda *a: SimpleNamespace(get_blob_properties=head),
+        get_container_name=lambda *a: "files", build_blob_path=lambda *a: f"blob-{next(paths)}"))
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id, worker.backup_semaphore = "site-turn-test", asyncio.Semaphore(8)
+    worker.get_sla_policy = AsyncMock(return_value=None)
+    worker._should_partition_sharepoint = lambda drives: False
+    worker._download_to_temp_resumable = download
+    async with store.factory.begin() as db:
+        resource = await db.get(models.Resource, store.resource)
+        resource.type, resource.extra_data = models.ResourceType.SHAREPOINT_SITE, {}
+        await provider_work.ensure_work(db, snapshot_id=scope.snapshot_id, snapshot_token=0, job_token=0,
+                                        continuation={"kind": "single"})
+
+    async def claim():
+        """The next turn's ownership; the last turn's lease has run out."""
+        async with store.factory.begin() as db:
+            for row in await db.scalars(select(models.ProviderWork)):
+                row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        async with store.factory.begin() as db:
+            return await provider_work.claim_due_work(db, owner_id=uuid4())
+
+    async def turn(owner=None, *, stop_at=None):
+        """One worker turn over the site. ``stop_at``: the worker is stopped once it stored that many files."""
+        owner = owner or await claim()
+        async with store.factory() as db:
+            args = [await db.get(model, key) for model, key in (
+                (models.Resource, store.resource), (models.Snapshot, scope.snapshot_id), (models.Tenant, store.tenant))]
+        if stop_at:
+            site.pages = [asyncio.Event().wait]
+        with provider_work.work_scope(owner):
+            task = asyncio.create_task(worker._backup_sharepoint_site(site, *args, {}))
+        if stop_at:
+            async with asyncio.timeout(20):
+                while await stored(func.count(models.SnapshotItem.id)) < stop_at:
+                    await asyncio.sleep(0.02)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            site.pages = []
+            return None
+        return await task
+
+    async def stored(column):
+        async with store.factory() as db:
+            return await db.scalar(select(column).where(models.SnapshotItem.snapshot_id == scope.snapshot_id))
+
+    async def files():
+        """{file: its stored bytes, None when recorded as deleted} of this restore point."""
+        async with store.factory() as db:
+            rows = (await db.scalars(select(models.SnapshotItem).where(
+                models.SnapshotItem.snapshot_id == scope.snapshot_id, models.SnapshotItem.item_type == "FILE"))).all()
+        return {r.external_id: None if r.is_deleted else blobs[r.blob_path].decode() for r in rows}
+
+    async def cursor(value=None):
+        async with store.factory.begin() as db:
+            if value is not None:
+                db.add(models.SharePointDriveDelta(resource_id=store.resource, drive_id=DRIVE, delta_token=value))
+                return
+            return await db.scalar(select(models.SharePointDriveDelta.delta_token))
+
+    return SimpleNamespace(site=site, turn=turn, claim=claim, files=files, cursor=cursor, stored=stored)
+
+
+@pytest.mark.parametrize("incremental", [False, True], ids=["first_backup", "from_a_cursor"])
+async def test_a_second_turn_stores_what_changed_since_the_first(run, incremental):
+    if incremental:
+        await run.cursor("0")
+    for key in ("same", "edited", "deleted"):
+        run.site.put(key, f"{key}-v1")
+    await run.turn(stop_at=3)
+    assert await run.files() == {"same": "same-v1", "edited": "edited-v1", "deleted": "deleted-v1"}
+    assert await run.cursor() == ("0" if incremental else None)
+
+    run.site.put("edited", "edited-v2")
+    run.site.delete("deleted")
+    result = await run.turn()
+
+    assert result["files_failed"] == 0 and await run.cursor() == str(len(run.site.log))
+    assert await run.files() == {"same": "same-v1", "edited": "edited-v2", "deleted": None}
+
+
+async def test_a_file_restored_between_the_turns_is_stored(run):
+    await run.cursor("0")
+    run.site.put("back", "back-v1")
+    run.site.delete("back")
+    await run.turn(stop_at=1)
+    assert await run.files() == {"back": None}
+
+    run.site.put("back", "back-v2")
+    await run.turn()
+
+    assert await run.files() == {"back": "back-v2"}
+
+
+async def test_a_late_write_of_the_first_turn_replaces_nothing(run):
+    """The first turn lost its lease while it downloaded; the second has finished the listing."""
+    await run.cursor("0")
+    run.site.put("edited", "edited-v1")
+    run.site.put("deleted", "deleted-v1")
+    old, started, go = await run.claim(), asyncio.Event(), asyncio.Event()
+    slow = {key: dict(run.site.live[key]) for key in ("edited", "deleted")}
+
+    async def hold():
+        started.set()
+        await go.wait()
+
+    run.site.downloads = {key: hold for key in slow}
+    first = asyncio.create_task(run.turn(old))
+    await asyncio.wait_for(started.wait(), 20)
+    run.site.downloads = {}
+    run.site.put("edited", "edited-v2")
+    run.site.delete("deleted")
+    await run.turn()
+    current = dict(run.site.live)
+    run.site.live = slow                    # the bytes the first turn had been reading
+    go.set()
+    await asyncio.gather(first, return_exceptions=True)
+    run.site.live = current
+
+    assert await run.files() == {"edited": "edited-v2", "deleted": None}
+
+
+async def test_the_last_word_of_one_listing_wins(run):
+    """Graph may list a file twice; its last occurrence counts, whichever is stored first."""
+    await run.cursor("0")
+    run.site.put("deleted", "deleted-v1")
+    body = dict(run.site.live["deleted"])
+    run.site.put("back", "back-v1")
+    run.site.delete("back")
+
+    async def deletion_is_stored():         # the first occurrence is still downloading
+        while await run.stored(func.count(models.SnapshotItem.id)) < 2:
+            await asyncio.sleep(0.02)
+
+    async def later_page():
+        while not await run.stored(func.count(models.SnapshotItem.id)):
+            await asyncio.sleep(0.02)       # "back" is stored as deleted
+        run.site.put("back", "back-v2")
+        run.site.delete("deleted")
+        run.site.live["deleted"] = body     # what the download had begun to read
+        return [item for _, item in run.site.log[-2:]]
+
+    run.site.downloads, run.site.pages = {"deleted": deletion_is_stored}, [later_page]
+    result = await run.turn()
+
+    assert result["files_failed"] == 0
+    assert await run.files() == {"deleted": None, "back": "back-v2"}
+
+
+async def test_a_file_listed_twice_unchanged_keeps_its_first_row(run):
+    run.site.put("same", "same-v1")
+
+    async def again():
+        while not await run.stored(func.count(models.SnapshotItem.id)):
+            await asyncio.sleep(0.02)
+        return [run.site.log[0][1]]
+
+    run.site.pages = [again]
+    result = await run.turn()
+
+    assert result["files_failed"] == 0
+    assert await run.stored(models.SnapshotItem.blob_path) == "blob-0"
+
+
+@pytest.mark.parametrize("new,stored,newer", [
+    (('"{G},10"', "03:00"), ('"{G},9"', "03:00"), True), (('"{G},9"', "04:00"), ('"{G},10"', "03:00"), False),
+    (('"{G},9"', "04:00"), ('"{G},9"', "03:00"), False),
+    (("opaque-a", "04:00"), ("opaque-b", "03:00"), True), (("opaque-a", "03:00"), ("opaque-b", "04:00"), False)])
+def test_the_change_count_in_the_etag_orders_versions_then_the_modified_time(bw, new, stored, newer):
+    listing = lambda version: {"source_etag": version[0], "source_modified": version[1]}
+    assert bw._newer_file_listing(listing(new), listing(stored)) is newer
