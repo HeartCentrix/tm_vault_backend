@@ -8,17 +8,18 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import importlib.util
 from itertools import count
 import sys
 import tempfile
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, text
 
-from cancel_fakes import job_service, ops  # noqa: F401  (fixtures)
+from cancel_fakes import ROOT, job_service, ops  # noqa: F401  (fixtures)
 import test_archive_item_error_postgres as archive_items
 from test_archive_item_error_postgres import backup  # noqa: F401  (fixture)
 from test_chat_catalogue_entry_postgres import source_adapter  # noqa: F401  (fixture)
@@ -611,3 +612,42 @@ async def test_the_older_chat_writers_cursors_go_with_the_run(ops):
                                            models.ChatThread.last_drained_at.is_(None)))).all()
     assert await ops.row(models.Snapshot, sid) is None
     assert sorted(map(tuple, threads)) == [("read", None, True), ("untouched", "2026-12-24T10:00:00Z", False)]
+
+
+# ── Azure databases export the rows changed since resources.last_backup_at ──
+async def test_a_cancelled_azure_database_export_does_not_move_its_starting_point(ops, monkeypatch):
+    handlers = {"vm_handler": "VmBackupHandler", "sql_handler": "SqlBackupHandler", "sql_restore_handler": "SqlRestoreHandler",
+                "vm_restore_handler": "VmRestoreHandler", "postgres_handler": "PostgresBackupHandler",
+                "postgres_restore_handler": "PostgresRestoreHandler"}
+    for name in ["", *handlers]:            # they need Azure's own packages, which the tests do not install
+        module = ModuleType(f"handlers.{name}".rstrip("."))
+        if name:
+            setattr(module, handlers[name], object)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    spec = importlib.util.spec_from_file_location("azure_worker_cancel", ROOT / "workers/azure-workload-worker/main.py")
+    azure = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(azure)
+    monkeypatch.setattr(azure, "async_session_factory", ops.store.factory)
+    async with ops.store.engine.begin() as db:      # as in an upgraded database: this worker names no storage backend
+        await db.execute(text("ALTER TABLE snapshots ALTER COLUMN backend_id DROP NOT NULL"))
+    rid = await ops.resource(ResourceType.AZURE_POSTGRESQL)
+
+    async def export(cancel):
+        jid = await ops.job(rid, status=JobStatus.QUEUED)
+
+        class Database:
+            async def backup(self, resource, tenant, snapshot, message):
+                if cancel:
+                    await ops.cancel(jid)
+                return {"success": True, "tables_exported": 1, "total_size_bytes": 1}
+        worker = azure.AzureWorkloadWorker.__new__(azure.AzureWorkloadWorker)
+        worker.worker_id, worker.pg_handler = "test", Database()
+        await worker.process_backup_message({"jobId": str(jid), "resourceId": str(rid)})
+        await ops.sweep()
+        async with ops.store.factory() as db:
+            kept = await db.scalar(select(models.Snapshot.status).where(models.Snapshot.job_id == jid))
+        resource = await ops.row(models.Resource, rid)
+        return (await ops.row(models.Job, jid)).status, kept, resource.last_backup_status, resource.last_backup_at
+
+    assert await export(cancel=True) == (JobStatus.CANCELLED, None, "CANCELLED", None)
+    assert (await export(cancel=False))[:3] == (JobStatus.COMPLETED, SnapshotStatus.COMPLETED, "COMPLETED")
