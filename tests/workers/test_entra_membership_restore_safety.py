@@ -260,3 +260,33 @@ async def test_an_owner_that_cannot_be_added_is_reported(monkeypatch):
     engine._create_dispatch = AsyncMock(return_value=str(uuid4()))
     summary = await engine.run([item])
     assert summary["members_failed"] == 1 and sum(c.args[0] for c in sleep.await_args_list) <= 31
+
+
+def _refusal(status):
+    import httpx
+    request = httpx.Request("POST", BASE)
+    return httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(status, request=request))
+
+
+async def _no_page(url, params):
+    yield {"value": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_exists", [True, False])
+@pytest.mark.parametrize("found", [True, False])
+async def test_a_user_microsoft_lets_nobody_change_is_still_put_back_into_the_group(found, group_exists):
+    """An administrator or a user of the customer's own directory is there, only its update is refused. One that could not
+    be made again is nowhere."""
+    from uuid import uuid4
+    user, group = str(uuid4()), str(uuid4())
+    items = [SimpleNamespace(id=str(uuid4()), external_id=ext, item_type="ENTRA_DIR_" + kind, extra_data={"raw": {
+        "id": ext, "displayName": "x", "_members_complete": True, "_members": [{"id": user}]}}) for kind, ext in (("USER", user), ("GROUP", group))]
+    graph = Mock(GRAPH_URL=BASE, _post=AsyncMock(), _patch=AsyncMock(), _iter_pages=_no_page)
+    engine = EntraRestoreEngine(graph, None)
+    engine._sieve_section = AsyncMock(side_effect=lambda kind, rows: {user: (found, None), group: (group_exists, None)})
+    engine._patch_dispatch = AsyncMock(side_effect=lambda kind, ext, raw: (_ for _ in ()).throw(_refusal(403)) if ext == user else None)
+    engine._create_dispatch = AsyncMock(side_effect=lambda kind, raw: (_ for _ in ()).throw(_refusal(403)) if raw["id"] == user else str(uuid4()))
+    summary = await engine.run(items)
+    assert (summary["failed"], summary.get("members_added"), summary.get("members_skipped")) == ((1, 1, 0) if found else (1, 0, 1))
+    assert [c.args[1]["@odata.id"] for c in graph._post.await_args_list] == ([f"{BASE}/directoryObjects/{user}"] if found else [])

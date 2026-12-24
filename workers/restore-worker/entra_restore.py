@@ -513,7 +513,7 @@ class EntraRestoreEngine:
                 if o.outcome == "failed":
                     item_failed(o.item_id, o.external_id, getattr(it, "name", None), o.reason)
                 if item_type in ("ENTRA_DIR_USER", "ENTRA_DIR_GROUP"):
-                    self._remember_member_target(o)
+                    self._remember_member_target(o, found=sieve[it.external_id][0])
 
             if item_type == "ENTRA_DIR_GROUP" and self.include_group_membership:
                 rb = await self._reconcile_group_memberships(outcomes, section_items)
@@ -530,14 +530,15 @@ class EntraRestoreEngine:
 
     # ---- phase 6: membership rebind ----
 
-    def _remember_member_target(self, outcome: EntraOutcome) -> None:
-        """Membership rows reference original IDs, including nested groups."""
+    def _remember_member_target(self, outcome: EntraOutcome, *, found: bool) -> None:
+        """Membership rows reference original IDs, including nested groups. ``found``: the object is there, also when
+        Microsoft lets nobody change it (administrators, users of the customer's own directory)."""
         try:
             source = str(UUID(str(outcome.external_id)))
         except ValueError:
             return  # _membership_ids rejects non-UUID references
         target = None
-        if outcome.outcome in ("updated", "unchanged"):
+        if found:
             target = source
         elif outcome.outcome == "created":
             try:
