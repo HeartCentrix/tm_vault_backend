@@ -1,5 +1,7 @@
 """The Activity list over a long history, and with a date filter."""
+import csv
 import importlib.util
+import io
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -7,10 +9,11 @@ import sys
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from shared import models
-from test_activity_rollup_cost_postgres import _seed_feed, db  # noqa: F401  (db: fixture)
+from test_activity_rollup_cost_postgres import NOW, _seed_feed, db  # noqa: F401  (db: fixture)
 
 pytestmark = pytest.mark.integration
 ASK = dict(serviceType=None, start_date=None, end_date=None, operation=None, status=None, page=1, size=50, group="batch")
@@ -53,6 +56,32 @@ async def test_a_date_filter_answers(db, activity):
     assert [row["id"] for row in (await activity(end_date=month[:10]))["items"]] == [old]
 
 
+async def test_the_end_date_includes_its_own_day(db, activity):
+    """The date field sends a plain day. The list compared with its first second: "today to today" was always empty."""
+    today = NOW.replace(hour=0, minute=0, second=5, microsecond=0)
+    since = NOW - today
+    run = await click(db, since)
+    yesterday = await click(db, since + timedelta(days=1))
+    user = await db.resource("ENTRA_USER")
+    restore = str(await db.job("restore", ago=since, resource_id=user, type="RESTORE"))
+    async with db.factory.begin() as session:
+        session.add(models.AuditEvent(action="DISCOVERY_STARTED", tenant_id=db.tenant, resource_type="M365", occurred_at=today))
+    day = today.date().isoformat()
+    shown = (await activity(start_date=day, end_date=day))["items"]
+    assert {row["operation"] for row in shown} == {"BACKUP", "RESTORE", "DISCOVERY"} and len(shown) == 3
+    assert {run, restore} <= {row["id"] for row in shown}
+    assert len((await activity(start_date=day, end_date=day, status="Done", operation="BACKUP"))["items"]) == 1
+    assert [row["id"] for row in (await activity(end_date=f"{day}T00:00:00"))["items"]] == [yesterday]      # a time stays a time
+    assert await csv_rows(activity, db, day) == 1
+
+
+async def csv_rows(activity, db, day):
+    out = await activity.api.export_activity_csv(tenantId=str(db.tenant), serviceType=None, start_date=day, end_date=day,
+                                                 operation="BACKUP", status=None, group="batch")
+    body = "".join([part if isinstance(part, str) else part.decode() async for part in out.body_iterator])
+    return len(list(csv.reader(io.StringIO(body)))) - 1
+
+
 async def whole_feed(activity, tenant):
     """The feed with every run read in full, as a status filter still reads it."""
     ask = {k: v for k, v in ASK.items() if k not in ("page", "size", "group")} | {"tenantId": str(tenant)}
@@ -70,11 +99,13 @@ async def test_the_pages_show_what_the_whole_feed_shows(db, activity):
         await click(db, timedelta(hours=5 + n), status, 1 + n % 3, job, snapshot)
     user = await db.resource("ENTRA_USER")
     await db.job("restore", ago=timedelta(hours=6, minutes=30), resource_id=user, type="RESTORE")
+    await db.job("old", ago=timedelta(hours=8, minutes=30), resource_ids=[user], spec={"batch_id": "a-key-that-is-no-uuid"})
     async with db.factory.begin() as session:
         session.add(models.AuditEvent(action="DISCOVERY_STARTED", tenant_id=db.tenant, resource_type="M365",
                                       occurred_at=datetime.utcnow() - timedelta(hours=7, minutes=30)))
     full = await whole_feed(activity, db.tenant)
-    assert len(full) >= 9 and {"BACKUP", "RESTORE", "DISCOVERY"} == {row["operation"] for row in full}
+    assert len(full) >= 10 and "a-key-that-is-no-uuid" in [row["id"] for row in full]
+    assert {"BACKUP", "RESTORE", "DISCOVERY"} == {row["operation"] for row in full}
     shown = []
     for page in range(1, len(full) // 3 + 2):
         got = await activity(page=page, size=3)

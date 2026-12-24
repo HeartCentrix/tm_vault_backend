@@ -1020,6 +1020,13 @@ def _job_activity_row(job, resource_name, issue=""):
     }
 
 
+def _inclusive_end(value: Optional[str]) -> Optional[str]:
+    """Expand the date picker’s YYYY-MM-DD, preserving explicit timestamp boundaries."""
+    if isinstance(value, str) and len(value) == 10 and value[4] == value[7] == "-":
+        return value + "T23:59:59.999999"
+    return value
+
+
 async def _batch_job_activity_rows(db, *, tenant_id, start_date, end_date, operation, limit, status):
     """RESTORE/EXPORT rows for the batch feed: one row per Job, as group=job shows them."""
     types = [operation.upper()] if operation else list(_PER_JOB_ACTIVITY_TYPES)
@@ -1607,6 +1614,7 @@ async def list_activities(
     audit-service container. Set to ``job`` for a 30-second rollback
     without redeploying anything else.
     """
+    end_date = _inclusive_end(end_date)
     if group is None:
         group = os.environ.get("ACTIVITY_GROUP_DEFAULT", "batch")
     if group == "batch":
@@ -2190,6 +2198,7 @@ async def export_activity_csv(
     auditor-facing report). Default driven by ``ACTIVITY_GROUP_DEFAULT``
     env var so the rollback flip is single-knob.
     """
+    end_date = _inclusive_end(end_date)
     if group is None:
         group = os.environ.get("ACTIVITY_GROUP_DEFAULT", "batch")
     if group == "batch":
