@@ -667,6 +667,13 @@ def _settles_now(error, kind, child):
         isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child))
 
 
+def _any_verdict(error, child):
+    """Whether Microsoft answered about this file at all: it is not there, or it is refused, whoever could change that."""
+    return _settles_now(error, "CHAT_ATTACHMENT", child) or isinstance(error, GraphSourceRefused) or (
+        not getattr(error, "retry_after", None)
+        and _definite_answer(error.status_code, getattr(error, "target_diagnostics", None), None) is not None)
+
+
 def _earlier_captures(scope):
     """This user's captures of the chat in other backups."""
     return (ChatCaptureAttempt.tenant_id == scope.tenant_id, ChatCaptureAttempt.chat_id == scope.chat_id,
@@ -733,19 +740,16 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     return evidence
 
 
-async def _kept_record(factory, scope, child, parent_id, error):
-    """The exclusion a file already has, or None: not recorded before, or the last backup has its bytes. Only the file
-    itself changes a record: whatever Microsoft says instead when it is asked again, about the link or the download, the
-    record stands and the file is no gap of this run. (A fault of ours, such as storage, is one: the next run asks again.)
-    Two notes on hash_link_debt, which asks outside the weekly check: a record a build up to 731bba0e wrote on the link
-    alone still takes Microsoft's verdict, and ``asked_again`` (the answer) ends its asking, for such a file and for one
-    that its reopened site refuses."""
+async def _last_record(factory, scope, child, parent_id, error):
+    """How the backups have this attachment, as a row (payload, content, object_id, lost): as this user's last capture has it,
+    else as the newest backup that does. None: not recorded before, or the error is no answer about a file."""
     if not isinstance(error, ChatGraphError) or getattr(error, "code", None) == EXTERNAL_LINK:
         return None
     graph_id = child["id"]
 
-    async def find(session):   # as this user's last capture has the file, else the newest backup that has it
-        fields = select(ChatItemVersion.payload, ChatItemVersion.object_id, content_lost(ChatItemVersion.object_id).label("lost"))
+    async def find(session):
+        fields = select(ChatItemVersion.payload, ChatItemVersion.content, ChatItemVersion.object_id,
+                        content_lost(ChatItemVersion.object_id).label("lost"))
         last = select(ChatCaptureAttempt.staged_inventory_id).where(*_earlier_captures(scope)).order_by(
             ChatCaptureAttempt.created_at.desc()).limit(1).scalar_subquery()
         return (await session.execute(fields.join(ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
@@ -757,9 +761,38 @@ async def _kept_record(factory, scope, child, parent_id, error):
             ChatItemVersion.item_type == "CHAT_ATTACHMENT", func.md5(ChatItemVersion.graph_id) == hashlib.md5(graph_id.encode()).hexdigest(),
             ChatItemVersion.graph_id == graph_id, ChatItemVersion.parent_graph_id == parent_id).group_by(ChatItemVersion.id)
             .order_by(func.greatest(ChatItemVersion.created_at, func.max(SnapshotChatInventory.finished_at)).desc()).limit(1))).first()
-    row, link = await run_catalogue_transaction(factory, find), _attachment_link(child)
-    if row is not None and row.lost and _settles_now(error, "CHAT_ATTACHMENT", child):
-        # Stored once, gone from the backup storage, and Microsoft has no file to give for it any more.
+    return await run_catalogue_transaction(factory, find)
+
+
+async def _stored_copy(row, child, parent_id, error, *, scope, keeper, factory, storage):
+    """(the file as it is stored, or None: Microsoft's refusal is the record; the row that then still counts). It is kept when
+    the refusal takes nothing from it: a Loop container is open to some apps of the pool and closed to others, so it refused
+    the app this run asks as and said nothing about the file. Bytes proven lost are looked for once more before the file is
+    given up."""
+    if row is None or row.object_id is None or not (
+            _any_verdict(error, child) if row.lost else isinstance(error, GraphSourceRefused) and error.reason == "loop_component"):
+        return None, row
+    if row.lost and await prove_content_lost(factory, storage, row.object_id):
+        return None, row
+    payload = {**child, **{field: row.payload[field] for field in ("captured_content_type", "captured_name") if field in row.payload}}
+    source = {field: row.content.get(field) for field in ("source_drive_id", "source_item_id", "source_etag", "source_ctag")}
+    kept = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage, item_type="CHAT_ATTACHMENT",
+                           graph_id=child["id"], parent_id=parent_id, payload=payload, source=source)
+    logger.info("chat_stored_copy_kept chat=%s status=%s kept=%s", scope.chat_id, error.status_code, kept is not None)
+    return kept, None   # not kept: stored for another reader of the chat only, and nothing is lost
+
+
+async def _kept_record(row, child, error):
+    """The exclusion a file already has, or None: not recorded before, or the last backup has its bytes. Only the file
+    itself changes a record: whatever Microsoft says instead when it is asked again, about the link or the download, the
+    record stands and the file is no gap of this run. (A fault of ours, such as storage, is one: the next run asks again.)
+    Two notes on hash_link_debt, which asks outside the weekly check: a record a build up to 731bba0e wrote on the link
+    alone still takes Microsoft's verdict, and ``asked_again`` (the answer) ends its asking, for such a file and for one
+    that its reopened site refuses."""
+    link = _attachment_link(child)
+    if row is not None and row.lost and _any_verdict(error, child):
+        # Stored once, gone from the backup storage, and Microsoft hands out no file for it. From now on it is asked for as
+        # every recorded file (its message edited, the weekly check, a full backup), and on every run if its site is closed.
         return {**_file_exclusion(error, link), "reason": "stored_copy_lost"}
     if row is None or row.object_id is not None or (
             (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True and loop_card_link(child) is None):
@@ -1114,10 +1147,24 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             except _STOPS_CAPTURE:
                 raise
             except Exception as exc:
-                repeated = None
+                repeated = captured = None
                 if kind == "CHAT_ATTACHMENT":
+                    row = await _last_record(factory, scope, child, identifier, exc)
+                    try:
+                        captured, row = await _stored_copy(row, child, identifier, exc, scope=scope, keeper=keeper, factory=factory, storage=storage)
+                    except _STOPS_CAPTURE:
+                        raise
+                    except Exception as unknown:   # the storage did not say: this file stays open
+                        exc, row = unknown, None
+                    if captured is not None:
+                        if ledger.record(observation, captured):
+                            stats.verified_binary += 1
+                            if observation == 0:
+                                pending.append(captured)
+                        shape(child, "captured")
+                        return
                     if observation == 0:   # pass 2 asks for no file pass 1 recorded: pass 1 has the bytes of any other, or left it open
-                        repeated = await _kept_record(factory, scope, child, identifier, exc)
+                        repeated = await _kept_record(row, child, exc)
                     if repeated is None and not _settles_now(exc, kind, child):
                         repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc)
                 settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)

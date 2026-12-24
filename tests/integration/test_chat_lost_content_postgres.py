@@ -409,6 +409,26 @@ async def test_an_object_that_is_back_is_no_loss_any_more(store, lost):
     assert await kinds(store) == []
 
 
+async def test_a_saved_copy_that_is_back_stays_when_microsoft_has_no_file_any_more(store, lost):
+    """The storage is asked once more before the file is given up."""
+    lost.storage.objects[lost.place] = b"bytes"
+    lost.serve(_links.MISSING)
+    await lost.run()
+    complete(lost, STORED)
+    assert asked(lost) and await kinds(store) == []
+
+
+async def test_a_storage_that_does_not_answer_then_gives_nothing_up(store, lost, monkeypatch):
+    lost.serve(_links.MISSING)
+    with monkeypatch.context() as broken:
+        async def unreachable(self, container, path):
+            raise OSError("storage does not answer")
+        broken.setattr(type(lost.storage), "get_properties", unreachable)
+        await lost.run()
+    complete(lost, {"plan": (None, None, None)})   # as recorded before, no note
+    assert await kinds(store) == ["lost"]
+
+
 async def test_a_lost_file_microsoft_no_longer_has_is_a_named_note(store, lost, monkeypatch):
     user = lost
     user.serve(_links.MISSING)
@@ -428,6 +448,31 @@ async def test_a_lost_file_microsoft_no_longer_has_is_a_named_note(store, lost, 
     await user.run()
     complete(user, STORED)
     assert user.storage.objects[user.place] == b"bytes" and await kinds(store) == []
+
+
+@pytest.mark.parametrize("messages", [1, 60])
+@pytest.mark.parametrize("refusal", [(403, "accessDenied"), (423, "notAllowed", "resourceLocked")])
+async def test_a_lost_file_microsoft_refuses_is_named_at_once_and_asked_for_weekly(store, user, snapshot_api, monkeypatch, refusal, messages):
+    """Not one read of every such message, or of the whole chat (more than 50), on every run, and not without a word."""
+    held = user.message["attachments"]
+    user.source.messages["links"][:] = [{**msg(100 + n), "chatId": "links", "attachments": held} for n in range(messages)]
+    await user.run(full_backup=True)
+    del user.storage.objects[user.place]
+    await failed_download(store, user, snapshot_api, monkeypatch)
+    await clean_up(store, user)
+    user.serve(refusal)
+    await user.run()
+    complete(user)
+    assert (user.files["plan"][0], user.files["plan"][1]["reason"], user.files["plan"][1]["http_status"]) == (None, "stored_copy_lost", refusal[0])
+    noted = user.files
+    for _ in range(2):
+        await user.run()
+        complete(user, noted)
+        assert user.single == [] and user.source.message_calls == [] and asked(user) == []
+    user.serve()
+    weekly(monkeypatch)
+    await user.run()
+    complete(user, STORED)
 
 
 async def test_a_lost_file_microsoft_does_not_answer_for_now_is_asked_for_by_every_run(store, lost):

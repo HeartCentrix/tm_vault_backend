@@ -170,3 +170,50 @@ async def test_a_stored_card_is_carried_shown_and_resumed_like_any_file(store, u
 FORMS = {"full path": {"id": "f", "contentType": "reference", "contentUrl": _links.LOOP, "name": "Plan.loop"},
          "copy link": {"id": "f", "contentType": "reference", "contentUrl": _loop.CARD_LINK, "name": "Plan.loop"},
          "app address": {"id": "f", "contentType": "reference", "contentUrl": APP, "name": "Plan.loop"}, "card": CARD}
+
+
+@pytest.mark.parametrize("read_again", ["weekly check", "message edited", "full backup"])
+@pytest.mark.parametrize("form", FORMS)
+async def test_a_stored_loop_file_stays_when_the_next_reader_s_app_is_refused(chat, microsoft, monkeypatch, form, read_again):
+    """An administrator opens a container for one app of the pool; the next run reads the chat as another one."""
+    message = chat.source.messages["links"][1]
+    message["attachments"] = [dict(FORMS[form])]
+    answer(microsoft, opened=True)
+    microsoft.answers["driveItem", _links.LOOP] = FILE
+    _, result = await chat()
+    stored = chat.files
+    assert result["outcome"] == "complete" and [data for data, *_ in stored.values()] == [b"bytes"], result["failure_reason"]
+    answer(microsoft, opened=False)
+    microsoft.answers.update({("driveItem", _links.LOOP): _links.NO_SUCH_FILE, ("graph", f"/drives/lib/items/{_loop.ITEM}"): _links.REFUSED})
+    weekly(monkeypatch)
+    if "edited" in read_again:
+        message.update(body={"content": "edited"}, lastModifiedDateTime=stamp(now()), etag="edited")
+    for _ in range(2):
+        _, result = await chat(full_backup="full" in read_again)
+        assert result["outcome"] == "complete" and chat.files == stored, result["failure_reason"]
+        assert AT in microsoft.asked   # asked for, and refused
+
+
+async def test_a_stored_file_of_a_onedrive_locked_since_is_a_note(chat, microsoft, monkeypatch):
+    """Its owner left: true for every app, so the new backup says it, as before. The older ones have the file."""
+    chat.source.messages["links"][1]["attachments"] = [{"id": "pdf", "contentType": "reference", "contentUrl": _links.LOCKED, "name": "plan.pdf"}]
+    ways = [("driveItem", _links.LOCKED), ("graph", "/drives/d/items/pdf")]
+    microsoft.answers.update(dict.fromkeys(ways, {**FILE, "id": "pdf", "name": "plan.pdf", "parentReference": {"driveId": "d"}}))
+    _, result = await chat()
+    assert result["outcome"] == "complete" and chat.files == {"pdf": (b"bytes", None, None)}, result["failure_reason"]
+    microsoft.answers.update(dict.fromkeys([*ways, ("site at", "/personal/jane_doe_contoso_com")], _links.BLOCKED))
+    weekly(monkeypatch)
+    _, result = await chat()
+    assert result["outcome"] == "complete" and notes(chat.files) == {"pdf": "onedrive_owner_left"}, result["failure_reason"]
+
+
+async def test_a_loop_file_never_stored_is_still_a_note_and_one_gone_with_its_container_too(chat, microsoft, monkeypatch):
+    chat.source.messages["links"][1]["attachments"] = [dict(CARD)]
+    answer(microsoft, opened=True)
+    _, result = await chat()
+    assert by_form(chat.files) == {"card": STORED["card"]}
+    answer(microsoft, opened=False)
+    microsoft.answers.update({AT: _links.MISSING, ("driveItem", _loop.CARD_LINK): _links.MISSING, ("graph", f"/drives/lib/items/{_loop.ITEM}"): _links.MISSING})
+    weekly(monkeypatch)
+    _, result = await chat()   # this is an answer about the file: the older backups have it
+    assert result["outcome"] == "complete" and notes(chat.files) == {"card": "not_found"}
