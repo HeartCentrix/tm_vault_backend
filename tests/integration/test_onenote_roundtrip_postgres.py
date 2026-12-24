@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from test_chat_catalogue_postgres import store
 from test_copy_worker_handoff_postgres import bw
+from test_files_left_out_are_named_postgres import backends
 from shared import models
 
 pytestmark = pytest.mark.integration
@@ -20,7 +21,7 @@ def _answer(status):
 
 
 @pytest.mark.parametrize("damage", [None, "upload"])
-async def test_every_page_keeps_its_own_files(store, bw, monkeypatch, damage):
+async def test_every_page_keeps_its_own_files(store, bw, monkeypatch, backends, damage):
     scope = await store.new_scope()
     objects = {}
     source = "https://graph.microsoft.com/v1.0/users/u/onenote/resources/file/$value"

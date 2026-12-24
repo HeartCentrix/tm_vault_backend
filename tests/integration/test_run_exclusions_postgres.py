@@ -149,6 +149,7 @@ def _settled(extra):
 
 LEFT_OUT = {T.USER_CHATS: (S.COMPLETED, _settled(SCOPES)), T.USER_MAIL: (S.COMPLETED, _settled({"mail_attachments_skipped": {"mime_refused_403": 2}})),
             T.USER_CONTACTS: (S.COMPLETED, _settled({"no_mailbox": "No Exchange Online mailbox (Microsoft 404 MailboxNotEnabledForRESTAPI)"})),
+            T.ONENOTE: (S.COMPLETED, _settled({"capture_gaps": {"part_not_read_403": {"count": 4, "names": ["Section Plans"]}}})),
             T.USER_CALENDAR: (S.COMPLETED, {"attachment_links": {"stored": 3, "left": 1}, "chat_catalogue_scopes": {
                 "resource": {"inaccessible_chats": [], "external_tenant_chats": []}}})}   # nothing missing
 NOTHING = {T.USER_CHATS: (S.COMPLETED, {}), T.USER_MAIL: (S.COMPLETED, {"mail_source_exclusions": {}, "chat_source_exclusions": 0})}
@@ -179,12 +180,12 @@ async def test_the_activity_row_says_how_many_backups_left_something_out(store, 
             await _batch_row(store, batch, tenant_id)
     monkeypatch.setattr(_as.settings, "BATCH_ROW_REDESIGN_ENABLED", view == "with batch rows")
     rows = await _list(store, monkeypatch, tenant_id, group="job" if view == "per job" else "batch")
-    assert rows[left_out]["exclusionSides"] == {"microsoft": 73, "tenant": 1}   # added up over the run's workloads
-    assert rows[left_out]["exclusionUnits"] == {"microsoft": {"chat": 71, "mail": 2}, "tenant": {"workload": 1}}
-    assert rows[left_out]["exclusionSummary"].startswith("Missing or incomplete in this backup: 71 chats and 2 mails refused or limited by Microsoft")
+    assert rows[left_out]["exclusionSides"] == {"microsoft": 77, "tenant": 1}   # added up over the run's workloads
+    assert rows[left_out]["exclusionUnits"] == {"microsoft": {"chat": 71, "item": 4, "mail": 2}, "tenant": {"workload": 1}}
+    assert rows[left_out]["exclusionSummary"].startswith("Missing or incomplete in this backup: 71 chats, 4 items and 2 mails refused or limited by Microsoft")
     assert not {"exclusionSides", "exclusionSummary"} & set(rows[nothing])
     assert {b: (rows[b]["status"], rows[b]["hasExclusions"], rows[b]["exclusionCount"]) for b in (left_out, nothing)} == {
-        left_out: ("Done", True, 3), nothing: ("Done", False, 0)}
+        left_out: ("Done", True, 4), nothing: ("Done", False, 0)}
 
 
 async def test_the_count_costs_no_query_per_row(store, monkeypatch):
@@ -199,6 +200,6 @@ async def test_the_count_costs_no_query_per_row(store, monkeypatch):
             await _run(store, LEFT_OUT)
         seen.clear()
         rows = await _list(store, monkeypatch, tenant_id)
-        assert len(rows) == 1 + more and all(r["exclusionCount"] == 3 for r in rows.values())
+        assert len(rows) == 1 + more and all(r["exclusionCount"] == 4 for r in rows.values())
         counts.append(len(seen))
     assert counts[0] == counts[1]

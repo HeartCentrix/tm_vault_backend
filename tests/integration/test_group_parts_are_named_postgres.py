@@ -96,3 +96,9 @@ async def test_a_stop_inside_a_part_is_no_gap(back_up, bw, part):
     for stop in (bw.JobCancelledMidFlight, bw.ChatCatalogueWorkLeaseMoved):
         with pytest.raises(stop):
             await back_up(models.ResourceType.M365_GROUP, part, stop("stop"))
+
+
+@pytest.mark.parametrize("kind", [models.ResourceType.M365_GROUP, models.ResourceType.TEAMS_CHANNEL])
+async def test_a_site_that_was_there_and_then_answers_404_is_named(back_up, kind):
+    """Only a group whose site was never found has none."""
+    assert await back_up(kind, "backup_sharepoint", _error(404)) == (S.COMPLETED, {"part_not_read_404": ["Team site"]}, None)

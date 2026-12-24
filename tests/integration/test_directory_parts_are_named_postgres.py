@@ -95,6 +95,12 @@ async def test_a_user_with_nothing_missing_has_no_note(back_up):
     assert (bare.status, bare.gaps, bare.types) == (S.COMPLETED, {}, ["USER_PROFILE"])
 
 
+@pytest.mark.parametrize("part", PARTS)
+async def test_a_stop_inside_a_user_part_ends_the_turn(back_up, bw, part):
+    with pytest.raises(bw.JobCancelledMidFlight):
+        await back_up(T.ENTRA_USER, {**WHOLE, USER + part: bw.JobCancelledMidFlight("cancelled")})
+
+
 async def test_calendar_events_are_kept_when_microsoft_gives_no_cursor(back_up):
     run = await back_up(T.ENTRA_USER, {**WHOLE, USER + "/calendarView/delta": {"value": [{"id": "e", "type": "occurrence"}]}})
     assert "CALENDAR_EVENT" in run.types
