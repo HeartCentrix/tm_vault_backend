@@ -25,6 +25,7 @@ if os.path.isdir(_SHARED) and _SHARED not in sys.path:
 
 from shared.file_path_sanitize import sanitize_arcname, resolve_arcname_collision  # noqa: E402
 from shared.restore_passes import item_done, item_failed  # noqa: E402
+from shared.storage.errors import BackendNotFoundError  # noqa: E402
 
 
 def _container(item, default: str) -> str:
@@ -66,11 +67,13 @@ class FileFolderExportTask:
         path_max_len: int,
         sanitize_chars: str,
         manifest,
-        block_size: int = 4 * 1024 * 1024,
+        shard_manager=None,
+        block_size=4 * 1024 * 1024,
     ):
         self.folder_name = folder_name
         self.items = items
         self.shard = shard
+        self.shard_manager = shard_manager
         self.source_container = source_container
         self.dest_container = dest_container
         self.missing_policy = missing_policy
@@ -80,25 +83,25 @@ class FileFolderExportTask:
         self.manifest = manifest
         self.block_size = block_size
 
-    async def _resolve_blob_path(self, item) -> Optional[str]:
+    async def _resolve_blob_path(self, item, source) -> Optional[str]:
         bp = getattr(item, "blob_path", None)
         if bp:
             return bp
         try:
             snap_id = str(getattr(item, "snapshot_id", "") or "")
             ext_id = getattr(item, "external_id", "") or ""
-            async for name in self.shard.list_blobs(self.source_container):
+            async for name in source.list_blobs(_container(item, self.source_container)):
                 if snap_id and snap_id in name and name.endswith(f"/{ext_id}"):
                     return name
         except Exception:
             pass
         return None
 
-    async def _stored_file(self, result, item, name, path):
+    async def _stored_file(self, result, item, name, path, source):
         """The file's bytes, read when its turn in the ZIP comes. A missing object reads as nothing, without an error:
         such a file is counted and named as failed, not reported as exported with 0 bytes."""
         size = 0
-        async for chunk in self.shard.download_blob_stream(_container(item, self.source_container), path, chunk_size=self.block_size):
+        async for chunk in source.download_blob_stream(_container(item, self.source_container), path, chunk_size=self.block_size):
             size += len(chunk)
             yield chunk
         entry = {"item_id": item.external_id, "name": name, "folder": self.folder_name}
@@ -168,8 +171,18 @@ class FileFolderExportTask:
                 getattr(item, "item_type", None) == "SHAREPOINT_LIST_ITEM"
                 and isinstance(extra, dict) and extra.get("typed_list_item") is True
             )
+            drive_file = getattr(item, "item_type", None) in {"FILE", "ONEDRIVE_FILE", "SHAREPOINT_FILE", "FILE_VERSION"}
+            source = self.shard
+            if drive_file and self.shard_manager and getattr(item, "backend_id", None):
+                # A shard index alone points at the current backend, which
+                # can differ from the backend of any file in this folder.
+                from shared.azure_storage import with_item_resource
+                try:
+                    source = self.shard_manager.get_shard_for_item(await with_item_resource(item))
+                except BackendNotFoundError:
+                    pass      # not connected any more: looked for in the current one, and named
             # These rows deliberately have no file bytes. Don't search storage for an old pseudo-file.
-            blob_path = None if typed_list_row else await self._resolve_blob_path(item)
+            blob_path = None if typed_list_row else await self._resolve_blob_path(item, source)
             if not blob_path:
                 # No blob_path doesn't always mean "not backed up" — some
                 # item types hold their payload directly in
@@ -259,7 +272,7 @@ class FileFolderExportTask:
             )
             unique = resolve_arcname_collision(safe, external_id=ext_id, used=used_arcnames)
 
-            result.produced_members.append((unique, partial(self._stored_file, result, item, name, blob_path)))
+            result.produced_members.append((unique, partial(self._stored_file, result, item, name, blob_path, source)))
             result.exported_count += 1
 
         print(
@@ -417,7 +430,7 @@ class FileExportOrchestrator:
                 task = FileFolderExportTask(
                     folder_name=folder_name,
                     items=items,
-                    shard=shard,
+                    shard=shard, shard_manager=self.shard_manager, block_size=self.block_size,
                     source_container=self.source_container,
                     dest_container=self.dest_container,
                     missing_policy=self.missing_policy,
@@ -425,7 +438,6 @@ class FileExportOrchestrator:
                     path_max_len=self.path_max_len,
                     sanitize_chars=self.sanitize_chars,
                     manifest=self.manifest,
-                    block_size=self.block_size,
                 )
                 tr = await task.run()
             cp_folders = list(self.checkpoint.get("completed_folders", []))
