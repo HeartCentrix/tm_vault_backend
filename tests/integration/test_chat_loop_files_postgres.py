@@ -217,3 +217,43 @@ async def test_a_loop_file_never_stored_is_still_a_note_and_one_gone_with_its_co
     weekly(monkeypatch)
     _, result = await chat()   # this is an answer about the file: the older backups have it
     assert result["outcome"] == "complete" and notes(chat.files) == {"card": "not_found"}
+
+
+async def test_a_card_with_an_address_nobody_can_be_asked_about_stays_a_card(chat, microsoft, monkeypatch):
+    """Half a character (a lone surrogate) is plain ASCII in the card's JSON. It must not keep a chat open for ever."""
+    broken = f"{CONTAINER}?nav={_loop.quote(_loop.nav())}&x=\ud800"
+    chat.source.messages["links"][1]["attachments"] = [
+        _loop.card(f"https://{_links.HOST}/\ud800"), {"id": "app", "contentType": "reference", "contentUrl": _loop.app_link(broken), "name": "Plan.loop"}]
+    with older_build():
+        assert (await chat())[1]["outcome"] == "complete"
+    weekly(monkeypatch)
+    for _ in range(2):
+        _, result = await chat()
+        assert result["outcome"] == "complete" and notes(chat.files) == {"app": "external_reference", "card": None}, result["failure_reason"]
+
+
+@pytest.mark.parametrize("name,stored", [("Plan.loop", True), ("Old.FLUID", True), ("salaries.xlsx", False), ("loop", False), (None, False)])
+async def test_a_card_stores_a_loop_file_only(chat, microsoft, name, stored):
+    """Its address is whatever the sender wrote; the backup may read files the members of the chat may not."""
+    pay = _links.TEAM + "/Shared%20Documents/salaries.xlsx"
+    chat.source.messages["links"][1]["attachments"] = [_loop.card(pay)]
+    microsoft.answers["driveItem", pay] = microsoft.answers["graph", "/drives/hr/items/pay"] = {
+        **FILE, "id": "pay", "name": name, "webUrl": pay, "parentReference": {"driveId": "hr"}}
+    uploads = len(chat.storage.uploads)
+    _, result = await chat()
+    assert result["outcome"] == "complete", result["failure_reason"]
+    assert by_form(chat.files) == {"card": (b"bytes", None, name) if stored else (None, {"reason": "external_reference"}, None)}
+    assert len(chat.storage.uploads) - uploads == stored
+
+
+async def test_an_old_completed_chat_with_a_card_microsoft_refuses_stays_complete(chat, microsoft, monkeypatch):
+    """Any address of SharePoint can stand in a card. In a new message it is open like any refused file, then named."""
+    junk = _links.TEAM + "/nothing/there"
+    chat.source.messages["links"][1]["attachments"] = [_loop.card(junk)]
+    microsoft.answers["driveItem", junk] = _links.NO_SUCH_FILE
+    with older_build():
+        assert (await chat())[1]["outcome"] == "complete"
+    weekly(monkeypatch)
+    for _ in range(3):
+        _, result = await chat()
+        assert result["outcome"] == "complete" and notes(chat.files) == {"card": "loop_unanswered"}, result["failure_reason"]

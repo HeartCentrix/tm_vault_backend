@@ -861,6 +861,11 @@ async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
     file = item_type == "CHAT_ATTACHMENT"
     raw = await _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload) if file else None
     payload = dict(payload)
+    if file and metadata_only_attachment(payload) and not str(raw.get("name")).lower().endswith((".loop", ".fluid")):
+        # The address in a card is whatever its sender wrote. Microsoft names another file: nothing a Loop card shows.
+        error = ChatGraphError("a Loop card names another file")
+        error.code = EXTERNAL_LINK
+        raise error
     if file and isinstance(raw.get("file"), dict) and isinstance(raw["file"].get("mimeType"), str):
         payload["captured_content_type"] = raw["file"]["mimeType"]
     if file and isinstance(raw.get("name"), str) and raw["name"] != payload.get("name"):

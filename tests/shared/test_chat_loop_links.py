@@ -105,7 +105,8 @@ def raw(token):
     app_link(f"{CONTAINER}\n?nav={quote(nav())}"), app_link(f"{CONTAINER}\\..?nav={quote(nav())}"),
     app_link(f"https://{HOST}/_layouts/15?nav={quote(nav(site='/_layouts/15'))}"),
     app_link(f"{CONTAINER}/../..?nav={quote(nav(site='/contentstorage/CSP_1/../..'))}"),
-    app_link(f"{CONTAINER}?nav={quote(nav())}", more="x" * 20000)])
+    app_link(f"{CONTAINER}?nav={quote(nav())}", more="x" * 20000),
+    app_link(f"{CONTAINER}?nav={quote(nav())}&x=\ud800")])   # half a character, which nobody can be asked about
 async def test_an_address_that_names_no_loop_file_stays_a_web_link(capture, link):
     edge = Edge()
     assert await capture(edge, link) == {"reason": "external_reference"} and edge.asked == []
@@ -134,6 +135,7 @@ def test_a_loop_card_names_its_component_file_and_stays_a_card():
     card("https://evil.example/:fl:/g/contentstorage/CSP_1/T"), card(f"http://{HOST}/:fl:/g/contentstorage/CSP_1/T"),
     card(f"https://{HOST}@evil.example/x"), card(f"https://evil@{HOST}/x"), card(f"https://{HOST}.evil.example/x"),
     card(f"https://{HOST}:8443/x"), card(f"https://{HOST}/x\n"), card(f"https://{HOST}\\x"),
+    card(f"https://{HOST}/\ud800"), card(f"{SHARE}?nav=\udfff"),
     card("https://loop.cloud.microsoft/p/junk"), card(CARD_LINK, content=None), card(CARD_LINK, content="{"),
     card(CARD_LINK, content="[" * 100000), card(CARD_LINK, content="[]"), {"id": "x", "contentType": None}])
 def test_any_other_card_is_only_a_card(attachment):

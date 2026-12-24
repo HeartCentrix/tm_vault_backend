@@ -277,7 +277,7 @@ def loop_app_target(url) -> str | None:
         if parsed is None or parsed.scheme != "https" or parsed.netloc.lower() not in _LOOP_APPS or not parsed.path.startswith("/p/"):
             return None
         address = json.loads(_base64_text(unquote(parsed.path[3:])))["u"]
-        if not isinstance(address, str) or re.search(r"[\x00-\x20\x7f\\]", address) or not loop_file(urlsplit(address)):
+        if not isinstance(address, str) or not address.encode() or re.search(r"[\x00-\x20\x7f\\]", address) or not loop_file(urlsplit(address)):
             return None
     except (ValueError, TypeError, KeyError, RecursionError):   # whatever somebody typed behind /p/
         return None
@@ -291,7 +291,7 @@ def loop_card_link(payload) -> str | None:
         return None
     try:
         url = json.loads(payload.get("content"))["componentUrl"]
-        if isinstance(url, str) and not re.search(r"[\x00-\x1f\x7f\\]", url):
+        if isinstance(url, str) and url.encode() and not re.search(r"[\x00-\x1f\x7f\\]", url):   # encode: a lone surrogate raises
             parsed = urlsplit(url)
             if (parsed.scheme == "https" and _SHAREPOINT.fullmatch(parsed.netloc.lower())) or loop_app_target(url):
                 return url
