@@ -26,6 +26,7 @@ from shared.database import async_session_factory, init_db
 from shared.models import Resource, Tenant, Job, Snapshot, SnapshotStatus, JobStatus
 from shared.message_bus import message_bus
 from shared.azure_storage import azure_storage_manager
+from shared.storage.router import router
 
 from handlers.vm_handler import VmBackupHandler
 from handlers.sql_handler import SqlBackupHandler
@@ -387,10 +388,12 @@ class AzureWorkloadWorker:
             resource.last_backup_status = "RUNNING"
 
             # Create snapshot
+            backend_id = router.active_backend_id()
             snapshot = Snapshot(
                 id=uuid.uuid4(),
                 resource_id=resource.id,
                 job_id=job_id,
+                backend_id=uuid.UUID(str(backend_id)) if backend_id else None,
                 type=job.spec.get("fullBackup", False) and "FULL" or "INCREMENTAL",
                 status=SnapshotStatus.IN_PROGRESS,
                 started_at=datetime.utcnow(),

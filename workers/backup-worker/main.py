@@ -32095,6 +32095,7 @@ class BackupWorker:
                     "id": uuid.uuid4(),
                     "snapshot_id": snapshot.id,
                     "tenant_id": tenant.id,
+                    "backend_id": snapshot.backend_id,
                     "external_id": ext_id,
                     "item_type": "ONEDRIVE_FILE",
                     "name": (f.get("name") or "")[:255],
