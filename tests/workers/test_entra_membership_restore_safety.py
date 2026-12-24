@@ -345,3 +345,50 @@ async def test_a_member_list_microsoft_refuses_is_asked_for_once(monkeypatch):
     summary = await engine.run([SimpleNamespace(id="row", external_id=group, item_type="ENTRA_DIR_GROUP", extra_data={"raw": {
         "id": group, "displayName": "x", "_members_complete": True, "_members": [{"id": PRESENT}]}})])
     assert len(reads) == 1 and summary["members_failed"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy,retry_after,waited", [(429, "12", 12), (429, None, 1), (503, "5", 5), (500, None, 1), (429, "3600", 60)])
+@pytest.mark.parametrize("kind,relation", [("GROUP", "members"), ("GROUP", "owners"), ("ADMIN_UNIT", "members"), ("GROUP", "list")])
+async def test_a_member_microsoft_was_too_busy_for_is_asked_for_again(monkeypatch, kind, relation, busy, retry_after, waited):
+    """Busy is no refusal. Microsoft's own waiting time counts, up to a minute."""
+    from uuid import uuid4
+    group, member, answers = str(uuid4()), str(uuid4()), [busy]
+
+    def answer():
+        if answers:
+            error = _refusal(answers.pop())
+            if retry_after:
+                error.response.headers["Retry-After"] = retry_after
+            raise error
+
+    async def pages(url, params):
+        if relation == "list":
+            answer()
+        yield {"value": []}
+    sleep = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    engine = EntraRestoreEngine(Mock(GRAPH_URL=BASE, _post=AsyncMock(side_effect=lambda *a: answer()), _iter_pages=pages), None)
+    engine._sieve_section = AsyncMock(return_value={group: (False, None)})
+    engine._create_dispatch = AsyncMock(return_value=str(uuid4()))
+    raw = {"id": group, "displayName": "x", "_members_complete": True, "_members": [], f"_{relation}": [{"id": member}]}
+    if relation == "list":
+        raw["_members"] = raw.pop("_list")
+    summary = await engine.run([SimpleNamespace(id="row", external_id=group, item_type="ENTRA_DIR_" + kind, extra_data={"raw": raw})])
+    assert (summary["members_added"], summary["members_failed"]) == (1, 0)
+    assert [c.args[0] for c in sleep.await_args_list] == [waited]
+
+
+@pytest.mark.asyncio
+async def test_a_microsoft_that_stays_busy_is_waited_for_a_bounded_time(monkeypatch):
+    from uuid import uuid4
+    group, error = str(uuid4()), _refusal(429)
+    error.response.headers["Retry-After"] = "3600"
+    sleep = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    engine = EntraRestoreEngine(Mock(GRAPH_URL=BASE, _post=AsyncMock(side_effect=error), _iter_pages=_no_page), None)
+    engine._sieve_section = AsyncMock(return_value={group: (False, None)})
+    engine._create_dispatch = AsyncMock(return_value=str(uuid4()))
+    summary = await engine.run([SimpleNamespace(id="row", external_id=group, item_type="ENTRA_DIR_GROUP", extra_data={"raw": {
+        "id": group, "displayName": "x", "_members_complete": True, "_members": [{"id": PRESENT}]}})])
+    assert summary["members_failed"] == 1 and sum(c.args[0] for c in sleep.await_args_list) == 300

@@ -570,7 +570,7 @@ class EntraRestoreEngine:
     @staticmethod
     async def _add_group_owners(graph, *, group_id: str, desired_member_ids: List[str], live_member_ids: List[str]) -> Dict[str, int]:
         from shared.graph_entra import may_appear
-        result = {"added": 0, "failed": 0, "refused": set()}
+        result = {"added": 0, "failed": 0, "refused": set(), "retry_after": 0.0}
         for owner in set(desired_member_ids) - set(live_member_ids):
             try:
                 await graph._post(f"{graph.GRAPH_URL}/groups/{group_id}/owners/$ref",
@@ -578,6 +578,7 @@ class EntraRestoreEngine:
                 result["added"] += 1
             except Exception as exc:
                 result["failed"] += 1
+                result["retry_after"] = max(result["retry_after"], _retry_after_seconds(exc) or 0)
                 if not may_appear(exc):
                     result["refused"].add(owner)
         return result
@@ -633,7 +634,7 @@ class EntraRestoreEngine:
         # its members in every restore. Adding again is safe: each pass reads the live members first.
         from shared.graph_entra import may_appear
         for wait in (1, 2, 4, 8, 16, 0):
-            again = []
+            again, asked_to_wait = [], 0.0
             for outcome, desired, legacy, created in work:
                 failed = 1
                 try:
@@ -662,6 +663,7 @@ class EntraRestoreEngine:
                         live_member_ids=sorted(live), **{id_arg: object_id},
                     )
                     totals["added"] += result["added"]
+                    asked_to_wait = max(asked_to_wait, result["retry_after"])
                     totals["failed"] += len(result["refused"])      # Microsoft's last word: not asked again
                     failed, desired = result["failed"] - len(result["refused"]), desired - result["refused"]
                     if not (failed and created and wait):
@@ -669,6 +671,7 @@ class EntraRestoreEngine:
                         totals["legacy_additive"] += legacy
                 except Exception as exc:
                     created = created and may_appear(exc)
+                    asked_to_wait = max(asked_to_wait, _retry_after_seconds(exc) or 0)
                 if failed and created and wait:
                     again.append((outcome, desired, legacy, created))
                 else:
@@ -676,7 +679,7 @@ class EntraRestoreEngine:
             work = again
             if not work:
                 break
-            await asyncio.sleep(wait)
+            await asyncio.sleep(max(wait, min(asked_to_wait, 60)))
         return totals
 
     @staticmethod
