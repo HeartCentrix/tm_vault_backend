@@ -860,9 +860,39 @@ def test_planner_details_patch_sends_if_match_with_the_details_etag():
     assert graph.patches == [("/planner/tasks/new2/details",
                               {"description": "notes", "previewType": "automatic",
                                "checklist": {"c1": {"@odata.type": "#microsoft.graph.plannerChecklistItem",
-                                                    "title": "x", "isChecked": True, "orderHint": "85 !"}}},
+                                                    "title": "x", "isChecked": True, "orderHint": " !"}}},
                               {"If-Match": "e"})]
     assert out["restored_count"] == 3 and out["failed_count"] == 0
+
+
+def test_planner_details_keep_the_order_of_the_checklist_and_links_the_way_microsoft_takes_it():
+    """Microsoft refuses the order hints it calculated itself (400, real tenant 2026-12-23: no description, checklist or
+    link came back). It takes "<hint before> <hint after>!" (learn.microsoft.com, planner-order-hint-format)."""
+    import httpx
+
+    class Planner(_TaskGraph):
+        async def _patch(self, url, payload, headers=None):
+            hints = [v[f] for part, f in (("checklist", "orderHint"), ("references", "previewPriority"))
+                     for v in payload.get(part, {}).values()]
+            if any(not h.endswith("!") or set(h) - {" ", "!"} for h in hints):
+                req = httpx.Request("PATCH", url)
+                raise httpx.HTTPStatusError("400", request=req, response=httpx.Response(
+                    400, text="The order hint has an invalid format", request=req))
+            return await super()._patch(url, payload, headers)
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}), _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a"}),
+             _row("PLANNER_TASK_DETAILS", "t1:details", taskId="t1", planId="p1")]
+    blob = {"description": "notes",
+            "checklist": {"g3": {"title": "third", "orderHint": "859"}, "g1": {"title": "first", "orderHint": "8585"},
+                          "g2": {"title": "second", "orderHint": "8586094707721254251P]"}},
+            "references": {"https%3A//b": {"alias": "B", "previewPriority": "9"}, "https%3A//a": {"alias": "A", "previewPriority": "85"}}}
+    graph = Planner({})
+    out = _task_run("_restore_planner_items", graph, items, False, payloads={"t1:details": blob})
+    assert (out["failed_count"], out["manual_actions"]) == (0, [])
+    [(_, sent, _)] = graph.patches
+    in_order = lambda part, hint, text: [v[text] for v in sorted(reversed(sent[part].values()), key=lambda v: v[hint])]  # noqa: E731
+    assert sent["description"] == "notes"
+    assert in_order("checklist", "orderHint", "title") == ["first", "second", "third"]
+    assert in_order("references", "previewPriority", "alias") == ["A", "B"]
 
 
 def test_planner_failures_land_in_failed_items_with_the_graph_reason():

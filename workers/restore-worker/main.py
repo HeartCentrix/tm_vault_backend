@@ -6684,11 +6684,15 @@ class RestoreWorker:
                 if raw.get(key) is not None:
                     patch_payload[key] = raw[key]
             # Checklist / references are maps keyed by id / encoded url; drop read-only fields per entry.
-            for key, keep in (("checklist", ("@odata.type", "title", "isChecked", "orderHint")),
-                              ("references", ("@odata.type", "alias", "type", "previewPriority"))):
+            for key, order, keep in (("checklist", "orderHint", ("@odata.type", "title", "isChecked")),
+                                     ("references", "previewPriority", ("@odata.type", "alias", "type"))):
                 if raw.get(key):
-                    patch_payload[key] = {k: {f: v[f] for f in keep if f in v} for k, v in raw[key].items()
-                                          if isinstance(v, dict)}
+                    # Microsoft refuses the order hints it calculated itself (400). "<hint before> !" puts an entry
+                    # after the one before (learn.microsoft.com/graph/api/resources/planner-order-hint-format).
+                    entries = sorted(((k, v) for k, v in raw[key].items() if isinstance(v, dict)),
+                                     key=lambda entry: str(entry[1].get(order) or ""))
+                    patch_payload[key] = {k: {**{f: v[f] for f in keep if f in v}, order: " !" * n}
+                                          for n, (k, v) in enumerate(entries, 1)}
             if not patch_payload:
                 continue
             url = f"{graph_client.GRAPH_URL}/planner/tasks/{new_task_id}/details"
