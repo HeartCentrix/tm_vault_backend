@@ -271,15 +271,15 @@ def chat_trace(rows, mask):
         gate, domain, key = rule(r["authority"], r["fragment"], r["has_url"])
         if phase != "CHAT_ATTACHMENT":
             gate, domain, key = "hosted content", "not applicable", None
-        if key and code == "untrustedTarget" and INCLUDE_HOSTS:
+        if key and code == "untrustedTarget":
             host = urlsplit(r["authority"]).hostname or ""
             if (
                 not any(c in r["authority"] for c in ("@", chr(92), "%"))
                 and len(host) <= 253
                 and re.fullmatch(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}", host)
             ):
-                rejected_hosts[host] += 1
-                rejected_rules[(host, gate, state)] += 1
+                rejected_hosts[key] += 1
+                rejected_rules[(key, gate, state)] += 1
         if key:
             hosts[(key, domain, gate)] += 1
         obs = category(r["observation"], {"0", "1"})
@@ -399,7 +399,6 @@ def teams(aliases):
 
 
 MASK = False
-INCLUDE_HOSTS = True
 
 # Separate transactions. Failure or a stale schema in one optional source cannot hide the other evidence.
 CHECKS = {

@@ -7,6 +7,8 @@ import threading
 from collections import Counter, defaultdict
 
 import incident
+import ours
+import review
 
 MARKER = "[ARCHIVE] archive_"
 LIMIT = 32 * 1024 * 1024
@@ -70,7 +72,7 @@ def recent(ids, kind="USER_ARCHIVE"):
     }, result["status"]
 
 
-def folder(raw, mask):
+def folder(raw):
     x = json.loads(raw)
     if not isinstance(x, dict) or x.get("stage") not in (
         "post_repair",
@@ -83,7 +85,7 @@ def folder(raw, mask):
     out = {}
     for key in LABELS:
         val = x.get(key)
-        out[key] = val if isinstance(val, str) and LABEL.fullmatch(val) else None
+        out[key] = (val if re.fullmatch("[a-f0-9]{16,64}", val) else review._label(val)) if isinstance(val, str) and LABEL.fullmatch(val) else None
     for key in COUNTS:
         val = x.get(key)
         out[key] = val if type(val) is int and abs(val) < 2**63 else None
@@ -93,18 +95,17 @@ def folder(raw, mask):
     for key in ("request_id", "metadata_request_id"):
         val = x.get(key)
         if isinstance(val, str) and LABEL.fullmatch(val):
-            out[key] = incident.anonymous(val) if incident.MASK else val
+            out[key] = incident.request_id(val, incident.MASK)
     if isinstance(x.get("generation"), str) and incident.UUID.fullmatch(x["generation"]):
         out["generation"] = incident.anonymous(x["generation"])
     path = x.get("path")
     if isinstance(path, str):
         out["path_key"] = incident.anonymous(path)
-        private = re.search(r"(?i)://|(?:token|sig|key|auth|password|secret)=|bearer\s", path)
-        out["path"] = "[withheld]" if mask or private else path[:384]
+        out["path"] = "[withheld]"
     if isinstance(x.get("validation"), str) and re.fullmatch(
         r"[A-Za-z0-9_., ()/-]{1,200}", x["validation"]
     ):
-        out["validation"] = x["validation"]
+        out["validation"] = ours.phrases(x["validation"])
     return x["snapshot_id"], out
 
 
@@ -139,8 +140,7 @@ def template(parts, sql_id):
 
 
 class ArchiveEvents:
-    def __init__(self, ids, mask=False):
-        self.mask = mask
+    def __init__(self, ids):
         self.bind(ids)
         self.lock = threading.Lock()
         self.raw = []
@@ -171,7 +171,7 @@ class ArchiveEvents:
     def parse(self, body):
         kind, _, raw = body.partition(" ")
         if kind == "folder_gap":
-            sid, row = folder(raw, self.mask)
+            sid, row = folder(raw)
             return sid, kind, row
         if kind in ("membership_gap", "folder_diagnostics_incomplete", "sql_trace_unavailable"):
             sid, gen, count, expected, err, phase, trace = NOTE.fullmatch(raw).groups()

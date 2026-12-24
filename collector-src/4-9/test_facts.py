@@ -56,7 +56,6 @@ def new_build_rows():
 
 
 def check_new_build():
-    incident.INCLUDE_HOSTS = True
     snaps, failures, shapes, refused, sizing = new_build_rows()
     f = facts.analyse(snaps, failures, shapes, refused, [], sizing, [{"kind": "USER_CHATS", "resources": 5000}], None,
                       {"status": "ok", "queries": {}})
@@ -83,10 +82,8 @@ def check_new_build():
     out = json.dumps(f, default=str) + text
     for leak in LEAKS[:3]:
         assert leak not in out, leak
-    incident.INCLUDE_HOSTS = False
     masked = json.dumps(facts.analyse(*new_build_rows()[:3], [], [], [], [], None, {"status": "ok", "queries": {}}), default=str)
     assert "contoso-my" not in masked
-    incident.INCLUDE_HOSTS = True
 
 
 def check_old_build():
@@ -125,7 +122,7 @@ def check_throttle_trace():
 
 def check_teams_size_limit():
     stalls.active = None
-    events = teams_events.TeamsEvents({}, False)
+    events = teams_events.TeamsEvents({})
     old, teams_events.LIMIT = teams_events.LIMIT, 1
     try:
         row = {"snapshot": "9d1f0c2a-1111-2222-3333-444444444444", "trace_id": "a" * 32, "seq": 1, "stage": "metadata",
@@ -401,7 +398,7 @@ def check_group_posts():
     g = f["H_group_posts"]
     assert g["totals"] == {"runs": 2, "groups": 2, "runs_with_threads": 1, "runs_with_threads_without_posts": 1,
                            "threads": 18, "posts": 0, "attachments": 0}, g
-    assert g["storage_backends"][0] == {"kind": "seaweedfs", "name": "onprem", "active": True, "enabled": True} and g["storage_backends"][1]["name"] == "other"
+    assert g["storage_backends"][0] == {"kind": "seaweedfs", "active": True, "enabled": True} and "onprem" not in json.dumps(f, default=str)
     text = "\n".join(facts.verdict_lines(f, []))
     assert "Group posts: 18 threads, 0 posts, 0 attachments" in text and "NO POST STORED in 1 of 1 runs with threads" in text and "storage=seaweedfs" in text
     stored = facts.verdict_lines(customer_facts(groups=[dict(groups[0], posts=30)], storage=storage), [])
@@ -635,7 +632,7 @@ class Http:
         if folder == "f-slow": raise ReadTimeout("Jane")
         if folder == "f-denied": return R(403, {"error": {"code": "ErrorAccessDenied", "message": "Jane"}})
         if folder == "f-other": return R(200, {"id": "f-twin", "displayName": "Budget", "childFolderCount": 5, "totalItemCount": 0})
-        if folder == "f-nocount": return R(200, {"id": "f-nocount", "displayName": "Budget", "totalItemCount": 3, "x": "y" * 70000})
+        if folder == "f-none": return R(200, {"id": "f-none", "displayName": "Budget", "totalItemCount": 3, "x": "y" * 70000})
         if folder == "f-enc_-": return R(200, {"id": "f-enc/+", "displayName": "Budget", "childFolderCount": 5, "totalItemCount": 0})
         return R(200, {"id": folder, "displayName": "Budget", "childFolderCount": 2 if folder == "f-full" else 5, "totalItemCount": 0})
 class GraphClient:
@@ -651,7 +648,7 @@ def check_archive_hypotheses():
     import hashlib
     base = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:A/folders"
     h = lambda v: hashlib.sha256(v.encode()).hexdigest()
-    folders = ["f-other", "f-nocount", "f-slow", "f-denied", "f-enc_-", "f-plain", "f-full"]
+    folders = ["f-other", "f-none", "f-slow", "f-denied", "f-enc_-", "f-plain", "f-full"]
     picked = [{"key": f, "user": "C", "phases": ["children"], "base": base, "listing": None, "folder": f, "tid": "t", "name": h("Budget"),
                "known": [h("kid-1"), h("kid-2"), h("kid-3")]} for f in folders]
     p = in_fake_pod(archive_probe.script(picked, {"C": [h("f-twin")[:16]]}), FAKE_ARCHIVE)
@@ -659,12 +656,12 @@ def check_archive_hypotheses():
     assert rows and rows[-1]["kind"] == "done", (rows, p.stderr[-800:])
     by = {r["folder"]: r for r in archive_probe.summarise(picked, [r for r in rows if r["kind"] == "request"])}
     assert {k: v["count_check"] for k, v in by.items()} == {
-        "f-other": "answers_another_id", "f-nocount": "no_count", "f-slow": "no_answer", "f-denied": "refused",
+        "f-other": "answers_another_id", "f-none": "no_count", "f-slow": "no_answer", "f-denied": "refused",
         "f-enc_-": "answers_another_id", "f-plain": "readable_now", "f-full": "readable_now"}, {k: v["count_check"] for k, v in by.items()}
     other = by["f-other"]["used"]["folder"]
     assert (other["id_matches"], other["returned_id_is_another_folder_of_this_backup"], other["name_matches"], other["child_count_present"]) == (False, True, True, True), other
     assert by["f-enc_-"]["used"]["folder"]["id_differs_only_in_encoding"] is True and other["id_differs_only_in_encoding"] is False
-    assert by["f-nocount"]["used"]["folder"]["child_count_present"] is False and by["f-nocount"]["used"]["folder"]["over_64_kib"] is True
+    assert by["f-none"]["used"]["folder"]["child_count_present"] is False and by["f-none"]["used"]["folder"]["over_64_kib"] is True
     assert by["f-slow"]["used"]["folder"]["outcome"] == "timeout" and by["f-slow"]["used"]["folder"]["status"] is None
     assert by["f-plain"]["verdict"].startswith("microsoft_gap") and by["f-full"]["verdict"].startswith("complete_now"), by["f-full"]["verdict"]
     order = [r["what"] for r in rows if r["kind"] == "request"]   # the deciding reads of every folder come before the longer delta reads

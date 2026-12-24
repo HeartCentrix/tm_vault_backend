@@ -7,6 +7,7 @@ import threading
 import archive_events
 import chat_trace
 import incident
+import review
 import stalls
 from urllib.parse import unquote
 
@@ -22,7 +23,7 @@ STAGES = set(("metadata download content resume batch legacy_single legacy_downl
               "resolved metadata_only metadata_resolved unresolved fetch_finished unreadable").split())
 
 
-def project(body, hide_paths):
+def project(body):
     obj = json.loads(body)
     if not isinstance(obj, dict) or obj.get("stage") not in STAGES:
         raise ValueError
@@ -36,10 +37,12 @@ def project(body, hide_paths):
         row["status"] = obj["status"]
     for key in ("source_sha256", "share_input_sha256", "path_sha256", "message_hash", "chat_hash"):
         if re.fullmatch("[a-f0-9]{64}", obj.get(key) or ""):
-            row[key] = obj[key]
-    for key in ("code", "rule", "target", "retry_after", "attachment_id"):
+            row[key] = obj[key] if key.endswith("hash") else incident.anonymous(obj[key])      # an address could be guessed from its plain hash
+    for key in ("code", "rule", "target", "retry_after"):
         if chat_trace.label(obj.get(key)):
-            row[key] = obj[key]
+            row[key] = review._label(obj[key])
+    if obj.get("attachment_id"):
+        row["attachment_id"] = incident.anonymous(obj["attachment_id"])
     if chat_trace.label(obj.get("request_id")):
         row["request_id"] = incident.anonymous(obj["request_id"]) if incident.MASK else obj["request_id"]
     host = chat_trace.label(obj.get("host"))
@@ -51,21 +54,8 @@ def project(body, hide_paths):
             row["chat_hash"] = chat_trace.digest(unquote(direct[1]))
         elif re.fullmatch(r"/(?:(?:v1\.0|beta)/)?users/[^/?#]+/chats/getAllMessages(?:/delta)?/?", path):
             row["route"] = "users/chats/getAllMessages"
-    if incident.INCLUDE_HOSTS and host:
-        row["host"] = host
-    if not hide_paths and incident.INCLUDE_HOSTS:
-        for key in ("source_url", "share_input"):
-            safe = chat_trace.safe_link(obj.get(key))
-            if safe:
-                row[key] = safe
-        path = obj.get("path")
-        if isinstance(path, str) and path.startswith("/"):
-            if row.get("route") == "chats/messages":
-                row["path"] = re.sub(r"(/chats/)[^/]+", r"\1[chat]", path)
-            elif row.get("route") == "users/chats/getAllMessages":
-                row["path"] = re.sub(r"(/users/)[^/]+", r"\1[user]", path)
-            else:
-                row["path"] = chat_trace.request_path(host, path)
+    if host:
+        row["host"] = review.host_family(host)
     return sid, row
 
 
@@ -82,15 +72,13 @@ def summary(text):
         if name in NUMERIC and re.fullmatch(r"\d{1,16}(?:\.\d{1,6})?", val):
             row[name] = float(val) if "." in val else int(val)
         elif name in {"phase", "code", "error", "outcome", "endpoint", "service", "lookup_stage", "rejection_rule", "target_stage"}:
-            row[name] = chat_trace.label(val)
+            row[name] = review._label(val)
         elif name == "status" and val == "transport":
             row[name] = val
         elif name == "reason" and event[1] == "chat_source_exclusion":
-            row[name] = chat_trace.label(val)
-        elif name == "url_fingerprint" and re.fullmatch("[a-f0-9]{64}", val):
-            row[name] = val
-        elif name == "attachment_id":
-            row[name] = chat_trace.label(val)
+            row[name] = review._label(val)
+        elif name in ("url_fingerprint", "attachment_id"):
+            row[name] = incident.anonymous(val)
         elif name == "request_id" and incident.UUID.fullmatch(val):
             row[name] = incident.request_id(val, incident.MASK)
         elif name == "chat":
@@ -121,8 +109,7 @@ def log_projection(row):
 
 
 class TeamsEvents:
-    def __init__(self, ids, hide_paths):
-        self.hide_paths = hide_paths
+    def __init__(self, ids):
         self.bind(ids)
         self.rows = {}
         self.size = 0
@@ -140,7 +127,7 @@ class TeamsEvents:
         is_request = chat_trace.MARKER in raw
         try:
             if is_request:
-                sid, row = project(raw.split(chat_trace.MARKER, 1)[1], self.hide_paths)
+                sid, row = project(raw.split(chat_trace.MARKER, 1)[1])
                 key = (sid, row["trace_id"], row["seq"])
             else:
                 result = summary(raw)
@@ -217,5 +204,5 @@ class TeamsEvents:
                     over_size_limit={"records": sum(self.dropped.values()), "kept_as_counts": aggregate,
                                      "note": "records past the 32 MiB limit are counted here by pilot/stage/status/code/route "
                                              "instead of kept one by one"},
-                    paths_masked=self.hide_paths or not incident.INCLUDE_HOSTS,
+                    paths_masked=True,
                     requests=requests, events=other)

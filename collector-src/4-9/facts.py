@@ -25,6 +25,7 @@ from urllib.parse import unquote
 
 import db_read
 import incident
+import ours
 import review
 
 NOT_RECORDED = "not_recorded_by_this_build"
@@ -35,6 +36,7 @@ FLAGS = {"h": "not_http", "q": "has_query", "f": "has_fragment", "p": "has_perce
 PROBE = []   # failing links with their address, for link_probe only: never part of any output
 REFUSED_NOW = None   # {user: {chat id: (how the run recorded it, what the Teams export gave)}}, for chat_probe only: never part of any output
 WHO = {}             # {user: Graph user id and tenant id}, for the opt-in checks only: never part of any output
+UUIDS = incident.UUID
 HASH16 = re.compile(r"[0-9a-f]{16}")
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:[+-]\d\d:\d\d|Z)?")
 
@@ -54,13 +56,12 @@ def label(value):
     if value is None:
         return None
     value = str(value)
-    return value if re.fullmatch(r"[A-Za-z0-9_.:+/-]{1,100}", value) and "@" not in value and not value.startswith("19:") else "other"
+    return value if re.fullmatch(r"[A-Za-z0-9_.:+/-]{1,100}", value) and ours.text(value) == value and not UUIDS.search(value) else "other"
 
 
 def phrase(value):
     """A fixed product diagnostic phrase (e.g. 'count proof id differs'); anything else is withheld."""
-    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_., ()/-]{1,120}", value) and "@" not in value else (
-        None if value is None else "other")
+    return ours.phrases(value) if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_., ()/-]{1,120}", value) else None if value is None else "other"
 
 
 def when(value):
@@ -79,13 +80,22 @@ def num(value):
 
 
 def link(value):
-    """A stored link key as fields. The domain is withheld with --mask-hosts (host family instead)."""
+    """A stored link key as fields. Of the address only the family: whose SharePoint it is does not show."""
     m = LINK.fullmatch(value or "")
     if not m:
         return None
     family = review.host_family(m[1])
-    return {"host": m[1] if incident.INCLUDE_HOSTS else family, "host_class": family, "path_shape": m[2],
-            "path_depth": int(m[3]), "url_length": m[5], "file_ext": m[6] or None, **{name: letter in m[4] for letter, name in FLAGS.items()}}
+    return {"host_class": family, "path_shape": m[2],
+            "path_depth": int(m[3]), "url_length": m[5], "file_ext": extension(m[6]), **{name: letter in m[4] for letter, name in FLAGS.items()}}
+
+
+EXTENSIONS = frozenset("""docx doc docm dotx xlsx xls xlsm xlsb csv pptx ppt pptm ppsx pdf txt rtf md png jpg jpeg gif bmp heic svg webp tif tiff mp4 mov avi wmv m4a mp3 wav zip 7z rar msg eml pst ics vsdx vsd
+one onepkg mpp html htm xml json yaml aspx loop fluid whiteboard url lnk exe msi dwg dxf rvt skp psd ai indd eps bak tmp dat log none""".split())
+
+
+def extension(value):
+    """The kind of a file by its ending. What follows the last dot can also be a part of a name: only known endings are kept."""
+    return None if not value else value if value in EXTENSIONS else "other"
 
 
 DEFAULT_LIBRARY = ("shared documents", "documents")
@@ -111,7 +121,7 @@ def place(url):
         site = raw[:2] if raw and raw[0].lower() in ("sites", "teams", "personal", "contentstorage") else []
     rest = [] if sharing else [unquote(p).lower() for p in raw[len(site):]]
     ext = re.search(r"\.([a-z0-9]{1,8})$", rest[-1]) if rest else None
-    out["leaf"] = ext[1] if ext else "none"
+    out["leaf"] = extension(ext[1]) if ext else "none"
     area = site[0].lower() if site else None
     if len(site) == 2 or not site:
         out["site_path"] = "/" + "/".join(site)
@@ -205,7 +215,7 @@ SHAPES = """, att AS MATERIALIZED (SELECT n.pilot,a.chat_id,a.evidence_history F
   FROM h WHERE h.obj->'capture_error_groups' IS NOT NULL GROUP BY h.pilot LIMIT 3001"""
 
 # Old builds: the reference links stored in the window's message versions of the chats with a failing attachment
-# (riley SQL of 2026-12-22, bounded to 50 chats; to versions stored in the window when the whole history takes too long).
+# (SQL of 2026-12-22, bounded to 50 chats; to versions stored in the window when the whole history takes too long).
 # Shape only: the address is classified in memory (place) and never written.
 VERSION_LINKS = """WITH c(tenant_id,chat_id) AS (VALUES {chats}),
   v AS (SELECT DISTINCT ON (v.chat_id,v.graph_id,x.value->>'id') v.chat_id,x.value AS a FROM c
@@ -250,8 +260,8 @@ GROUPS = """WITH g AS (SELECT r.id FROM resources r WHERE r.tenant_id='{tenant}'
     WHERE x.snapshot_id=s.id AND x.item_type IN ('GROUP_MAILBOX_THREAD','GROUP_MAILBOX_POST','GROUP_MAILBOX_ATTACHMENT')) i
   ORDER BY s.started_at DESC LIMIT 601"""
 
-STORAGE = """SELECT b.kind,b.name,b.is_enabled AS enabled,b.id=(SELECT c.active_backend_id FROM system_config c ORDER BY c.id LIMIT 1) AS active
-  FROM storage_backends b ORDER BY 4 DESC NULLS LAST,1,2 LIMIT 20"""
+STORAGE = """SELECT b.kind,b.is_enabled AS enabled,b.id=(SELECT c.active_backend_id FROM system_config c ORDER BY c.id LIMIT 1) AS active
+  FROM storage_backends b ORDER BY 3 DESC NULLS LAST,1 LIMIT 20"""
 
 REFUSED = """, att AS MATERIALIZED (SELECT n.pilot,n.id AS sid,n.tenant_id,a.chat_id,a.created_at,a.evidence_history FROM snaps n
     JOIN chat_capture_attempts a ON a.snapshot_id=n.id WHERE NOT a.reused_inventory
@@ -449,9 +459,7 @@ def settled_totals(run):
 
 def group_posts(groups, storage):
     """Whether group posts are stored at all: a run with threads and no post is the known storage fault, not an empty group."""
-    backends = "query_failed" if storage is None else [{"kind": label(b.get("kind")), "active": b.get("active"),
-                                                        "name": b["name"] if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", b.get("name") or "") else "other",
-                                                        "enabled": b.get("enabled")} for b in storage]
+    backends = "query_failed" if storage is None else [{"kind": label(b.get("kind")), "active": b.get("active"), "enabled": b.get("enabled")} for b in storage]
     if groups is None:
         return {"status": "query_failed", "storage_backends": backends}
     runs = [{"group": review.anon(g["grp"]), "snapshot": review.anon(g["sid"]), "status": label(g.get("status")), "run_type": label(g.get("run_type")),
@@ -651,8 +659,8 @@ def attachments(failures, shapes, versions, build, still, places=None):
             "url": v.get("has_url"), "inline_content": v.get("has_content"),
             "outcome": "failed" if (v["chat_id"], v.get("att")) in failed_ids else "stored",
             "link": None if not v.get("host") and not v.get("path_shape") else {
-                "host": v.get("host") if incident.INCLUDE_HOSTS else review.host_family(v.get("host")),
-                **{k: v.get(k) for k in ("path_shape", "path_depth", "url_length", "file_ext", *FLAGS.values())}}}
+                "host_class": review.host_family(v.get("host")), "file_ext": extension(v.get("file_ext")),
+                **{k: v.get(k) for k in ("path_shape", "path_depth", "url_length", *FLAGS.values())}}}
             for v in versions[:2000]]
         result["control_group_source"] = ("stored message versions of up to 50 chats with a failing attachment (this build keeps no "
                                           "attachment classes)")

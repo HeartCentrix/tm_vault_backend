@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+import ours
 import workers
 
 
@@ -89,7 +90,7 @@ def pod_health(k, names):
     counts = Counter()
     for line in (data or b"").decode(errors="replace").splitlines():
         parts = line.split("\t")
-        if len(parts) != 6 or not workers.POD.fullmatch(parts[0]):
+        if len(parts) != 6 or not (ours.app_of(parts[0]) or "").startswith("backup-worker"):     # another workload's event: dropped here
             continue
         name, reason, n, first, last, event = parts
         when = last or event
@@ -115,64 +116,4 @@ def pod_health(k, names):
             int(n) if re.fullmatch("[0-9]{1,10}", n) else 1
         )
     result["warnings"] = dict(counts)
-    return result
-
-
-def loki_history(k, end, aliases, labels, ids):
-    """One recognized Loki service in the current context. A denial stops this route."""
-
-    def unavailable(state):
-        return {name: {"status": state} for name in ("loki_workers", "loki_database")}
-
-    if not k:
-        return unavailable("no_context")
-    fields = 'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{range .spec.ports[*]}{.port}{":"}{.name}{" "}{end}{"\\n"}{end}'
-    data, state = workers.command(
-        k
-        + [
-            "-n",
-            "monitoring",
-            "get",
-            "services",
-            "-l",
-            "app.kubernetes.io/name in (loki,loki-gateway)",
-            "-o",
-            fields,
-        ],
-        10,
-    )
-    if state != "ok":
-        return unavailable(state)
-    candidates = set()
-    for line in data.decode(errors="replace").splitlines():
-        name, _, ports = line.partition("\t")
-        if not re.fullmatch(r"(?:[a-z0-9-]+-)?loki(?:-gateway|-read|-query-frontend)?", name):
-            continue
-        gateway = name.endswith("-gateway")
-        for value in ports.split():
-            num, _, port = value.partition(":")
-            if num == ("80" if gateway else "3100") and (
-                not port or re.fullmatch("[a-z][a-z0-9-]{0,14}", port)
-            ):
-                candidates.add((0 if gateway else 1, name + ":" + (port or num)))
-    if not candidates:
-        return unavailable("no_matching_service")
-    rank, service = min(candidates)
-    if sum(p == rank for p, _ in candidates) != 1:
-        return unavailable("ambiguous_service")
-    grant, state = workers.command(
-        k + ["-n", "monitoring", "auth", "can-i", "get", "services/" + service, "--subresource=proxy"], 10
-    )
-    if state != "ok" or grant.strip() != b"yes":
-        return unavailable("permission_denied" if state == "permission_denied" else "access_unconfirmed")
-    result = {}
-    for name in ("loki_workers", "loki_database"):
-        try:
-            report = workers.loki(k, service, end, aliases, labels, ids, database=name == "loki_database")
-        except Exception:
-            report = {"status": "parser_error"}
-        result[name] = report
-        if report.get("stop_reason") in ("permission_denied", "access_unavailable"):
-            result.setdefault("loki_database", {"status": report["stop_reason"], "not_retried": True})
-            break
     return result

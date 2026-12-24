@@ -62,7 +62,7 @@ SELECT c.operation,c.wait_event_type,c.wait_event,c.fingerprint,c.target,c.state
  max(extract(epoch FROM statement_timestamp()-c.xact_start))::int AS xact_age_s,
  max(extract(epoch FROM statement_timestamp()-b.xact_start))::int AS oldest_blocker_transaction_s,
  count(DISTINCT b.pid) FILTER(WHERE b.state LIKE 'idle in transaction%') AS idle_blockers
-FROM candidates c LEFT JOIN pg_stat_activity b ON b.pid=ANY(c.blocked_by)
+FROM candidates c LEFT JOIN pg_stat_activity b ON b.pid=ANY(c.blocked_by) AND b.datname=current_database()
 GROUP BY 1,2,3,4,5,6,7 ORDER BY 1,2,3"""
 )
 INDEXES = (

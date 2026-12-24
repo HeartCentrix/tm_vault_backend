@@ -22,6 +22,7 @@ import stalls
 import db_read
 import incident
 import monitoring
+import ours
 import postgres_history
 import workers
 import focus
@@ -37,20 +38,21 @@ import verdicts
 
 INTERVAL = 60
 LIVE_TAGS = focus.LIVE
-EDITION = "TM-1224-DIAGNOSTICS-F"
+EDITION = "TM-1224-DIAGNOSTICS-G"
 VERSION = "4-9"
-BUILD = "4-9 build 5f (2026-12-24)"
+BUILD = "4-9 build 5g (2026-12-24)"
 
 
 RUN_STARTED = time.monotonic()
 
 
 class Tee(io.TextIOBase):
-    """Everything the collector prints also goes into collector_run.log inside the ZIP."""
+    """Everything the collector prints passes the last filter (ours.text) and also goes into collector_run.log inside the ZIP."""
     def __init__(self, stream, buf):
         self.stream, self.buf = stream, buf
 
     def write(self, text):
+        text = ours.page(text)
         self.buf.write(text)
         try:
             return self.stream.write(text)
@@ -95,10 +97,10 @@ def returned(future):
 
 def summarize_logs(data, issues):
     by_source = {}
-    for interval in ("pods_1", "pods_2", "worker_history", "loki_workers"):
+    for interval in ("pods_1", "pods_2", "worker_history"):
         report = data.get(interval, {})
         counts, failures, mail = Counter(), Counter(), Counter()
-        sources = [report] if interval in ("worker_history", "loki_workers") else list(report.values())
+        sources = [report] if interval == "worker_history" else list(report.values())
         if interval == "worker_history" and report.get("status") == "not_supplied":
             continue
         for item in sources:
@@ -178,7 +180,7 @@ def coverage(data, issues):
         for r in data[key].values()
         if isinstance(r, dict)
     ]
-    events.extend(data[k].get("events", {}) for k in ("worker_history", "loki_workers"))
+    events.append(data["worker_history"].get("events", {}))
     counts = {k for e in events for k in e.get("event_counts", {})}
     reqs = {
         (k, r.get("tag"), r.get("http")): r.get("utc")
@@ -307,14 +309,14 @@ def coverage(data, issues):
             ),
         },
     )
-    history = [data[name] for name in ("database_logs", "loki_database", "postgres_history")]
+    history = [data[name] for name in ("database_logs", "postgres_history")]
     for name in ("database_pods_1", "database_pods_2"):
         report = data[name]
         history.extend(report.get("sources", {}).values())
         if report.get("status") != "ok":
             issues.add(name + " / " + str(report.get("status")))
     logs = [e.get("events", {}) for e in history]
-    for name in ("database_logs", "worker_history", "loki_workers", "loki_database", "postgres_history"):
+    for name in ("database_logs", "worker_history", "postgres_history"):
         if data[name].get("status") not in ("not_supplied", "ok"):
             issues.add(name + " / " + str(data[name].get("status")))
     for source in history:
@@ -423,8 +425,6 @@ def coverage(data, issues):
     add("teams_worker", {
         "verified pilot snapshot lookup": teams["scope"] == "ok",
         "correlated request traces": teams["traces"],
-        "source and requested path on the same event": any(
-            r.get("source_url") and r.get("path") for r in teams["requests"]),
         "phase timings": any(r["stage"] == "chat_turn_phases" for r in teams["events"]),
         "source exclusions": any(r["stage"] == "chat_source_exclusion" for r in teams["events"]),
         "message movement": any(r["stage"] == "chat_source_movement" for r in teams["events"]),
@@ -457,8 +457,8 @@ def incident_part(args, stop, locks, data, issues, k):
     # scope only after identification. Log-derived keys are never sent to the database.
     names, early = {}, None
     stalls.active = stalls.Stalls({}, {})
-    teams_events.active = teams_events.TeamsEvents({}, args.mask_folder_paths)
-    archive_events.active = archive_events.ArchiveEvents({}, args.mask_folder_paths)
+    teams_events.active = teams_events.TeamsEvents({})
+    archive_events.active = archive_events.ArchiveEvents({})
     with ThreadPoolExecutor(max_workers=1) as lookup:
         finding = lookup.submit(focus.identify)
         try:
@@ -548,7 +548,6 @@ def incident_part(args, stop, locks, data, issues, k):
             health = pool.submit(monitoring.pod_health, k, dict(names)) if k else None
             metrics = pool.submit(workers.metrics, k, dict(names)) if k else None
             if round_no == 1:
-                retained = pool.submit(monitoring.loki_history, k, end, aliases, labels, dict(ids))
                 detail = task(focus.details, dict(ids))
                 trace = task(incident.teams, dict(ids))
                 plans = task(database_signals.estimates, focus.subset(ids, focus.ARCHIVE))
@@ -585,12 +584,9 @@ def incident_part(args, stop, locks, data, issues, k):
         # Only use spare SQL time after live sampling, plans and primary evidence.
         print("Checking retained PostgreSQL and worker history with existing access...", flush=True)
         data["postgres_history"] = result(task(postgres_history.collect, dict(ids), end))
-        source = returned(retained)
-        for name in ("loki_workers", "loki_database"):
-            data[name] = source.get(name, {"status": "collector_error"})
     stop.set()
     evidence = data["lock_evidence"] = returned(locks)
-    sources = [(key, data[key].get("events", {})) for key in ("postgres_history","loki_database","database_logs")]
+    sources = [(key, data[key].get("events", {})) for key in ("postgres_history","database_logs")]
     for key in ("database_pods_1","database_pods_2"):
         sources.extend((key,source.get("events",{})) for source in data[key].get("sources",{}).values() if isinstance(source,dict))
     evidence["logged_statements"] = {key:sum(len(events.get("lock_statements",[])) for name, events in sources if name==key)
@@ -661,11 +657,9 @@ def incident_part(args, stop, locks, data, issues, k):
         "Use the anonymous snapshot key and chat hash to join teams_worker.json for exact request evidence.",
         summary,
         "Open teams_worker.json for new Teams runs. Group requests by trace_id and seq. Check flags and scope.",
-        "The report can include confidential filenames and paths. Review before sharing.",
         "Open archive_worker.json for new archive runs. Check flags and template_status before drawing conclusions.",
         "These observations can overlap across sources. A missing event cannot rule out a gap or a stall.",
         "Read post_repair for remaining folder gaps. Match SQL operations to verified templates by sql_id.",
-        "Review confidential folder paths and redacted worker query templates before sharing.",
         "The numbered checks below also retain the original report window.",
         "Database check  " + state,
         "Matched runs  " + (", ".join(sorted(anchors.values())) or "none"),
@@ -676,16 +670,14 @@ def incident_part(args, stop, locks, data, issues, k):
         "Read sql_correlations.json alongside database_pods_1.json, database_pods_2.json and database_signals.json.",
         "A timing match alone cannot identify the failing SQL. Logs and statistics can overlap.",
         "History can overlap live logs. Keep the sources separate when counting events.",
-        "Check postgres_history.json and loki_*.json for time ranges, read limits and access gaps.",
+        "Check postgres_history.json for time ranges, read limits and access gaps.",
         "History source status",
         *[
             name + "  " + data[name]["status"]
-            for name in ("postgres_history", "loki_workers", "loki_database")
+            for name in ("postgres_history",)
         ],
-        "The output is confidential and unencrypted. Nothing has been uploaded.",
+        "The output is not encrypted. Nothing has been uploaded.",
     ]
-    if incident.INCLUDE_HOSTS:
-        lines.append("Exact rejected DNS hostnames may be present. Review before sharing.")
     if not incident.MASK:
         lines.append("Microsoft request IDs may be present.")
     for topic, check in data["coverage"].items():
@@ -704,7 +696,7 @@ INCIDENT_FILES = (
     "sample_1", "sample_2", "detail", "teams_trace", "database_signals", "database_pods_1", "database_pods_2",
     "sql_correlations", "estimated_plans", "pods_1", "pods_2", "sample_1_metrics", "sample_2_metrics",
     "sample_1_health", "sample_2_health", "event_counts", "archive_worker", "teams_worker", "teams_stalls",
-    "lock_evidence", "worker_history", "loki_workers", "loki_database", "postgres_history", "database_logs", "coverage",
+    "lock_evidence", "worker_history", "postgres_history", "database_logs", "coverage",
 )
 
 
@@ -730,12 +722,11 @@ def guarded(name, fn, *params, errors=None):
 
 def collect(args, stop, locks):
     incident.MASK = args.mask_request_ids
-    incident.INCLUDE_HOSTS = args.include_rejected_hosts
     args.worker_log = args.worker_log or supplied("workers")
     args.postgres_log = args.postgres_log or supplied("postgres")
     print(EDITION + " (" + BUILD + ") | One ZIP at the end. Review it before sharing.", flush=True)
     data = {"edition": EDITION, "version": VERSION, "build": BUILD, "first_utc": workers.iso(time.time()),
-            "request_ids_masked": incident.MASK, "rejected_dns_enabled": incident.INCLUDE_HOSTS}
+            "request_ids_masked": incident.MASK}
     issues, crashed = set(), []
     output = Path("TMvault-evidence-" + VERSION + "-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
                   + "-" + secrets.token_hex(3) + ".zip")
@@ -914,8 +905,24 @@ def name_what_did_not_run(args, data):
         data["chat_probe"] = {"status": "left_out"}
 
 
+def scope_lines(data):
+    """What this run read and what it did not: the reader sees it before anything else is read."""
+    pods, events = data.get("review_pods") or {}, data.get("kubernetes_events") or {}
+    others, seen = pods.get("other_pods_not_looked_at"), len(pods.get("pods") or {})
+    asked = {name: (data.get(name) or {}).get("requests_sent") or 0 for name in ("graph_probe", "archive_probe", "archive_count", "link_probe", "chat_probe")}
+    return ["What this run read and what it did not",
+            "  Kubernetes: namespace %s: %d TM Vault pods (label %s, and the backup workers by name), their events, the logs of the backup workers, the settings map %s. " % (
+                ours.NAMESPACE, seen, ours.STACK, ours.CONFIGMAP)
+            + "Namespace %s: pooler %s and database cluster %s, their pods and events. No other namespace." % (ours.DATABASE_NAMESPACE, ours.POOLER, ours.CLUSTER),
+            "  Other pods in the namespace, not looked at: %s" % ("not counted (pod listing: %s)" % pods.get("status") if others is None else others),
+            "  Database: %s only. Sessions, locks and statements of other databases on the server are left out by the query; server log lines are kept only when they name %s or its pooler." % (ours.DATABASE, ours.DATABASE),
+            "  Microsoft Graph: %d requests, all GET (%s)." % (sum(asked.values()), ", ".join("%s %d" % (name.replace("_", " "), n) for name, n in asked.items() if n) or "no check was asked for or none could run"),
+            "  Not read: secrets, events of other apps%s, central log storage, object storage." % ("" if any(isinstance(e, dict) and e.get("status") == "ok" for e in events.values()) else " (events could not be read at all)"),
+            "  No message, mail, file or folder content and no names are in these files. Users are letters, snapshots, chats, files and folders are keys that change with every run."]
+
+
 def finish(args, stop, locks, data, issues, crashed, k, output):
-    print("Reading pods, limits and storage versions; second database sample...", flush=True)
+    print("Reading the TM Vault pods and limits; second database sample...", flush=True)
     stop.set()
     if "lock_evidence" not in data:
         data["lock_evidence"] = returned(locks)
@@ -943,7 +950,6 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         if not isinstance(data.get("sample_1_metrics"), dict) or not data["sample_1_metrics"]:
             data["sample_1_metrics"] = guarded("metrics", workers.metrics, k, dict(names), errors=crashed)
         data["review_pods"] = guarded("review_pods", review.pods, k, names, not args.no_exec, errors=crashed)
-        data["review_storage"] = guarded("review_storage", review.storage_versions, k, errors=crashed)
         data["review_pooler"] = guarded("review_pooler", review.pooler, k, errors=crashed)
         if review.active is not None:
             data["review_log_top_up"] = guarded("review_log_top_up", review.top_up, k, data.get("pods_1", {}), names, errors=crashed)
@@ -960,7 +966,7 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
             for s in stops:
                 signal.signal(s, signal.SIG_IGN)
     else:
-        for key in ("review_pods", "review_storage", "review_pooler"):
+        for key in ("review_pods", "review_pooler"):
             data[key] = {"status": "no_kubectl_context"}
         data["active_steps"] = {"summary": "Read-only run (no Kubernetes context, active checks not possible)."}
     name_what_did_not_run(args, data)
@@ -971,8 +977,10 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
     data["sections_crashed"] = crashed
     assessment = data["review_coverage"] = guarded("review_coverage", review.assess, data, errors=crashed)
     data["flags"] = sorted(issues)
+    incident_lines = data.pop("_incident_lines", ["Not collected. See collection.json flags."])
+    data = ours.clean(data)      # nothing below this line has seen anything else
     lines = review.start_here(data, assessment, EDITION, BUILD)
-    db_facts = (data.get("review_database") or {}).pop("facts", {"status": "not_collected"})
+    db_facts = data["review_database"].pop("facts", {"status": "not_collected"}) if isinstance(data.get("review_database"), dict) else {"status": "not_collected"}
     build = db_facts["build_found"] = data["build_found"] = builds.found(data.get("review_pods"), db_facts)
     try:
         lines[5:5] = verdicts.table(data["verdicts"]) + [""]
@@ -995,21 +1003,24 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         lines[1:1] = facts.alert_lines(db_facts)
     except Exception as exc:
         lines[1:1] = ["Checklist unavailable (" + type(exc).__name__ + "). See db_facts.json.", ""]
+    lines[1:1] = scope_lines(data) + [""]
     lines[1:1] = builds.lines(build)
     data["db_facts"] = db_facts
-    lines += ["", "=== Earlier report sections (4-8) ==="] + data.pop("_incident_lines", ["Not collected. See collection.json flags."])
+    lines += ["", "=== Earlier report sections (4-8) ==="] + incident_lines
     lines += ["", "Other collection flags", *sorted(issues)]
-    members = {"START-HERE.txt": "\n".join(lines).encode()}
-    review_files = ("db_facts", "review_database", "review_logs", "review_pods", "review_storage", "review_pooler",
+    lines = [ours.page(line) for line in lines]
+    members = {"START-HERE.txt": ("\n".join(lines) + "\n").encode()}
+    review_files = ("db_facts", "review_database", "review_logs", "review_pods", "review_pooler",
                     "review_log_top_up", "review_coverage", "verdicts", "stack_dump", "graph_probe", "archive_probe", "archive_count",
                     "link_probe", "chat_probe", "kubernetes_events")
     for key in review_files + INCIDENT_FILES:
         value = data.pop(key, {"status": "not_collected"})
         try:
-            members[key + ".json"] = json.dumps(value, indent=1, sort_keys=True, allow_nan=False, default=str).encode()
+            members[key + ".json"] = json.dumps(ours.clean(value) if key == "db_facts" else value, indent=1, sort_keys=True, allow_nan=False, default=str).encode()
         except (TypeError, ValueError) as exc:
             members[key + ".json"] = json.dumps({"status": "serialization_error", "error": type(exc).__name__}).encode()
-    members["collection.json"] = json.dumps(data, indent=2, sort_keys=True, allow_nan=False, default=str).encode()
+    data["words_replaced_by_the_last_filter"] = ours.REPLACED[0]
+    members["collection.json"] = json.dumps(ours.clean(data), indent=2, sort_keys=True, allow_nan=False, default=str).encode()
     print("[%6.1fs] writing ZIP" % (time.monotonic() - RUN_STARTED), flush=True)
     members["collector_run.log"] = RUN_LOG.getvalue().encode("utf-8", "replace")
     with output.open("xb") as f:
@@ -1020,7 +1031,7 @@ def finish(args, stop, locks, data, issues, crashed, k, output):
         if set(z.namelist()) != set(members) or z.testzip() is not None:
             raise ValueError("ZIP verification failed")
     print("\n".join(lines[:12]))
-    print("Verified ZIP:", output.resolve(), "(" + str(output.stat().st_size // 1024) + " KiB)")
+    print("Verified ZIP (in the folder this was started from):", output.name, "(" + str(output.stat().st_size // 1024) + " KiB)")
     print("Send only this ZIP through your approved channel after review. Nothing was uploaded.")
     return 0
 
@@ -1030,21 +1041,10 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--mask-folder-paths", action="store_true", help="Replace folder paths with per-report aliases"
+        "--mask-folder-paths", action="store_true", help="Accepted for the earlier command. Folder paths are never written, with or without it"
     )
     parser.add_argument("--mask-request-ids", action="store_true", help="Mask Microsoft request IDs")
-    parser.add_argument(
-        "--include-rejected-hosts",
-        action="store_true",
-        default=True,
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--mask-hosts",
-        dest="include_rejected_hosts",
-        action="store_false",
-        help="Omit exact rejected DNS names, retain aliases and families",
-    )
+    parser.add_argument("--mask-hosts", action="store_true", help="Accepted for the earlier command. Host, node and cluster names and addresses are never written, with or without it")
     parser.add_argument("--since", help="Optional UTC start, e.g. 2026-12-17T18:00:00Z (default: current rollout or last 24 h)")
     parser.add_argument("--hours", type=float, help="Optional look-back in hours instead of the default window")
     parser.add_argument("--no-exec", action="store_true", help="Do not read /proc/1/limits and /proc/1/fd in worker pods")
@@ -1077,7 +1077,7 @@ if __name__ == "__main__":
         help="Optional approved timestamped local PostgreSQL log (.log or .gz)",
     )
     sys.stdout, sys.stderr = Tee(sys.stdout, RUN_LOG), Tee(sys.stderr, RUN_LOG)
-    print("collector %s python %s argv %s" % (VERSION, sys.version.split()[0], " ".join(sys.argv[1:])), flush=True)
+    print("collector %s python %s argv %s" % (VERSION, sys.version.split()[0], " ".join(a.partition("=")[0] for a in sys.argv[1:] if a.startswith("--"))), flush=True)
     try:
         sys.exit(run(parser.parse_args()))
     except KeyboardInterrupt:

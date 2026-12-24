@@ -232,8 +232,9 @@ def table(v):
     lines = ["Verdicts (rules in verdicts.json; counts are log lines)"]
     lines += ["  %-32s %s" % (k, n) for k, n in by.most_common()]
     for f in sorted(v.get("families") or [], key=lambda f: -f["count"])[:12]:
-        key = ",".join("%s=%s" % kv for kv in f["key"].items() if kv[1] not in (None, "None", "-"))[:90]
-        lines.append("  %6d  %-30s %-16s %s users=%s" % (f["count"], f["verdict"].split(" ")[0][:30], f["family"][:16], key,
+        key = ",".join("%s=%s" % kv for kv in f["key"].items() if kv[1] not in (None, "None", "-"))
+        key = key if len(key) <= 100 else key[:100].rpartition(",")[0] + ",.."      # never half a word
+        lines.append("  %6d  %-34s %-20s %s users=%s" % (f["count"], f["verdict"].split(" ")[0], f["family"], key,
                                                          ",".join(f["users"]) or "-"))
     c = (v.get("chat_403") or {}).get("combinations") or []
     lines.append("  chat 403 on messages: " + (", ".join("%s/other_route=%s: %d" % (x["pattern"], x["reachable_from_other_snapshot"], x["chats"]) for x in c) or "none"))

@@ -10,6 +10,8 @@ claim NAMES come back.
 import json
 import time
 
+import incident
+import ours
 import review
 import workers
 
@@ -158,6 +160,19 @@ def items(since):
     return r.get("status"), picked
 
 
+def keep(value, name=None):
+    """Numbers, yes/no, request ids and words of TM Vault's own code; the wording of an error only as far as it is one of its phrases."""
+    if isinstance(value, dict):
+        return {ours.text(str(key)): keep(item, key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [keep(item, name) for item in value]
+    if not isinstance(value, str) or name in ("date", "family", "item", "route"):      # item and family were made by items(), route is a constant of the script
+        return value
+    if name in ("request_id", "client_request_id"):
+        return incident.request_id(value, incident.MASK)
+    return review.scrub(value, 160) if name == "message_class" else review._label(value)
+
+
 def collect(k, names, data):
     allowed = review.can_i(k, "create", "pods", NS, "exec")
     if allowed != "yes":
@@ -184,10 +199,7 @@ def collect(k, names, data):
             except ValueError:
                 continue
             if isinstance(obj, dict):
-                for f in ("message_class",):
-                    if obj.get(f):
-                        obj[f] = review.scrub(obj[f], 160)
-                rows.append(obj)
+                rows.append(keep(obj))
         fatal = next((r for r in rows if r.get("kind") == "fatal"), None)
         result["pods_tried"].append({"pod": names[pod], "exit": rc, "fatal": fatal and fatal.get("status")})
         if fatal or not rows:

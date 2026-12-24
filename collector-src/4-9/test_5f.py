@@ -447,7 +447,7 @@ def check_nothing_reaches_the_three_files():
             z = zipfile.ZipFile(out)
             page, probe, db = (z.read(n).decode() for n in ("START-HERE.txt", "archive_probe.json", "db_facts.json"))
         first = page.splitlines()[:4]
-        assert "build 5f" in first[0] and "Backend build found: " + ("older than 016ed26c, most likely 731bba0e" if commit == OLD else "016ed26c or newer") in first[1], first
+        assert "build 5g" in first[0] and "Backend build found: " + ("older than 016ed26c, most likely 731bba0e" if commit == OLD else "016ed26c or newer") in first[1], first
         assert ("does NOT have" if commit == OLD else "HAS the fixes") in first[2], first
         assert "Archive: what this run found" in page and "User C (newest finished archive run: PARTIAL" in page, page[:3000]
         assert json.loads(probe)["what_this_run_found"]["users"][1]["user"] == "C" and json.loads(db)["build_found"]["all_chat_fixes"] is (commit != OLD)

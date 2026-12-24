@@ -19,10 +19,11 @@ import incident
 import knobs
 import lock_evidence
 import log_evidence
+import ours
 import stalls
 import workers
 
-NS = "itops"
+NS = ours.NAMESPACE
 active = None
 MAX_WINDOW_H = 72
 
@@ -38,18 +39,9 @@ HEX64 = re.compile(r"\b[a-f0-9]{64}\b")
 TOKEN = re.compile(r"(?<![\w/])[A-Za-z0-9+/_=-]{32,}")
 FILE = re.compile(r"[^\s\"'=/]+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|txt|csv|png|jpe?g|gif|bmp|heic|zip|msg|eml|pst|mp4|mov|wav|m4a|one|vsdx?|html?|xml|loop|fluid|whiteboard)\b", re.I)
 PATH = re.compile(r"(?<![\w=/.:])/[^\s\"',;]+")
-QUOTED = re.compile(r"\"(?:\\.|[^\"\\]){0,2000}\"|'(?:\\.|[^'\\]){0,2000}'")
-NAMED = re.compile(r"(?i)\b(name|display_name|displayname|user|upn|subject|topic|file|filename|folder|folder_path|path|owner|member|email|mailbox|site|team|channel)=(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\S+)")
-WORD = re.compile(r"[A-Za-z][A-Za-z0-9_'.-]*")
-SAFE_WORDS = set("""HTTP HTTPS Graph GraphClient Error Warning Traceback File Task Stack None True False Retry
-Retrying Failed Failure Upload Download Request Response Too Many Requests Max Open Files Exception Timeout
-Timed Unauthorized Forbidden Not Found Bad Gateway Service Unavailable Internal Server Conflict Locked Gone
-Precondition Accepted Created OK No Content Partial Moved Temporary Redirect Permanent Payload Large Slow Down
-Connection Read Write Pool Query Canceled Cancelled Statement Lock Deadlock Operational Database Storage Archive
-Chat Teams Mail Calendar Contacts OneDrive SharePoint Entra Postgres PostgreSQL SeaweedFS Wasabi Loki Redis
-RabbitMQ WARN WARNING INFO ERROR DEBUG CRITICAL Coroutine Future Event Queue Semaphore Condition Running Pending
-Retry-After Errno Done Cancelling Skipping Skipped Waiting Waited Exhausted Invalid Missing Unknown Unexpected Using Retried""".split())
+NAMED = re.compile(r"(?i)\b(title|label|query|text|body|preview|message|sender|from|to|recipient|organizer|attendee|location|url|host|hostname|domain|address|tenant|account|bucket|container|key|value|name|display_name|displayname|user|upn|subject|topic|file|filename|folder|folder_path|path|owner|member|email|mailbox|site|team|channel)=(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\S+)")
 SEGMENT = re.compile(r"[a-z$][A-Za-z$]{0,40}|v1\.0|beta|u-[0-9a-f]{12,16}|chat-[0-9a-f]{12}|\[[a-z]+\]|\{id\}")
+OWNERS = ("users", "groups", "teams", "sites", "drives")      # what follows is an id or a name, whatever it looks like
 MS_FAMILIES = ("graph.microsoft.com", "login.microsoftonline.com", "outlook.office365.com", "outlook.office.com")
 
 
@@ -70,10 +62,11 @@ def host_family(host):
 
 
 def _segments(path):
-    out = []
+    out, holder = [], None
     for seg in path.split("/")[1:]:
         seg = seg.split("?", 1)[0]
-        out.append(seg if SEGMENT.fullmatch(seg) else "{id}" if seg else "")
+        out.append(seg if SEGMENT.fullmatch(seg) and ours.known(seg.strip("$[]{}").replace("-", "_").replace(".", "_")) and holder not in OWNERS else "{id}" if seg else "")
+        holder = seg
     return "/" + "/".join(out)
 
 
@@ -88,13 +81,6 @@ def route(url):
     if family == "graph.microsoft.com":
         return family + _segments(parts.path or "/")
     return family + "/[path]"
-
-
-def _word(m):
-    w = m[0]
-    if w[0].islower() or w in SAFE_WORDS or w.isupper() or (len(w) > 3 and sum(ch.isupper() for ch in w) >= 2):
-        return w
-    return "[w]"
 
 
 # A run's reason lists folder paths after each count, cut at 300 characters: "6 folders HTTP 404 (<path>, <pa". A name can be any
@@ -139,9 +125,8 @@ def scrub(text, limit=700):
     text = HOST.sub(lambda m: hold(host_family(m[0])), text)
     text = FILE.sub(lambda m: hold("[file]"), text)
     text = TOKEN.sub(lambda m: hold("[token]"), text)
-    text = PATH.sub(lambda m: hold(_segments(m[0])), text)
-    text = QUOTED.sub(lambda m: m[0][0] + WORD.sub(_word, m[0][1:-1]) + m[0][-1], text)
-    text = WORD.sub(_word, text)
+    text = PATH.sub(lambda m: hold("[path]"), text)
+    text = ours.phrases(text)
     for _ in range(3):
         if "\x00" not in text:
             break
@@ -238,7 +223,7 @@ def _label(value):
     """A product enum or short code. Anything else is reduced to its scrubbed template."""
     if value is None or value in ("None", "-", "?"):
         return value
-    if SAFE_LABEL.fullmatch(value) and not UUID.search(value) and not value.startswith("19:") and "@" not in value:
+    if SAFE_LABEL.fullmatch(value) and ours.text(value) == value and not UUID.search(value) and not value.startswith("19:") and "@" not in value:
         return value if not re.search(r"[A-Z][a-z]+", value) or re.fullmatch(r"[A-Za-z]+(?:[A-Z][a-z0-9]*)*|[A-Z_]+", value) else template(value)
     return template(value)
 
@@ -594,8 +579,7 @@ class Logs:
         return snap is not None and "phase" in kv
 
     def _untrusted(self, rule, host, stage, source):
-        safe = host.lower() if incident.INCLUDE_HOSTS and re.fullmatch(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}", (host or "").lower()) else host_family(host or "")
-        self.g["untrusted"].add((_label(rule), safe, _label(stage), source))
+        self.g["untrusted"].add((_label(rule), host_family(host or ""), _label(stage), source))
 
     def _p_chat_export_fallback(self, body, kv, word, snap, rtype, when):
         word = word or "chat_export_fallback"
@@ -941,25 +925,31 @@ def knob(name, value):
         return "set (value not shown)"
     if SECRET_NAME.search(name) or not isinstance(value, str) or not SAFE_VALUE.fullmatch(value.strip()) or "@" in value:
         return "set (value not shown)"
-    return value.strip()
+    return value.strip() if ours.text(value) == value else "set (value not shown)"
 
 
 def pods(k, names, allow_exec):
-    """All pods in the TM Vault namespace: restarts, termination reasons, images, resources, tuning knobs."""
-    result = {"status": "ok"}
-    data, state = workers.command(k + ["-n", NS, "get", "pods", "-o", "json"], 40)
-    if state != "ok":
-        return {"status": state}
-    try:
-        items = json.loads(data)["items"]
-    except (ValueError, KeyError, TypeError):
-        return {"status": "unrecognized_response"}
+    """The TM Vault pods (ours.STACK, and the backup workers by name): restarts, termination reasons, images, resources, tuning knobs. Of all others one number."""
+    result, items = {"status": "ok"}, {}
+    for selector in (ours.STACK, ours.WORKERS):
+        data, state = workers.command(k + ["-n", NS, "get", "pods", "-l", selector, "-o", "json"], 40)
+        if state != "ok":
+            return {"status": state}
+        try:
+            items.update({p["metadata"]["name"]: p for p in json.loads(data)["items"]})
+        except (ValueError, KeyError, TypeError):
+            return {"status": "unrecognized_response"}
+    # One letter per pod is all that kubectl hands over about the others.
+    data, state = workers.command(k + ["-n", NS, "get", "pods", "-l", ours.OTHERS, "-o", "jsonpath={range .items[*]}x{end}"], 40)
+    result["other_pods_not_looked_at"] = len(data.strip()) if state == "ok" else None
+    items = list(items.values())
     out, maps, nodes = {}, {}, {}
     for pod in items:
         meta, spec, status = pod.get("metadata", {}), pod.get("spec", {}), pod.get("status", {})
         name = meta.get("name", "")
         app = (meta.get("labels") or {}).get("app") or "other"
-        app = app if re.fullmatch(r"[a-z][a-z0-9-]{0,40}", app) else "other"
+        app = app if app in ours.APPS else "other TM Vault app"
+        ours.PODS[name] = app
         key = names.get(name) or app + "-" + incident.anonymous(name)[:6]
         node = spec.get("nodeName")
         if node and node not in nodes:
@@ -968,7 +958,7 @@ def pods(k, names, allow_exec):
                "node": nodes.get(node), "qos": status.get("qosClass"), "containers": {}}
         statuses = {c.get("name"): c for c in status.get("containerStatuses") or []}
         for c in spec.get("containers") or []:
-            cname = c.get("name") if re.fullmatch(r"[a-z][a-z0-9-]{0,40}", c.get("name") or "") else "other"
+            cname = c.get("name") if c.get("name") in ours.CONTAINERS else "other"
             cs = statuses.get(c.get("name")) or {}
             last = (cs.get("lastState") or {}).get("terminated") or {}
             image = c.get("image") or ""
@@ -981,14 +971,14 @@ def pods(k, names, allow_exec):
             for src in c.get("envFrom") or []:
                 if "configMapRef" in src:
                     ref = (src["configMapRef"] or {}).get("name")
-                    if ref and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,62}", ref):
+                    if ref == ours.CONFIGMAP:
                         refs.append("configmap:" + ref)
                         maps.setdefault(ref, set()).add(key)
                 elif "secretRef" in src:
                     refs.append("secret:not_read")
             resources = c.get("resources") or {}
             row["containers"][cname] = {
-                "image": image.rsplit("/", 1)[-1][:120],
+                "image": ours.text(image.rsplit("/", 1)[-1][:120]),
                 "image_digest": (re.search(r"sha256:[0-9a-f]{12}", image_id) or [None])[0],
                 "ready": cs.get("ready"), "restarts": cs.get("restartCount"),
                 "started_utc": ((cs.get("state") or {}).get("running") or {}).get("startedAt"),
@@ -1010,7 +1000,7 @@ def pods(k, names, allow_exec):
         if state == "ok":
             try:
                 values = json.loads(data).get("data") or {}
-                entry["tuning"] = {n: knob(n, v) for n, v in sorted(values.items()) if knob(n, v)}
+                entry["tuning"] = {n: knob(n, v) for n, v in sorted(values.items()) if knob(n, v)}      # names and values pass knob(): never a host, an account or a secret
                 entry["other_keys"] = len(values) - len(entry["tuning"])
             except (ValueError, AttributeError):
                 entry["status"] = "unrecognized_response"
@@ -1022,7 +1012,7 @@ def pods(k, names, allow_exec):
     for entry in result["configmaps"].values():
         seen.update(entry.get("tuning", {}))
     result["known_knobs_not_set"] = sorted(knobs.KNOWN - seen)
-    result["set_knobs_not_known_to_the_backend"] = sorted(n for n in seen if n not in knobs.KNOWN)
+    result["set_knobs_not_known_to_the_backend"] = len(seen - set(knobs.KNOWN))
     result["open_files"] = open_files(k, [n for n in names], names) if allow_exec else {"status": "exec_not_attempted"}
     return result
 
@@ -1054,28 +1044,14 @@ def open_files(k, pods_, names):
         return {"status": "ok", "workers": dict(pool.map(one, sorted(pods_)))}
 
 
-def storage_versions(k):
-    """Image tags of SeaweedFS or other S3 gateway pods, wherever the current identity can list them."""
-    found, statuses = Counter(), {}
-    fields = 'jsonpath={range .items[*]}{range .spec.containers[*]}{.image}{"\\n"}{end}{end}'
-    for scope in (["--all-namespaces"], ["-n", NS], ["-n", "seaweedfs"], ["-n", "storage"]):
-        data, state = workers.command(k + ["get", "pods"] + scope + ["-o", fields], 25)
-        statuses[" ".join(scope)] = state
-        for image in (data or b"").decode(errors="replace").split():
-            base = image.rsplit("/", 1)[-1]
-            if re.search(r"(?i)seaweed|minio|s3", base):
-                found[base[:120]] += 1
-        if state == "ok" and scope == ["--all-namespaces"]:
-            break
-    return {"listing": statuses, "storage_images": dict(found)}
-
-
 def pooler(k):
-    data, state = workers.command(k + ["-n", "databases", "get", "poolers.postgresql.cnpg.io", "-o", "json"], 20)
+    """The pooler TM Vault is configured to use, by its name."""
+    data, state = workers.command(k + ["-n", ours.DATABASE_NAMESPACE, "get", "poolers.postgresql.cnpg.io", ours.POOLER, "-o", "json"], 20)
     if state != "ok":
         return {"status": state}
     try:
-        items = json.loads(data)["items"]
+        items = [json.loads(data)]
+        items[0]["spec"]
     except (ValueError, KeyError, TypeError):
         return {"status": "unrecognized_response"}
     out = []
@@ -1084,7 +1060,7 @@ def pooler(k):
         bouncer = spec.get("pgbouncer") or {}
         params = {n: v for n, v in (bouncer.get("parameters") or {}).items()
                   if re.fullmatch(r"[a-z_]{1,40}", n) and re.fullmatch(r"[0-9a-z_.]{1,20}", str(v))}
-        out.append({"type": spec.get("type"), "instances": spec.get("instances"),
+        out.append({"cluster_as_expected": (spec.get("cluster") or {}).get("name") == ours.CLUSTER, "type": spec.get("type"), "instances": spec.get("instances"),
                     "pool_mode": bouncer.get("poolMode"), "parameters": params})
     return {"status": "ok", "poolers": out}
 
@@ -1137,7 +1113,7 @@ APP = re.compile(r"[a-z][a-z0-9_.-]{0,30}")
 def _app(value):
     if not value:
         return None
-    return value if APP.fullmatch(value) and not re.search(r"\d{3,}|-[a-z0-9]{5}$", value) else "other"
+    return value if APP.fullmatch(value) and (value in ours.APPS or value.startswith("tmvault")) and ours.text(value) == value else "other"
 
 
 def activity():
@@ -1147,7 +1123,7 @@ def activity():
       round(extract(epoch FROM statement_timestamp()-a.state_change)::numeric,1) AS state_age_s,
       a.backend_xid IS NOT NULL AS has_xid,left(a.query,8192) AS query,pg_catalog.pg_blocking_pids(a.pid) AS blocked_by
       FROM pg_catalog.pg_stat_activity a
-      WHERE a.pid<>pg_backend_pid() AND (a.datname=current_database() OR a.datname IS NULL)
+      WHERE a.pid<>pg_backend_pid() AND a.datname=current_database()
         AND (a.state IS DISTINCT FROM 'idle' OR a.backend_type<>'client backend')
       ORDER BY a.xact_start NULLS LAST LIMIT 301"""
     r = q(sql)
@@ -1166,7 +1142,7 @@ def activity():
                      "blocked_by": blockers})
     states = Counter()
     total = q("""SELECT coalesce(state,'background') AS state,count(*) AS n,
-      current_setting('max_connections')::int AS max_connections FROM pg_catalog.pg_stat_activity GROUP BY 1""")
+      current_setting('max_connections')::int AS max_connections FROM pg_catalog.pg_stat_activity WHERE datname=current_database() GROUP BY 1""")
     for x in total["rows"]:
         states[x["state"]] = x["n"]
     return {"status": r["status"], "utc": workers.iso(time.time()), "sessions": rows, "blocking_pairs": pairs,
@@ -1178,32 +1154,35 @@ def database_state():
     out = {}
     r = q("SELECT name,setting,unit,source FROM pg_catalog.pg_settings WHERE name IN (%s)" % ",".join("'%s'" % s for s in SETTINGS))
     out["settings"] = {"status": r["status"], "rows": r["rows"]}
-    r = q("""SELECT d.datname IS NOT NULL AS database_level,r.rolname IS NOT NULL AS role_level,
-      md5(coalesce(r.rolname,'')) AS role_key,s.setconfig FROM pg_catalog.pg_db_role_setting s
+    r = q("""SELECT d.datname IS NOT NULL AS database_level,r.rolname IS NOT NULL AS role_level,s.setconfig FROM pg_catalog.pg_db_role_setting s
       LEFT JOIN pg_catalog.pg_database d ON d.oid=s.setdatabase LEFT JOIN pg_catalog.pg_roles r ON r.oid=s.setrole
-      WHERE s.setdatabase IN (0,(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()))""")
+      WHERE (s.setdatabase=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AND s.setrole=0)
+         OR (s.setdatabase IN (0,(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())) AND (r.rolname IN (current_user,'%s')
+             OR r.oid IN (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.relname='snapshots')))""" % ours.ROLE)
     rows = []
     for x in r["rows"]:
         kept = {}
         for item in x.get("setconfig") or []:
             name, _, value = str(item).partition("=")
             if name in SETTINGS or name in ("search_path",):
-                kept[name] = value if re.fullmatch(r"[A-Za-z0-9_., $\"-]{0,60}", value) else "[withheld]"
+                kept[name] = value if re.fullmatch(r"[A-Za-z0-9_., $\"-]{0,60}", value) and ours.text(value) == value else "[withheld]"
         rows.append({"database_level": x["database_level"], "role_level": x["role_level"],
-                     "role_key": (x.get("role_key") or "")[:10], "settings": kept})
+                     "settings": kept})
     out["role_and_database_overrides"] = {"status": r["status"], "rows": rows}
     r = q("SELECT version_num FROM alembic_version")
     out["alembic_version"] = {"status": r["status"], "versions": [x["version_num"] for x in r["rows"]
                                                                   if re.fullmatch(r"[0-9a-zA-Z_]{1,64}", str(x["version_num"]))]}
     r = q("""SELECT locktype,mode,granted,count(*) AS n,
       count(*) FILTER(WHERE NOT granted AND relation IS NOT NULL) AS waiting_on_relation
-      FROM pg_catalog.pg_locks GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 200""")
-    out["locks_summary"] = r
+      FROM pg_catalog.pg_locks WHERE pid IN (SELECT a.pid FROM pg_catalog.pg_stat_activity a WHERE a.datname=current_database())
+      GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 200""")
+    out["locks_summary"] = {"status": r["status"], "rows": [{f: x.get(f) for f in ("locktype", "mode", "granted", "n", "waiting_on_relation")} for x in r["rows"]]}
     names = ",".join("'%s'" % t for t in TABLES)
     r = q("""SELECT c.relname AS waited_relation,l.mode,count(*) AS waiting FROM pg_catalog.pg_locks l
-      JOIN pg_catalog.pg_class c ON c.oid=l.relation WHERE NOT l.granted GROUP BY 1,2 ORDER BY 3 DESC LIMIT 50""")
+      JOIN pg_catalog.pg_class c ON c.oid=l.relation WHERE NOT l.granted
+        AND l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) GROUP BY 1,2 ORDER BY 3 DESC LIMIT 50""")
     out["lock_waits_by_relation"] = {"status": r["status"], "rows": [
-        x if x["waited_relation"] in TABLES or re.fullmatch(r"[a-z_]{1,63}", x["waited_relation"] or "") else dict(x, waited_relation="other")
+        x if x["waited_relation"] in TABLES else dict(x, waited_relation="other")
         for x in r["rows"]]}
     r = q("""SELECT s.relname AS table_name,s.n_live_tup,s.n_dead_tup,s.n_mod_since_analyze,s.last_analyze,s.last_autoanalyze,
       s.last_vacuum,s.last_autovacuum,s.seq_scan,s.idx_scan,s.n_tup_ins,s.n_tup_upd,s.n_tup_del,s.n_tup_hot_upd,
@@ -1211,6 +1190,8 @@ def database_state():
       pg_catalog.pg_total_relation_size(s.relid) AS total_bytes
       FROM pg_catalog.pg_stat_user_tables s WHERE s.relname IN (%s)
          OR s.relname ~ '^(snapshot_items|chat_inventory_items|chat_item_versions)_' ORDER BY total_bytes DESC LIMIT 400""" % names, 10)
+    for x in r["rows"]:      # a partition can carry an id in its name
+        x["table_name"] = re.sub(r"(?<=_)[0-9a-f]{8,32}(?![a-z0-9])", lambda m: anon(m[0]), str(x.get("table_name")))
     out["tables"] = r
     r = q("""SELECT s.relname AS table_name,s.indexrelname AS index_name,s.idx_scan,s.idx_tup_read,
       pg_catalog.pg_relation_size(s.indexrelid) AS index_bytes,i.indisvalid AS valid
@@ -1225,7 +1206,7 @@ def database_state():
     if ext["status"] == "ok" and ext["rows"] and re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", ext["rows"][0].get("schema") or ""):
         r = q("SELECT calls,round(total_exec_time::numeric) AS total_ms,round(mean_exec_time::numeric,1) AS mean_ms,"
               "round(max_exec_time::numeric) AS max_ms,rows,shared_blks_read,temp_blks_written,query FROM %s.pg_stat_statements "
-              "ORDER BY total_exec_time DESC LIMIT 40" % ext["rows"][0]["schema"], 10)
+              "WHERE dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) ORDER BY total_exec_time DESC LIMIT 40" % ext["rows"][0]["schema"], 10)
         for x in r.get("rows") or []:
             x["query"] = lock_evidence.template(x.get("query") or "")
         out["pg_stat_statements"] = r
@@ -1235,29 +1216,24 @@ def database_state():
 
 
 def events(k):
-    """Kubernetes events in the worker and database namespaces: reasons only (OOM, eviction, probe, back-off, pressure)."""
-    out = {}
-    for ns in (NS, "databases"):
-        data, state = workers.command(k + ["-n", ns, "get", "events", "-o", "json"], 30)
+    """Kubernetes events about TM Vault's pods, its pooler and its database cluster: reason and count. Kubernetes lists events for a whole namespace only, so every
+    other object's event is dropped here, in memory. The message text is not asked for."""
+    out, form = {}, "jsonpath={range .items[*]}{.type}" + "".join('{"\\t"}{.%s}' % f for f in ("reason", "involvedObject.kind", "involvedObject.name", "count", "lastTimestamp", "eventTime")) + '{"\\n"}{end}'
+    for ns in (NS, ours.DATABASE_NAMESPACE):
+        data, state = workers.command(k + ["-n", ns, "get", "events", "-o", form], 30)
         if state != "ok":
             out[ns] = {"status": state}
             continue
-        try:
-            items = json.loads(data).get("items") or []
-        except ValueError:
-            out[ns] = {"status": "unrecognized_response"}
-            continue
         groups = {}
-        for e in items:
-            obj = e.get("involvedObject") or {}
-            name = obj.get("name") or ""
-            app = re.sub(r"-[a-z0-9]{8,10}-[a-z0-9]{5}$|-[a-z0-9]{5}$|-\d+$", "", name) if re.fullmatch(r"[a-z0-9.-]{1,120}", name) else "other"
-            key = (e.get("type"), e.get("reason"), obj.get("kind"), app[:60], scrub(e.get("message") or "", 160))
-            g = groups.setdefault(key, {"count": 0, "last_utc": None})
-            g["count"] += e.get("count") or 1
-            g["last_utc"] = max(filter(None, (g["last_utc"], e.get("lastTimestamp") or e.get("eventTime"))), default=None)
-        out[ns] = {"status": "ok", "events": [dict(zip(("type", "reason", "kind", "object", "message"), k2), **v)
-                                              for k2, v in sorted(groups.items(), key=lambda kv: -kv[1]["count"])[:300]]}
+        for line in data.decode(errors="replace").splitlines():
+            kind_, reason, kind, name, count, last, at = (line.split("\t") + [""] * 7)[:7]
+            owner = (ours.app_of(name) if kind == "Pod" else None) if ns == NS else ours.database_object(kind, name)
+            if not owner:
+                continue
+            g = groups.setdefault((kind_ if kind_ in ("Normal", "Warning") else "other", reason if re.fullmatch(r"[A-Z][A-Za-z]{2,60}", reason) and ours.known(reason) else "other", kind, owner), {"count": 0, "last_utc": None})
+            g["count"] += int(count) if count.isdigit() else 1
+            g["last_utc"] = max(filter(None, (g["last_utc"], last or at)), default=None)
+        out[ns] = {"status": "ok", "events": [dict(zip(("type", "reason", "kind", "object"), k2), **v) for k2, v in sorted(groups.items(), key=lambda kv: -kv[1]["count"])[:300]]}
     return out
 
 
@@ -1296,9 +1272,9 @@ def _numbers(row):
     out = {}
     for field in ("numbers", "nested"):
         for key, value in (row.pop(field, None) or {}).items():
-            if re.fullmatch(r"[a-z][a-z0-9_]{0,60}(?:\.[a-z][a-z0-9_]{0,60})?", key) and isinstance(value, (int, float, bool)):
+            if re.fullmatch(r"[a-z][a-z0-9_]{0,60}(?:\.[a-z][a-z0-9_]{0,60})?", key) and ours.text(key) == key and isinstance(value, (int, float, bool)):
                 out[key] = value
-    keys = [k for k in (row.pop("keys", None) or []) if re.fullmatch(r"[a-z][a-z0-9_]{0,60}", str(k))]
+    keys = [k for k in (row.pop("keys", None) or []) if re.fullmatch(r"[a-z][a-z0-9_]{0,60}", str(k)) and ours.text(k) == k]
     return out, sorted(keys)
 
 
@@ -1637,10 +1613,8 @@ def assess(data):
                                    for k in ("sample_1_metrics", "sample_2_metrics")), "metrics API unavailable"),
     ])
     item("g", "Storage", [
-        ("storage image versions", bool((data.get("review_storage") or {}).get("storage_images")),
-         "no SeaweedFS/S3 pod visible to this identity (external S3 or other namespace)"),
         ("storage errors/breaker/slow PUT lines: %d" % fam["storage"], logs_ok, why_logs),
-    ], ["Storage server-side logs and version when the S3 service runs outside this cluster"])
+    ], ["Storage server version and logs: no object store is named in TM Vault's Kubernetes files, so none is looked for"])
     item("h", "Other resource types in the window", [
         ("runs and reasons per type", _st(db.get("overview")) == "ok", _st(db.get("overview"))),
         ("throttle/open-files/download/upload lines: %d/%d/%d/%d" % (fam["throttle"], fam["open_files"],
@@ -1682,13 +1656,10 @@ def coverage_window(data):
     w = data.get("window") or {}
     firsts = sorted(r.get("retained_from_utc") for r in (data.get("pods_1") or {}).values()
                     if isinstance(r, dict) and r.get("retained_from_utc"))
-    loki = (data.get("loki_workers") or {}).get("status")
     facts = ((data.get("review_database") or {}).get("facts") or {}).get("status")
     return ["", "Coverage window",
             "  database facts (db_facts.json): every run from %s to the end of collection, status=%s" % (w.get("since_utc"), facts),
-            "  worker logs: oldest retained line %s, newest stream starts %s; Loki=%s%s" % (
-                firsts[0] if firsts else "-", firsts[-1] if firsts else "-", loki,
-                " (no log history beyond the current files)" if loki and loki != "ok" else ""),
+            "  worker logs: oldest retained line %s, newest stream starts %s (no log history beyond the current files is read)" % (firsts[0] if firsts else "-", firsts[-1] if firsts else "-"),
             "  getAllMessages requests per hour: not logged by the backend (request logging is off, traces are failure-only);"
             " export sweeps per run are in db_facts.json B export_sweeps"]
 
@@ -1734,7 +1705,7 @@ def start_here(data, assessment, edition, version):
     lines += ["", "Pods  status=%s restarts=%d (%s) OOMKilled=%d open_files=%s soft_limit=%s max_fds=%s" % (
         pods_.get("status"), restarts, ", ".join("%s=%d" % kv for kv in by_app.most_common()) or "none",
         oom, of.get("status"), ",".join(soft) or "-", max(fds) if fds else "-"),
-        "  restarts are summed over every pod in the namespace (app label/container), as in review_pods.json"]
+        "  restarts are summed over the TM Vault pods only (app label/container), as in review_pods.json"]
     lines += coverage_window(data)
     lines += ["", "Coverage (brief items a-h)"]
     for key, row in sorted((assessment or {}).items()):
@@ -1749,8 +1720,8 @@ def start_here(data, assessment, edition, version):
     lines += ["", "Sections that raised an error (others continued): " + (", ".join(crashed) or "none"),
               "", "Files",
               "  review_database.json  current sessions, locks, settings, table stats, all runs in the window, pilot runs, chat and archive detail",
-              "  review_logs.json      every log family: counts, per pod/hour, parsed groups, and redacted first/last/random lines",
-              "  review_pods.json      all pods: restarts, OOM, images, resources, tuning knobs, open-file limits",
+              "  review_logs.json      every log family of the backup workers: counts, per pod/hour, parsed groups, and first/last/random lines reduced to TM Vault's own wording",
+              "  review_pods.json      the TM Vault pods: restarts, OOM, images, resources, tuning knobs, open-file limits",
               "  archive_probe.json    the archive folder check; what_this_run_found has every number behind 'Archive: what this run found'",
               "  review_coverage.json  the table above with reasons",
               "  other *.json          the earlier 4-8 report sections (unchanged)"]

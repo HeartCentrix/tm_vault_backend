@@ -2,7 +2,6 @@
 
 import datetime as dt
 import json
-from urllib.parse import urlencode
 import re
 import subprocess
 import threading
@@ -10,13 +9,14 @@ import log_evidence
 import time
 
 from incident import anonymous
-from log_evidence import INTERESTING, EXTRA_PATTERN, database_lines
+from log_evidence import INTERESTING, database_lines
 from worker_summary import summarize, SNAP, utc
+import ours
 import review
 
 # Replaced at start-up by the review window (current rollout or the last 24 h, whichever is earlier).
 START = int(dt.datetime(2026, 12, 14, 20, tzinfo=dt.timezone.utc).timestamp())
-SELECTOR = "app in (backup-worker,backup-worker-heavy)"
+SELECTOR = ours.WORKERS
 POD = re.compile(r"backup-worker-(?:heavy-)?[a-z0-9-]{1,100}")
 POD_FIELDS = (
     'jsonpath={range .items[*]}{.metadata.name}{"\\t"}'
@@ -79,6 +79,7 @@ def inventory(k):
         for line in data.decode(errors="replace").splitlines():
             name, _, n = line.strip().partition("\t")
             if POD.fullmatch(name):
+                ours.PODS.setdefault(name, "backup-worker-heavy" if name.startswith("backup-worker-heavy-") else "backup-worker")
                 found[name] = int(n) if re.fullmatch("[0-9]{1,6}", n) else None
         if not found:
             state = "no_matching_pods"
@@ -341,230 +342,3 @@ def database_logs(k, ids, start, end, prior=None):
                 if item["status"] == "budget_exhausted":
                     return result
     return result
-
-
-PAGE_BYTES = 8 * 1024 * 1024
-
-
-def log_page(k, url, timeout):
-    """Bound memory even for an unexpectedly large response or a broken gateway."""
-    try:
-        with subprocess.Popen(
-            k + ["get", "--raw", url],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        ) as child:
-            expired = threading.Event()
-
-            def stop():
-                expired.set()
-                if child.poll() is None:
-                    child.kill()
-
-            timer = threading.Timer(timeout, stop)
-            timer.daemon = True
-            timer.start()
-            try:
-                data = child.stdout.read(PAGE_BYTES + 1)
-                if len(data) > PAGE_BYTES:
-                    child.kill()
-                    return None, "page_limit"
-                err = child.stderr.read(16384)
-                rc = child.wait()
-                if expired.is_set():
-                    return None, "timeout"
-                return (None, command_error(err)) if rc else (data, "ok")
-            finally:
-                timer.cancel()
-                if child.poll() is None:
-                    child.kill()
-    except OSError:
-        return None, "client_error"
-
-
-def loki(k, service, end, aliases, labels, ids, database=False, start=START):
-    """Historical source kept separate. Split a saturated interval before counting it."""
-    stats = {"status": "ok", "queries": 0, "matched_stream_lines": 0, "unread_windows": []}
-    root = "/api/v1/namespaces/monitoring/services/" + service + "/proxy/loki/api/v1/query_range?"
-    if database:
-        marker = "tmvault_prod|tmvault-pooler-rw|archive_item_work|archive_folder_work|snapshot_items_effective|chat_capture_attempts"
-        errors = "(?i)duration:|plan:|still waiting|deadlock|lock timeout|statement timeout|query_wait_timeout|no space left|connection reset|temporary file:|too many clients|out of memory|57014|55P03|40P01|53300|53100|53200"
-        expr = (
-            '{namespace="databases",pod=~"postgres-ha-[0-9]+|tmvault-pooler-rw-.+"} |~ '
-            + json.dumps(marker)
-            + " |~ "
-            + json.dumps(errors)
-        )
-    else:
-        import stalls
-        scope = "|".join(sorted({prefix for prefix in aliases if re.fullmatch("[a-f0-9]{8}", prefix)}
-                                | set(stalls.REPORT)))
-        # Keep unrelated progress and successful HTTP request floods out of the history budget.
-        incident_events = (
-            "(resource_progress|resource_stalled|resource_done|provider_turn_|provider_lease_renewal_failed|provider_held_wait|chat_publish_validated|chat_turn_phases|chat_capture_failure).*snapshot(_id)?=("
-            + scope
-            + ")"
-        )
-        pattern = (
-            incident_events
-            + "|asyncio task dump:|--- .*coroutine object|Stack for <Task|File .*py., line [0-9]+, in "
-            + "|chat_reference_trace|chat_source_exclusion|chat_source_movement|chat_turn_phases|chat_capture_failure|chat_publish_validated"
-            + "|chat_pace_wait|chat_graph_retry|chat_export_fallback_sweep_failed|chat_list_done_stamp_failed"
-            + "|provider_settlement_failed|provider_network_wait|chat_delta_resume_failed|chat_delta_start_failed|MAIL-ATT-SKIP|EVENT-ATT|"
-            + EXTRA_PATTERN.replace("HTTP Request:", "HTTP Request:.*HTTP/[0-9.]+ [45][0-9][0-9]")
-        )
-        expr = '{namespace="itops",pod=~"backup-worker(-heavy)?-.+"} |~ ' + json.dumps(pattern)
-    import stalls
-    stall_streams = {}
-    deadline = time.monotonic() + 55
-    limit = 1000
-    request_cap = 56
-    stats["from_utc"] = iso(start)
-    stats["until_utc_exclusive"] = iso(end)
-
-    def gap(lo, hi, reason):
-        stats["unread_windows"].append([iso(lo), iso(hi), reason])
-        stats["status"] = "partial"
-
-    def stream():
-        # Prioritize the report interval even if the operator collects the evidence days later.
-        cutoff = max(
-            start, min(end, int(dt.datetime(2026, 12, 15, 14, 28, tzinfo=dt.timezone.utc).timestamp()))
-        )
-        upper = min(end, cutoff + 7 * 86400)
-        if upper < end:
-            gap(upper, end, "date_limit")
-        queue = [(i, min(upper, i + 7200)) for i in reversed(range(cutoff, upper, 7200))]
-        queue.extend((i, min(cutoff, i + 7200)) for i in range(start, cutoff, 7200))
-
-        if not database:
-            # The earliest new denials and the two 30-minute watchdogs come first.
-            incident_start = int(dt.datetime(2026, 12, 16, 19, 35, tzinfo=dt.timezone.utc).timestamp())
-            priority = sorted((lo, hi) for lo, hi in queue if lo < incident_start + 7800 and hi > incident_start)
-            queue = [pair for pair in queue if pair not in priority] + list(reversed(priority))
-
-        def remaining(lo, hi, reason):
-            gap(lo, hi, reason)
-            for first, last in sorted(queue):
-                windows = stats["unread_windows"]
-                if windows[-1][1] == iso(first) and windows[-1][2] == reason:
-                    windows[-1][1] = iso(last)
-                else:
-                    gap(first, last, reason)
-
-        while queue:
-            # Limit the number of requests even on noisy or long-lived installations.
-            lo, hi = queue.pop()
-            if stats["queries"] >= request_cap or time.monotonic() > deadline:
-                remaining(lo, hi, "budget_exhausted")
-                break
-            if stats["queries"]:
-                time.sleep(0.15)
-            url = root + urlencode(
-                dict(query=expr, start=lo * 10**9, end=hi * 10**9, limit=limit, direction="forward")
-            )
-            data, state = log_page(k, url, max(1, min(15, deadline - time.monotonic())))
-            stats["queries"] += 1
-            stats["response_bytes"] = stats.get("response_bytes", 0) + (
-                PAGE_BYTES + 1 if state == "page_limit" else len(data or b"")
-            )
-            if stats["response_bytes"] > 64 * 1024 * 1024:
-                remaining(lo, hi, "byte_limit")
-                break
-            if state == "page_limit":
-                if hi - lo > 1:
-                    mid = (lo + hi) // 2
-                    queue.extend([(mid, hi), (lo, mid)] if not database else [(lo, mid), (mid, hi)])
-                else:
-                    gap(lo, hi, state)
-                continue
-            if not data:
-                stats["stop_reason"] = state if state != "ok" else "empty_response"
-                remaining(lo, hi, stats["stop_reason"])
-                break
-            try:
-                response = json.loads(data)
-                if response["status"] != "success" or response["data"]["resultType"] != "streams":
-                    raise ValueError()
-                streams = response["data"]["result"]
-                for series in streams:
-                    meta = series.get("stream") or {}
-                    if meta.get("namespace") != ("databases" if database else "itops"):
-                        raise ValueError()
-                    if not re.fullmatch(
-                        r"postgres-ha-[0-9]+|tmvault-pooler-rw-[a-z0-9-]{1,95}" if database else POD,
-                        meta.get("pod", ""),
-                    ):
-                        raise ValueError()
-                values = [(int(v[0]), v[1]) for s in streams for v in s["values"]]
-                if len(values) > limit:
-                    raise ValueError()
-                if any(
-                    not isinstance(msg, str) or ts < lo * 10**9 or ts > hi * 10**9 for ts, msg in values
-                ):
-                    raise TypeError()
-            except (TypeError, ValueError, KeyError, IndexError, OverflowError, AttributeError):
-                remaining(lo, hi, "unrecognized_response")
-                break
-            if response.get("warnings") or response["data"].get("warnings"):
-                stats["status"] = "partial"
-                stats["response_warnings"] = True
-            if len(values) >= limit and hi - lo > 1:
-                mid = (lo + hi) // 2
-                queue.extend([(mid, hi), (lo, mid)] if not database else [(lo, mid), (mid, hi)])
-                continue
-            if values:
-                stats.setdefault("first_retained_utc", iso(min(t for t, _ in values) // 10**9))
-                stats["first_retained_utc"] = min(
-                    stats["first_retained_utc"], iso(min(t for t, _ in values) // 10**9)
-                )
-                stats["last_retained_utc"] = max(
-                    stats.get("last_retained_utc", ""), iso(max(t for t, _ in values) // 10**9)
-                )
-            if len(values) >= limit:
-                gap(lo, hi, "line_limit")
-            for series in streams:
-                pod = series.get("stream", {}).get("pod", "")
-                worker = (
-                    anonymous(pod)
-                    if not database and isinstance(pod, str) and POD.fullmatch(pod)
-                    else None
-                )
-                for value in series["values"]:
-                    stamp, line = value[:2]
-                    ts = int(stamp)
-                    if not lo * 10**9 <= ts < hi * 10**9:
-                        continue
-                    if worker:
-                        match = SNAP.search(line)
-                        label = aliases.get(match[1].lower()) if match else None
-                        if label:
-                            key = worker + " " + label
-                            roster = stats.setdefault("worker_activity", {})
-                            entry = roster.setdefault(
-                                key,
-                                {"lines": 0, "first_utc": iso(ts // 10**9), "last_utc": iso(ts // 10**9)},
-                            )
-                            entry["lines"] += 1
-                            entry["first_utc"] = min(entry["first_utc"], iso(ts // 10**9))
-                            entry["last_utc"] = max(entry["last_utc"], iso(ts // 10**9))
-                    if len(line) > 262144:
-                        stats["oversize_lines"] = stats.get("oversize_lines", 0) + 1
-                        stats["status"] = "partial"
-                        continue
-                    if worker and stalls.active is not None:
-                        if worker not in stall_streams:
-                            stall_streams[worker] = stalls.Stream(stalls.active,worker + "-loki")
-                        stall_streams[worker].feed(line, iso(ts // 10**9))
-                    stats["matched_stream_lines"] += 1
-                    yield iso(ts // 10**9) + " " + line
-
-    stats["events"] = (
-        database_lines(stream(), ids)
-        if database
-        else summarize(stream(), aliases, labels, "loki_workers")
-    )
-    if not stats["matched_stream_lines"] and stats["status"] == "ok":
-        stats["status"] = "no_matching_history"
-    return stats

@@ -141,7 +141,7 @@ def summarize(stream, aliases, labels, source="worker_history"):
     import teams_events
 
     from stalls import Stream, active
-    task_stream = Stream(active, source) if active and source != "loki_workers" else None
+    task_stream = Stream(active, source) if active else None
     signals = Signals()
     counts = collections.Counter()
     issues = collections.Counter()

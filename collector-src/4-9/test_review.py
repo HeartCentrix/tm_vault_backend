@@ -3,7 +3,7 @@ import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import review, workers, incident
 
-LEAKS = ("John", "Lucas", "jlucas", "contoso", "secretchat", "Budget", "Private", "hunter2", "10.1.2.3", "harbor.taylormorrison")
+LEAKS = ("John", "Lucas", "jlucas", "contoso", "secretchat", "Budget", "Private", "hunter2", "10.1.2.3")
 
 
 def check_scrub():
@@ -14,7 +14,7 @@ def check_scrub():
         "OSError: [Errno 24] Too many open files: '/tmp/spool/Budget Q4.xlsx'",
         "upload to https://contoso.sharepoint.com/sites/Private/Shared%20Documents/x.docx failed from 10.1.2.3",
         'last_error="chat CHAT_ATTACHMENT: ChatGraphError status=None for John Lucas" token=eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9abcdefgh',
-        "pull from harbor.taylormorrison.com/library/x failed",
+        "pull from harbor.contoso.com/library/x failed",
     ]
     for c in cases:
         out = review.scrub(c)
