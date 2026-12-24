@@ -53,6 +53,7 @@ except ImportError:
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
 from shared import provider_error, resource_progress  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
+from shared.cursor_rewind import may_move_cursor
 
 # This worker logs via print(); shared.* modules log via logging. Without a
 # handler the "[CARRY_FORWARD] waiting" early-warning line (the pg_locks
@@ -1491,6 +1492,28 @@ def _chat_topic_rename_sql(*, legacy_patterns_only: bool) -> str:
 
 _COPY_CAPTURE_LEAF = contextvars.ContextVar("copy_capture_leaf", default=None)
 
+# The run whose handler is at work, for the cursor writers that are not given its snapshot.
+_CURSOR_RUN = contextvars.ContextVar("cursor_run", default=None)
+
+
+@contextmanager
+def _cursor_run(snapshot_id):
+    token = _CURSOR_RUN.set(snapshot_id)
+    try:
+        yield
+    finally:
+        _CURSOR_RUN.reset(token)
+
+
+async def _may_move_cursor(session, snapshot_id=None) -> bool:
+    """Every cursor write asks this first, in its own transaction and before it reads the row it changes: a run that is
+    cancelled gives its cursors back (shared.cursor_rewind) and must not move one after that."""
+    run = snapshot_id or _CURSOR_RUN.get()
+    if run is None or await may_move_cursor(session, run):
+        return True
+    print(f"[CURSOR] run {run} is cancelled: its cursor stays where the last backup left it", flush=True)
+    return False
+
 
 @contextmanager
 def _worker_copy_collection(
@@ -1500,7 +1523,7 @@ def _worker_copy_collection(
     from shared.copy_workflow import copy_collection
     record = _partition_lease_record(partition_id) if partition_id else None
     partition_token = record["lease"].token if record else None
-    with copy_collection(
+    with _cursor_run(snapshot_id), copy_collection(
         str(snapshot_id), partition_id, expected_snapshot_token=expected_snapshot_token,
         expected_partition_token=partition_token, expected_job_token=expected_job_token,
     ) as capture:
@@ -2361,7 +2384,7 @@ async def _coerce_snapshot_terminal_on_cancel(snapshot, proposed_status):
     regardless of upstream dedup.
     """
     job_id = getattr(snapshot, "job_id", None)
-    if not job_id or not await _is_job_cancelled(job_id):
+    if not (snapshot.extra_data or {}).get("cancelled_at") and (not job_id or not await _is_job_cancelled(job_id)):
         return proposed_status
     try:
         ed = dict(snapshot.extra_data or {})
@@ -5601,7 +5624,8 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
     if new_since or new_retry:
         async with async_session_factory() as sess:
             # Sibling group shards update different channels on the same resource row.
-            r = await sess.get(Resource, resource.id, with_for_update=True, populate_existing=True)
+            r = (await sess.get(Resource, resource.id, with_for_update=True, populate_existing=True)
+                 if await _may_move_cursor(sess, snapshot.id) else None)
             if r:
                 channel_extra = dict(r.extra_data or {})
                 tokens = dict(channel_extra.get("channel_delta_tokens") or {})
@@ -7188,13 +7212,14 @@ class BackupWorker:
                 if not rewind.get("ok"):
                     raise RuntimeError("failed copy cursor rewind did not complete")
             else:
-                await self._persist_mail_delta_state(
-                    uuid.UUID(state["resource_id"]),
-                    new_tokens=state["new_tokens"], ok_token_keys=set(state["ok_token_keys"]),
-                    drained_fids=set(state["drained_fids"]), fingerprints_now=state["fingerprints_now"],
-                    evicted_token_keys=state["evicted_token_keys"],
-                    write_legacy_mirror=state["write_legacy_mirror"],
-                )
+                with _cursor_run(snapshot.id):
+                    await self._persist_mail_delta_state(
+                        uuid.UUID(state["resource_id"]),
+                        new_tokens=state["new_tokens"], ok_token_keys=set(state["ok_token_keys"]),
+                        drained_fids=set(state["drained_fids"]), fingerprints_now=state["fingerprints_now"],
+                        evicted_token_keys=state["evicted_token_keys"],
+                        write_legacy_mirror=state["write_legacy_mirror"],
+                    )
         if states and not failed:
             await self._patch_snapshot_extra_data(snapshot.id, {"copy_mail_cursor_states": {}})
 
@@ -7229,6 +7254,8 @@ class BackupWorker:
                 from shared.copy_workflow import verify_copy_resume
                 if not await verify_copy_resume(session):
                     raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before cursor write")
+                if not await _may_move_cursor(session):
+                    return
                 await session.execute(
                     text(
                         """
@@ -7442,6 +7469,8 @@ class BackupWorker:
                 from shared.copy_workflow import verify_copy_resume
                 if not await verify_copy_resume(session):
                     raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before cursor write")
+                if not await _may_move_cursor(session):
+                    return
                 await session.execute(
                     text(
                         """
@@ -7608,6 +7637,8 @@ class BackupWorker:
                     from shared.copy_workflow import verify_copy_resume
                     if not await verify_copy_resume(_s):
                         raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before cursor mirror write")
+                    if (gated or drained_fids) and not await _may_move_cursor(_s):
+                        gated, drained_fids = {}, set()
                     r = await _s.get(Resource, resource_id)
                     if r is None and _evicted:
                         _mirror_ok = False  # nothing popped: dual-read would resurrect
@@ -7699,6 +7730,8 @@ class BackupWorker:
         """SharePoint counterpart of `_upsert_mail_folder_delta`."""
         try:
             async with async_session_factory() as session:
+                if not await _may_move_cursor(session):
+                    return
                 await session.execute(
                     text(
                         """
@@ -10160,7 +10193,8 @@ class BackupWorker:
                             )
                             try:
                                 async with async_session_factory() as _ck:
-                                    _r = await _ck.get(Resource, resource.id)
+                                    _r = (await _ck.get(Resource, resource.id)
+                                          if await _may_move_cursor(_ck, snapshot.id) else None)
                                     if _r is not None:
                                         # Dual-write transition: keep
                                         # the legacy dict in sync for
@@ -20697,7 +20731,7 @@ class BackupWorker:
             head = (await s.execute(text(
                 "SELECT r.tenant_id, s.resource_id, s.job_id, r.type::text, "
                 "       s.extra_data->>'cancelled_at', s.created_at, "
-                "       s.extra_data->>'mail_rewind_keys' "
+                "       s.extra_data->>'mail_rewind_keys', s.status::text "
                 "  FROM snapshots s JOIN resources r ON r.id = s.resource_id "
                 " WHERE s.id = CAST(:sid AS uuid)"
             ), {"sid": str(snapshot_id)})).first()
@@ -20721,7 +20755,8 @@ class BackupWorker:
                 snapshot_id, {"mail_carry_forward_pending": False},
             )
             return 0
-        if head[4] or await _is_job_cancelled(head[2]):
+        # A backup that had finished when the cancel came is kept, so it still needs its carry.
+        if head[4] or (head[7] not in ("COMPLETED", "PARTIAL") and await _is_job_cancelled(head[2])):
             print(
                 f"[{self.worker_id}] [PARTITION FINALIZE] USER_MAIL {head[1]}: job "
                 f"cancelled — union carry skipped; flagging snapshot, rewinding shard cursors"
@@ -21268,6 +21303,10 @@ class BackupWorker:
                     f"snapshot={snapshot_id}: claimed PENDING_DELETION"
                 )
                 snap = None
+            # Its status was committed above, before a cancel that came since: the cancel kept this backup.
+            _kept = snap is not None and snap.status in (
+                SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL,
+            ) and not (snap.extra_data or {}).get("cancelled_at")
             if snap is not None:
                 # Delta-from-prior (see _compute_snapshot_delta_from_prior).
                 # Partition consumers walk the same inventory every run;
@@ -21446,10 +21485,11 @@ class BackupWorker:
                 # clean prior for the next incremental's delta math.
                 if snap.status in (
                     SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL,
-                ):
+                ) and not _kept:
                     snap.status = await _coerce_snapshot_terminal_on_cancel(
                         snap, snap.status,
                     )
+                    new_status = snap.status.value   # the cursor promotion below goes by it
                 if snap.completed_at is None:
                     snap.completed_at = datetime.utcnow()
                 if snap.started_at and snap.completed_at:
@@ -25157,7 +25197,8 @@ class BackupWorker:
                         )
 
                     async with async_session_factory() as sess:
-                        await sess.merge(resource)
+                        if await _may_move_cursor(sess, snapshot.id):
+                            await sess.merge(resource)
                         await sess.commit()
 
                         # Update resource backup info (storage_bytes only —
@@ -27245,7 +27286,8 @@ class BackupWorker:
                     if new_tokens:
                         try:
                             async with async_session_factory() as _s:
-                                r = await _s.get(Resource, resource.id)
+                                r = (await _s.get(Resource, resource.id)
+                                     if await _may_move_cursor(_s, snapshot.id) else None)
                                 if r is not None:
                                     ed = dict(r.extra_data or {})
                                     merged = dict(
@@ -27427,7 +27469,7 @@ class BackupWorker:
             from shared.copy_workflow import copy_collection
             _copy_partition_id = message.get("partitionId")
             _copy_claim = _partition_lease_record(_copy_partition_id) if _copy_partition_id else None
-            with copy_collection(
+            with _cursor_run(snapshot.id), copy_collection(
                 snapshot.id, _copy_partition_id,
                 expected_snapshot_token=getattr(snapshot, "lease_token", None),
                 expected_partition_token=_copy_claim["lease"].token if _copy_claim else None,
@@ -27656,7 +27698,7 @@ class BackupWorker:
             # Save calendar delta token
             if cal_delta:
                 async with async_session_factory() as sess:
-                    r = await sess.get(Resource, resource.id)
+                    r = await sess.get(Resource, resource.id) if await _may_move_cursor(sess, snapshot.id) else None
                     if r:
                         r.extra_data = r.extra_data or {}
                         r.extra_data["calendar_delta_token"] = cal_delta
@@ -28532,8 +28574,9 @@ class BackupWorker:
             tokens[user_id] = new_delta_link
             resource.extra_data = {**(resource.extra_data or {}), "chat_delta_tokens": tokens}
             async with async_session_factory() as session:
-                await session.merge(resource)
-                await session.commit()
+                if await _may_move_cursor(session, snapshot.id):
+                    await session.merge(resource)
+                    await session.commit()
 
         return len(db_items), bytes_added
 
@@ -28790,7 +28833,7 @@ class BackupWorker:
 
         if new_delta_link:
             async with async_session_factory() as session:
-                r = await session.get(Resource, resource.id)
+                r = await session.get(Resource, resource.id) if await _may_move_cursor(session, snapshot.id) else None
                 if r is not None:
                     r.extra_data = r.extra_data or {}
                     r.extra_data["delta_token"] = new_delta_link
@@ -33064,7 +33107,7 @@ class BackupWorker:
         # must not resume from cursors that skip undownloaded files.
         if (stats["new_subsite_tokens"] and not _sp_cursor_blocking) or any(_sp_advance_tokens.values()):
             async with async_session_factory() as sess:
-                r = await sess.get(Resource, resource.id)
+                r = await sess.get(Resource, resource.id) if await _may_move_cursor(sess, snapshot.id) else None
                 if r:
                     r.extra_data = r.extra_data or {}
                     if stats["new_subsite_tokens"] and not _sp_cursor_blocking:
@@ -34193,7 +34236,7 @@ class BackupWorker:
 
                 async def _persist_token():
                     async with async_session_factory() as s:
-                        res_row = await s.get(Resource, _res_id)
+                        res_row = await s.get(Resource, _res_id) if await _may_move_cursor(s, snapshot.id) else None
                         if res_row is None:
                             return
                         key = (
@@ -35138,7 +35181,7 @@ class BackupWorker:
         if next_watermark and next_watermark != watermark:
             try:
                 async with async_session_factory() as _s:
-                    r = await _s.get(Resource, resource.id)
+                    r = await _s.get(Resource, resource.id) if await _may_move_cursor(_s, snapshot.id) else None
                     if r is not None:
                         ed = dict(r.extra_data or {})
                         ed["group_mailbox_watermark"] = next_watermark
@@ -35199,7 +35242,7 @@ class BackupWorker:
         atts.left = len(older)
         if caught_up != began_with:
             async with async_session_factory() as _s:
-                r = await _s.get(Resource, resource.id)
+                r = await _s.get(Resource, resource.id) if await _may_move_cursor(_s, snapshot.id) else None
                 if r is not None:
                     r.extra_data = {**(r.extra_data or {}), "group_mailbox_attachments_from": caught_up}
                     await _s.commit()
