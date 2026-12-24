@@ -45,6 +45,11 @@ class ExportManifestBuilder:
                 "error_class": error_class or "Exception",
             })
 
+    def record_no_content(self, *, item_id: str, name: str, folder: str) -> None:
+        """Listed by Microsoft, which has no content for it: neither exported nor failed."""
+        with self._lock:
+            self._items.append({"id": item_id, "name": name, "folder": folder, "status": "no_content"})
+
     @property
     def exported_count(self) -> int:
         return sum(1 for i in self._items if i["status"] == "success")

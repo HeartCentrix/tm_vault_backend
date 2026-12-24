@@ -1642,6 +1642,15 @@ class RestoreWorker:
                         if not items_to_restore:
                             raise ValueError("No snapshot items found to restore")
 
+                    from file_export import listed_without_content, without_content_note
+                    templates = []
+                    if restore_type in ("IN_PLACE", "CROSS_USER", "CROSS_RESOURCE"):   # a download names them in its manifest too
+                        templates = [it for it in items_to_restore if listed_without_content(it)]
+                        if templates:
+                            items_to_restore = [it for it in items_to_restore if not listed_without_content(it)]
+                            if not items_to_restore:
+                                raise ValueError(without_content_note([it.name for it in templates]))
+
                     # Route to appropriate restore handler
                     handlers = {
                         "IN_PLACE": self.restore_in_place,
@@ -1675,6 +1684,9 @@ class RestoreWorker:
                     # computed `failed` was never read. Partial runs now carry
                     # done_with_errors on job.result; the download endpoint
                     # serves a partial export file as before.
+                    if templates and isinstance(result, dict):
+                        result["manual_actions"] = [*(result.get("manual_actions") or []),
+                                                    without_content_note([it.name for it in templates])]
                     if failed_items() and isinstance(result, dict):
                         result["failed_items"] = failed_items()   # the first FAILED_ITEMS_CAP, named
                     if provider_error.noted(job_id) and isinstance(result, dict):
@@ -3878,6 +3890,7 @@ class RestoreWorker:
                 "content_type": result.get("content_type"),
                 "size_bytes": result.get("size_bytes"),
                 "manifest": result.get("manifest"),
+                **({"manual_actions": result["manual_actions"]} if result.get("manual_actions") else {}),
             }
 
         zip_buffer = _catalogue_archive if _catalogue_read_lease is not None else io.BytesIO()
