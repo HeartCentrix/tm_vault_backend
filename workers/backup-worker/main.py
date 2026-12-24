@@ -32766,6 +32766,8 @@ class BackupWorker:
             except Exception as exc:
                 # Unknown coverage: keep leaving libraries to the drive pass (no duplicate bytes).
                 drive_urls = None
+                gaps.add(f"Libraries of {site_label} that are not document drives", exc,
+                         ref=provider_error.note(exc, "sharepoint_drives", snapshot=snapshot.id, sharepoint_site=site_id))
                 logger.warning("SharePoint drive list for %s failed: %s", site_label, exc)
 
             for lst in (lists_resp.get("value") or []):
@@ -32946,6 +32948,8 @@ class BackupWorker:
                         # record instead of logged 357 times per run.
                         stats["list_dupes"] = stats.get("list_dupes", 0) + 1
                 except Exception as exc:
+                    stats["rest_fail"] += 1
+                    sp_lists_incomplete.add((site_id, lst_id))
                     logger.warning("list-folder persist failed for %s/%s: %s", site_label, display, exc)
 
                 if is_library and not is_catalog and (drive_urls is None or _library_has_drive(lst, drive_urls)):
@@ -32956,6 +32960,8 @@ class BackupWorker:
                     # come from the drive producer, and this REST pass adds
                     # the list-item columns on top. So do libraries Graph
                     # never lists as drives (Site Assets, Style Library).
+                    if drive_urls is None:
+                        sp_lists_incomplete.add((site_id, lst_id))   # not known: read it next run
                     continue
                 if not (sp_hostname and sp_site_web_url):
                     logger.warning("Cannot derive SP site URL for %s, skipping list items", site_label)
@@ -33098,6 +33104,8 @@ class BackupWorker:
                           f"reason={r.get('reason','no reason')}")
 
         async def rest_item(work):
+            if work["row"].get("Attachments") is True:
+                gaps.add(f"Attached files of item {work['row'].get('Id')} in list {work['list_display']}", kind="not_supported")
             try:
                 await self._backup_sp_rest_row(
                     resource=resource,

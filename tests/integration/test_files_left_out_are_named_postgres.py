@@ -1,6 +1,7 @@
 """Files Microsoft lists but does not hand out, and sharing permissions nobody could read: named on the run."""
 import httpx
 import pytest
+from sqlalchemy import text
 
 import test_onedrive_partition_partial_postgres as shards
 from test_chat_catalogue_postgres import store
@@ -9,6 +10,7 @@ from test_onedrive_resume_postgres import file_item, setup_worker
 from test_site_run_finished_by_another_turn_postgres import DRIVE, run
 from shared import models
 from shared.batch_rollup import snapshot_issue_details
+from shared.storage_bootstrap import _NOTIFY_TRIGGER_STATEMENTS
 
 pytestmark = pytest.mark.integration
 MALWARE = "Download failed with HTTP 403 for x: b'{\"error\":{\"code\":\"malwareDetected\"}}'"
@@ -101,3 +103,57 @@ async def test_the_shards_of_a_onedrive_name_their_files_together(store, bw, mon
     names = {k: (n, len(found)) for k, (n, found) in _gaps(snapshot.extra_data).items()}
     assert names == {"malware": (2, 2), "no_download": (2, 2)}
     assert snapshot.extra_data["exclusions"] == {"microsoft|file|malware": 2, "microsoft|file|no_download": 2}
+
+
+@pytest.fixture
+async def backends(store):
+    """Production fills a row's backend with a trigger where the writer does not."""
+    async with store.factory.begin() as db:
+        for ddl in _NOTIFY_TRIGGER_STATEMENTS:
+            if "default_snapshot_backend_id" in ddl or "_default_backend ON" in ddl:
+                await db.execute(text(ddl))
+        db.add(models.SystemConfig(id=1, active_backend_id=store.backend))
+
+
+def _with_list(site, rows, *, template="genericlist", base_type=0):
+    async def lists(site_id, *, strict_rest):
+        return {"_site_web_url": "https://fixture.example/sites/a", "value": [
+            {"id": "l1", "displayName": "Requests", "list": {"template": template}, "_rest_base_type": base_type}]}
+
+    async def items(host, url, list_id, **_):
+        for row in rows:
+            yield row
+
+    async def people(*_):
+        return []
+
+    site.get_sharepoint_site_lists, site.iter_sharepoint_list_items_via_rest, site.get_sharepoint_person_fields = lists, items, people
+
+
+async def test_files_attached_to_list_items_are_said_not_to_be_stored(run, store, backends):
+    _with_list(run.site, [{"Id": 1, "Title": "a", "Attachments": True}, {"Id": 2, "Title": "b", "Attachments": False}])
+    result = await run.turn()
+    extra = await _extra(store, run.scope.snapshot_id)
+    assert result["files_failed"] == 0 and "degraded_reason" not in extra
+    assert _gaps(extra) == {"not_supported": (1, ["Attached files of item 1 in list Requests"])}
+
+
+@pytest.mark.parametrize("status,owed", [(503, True), (403, False)])
+async def test_libraries_skipped_because_the_drives_were_not_listed_are_named(run, store, backends, status, owed):
+    """Site Assets is no drive in Graph. Only the list of drives tells it from the libraries the drive pass reads."""
+    _with_list(run.site, [], template="documentlibrary", base_type=1)
+    calls, listed = [], run.site.list_sharepoint_site_drives
+    request = httpx.Request("GET", "https://graph.microsoft.com/v1.0/sites/s/drives")
+
+    async def drives(site):
+        calls.append(site)
+        if len(calls) == 3:   # the third reader is the list pass
+            raise httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(status, request=request))
+        return await listed(site)
+
+    run.site.list_sharepoint_site_drives = drives
+    await run.turn()
+    extra = await _extra(store, run.scope.snapshot_id)
+    ((kind, (count, names)),) = _gaps(extra).items()
+    assert (kind, count) == (f"part_not_read_{status}", 1) and names[0].endswith("that are not document drives")
+    assert ("degraded_reason" in extra) == owed
