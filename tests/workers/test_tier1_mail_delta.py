@@ -384,7 +384,7 @@ def test_delta_path_resumes_stored_folders_and_heals_partial_history():
     """Shared/room mailboxes get the USER_MAIL resume + heal fixes (test VM 2026-12-05)."""
     body = _method_src("_backup_mailbox_delta")
     assert "folders_drained_earlier(" in body and "to_drain = [f for f in fids if f not in earlier]" in body
-    assert "record_folder_drained(" in body and 'not res.get("tombstoned")' in body
+    assert "record_folder_drained(" in body and 'deletions=bool(res.get("tombstoned"))' in body
     assert "messages_awaiting_attachments(" in body and "_mail_attachments_to_heal(" in body
     assert "attachment_only=att_candidates + attachment_only" in body
     assert "on_page=lambda msgs, f=f: _store_page(f, msgs)" in body   # pages stored as read

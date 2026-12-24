@@ -7,6 +7,11 @@ of the SAME snapshot drained and persisted in full is recorded here with its cur
 reports it exactly as that turn did (same cursor, same fresh/resumed origin) and re-queues only its
 messages still waiting for attachments. A folder whose rows are no longer all there is read again.
 A folder paused part way records the next page to read (record_folder_page) the same way.
+
+A folder whose read saw deletions is read again until the deletions are in the restore point: the carry that leaves
+them out is done (mail_read_is_over), or a part of the mailbox noted them for it. From then on nothing is read
+again: a change found later would meet the carried rows, or undo a deletion. The turn that finishes the run then
+needs that folder's cursor too, so it is recorded beside the others (``deletions``).
 """
 from __future__ import annotations
 
@@ -43,17 +48,69 @@ async def _earlier(session, snapshot_id, key, field, folder_paths) -> dict:
     return {f: r for f, r in rec.items() if counts.get(folder_paths[f] or "", 0) >= int(r.get("rows") or 0)}
 
 
-async def record_folder_drained(session, snapshot_id, folder_id, *, token, rows, fresh):
+async def record_folder_drained(session, snapshot_id, folder_id, *, token, rows, fresh, deletions=False):
     """Folder ``folder_id`` was drained in full and its ``rows`` messages are stored in the
-    in-progress snapshot; ``fresh`` = read from scratch (no cursor, or its cursor was evicted)."""
-    await _record(session, snapshot_id, "mail_drained_folders", folder_id,
+    in-progress snapshot; ``fresh`` = read from scratch (no cursor, or its cursor was evicted).
+    ``deletions``: the read saw some, a key of its own (older builds must not take it for a finished folder)."""
+    await _record(session, snapshot_id, "mail_drained_with_deletions" if deletions else "mail_drained_folders", folder_id,
                   {"token": token, "rows": int(rows), "fresh": bool(fresh)})
 
 
-async def folders_drained_earlier(session, snapshot_id, folder_paths) -> dict:
+async def folders_drained_earlier(session, snapshot_id, folder_paths, *, read_is_over=False) -> dict:
     """``{folder_id: record}`` for the planned folders (``folder_paths``: id -> path) an earlier turn
-    of this in-progress snapshot stored in full, when at least that many rows still carry the path."""
-    return await _earlier(session, snapshot_id, "mail_drained_folders", "token", folder_paths)
+    of this in-progress snapshot stored in full, when at least that many rows still carry the path.
+    ``read_is_over``: also the folders whose read saw deletions (they are in the restore point by now)."""
+    found = await _earlier(session, snapshot_id, "mail_drained_folders", "token", folder_paths)
+    if read_is_over:
+        found = {**await _earlier(session, snapshot_id, "mail_drained_with_deletions", "token", folder_paths), **found}
+    return found
+
+
+def mail_read_is_over(snapshot) -> bool:
+    """An earlier turn of this run already carried the unchanged mail into ``snapshot`` (as loaded when this turn
+    started): an overlay, a pointer, or a full copy, which sets the mark in its own transaction. A full copy of a build
+    without the mark shows by the Recovery stamp it inherited; a run that began without cursors carries nothing."""
+    extra = getattr(snapshot, "extra_data", None) or {}
+    return bool(getattr(snapshot, "overlay_base_id", None) or getattr(snapshot, "reuse_of_snapshot_id", None)
+                or extra.get("mail_carried")
+                or (getattr(snapshot, "inventory_stamp", None) == 1
+                    and (extra.get("mail_bootstrap_origin") or {}).get("cursor_free") is not True))
+
+
+async def cursors_moved_by_an_open_turn(session, snapshot_id) -> set:
+    """Folder keys whose saved cursor is younger than this in-progress snapshot. Cursors move when a turn is done; a
+    worker of an older build moved them while it read, and kept the deletions it saw in memory."""
+    return set(await session.scalars(text(
+        "SELECT d.folder_id FROM snapshots s JOIN mail_folder_delta d ON d.resource_id = s.resource_id "
+        "WHERE s.id = CAST(:sid AS uuid) AND d.updated_at > s.created_at"), {"sid": str(snapshot_id)}))
+
+
+async def drop_mail_rows(session, snapshot_id, ids) -> None:
+    """Messages this run stored and then found deleted, with their attachments."""
+    await session.execute(text("""
+        DELETE FROM snapshot_items
+        WHERE snapshot_id = :sid
+          AND (
+            (item_type = 'EMAIL' AND external_id = ANY(:ids))
+            OR (item_type = 'EMAIL_ATTACHMENT' AND
+                COALESCE(parent_external_id, split_part(external_id, '::', 1)) = ANY(:ids))
+          )
+    """), {"sid": snapshot_id, "ids": sorted(ids)})
+
+
+async def drop_mail_rows_not_listed(session, snapshot_id, folder_path, listed) -> int:
+    """A later turn read a folder again from the run's own cursor, all of it (``listed``: the messages it was given).
+    A message an earlier turn stored there that is not among them came and went in between: Microsoft need not name
+    a deletion of something this cursor never saw."""
+    m = nul_safe_metadata("e")
+    stored = await session.scalars(text(
+        "SELECT e.external_id FROM snapshot_items e WHERE e.snapshot_id = CAST(:sid AS uuid) AND e.item_type = 'EMAIL' "
+        f"AND e.folder_path = :path AND COALESCE({m}->>'source_mailbox', 'primary') = 'primary'"),
+        {"sid": str(snapshot_id), "path": folder_path or ""})
+    gone = set(stored) - set(listed)
+    if gone:
+        await drop_mail_rows(session, snapshot_id, gone)
+    return len(gone)
 
 
 async def record_folder_page(session, snapshot_id, folder_id, *, next_link, rows, fresh):

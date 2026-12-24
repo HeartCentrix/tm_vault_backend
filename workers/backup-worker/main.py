@@ -1880,6 +1880,9 @@ async def _carry_forward_prior_mail_snapshot_items(
         r2 = await s.execute(text(attachment_sql), params)
         from shared.snapshot_reuse import stamp_from_prior
         await stamp_from_prior(s, target_snapshot_id, prior_id)
+        await s.execute(text(   # mail_turn_resume.mail_read_is_over
+            "UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+            "|| jsonb_build_object('mail_carried', true))::json WHERE id = :tsid"), params)
         await s.commit()
         copied = (r1.rowcount or 0) + (r2.rowcount or 0)
         try:
@@ -7481,8 +7484,12 @@ class BackupWorker:
         evict_reason: str = "Graph 410 resyncRequired",
         quiet_held_back: bool = False,
         evict_result: Optional[Dict[str, Any]] = None,
+        hold_on: Any = None,
     ) -> Dict[str, str]:
         """Write a USER_MAIL run's cursors + fingerprints through ONE gate.
+
+        `hold_on` (the run's snapshot): keep this write on it; `_capture_one`
+        does it once the attachments are stored.
 
         `evict_result` (optional dict) receives {"ok": bool, "keys": [...]}
         describing whether the eviction DELETEs landed — rewinds need it.
@@ -7533,6 +7540,12 @@ class BackupWorker:
                 f"folder {_fid[:8]} cursor held back — "
                 f"drain/persist incomplete"
             )
+        if hold_on is not None:
+            hold_on._mail_cursor_state = dict(
+                resource_id=resource_id, new_tokens=gated, ok_token_keys=ok_token_keys, drained_fids=drained_fids,
+                fingerprints_now=fingerprints_now, evicted_token_keys=evicted_token_keys,
+                write_legacy_mirror=write_legacy_mirror, evict_reason=evict_reason)
+            return gated
         # Poisoned cursors to delete outright. Order matters: compute the
         # difference against `gated` so a folder the re-walk rescued keeps
         # its brand-new token instead of being wiped by its own eviction.
@@ -9291,6 +9304,31 @@ class BackupWorker:
                         snapshot, mail_existing_tokens, folder_tree.keys(),
                         cursor_read_ok=_mail_cursor_read.get("ok") is True, recheck=_mail_recheck,
                     )
+                    from shared.mail_turn_resume import (
+                        cursors_moved_by_an_open_turn, drop_mail_rows, drop_mail_rows_not_listed,
+                        folder_pages_earlier, folders_drained_earlier, mail_read_is_over, messages_awaiting_attachments,
+                        record_folder_drained, record_folder_page,
+                    )
+                    from shared.provider_work import current_claim
+                    _mail_claim = current_claim()
+                    # A part's first claim is its first turn; a whole mailbox's first turn notes where it began.
+                    _mail_later_turn = snapshot is not None and (
+                        _mail_claim is None or _mail_claim.parent_token != 1
+                        if (message or {}).get("partitionId")
+                        else "mail_bootstrap_origin" in (getattr(snapshot, "extra_data", None) or {}))
+                    # Reading is over once the unchanged mail is in, or this part noted its deletions for that.
+                    # What is left are attachments and the closing; later changes come with the next run.
+                    _mail_read_over = _mail_later_turn and bool(
+                        (message or {}).get("carryNoted") if (message or {}).get("partitionId")
+                        else mail_read_is_over(snapshot))
+                    if _mail_later_turn and not _mail_read_over and _COPY_CAPTURE_LEAF.get() is None:
+                        async with async_session_factory() as _mv:
+                            _moved = await cursors_moved_by_an_open_turn(_mv, snapshot.id)
+                            _moved &= set(((message or {}).get("partitionFilter") or {}).get("folderIds") or folder_tree)
+                            _moved -= set(await folders_drained_earlier(_mv, snapshot.id, {
+                                f: folder_tree.get(f) or "" for f in _moved}))
+                        for _f in _moved:   # its deletions are lost: read it from the start
+                            mail_existing_tokens.pop(_f, None)
                     mail_new_tokens: Dict[str, str] = {}
                     # Folders whose drain finished cleanly AND whose pages
                     # all persisted. ONLY these may have their fingerprint
@@ -9418,6 +9456,8 @@ class BackupWorker:
                         f"legacy_fallback={_fp_fallback_count})"
                     )
 
+                    if _mail_read_over:
+                        mail_folder_ids = []   # set below, from the earlier turn's records
                     # ── Cross-replica partition split (Phase 3.2b) ──
                     # Same two-role design as USER_CHATS:
                     # 1) Coordinator: no partitionFilter → if mailbox
@@ -9462,9 +9502,9 @@ class BackupWorker:
                         )
                     else:
                         _drain_fids = [f for f in mail_folder_ids if f]
-                        if self._should_partition_mail(
-                            _drain_fids, folder_tree_full,
-                        ):
+                        # Handed out by an earlier turn: its parts own the mailbox, however little is left to read.
+                        if ((getattr(snapshot, "extra_data", None) or {}).get("partitioned")
+                                or self._should_partition_mail(_drain_fids, folder_tree_full)):
                             # Assign unchanged retry folders to exactly one shard. They
                             # still pass through the normal delta fingerprint gate there.
                             _drain_fids.extend(sorted(set(_mail_recheck.get("messages", {}).values())
@@ -9905,7 +9945,9 @@ class BackupWorker:
                                 if _use_subshards:
                                     await _drain_subsharded_baseline()
                                 else:
-                                    await _drain_pages_persist(url, params, record_pages=True)
+                                    # A later turn's answer replaces what an earlier one stored of the folder.
+                                    await _drain_pages_persist(url, params, record_pages=True,
+                                                               replace_existing=_mail_later_turn)
                             except Exception as e:
                                 _folder_walk_ok = False
                                 fid_disp = fid[:8] if fid else "__all__"
@@ -10051,6 +10093,15 @@ class BackupWorker:
                             # advanced and we want to checkpoint it.
                             _folder_persisted_ok = True
 
+                        if (_mail_later_turn and fid and _folder_walk_ok and _folder_persisted_ok
+                                and (not _part or _part_restarted) and _COPY_CAPTURE_LEAF.get() is None):
+                            try:
+                                async with _mail_persist_db_gate(), async_session_factory() as _unlisted:
+                                    await drop_mail_rows_not_listed(_unlisted, snapshot.id, folder_path_val, _seen_mail_ids)
+                                    await _unlisted.commit()
+                            except Exception as _unlisted_err:
+                                _folder_walk_ok = _folder_persisted_ok = False
+                                print(f"[{self.worker_id}] [USER_MAIL] cleanup after an earlier turn failed: {_unlisted_err}")
                         if _folder_tombstoned_ids:
                             # A message can be deleted after its bucket body was
                             # captured. Remove only this run's inventory after
@@ -10059,15 +10110,7 @@ class BackupWorker:
                             if _mail_streaming_enabled:
                                 try:
                                     async with _mail_persist_db_gate(), async_session_factory() as _deleted:
-                                        await _deleted.execute(text("""
-                                            DELETE FROM snapshot_items
-                                            WHERE snapshot_id = :sid
-                                              AND (
-                                                (item_type = 'EMAIL' AND external_id = ANY(:ids))
-                                                OR (item_type = 'EMAIL_ATTACHMENT' AND
-                                                    COALESCE(parent_external_id, split_part(external_id, '::', 1)) = ANY(:ids))
-                                              )
-                                        """), {"sid": snapshot.id, "ids": sorted(_folder_tombstoned_ids)})
+                                        await drop_mail_rows(_deleted, snapshot.id, _folder_tombstoned_ids)
                                         await _deleted.commit()
                                 except Exception as _delete_err:
                                     _folder_walk_ok = False
@@ -10129,69 +10172,16 @@ class BackupWorker:
                                     f"{_bump_err}"
                                 )
 
-                        # Resume checkpoint: persist THIS folder's
-                        # deltaLink to the resource right now (only
-                        # when the items are safely in DB). If the
-                        # worker dies, the next session reads
-                        # mail_delta_tokens_by_folder[fid] and
-                        # resumes the deltaLink — so this folder
-                        # skips straight to "what's new since last
-                        # cursor" instead of re-pulling everything.
-                        # Folders whose persist failed get a full
-                        # re-drain, idempotent via the UNIQUE
-                        # (snapshot_id, external_id, item_type)
-                        # constraint on EMAIL rows.
-                        # Only a shard (a failed shard's payload folders are
-                        # rewound) or a copy capture (staged on the snapshot):
-                        # a whole-resource run with copy work off that dies is
-                        # never a prior, so a cursor moved here would skip its
-                        # rows next run. Its final gate persists the cursors.
-                        if delta_out and _folder_walk_ok and _folder_persisted_ok and (
-                            _running_as_mail_shard or _COPY_CAPTURE_LEAF.get() is not None
-                        ):
-                            # Atomic per-row UPSERT — the safe write
-                            # under concurrent folder drains AND
-                            # cross-replica mail partitions. Replaces
-                            # the JSON-dict RMW that used to race here.
+                        # With copy work the snapshot notes the folder's cursor
+                        # here: a first backup resumes from it. The mailbox's
+                        # own cursors move once the attachments are stored
+                        # (_capture_one). Moved here, a turn stopped later left
+                        # them past deletions that only it had seen.
+                        if (delta_out and _folder_walk_ok and _folder_persisted_ok
+                                and _COPY_CAPTURE_LEAF.get() is not None):
                             await self._upsert_mail_folder_delta(
-                                resource.id,
-                                fid or "__all__",
-                                delta_out,
+                                resource.id, fid or "__all__", delta_out,
                             )
-                            try:
-                                async with async_session_factory() as _ck:
-                                    _r = await _ck.get(Resource, resource.id)
-                                    if _r is not None:
-                                        # Dual-write transition: keep
-                                        # the legacy dict in sync for
-                                        # one release so a quick
-                                        # rollback can still read its
-                                        # tokens. The RMW pattern
-                                        # remains here because the new
-                                        # table is the authoritative
-                                        # read path — racing dict
-                                        # writes can no longer cause
-                                        # incorrect cursors.
-                                        _ed = dict(_r.extra_data or {})
-                                        _toks = dict(
-                                            _ed.get("mail_delta_tokens_by_folder") or {}
-                                        )
-                                        _toks[fid or "__all__"] = delta_out
-                                        _ed["mail_delta_tokens_by_folder"] = _toks
-                                        # If we had a legacy whole-mailbox
-                                        # token from a prior version, retire
-                                        # it once any per-folder cursor
-                                        # exists — it's now superseded.
-                                        _ed.pop("mail_delta_token", None)
-                                        _r.extra_data = _ed
-                                        await _ck.commit()
-                            except Exception as _ck_err:
-                                print(
-                                    f"[{self.worker_id}] [USER_MAIL] "
-                                    f"folder {fid[:8] if fid else '__all__'} "
-                                    f"per-folder cursor checkpoint "
-                                    f"failed: {_ck_err}"
-                                )
 
                         # Fingerprint eligibility. Requires BOTH a complete
                         # walk and a complete persist — a folder that threw
@@ -10207,18 +10197,18 @@ class BackupWorker:
                             _folder_persisted_ok or not _mail_streaming_enabled
                         ):
                             _mail_folders_drained_ok.add(fid)
-                        # Not a folder whose read saw deletions: the carry-forward must
-                        # get those tombstones again, so a resumed turn re-reads it.
-                        if (fid and delta_out and _folder_walk_ok and _folder_persisted_ok
-                                and not _folder_tombstoned_ids
-                                and _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None):
+                        # A folder whose read saw deletions is noted apart: the carry-forward
+                        # must get those tombstones again, so a resumed turn re-reads it
+                        # unless the carry is done.
+                        if fid and delta_out and _folder_walk_ok and _folder_persisted_ok and _mail_streaming_enabled:
                             try:
                                 async with async_session_factory() as _rf:
                                     await record_folder_drained(
                                         _rf, snapshot.id, fid, token=delta_out,
                                         rows=(0 if _part_restarted else int((_part or {}).get("rows") or 0)) + len(local_out),
                                         fresh=(not mail_existing_tokens.get(_tok_key)
-                                               or _tok_key in _mail_folders_token_evicted))
+                                               or _tok_key in _mail_folders_token_evicted),
+                                        deletions=bool(_folder_tombstoned_ids))
                                     await _rf.commit()
                             except Exception as _rf_err:
                                 print(f"[{self.worker_id}] [USER_MAIL] folder {fid[:8]} resume "
@@ -10252,14 +10242,20 @@ class BackupWorker:
                             if isinstance(r, list):
                                 out.extend(r)
 
-                    from shared.mail_turn_resume import (
-                        folder_pages_earlier, folders_drained_earlier, messages_awaiting_attachments,
-                        record_folder_drained, record_folder_page,
-                    )
                     _mail_drained_earlier: Dict[str, Dict[str, Any]] = {}
                     _mail_part_read: Dict[str, Dict[str, Any]] = {}
                     _mail_resumed_paths: List[str] = []
-                    if _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None:
+                    if _mail_read_over:
+                        _mine = {f: folder_tree.get(f) or "" for f in (
+                            _shard_folder_ids if _running_as_mail_shard else folder_tree) if f}
+                        async with async_session_factory() as _rs:
+                            _mail_drained_earlier = await folders_drained_earlier(
+                                _rs, snapshot.id, _mine, read_is_over=True)
+                        mail_folder_ids = list(_mail_drained_earlier)
+                        _mail_resumed_paths = list(_mine.values())   # their attachments may be open
+                        print(f"[{self.worker_id}] [USER_MAIL] {user_label_mail}: read by an earlier turn — closing "
+                              f"this run; what changed since comes with the next one")
+                    elif _mail_streaming_enabled and _COPY_CAPTURE_LEAF.get() is None:
                         try:
                             async with async_session_factory() as _rs:
                                 _paths = {f: folder_tree.get(f) or "" for f in mail_folder_ids if f}
@@ -10306,7 +10302,8 @@ class BackupWorker:
                     # unpartitioned run or partition 0. Its rows are never carried by the primary carry
                     # below (source_mailbox <> primary), so they are written here, before it.
                     _mail_recoverable_cands: List[tuple] = []
-                    if _mail_streaming_enabled and (
+                    # A run that points at the last backup owns no rows.
+                    if _mail_streaming_enabled and not getattr(snapshot, "reuse_of_snapshot_id", None) and (
                             not _running_as_mail_shard or int((message or {}).get("partitionIndex") or 0) == 0):
                         _mail_recoverable_cands = await self._usermail_recoverable_tier(
                             graph_client, resource, snapshot, tenant, user_id, message)
@@ -10332,6 +10329,10 @@ class BackupWorker:
                     _mail_lost = {
                         _p: _mail_items_in.get(_p, 0) for _p in (
                             folder_tree.get(_f) or (_f[:8] if _f else "__all__") for _f in _mail_folders_missing)}
+                    if _mail_read_over:   # what the turn that read could not read
+                        _mail_lost = dict((((message or {}).get("carryNoted") or {}).get("lost_folders") if _running_as_mail_shard
+                                           else (snapshot.extra_data or {}).get("mail_folders_unread")) or {})
+                        _mail_folders_missing = set(_mail_lost)
                     _mail_ok_token_keys = {
                         (f or "__all__") for f in _mail_folders_drained_ok
                     }
@@ -10357,7 +10358,7 @@ class BackupWorker:
                     # Stage only the affected parents before carry can reuse the old
                     # inventory. Fresh folder reads and new delta rows own their work.
                     _retry_mail = []
-                    if _mail_recheck.get("messages"):
+                    if _mail_recheck.get("messages") and not _mail_read_over:
                         from shared.mail_snapshot_reuse import stage_attachment_rechecks
                         _eligible = set(mail_existing_tokens) - _mail_folders_token_evicted
                         if _running_as_mail_shard:
@@ -10369,7 +10370,9 @@ class BackupWorker:
                         print(f"[{self.worker_id}] [USER_MAIL] attachment_recheck snapshot={snapshot.id} "
                               f"messages={len(_retry_mail)}")
                     _mail_carry_failed = False
-                    if _running_as_mail_shard:
+                    if _mail_read_over:
+                        _cf_excluded = []   # carried, or noted for the carry, by the turn that read
+                    elif _running_as_mail_shard:
                         # Partition shards see only THEIR folders' tombstones
                         # and exclusions; a shard-local copy against the shared
                         # parent snapshot would resurrect mail deleted in
@@ -10421,6 +10424,9 @@ class BackupWorker:
                                     f"not stamped: {_flag_err}"
                                 )
                     elif mail_carry_forward_enabled() and _cf_excluded is not None:
+                        if _mail_lost or (snapshot.extra_data or {}).get("mail_folders_unread"):
+                            # For a turn that finds the carry done, reads nothing and could not tell.
+                            await self._patch_snapshot_extra_data(snapshot.id, {"mail_folders_unread": _mail_lost})
                         # Nothing changed anywhere (no folder re-bootstrapped,
                         # missing or evicted, no delete, no message, no row):
                         # point at the prior snapshot instead of copying it.
@@ -10553,7 +10559,10 @@ class BackupWorker:
                         resource.id,
                         new_tokens=mail_new_tokens,
                         ok_token_keys=_mail_ok_token_keys,
-                        drained_fids=_drained_fids,
+                        # Not for a folder an earlier turn read: today's counts
+                        # can hold mail newer than its cursor, and the next run
+                        # would skip the folder as unchanged.
+                        drained_fids=set(_drained_fids) - set(_mail_drained_earlier),
                         fingerprints_now=folder_fingerprints_now,
                         evicted_token_keys=_mail_folders_token_evicted,
                         evict_reason=(
@@ -10563,6 +10572,8 @@ class BackupWorker:
                         ),
                         quiet_held_back=bool(_mail_carry_failed or _cancelled),
                         evict_result=_inline_er,
+                        # Copy work keeps them on the snapshot itself.
+                        hold_on=snapshot if _mail_ok_token_keys and _COPY_CAPTURE_LEAF.get() is None else None,
                     )
                     if (
                         (_mail_carry_failed or _cancelled)
@@ -10609,7 +10620,7 @@ class BackupWorker:
                         _mail_persisted_total, len(out),
                     )
                     _mail_status, _mail_reason = evaluate_drain_honesty(
-                        planned=len(mail_folder_ids),
+                        planned=len(mail_folder_ids) + (len(_mail_lost) if _mail_read_over else 0),
                         drained_ok=len(_mail_folders_drained_ok),
                         failed=len(_mail_folders_missing),
                         suppressed=len(_mail_folders_refused),
@@ -15797,6 +15808,11 @@ class BackupWorker:
                         current_job_id=job_id,
                     )
                     snap = await session.get(Snapshot, snapshot.id)
+                    # Mail and attachments are stored: the cursors may move past them. A worker stopped from here on
+                    # is followed by one that reads nothing again, so the restore point and the cursors stay in step.
+                    _mail_cursors = getattr(snapshot, "_mail_cursor_state", None)
+                    if _mail_cursors and snap is not None:
+                        await self._persist_mail_delta_state(**_mail_cursors)
                     if snap is None:
                         # A sweeper finished tearing this snapshot down
                         # mid-run (cancel/orphan cleanup) — nothing to
@@ -15818,10 +15834,22 @@ class BackupWorker:
                         # Kept as ONE decision site: an inline copy of those
                         # guards is what let a half-applied fix pass a green
                         # suite — see test_inline_finalize_wiring.
-                        _settled = await self._settle_inline_snapshot_finalize(
-                            session, snap, resource,
-                        )
-                        await session.commit()
+                        _lost = False
+                        try:
+                            _settled = await self._settle_inline_snapshot_finalize(
+                                session, snap, resource,
+                            )
+                            await session.commit()
+                            _lost = bool(_mail_cursors) and snap.status in (
+                                SnapshotStatus.FAILED, SnapshotStatus.PENDING_DELETION)   # cancelled at the last moment
+                        except Exception:
+                            _lost = bool(_mail_cursors)
+                            raise
+                        finally:
+                            if _lost:   # no restore point holds this mail: give the cursors back
+                                _keys = {str(k) for k in _mail_cursors["ok_token_keys"]}
+                                if not await self._rewind_partitioned_mail_state(resource.id, _keys):
+                                    await self._append_resource_pending_evictions(resource.id, _keys)
 
                     # Resource last-backup stamping: a partitioned run stamps
                     # counts here (its terminal status lands later via the
@@ -22583,6 +22611,7 @@ class BackupWorker:
             "partitionId": str(partition_id),
             "partitionIndex": partition_index,
             "partitionTotal": total_partitions,
+            "carryNoted": payload.get("carry_forward"),   # by an earlier turn of this part
         }
 
         tenant_sem = await self._acquire_tenant_slot(str(tenant_id))
@@ -31253,17 +31282,22 @@ class BackupWorker:
         # Folders an earlier, paused turn of THIS snapshot drained and stored in full: reported as
         # that turn did (its cursor), not read again (shared/mail_turn_resume.py).
         from shared.mail_turn_resume import (
-            folder_pages_earlier, folders_drained_earlier, messages_awaiting_attachments,
-            record_folder_drained, record_folder_page,
+            drop_mail_rows, drop_mail_rows_not_listed, folder_pages_earlier, folders_drained_earlier,
+            mail_read_is_over, messages_awaiting_attachments, record_folder_drained, record_folder_page,
         )
+        # The unchanged mail is in already: this run's reading is over (as USER_MAIL), only its closing is left.
+        read_over = mail_read_is_over(snapshot)
+        if getattr(snapshot, "reuse_of_snapshot_id", None):
+            backup_archive = backup_recoverable = False   # a run that points at the last backup owns no rows
+        listed_ids: Dict[str, Set[str]] = {}
         earlier: Dict[str, Dict[str, Any]] = {}
         # Folders an earlier turn stopped inside: read on from the next page it had not stored.
         part_read: Dict[str, Dict[str, Any]] = {}
         try:
             async with async_session_factory() as _rs:
-                earlier = await folders_drained_earlier(_rs, snapshot.id, primary_tree)
+                earlier = await folders_drained_earlier(_rs, snapshot.id, primary_tree, read_is_over=read_over)
                 part_read = {f: r for f, r in (await folder_pages_earlier(_rs, snapshot.id, primary_tree)).items()
-                             if f not in earlier}
+                             if f not in earlier and not read_over}
         except Exception as _rs_err:
             print(f"[{self.worker_id}]   [TIER1-MAIL] resume state unreadable (reading every folder): {_rs_err}")
         if earlier:
@@ -31272,6 +31306,9 @@ class BackupWorker:
             print(f"[{self.worker_id}]   [TIER1-MAIL] resuming {len(part_read)} folder(s) part way: "
                   f"{sum(int(r.get('rows') or 0) for r in part_read.values())} message(s) already stored")
         to_drain = [f for f in fids if f not in earlier]
+        if read_over:
+            to_drain = []
+        later_turn = await _stored_by_an_earlier_turn(snapshot.id, "EMAIL")
         # Pages are stored while the folders are read: a cancelled job must stop before any write.
         await _raise_if_job_cancelled(getattr(snapshot, "job_id", None))
         held_fids: Set[str] = set()
@@ -31282,6 +31319,7 @@ class BackupWorker:
         compiled_excl = self._compile_exclusions(exclusions) if exclusions else None
 
         async def _store_page(fid: str, msgs: List[Dict[str, Any]]) -> None:
+            listed_ids.setdefault(fid, set()).update(str(m.get("id")) for m in msgs)
             for m in msgs:
                 m["_source_mailbox"] = "primary"
                 m["_source_folder_id"] = fid
@@ -31326,16 +31364,22 @@ class BackupWorker:
                 res["refused"] = await self._refused_hidden_folder(
                     graph_client, user_id, snapshot, primary_tree, f, res["error"])
             resource_progress.progress("mail folders", advance=1, total=len(to_drain))
+            if res.get("ok") and (res.get("tombstoned") or (later_turn and (f not in part_read or res.get("restarted")))):
+                async with async_session_factory() as _dr:
+                    if later_turn and (f not in part_read or res.get("restarted")):
+                        await drop_mail_rows_not_listed(_dr, snapshot.id, primary_tree.get(f), listed_ids.get(f, ()))
+                    await drop_mail_rows(_dr, snapshot.id, res.get("tombstoned") or ())
+                    await _dr.commit()
             # Recorded the moment this folder is stored, so a turn killed while other folders are
             # still being read resumes past it (not after the whole mailbox was read).
-            if (isinstance(res, dict) and res.get("ok") and res.get("delta_token") and not res.get("tombstoned")
+            if (isinstance(res, dict) and res.get("ok") and res.get("delta_token")
                     and f not in stream_failed):
                 try:
                     async with async_session_factory() as _rf:
                         await record_folder_drained(
                             _rf, snapshot.id, f, token=res["delta_token"],
                             rows=_rows_so_far(f, bool(res.get("restarted"))),
-                            fresh=not saved.get(f) or bool(res.get("evicted")))
+                            fresh=not saved.get(f) or bool(res.get("evicted")), deletions=bool(res.get("tombstoned")))
                         await _rf.commit()
                 except Exception as _rf_err:
                     print(f"[{self.worker_id}]   [TIER1-MAIL] folder {f[:8]} resume record failed: {_rf_err}")
@@ -31352,10 +31396,11 @@ class BackupWorker:
         for _r in _drained.values():
             if isinstance(_r, BaseException) and not isinstance(_r, Exception):
                 raise _r
-        drains = [_drained[f] if f not in earlier else {
-            "ok": True, "delta_token": earlier[f]["token"], "messages": [], "tombstoned": set(),
+        unread = set((snapshot.extra_data or {}).get("mail_folders_unread") or ()) if read_over else set()
+        drains = [_drained[f] if f in _drained else {
+            "ok": f not in unread, "delta_token": (earlier.get(f) or {}).get("token"), "messages": [], "tombstoned": set(),
             # A folder read from scratch earlier stays a fresh read even if a saved cursor exists.
-            "evicted": bool(earlier[f].get("fresh") and saved.get(f)),
+            "evicted": bool((earlier.get(f) or {}).get("fresh") and saved.get(f)),
         } for f in fids]
 
         items: List[Dict[str, Any]] = []
@@ -31424,11 +31469,11 @@ class BackupWorker:
         # Attachment work an earlier turn left for the folders skipped above, and attachments a
         # PARTIAL backup in this mailbox's history never captured.
         attachment_only: List[Dict[str, Any]] = []
-        if earlier or part_read:
+        if earlier or part_read or read_over:
             try:
                 async with async_session_factory() as _ps:
                     waiting = await messages_awaiting_attachments(
-                        _ps, snapshot.id, [primary_tree.get(f) or "" for f in (*earlier, *part_read)])
+                        _ps, snapshot.id, [primary_tree.get(f) or "" for f in (fids if read_over else (*earlier, *part_read))])
                 # A part-read folder's pages stored this turn are already queued (att_candidates).
                 queued = {c.get("id") for c in att_candidates}
                 attachment_only += [m for m in waiting if m.get("id") not in queued]
@@ -31499,7 +31544,12 @@ class BackupWorker:
         carry_failed = False
         fresh_complete = {f for f in bootstrapped if f in ok_keys}
         keep_fids = sorted(set(primary_tree) - fresh_complete)
-        if saved and keep_fids and mail_carry_forward_enabled():
+        if not read_over and (failed or (getattr(snapshot, "extra_data", None) or {}).get("mail_folders_unread")):   # as USER_MAIL
+            await self._patch_snapshot_extra_data(
+                snapshot.id, {"mail_folders_unread": [f for f in failed if f in primary_tree]})
+        if read_over:
+            pass
+        elif saved and keep_fids and mail_carry_forward_enabled():
             try:
                 # Nothing changed (no message, delete, failed/evicted/bootstrapped
                 # or vanished folder, no row): point at the prior, don't copy.
@@ -31605,7 +31655,8 @@ class BackupWorker:
                 **mail_folder_gaps(_lost if drain_failed or persist_failed_fids else {}),
                 **({"mail_carry_forward_failed": True} if carry_failed else {}),
             }
-            if not ok_keys and fresh_count == 0 and carried == 0 and not secondary_stats.get("carried_secondary"):
+            if (not ok_keys and fresh_count == 0 and carried == 0 and not read_over
+                    and not secondary_stats.get("carried_secondary")):
                 raise RuntimeError(
                     f"tier1 mail delta: every folder drain failed and nothing "
                     f"could be carried forward ({resource.display_name})"
@@ -31906,6 +31957,12 @@ class BackupWorker:
 
             if db_items:
                 async with async_session_factory() as session:
+                    # An earlier turn stored another version of these.
+                    changed = [r["external_id"] for r in db_items if r["external_id"] in _stored]
+                    if changed:
+                        await session.execute(text(
+                            "DELETE FROM snapshot_items WHERE snapshot_id = :sid AND item_type = 'EMAIL' "
+                            "AND external_id = ANY(:ids)"), {"sid": snapshot.id, "ids": changed})
                     # ON CONFLICT DO NOTHING on (snapshot_id, external_id,
                     # item_type): a duplicate id can no longer sink a whole
                     # 50-row batch (the helper commits).

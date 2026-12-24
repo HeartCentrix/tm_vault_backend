@@ -70,6 +70,7 @@ def _walk(monkeypatch, n_folders, latency=0.02):
     monkeypatch.setattr(mtr, "record_folder_drained", recorded)
     monkeypatch.setattr(pr, "check_provider_turn", stop)
     monkeypatch.setattr(_bw, "async_session_factory", session_factory)
+    monkeypatch.setattr(_bw, "_stored_by_an_earlier_turn", lambda *a: asyncio.sleep(0, False))
     monkeypatch.setattr(_bw, "_raise_if_job_cancelled", lambda job_id: asyncio.sleep(0))
 
     worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
