@@ -52,7 +52,7 @@ except ImportError:
 
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
 from shared import provider_error, resource_progress  # noqa: E402
-from shared.capture_gaps import CaptureGaps  # noqa: E402
+from shared.capture_gaps import CaptureGaps, KEY as CAPTURE_GAPS_KEY, merged as merged_gaps  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
 
 # This worker logs via print(); shared.* modules log via logging. Without a
@@ -2702,6 +2702,18 @@ def _malware_blocked(err_text: str) -> bool:
     (tmv-a 2026-12-11, eicar.txt): never served, so a skip, not a failure to retry."""
     from shared.chat_capture_graph import MALWARE_DETECTED
     return _extract_http_status(err_text or "") == 403 and MALWARE_DETECTED in err_text
+
+
+def _note_file(gaps, result) -> bool:
+    """Name what the backup of one file (``result`` of backup_single_file) left out. True: its permissions are still owed,
+    so its drive has to be listed again."""
+    kind = {"skipped_malware": "malware", "skipped_not_downloadable": "no_download"}.get(result.get("method"))
+    if kind:
+        gaps.add(result.get("file_name"), kind=kind)
+    unread, owed = result.get("permissions_error"), gaps.owed
+    if isinstance(unread, Exception):
+        gaps.add(f"Sharing permissions of {result.get('file_name')}", unread)
+    return gaps.owed > owed
 
 
 class OneDriveFilesPartlyFailed(EnumerationFailed):
@@ -19420,6 +19432,29 @@ class BackupWorker:
         snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
         return True
 
+    async def _note_gaps(self, snapshot, gaps, scope: str = "") -> None:
+        """Name ``gaps`` (shared/capture_gaps) on the snapshot; what is owed settles it PARTIAL. ``scope``: the shard or step
+        that found them, whose repeated note replaces its first one. The row is locked: shards add to one note."""
+        if not gaps.note() or snapshot is None:
+            return
+        async with async_session_factory() as s:
+            from shared.copy_workflow import verify_copy_resume
+            if not await verify_copy_resume(s):
+                raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before the note of a gap")
+            raw = await s.scalar(text("SELECT extra_data::jsonb->'capture_gap_scopes' FROM snapshots "
+                                      "WHERE id = :sid FOR NO KEY UPDATE"), {"sid": str(snapshot.id)})
+            scopes = {**((json.loads(raw) if isinstance(raw, str) else raw) or {}), scope: gaps.note()[CAPTURE_GAPS_KEY]}
+            note = {"capture_gap_scopes": scopes, CAPTURE_GAPS_KEY: merged_gaps(scopes.values())}
+            if gaps.owed:
+                names = [name for row in gaps.note()[CAPTURE_GAPS_KEY].values() for name in row["names"]]
+                note[SNAPSHOT_DEGRADED_REASON_KEY] = (f"{gaps.owed} part(s) not captured, asked for again by the next backup: "
+                                                      f"{', '.join(names)}")[:300]
+            await s.execute(text("UPDATE snapshots SET extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
+                                 "|| CAST(:note AS jsonb))::json WHERE id = :sid"), {"sid": str(snapshot.id), "note": json.dumps(note)})
+            await s.commit()
+        # The terminal write persists the in-memory extra_data, not row-only keys.
+        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
+
     async def _refused_hidden_folder(self, graph_client, user_id, snapshot, folder_tree, fid, exc) -> bool:
         """True, and named in the snapshot's details, when Microsoft refuses to read a hidden folder: ``exc``, and the
         same answer when the folder is asked again from its start (so a dead cursor is not a refusal). Such a folder was
@@ -23703,6 +23738,7 @@ class BackupWorker:
                 await session.commit()
 
         file_sem = asyncio.Semaphore(file_concurrency)
+        gaps = CaptureGaps()   # files Microsoft lists but does not hand out: each turn asks for all of them again
         state = {"uploaded_count": 0, "bytes_uploaded": 0, "failed_count": 0}
         updates: List[Tuple[str, str, int, str, Dict[str, Any]]] = []
         download_sources: Dict[str, Dict[str, Any]] = {}
@@ -24272,9 +24308,10 @@ class BackupWorker:
                         )
                         return
                     except RuntimeError as e:
-                        # Whiteboards, OneNote pages, cloud-native objects have a
-                        # 'file' facet but aren't downloadable — skip silently.
+                        # Whiteboards, OneNote pages, cloud-native objects have a 'file' facet but
+                        # aren't downloadable, and a site can forbid every download: named.
                         if "downloadurl" in str(e).lower() or "download url" in str(e).lower():
+                            gaps.add(file_name, kind="no_download")
                             return
                         state["failed_count"] += 1
                         print(f"[{self.worker_id}] [USER_ONEDRIVE] download-url fetch failed for {file_name}: {e}")
@@ -24441,6 +24478,7 @@ class BackupWorker:
                         return _REFETCH
                     if _malware_blocked(err_text):
                         print(f"[{self.worker_id}] [USER_ONEDRIVE] skipped {file_name}: {MALWARE_SKIP_REASON}")
+                        gaps.add(file_name, kind="malware")
                         return
                     state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] stream-backup failed for {file_name}: {err_text}")
@@ -24456,6 +24494,7 @@ class BackupWorker:
                         return _REFETCH
                     if _malware_blocked(err_msg):
                         print(f"[{self.worker_id}] [USER_ONEDRIVE] skipped {file_name}: {MALWARE_SKIP_REASON}")
+                        gaps.add(file_name, kind="malware")
                         return
                     state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] blob upload failed for {file_name}: {err_msg}")
@@ -24545,6 +24584,7 @@ class BackupWorker:
                 await flusher_task
                 await _flush_updates()
 
+        await self._note_gaps(snapshot, gaps, str((partition_record or {}).get("partition_id") or ""))
         if state["failed_count"]:
             # Files reused from an earlier run are a restore point too: only a drive with nothing
             # durable at all fails outright.
@@ -25086,7 +25126,10 @@ class BackupWorker:
                     failed_items = []
                     res_bytes = 0
 
+                    gaps = CaptureGaps()
                     for r in file_results:
+                        if isinstance(r, dict):
+                            _note_file(gaps, r)
                         if isinstance(r, Exception):
                             failed_count += 1
                             failed_items.append({"id": "unknown", "name": "unknown", "reason": str(r)})
@@ -25111,6 +25154,7 @@ class BackupWorker:
                                       f"method={r.get('method','?')} reason={r.get('reason','no reason')}")
                             res_bytes += r.get("size", 0)
 
+                    await self._note_gaps(snapshot, gaps)
                     # Store per-file outcome tracking on snapshot (use delta_tokens_json for JSON storage)
                     snapshot.delta_tokens_json = snapshot.delta_tokens_json or {}
                     snapshot.delta_tokens_json["files_total"] = len(items)
@@ -25427,13 +25471,14 @@ class BackupWorker:
             upload_result = await upload_blob_with_retry(
                 container, blob_path, b"", shard,
                 metadata={"source": "empty", "original-name": file_name})
+            unread = None
             if upload_result.get("success"):
-                await self._create_file_snapshot_item(
+                unread = await self._create_file_snapshot_item(
                     snapshot, tenant, file_id, file_name, 0, blob_path, {}, file_item, drive_id,
                     graph_client=graph_client,
                 )
             return {"success": upload_result.get("success", False), "size": 0, "method": "empty",
-                    "item_id": file_id, "file_name": file_name}
+                    "item_id": file_id, "file_name": file_name, "permissions_error": unread}
 
         # Idempotency: check if blob already exists with matching etag
         source_etag = (file_item.get("eTag") or "")[:64]
@@ -25462,7 +25507,7 @@ class BackupWorker:
             except Exception:
                 _donor = None
             if _donor:
-                await self._create_file_snapshot_item(
+                unread = await self._create_file_snapshot_item(
                     snapshot, tenant, file_id, file_name, file_size_hint, unchanged[0],
                     {"sha256": unchanged[1], "quickxor": qxh}, file_item, drive_id,
                     graph_client=graph_client,
@@ -25472,7 +25517,8 @@ class BackupWorker:
                     file_item, container, shard, source_etag,
                 )
                 return {"success": True, "size": 0, "method": "reused_unchanged",
-                        "blob_path": unchanged[0], "item_id": file_id, "file_name": file_name}
+                        "blob_path": unchanged[0], "item_id": file_id, "file_name": file_name,
+                        "permissions_error": unread}
 
         return await self._stream_file_snapshot(
             tenant, snapshot, file_item, graph_client, drive_id, file_id, file_name,
@@ -25545,7 +25591,7 @@ class BackupWorker:
                 )
             if not upload_result.get("success"):
                 raise RuntimeError(f"blob upload failed: {upload_result.get('error')}")
-            await self._create_file_snapshot_item(
+            unread = await self._create_file_snapshot_item(
                 snapshot, tenant, file_id, file_name, size, blob_path,
                 {"sha256": sha256, "quickxor": qxh}, file_item, drive_id,
                 graph_client=graph_client,
@@ -25558,7 +25604,7 @@ class BackupWorker:
 
             return {"success": True, "size": size, "method": "streaming",
                     "blob_path": blob_path, "sha256": sha256,
-                    "item_id": file_id, "file_name": file_name}
+                    "item_id": file_id, "file_name": file_name, "permissions_error": unread}
         except Exception as e:
             if _malware_blocked(str(e)):
                 print(f"[{self.worker_id}] FILE SKIP {file_name}: {MALWARE_SKIP_REASON}")
@@ -25702,14 +25748,16 @@ class BackupWorker:
         metadata["source_modified"] = file_item.get("lastModifiedDateTime") or ""
         content_hash = hashes.get("sha256") or hashes.get("quickxor") or ""
 
-        # Best-effort permission capture. Failure here doesn't fail the file
-        # backup — we'd rather have the bytes without the ACL than nothing.
+        # Permission capture. Failure here doesn't fail the file backup — we'd
+        # rather have the bytes without the ACL than nothing — and is returned.
+        permissions_error = None
         if graph_client and metadata.get("drive_id"):
             try:
                 perms = await graph_client.list_file_permissions(metadata["drive_id"], file_id)
                 if perms:
                     metadata["permissions"] = perms
             except Exception as pe:
+                permissions_error = pe
                 print(f"[{self.worker_id}]   [PERMS WARN] {file_name}: {type(pe).__name__}: {pe}")
 
         # SharePoint delta pages can return the same file twice (when a file
@@ -25783,6 +25831,7 @@ class BackupWorker:
                 flush=True,
             ),
         )
+        return permissions_error
 
     async def _replace_older_file_row(self, session, snapshot, row) -> None:
         """This snapshot already has a row of the file: an earlier turn's, or this listing's first occurrence of it.
@@ -32175,7 +32224,10 @@ class BackupWorker:
         actual_uploads = 0
         skips = {}
         failures = 0
+        gaps = CaptureGaps()
         for r in file_results:
+            if isinstance(r, dict):
+                _note_file(gaps, r)
             if isinstance(r, Exception):
                 failures += 1
                 print(f"[{self.worker_id}]   [FILE FAIL] unknown: {type(r).__name__}: {r}")
@@ -32205,7 +32257,8 @@ class BackupWorker:
 
         print(f"[{self.worker_id}]   [FILES] Done — {total_items} uploaded, {failed} failed, {total_bytes} bytes")
 
-        new_delta = files.get("@odata.deltaLink")
+        await self._note_gaps(snapshot, gaps)
+        new_delta = files.get("@odata.deltaLink") if not gaps.owed else None
         if failed:
             # Honest terminal state + cursor gate. Previously this Tier-1
             # path counted failures only in the log: complete_snapshot saw
@@ -32418,6 +32471,7 @@ class BackupWorker:
         # Carried lists stay in the base snapshot instead of being copied (shared.sp_overlay).
         sp_overlay = sp_overlay_plan() if _sp_owns_inventory else None
 
+        gaps = CaptureGaps()
         stats = {
             "drive_ok": 0, "drive_bytes": 0, "drive_fail": 0, "drive_excluded": 0,
             "rest_rows": 0, "rest_files_ok": 0, "rest_bytes": 0, "rest_fail": 0,
@@ -32919,6 +32973,8 @@ class BackupWorker:
                 except Exception as exc:
                     logger.warning("SharePoint deletion record for %s failed: %s", item.get("id"), exc)
             if isinstance(r, dict):
+                if _note_file(gaps, r):
+                    stats.setdefault("failed_drive_ids", set()).add(item.get("_drive_id"))
                 if r.get("success"):
                     stats["drive_ok"] += 1
                     stats["drive_bytes"] += r.get("size", 0)
@@ -32989,6 +33045,7 @@ class BackupWorker:
             # After the marks: an own list row identical to its base row is dropped there.
             await self._finish_sp_overlay(snapshot.id, sp_overlay)
 
+        await self._note_gaps(snapshot, gaps, str((_PARTITION_LEASE_CTX.get() or {}).get("partition_id") or "site"))
         total_items = stats["drive_ok"] + stats["list_folders"] + stats["rest_rows"]
         total_bytes = stats["drive_bytes"] + stats["rest_bytes"]
 

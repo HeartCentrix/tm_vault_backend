@@ -6330,15 +6330,9 @@ class GraphClient:
     # captures these so restored files re-establish the exact same ACL set.
 
     async def list_file_permissions(self, drive_id: str, item_id: str) -> List[Dict[str, Any]]:
-        """List ACL grants on a OneDrive/SharePoint item. Empty list on 404
-        (item gone) or 403 (no permissions to read permissions — uncommon)."""
+        """List ACL grants on a OneDrive/SharePoint item. A refusal raises: no permissions and unread ones are not the same."""
         url = f"{self.GRAPH_URL}/drives/{drive_id}/items/{item_id}/permissions"
-        try:
-            result = await self._get(url, params={"$top": "200"})
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 404):
-                return []
-            raise
+        result = await self._get(url, params={"$top": "200"})
         items = result.get("value", []) or []
         while "@odata.nextLink" in result:
             result = await self._get(result["@odata.nextLink"])

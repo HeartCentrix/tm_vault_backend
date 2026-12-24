@@ -604,11 +604,18 @@ _PART_REASON = {BACKUP: "Not read or not stored by this run; the next backup ask
                 MICROSOFT: "Microsoft refuses these parts, or no longer has them; every backup asks for them again"}
 
 
+# Reasons that say more than their side. A drive file is asked for when Microsoft lists it as changed, not by every backup.
+_PART_SAYS = {
+    "malware": "Microsoft flagged these files as malware and does not let them be downloaded; asked for again when they change",
+    "no_download": "Microsoft lists these files but offers no download for them; asked for again when they change",
+}
+
+
 def _part_rows(gaps):
-    """shared/capture_gaps: parts of a OneNote notebook or a Power BI workspace, by name."""
+    """shared/capture_gaps: parts of a workload, by name."""
     rows = [_noted(kind, None, g.get("count"), missing=g.get("count"), examples=(g.get("names") or ())[:EXCLUSION_EXAMPLES],
                    **_provider_error(g)) for kind, g in sorted(gaps.items()) if isinstance(g, dict)] if isinstance(gaps, dict) else []
-    return [{**row, "reason": _PART_REASON.get(row["side"], "Microsoft's answer for these parts does not prove a cause; every backup asks for them again")}
+    return [{**row, "reason": _PART_SAYS.get(row["kind"]) or _PART_REASON.get(row["side"], "Microsoft's answer for these parts does not prove a cause; every backup asks for them again")}
             for row in rows]
 
 
@@ -630,7 +637,7 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any, provider_errors
     10 folder groups). archiveProviderGaps: archive folders recorded as Microsoft's, any status.
     mailSourceExclusions: mailbox folders left out on purpose (Teams' copies of chats), same row form, any status.
     archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status. archiveItemErrors also
-    has the unread parts of a OneNote notebook or a Power BI workspace: the screen shows that field for any workload.
+    has what capture_gaps names, of any workload: the screen shows that field for any workload.
     chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when the run recorded them; refused chats and
     chats of another organization on any status. chatSourceExclusions counts published metadata without file bytes
     (_excluded_files). attachmentsSkipped counts missing mail attachments by reason for any status;
