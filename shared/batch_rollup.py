@@ -601,7 +601,7 @@ def _archive_item_rows(items, breakdown):
 
 
 _PART_REASON = {BACKUP: "Not read or not stored by this run; the next backup asks for these parts again",
-                MICROSOFT: "Microsoft refuses these parts, or no longer has them; every backup asks for them again"}
+                MICROSOFT: "Microsoft refuses these parts, or no longer has them; later backups ask for them again"}
 
 
 # Reasons that say more than their side. A drive file is asked for when Microsoft lists it as changed, not by every backup.
@@ -622,7 +622,7 @@ def _part_rows(gaps):
     """shared/capture_gaps: parts of a workload, by name."""
     rows = [_noted(kind, None, g.get("count"), missing=g.get("count"), examples=(g.get("names") or ())[:EXCLUSION_EXAMPLES],
                    **_provider_error(g)) for kind, g in sorted(gaps.items()) if isinstance(g, dict)] if isinstance(gaps, dict) else []
-    return [{**row, "reason": _PART_SAYS.get(row["kind"]) or _PART_REASON.get(row["side"], "Microsoft's answer for these parts does not prove a cause; every backup asks for them again")}
+    return [{**row, "reason": _PART_SAYS.get(row["kind"]) or _PART_REASON.get(row["side"], "Microsoft's answer for these parts does not prove a cause; later backups ask for them again")}
             for row in rows]
 
 

@@ -17,6 +17,7 @@ Architecture:
   Emails/Chats: Graph API → Python SDK → Azure Blob (JSON/MIME processing)
 """
 import asyncio
+import calendar
 import contextvars
 from contextlib import asynccontextmanager, contextmanager
 import functools
@@ -29169,11 +29170,11 @@ class BackupWorker:
             unlisted,
         )
         for part, exc in unlisted.values():
-            gaps.add(part, exc, ref=provider_error.note(exc, "power_bi", snapshot=snapshot.id))
+            gaps.add(part, exc, kind=_power_bi_right_missing(exc), ref=provider_error.note(exc, "power_bi", snapshot=snapshot.id))
         if not capabilities["governance_complete"]:
-            # Only Microsoft's admin scan has them, and it is closed to many apps: named, never owed.
-            owed = gaps.owed
-            gaps.add("Permissions and lineage", capabilities.pop("scan_error", None), answered=True)
+            # Only Microsoft's admin scan has them, and a tenant setting closes it to apps: named, never owed.
+            owed, exc = gaps.owed, capabilities.pop("scan_error", None)
+            gaps.add("Permissions and lineage", exc, answered=True, kind="power_bi_admin_setting" if _http_status(exc) in (401, 403) else None)
             gaps.owed = owed
 
         current_artifacts = {
@@ -29188,6 +29189,8 @@ class BackupWorker:
         bytes_added = 0
         manual_actions: List[str] = []
         unsupported_artifacts: List[str] = []
+        definitions_owed: List[str] = []   # asked for by the next run, whatever their time of day
+        owed_before = set((previous_state["latest_snapshot_extra"] or {}).get("definitions_owed") or ())
 
         # PERF #11: parallelize per-artifact payload build + upload via gather under sem(8).
         # Each artifact does an independent Power BI REST call + blob upload, so
@@ -29197,27 +29200,51 @@ class BackupWorker:
 
         async def _process_artifact(artifact_key: str, artifact: Dict):
             async with _pbi_sem:
-                previous_item = previous_items.get(artifact_key)
-                should_materialize = snapshot_type == SnapshotType.FULL or self._power_bi_artifact_changed(previous_item, artifact)
-                if not should_materialize:
-                    return None
+                previous_item, full = previous_items.get(artifact_key), snapshot_type == SnapshotType.FULL
+                before = getattr(previous_item, "extra_data", None) or {}
+                changed = self._power_bi_artifact_changed(previous_item, artifact)
+                if not full and not changed:
+                    if not artifact["definition_supported"]:
+                        return None
+                    if artifact_key not in owed_before and not _once_a_day(
+                            artifact_key, previous_state["latest_created_at"], snapshot.created_at):
+                        if before.get("definition_gap"):   # still without one
+                            gaps.add(artifact["name"], kind=before["definition_gap"])
+                        return None
 
                 payload, blob_bytes = await self._build_power_bi_artifact_payload(
                     power_bi_client,
                     workspace_id,
                     artifact,
                 )
-                if payload["error"]:
+                error, reused = payload["error"], None
+                if error:
                     # A failed or empty Fabric operation is Microsoft's answer too, without an HTTP status.
-                    gaps.add(artifact["name"], payload["error"], 
-                             answered=isinstance(payload["error"], RuntimeError) and not payload["error"].__cause__,
-                             ref=provider_error.note(payload["error"], "power_bi", snapshot=snapshot.id, item=artifact["external_id"]))
-                content_hash = hashlib.sha256(blob_bytes).hexdigest()
-                previous_summary = getattr(previous_item, "extra_data", None) or {}
-                if (snapshot_type == SnapshotType.INCREMENTAL and not payload["manual_actions"]
-                        and previous_summary.get("payload_checksum") == payload["summary"]["payload_checksum"]):
+                    owed = gaps.owed
+                    gap = gaps.add(artifact["name"], error, kind=_power_bi_right_missing(error),
+                                   answered=isinstance(error, RuntimeError) and not error.__cause__,
+                                   ref=provider_error.note(error, "power_bi", snapshot=snapshot.id, item=artifact["external_id"]))
+                    manual_actions.extend(payload["manual_actions"])
+                    payload["summary"]["definition_gap"] = gap
+                    had_one = previous_item is not None and not before.get("manual_actions")
+                    if had_one or gaps.owed > owed:
+                        definitions_owed.append(artifact_key)
+                    if had_one:   # the last good copy stays in the newest restore point
+                        if not full:
+                            return None
+                        reused = previous_item
+                    elif not full and not changed and before.get("definition_gap") == gap:
+                        return None
+                elif not full and before.get("payload_checksum") == payload["summary"]["payload_checksum"]:
                     return None
+                if reused is not None:
+                    return {"item": SnapshotItem(
+                        snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=reused.backend_id or snapshot.backend_id,
+                        **{key: getattr(reused, key) for key in ("external_id", "item_type", "name", "folder_path", "content_hash",
+                                                                 "content_checksum", "content_size", "blob_path", "extra_data")},
+                        is_deleted=False), "bytes": 0, "unsupported_label": None}
 
+                content_hash = hashlib.sha256(blob_bytes).hexdigest()
                 blob_path = azure_storage_manager.build_blob_path(
                     str(tenant.id),
                     str(resource.id),
@@ -29247,7 +29274,6 @@ class BackupWorker:
                     "bytes": len(blob_bytes),
                     "unsupported_label": (f"{artifact['item_type']}:{artifact['name']}"
                                           if not payload["restore_supported"] else None),
-                    "manual_actions": payload["manual_actions"],
                 }
 
         if current_artifacts:
@@ -29266,7 +29292,6 @@ class BackupWorker:
                 bytes_added += _r["bytes"]
                 if _r["unsupported_label"]:
                     unsupported_artifacts.append(_r["unsupported_label"])
-                manual_actions.extend(_r["manual_actions"])
             if len(current_artifacts) >= 4:
                 print(f"[PERF][POWERBI] processed {len(current_artifacts)} artifacts in {time.time()-_t0_pbi:.2f}s")
 
@@ -29325,6 +29350,7 @@ class BackupWorker:
             "assembled_artifact_count": len(current_artifacts),
             "manual_actions": sorted(set(manual_actions)),
             "unsupported_artifacts": sorted(set(unsupported_artifacts)),
+            **({"definitions_owed": sorted(definitions_owed)} if definitions_owed else {}),
         }
 
         return {
@@ -29365,6 +29391,7 @@ class BackupWorker:
                     "latest_snapshot_extra": None,
                     "base_full_snapshot_id": None,
                     "latest_full_created_at": None,
+                    "latest_created_at": None,
                 }
 
             snapshot_ids = [snapshot.id for snapshot in snapshots]
@@ -29388,6 +29415,7 @@ class BackupWorker:
                     or (str(latest_full.id) if latest_full else None)
                 ),
                 "latest_full_created_at": latest_full.created_at if latest_full else None,
+                "latest_created_at": latest_snapshot.created_at,
             }
 
     async def _collect_power_bi_artifacts(
@@ -29768,8 +29796,7 @@ class BackupWorker:
         return hashlib.sha256(json.dumps(artifact, sort_keys=True, default=str).encode()).hexdigest()
 
     def _power_bi_artifact_changed(self, previous_item: Optional[SnapshotItem], artifact: Dict[str, Any]) -> bool:
-        # Report layout and model changes can leave all inventory fields unchanged.
-        if previous_item is None or artifact["definition_supported"]:
+        if previous_item is None:
             return True
         previous_summary = getattr(previous_item, "extra_data", {}) or {}
         return previous_summary.get("change_token") != artifact["change_token"]
