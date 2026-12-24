@@ -153,7 +153,7 @@ class PowerBIClient:
             except (httpx.HTTPError, KeyError) as exc:
                 last_exc = exc
                 await asyncio.sleep(2**attempt)
-        raise RuntimeError(f"Could not acquire Power BI/Fabric token: {last_exc}")
+        raise RuntimeError(f"Could not acquire Power BI/Fabric token: {last_exc}") from last_exc
 
     async def _request(
         self,
@@ -179,7 +179,7 @@ class PowerBIClient:
                 json=json,
                 headers=request_headers,
             )
-            if response.is_error:
+            if not response.is_success:
                 body = (response.text or "")[:1000]
                 raise httpx.HTTPStatusError(
                     f"{response.status_code} from {url}: {body}",
@@ -203,10 +203,12 @@ class PowerBIClient:
             return {}
         return response.json()
 
-    async def _poll_lro(self, location: str, api: str) -> Dict[str, Any]:
+    async def _poll_lro(self, location: str, api: str, *, expect_result: bool = True) -> Dict[str, Any]:
         # Fabric LRO: polling {location} returns only the status envelope
         # ({status, percentComplete, ...}). The actual result lives at
         # {location}/result and must be fetched once status == "Succeeded".
+        if not location.startswith(self.FABRIC_BASE_URL + "/operations/"):
+            raise ValueError("Unexpected Fabric operation URL")
         deadline = datetime.utcnow() + timedelta(minutes=3)
         while datetime.utcnow() < deadline:
             response = await self._request("GET", location, api=api)
@@ -221,15 +223,17 @@ class PowerBIClient:
                 continue
 
             if status == "succeeded":
+                if not expect_result:
+                    return {}
                 # Some older endpoints inline the result on the status object.
                 if isinstance(payload.get("result"), dict):
                     return payload["result"]
                 result_response = await self._request(
                     "GET", location.rstrip("/") + "/result", api=api
                 )
-                if result_response.status_code == 200 and result_response.content:
+                if result_response.status_code in (200, 201) and result_response.content:
                     return result_response.json()
-                return {}
+                raise RuntimeError("Fabric operation returned no result")
 
             if status in {"failed", "cancelled", "canceled"}:
                 raise RuntimeError(
@@ -237,8 +241,7 @@ class PowerBIClient:
                     f"{payload.get('error') or payload}"
                 )
 
-            # Unknown terminal status — return what we have so the caller can inspect.
-            return payload
+            raise RuntimeError("Unrecognized Fabric operation status")
         raise TimeoutError(f"Timed out waiting for Power BI/Fabric LRO: {location}")
 
     async def _request_lro_json(
@@ -247,6 +250,7 @@ class PowerBIClient:
         url: str,
         *,
         api: str,
+        expect_result: bool = True,
         params: Optional[Dict[str, Any]] = None,
         json: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -255,7 +259,7 @@ class PowerBIClient:
             location = response.headers.get("Location")
             if not location:
                 raise RuntimeError(f"Power BI/Fabric LRO response missing Location header for {url}")
-            return await self._poll_lro(location, api)
+            return await self._poll_lro(location, api, expect_result=expect_result)
         if response.status_code == 204 or not response.content:
             return {}
         return response.json()
@@ -394,13 +398,22 @@ class PowerBIClient:
         return payload.get("value", [])
 
     async def list_fabric_items(self, workspace_id: str, item_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        payload = await self._request_json(
-            "GET",
-            f"{self.FABRIC_BASE_URL}/workspaces/{workspace_id}/items",
-            api="fabric",
-            params={"type": item_type} if item_type else None,
-        )
-        return payload.get("value", [])
+        url = f"{self.FABRIC_BASE_URL}/workspaces/{workspace_id}/items"
+        params = {"type": item_type} if item_type else {}
+        items = []
+        seen = set()
+        while True:
+            page = await self._request_json("GET", url, api="fabric", params=params or None)
+            if not isinstance(page.get("value"), list):
+                raise ValueError("Incomplete Fabric workspace inventory")
+            items.extend(page["value"])
+            token = page.get("continuationToken")
+            if not token and not page.get("continuationUri"):
+                return items
+            if not isinstance(token, str) or not token or token in seen:
+                raise ValueError("Invalid Fabric inventory continuation")
+            seen.add(token)
+            params = {**params, "continuationToken": token}
 
     async def get_dataset_datasources(self, workspace_id: str, dataset_id: str) -> List[Dict[str, Any]]:
         payload = await self._request_json(
@@ -468,6 +481,7 @@ class PowerBIClient:
             "POST",
             f"{self.FABRIC_BASE_URL}/workspaces/{workspace_id}/items/{item_id}/updateDefinition",
             api="fabric",
+            expect_result=False,
             params={"updateMetadata": str(update_metadata).lower()},
             json={"definition": definition},
         )

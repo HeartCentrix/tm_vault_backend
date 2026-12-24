@@ -4561,6 +4561,7 @@ from shared.power_platform_client import PowerPlatformClient
 from shared.power_bi_snapshot import (
     POWER_BI_INCREMENTAL_STRATEGY_VERSION,
     assemble_power_bi_items,
+    fabric_definition,
     build_power_bi_item_key,
     should_force_power_bi_full_snapshot,
 )
@@ -28862,11 +28863,20 @@ class BackupWorker:
             "full_reason": full_reason,
         }
 
+        gaps, unlisted = CaptureGaps(), {}
         artifacts, capabilities = await self._collect_power_bi_artifacts(
             power_bi_client,
             workspace_id,
             resource.display_name,
+            unlisted,
         )
+        for part, exc in unlisted.values():
+            gaps.add(part, exc, ref=provider_error.note(exc, "power_bi", snapshot=snapshot.id))
+        if not capabilities["governance_complete"]:
+            # Only Microsoft's admin scan has them, and it is closed to many apps: named, never owed.
+            owed = gaps.owed
+            gaps.add("Permissions and lineage", capabilities.pop("scan_error", None), answered=True)
+            gaps.owed = owed
 
         current_artifacts = {
             build_power_bi_item_key(artifact["item_type"], artifact["external_id"]): artifact
@@ -28899,9 +28909,15 @@ class BackupWorker:
                     workspace_id,
                     artifact,
                 )
+                if payload["error"]:
+                    # A failed or empty Fabric operation is Microsoft's answer too, without an HTTP status.
+                    gaps.add(artifact["name"], payload["error"], 
+                             answered=isinstance(payload["error"], RuntimeError) and not payload["error"].__cause__,
+                             ref=provider_error.note(payload["error"], "power_bi", snapshot=snapshot.id, item=artifact["external_id"]))
                 content_hash = hashlib.sha256(blob_bytes).hexdigest()
-                previous_checksum = getattr(previous_item, "content_checksum", None) if previous_item else None
-                if previous_checksum and previous_checksum == content_hash:
+                previous_summary = getattr(previous_item, "extra_data", None) or {}
+                if (snapshot_type == SnapshotType.INCREMENTAL and not payload["manual_actions"]
+                        and previous_summary.get("payload_checksum") == payload["summary"]["payload_checksum"]):
                     return None
 
                 blob_path = azure_storage_manager.build_blob_path(
@@ -28916,7 +28932,7 @@ class BackupWorker:
 
                 item = SnapshotItem(
                     snapshot_id=snapshot.id,
-                    tenant_id=tenant.id,
+                    tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=artifact["external_id"],
                     item_type=artifact["item_type"],
                     name=artifact["name"],
@@ -28958,8 +28974,10 @@ class BackupWorker:
 
         if snapshot_type == SnapshotType.INCREMENTAL:
             for artifact_key, previous_item in previous_items.items():
-                if artifact_key in current_artifacts:
-                    continue
+                if (artifact_key in current_artifacts or artifact_key in unlisted or previous_item.item_type in unlisted
+                        or (not capabilities["governance_complete"]
+                            and previous_item.item_type in ("POWER_BI_PERMISSIONS", "POWER_BI_LINEAGE"))):
+                    continue   # there, or not known to be gone
 
                 tombstone_summary = {
                     **(getattr(previous_item, "extra_data", {}) or {}),
@@ -28971,7 +28989,7 @@ class BackupWorker:
                 db_items.append(
                     SnapshotItem(
                         snapshot_id=snapshot.id,
-                        tenant_id=tenant.id,
+                        tenant_id=tenant.id, backend_id=snapshot.backend_id,
                         external_id=previous_item.external_id,
                         item_type=previous_item.item_type,
                         name=previous_item.name,
@@ -28981,6 +28999,11 @@ class BackupWorker:
                         is_deleted=True,
                     )
                 )
+
+        if gaps.owed:
+            tracking = dict(snapshot.delta_tokens_json or {})
+            tracking["files_failed"] = int(tracking.get("files_failed") or 0) + gaps.owed
+            snapshot.delta_tokens_json = tracking
 
         if db_items:
             async with async_session_factory() as item_session:
@@ -28998,7 +29021,7 @@ class BackupWorker:
                     await item_session.commit()
 
         snapshot.extra_data = {
-            **(snapshot.extra_data or {}),
+            **(snapshot.extra_data or {}), **gaps.note(),
             "admin_scan_available": capabilities["admin_scan_available"],
             "partial_governance_capture": not capabilities["governance_complete"],
             "assembled_artifact_count": len(current_artifacts),
@@ -29074,7 +29097,9 @@ class BackupWorker:
         power_bi_client: PowerBIClient,
         workspace_id: str,
         workspace_name: str,
+        unlisted: Dict[str, Tuple[str, Exception]],
     ) -> tuple[List[Dict[str, Any]], Dict[str, bool]]:
+        """``unlisted`` gets every item type (or single item key) that could not be read: its name and the error."""
         artifacts: List[Dict[str, Any]] = []
         capabilities = {
             "admin_scan_available": False,
@@ -29084,15 +29109,18 @@ class BackupWorker:
         try:
             scan_result = await power_bi_client.scan_workspaces([workspace_id])
             workspaces = scan_result.get("workspaces", [])
-            if workspaces:
+            if len(workspaces) == 1 and workspaces[0].get("id") == workspace_id:
                 capabilities["admin_scan_available"] = True
                 capabilities["governance_complete"] = True
                 artifacts.extend(self._power_bi_artifacts_from_scan(workspaces[0]))
         except Exception as exc:
+            _raise_chat_control_signal(exc)
+            capabilities["scan_error"] = exc
             logger.warning("Power BI admin scan unavailable for workspace %s: %s", workspace_id, exc)
 
         if not artifacts:
-            artifacts.extend(await self._power_bi_artifacts_from_workspace_apis(power_bi_client, workspace_id, workspace_name))
+            artifacts.extend(await self._power_bi_artifacts_from_workspace_apis(
+                power_bi_client, workspace_id, workspace_name, unlisted))
 
         dataset_runtime_artifacts: List[Dict[str, Any]] = []
         for artifact in artifacts:
@@ -29103,6 +29131,7 @@ class BackupWorker:
                         workspace_id,
                         artifact["external_id"],
                         artifact["name"],
+                        unlisted,
                     )
                 )
 
@@ -29267,6 +29296,7 @@ class BackupWorker:
         workspace_id: str,
         dataset_id: str,
         dataset_name: str,
+        unlisted: Dict[str, Tuple[str, Exception]],
     ) -> List[Dict[str, Any]]:
         artifacts: List[Dict[str, Any]] = []
 
@@ -29283,7 +29313,10 @@ class BackupWorker:
                 )
             )
         except Exception as exc:
+            _raise_chat_control_signal(exc)
             logger.warning("Failed to collect Power BI datasources for %s: %s", dataset_id, exc)
+            unlisted[build_power_bi_item_key("POWER_BI_DATASOURCE", f"{dataset_id}:datasources")] = (
+                f"Data sources of {dataset_name}", exc)
 
         try:
             refresh_schedule = await power_bi_client.get_dataset_refresh_schedule(workspace_id, dataset_id)
@@ -29298,7 +29331,10 @@ class BackupWorker:
                 )
             )
         except Exception as exc:
+            _raise_chat_control_signal(exc)
             logger.warning("Failed to collect Power BI refresh schedule for %s: %s", dataset_id, exc)
+            unlisted[build_power_bi_item_key("POWER_BI_REFRESH_SCHEDULE", f"{dataset_id}:refresh-schedule")] = (
+                f"Refresh schedule of {dataset_name}", exc)
 
         return artifacts
 
@@ -29307,6 +29343,7 @@ class BackupWorker:
         power_bi_client: PowerBIClient,
         workspace_id: str,
         workspace_name: str,
+        unlisted: Dict[str, Tuple[str, Exception]],
     ) -> List[Dict[str, Any]]:
         artifacts = [
             self._build_power_bi_artifact_descriptor(
@@ -29395,7 +29432,9 @@ class BackupWorker:
                     )
                 )
         except Exception as exc:
+            _raise_chat_control_signal(exc)
             logger.warning("Failed to list Power BI dataflows for workspace %s: %s", workspace_id, exc)
+            unlisted["POWER_BI_DATAFLOW"] = ("List of dataflows", exc)
 
         return artifacts
 
@@ -29428,18 +29467,11 @@ class BackupWorker:
         }
 
     def _power_bi_change_token(self, artifact: Dict[str, Any]) -> str:
-        token_parts = [
-            artifact.get("modifiedDateTime") or artifact.get("createdDateTime") or artifact.get("createdDate") or "",
-            artifact.get("modifiedBy") or artifact.get("createdBy") or artifact.get("configuredBy") or "",
-            artifact.get("datasetId") or artifact.get("id") or artifact.get("objectId") or "",
-            artifact.get("name") or artifact.get("displayName") or "",
-            str(len(artifact.get("tiles", []))) if isinstance(artifact.get("tiles"), list) else "",
-            str(len(artifact.get("datasourceUsages", []))) if isinstance(artifact.get("datasourceUsages"), list) else "",
-        ]
-        return "|".join(str(part) for part in token_parts)
+        return hashlib.sha256(json.dumps(artifact, sort_keys=True, default=str).encode()).hexdigest()
 
     def _power_bi_artifact_changed(self, previous_item: Optional[SnapshotItem], artifact: Dict[str, Any]) -> bool:
-        if previous_item is None:
+        # Report layout and model changes can leave all inventory fields unchanged.
+        if previous_item is None or artifact["definition_supported"]:
             return True
         previous_summary = getattr(previous_item, "extra_data", {}) or {}
         return previous_summary.get("change_token") != artifact["change_token"]
@@ -29450,7 +29482,7 @@ class BackupWorker:
         workspace_id: str,
         artifact: Dict[str, Any],
     ) -> tuple[Dict[str, Any], bytes]:
-        definition = None
+        definition = error = None
         restore_supported = artifact["restore_supported"]
         manual_actions: List[str] = []
 
@@ -29461,20 +29493,27 @@ class BackupWorker:
                     artifact["external_id"],
                     format=artifact.get("definition_format"),
                 )
+                definition = fabric_definition(definition)
             except Exception as exc:
+                _raise_chat_control_signal(exc)
+                definition, error = None, exc
                 restore_supported = False
-                manual_actions.append(f"Definition capture unavailable: {exc}")
+                manual_actions.append(f"{artifact['name']}: definition capture unavailable ({type(exc).__name__}).")
 
         payload = {
             "artifact": artifact["artifact"],
             "definition": definition,
-            "capturedAt": datetime.utcnow().isoformat(),
             "restoreSupported": restore_supported,
             "definitionFormat": artifact.get("definition_format"),
             "fabricItemType": artifact.get("fabric_item_type"),
         }
+        # Compare content independently of capture time. Full backups always
+        # write every artifact so they remain independently recoverable.
+        payload_checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+        payload["capturedAt"] = datetime.utcnow().isoformat()
         blob_bytes = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         summary = {
+            "payload_checksum": payload_checksum,
             "workspace_id": workspace_id,
             "change_token": artifact["change_token"],
             "restore_supported": restore_supported,
@@ -29488,6 +29527,7 @@ class BackupWorker:
             "summary": summary,
             "restore_supported": restore_supported,
             "manual_actions": manual_actions,
+            "error": error,
         }, blob_bytes
 
     async def _backup_user_content_single(self, graph_client: GraphClient, resource: Resource,
