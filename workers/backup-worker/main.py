@@ -23792,6 +23792,9 @@ class BackupWorker:
                         .where(current.id == snapshot.id).scalar_subquery(),
                     Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL,
                                          SnapshotStatus.FAILED]))
+                # Plan each call with its real names: the general plan PostgreSQL may take from the sixth call on compares
+                # every row with each of the 10,000 names (15-38 s a call instead of 0.1-0.5 s, no table statistics yet).
+                await session.execute(text("SET LOCAL plan_cache_mode = force_custom_plan"))
                 for id_chunk in iter_hydration_chunks(wanted):
                     priors = (await session.execute(select(
                         SnapshotItem.external_id, SnapshotItem.blob_path,
