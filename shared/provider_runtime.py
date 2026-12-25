@@ -94,6 +94,16 @@ class ProviderBudgetExhausted(RuntimeError):
     pass
 
 
+class _Permit:
+    def __init__(self, semaphore):
+        self.semaphore, self.held = semaphore, True
+
+    def release(self):
+        if self.held:
+            self.held = False
+            self.semaphore.release()
+
+
 class ExecutionBudget:
     """One process budget shared by content lanes; control has its own reserve."""
     def __init__(self, *, content=8, control=2, resident_bytes=128 * 1024 * 1024):
@@ -106,8 +116,13 @@ class ExecutionBudget:
 
     @asynccontextmanager
     async def permit(self, *, control=False):
-        async with (self.control if control else self.content):
-            yield
+        """Yields the permit: ``release()`` gives it back before the block ends."""
+        permit = _Permit(self.control if control else self.content)
+        await permit.semaphore.acquire()
+        try:
+            yield permit
+        finally:
+            permit.release()
 
     async def acquire_bytes(self, amount):
         if type(amount) is not int or not 0 <= amount <= self.resident_bytes:
@@ -982,7 +997,7 @@ class ProviderWorkRunner:
             logger.warning("provider_settlement_deferred work_id=%s error_type=%s", work_id, type(exc).__name__)
 
     async def settle_once(self, work_id=None):
-        async with self.budget.permit(control=True):
+        async with self.budget.permit(control=True) as slot:
             claim = await run_db_transaction(self.factory, lambda session:
                 work.claim_parent_settlement(session, owner_id=self.owner_id, work_id=work_id))
             if claim is None:
@@ -997,7 +1012,11 @@ class ProviderWorkRunner:
                             await run_db_transaction(self.factory, lambda db: backup_settlement.recover(
                                 db, ProviderWork, claim.work_id, claim.owner_id, claim.generation))
                     else:
-                        await backup_settlement.run_callback(self.settle_callback, claim.work_id, backup_settlement.CALLBACK_SECONDS)
+                        async def renew():
+                            slot.release()  # a long one must not keep the turns' renewals waiting for control capacity
+                            return await run_db_transaction(self.factory, lambda db: work.renew_parent_settlement(db, claim))
+                        await backup_settlement.run_callback(self.settle_callback, claim.work_id,
+                                                             backup_settlement.CALLBACK_SECONDS, renew)
             except asyncio.CancelledError:
                 if self._closing or asyncio.current_task().cancelling() != cancellations:
                     raise

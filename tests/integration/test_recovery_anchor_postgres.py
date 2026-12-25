@@ -776,7 +776,7 @@ async def test_partitioned_all_bootstrapped_finalizer_stamps_only_a_complete_run
 
     async def nothing(*args, **kwargs):
         return None
-    fake = SimpleNamespace(worker_id="test", _patch_snapshot_extra_data=nothing,
+    fake = SimpleNamespace(worker_id="test", _patch_snapshot_extra_data=nothing, _count_and_compact_mailbox=nothing,
                            _rewind_if_superseded_by_newer_prior=nothing,
                            _rewind_failed_partitioned_user_mail=nothing)
     assert await worker.BackupWorker._carry_forward_partitioned_user_mail_inner(fake, sid) == 0

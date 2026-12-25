@@ -247,6 +247,11 @@ async def inventory_totals(session: AsyncSession, snapshot_id: UUIDLike, child_t
         "WHERE s.id = :sid"), {"sid": str(sid)})).first()
     if root is not None:
         return int(root[0] or 0), int(root[1] or 0)
+    overlay = await session.scalar(text("SELECT overlay_base_id FROM snapshots WHERE id = :sid AND extra_data->>'mail_overlay_base' IS NOT NULL"),
+                                   {"sid": str(sid)})
+    if overlay is not None:
+        from shared.mail_overlay import mail_totals
+        return await mail_totals(session, sid, overlay, child_types)
     try:
         scope = await items_scope(session, sid)
     except SnapshotNotFound:

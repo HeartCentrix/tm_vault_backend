@@ -1,5 +1,6 @@
 """Last-resort backup settlement from durable evidence, independent of worker callbacks."""
 import asyncio
+from contextvars import ContextVar
 from datetime import timedelta
 import logging
 import os
@@ -15,15 +16,49 @@ from shared.copy_work import TERMINAL_TASKS
 logger = logging.getLogger(__name__)
 CALLBACK_LIMIT = 5
 CALLBACK_SECONDS = 60
+RENEW_SECONDS = 10     # of a claim that lasts 120
 _ACTIVE = ('DRAINING', 'WAITING', 'RESUMING')
 _KEY = '_settlement_attempts'
+_PROGRESS = ContextVar('settlement_progress', default=None)
 
 
-async def run_callback(callback, work_id, seconds):
-    """Keep the timeout on the owner. A callback can suppress its own cancellation."""
-    task = asyncio.create_task(callback(work_id))
+async def progressed():
+    """For a closing step whose length depends on the backup (a large mailbox): call it after each finished piece of
+    the work. Its claim is renewed and its time limit starts again. Anywhere else it does nothing."""
+    if (moved := _PROGRESS.get()) is not None:
+        await moved()
+
+
+def was_cut_off():
+    """An error in a task that is being cancelled is part of that: the database driver reports a closed connection."""
+    return bool((task := asyncio.current_task()) and task.cancelling())
+
+
+async def run_callback(callback, work_id, seconds, renew=None):
+    """Keep the timeout on the owner. A callback can suppress its own cancellation.
+    ``seconds`` is all the time a callback has, or, with ``renew``, the time without ``progressed``."""
+    limit, loop = asyncio.timeout(seconds), asyncio.get_running_loop()
+    renewed = loop.time()
+
+    async def moved():
+        nonlocal renewed
+        if loop.time() - renewed > RENEW_SECONDS:
+            try:
+                kept = await renew()
+            except Exception:
+                logger.warning('backup_settlement_renewal_failed work_id=%s', work_id, exc_info=True)
+                kept = False
+            if not kept:    # another worker may be at it: stop as if cut off, not as a failed step
+                raise asyncio.CancelledError('settlement claim lost')
+            renewed = loop.time()
+        limit.reschedule(loop.time() + seconds)
+    token = _PROGRESS.set(moved if renew else None)
     try:
-        async with asyncio.timeout(seconds):
+        task = asyncio.create_task(callback(work_id))
+    finally:
+        _PROGRESS.reset(token)
+    try:
+        async with limit:
             return await asyncio.shield(task)
     finally:
         if not task.done():
@@ -56,6 +91,12 @@ async def reserve_attempt(db, row, phase):
     return count
 
 
+# The receipt that carries the unchanged mail of a mailbox in parts is at it: its lease is live. The mailbox's other
+# receipts wait, however long it takes. Alias s: the snapshot.
+MAIL_CARRY_HELD = ("(s.extra_data->>'mail_carry_forward_pending' = 'true' AND EXISTS (SELECT 1 FROM provider_work w WHERE w.snapshot_id = s.id "
+                   "AND w.id::text || ':' || w.generation = s.extra_data->>'mail_union_carry_by' AND w.lease_expires_at > clock_timestamp()))")
+
+
 async def _busy(db, *, snapshot_id=None, job_id=None):
     """Only active work is a barrier. Other terminal receipts can be waiting for this same parent."""
     provider, copy, part = m.ProviderWork, m.CopyWorkflow, m.SnapshotPartition
@@ -64,6 +105,8 @@ async def _busy(db, *, snapshot_id=None, job_id=None):
     parts = select(part.id).where(part.status.notin_(('COMPLETED', 'FAILED')))
     if snapshot_id:
         provider_query = provider_query.where(provider.snapshot_id == snapshot_id)
+        if await db.scalar(text(f"SELECT EXISTS (SELECT 1 FROM snapshots s WHERE s.id = :s AND {MAIL_CARRY_HELD})"), {"s": snapshot_id}):
+            return True
         copy_query = copy_query.where(copy.target_snapshot_id == snapshot_id)
         parts = parts.where(part.snapshot_id == snapshot_id)
     else:
@@ -157,8 +200,11 @@ async def _close_by_parts(db, snap):
     lost = any(p.status == 'FAILED' or int((p.failure_state or {}).get('files_failed') or 0) > 0 for p in parts)
     try:
         async with db.begin_nested():
-            snap.item_count, snap.bytes_total = await inventory_totals(
-                db, snap.id, ('CHAT_ATTACHMENT', 'EMAIL_ATTACHMENT', 'CHAT_HOSTED_CONTENT'))
+            if counted := (snap.extra_data or {}).get('mail_totals'):
+                snap.item_count, snap.bytes_total, snap.new_item_count, snap.bytes_added = counted
+            else:
+                snap.item_count, snap.bytes_total = await inventory_totals(
+                    db, snap.id, ('CHAT_ATTACHMENT', 'EMAIL_ATTACHMENT', 'CHAT_HOSTED_CONTENT'))
     except DBAPIError:
         logger.warning('backup_settlement_totals_skipped snapshot_id=%s', snap.id)
     extra = snap.extra_data or {}
