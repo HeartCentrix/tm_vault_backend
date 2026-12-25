@@ -1042,7 +1042,7 @@ async def a_day_goes_by(vault, hours=8):
         await db.execute(CARRY_CLAIMED_EARLIER, {"s": hours * 3600})
 
 
-@pytest.mark.parametrize("healed_by", ["the next backup", "the night"])
+@pytest.mark.parametrize("healed_by", ["the next backup", "the night", "a full backup by hand"])
 async def test_a_mailbox_in_parts_an_older_build_closed_without_its_unchanged_mail(vault, monkeypatch, healed_by):
     """COMPLETED, cut off before the copy, its cursors moved. No later backup copies from it, so what it had read is
     missing in them. A backup more than five hours later reads those folders from the start. If none came within a week,
@@ -1059,19 +1059,24 @@ async def test_a_mailbox_in_parts_an_older_build_closed_without_its_unchanged_ma
             await db.execute(text(statement), {"s": damaged.id})
     assert {"i-new", "a-new"} <= set((await vault.point(damaged.job_id)).mails) < set(vault.graph.live)
     vault.graph.put("inbox", "i-soon")
-    if healed_by == "the night":
+    if healed_by == "the next backup":
+        await a_day_goes_by(vault)
+    else:
         assert set(vault.graph.live) - set((await vault.run()).mails) >= {"i-new", "a-new"}, "soon after: taken for one still at work"
         assert await tonight(vault) == [], "a run in the next hours heals it"
         await a_day_goes_by(vault, 24 * 8)
-        assert await tonight(vault) == [vault.store.resource]
-    else:
-        await a_day_goes_by(vault)
+        if healed_by == "the night":
+            assert await tonight(vault) == [vault.store.resource]
 
-    vault.check_equal(await vault.run(**({"forceFullBackup": True} if healed_by == "the night" else {})))
+    vault.check_equal(await vault.run(**({} if healed_by == "the next backup" else {"forceFullBackup": True})))
 
-    await a_day_goes_by(vault, 24 * 8)
-    assert await tonight(vault) == []
-    vault.check_equal(await vault.run())
+    for night in range(3):      # not again, also when retention has removed the full listing
+        await a_day_goes_by(vault, 24 * 8)
+        assert await tonight(vault) == [], f"night {night}"
+        vault.check_equal(await vault.run())
+        if night == 1 and healed_by == "the night":
+            async with vault.store.factory.begin() as db:
+                await db.execute(text("UPDATE snapshots SET extra_data = (extra_data::jsonb - 'mail_bootstrap_origin')::json"))
 
 
 @pytest.mark.parametrize("kind", ["one turn", "shared mailbox"])

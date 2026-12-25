@@ -897,6 +897,33 @@ async def test_a_large_closing_reads_each_row_a_few_times(db, carry, monkeypatch
     assert await db.effective(target) == await db.effective(prior)
 
 
+async def test_a_full_copy_in_pieces_stops_when_the_backup_is_cancelled(db, monkeypatch):
+    """The clean-up of a cancel deletes the backup's rows while the copy would go on writing them."""
+    from shared import mail_overlay
+    rid, base, prior = await _large_history(db, 3000)
+    target, job = await db.snapshot(rid)
+    assert await mail_overlay.try_mail_overlay(db.factory, resource_id=rid, target_snapshot_id=target, current_job_id=job, compact=False)
+    monkeypatch.setenv("MAIL_OVERLAY_MAX_AGE_DAYS", "0")
+    monkeypatch.setitem(mail_overlay._pieces.__kwdefaults__, "size", 200)
+    seen = []
+
+    async def rows():
+        async with db.factory() as session:
+            return await session.scalar(text("SELECT count(*) FROM snapshot_items WHERE snapshot_id = :s"), {"s": target})
+
+    async def after_a_piece():
+        seen.append(await rows())
+        if len(seen) == 2:
+            async with db.factory.begin() as session:
+                await session.execute(text("UPDATE snapshots SET extra_data = (extra_data::jsonb || '{\"cancelled_at\": \"now\"}')::json WHERE id = :s"),
+                                      {"s": target})
+    monkeypatch.setattr(mail_overlay, "progressed", after_a_piece)
+
+    assert await mail_overlay.compact_mail_overlay(db.factory, rid, target) is False
+
+    assert len(seen) == 2 and seen[0] < seen[1] == await rows()
+
+
 # ── Attachments a PARTIAL backup never captured ─────────────────────────────────────────────────
 
 async def _gap_history(db, base_status, *, overlay=False, tracked=False):
