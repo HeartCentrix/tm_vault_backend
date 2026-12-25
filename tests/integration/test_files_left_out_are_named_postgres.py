@@ -262,7 +262,7 @@ async def test_only_a_row_of_a_restore_point_with_its_permissions_ends_the_askin
     if read:
         failing.clear()
     run.site.put("g", "g2")
-    note, run.worker._note_gaps = run.worker._note_gaps, AsyncMock(side_effect=RuntimeError("the database went away"))
+    note, run.worker._note_gaps = run.worker._note_gaps, AsyncMock(side_effect=[None, RuntimeError("the database went away")])   # after the note of the lists
     with pytest.raises(RuntimeError, match="went away"):
         await _run(run, store)
     run.worker._note_gaps = note
@@ -294,7 +294,7 @@ async def test_a_repeated_run_does_not_ask_twice(run, store):
     asked = _permissions(run, failing)
     await _run(run, store, first=True)
     failing.clear()
-    note, run.worker._note_gaps = run.worker._note_gaps, AsyncMock(side_effect=RuntimeError("killed"))
+    note, run.worker._note_gaps = run.worker._note_gaps, AsyncMock(side_effect=[None, RuntimeError("killed")])   # after the note of the lists
     with pytest.raises(RuntimeError, match="killed"):
         await _run(run, store)
     run.worker._note_gaps = note
