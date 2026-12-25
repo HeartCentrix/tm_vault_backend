@@ -26,6 +26,7 @@ Pinned behavior:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import pathlib
 import sys
@@ -36,6 +37,9 @@ import pytest
 _WORKER_DIR = pathlib.Path(__file__).resolve().parents[2] / "workers" / "restore-worker"
 if str(_WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(_WORKER_DIR))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from encrypted_store import EncryptedStore  # noqa: E402
+from shared.crypto import runtime  # noqa: E402
 
 THRESHOLD = 1024  # keep test payloads tiny; patched onto settings below
 CHUNK = 320 * 1024
@@ -201,6 +205,25 @@ def test_large_blob_streams_via_upload_session(monkeypatch):
     assert up["conflict_behavior"] == "replace"
     # ACL replay got the streamed driveItem.
     assert worker._acl_replays == [{"id": "streamed-item"}]
+
+
+@pytest.mark.parametrize("size", [20, THRESHOLD, THRESHOLD + 100])
+def test_a_file_kept_encrypted_is_restored(monkeypatch, size):
+    """Its object is larger than the file. Every restored file was called damaged, or its upload was announced too long."""
+    main_mod = _load_main()
+    store, item, payload = EncryptedStore(TENANT), _mk_item(content_size=size), b"x" * size
+    item.content_checksum = hashlib.sha256(payload).hexdigest()
+    graph, worker = _FakeGraph(), _mk_worker(main_mod, store.shard, monkeypatch)
+
+    async def restore():
+        await store.put(_containers(main_mod)[0], item.blob_path, payload)
+        return await worker._restore_file_to_sharepoint(graph, SimpleNamespace(external_id="site-1"), item, conflict_mode="OVERWRITE")
+    try:
+        asyncio.run(restore())
+    finally:
+        runtime.configure(None)
+    sent = [body for _, body in graph.puts] + [up["body"] for up in graph.stream_uploads if up["total_size"] == size]
+    assert sent == [payload] and len(graph.stream_uploads) == (size > THRESHOLD)
 
 
 def test_a_streamed_file_brings_its_dates_with_the_upload(monkeypatch):
