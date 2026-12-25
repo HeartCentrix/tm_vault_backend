@@ -199,7 +199,18 @@ async def verdicts(store, snapshot):
     return {r.display_path: (bool(r.said), r.gap) for r in rows}
 
 
-CHANGING = range(int(os.getenv('ARCHIVE_PROPERTY_FROM', '0')), int(os.getenv('ARCHIVE_PROPERTY_FROM', '0')) + int(os.getenv('ARCHIVE_PROPERTY_CHANGING', '3')))
+FIRST = int(os.getenv('ARCHIVE_PROPERTY_FROM', '0'))
+CHANGING = [*range(FIRST, FIRST + int(os.getenv('ARCHIVE_PROPERTY_CHANGING', '3')))]
+
+
+async def lost_a_tenth(store):
+    """The last run FAILED: does it really find less than nine tenths of what the last listings of its measure named?"""
+    async with store.factory() as db:
+        now, measure = (await db.execute(text("""SELECT s.id, CAST(s.extra_data->'archive_capture'->>'prior_snapshot_id' AS uuid) FROM snapshots s ORDER BY s.created_at DESC LIMIT 1"""))).one()
+        found, named = [await db.scalar(text(f"""SELECT count(DISTINCT i.external_id) FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id
+            AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation AND f.state<>'excluded' WHERE i.snapshot_id=:s {more}"""), {'s': s})
+            for s, more in ((now, ''), (measure, "AND i.page_ordinal>=0 AND i.state='stored'"))]
+    return found * 10 < named * 9
 
 
 @pytest.mark.timeout(3000)
@@ -220,6 +231,7 @@ async def test_random_archives_that_change_while_they_are_read_lose_nothing_with
                 assert run.status in ('COMPLETED', 'PARTIAL') or 'below its retained' in run.error, (where, run.error)
                 seen[f'{name} {run.status}'] += 1
                 if run.status == 'FAILED':
+                    assert name != 'this' or await lost_a_tenth(store), where
                     continue
                 async with store.factory() as db:
                     snapshot = await db.scalar(text('SELECT id FROM snapshots ORDER BY created_at DESC LIMIT 1'))
@@ -238,5 +250,5 @@ async def test_random_archives_that_change_while_they_are_read_lose_nothing_with
                         silent.append((where, item, path, kind))
             async with store.factory.begin() as db:
                 await db.execute(text("UPDATE snapshots SET status='FAILED'"))
-    print(f'\nCHANGING {aux} auxiliary mailboxes, archives {CHANGING.start} to {CHANGING.stop - 1}, 5 runs each: {dict(sorted(seen.items()))}')
+    print(f'\nCHANGING {aux} auxiliary mailboxes, archives {CHANGING[0]} to {CHANGING[-1]}, 5 runs each: {dict(sorted(seen.items()))}')
     assert not silent, silent

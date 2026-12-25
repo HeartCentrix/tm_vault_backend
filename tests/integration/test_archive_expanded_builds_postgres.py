@@ -242,6 +242,32 @@ async def test_items_only_this_build_finds_in_a_folder_do_not_fail_an_older_buil
     assert marks == [{'archive_items_named_elsewhere', 'chat_carry_forward_failed'} if inbox == 3 else spread] * 4
 
 
+def first_names_two_more(inbox, first=(0, 1, 8, 9)):
+    """Archive 160 of the random ones, in small: two items leave the calendar between its first and its second listing."""
+    source = x.calendar(first=first, second=(0, 1), delta=(0, 1))
+    source.tree['/Inbox'] = (MAIN, inbox)
+    return source
+
+
+@pytest.mark.parametrize('inbox,status', [(33, 'COMPLETED'), (31, 'FAILED')], ids=['three of 38 deleted', 'five of 38 deleted'])
+@pytest.mark.parametrize('name', ['a64217d6', 'this'])
+async def test_items_only_the_first_listing_named_are_no_measure_for_the_next_run(store, monkeypatch, worker_module, name, inbox, status):
+    first = await backup(store, monkeypatch, worker_module, first_names_two_more(36), name)
+    assert (first.status, len(first.stored)) == ('PARTIAL', 40 if name == 'this' else 38)
+    for _run in range(2):
+        run = await backup(store, monkeypatch, worker_module, first_names_two_more(inbox, first=(0, 1)), name)
+        assert run.status == status, getattr(run, 'error', None)
+
+
+@pytest.mark.parametrize('name', ['731bba0e', 'a64217d6'])
+async def test_an_older_build_measures_itself_against_that_backup_as_before(store, monkeypatch, worker_module, name):
+    assert (await backup(store, monkeypatch, worker_module, first_names_two_more(36), 'this')).status == 'PARTIAL'
+    run = await backup(store, monkeypatch, worker_module, first_names_two_more(36, first=(0, 1)), name)
+    assert run.status != 'FAILED' and run.extra['archive_capture']['baseline_count'] == 40
+    run = await backup(store, monkeypatch, worker_module, first_names_two_more(36, first=(0, 1)), 'this')     # and this one against theirs
+    assert (run.status, run.extra['archive_capture']['baseline_count']) == ('COMPLETED', 38)
+
+
 @pytest.mark.parametrize('order', [('731bba0e', 'this'), ('731bba0e', 'this', '731bba0e'), ('this', '731bba0e', 'this')], ids=' '.join)
 async def test_builds_taking_turns_on_one_run_never_fail_it_or_hide_a_folder(store, monkeypatch, order):
     import asyncio

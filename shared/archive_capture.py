@@ -1607,22 +1607,24 @@ class ArchiveCapture:
             eligible = '''s.resource_id=:rid AND s.id<>:tsid AND ''' + COPY_SOURCE_ELIGIBLE + '''
                 AND (s.overlay_base_id IS NOT NULL
                      OR EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id=s.id AND i.item_type='ARCHIVE_ITEM'))'''
+            # Without what only an earlier listing of that run named (archive_final_gate): its last listings did not find it either.
+            early = "COALESCE((s.delta_tokens_json->>'items_only_earlier')::int, 0)"
             # Recent snapshots sort first, so the richest one of the last :days is read from that range
             # alone (0031 index); the whole-history statement runs only when it has none. Same row.
             # ponytail: a resource with no eligible snapshot in :days (young, or failing that long)
             # still reads its whole history.
-            result = (await db.execute(text('''(SELECT s.id, s.item_count FROM snapshots s WHERE ''' + eligible + '''
+            result = (await db.execute(text(f'''(SELECT s.id, s.item_count - {early}, {early} FROM snapshots s WHERE ''' + eligible + f'''
                 AND s.created_at > NOW()-make_interval(days=>:days)
-                ORDER BY s.item_count DESC NULLS LAST,s.created_at DESC LIMIT 1)
-                UNION ALL (SELECT s.id, s.item_count FROM snapshots s WHERE ''' + eligible + '''
-                ORDER BY (s.created_at > NOW()-make_interval(days=>:days)) DESC,s.item_count DESC NULLS LAST,s.created_at DESC LIMIT 1)
+                ORDER BY s.item_count - {early} DESC NULLS LAST,s.created_at DESC LIMIT 1)
+                UNION ALL (SELECT s.id, s.item_count - {early}, {early} FROM snapshots s WHERE ''' + eligible + f'''
+                ORDER BY (s.created_at > NOW()-make_interval(days=>:days)) DESC,s.item_count - {early} DESC NULLS LAST,s.created_at DESC LIMIT 1)
                 LIMIT 1'''),
                 {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id, 'days': days})).first()
             chosen = (result[0], int(result[1] or 0)) if result else (None, 0)
             if chosen[0]:
                 retained = await db.scalar(text('''SELECT count(DISTINCT external_id) FROM
                     snapshot_items_effective(CAST(:p AS uuid)) WHERE item_type='ARCHIVE_ITEM' '''), {'p': chosen[0]})
-                chosen = (chosen[0], max(chosen[1], int(retained or 0)))
+                chosen = (chosen[0], max(chosen[1], int(retained or 0) - result[2]))
             context.update(prior_snapshot_id=str(chosen[0]) if chosen[0] else None, baseline_count=chosen[1])
             snap.extra_data = {**snap.extra_data, 'archive_capture': context}
             return chosen
@@ -2389,6 +2391,9 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     ledger.generation = UUID(context['generation'])
     await ledger.resolve_copies(db)
     summary = await ledger.summary(db)
+    _, beyond = (await db.execute(text(_BEYOND_SO_FAR), ledger.params())).one()
+    if beyond and (early := await db.scalar(text(_STORED_ONLY_EARLIER), ledger.params())):
+        summary['items_only_earlier'] = early       # no part of the measure for later runs (baseline)
     breakdown = await ledger.failure_breakdown(db, summary) if summary['files_failed'] else None
     summary.update(failure_breakdown=breakdown, failure_reason=failure_reason(breakdown) if breakdown else None)
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), **summary}
@@ -2397,7 +2402,6 @@ async def archive_final_gate(db, snapshot, *, generation=None):
     folders = await ledger.folder_diagnostics(db)
     extra = {k: v for k, v in (snapshot.extra_data or {}).items() if k not in (
         'archive_provider_gaps', 'archive_folder_diagnostics', *_NOT_FOR_OLDER_BUILDS, _BEYOND_OLDER_BUILDS)}
-    _, beyond = (await db.execute(text(_BEYOND_SO_FAR), ledger.params())).one()
     if beyond * 10 > summary['items_enumerated']:
         extra.update({'chat_carry_forward_failed': True, _BEYOND_OLDER_BUILDS: True})
     elif summary.get('several_mailboxes'):
@@ -2532,6 +2536,11 @@ _FROM_EARLIER_LISTINGS = f"""INSERT INTO archive_item_work (snapshot_id, capture
 # (items of a folder without those only an earlier listing named, items the last ordinary listing left out)
 _HOW_NAMED = f"""SELECT count(*) FILTER (WHERE page_ordinal<>{_ONLY_EARLIER}), count(*) FILTER (WHERE page_ordinal<=0) FROM archive_item_work
     WHERE snapshot_id=:sid AND capture_generation=:gen AND scope_key=:key AND scope_generation=:now"""
+# How many stored items only an earlier listing named. Reads the items of folders with such names only.
+_STORED_ONLY_EARLIER = f"""SELECT count(DISTINCT e.external_id) FROM archive_folder_work g JOIN archive_item_work e ON e.snapshot_id=g.snapshot_id
+        AND e.capture_generation=g.capture_generation AND e.scope_key=g.scope_key AND e.scope_generation=g.scope_generation
+    WHERE g.snapshot_id=:sid AND g.capture_generation=:gen AND g.phase='items' AND g.state<>'excluded' AND (g.evidence->>'added')::int > 0
+      AND e.page_ordinal={_ONLY_EARLIER} AND e.state='stored'"""
 # How many items of a folder its first and its second listing named, both.
 _NAMED_TWICE = """SELECT count(*) FROM archive_item_work i WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.scope_key=:key AND i.scope_generation=:now
     AND i.page_ordinal>0 AND EXISTS (SELECT 1 FROM archive_item_work e WHERE e.snapshot_id=:sid AND e.capture_generation=:gen AND e.scope_key=:key
