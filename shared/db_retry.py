@@ -266,6 +266,19 @@ def is_retryable_catalogue_transaction_error(exc: Optional[BaseException]) -> bo
     return is_retryable_db_transaction_error(exc)
 
 
+# What a database answers that cannot take work just now, SQLSTATE or its class: a pooler without a server (08), read-only
+# during a switch-over (25006), out of connections, memory or disk (53), a table locked by a migration (55P03), stopping
+# or starting (57P).
+_AWAY_SQLSTATES = ("08", "25006", "53", "55P03", "57P")
+
+
+def is_database_away(exc: Optional[BaseException]) -> bool:
+    """For work that talks to the database only: True when it was not reachable or could not take the work, though the
+    work itself is right. Adds to ``is_transient_db_error`` the refused or cut socket and _AWAY_SQLSTATES."""
+    return (is_transient_db_error(exc) or isinstance(exc, OSError)
+            or str(first_db_sqlstate(exc) or "").startswith(_AWAY_SQLSTATES))
+
+
 async def run_owned_db_operation(operation, attempts=3):
     """Retry a DB-only operation that owns and closes a fresh transaction.
 

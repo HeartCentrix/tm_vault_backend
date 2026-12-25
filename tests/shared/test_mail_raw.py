@@ -128,7 +128,7 @@ NOT_EMAIL_BODY = {
     "_arch_sort_key": "ARCHIVE_ITEM rows",
     "list_snapshot_messages": "Teams messages",
     "_fmt": "Teams messages formatter",
-    "azure_db_export": "AZURE_DB rows",
+    "_build_db_download": "AZURE_DB rows",
     "_fetch_item_bytes": "AZURE_DB rows",
     "list_snapshot_calendar": "CALENDAR_EVENT rows",
     "list_snapshot_contacts": "CONTACT rows",
@@ -141,19 +141,21 @@ NOT_EMAIL_BODY = {
     "build_plan": "Entra directory restore rows",
     "_export_entra_zip": "Entra directory export rows",
     "_dispatch_one": "Entra rows",
-    "_replay_memberships": "Entra rows",
+    "_replay_memberships": "Entra rows", "_reconcile_group_memberships": "Entra rows",
     "run": "file export rows",
     "_single_raw_stream_result": "file export rows",
+    "_file_size": "file rows (size Graph listed, PST download)",
     "stream_snapshot_items_by_group": "CALENDAR_EVENT seriesMasterId",
-    "restore_in_place": "CALENDAR_EVENT series grouping",
+    "_calendar_event_payload": "CALENDAR_EVENT rows only, guarded by item type",
     "export_as_zip": "ARCHIVE_ITEM enrichment check",
     "_is_exportable_mail": "ARCHIVE_ITEM enrichment check",
     "_write_catalogue_zip_item": "Teams chat catalogue rows",
     "_restore_file_to_sharepoint": "SharePoint rows",
     "_restore_group_thread_to_conversation": "GROUP_MAILBOX_THREAD rows",
     "with_attachments": "GROUP_MAILBOX_POST rows", "post_file": "GROUP_MAILBOX_POST rows",
-    "_restore_event_to_calendar": "CALENDAR_EVENT rows",
     "_replay_event_attachments": "CALENDAR_EVENT rows",
+    "_changed_days_by_series": "CALENDAR_EVENT rows", "event_of": "CALENDAR_EVENT rows",
+    "_replay_changed_days": "CALENDAR_EVENT rows", "_replay_changed_day": "CALENDAR_EVENT rows",
     "_restore_contact_to_mailbox": "CONTACT rows",
     "_restore_entra_user": "Entra rows", "_restore_entra_group": "Entra rows",
     "_restore_entra_app": "Entra rows", "_restore_entra_sp": "Entra rows",
@@ -162,7 +164,7 @@ NOT_EMAIL_BODY = {
     "_restore_planner_items": "Planner rows", "_restore_todo_items": "To Do rows",
     "_restore_user_manager": "Entra rows", "_restore_user_direct_report": "Entra rows",
     "_restore_user_group_membership": "Entra rows",
-    "upload_one": "OneDrive rows",
+    "upload_one": "OneDrive rows", "captured_times": "OneDrive and SharePoint file rows",
     "_archive_pst_exportable": "ARCHIVE_ITEM enrichment check",
     "_archive_unconverted": "ARCHIVE_ITEM enrichment check (export progress count)",
     "_collect_graph_item": "calendar/contact PST writers (mail's goes through fetch_message)",
@@ -177,10 +179,27 @@ def test_every_raw_reader_is_known_or_goes_through_load_mail_raw():
     unknown = []
     for rel in READER_FILES:
         tree = ast.parse((ROOT / rel).read_text())
+        # Calendar recurrence spooling never reads EMAIL bodies. Exclude
+        # only the guarded branch and the calendar spool methods, leaving
+        # all other raw reads in the streaming PST export under this check.
+        calendar_nodes = set()
+        if rel == "workers/restore-worker/pst_export.py":
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If) and ast.unparse(node.test) == (
+                    "item.item_type == 'CALENDAR_EVENT' and item.item_type in self.include_types"
+                ):
+                    for stmt in node.body:
+                        calendar_nodes.update(ast.walk(stmt))
+        if rel == "workers/restore-worker/pst_writers/calendar.py":
+            for cls in tree.body:
+                if isinstance(cls, ast.ClassDef) and cls.name == "CalendarSeriesSpool":
+                    for method in cls.body:
+                        if isinstance(method, ast.FunctionDef) and method.name in ("add", "masters"):
+                            calendar_nodes.update(ast.walk(method))
         for fn in ast.walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            body = list(ast.walk(fn))
+            body = [n for n in ast.walk(fn) if n not in calendar_nodes]
             reads_raw = any(isinstance(n, ast.Constant) and n.value == "raw" for n in body)
             uses_helper = any(isinstance(n, (ast.Name, ast.Attribute)) and
                               getattr(n, "id", getattr(n, "attr", None)) in HELPERS for n in body)
@@ -257,3 +276,10 @@ async def test_a_list_without_a_known_attachment_is_believed_only_if_the_message
             await ask
     else:
         assert await ask == ([{"id": i} for i in again], outcome)
+
+
+@pytest.mark.parametrize("why, missing", [("mime_refused_403", True), ("source_gone_404", True), ("cid_not_in_mime", False), (None, False)])
+def test_a_mail_naming_a_picture_it_does_not_hold_lost_nothing_at_backup(why, missing):
+    """The run counts it as nothing to back up; a restore must not send anyone to look for the file in another restore point."""
+    from shared.mail_raw import attachments_skipped_at_backup
+    assert attachments_skipped_at_backup(SimpleNamespace(extra_data={"attachments_skipped": why})) is missing

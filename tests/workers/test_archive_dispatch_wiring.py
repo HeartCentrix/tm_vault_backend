@@ -1,7 +1,7 @@
 """Execute archive dispatch methods without importing the worker startup stack."""
 import ast
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -37,7 +37,7 @@ def _worker_methods():
 
     namespace = {
         "asyncio": asyncio, "settings": SimpleNamespace(BACKUP_CONCURRENCY=2),
-        "_raise_if_job_cancelled": AsyncMock(), "async_session_factory": session,
+        "_raise_if_job_cancelled": AsyncMock(), "async_session_factory": session, "_cursor_run": nullcontext,
     }
     exec(compile(ast.fix_missing_locations(module), "archive_dispatch", "exec"), namespace)
     return namespace["Worker"]()

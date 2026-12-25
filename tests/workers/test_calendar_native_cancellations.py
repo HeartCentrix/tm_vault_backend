@@ -120,3 +120,52 @@ async def test_graph_replay_deletes_only_an_exact_unambiguous_destination_instan
         )
     else:
         graph._delete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["interrupted", "complete", "wrong_master", "unknown", "refused", "unavailable"])
+async def test_resumed_series_reconciles_only_missing_cancellations(mode, monkeypatch):
+    monkeypatch.setattr(rw, "job_resumed", lambda: True)
+    item = SimpleNamespace(id=uuid.uuid4(), external_id="source", snapshot_id=uuid.uuid4(),
+                           item_type="CALENDAR_EVENT", extra_data={"raw": {
+        "id": "source", "type": "seriesMaster", "originalStartTimeZone": "UTC",
+        "cancelledOccurrences": ["OID.source.2026-11-12", "OID.source.2026-11-15"],
+    }})
+    destination = "new/series"
+    current = {"id": destination, "type": "seriesMaster",
+               "cancelledOccurrences": ["OID.new/series.2026-11-12"]}
+    if mode == "complete":
+        current["cancelledOccurrences"].append("OID.new/series.2026-11-15")
+    if mode == "wrong_master":
+        current["id"] = "other"
+        current["cancelledOccurrences"] = []
+    if mode == "unknown":
+        del current["cancelledOccurrences"]
+    graph = rw.GraphClient.__new__(rw.GraphClient)
+    graph._get = AsyncMock(return_value=current)
+    if mode == "unavailable":
+        graph._get.side_effect = RuntimeError("series unavailable")
+    graph.list_restore_key_ids = AsyncMock(return_value={rw.restore_key(item.id): destination})
+    graph.create_calendar_event = AsyncMock()
+    graph.cancel_restored_calendar_occurrence = AsyncMock(return_value=mode != "refused")
+    resource = SimpleNamespace(type="USER_CALENDAR", external_id="user:calendar",
+                               tenant_id="tenant", extra_data={})
+    session = Mock(get=AsyncMock(side_effect=[SimpleNamespace(resource_id=uuid.uuid4()), resource, Mock()]))
+    worker = rw.RestoreWorker.__new__(rw.RestoreWorker)
+    worker.worker_id = "resume"
+    worker.get_graph_client = AsyncMock(return_value=graph)
+    worker._replay_event_attachments = AsyncMock(return_value=0)
+
+    result = await worker.restore_in_place(session, [item], {}, {})
+    graph.create_calendar_event.assert_not_awaited()
+    graph._get.assert_awaited_once_with(f"{graph.GRAPH_URL}/users/user/events/new%2Fseries",
+                                        params={"$select": "id,type,cancelledOccurrences"})
+    if mode in ("interrupted", "refused"):
+        graph.cancel_restored_calendar_occurrence.assert_awaited_once_with(
+            "user", destination, date(2026, 11, 15), "UTC")
+    else:
+        graph.cancel_restored_calendar_occurrence.assert_not_awaited()
+    worker._replay_event_attachments.assert_awaited_once_with(
+        session, graph, "user", item, destination, check_existing=True)
+    failed = mode not in ("interrupted", "complete")
+    assert (result["restored_count"], result["failed_count"]) == (1, int(failed))
+    assert bool(result["manual_actions"]) == failed

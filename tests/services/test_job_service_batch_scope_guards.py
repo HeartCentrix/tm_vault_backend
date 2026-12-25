@@ -358,3 +358,24 @@ def test_sla_disabled_children_are_recorded_on_every_job(publishes, monkeypatch)
     assert str(archive.id) not in fanned
     for j in jobs:
         assert j.spec["sla_skipped_resource_ids"] == [str(archive.id)]
+
+
+@pytest.mark.parametrize("internal", [True, False])
+def test_backup_attribution_uses_verified_actor(publishes, monkeypatch, internal):
+    from unittest.mock import AsyncMock
+    audit = AsyncMock()
+    monkeypatch.setattr(_js, "emit_backup_triggered", audit)
+    site = _resource(ResourceType.SHAREPOINT_SITE)
+    actor = {"id": str(uuid.uuid4()), "email": "initiator@example.invalid"}
+    if internal:
+        actor = {"_principal": "internal"}
+    sess = _FakeSession(orm_rows=[SlaPolicy(id=site.sla_policy_id, backup_sharepoint=True)])
+    asyncio.run(_js._create_batch_backup_jobs(
+        {str(site.id): site}, sess, batch_id=str(uuid.uuid4()), principal=actor,
+    ))
+    _, params = sess.sqls("INSERT INTO backup_batches")[0]
+    assert params["actor"] == actor.get("email")
+    audit.assert_awaited_once()
+    event = audit.await_args.kwargs
+    assert event["actor_type"] == ("SYSTEM" if internal else "USER")
+    assert event["actor_email"] == actor.get("email") and event["actor_id"] == actor.get("id")

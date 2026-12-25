@@ -1,0 +1,318 @@
+[
+ {
+  "name": "adaptive: texts, facts, columns, buttons",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": "{\"type\": \"AdaptiveCard\", \"body\": [{\"type\": \"TextBlock\", \"text\": \"**Release 4.2** is out\", \"size\": \"large\"}, {\"type\": \"ColumnSet\", \"columns\": [{\"type\": \"Column\", \"items\": [{\"type\": \"Image\", \"url\": \"https://evil.example/pixel.png\", \"altText\": \"Logo\"}]}, {\"type\": \"Column\", \"items\": [{\"type\": \"TextBlock\", \"text\": \"Owner\"}, {\"type\": \"RichTextBlock\", \"inlines\": [\"Ops \", {\"type\": \"TextRun\", \"text\": \"team\"}]}]}]}, {\"type\": \"FactSet\", \"facts\": [{\"title\": \"Status\", \"value\": \"Open\"}, {\"title\": \"Runs\", \"value\": 3}]}, {\"type\": \"Table\", \"rows\": [{\"type\": \"TableRow\", \"cells\": [{\"type\": \"TableCell\", \"items\": [{\"type\": \"TextBlock\", \"text\": \"cell\"}]}]}]}], \"actions\": [{\"type\": \"Action.OpenUrl\", \"title\": \"Open\", \"url\": \"https://example.com/r/42\"}, {\"type\": \"Action.Submit\", \"title\": \"Approve\", \"data\": {\"secret\": \"x\"}}, {\"type\": \"Action.ShowCard\", \"title\": \"Comment\", \"card\": {\"type\": \"AdaptiveCard\", \"body\": [{\"type\": \"TextBlock\", \"text\": \"Your words\"}]}}]}"
+  },
+  "expected": {
+   "lines": [
+    "**Release 4.2** is out",
+    "Logo",
+    "Owner",
+    "Ops team",
+    "Status: Open",
+    "Runs: 3",
+    "cell",
+    "Your words"
+   ],
+   "links": [
+    {
+     "label": "Open",
+     "url": "https://example.com/r/42"
+    },
+    {
+     "label": "Approve",
+     "url": ""
+    },
+    {
+     "label": "Comment",
+     "url": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "hero: HTML in the text is text, a button with an address",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.hero",
+   "content": "{\"title\": \"Hello &amp; welcome\", \"subtitle\": \"to you\", \"text\": \"<p>First<br>second <b>bold</b></p><script>alert(1)</script>\", \"images\": [{\"url\": \"https://evil.example/a.png\"}], \"buttons\": [{\"type\": \"openUrl\", \"title\": \"Site\", \"value\": \"https://example.com\"}, {\"type\": \"messageBack\", \"title\": \"Ping\", \"value\": \"ping\"}]}"
+  },
+  "expected": {
+   "lines": [
+    "Hello & welcome",
+    "to you",
+    "First\nsecond bold\nalert(1)"
+   ],
+   "links": [
+    {
+     "label": "Site",
+     "url": "https://example.com"
+    },
+    {
+     "label": "Ping",
+     "url": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "connector card: sections, facts, targets",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.teams.card.o365connector",
+   "content": "{\"title\": \"Build failed\", \"summary\": \"ignored: there is a title\", \"sections\": [{\"activityTitle\": \"main\", \"activitySubtitle\": \"by bot\", \"facts\": [{\"name\": \"Branch\", \"value\": \"dev\"}], \"text\": \"see log\"}], \"potentialAction\": [{\"@type\": \"OpenUri\", \"name\": \"Log\", \"targets\": [{\"os\": \"default\", \"uri\": \"https://ci.example.com/1\"}]}]}"
+  },
+  "expected": {
+   "lines": [
+    "Build failed",
+    "main",
+    "by bot",
+    "see log",
+    "Branch: dev"
+   ],
+   "links": [
+    {
+     "label": "Log",
+     "url": "https://ci.example.com/1"
+    }
+   ]
+  }
+ },
+ {
+  "name": "list card",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.teams.card.list",
+   "content": "{\"title\": \"Files\", \"items\": [{\"type\": \"resultItem\", \"title\": \"a.docx\", \"subtitle\": \"today\"}]}"
+  },
+  "expected": {
+   "lines": [
+    "Files",
+    "a.docx",
+    "today"
+   ],
+   "links": []
+  }
+ },
+ {
+  "name": "only https addresses are links",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": "{\"type\": \"AdaptiveCard\", \"actions\": [{\"type\": \"Action.OpenUrl\", \"title\": \"js\", \"url\": \"javascript:alert(1)\"}, {\"type\": \"Action.OpenUrl\", \"title\": \"http\", \"url\": \"http://example.com\"}, {\"type\": \"Action.OpenUrl\", \"title\": \"file\", \"url\": \"file:///etc/passwd\"}, {\"type\": \"Action.OpenUrl\", \"title\": \"quote\", \"url\": \"https://a.example/\\\" onclick=\\\"x\"}, {\"type\": \"Action.OpenUrl\", \"title\": \"case\", \"url\": \"HTTPS://Example.com/x\"}, {\"type\": \"Action.OpenUrl\", \"url\": \"https://no.label\"}, {\"type\": \"Action.OpenUrl\", \"title\": \"data\", \"url\": \"data:text/html,x\"}]}"
+  },
+  "expected": {
+   "lines": [],
+   "links": [
+    {
+     "label": "js",
+     "url": ""
+    },
+    {
+     "label": "http",
+     "url": ""
+    },
+    {
+     "label": "file",
+     "url": ""
+    },
+    {
+     "label": "quote",
+     "url": ""
+    },
+    {
+     "label": "case",
+     "url": "HTTPS://Example.com/x"
+    },
+    {
+     "label": "",
+     "url": "https://no.label"
+    },
+    {
+     "label": "data",
+     "url": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "content that is an object already",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.thumbnail",
+   "content": {
+    "title": "T"
+   }
+  },
+  "expected": {
+   "lines": [
+    "T"
+   ],
+   "links": []
+  }
+ },
+ {
+  "name": "broken JSON",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": "{\"type\":"
+  },
+  "expected": {
+   "lines": [],
+   "links": []
+  }
+ },
+ {
+  "name": "JSON that is no card",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": "[1, \"x\"]"
+  },
+  "expected": {
+   "lines": [],
+   "links": []
+  }
+ },
+ {
+  "name": "no content",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": null
+  },
+  "expected": {
+   "lines": [],
+   "links": []
+  }
+ },
+ {
+  "name": "wrong types inside",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": "{\"type\": \"AdaptiveCard\", \"body\": {\"type\": \"TextBlock\", \"text\": [\"x\"]}, \"actions\": \"no\", \"facts\": [null, 3, {\"title\": {}, \"value\": null}], \"text\": true}"
+  },
+  "expected": {
+   "lines": [],
+   "links": []
+  }
+ },
+ {
+  "name": "a < b is not HTML, spaces and empty lines shrink",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.hero",
+   "content": "{\"title\": \"1 < 2 and 3 > 2\", \"text\": \"  a \\t b\\r\\n\\r\\n\\r\\n\\r\\nc  \"}"
+  },
+  "expected": {
+   "lines": [
+    "1 < 2 and 3 > 2",
+    "a b\n\nc"
+   ],
+   "links": []
+  }
+ },
+ {
+  "name": "a Loop card stays a file",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.fluidEmbedCard",
+   "content": "{\"componentUrl\": \"https://contoso.sharepoint.com/x\"}"
+  },
+  "expected": null
+ },
+ {
+  "name": "a file is no card",
+  "attachment": {
+   "contentType": "reference",
+   "content": null
+  },
+  "expected": null
+ },
+ {
+  "name": "a quoted message is no card",
+  "attachment": {
+   "contentType": "messageReference",
+   "content": "{}"
+  },
+  "expected": null
+ },
+ {
+  "name": "half characters, control characters and direction marks do no harm",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.hero",
+   "content": "{\"title\":\"a\\ud800b\\u0000\\u0007c\\u202egpj\",\"text\":\"\\ud83d\\ude00\"}"
+  },
+  "expected": {
+   "lines": [
+    "a\ufffdbcgpj",
+    "\ud83d\ude00"
+   ],
+   "links": []
+  }
+ },
+ {
+  "name": "numbers",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": "{\"facts\":[{\"title\":\"n\",\"value\":3.0},{\"title\":\"half\",\"value\":0.5},{\"title\":\"yes\",\"value\":true},{\"title\":\"zero\",\"value\":0}]}"
+  },
+  "expected": {
+   "lines": [
+    "n: 3",
+    "half",
+    "yes",
+    "zero: 0"
+   ],
+   "links": []
+  }
+ },
+ {
+  "name": "NaN is no JSON",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.adaptive",
+   "content": "{\"title\":\"x\",\"value\":NaN}"
+  },
+  "expected": {
+   "lines": [],
+   "links": []
+  }
+ },
+ {
+  "name": "addresses with spaces or other letters are no links",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.card.hero",
+   "content": "{\"buttons\": [{\"title\": \"a\", \"value\": \"https://ex\\u0430mple.com\"}, {\"title\": \"b\", \"value\": \"https://a.example/x y\"}, {\"title\": \"c\", \"value\": \"https:///x\"}, {\"title\": \"d\", \"value\": \"https://a.example/%20?q=1&r=[2]#z\"}]}"
+  },
+  "expected": {
+   "lines": [],
+   "links": [
+    {
+     "label": "a",
+     "url": ""
+    },
+    {
+     "label": "b",
+     "url": ""
+    },
+    {
+     "label": "c",
+     "url": ""
+    },
+    {
+     "label": "d",
+     "url": "https://a.example/%20?q=1&r=[2]#z"
+    }
+   ]
+  }
+ },
+ {
+  "name": "profile card",
+  "attachment": {
+   "contentType": "application/vnd.microsoft.teams.card.profile",
+   "content": "{\"displayName\": \"Ann Example\", \"jobTitle\": \"Planner\", \"upn\": \"ann@example.com\", \"text\": \"on call\", \"buttons\": []}"
+  },
+  "expected": {
+   "lines": [
+    "Ann Example",
+    "Planner",
+    "ann@example.com",
+    "on call"
+   ],
+   "links": []
+  }
+ }
+]

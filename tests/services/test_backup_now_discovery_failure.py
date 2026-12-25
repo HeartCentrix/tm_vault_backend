@@ -57,7 +57,7 @@ class _DB:
         return self.user
 
     def add(self, _row):
-        pass
+        self.row = _row
 
     async def commit(self):
         pass
@@ -123,7 +123,9 @@ def _run_click(tenant_service, monkeypatch, previous=None, children=None):
 
     tasks = _Tasks()
     out = asyncio.run(tenant_service.backup_user_with_discovery(
-        str(tenant.id), str(user.id), tasks, db=request_db))
+        str(tenant.id), str(user.id), tasks, db=request_db,
+        principal={"id": str(uuid4()), "email": "initiator@example.invalid"}))
+    assert request_db.row.actor_email == "initiator@example.invalid"
     assert out["accepted"] is True
     asyncio.run(tasks.tasks[0][0]())
 

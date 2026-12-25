@@ -12,6 +12,7 @@ from types import MethodType, SimpleNamespace
 from typing import Dict, List
 
 import shared.item_reuse as item_reuse
+from shared.capture_gaps import CaptureGaps
 
 MAIN = Path(__file__).parents[2] / "workers/backup-worker/main.py"
 
@@ -64,7 +65,7 @@ def test_planner_backup_captures_buckets(monkeypatch):
 
     tree = ast.parse(MAIN.read_text())
     node = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_backup_planner")
-    ns = dict(asyncio=asyncio, json=json, hashlib=hashlib, uuid=uuid, time=time, Dict=Dict, List=List,
+    ns = dict(CaptureGaps=CaptureGaps, asyncio=asyncio, json=json, hashlib=hashlib, uuid=uuid, time=time, Dict=Dict, List=List,
               GraphClient=object, Resource=object, Snapshot=object, Tenant=object, SnapshotItem=SimpleNamespace,
               async_session_factory=Session, upload_blob_with_retry=upload,
               azure_storage_manager=SimpleNamespace(get_shard_for_resource=lambda *a: None,

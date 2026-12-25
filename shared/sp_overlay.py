@@ -15,6 +15,7 @@ import os
 from typing import Optional
 
 from sqlalchemy import text
+from shared.json_projection import BASE_METADATA_SQL
 
 SP_OVERLAY_TYPES = ("SHAREPOINT_LIST", "SHAREPOINT_FILE", "SHAREPOINT_FOLDER", "SHAREPOINT_LIST_ITEM")
 _TYPES = "('" + "', '".join(SP_OVERLAY_TYPES) + "')"
@@ -83,8 +84,8 @@ async def build_sp_overlay(session, *, target_snapshot_id, prior, base, inherite
         "INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) "
         "SELECT CAST(:tsid AS uuid), b.item_type, b.external_id FROM snapshot_items b "
         f"WHERE b.snapshot_id = CAST(:base AS uuid) AND b.item_type IN {_TYPES} AND NOT " + _OWNED.format(a="b") +
-        " AND NOT (b.metadata->>'source' = 'sp_rest'"
-        "          AND (COALESCE(b.metadata->>'site_id', '') || ' ' || COALESCE(b.metadata->>'list_id', ''))"
+        f" AND NOT ({BASE_METADATA_SQL}->>'source' = 'sp_rest'"
+        f"          AND (COALESCE({BASE_METADATA_SQL}->>'site_id', '') || ' ' || COALESCE({BASE_METADATA_SQL}->>'list_id', ''))"
         "              = ANY(CAST(:inherited AS text[]))"
         "          AND NOT b.external_id = ANY(CAST(:skip AS text[]))"
         "          AND b.id IN (SELECT e.id FROM snapshot_items_effective(CAST(:prior AS uuid)) e"
@@ -96,7 +97,12 @@ async def build_sp_overlay(session, *, target_snapshot_id, prior, base, inherite
         "DELETE FROM snapshot_items o USING snapshot_items b "
         f"WHERE o.snapshot_id = CAST(:tsid AS uuid) AND o.item_type IN {_TYPES} "
         "AND b.snapshot_id = CAST(:base AS uuid) AND b.item_type = o.item_type AND b.external_id = o.external_id "
-        f"AND {same} AND o.metadata::jsonb IS NOT DISTINCT FROM b.metadata::jsonb"), p)
+        # Never compare lossy projections for deduplication. Prefer retaining
+        # an extra row if the JSON spelling differs and jsonb cannot read it.
+        f"AND {same} AND CASE WHEN strpos(o.metadata::text, chr(92)||'u0000') > 0 "
+        "OR strpos(b.metadata::text, chr(92)||'u0000') > 0 "
+        "THEN o.metadata::text IS NOT DISTINCT FROM b.metadata::text "
+        "ELSE o.metadata::jsonb IS NOT DISTINCT FROM b.metadata::jsonb END"), p)
 
     sizes = (await session.execute(text(
         f"SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id = CAST(:tsid AS uuid) AND item_type IN {_TYPES}) AS own, "

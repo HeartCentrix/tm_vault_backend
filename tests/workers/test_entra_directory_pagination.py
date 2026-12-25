@@ -116,6 +116,18 @@ def client(monkeypatch, request):
                                                            "message": "Request not applicable to target tenant."}})
             if path == "/devices":
                 return httpx.Response(200, json={"value": []})
+        if path == "/devices" and scenario == "device-owners":
+            return httpx.Response(200, json={"value": [{"id": "d1"}, {"id": "d2"}]})
+        if path.startswith("/deviceManagement/") and scenario == "device-owners":
+            return httpx.Response(200, json={"value": []})
+        if scenario == "contacts" and path.startswith("/users/u1/"):
+            if path.endswith("/contacts/delta"):
+                return httpx.Response(200, json={"value": [{"id": "c1", "parentFolderId": "f"}], "@odata.deltaLink": f"{BASE}{path}?token=1"})
+            return httpx.Response(200, json={"value": []})
+        if path == "/devices/d1/registeredOwners":
+            return httpx.Response(200, json={"value": [{"id": "o", "displayName": "A", "userPrincipalName": "a@x.invalid"}]})
+        if path == "/devices/d2/registeredOwners":
+            return httpx.Response(c.owners_of_d2, json={"error": {"code": "x"}})
         if http_request.url.path.endswith("/groups/g0/members"):
             if scenario == "partial-members" and http_request.url.params.get("page") == "1":
                 return httpx.Response(403, json={"error": {"code": "Forbidden"}})
@@ -331,6 +343,58 @@ def test_unlicensed_intune_400_is_optional_but_other_optional_400_stays_required
         assert gaps[path] == {"category": "INTUNE", "httpStatus": 400, "optional": True}
     assert gaps["/auditLogs/directoryAudits"] == {"category": "AUDIT", "httpStatus": 400, "optional": False}
     assert result["entra_capture_incomplete"] is True
+
+
+@pytest.mark.parametrize("client", ["device-owners"], indirect=True)
+@pytest.mark.parametrize("status,required", [(403, False), (404, False), (500, True)])
+def test_owners_of_devices_that_were_not_read_are_a_named_gap(directory_capture, client, status, required):
+    """Asked as production asks: the $batch the owners were meant for is refused by our own client, before it is sent."""
+    client.owners_of_d2 = status
+    rows, result = directory_capture("INTUNE")
+    assert {r.external_id: r.extra_data["raw"].get("_owner_display") for r in rows} == {"d1": "A", "d2": None}
+    assert result["entra_coverage_gaps"] == {"/devices/{id}/registeredOwners": {
+        "category": "INTUNE", "httpStatus": status, "optional": not required, "affectedObjects": 1}}
+    assert result["entra_capture_incomplete"] is required
+
+
+def _first_answer_is_500(client, monkeypatch, wanted=lambda url: True):
+    """Of every page whose address is ``wanted``. Returns the addresses."""
+    met, real = set(), client._http_session
+
+    @asynccontextmanager
+    async def session(*a, **k):
+        async with real(*a, **k) as http:
+            async def get(url, params=None, **more):
+                page = str(httpx.URL(url, params=params) if params else url)
+                if page not in met and wanted(page):
+                    met.add(page)
+                    return httpx.Response(500, request=httpx.Request("GET", url))
+                return await http.get(url, params=params, **more)
+            yield SimpleNamespace(get=get)
+
+    monkeypatch.setattr(client, "_http_session", session)
+    monkeypatch.setattr("shared.graph_client.asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": AsyncMock()}))
+    return met
+
+
+@pytest.mark.parametrize("client", ["device-owners"], indirect=True)
+def test_one_passing_500_does_not_make_the_directory_partial(directory_capture, client, monkeypatch):
+    """One request per device and two per group: at 8,000 devices one 500 in 10,000 answers met every second run."""
+    client.owners_of_d2 = 200
+    met = _first_answer_is_500(client, monkeypatch)
+    rows, result = directory_capture("INTUNE", "GROUPS")
+    assert len(met) > 5 and "entra_coverage_gaps" not in result
+    group, = [r.extra_data["raw"] for r in rows if r.item_type == "ENTRA_DIR_GROUP"]
+    assert len(group["_owners"]) == 60 and len(group["_members"]) == group["_memberCount"] == 120
+
+
+@pytest.mark.parametrize("client", ["contacts"], indirect=True)
+def test_one_passing_500_of_a_users_contacts_names_nothing(client, monkeypatch):
+    """Which contacts have a photo, and the purged ones: read for every user at every run."""
+    met = _first_answer_is_500(client, monkeypatch, lambda url: "singleValueExtendedProperties" in url)
+    gaps, errors = _bw.CaptureGaps(), []
+    asyncio.run(_bw._backup_contacts_for_user(client, "u1", photo_store=AsyncMock(), enumeration_errors=errors, gaps=gaps))
+    assert len(met) == 2 and not gaps.note() and not errors
 
 
 @pytest.mark.parametrize("client", ["intune-unlicensed"], indirect=True)

@@ -65,6 +65,9 @@ def test_group_channels_resume_and_save_per_channel_delta_tokens(monkeypatch, fo
         async def get(self, model, rid, **kwargs):
             return stored
 
+        async def scalar(self, *args):
+            return True     # the run is not cancelled: it may move its cursor
+
     monkeypatch.setattr(_bw, "async_session_factory", _Sess)
     monkeypatch.setattr(_bw, "fetch_channel_replies", lambda *a, **k: asyncio.sleep(0, {}))
     monkeypatch.setattr(_bw.azure_storage_manager, "get_shard_for_resource", lambda *a: None)

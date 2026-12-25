@@ -259,8 +259,9 @@ async def test_generic_zip_streams_exact_encrypted_backend_child_and_rejects_bad
                 binary = [name for name in archive.namelist() if not name.endswith(".json")]
                 assert len(binary) == 1 and archive.read(binary[0]) == b"abc"
     assert calls == [(child.content.container, child.content.path)]
-    async with store.factory() as db:
-        assert not list((await db.scalars(select(models.ChatCataloguePin))).all())
+    async with store.factory() as db:   # no lease is left; wrong bytes leave a suspicion for the next chat backup
+        assert [(p.owner_kind, p.object_id) for p in await db.scalars(select(models.ChatCataloguePin))] == (
+            [("suspect", child.content.object_id)] if corrupt else [])
 
 
 @pytest.mark.parametrize("runtime_ready", [True, False])
@@ -385,3 +386,21 @@ async def test_legacy_union_and_captured_exact_snapshot_can_be_exported_together
         assert json.loads(archive.read("teams_messages/legacy-message.json"))["body"]["content"] == "legacy content"
         catalogue_name = next(name for name in archive.namelist() if name.startswith("catalogue/"))
         assert json.loads(archive.read(catalogue_name))["body"]["content"] == "catalogue content"
+
+
+async def test_multi_point_catalogue_export_uses_current_inventory_unless_version_explicit(store, worker):
+    old, _, _ = await store.capture([message("before"), message("removed", graph_id="deleted")])
+    await terminal(store, old)
+    new, _, _ = await store.capture([message("after")])
+    await terminal(store, new)
+    points = [str(old.snapshot_id), str(new.snapshot_id), str(new.snapshot_id)]
+    async with store.factory() as db:
+        current = await worker.fetch_snapshot_items(db, points, [])
+        assert [(r.snapshot_id, r.external_id) for r in current] == [(new.snapshot_id, "message-alpha")]
+        assert await worker.count_snapshot_items(db, points, []) == 1
+        previous = await worker.fetch_snapshot_items(db, [str(old.snapshot_id)], [])
+        version, = [item.id for item in previous if item.external_id == "message-alpha"]
+        selected = dict(item_ids=[str(version)], excluded_item_ids=[str(uuid4())])
+        items = await worker.fetch_snapshot_items(db, points, **selected)
+        assert [r.id for r in items] == [version]
+        assert await worker.count_snapshot_items(db, points, **selected) == 1

@@ -177,3 +177,32 @@ def test_export_cannot_silently_discard_a_stored_photo(monkeypatch, fault):
         meta.update(size=len(PHOTO)+1)
     with pytest.raises((ValueError, FileNotFoundError, OSError)):
         asyncio.run(contact_restore.load_contact_photo(SimpleNamespace(extra_data={"photo":meta})))
+
+
+@pytest.mark.parametrize("mode", ["resume", "inventory_down", "denied_folder", "missing_receipt"])
+def test_contact_restore_requires_safe_destination_and_resume_evidence(monkeypatch, mode):
+    from unittest.mock import AsyncMock
+    graph = _Graph()
+    engine = _engine(monkeypatch, graph)
+    items = _items()
+    monkeypatch.setattr(contact_restore, "job_resumed", lambda: mode in ("resume", "inventory_down"))
+    monkeypatch.setattr(contact_restore, "restore_key", lambda key: "job:" + key)
+    graph.list_restore_key_ids = AsyncMock(return_value={"job:1": "original"})
+    if mode == "inventory_down":
+        graph.list_restore_key_ids.side_effect = RuntimeError("incomplete listing")
+    if mode == "denied_folder":
+        items[0].folder_path = "Private/Nested"
+        graph.list_contact_folders = AsyncMock(return_value=[])
+        graph.create_contact_folder = AsyncMock(side_effect=PermissionError("denied"))
+    if mode == "missing_receipt":
+        async def missing(self, reqs):
+            return {reqs[1].id: BatchResponse(reqs[1].id, 201, {}, {"id": "new"})}
+        monkeypatch.setattr(contact_restore.BatchClient, "batch", missing)
+    result = asyncio.run(engine.run(items))
+    if mode == "resume":
+        assert graph.puts == [("u", "original", PHOTO, "image/jpeg")]
+        assert (result["created"], result["failed"]) == (2, 0)
+    else:
+        assert not graph.puts
+        failed = 2 if mode == "inventory_down" else 1
+        assert (result["created"], result["failed"]) == (2 - failed, failed)

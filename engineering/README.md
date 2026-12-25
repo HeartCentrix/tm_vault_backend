@@ -2,6 +2,13 @@
 
 | Question | Evidence |
 | --- | --- |
+| How do I check a synchronized build pair? | [Sync and regression checklist](dev-sync.md) |
+| How do I narrow down a failure? | [Troubleshooting](dev-troubleshooting.md) |
+| How can I reproduce both builds without touching installed dependencies? | [Local build pair](dev-local-check.md) |
+| How can I verify restored content and proposed expiry? | [Recovery and retention rehearsal](dev-recovery-retention.md) |
+| How do the web, API and workers connect? | [Architecture and data flow](dev-architecture.md) |
+| How do I rerun a workload check? | [Synthetic workload suites](dev-workloads.md) |
+| Which workloads have recovery coverage? | [Capability matrix](dev-capabilities.md) |
 | Why can chat backups stop after the last Graph request? | [Teams publication, retries, and six-user checks](teams-stall-recovery.md) |
 | Which folder or SQL statement is holding up an archive? | [Archive worker diagnostics](archive-diagnostics.md) |
 | How are repeated archive count gaps checked and reported? | [Folder recovery and Activity evidence](archive-folder-reconciliation.md) |

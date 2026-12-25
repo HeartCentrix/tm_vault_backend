@@ -12,7 +12,7 @@ import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Dict, Any, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aio_pika
@@ -378,6 +378,7 @@ STALE_MARK_COUNT_STMT = text(
                 AND s.resource_type = r.type::text
                 AND s.external_id = r.external_id
           )
+          AND r.type::text || ':' || r.external_id <> ALL(CAST(:unanswered AS text[]))
         RETURNING 1
     )
     SELECT COUNT(*) FROM stale
@@ -749,11 +750,13 @@ async def _finalize_discovery(
     successful_scope_types: Optional[Set[ResourceType]],
     *,
     fetched_count: int,
+    unanswered: Iterable[str] = (),
 ) -> Tuple[int, int, int, int]:
     """Run MERGE, stale-mark, finalize the DiscoveryRun + Tenant, delete staging, and auto-protect.
 
     Computes staged_count by querying the staging table (rows are already inserted
-    by the time this is called).  Returns (staged_count, inserted_count,
+    by the time this is called).  ``unanswered``: "TYPE:external id" of resources whose own
+    check got no answer; missing among the rows does not make them gone.  Returns (staged_count, inserted_count,
     updated_count, stale_marked_count).
     """
     staged_count = int(
@@ -799,6 +802,7 @@ async def _finalize_discovery(
                         "run_id": run.id,
                         "tenant_id": tenant_id,
                         "resource_types": sorted({resource_type.value for resource_type in successful_scope_types}),
+                        "unanswered": sorted(unanswered),
                     },
                 )
             ).scalar()
@@ -1037,15 +1041,14 @@ async def _discover_and_stage_scopes(
     discovery_scope: Optional[List[str]],
     run_id: UUID,
     tenant_id: UUID,
-) -> Tuple[int, Optional[Set[ResourceType]], int]:
+) -> Tuple[int, Optional[Set[ResourceType]], Optional[int], Set[str]]:
     """Discover resources scope-by-scope, staging each batch immediately.
 
     Each scope opens its OWN AsyncSession so concurrent coroutines never
     share a session — making DISCOVERY_SCOPE_MAX_CONCURRENCY > 1 safe.
 
-    Returns (fetched_count, successful_scope_types, attempted_scope_count).
-    attempted_scope_count is 0 for the full-discovery (no-scope) path, where
-    all scopes always succeed and a separate signal is not needed.
+    Returns (fetched_count, successful_scope_types, scopes that did not raise (None:
+    no valid scope was asked for), "TYPE:external id" of resources whose own check got no answer).
     """
     # ── Full discovery (no scope specified) ─────────────────────────────────
     # Fan out through the same streaming loop as scoped discovery so no
@@ -1081,7 +1084,7 @@ async def _discover_and_stage_scopes(
 
     if not canonical_scopes:
         logger.warning("No valid discovery scopes supplied; skipping scoped discovery run.")
-        return 0, set(), 0
+        return 0, set(), None, set()
 
     # ── Stream each scope into staging, one at a time (semaphore-bounded) ───
     # Each _process_scope coroutine opens its OWN session so concurrent
@@ -1089,6 +1092,8 @@ async def _discover_and_stage_scopes(
     sem = asyncio.Semaphore(max(settings.DISCOVERY_SCOPE_MAX_CONCURRENCY, 1))
     fetched_count = 0
     successful_types: Set[ResourceType] = set()
+    unanswered: Set[str] = set()
+    failed_scopes: List[str] = []
 
     async def _process_scope(scope_name: str) -> None:
         nonlocal fetched_count
@@ -1098,6 +1103,7 @@ async def _discover_and_stage_scopes(
         async with sem:
             try:
                 # Paged method hook (Task 4 forward compatibility)
+                unlisted: Set[str] = set()
                 paged_method_name = spec.get("paged_method")
                 if paged_method_name and hasattr(graph, paged_method_name):
                     paged_method = getattr(graph, paged_method_name)
@@ -1108,12 +1114,13 @@ async def _discover_and_stage_scopes(
                             await _stage_rows(scope_db, run_id, tenant_id, rows)
                             await scope_db.commit()
                             batch_fetched += len(batch)
+                            unlisted |= getattr(batch, "unlisted", set())
+                            unanswered.update(getattr(batch, "unanswered", ()))
                     logger.info(
                         "Scoped discovery '%s' (paged) returned %d resource(s)",
                         scope_name, batch_fetched,
                     )
                     fetched_count += batch_fetched
-                    successful_types.update(spec["resource_types"])
                 else:
                     # Standard list-returning method
                     method = getattr(graph, spec["method"])
@@ -1124,20 +1131,28 @@ async def _discover_and_stage_scopes(
                     )
                     rows = _prepare_staging_rows(tenant_id, result)
                     scope_count = len(result)
+                    unlisted = getattr(result, "unlisted", set())
+                    unanswered.update(getattr(result, "unanswered", ()))
                     del result  # free memory before staging
                     async with async_session_factory() as scope_db:
                         await _stage_rows(scope_db, run_id, tenant_id, rows)
                         await scope_db.commit()
                     fetched_count += scope_count
-                    successful_types.update(spec["resource_types"])
+                if unlisted:
+                    logger.warning("Scoped discovery '%s' could not read every list of %s: none of them is marked gone",
+                                   scope_name, sorted(unlisted))
+                successful_types.update(t for t in spec["resource_types"] if t.value not in unlisted)
             except Exception as exc:
                 logger.warning("Scoped discovery '%s' failed: %s", scope_name, exc)
+                failed_scopes.append(scope_name)
                 # Do NOT add to successful_types — matches _safe_discover behaviour
 
     # Run scopes; with default concurrency=1 this is effectively sequential.
     await asyncio.gather(*[_process_scope(scope) for scope in canonical_scopes])
 
-    return fetched_count, successful_types, len(canonical_scopes)
+    if unanswered:
+        logger.warning("Discovery got no answer for %d resource(s): not marked gone, for example %s", len(unanswered), sorted(unanswered)[:5])
+    return fetched_count, successful_types, len(canonical_scopes) - len(failed_scopes), unanswered
 
 
 async def discover_tenant(tenant_id: UUID, discovery_scope: Optional[List[str]] = None) -> int:
@@ -1238,18 +1253,15 @@ async def discover_tenant(tenant_id: UUID, discovery_scope: Optional[List[str]] 
             await db.commit()
 
         # ── Stream each scope into staging, committing per scope ──────────
-        fetched_count, successful_scope_types, attempted_scope_count = (
+        fetched_count, successful_scope_types, answered_scopes, unanswered = (
             await _discover_and_stage_scopes(graph, discovery_scope, run_id, tenant_id)
         )
 
         # If every attempted scope errored, do NOT finalize as COMPLETED —
         # raise so the existing except handler marks the run FAILED.
-        # A genuine tenant with 0 resources but successful scopes still ends
-        # COMPLETED because successful_scope_types will be non-empty.
-        # The full-discovery path returns attempted_scope_count == 0 and
-        # always populates successful_scope_types on success, so this guard
-        # only fires for the scoped path.
-        if attempted_scope_count > 0 and not successful_scope_types:
+        # A genuine tenant with 0 resources, or a scan that could not read
+        # every list, still ends COMPLETED: a scope only failed if it raised.
+        if answered_scopes == 0:
             raise RuntimeError(
                 f"All discovery scopes failed for tenant {tenant_id}"
             )
@@ -1286,6 +1298,7 @@ async def discover_tenant(tenant_id: UUID, discovery_scope: Optional[List[str]] 
                 tenant_id,
                 successful_scope_types,
                 fetched_count=fetched_count,
+                unanswered=unanswered,
             )
             unchanged_count = run.unchanged_count
             await db.commit()

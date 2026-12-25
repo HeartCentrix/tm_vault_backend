@@ -13,6 +13,7 @@ from sqlalchemy import select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.database import async_session_factory
+from shared.admin_audit import watch
 from shared.models import ReportConfig, ReportHistory
 from shared.security import get_current_user_from_token
 
@@ -144,6 +145,7 @@ async def create_report_config(
     org_id = _require_org_id(current_user)
 
     async with async_session_factory() as session:
+        watch(session)
         # Check if config already exists
         result = await session.execute(
             select(ReportConfig).where(ReportConfig.org_id == org_id)
@@ -193,6 +195,7 @@ async def update_report_config(
     org_id = _require_org_id(current_user)
 
     async with async_session_factory() as session:
+        watch(session)
         result = await session.execute(
             select(ReportConfig).where(ReportConfig.org_id == org_id)
         )

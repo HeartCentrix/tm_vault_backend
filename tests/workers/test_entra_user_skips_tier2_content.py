@@ -84,6 +84,9 @@ def _run(monkeypatch, owned, upload_ok=lambda path: True, snapshot=None):
         async def get(self, *a):
             return None
 
+        async def scalar(self, *a):
+            return True     # the run is not cancelled: it may move its cursor
+
     monkeypatch.setattr(_bw, "async_session_factory", _Sess)
     monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
     monkeypatch.setattr(_bw, "_persist_entra_snapshot_items", persist)
@@ -96,7 +99,7 @@ def _run(monkeypatch, owned, upload_ok=lambda path: True, snapshot=None):
         stamped[sid] = reason
         return True
 
-    worker = SimpleNamespace(worker_id="t", get_sla_policy=none, _owned_elsewhere=owned_elsewhere,
+    worker = SimpleNamespace(worker_id="t", get_sla_policy=none, _note_gaps=none, _owned_elsewhere=owned_elsewhere,
                              update_resource_backup_info=none, _stamp_snapshot_degraded=stamp)
     worker._backup_event_attachments = _bw.BackupWorker._backup_event_attachments.__get__(worker)
     resource = SimpleNamespace(id=uuid.uuid4(), external_id="u1", display_name="U",

@@ -238,7 +238,7 @@ def _run_enforce(monkeypatch, policies, resources, snaps_by_resource) -> Set[Any
 
     deleted: Set[Any] = set()
 
-    async def _fake_delete(session, snap_ids, *, audit_events=None):
+    async def _fake_delete(session, snap_ids, *, audit_events=None, policy_context=None):
         deleted.update(snap_ids)
         return len(snap_ids)
 
@@ -641,3 +641,19 @@ def test_pending_deletion_row_is_never_resurrected_by_the_keep_set():
     assert _baseline_keep_ids(snaps) == {"real"}
     keep = _gfs_keep_ids(snaps, _policy(retention_mode="GFS", gfs_daily_count=14))
     assert "purge-me" not in keep
+
+
+def test_deferred_sparse_point_cannot_become_another_candidates_keeper(monkeypatch):
+    import shared.retention_cleanup as rc
+
+    earlier, later = uuid.uuid4(), uuid.uuid4()
+
+    async def leased_target(session, sid, excluded):
+        # A leased keeper follows these adjacent expired snapshots.
+        if sid == earlier and later not in excluded:
+            return later, [later]
+        return False
+
+    monkeypatch.setattr(rc, "_sparse_fold_target", leased_target)
+    for order in ([earlier, later], [later, earlier]):
+        assert asyncio.run(rc._delete_snapshots(_RecordingDeleteSession(order), set(order))) == 0

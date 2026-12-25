@@ -182,3 +182,40 @@ async def test_folded_rows_keep_their_blobs_referenced(db):
             BlobCandidate(blob_path="b/B/b-v2", snapshot_id=snaps[1], tenant_id=db.tenant)])
     assert not plan.deletable
 
+
+
+@pytest.mark.parametrize("relation", ["pointer", "overlay"])
+@pytest.mark.parametrize("activity", ["lease", "drain"])
+async def test_retention_defers_base_while_terminal_dependent_is_busy(db, relation, activity):
+    """Terminal status can precede receipt of the last writer's lease release or drain."""
+    rid = await db.resource(models.ResourceType.USER_MAIL)
+    base, _ = await db.snapshot(rid, OK, item_count=1, bytes_total=10)
+    await db.item(base, "message", blob="mail/body")
+    link = (dict(reuse_of_snapshot_id=base, reuse_chain_root_id=base)
+            if relation == "pointer" else dict(overlay_base_id=base))
+    child, _ = await db.snapshot(rid, OK, **link)
+    busy = ("lease_expires_at=now()+interval '10 minutes'" if activity == "lease"
+            else "hc_drain_status='PENDING'")
+    async with db.factory.begin() as session:
+        await session.execute(text(f"UPDATE snapshots SET {busy} WHERE id=:id"), {"id": child})
+    expected = await db.effective(child)
+    assert expected == [("EMAIL", "message", "message", "Inbox")]
+    assert await _retire(db, [base]) == 0
+    assert await db.effective(base) == await db.effective(child) == expected
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET lease_expires_at=NULL, hc_drain_status='NOT_APPLICABLE' "
+                                   "WHERE id=:id"), {"id": child})
+    assert await _retire(db, [base]) == 1
+    assert await db.effective(child) == expected
+
+
+async def test_sparse_fold_does_not_overwrite_a_leased_keeper(db):
+    _, (full, inc1, inc2, keeper) = await _chain(
+        db, models.ResourceType.USER_ONEDRIVE, "ONEDRIVE_FILE", "/Documents")
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET lease_expires_at=now()+interval '10 minutes' "
+                                   "WHERE id=:id"), {"id": keeper})
+    assert await _retire(db, [inc1, inc2]) == 0
+    async with db.factory.begin() as session:
+        await session.execute(text("UPDATE snapshots SET lease_expires_at=NULL WHERE id=:id"), {"id": keeper})
+    assert await _retire(db, [inc1, inc2]) == 2

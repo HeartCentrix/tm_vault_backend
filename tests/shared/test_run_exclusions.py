@@ -1,10 +1,13 @@
 """What the Activity API says a run left out, and why: snapshot_issue_details, the Activity rows, restore outcomes."""
+import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from shared.batch_rollup import (ISSUE_LIST_CAP, _issue_of, exclusion_counts, left_out_counts, run_summary,
                                  snapshot_issue_details)
+from shared.capture_gaps import CaptureGaps
 from shared.chat_catalogue_identity import EXCLUSION_EXAMPLES
 from shared.exclusion_side import SIDES
 from shared.job_outcome import job_outcome
@@ -129,7 +132,47 @@ def test_archive_items_name_microsofts_code_and_folders():
     assert (row["count"], row["missing"], row["code"], row["innerCode"], row["paths"]) == (7, 7, "ItemNotFound", "X", ["Inbox"])
 
 
-@pytest.mark.parametrize("issue", [None, {}, "x", {"chats": [None, {}, {"excluded": "x", "external": {}, "names": []}], "attachment_links": [],
+def _refusal(status):
+    request = httpx.Request("GET", "https://graph.example/onenote")
+    return httpx.HTTPStatusError("no", request=request, response=httpx.Response(status, request=request))
+
+
+def test_unread_parts_of_a_notebook_or_workspace_are_named_with_their_side():
+    """Microsoft's refusal is recorded and the run stays as it is; only what failed on our side or for now is owed."""
+    gaps = CaptureGaps()
+    assert gaps.note() == {} and gaps.owed == 0
+    for name in ("Section A", "Section B"):
+        gaps.add(name, _refusal(403), ref=ERROR["id"])
+    gaps.add("Report", ValueError("definition has no parts"))
+    assert gaps.owed == 0
+    gaps.add("Page C", _refusal(503))
+    gaps.add("Page D", httpx.ReadTimeout("slow"))
+    gaps.add("Page E")   # not stored
+    assert gaps.owed == 3
+    rows = _rows("archiveItemErrors", {"capture_gaps": gaps.note()["capture_gaps"]})
+    assert {k: (r["count"], r["side"], r["httpStatus"], r["examples"]) for k, r in rows.items()} == {
+        "part_not_read_403": (2, "microsoft", 403, ["Section A", "Section B"]), "part_not_read": (1, "unclassified", None, ["Report"]),
+        "part_not_read_503": (1, "backup", 503, ["Page C"]), "part_unfinished": (2, "backup", None, ["Page D", "Page E"])}
+    assert all(r["reason"] for r in rows.values())
+
+
+def test_a_part_master_counts_stays_counted_unless_microsoft_refused_it():
+    gaps = CaptureGaps()
+    gaps.add("Page A", _refusal(400), counted=True)
+    gaps.add("Page B", _refusal(404), counted=True)
+    assert gaps.owed == 1
+
+
+def test_the_names_of_unread_parts_are_bounded_and_their_count_is_not():
+    gaps = CaptureGaps()
+    for i in range(300):
+        gaps.add(f"Page {i}", _refusal(403))
+    row = _rows("archiveItemErrors", gaps.note())["part_not_read_403"]
+    assert (row["count"], len(row["examples"])) == (300, EXCLUSION_EXAMPLES)
+    assert len(json.dumps(gaps.note())) < 4096
+
+
+@pytest.mark.parametrize("issue", [None, {}, "x", {"capture_gaps": {"part_not_read": 3}}, {"capture_gaps": "x"}, {"chats": [None, {}, {"excluded": "x", "external": {}, "names": []}], "attachment_links": [],
                                                   "group_post_attachments": "x", "no_mailbox": {}, "archive_items": {}, "source_exclusions": 1.5}])
 def test_nothing_or_nonsense_stored_says_nothing(issue):
     assert snapshot_issue_details(issue, None) == {}

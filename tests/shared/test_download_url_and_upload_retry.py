@@ -189,6 +189,35 @@ def test_upload_chunk_committed_before_timeout_resyncs(monkeypatch):
     assert len(up.puts) == 3
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("answers,sent", [([200], [True]), ([400, 200], [True, False]), ([404, 200], [True, False]),
+                                          ([400, 400], [True, False]), ([503], [True])])
+def test_an_upload_session_is_opened_with_the_files_dates(monkeypatch, stream, answers, sent):
+    """Set afterwards they are a second version. A date Microsoft does not take must not cost the file: 400, and 404 for a
+    date long ago."""
+    dates = {"createdDateTime": "2020-01-02T03:04:05Z"}
+    up = _UpClient(put_script=[_UpResp(201, {"id": "item1"})], post_script=[_UpResp(a, {"uploadUrl": "https://up"}) for a in answers])
+    asked = []
+    post = up.post
+
+    async def record(url, headers=None, json=None):
+        asked.append(json["item"])
+        return await post(url, headers, json)
+    up.post = record
+    g = _upload_client(up, monkeypatch)
+
+    async def pieces():
+        yield b"x" * 20
+    call = (lambda: g.upload_large_file_stream_to_drive("d1", "a/b.bin", pieces(), 20, file_system_info=dates)) if stream else (
+        lambda: g.upload_large_file_to_drive("d1", "a/b.bin", b"x" * 20, 20, file_system_info=dates))
+    if answers[-1] == 200:
+        assert _run(call()) == {"id": "item1"}
+    else:
+        with pytest.raises(RuntimeError, match=f"createUploadSession {answers[-1]}"):
+            _run(call())
+    assert asked == [{"@microsoft.graph.conflictBehavior": "rename", **({"fileSystemInfo": dates} if s else {})} for s in sent]
+
+
 def test_upload_persistent_throttle_raises_instead_of_looping(monkeypatch):
     up = _UpClient(
         put_script=[_UpResp(429, headers={"Retry-After": "1"})] * 30,

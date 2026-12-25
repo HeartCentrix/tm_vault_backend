@@ -263,6 +263,10 @@ class AzureBlobStore:
                 retention_until=None, legal_hold=False,
             )
 
+    async def head_blob(self, container, path):
+        """Expose the strict shard probe to the storage facade."""
+        return await self._default_shard().head_blob(container, path)
+
     async def get_properties(self, container, path) -> Optional[BlobProps]:
         p = await self._default_shard().get_blob_properties(container, path)
         if not p:

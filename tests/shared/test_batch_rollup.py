@@ -96,13 +96,19 @@ def test_all_cancelled_means_canceled():
     assert derive_batch_status(r) == ("Canceled", None)
 
 
-def test_cancelled_but_partial_success_is_done_with_warnings():
-    # Operator cancelled mid-run; 3 snapshots completed before cancel landed.
-    r = _r(any_cancelled=True, snap_done=3, snap_total=10)
-    status, warnings = derive_batch_status(r)
-    assert status == "Done"
-    assert warnings is not None
-    assert warnings["failed"] == 0
+def test_cancelled_is_canceled_whatever_had_finished_before():
+    # The text says what was kept; the chip names only backups that are partial or failed on their own.
+    assert derive_batch_status(_r(any_cancelled=True, snap_done=3, snap_total=10)) == ("Canceled", None)
+    assert derive_batch_status(_r(any_cancelled=True, snap_done=3, snap_partial=1, snap_failed=2, snap_total=10)) == (
+        "Canceled", {"partial": 1, "failed": 2})
+
+
+def test_a_cancelled_batch_waits_only_for_what_still_runs():
+    for left in ({"parts_pending": 2}, {"missing_t2": 5}, {"discovery_pending": True}):
+        assert derive_batch_status(_r(any_cancelled=True, snap_done=1, snap_total=1, **left))[0] == "Canceled"
+        assert derive_batch_status(_r(snap_done=1, snap_total=1, **left))[0] == "In Progress"
+    assert derive_batch_status(_r(any_cancelled=True, snap_pending=1, snap_total=1))[0] == "In Progress"
+    assert derive_batch_status(_r(any_cancelled=True, all_jobs_terminal=False))[0] == "In Progress"
 
 
 def test_all_failed_means_failed():
@@ -652,3 +658,20 @@ def test_a_genuinely_empty_batch_is_unaffected():
     """No snapshots at all still follows the retention-pruned arm."""
     r = _r(snap_total=0, any_job_completed=True)
     assert derive_batch_status(r) == ("Done", None)
+
+
+def test_a_run_whose_backups_are_good_stays_done():
+    """Decision D2, as on master: a failed attempt that was repeated, or backups retention deleted, add no warning."""
+    assert derive_batch_status(_r(any_job_completed=True, any_job_failed=True, failed_jobs=1, snap_total=3, snap_done=3)) == ("Done", None)
+    assert derive_batch_status(_r(any_job_completed=True, partial_jobs=2)) == ("Done", None)
+
+
+def test_terminal_warning_counts_survive_pruning_without_double_counting(monkeypatch):
+    from shared import batch_rollup
+    monkeypatch.setattr(batch_rollup, "WARN_FROM_JOBS", True)   # decision D2, the dev-ak side
+    repeated = _r(any_job_completed=True, any_job_failed=True, failed_jobs=1, snap_total=3, snap_done=3)
+    assert derive_batch_status(repeated) == ("Done", None)
+    mixed = _r(any_job_completed=True, any_job_failed=True, failed_jobs=1, partial_jobs=2)
+    assert derive_batch_status(mixed) == ("Done", {"partial": 2, "failed": 1})
+    retained = _r(any_job_completed=True, partial_jobs=1, snap_total=4, snap_done=1, snap_partial=3)
+    assert derive_batch_status(retained) == ("Done", {"partial": 3, "failed": 0})

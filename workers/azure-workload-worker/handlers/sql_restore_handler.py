@@ -1,19 +1,4 @@
-"""
-Azure SQL Database Restore Handler — Afi.ai-Equivalent
-
-Restore modes:
-1. Full database restore (from BACPAC)
-2. Schema-only restore (from SQL scripts)
-3. Table-level restore (individual tables from BACPAC)
-4. Cross-server restore (different server/subscription/region)
-5. Point-in-time restore (using PITR metadata)
-
-Features:
-- Automated firewall management during restore
-- Full fidelity recovery (original settings)
-- Custom database naming (avoid overwriting production)
-- Transparent Data Encryption (TDE) support
-"""
+"""Azure SQL recovery from per-object DDL and table dumps or native PITR."""
 import json
 import asyncio
 import re
@@ -22,6 +7,7 @@ from typing import Dict, Any, Optional, List
 
 import pyodbc
 from azure.mgmt.sql.aio import SqlManagementClient
+from handlers.restore_validation import table_data, values_for
 from handlers._progress import update_job_pct
 from azure.mgmt.compute.aio import ComputeManagementClient
 from azure.mgmt.network.aio import NetworkManagementClient
@@ -44,24 +30,8 @@ class SqlRestoreHandler:
 
     async def restore_full(self, tenant: Tenant, snapshot: Snapshot,
                            restore_params: Dict) -> Dict:
-        """
-        Full database restore from BACPAC.
-        
-        Supports:
-        - Restore to original server
-        - Restore to new server (cross-subscription, cross-region)
-        - Automated firewall configuration
-        - Custom database name
-        
-        restore_params:
-            target_server_name: str — target SQL server
-            target_resource_group: str — target RG
-            target_database_name: str — target DB name
-            target_subscription_id: str — optional, for cross-sub
-            target_region: str — optional, for cross-region
-            overwrite: bool — overwrite if DB exists
-            configure_firewall: bool — auto-add firewall rules for restore
-        """
+        """Apply the schema tree and, for full restores, the captured table data."""
+        schema_only = restore_params.get("mode") == "SCHEMA_ONLY"
         credential = get_arm_credential()
         target_sub = restore_params.get("target_subscription_id", tenant.subscription_id)
         sql = SqlManagementClient(credential, target_sub)
@@ -76,8 +46,7 @@ class SqlRestoreHandler:
 
         self._log(f"Starting full SQL restore to {target_db} on {target_server}/{target_rg}")
 
-        # Live progress so the Activity bar moves during the multi-
-        # minute BACPAC import instead of jumping 5% → 100%.
+        # Report progress while preparing and applying the database snapshot.
         job_id = restore_params.get("job_id")
         await update_job_pct(job_id, 10)
 
@@ -92,7 +61,7 @@ class SqlRestoreHandler:
             # order, then replay rows from .json.
             schema_prefix = (snapshot.extra_data or {}).get("schema_blob", "")
             data_prefix = (snapshot.extra_data or {}).get("data_blob_prefix", "")
-            if not schema_prefix and not data_prefix:
+            if not schema_prefix or (not schema_only and not data_prefix):
                 raise ValueError("snapshot missing schema_blob / data_blob_prefix — is this a legacy BACPAC snapshot?")
 
             container = azure_storage_manager.get_container_name(str(tenant.id), "azure-sql-db")
@@ -112,17 +81,12 @@ class SqlRestoreHandler:
             await self._ensure_database(server_fqdn, "master", sp_id, sp_secret, target_db)
             await update_job_pct(job_id, 40)
 
-            # Apply schema tree from blob storage.
-            schema_applied = await self._apply_schema_tree(
-                tenant, container, schema_prefix,
-                server_fqdn, target_db, sp_id, sp_secret,
-            )
-            await update_job_pct(job_id, 65)
-
-            # Replay row data.
-            tables_applied, rows_applied = await self._apply_data_tree(
-                tenant, container, data_prefix,
-                server_fqdn, target_db, sp_id, sp_secret,
+            schema_applied, tables_applied, rows_applied = await self._apply_snapshot(
+                container, schema_prefix, None if schema_only else data_prefix,
+                self._odbc_conn_str(server_fqdn, target_db, sp_id, sp_secret),
+                expected_tables=snapshot.extra_data.get("tables_exported"),
+                require_json=snapshot.extra_data.get("mode") == "AFI_STREAMING",
+                job_id=job_id,
             )
             await update_job_pct(job_id, 95)
 
@@ -143,6 +107,7 @@ class SqlRestoreHandler:
             )
             return {
                 "success": True,
+                "mode": "SCHEMA_ONLY" if schema_only else "FULL",
                 "database_name": target_db,
                 "server_name": target_server,
                 "resource_group": target_rg,
@@ -163,36 +128,8 @@ class SqlRestoreHandler:
 
     async def restore_schema_only(self, tenant: Tenant, snapshot: Snapshot,
                                    restore_params: Dict) -> Dict:
-        """Schema-only restore.
-
-        Honest failure path: the SQL backup handler captures schema metadata as
-        annotated comments (INFORMATION_SCHEMA rows formatted as `-- Column: ...`),
-        not executable DDL. Running those blobs against a target server would
-        create zero objects, so we refuse instead of silently reporting success.
-
-        The working alternatives today:
-          • `restore_full` — imports the BACPAC (schema + data) into a scratch
-            database, then callers can TRUNCATE tables if they want empty structure.
-          • `restore_pitr` — creates a new database at a past point in time via
-            Azure SQL's native capability (no BACPAC needed).
-
-        A real schema-only restore needs backup-side changes: DACPAC extraction
-        or reverse-engineered CREATE DDL — both larger than this path is scoped for.
-        """
-        schema_blob = snapshot.extra_data.get("schema_blob")
-        msg = (
-            "Schema-only restore is not supported: TM Vault's SQL backup captures "
-            "schema as annotated metadata, not executable DDL. Use restore_full "
-            "against a scratch database, or restore_pitr for a point-in-time copy."
-        )
-        self._log(msg, "WARNING")
-        return {
-            "success": False,
-            "mode": "SCHEMA_ONLY",
-            "error": msg,
-            "schema_blob": schema_blob,
-            "alternatives": ["FULL", "PITR"],
-        }
+        """Modern snapshots contain executable DDL. Comment-only snapshots fail validation."""
+        return await self.restore_full(tenant, snapshot, {**restore_params, "mode": "SCHEMA_ONLY"})
 
     async def restore_pitr(self, tenant: Tenant, snapshot: Snapshot,
                            restore_params: Dict) -> Dict:
@@ -205,14 +142,24 @@ class SqlRestoreHandler:
         target_sub = restore_params.get("target_subscription_id", tenant.subscription_id)
         sql = SqlManagementClient(credential, target_sub)
 
-        source_server = restore_params.get("source_server_name")
-        source_rg = restore_params.get("source_resource_group")
-        source_db = restore_params.get("source_database_name")
+        meta = snapshot.extra_data or {}
+        def source(key):
+            supplied = restore_params.get("source_" + key)
+            captured = meta.get(key)
+            if captured and supplied and captured != supplied:
+                raise ValueError("PITR source differs from the selected snapshot")
+            return captured or supplied
+
+        source_sub = source("subscription_id") or tenant.subscription_id
+        source_server = source("server_name")
+        source_rg = source("resource_group")
+        source_db = source("database_name")
+        target_server = restore_params.get("target_server_name") or source_server
         target_db = restore_params.get("target_database_name", f"{source_db}_restored")
         target_rg = restore_params.get("target_resource_group", source_rg)
         restore_point = restore_params.get("restore_point")  # ISO datetime
 
-        if not all([source_server, source_rg, source_db, target_db, restore_point]):
+        if not all([source_sub, source_server, source_rg, source_db, target_db, restore_point]):
             raise ValueError("source_server_name, source_resource_group, source_database_name, target_database_name, and restore_point are required")
 
         self._log(f"Starting PITR restore: {source_db} → {target_db} at {restore_point}")
@@ -220,13 +167,13 @@ class SqlRestoreHandler:
         restore_params_obj = {
             "location": restore_params.get("target_region", "eastus"),
             "create_mode": "PointInTimeRestore",
-            "source_database_id": f"/subscriptions/{target_sub}/resourceGroups/{source_rg}/providers/Microsoft.Sql/servers/{source_server}/databases/{source_db}",
+            "source_database_id": f"/subscriptions/{source_sub}/resourceGroups/{source_rg}/providers/Microsoft.Sql/servers/{source_server}/databases/{source_db}",
             "restore_point_in_time": restore_point,
         }
 
         poller = await sql.databases.begin_create_or_update(
             resource_group_name=target_rg,
-            server_name=source_server,
+            server_name=target_server,
             database_name=target_db,
             parameters=restore_params_obj,
         )
@@ -237,12 +184,14 @@ class SqlRestoreHandler:
             poll_interval=60,
         )
 
+        if not getattr(result, "id", None):
+            raise ValueError("PITR returned no database ID")
         self._log(f"PITR restore completed: {target_db}")
         return {
             "success": True,
             "mode": "PITR",
             "database_name": target_db,
-            "server_name": source_server,
+            "server_name": target_server,
             "resource_group": target_rg,
             "restore_point": restore_point,
             "database_id": getattr(result, 'id', None),
@@ -300,14 +249,9 @@ class SqlRestoreHandler:
             r"\1", content, flags=re.IGNORECASE,
         )
 
-    async def _apply_schema_tree(self, tenant, container: str, schema_prefix: str,
-                                 server_fqdn: str, target_db: str,
-                                 sp_id: str, sp_secret: str) -> int:
-        """Walk every schema-dump blob under `schema/` and apply the DDL
-        in dependency order (Tables → Views → Procedures → Functions →
-        Other/indexes → Other/foreign_keys → Other/users_permissions)."""
-        if not schema_prefix:
-            return 0
+    async def _apply_snapshot(self, container, schema_prefix, data_prefix, conn_str, *,
+                              expected_tables, require_json, job_id):
+        """Apply all DDL and table writes in a single ODBC transaction."""
         shard = azure_storage_manager.get_default_shard()
         container_client = shard.get_async_client().get_container_client(container)
 
@@ -333,180 +277,79 @@ class SqlRestoreHandler:
             files.append((rank, b.name))
         files.sort()
 
-        conn_str = self._odbc_conn_str(server_fqdn, target_db, sp_id, sp_secret)
-        applied = 0
+        if expected_tables is not None and require_json:
+            if sum(rank == 0 for rank, _ in files) != expected_tables:
+                raise ValueError("SQL schema table count differs from snapshot")
+        dumps = {}
+        if data_prefix:
+            prefix = data_prefix.rstrip("/") + "/"
+            async for blob in container_client.list_blobs(name_starts_with=prefix):
+                stem, _, ext = blob.name.rpartition(".")
+                if ext in ("json", "sql"):
+                    dumps.setdefault(stem, {})[ext] = blob.name
+            if expected_tables is not None and len(dumps) != expected_tables:
+                raise ValueError("SQL restore table count differs from snapshot")
+            if not dumps and expected_tables != 0:
+                raise ValueError("No SQL table artifacts found")
+            if require_json and any("json" not in kinds for kinds in dumps.values()):
+                raise ValueError("Complete SQL table dump missing, refusing incremental data")
 
-        def _apply_all() -> int:
-            n = 0
-            conn = pyodbc.connect(conn_str, autocommit=True)
-            try:
-                cur = conn.cursor()
-                for _, name in files:
-                    # Use the sync blob client here since we're in a
-                    # threadpool worker — mixing async clients across
-                    # threads is unsafe.
-                    from azure.storage.blob import BlobClient
-                    bc = BlobClient(
-                        account_url=f"https://{shard.account_name}.blob.core.windows.net",
-                        container_name=container,
-                        blob_name=name,
-                        credential=shard.account_key,
-                    )
-                    try:
-                        payload = bc.download_blob().readall()
-                    except Exception as e:
-                        self._log(f"  ✗ Failed to download {name}: {e}", "WARNING")
-                        continue
-                    if not payload:
-                        continue
-                    content = (payload.decode("utf-8") if isinstance(payload, (bytes, bytearray))
-                               else str(payload))
-                    real = [ln for ln in content.splitlines()
-                            if ln.strip() and not ln.strip().startswith("--")]
-                    if not real:
-                        continue
-                    cleaned = SqlRestoreHandler._sanitize_tsql(content)
-                    try:
-                        cur.execute(cleaned)
-                        n += sum(1 for ln in real if ln.strip().upper().startswith(("CREATE", "ALTER", "GRANT")))
-                    except Exception as e:
-                        self._log(f"  ✗ Failed to apply {name}: {e}", "WARNING")
-            finally:
-                conn.close()
-            return n
+        await update_job_pct(job_id, 65)
 
-        applied = await asyncio.get_event_loop().run_in_executor(None, _apply_all)
-        self._log(f"Schema applied: {applied} statement(s)")
-        return applied
-
-    async def _apply_data_tree(self, tenant, container: str, data_prefix: str,
-                               server_fqdn: str, target_db: str,
-                               sp_id: str, sp_secret: str) -> tuple[int, int]:
-        """Replay every per-table data dump. Prefers `<schema>_<table>.json`
-        over the companion `.sql` because the JSON always carries the full
-        row set; the .sql file is often an incremental delta."""
-        if not data_prefix:
-            return (0, 0)
-        shard = azure_storage_manager.get_default_shard()
-        container_client = shard.get_async_client().get_container_client(container)
-
-        # Some backup paths omit the trailing slash. Normalise so
-        # name_starts_with matches everything under data/.
-        prefix = data_prefix if data_prefix.endswith("/") else data_prefix + "/"
-        blobs_by_stem: dict[str, dict[str, str]] = {}
-        async for b in container_client.list_blobs(name_starts_with=prefix):
-            if b.name.endswith(".json"):
-                blobs_by_stem.setdefault(b.name[:-5], {})["json"] = b.name
-            elif b.name.endswith(".sql"):
-                blobs_by_stem.setdefault(b.name[:-4], {})["sql"] = b.name
-
-        conn_str = self._odbc_conn_str(server_fqdn, target_db, sp_id, sp_secret)
-
-        def _apply_all() -> tuple[int, int]:
+        def download(name):
             from azure.storage.blob import BlobClient
-            from datetime import datetime as _dt, date as _date
-            iso_dt_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
-            iso_date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+            with BlobClient(account_url=f"https://{shard.account_name}.blob.core.windows.net",
+                            container_name=container, blob_name=name, credential=shard.account_key) as client:
+                payload = client.download_blob().readall()
+            if not payload:
+                raise ValueError(f"Empty SQL artifact {name}")
+            return payload
 
-            def coerce(v):
-                if not isinstance(v, str):
-                    return v
-                if iso_dt_re.match(v):
-                    try:
-                        return _dt.fromisoformat(v.replace("Z", "+00:00"))
-                    except ValueError:
-                        return v
-                if iso_date_re.match(v):
-                    try:
-                        return _date.fromisoformat(v)
-                    except ValueError:
-                        return v
-                return v
+        def quote(name):
+            return "[" + name.replace("]", "]]") + "]"
 
-            tables_applied = 0
-            rows_applied = 0
+        def apply():
+            applied = tables_applied = rows_applied = 0
             conn = pyodbc.connect(conn_str, autocommit=False)
             try:
                 cur = conn.cursor()
-                for stem, kinds in blobs_by_stem.items():
-                    chosen = kinds.get("json") or kinds.get("sql")
-                    if not chosen:
+                for rank, name in files:
+                    content = download(name).decode("utf-8")
+                    if not any(line.strip() and not line.lstrip().startswith("--") for line in content.splitlines()):
+                        if rank == 0:
+                            raise ValueError("Table schema has no executable DDL")
                         continue
-                    bc = BlobClient(
-                        account_url=f"https://{shard.account_name}.blob.core.windows.net",
-                        container_name=container,
-                        blob_name=chosen,
-                        credential=shard.account_key,
-                    )
-                    try:
-                        payload = bc.download_blob().readall()
-                    except Exception as e:
-                        self._log(f"  ✗ Failed to download {chosen}: {e}", "WARNING")
-                        continue
-                    if not payload:
-                        tables_applied += 1
-                        continue
-
+                    cur.execute(self._sanitize_tsql(content))
+                    applied += 1
+                if not applied:
+                    raise ValueError("No executable SQL schema found")
+                for kinds in dumps.values():
+                    chosen = kinds.get("json") or kinds["sql"]
+                    payload = download(chosen)
                     if chosen.endswith(".json"):
-                        try:
-                            doc = json.loads(payload.decode("utf-8"))
-                        except Exception as e:
-                            self._log(f"  ✗ Bad JSON in {chosen}: {e}", "WARNING")
-                            continue
-                        schema = doc.get("schema") or "dbo"
-                        table = doc.get("table")
-                        cols = doc.get("columns") or []
-                        rows = doc.get("rows") or []
-                        if not table or not cols or not rows:
-                            tables_applied += 1
-                            continue
-                        col_list = ", ".join(f"[{c}]" for c in cols)
+                        schema, table, cols, rows = table_data(json.loads(payload), "dbo")
+                        names = ", ".join(map(quote, cols))
                         placeholders = ", ".join(["?"] * len(cols))
-                        stmt = f"INSERT INTO [{schema}].[{table}] ({col_list}) VALUES ({placeholders})"
-                        first_err: Optional[str] = None
-                        inserted = 0
-                        for r in rows:
-                            # SQL backup persists rows as positional
-                            # arrays (row[i] aligns with columns[i]).
-                            # Earlier Postgres handler used dicts; cover
-                            # both shapes so either format restores.
-                            if isinstance(r, list):
-                                values = [coerce(v) for v in r]
-                            elif isinstance(r, dict):
-                                values = [coerce(r.get(c)) for c in cols]
-                            else:
-                                continue
-                            try:
-                                cur.execute(stmt, *values)
-                                inserted += 1
-                            except Exception as e:
-                                if first_err is None:
-                                    first_err = str(e)[:200]
-                        conn.commit()
-                        if inserted == 0 and first_err:
-                            self._log(f"    all {len(rows)} rows failed for {schema}.{table}: {first_err}", "WARNING")
-                        tables_applied += 1
-                        rows_applied += inserted
-                        self._log(f"  ✓ Applied {chosen} ({inserted} rows from JSON)")
+                        stmt = f"INSERT INTO {quote(schema)}.{quote(table)} ({names}) VALUES ({placeholders})"
+                        for row in rows:
+                            cur.execute(stmt, *values_for(row, cols))
+                        rows_applied += len(rows)
                     else:
                         text = payload.decode("utf-8")
-                        if sum(1 for ln in text.splitlines()
-                               if ln.strip().upper().startswith("INSERT")) == 0:
-                            tables_applied += 1
-                            continue
-                        try:
+                        count = sum(ln.strip().upper().startswith("INSERT") for ln in text.splitlines())
+                        if count:
                             cur.execute(SqlRestoreHandler._sanitize_tsql(text))
-                            conn.commit()
-                            tables_applied += 1
-                            self._log(f"  ✓ Applied {chosen}")
-                        except Exception as e:
-                            conn.rollback()
-                            self._log(f"  ✗ Failed to apply {chosen}: {e}", "WARNING")
+                            rows_applied += count
+                    tables_applied += 1
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
-            return (tables_applied, rows_applied)
+            return applied, tables_applied, rows_applied
 
-        return await asyncio.get_event_loop().run_in_executor(None, _apply_all)
+        return await asyncio.to_thread(apply)
 
     async def _configure_firewall_for_restore(self, sql, rg: str, server_name: str) -> Optional[str]:
         """Open Azure-services access on the SQL server for the duration of the restore.

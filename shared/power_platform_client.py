@@ -132,7 +132,7 @@ class PowerPlatformClient:
         except httpx.HTTPStatusError as e:
             # Some flow types don't expose this endpoint — non-fatal
             if e.response.status_code in (404, 400):
-                return {"value": []}
+                return {"value": [], "refused": e.response.status_code}
             raise
 
     # ==================== DLP Policies ====================

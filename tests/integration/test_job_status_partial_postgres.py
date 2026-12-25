@@ -336,3 +336,69 @@ async def test_scheduler_waits_for_shards_then_exposes_a_masked_gap(store, bw, m
         if anchor == "WITH terminal_per_job AS":
             assert job.result["completed"] == 1
             assert job.result["failed"] == 1
+
+
+@pytest.mark.parametrize("keep_success", [False, True])
+async def test_retention_cannot_turn_a_partial_job_into_clean_success(store, monkeypatch, keep_success):
+    from sqlalchemy import delete, select
+    from shared import batch_rollup
+    monkeypatch.setattr(batch_rollup, "WARN_FROM_JOBS", True)   # decision D2, the dev-ak side
+
+    await _partial_batch(store)
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+    async with store.factory.begin() as db:
+        job = await db.scalar(select(models.Job).where(models.Job.status == models.JobStatus.PARTIAL))
+        await db.execute(delete(models.Snapshot).where(models.Snapshot.job_id == job.id))
+        if keep_success:
+            await _add_snapshot(db, store, job.id, models.SnapshotStatus.COMPLETED)
+    async with store.factory() as db:
+        rows = await _as._batch_backup_activity_rows(
+            db, tenant_id=str(store.tenant), start_date=None, end_date=None, limit=50, status="Partial")
+    assert len(rows) == 1
+    assert rows[0]["warnings"]["partial"] == 1
+
+
+@pytest.mark.parametrize("first", ["FAILED", "PARTIAL"])
+@pytest.mark.parametrize("then,counted", [
+    ("good", 0), ("good_in_a_second_job_of_the_run", 0),
+    ("good_before", 1), ("good_in_another_run", 1), ("good_for_another_resource", 1), ("skipped_concurrent", 1), ("PARTIAL", 2), (None, 1)])
+async def test_an_attempt_the_same_run_made_good_is_not_counted(store, monkeypatch, first, then, counted):
+    """The badge of a run reads these counts: an incomplete attempt whose resource the same run backed up later is no
+    incomplete backup. What only another run, another resource or a placeholder has does not make it good."""
+    from datetime import timedelta
+    from sqlalchemy import select
+    batch_id = await _partial_batch(store)
+    monkeypatch.setattr(_as, "async_session_factory", store.factory)
+    now = datetime.utcnow()
+    async with store.factory.begin() as db:
+        head = await db.scalar(select(models.Snapshot).where(models.Snapshot.status == models.SnapshotStatus.PARTIAL))
+        job = await db.get(models.Job, head.job_id)
+        head.status, head.created_at = models.SnapshotStatus[first], now - timedelta(minutes=9)
+        head.extra_data = {"failure_reason": "first attempt broke", "exclusions": {"backup|workload|run_incomplete": 1}}
+        job_id, resource_id = job.id, store.resource
+        if then in ("good_in_a_second_job_of_the_run", "good_in_another_run"):
+            job_id = uuid4()
+            db.add(models.Job(id=job_id, type=models.JobType.BACKUP, tenant_id=store.tenant, status=models.JobStatus.COMPLETED,
+                              completed_at=now, batch_resource_ids=[store.resource],
+                              spec={"batch_id": batch_id if then == "good_in_a_second_job_of_the_run" else str(uuid4())}))
+        if then == "good_for_another_resource":
+            resource_id = await db.scalar(select(models.Resource.id).where(models.Resource.type == models.ResourceType.ENTRA_USER))
+        await db.flush()
+        if then:
+            db.add(models.Snapshot(
+                id=uuid4(), resource_id=resource_id, job_id=job_id, backend_id=store.backend, completed_at=now,
+                status=models.SnapshotStatus.PARTIAL if then == "PARTIAL" else models.SnapshotStatus.COMPLETED,
+                created_at=now - timedelta(minutes=30 if then == "good_before" else 3),
+                extra_data={"skipped_concurrent": True} if then == "skipped_concurrent" else {}))
+    async with store.factory() as db:
+        rows = await _as._batch_backup_activity_rows(
+            db, tenant_id=str(store.tenant), start_date=None, end_date=None, limit=50, status=None)
+    [row] = [r for r in rows if r["id"] == batch_id]
+    warnings = row["warnings"] or {}
+    assert row["counts"]["partial"] + row["counts"]["failed"] == counted
+    if row["status"] != "Failed":   # nothing else in the run: the label says it, without warnings
+        assert row["status"] == "Done" and warnings.get("partial", 0) + warnings.get("failed", 0) == counted
+    assert ("first attempt broke" in row["details"]) == bool(counted)
+    assert ("exclusionSummary" in row) == bool(counted)   # nor does the row say that something is missing
+    assert row["counts"]["total"] == row["counts"]["done"] + counted + (then == "skipped_concurrent")
+    assert row["progress_pct"] == 100

@@ -23,11 +23,11 @@ async def redis_client():
     binary = shutil.which('redis-server')
     if binary is None:
         pytest.skip('requires local redis-server binary')
-    with tempfile.TemporaryDirectory(prefix='tmv-rate-', dir='/tmp') as root:
+    with tempfile.TemporaryDirectory(prefix='tmv-rate-') as root:
         socket = str(Path(root) / 'redis.sock')
         with open(Path(root) / 'server.log', 'w') as log:
             process = subprocess.Popen([binary, '--port', '0', '--unixsocket', socket,
-                '--save', '', '--appendonly', 'no'], stdout=log, stderr=subprocess.STDOUT)
+                '--dir', root, '--save', '', '--appendonly', 'no'], stdout=log, stderr=subprocess.STDOUT)
             client = Redis(unix_socket_path=socket, decode_responses=True, socket_timeout=1)
             try:
                 for _ in range(100):

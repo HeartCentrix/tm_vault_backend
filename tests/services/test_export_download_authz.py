@@ -470,3 +470,41 @@ def test_export_job_with_no_tenant_fails_closed():
     user = _token(tenant_ids=[TENANT_A])
     r = _client(sess, user).get(f"/api/v1/jobs/export/{job.id}/download")
     assert r.status_code == 403
+
+
+def test_expiry_does_not_disclose_foreign_exports():
+    from datetime import datetime
+    job = _chat_job(TENANT_B, uuid.uuid4())
+    job.completed_at = datetime(2000, 1, 1)
+    job.result = {"blob_path": "expired.zip"}
+    sess = _FakeSession(jobs=[job], tenants=[_tenant(TENANT_A, ORG_A), _tenant(TENANT_B, ORG_B)])
+    client = _client(sess, _token(tenant_ids=[TENANT_A]))
+    for suffix in ("download", "download?probe=true", "status"):
+        response = client.get(f"/api/v1/jobs/export/{job.id}/{suffix}")
+        assert response.status_code == 403
+        assert "expired" not in response.text.lower()
+
+
+def test_expired_chat_sse_and_json_hide_the_link(monkeypatch):
+    from datetime import datetime
+    from shared import security
+    from shared.config import settings
+    monkeypatch.setattr(settings, "EXPORT_DOWNLOAD_EXPIRY_HOURS", 24)
+    parent, chats, snap = _chats_world(VICTIM)
+    job = _chat_job(TENANT_A, uuid.uuid4(), resource=chats, snapshot=snap)
+    job.updated_at = datetime(2000, 1, 1)
+    job.result = {"signed_url": "private-url", "blob_path": "old.zip"}
+    sess = _FakeSession(jobs=[job], tenants=[_tenant(TENANT_A, ORG_A)],
+                        resources=[parent, chats], snapshots=[snap])
+    user = _token(tenant_ids=[TENANT_A], email=VICTIM)
+    monkeypatch.setattr(security, "_get_user_from_token", lambda _: user)
+    client = _client(sess, user)
+    url = f"/api/v1/exports/chat/{job.id}"
+    for accept in ("application/json", "text/event-stream"):
+        response = client.get(url, headers={"Authorization": "Bearer fixture", "Accept": accept})
+        assert response.status_code == 200
+        assert "private-url" not in response.text
+        if accept == "application/json":
+            assert response.json()["exportExpired"] and "download" not in response.json()
+        else:
+            assert "event: error" in response.text and "EXPORT_EXPIRED" in response.text

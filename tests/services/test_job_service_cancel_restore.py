@@ -22,6 +22,7 @@ import pathlib
 import sys
 import uuid
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 os.environ.setdefault("JWT_SECRET", "unit-test-only-not-a-real-secret")
@@ -70,6 +71,14 @@ class _FakeSession:
         self.job = job
         self.calls = []
 
+    async def get(self, model, key, **options):
+        if model is _js.Resource:
+            assert key == self.job.resource_id
+            return SimpleNamespace(id=key, type="mailbox")
+        assert model is Job and key == self.job.id
+        assert options == {"with_for_update": True, "populate_existing": True}
+        return self.job
+
     async def execute(self, stmt, params=None):
         if hasattr(stmt, "column_descriptions"):
             return _Result([self.job])
@@ -109,9 +118,20 @@ def _cancel(job):
     return sess
 
 
-def test_cancel_restore_leaves_backup_bookkeeping_alone():
+def test_cancel_restore_leaves_backup_bookkeeping_alone(monkeypatch):
     job = _job(JobType.RESTORE)
-    sess = _cancel(job)
+    authorize, audit = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(_js, "ensure_job_access", authorize)
+    monkeypatch.setattr(_js, "audit_recovery", audit)
+    sess = _FakeSession(job)
+    actor = {"id": str(uuid.uuid4())}
+    asyncio.run(_js.cancel_job(str(job.id), sess, actor))
+    authorize.assert_awaited_once_with(sess, actor, job)
+    audit.assert_awaited_once_with(
+        _js.recovery_scope(job, SimpleNamespace(type="mailbox"), actor),
+        "RESTORE_CANCELLED", "CANCELLED", provider_may_continue=True,
+    )
+    assert job.result["m365_provider_state"] == "unconfirmed"
     assert sess.sqls("SET last_backup_status") == [], (
         "cancelling a restore must not stamp CANCELLED on the intact "
         "source resource's backup status"

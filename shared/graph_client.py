@@ -60,6 +60,7 @@ def _assert_graph_target(url: str) -> None:
         raise ValueError(f"refusing credentialed request to non-allowlisted host {h}")
 
 from shared import resource_progress
+from shared.exclusion_side import BACKUP, exclusion_side
 from shared.provider_read import ProviderReadBudget, ProviderReadError
 from shared.power_bi_client import PowerBIClient
 from shared.graph_ratelimit import (
@@ -74,6 +75,19 @@ logger = logging.getLogger(__name__)
 # each asyncio task gets its own context and its own priority.
 # 0=NORMAL, 1=HIGH, 2=URGENT. See shared/graph_priority.py for mapping.
 _current_priority: ContextVar[int] = ContextVar("graph_priority", default=0)
+_REPEAT_500: ContextVar[bool] = ContextVar("graph_repeat_500", default=False)
+
+
+@contextmanager
+def repeat_500():
+    """``GraphClient._get`` waits out throttles, gateway errors and lost connections, but gives a plain 500 back at once.
+    Inside this, each page gets two more tries: for reads sent once per task, device or user, where one passing 500 in ten
+    thousand answers makes a whole resource partial."""
+    marker = _REPEAT_500.set(True)
+    try:
+        yield
+    finally:
+        _REPEAT_500.reset(marker)
 
 
 @contextmanager
@@ -324,6 +338,27 @@ LINK_SELECT = "".join(f",microsoft.graph.referenceAttachment/{p}"
                       for p in ("sourceUrl", "providerType", "permission", "isFolder"))   # beta only
 LINK_PROVIDERS = ("other", "oneDriveBusiness", "oneDriveConsumer", "dropbox")
 
+
+
+class Discovered(list):
+    """Discovery rows, and what is not known about missing ones: a list or check that got no answer proves nothing, and a
+    resource taken for gone is never backed up again. ``unlisted``: the types a list of which failed. ``unanswered``: the
+    single resources, as "TYPE:external id", whose own check failed."""
+
+    def __init__(self):
+        super().__init__()
+        self.unlisted: Set[str] = set()
+        self.unanswered: Set[str] = set()
+
+    def unread(self, answer, *types, id=None):
+        """``answer``: the error or HTTP status (None: no response) a list, or the check of the resource ``id``, ended with.
+        "Not found" and a refusal settle it; a throttle, an expired sign-in, a server error or a broken connection do not."""
+        status = _http_status(answer) if isinstance(answer, BaseException) else answer
+        if status is None or exclusion_side("part_not_read", status) == BACKUP:
+            if id is None:
+                self.unlisted.update(types)
+            else:
+                self.unanswered.update(f"{kind}:{id}" for kind in types)
 
 
 def _http_status(exc: BaseException):
@@ -916,6 +951,24 @@ class GraphClient:
                 return await self._get_hardened(url, params, on_activity=on_activity, on_page=on_page)
             return await self._get_legacy(url, params, on_activity=on_activity, on_page=on_page)
 
+    async def _get_again(self, url: str, **more) -> Dict[str, Any]:
+        """``_get`` with three tries for a plain 500 (repeat_500)."""
+        with repeat_500():
+            return await self._get(url, **more)
+
+    _lasting_500 = 0   # reads in a row that got a 500 three times
+
+    async def _wait_out_500(self, tries: int) -> bool:
+        """Is this page asked for once more after ``tries`` answers 500? Not when ten reads before it ended that way:
+        then it is no passing error, and thousands of files or devices must not wait for it one by one."""
+        if not _REPEAT_500.get():
+            return False
+        self._lasting_500 += tries == 3
+        if tries == 3 or self._lasting_500 >= 10:
+            return False
+        await asyncio.sleep(tries)
+        return True
+
     async def _post_json(
         self, url: str, body: Dict[str, Any], timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
@@ -1039,6 +1092,7 @@ class GraphClient:
         # docstring for why this beats sleep+retry-on-same-app.
         current_app_id = self.client_id
         auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
+        tries_500 = 0     # answers 500 for this page
         all_items = []
         observed_count = 0
         delivering_page = False
@@ -1119,7 +1173,14 @@ class GraphClient:
                         await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                         continue
 
+                    if resp.status_code == 500:
+                        tries_500 += 1
+                        if await self._wait_out_500(tries_500):
+                            continue
                     _raise_page_status(resp, seen_pages)
+                    tries_500 = 0
+                    if _REPEAT_500.get():
+                        self._lasting_500 = 0
                     # Adaptive circuit-breaker feedback: tell the
                     # multi-app manager this app served a clean 2xx so
                     # it can exit probation + recover its rate cap.
@@ -1227,8 +1288,9 @@ class GraphClient:
         token: Optional[str] = None
         migrated = False      # riding a 429-swapped alternate-app token
         current_app = self.client_id
-        refused: Set[str] = set()   # apps that answered this page 429/5xx
+        refused: Set[str] = set()   # apps that answered this page 429/5xx, or 403 after a change of app
         auth_retries = 0  # 401: waited re-mints per page, 2 if InvalidAuthenticationToken else 1
+        tries_500 = 0     # answers 500 for this page
         all_items: List[Dict[str, Any]] = []
         observed_count = 0
         needs_consistency = bool(params and params.get("$count") == "true")
@@ -1350,7 +1412,21 @@ class GraphClient:
                     await asyncio.sleep(EXPIRED_TOKEN_RETRY_WAIT_S)
                     continue
 
+                if resp.status_code == 403 and migrated:
+                    # The other app of the pool may lack a right this one has: this one's own answer counts. (The other
+                    # is not taken again for this page, so this ends.)
+                    refused.add(current_app)
+                    migrated, current_app = False, self.client_id
+                    continue
+
+                if resp.status_code == 500:
+                    tries_500 += 1
+                    if await self._wait_out_500(tries_500):
+                        continue
                 _raise_page_status(resp, seen_pages)
+                tries_500 = 0
+                if _REPEAT_500.get():
+                    self._lasting_500 = 0
                 policy.reset_on_success()
                 _activity()  # one successful page fetched
                 refused.clear()
@@ -1787,7 +1863,7 @@ class GraphClient:
         from shared.graph_batch import BatchClient
         return await BatchClient(self, beta=beta).batch(requests)
 
-    async def _post(self, url: str, payload: Dict[str, Any], headers: Optional[Dict] = None) -> Dict[str, Any]:
+    async def _post(self, url: str, payload: Dict[str, Any] | bytes, headers: Optional[Dict] = None) -> Dict[str, Any]:
         """Make authenticated POST request"""
         _assert_graph_target(url)
         token = await self._get_token()
@@ -1795,7 +1871,8 @@ class GraphClient:
             req_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
             if headers:
                 req_headers.update(headers)
-            resp = await resend_on_429(lambda: client.post(url, headers=req_headers, json=payload))
+            body = {"content": payload} if isinstance(payload, bytes) else {"json": payload}
+            resp = await resend_on_429(lambda: client.post(url, headers=req_headers, **body))
             resp.raise_for_status()
             return resp.json() if resp.content else {}  # $ref writes answer 204 with no body
 
@@ -2103,6 +2180,7 @@ class GraphClient:
 
         skipped_guest = 0
         skipped_system = 0
+        mailbox_types = ("MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX")
         skipped_no_mail = 0
         skipped_404 = 0
         skipped_other = 0
@@ -2134,7 +2212,7 @@ class GraphClient:
 
             by_id: Dict[str, Dict[str, Any]] = {u["id"]: u for u in page_users}
 
-            page_results: List[Dict[str, Any]] = []
+            page_results = Discovered()
             page_probed = 0
 
             if page_users:
@@ -2173,6 +2251,7 @@ class GraphClient:
                         fallback_ids.append(uid)
                     else:
                         skipped_other += 1
+                        page_results.unread(status, *mailbox_types, id=uid)
 
                 # --- Fallback: batched /messages existence probe for the
                 # ambiguous 401/403/429/5xx users. NO $top (validator rejects
@@ -2194,6 +2273,10 @@ class GraphClient:
                             if not (kinds and res["type"] not in kinds):
                                 page_results.append(res)
                         # else: no mailbox / still unreadable → skip.
+                        # A mailbox whose kind Microsoft was too busy to tell may be a shared one or a room: only
+                        # "not found" settles it.
+                        first, probed = settings_resp[uid].status, resp.status if resp is not None else None
+                        page_results.unread(probed if probed == 404 or first in (401, 403) else first, *mailbox_types, id=uid)
 
             total_found += len(page_results)
             total_probed += page_probed
@@ -2670,7 +2753,7 @@ class GraphClient:
         Power BI is orthogonal and still uses PowerBIClient (different REST
         surface, different scope)."""
         from shared.power_platform_client import PowerPlatformClient
-        resources = []
+        resources = Discovered()
 
         pp = PowerPlatformClient(
             client_id=self.client_id,
@@ -2684,6 +2767,7 @@ class GraphClient:
             environments = envs_data.get("value", []) if isinstance(envs_data, dict) else []
         except Exception as e:
             print(f"[discover_power_platform] list_environments failed: {e}")
+            resources.unread(e, "POWER_APPS", "POWER_AUTOMATE")
             environments = []
 
         for env in environments:
@@ -2733,6 +2817,7 @@ class GraphClient:
                     })
             except Exception as e:
                 print(f"[discover_power_platform] list_apps failed for env {env_id}: {e}")
+                resources.unread(e, "POWER_APPS")
 
             # 3. Power Automate flows in this environment
             try:
@@ -2756,6 +2841,7 @@ class GraphClient:
                     })
             except Exception as e:
                 print(f"[discover_power_platform] list_flows failed for env {env_id}: {e}")
+                resources.unread(e, "POWER_AUTOMATE")
 
         # 4. Tenant-level DLP policies
         try:
@@ -2812,12 +2898,13 @@ class GraphClient:
                 })
         except Exception as e:
             print(f"Error discovering Power BI workspaces: {e}")
+            resources.unread(e, "POWER_BI")
 
         return resources
 
     async def discover_planner(self) -> List[Dict[str, Any]]:
         """Discover Planner-capable group containers that actually have plans."""
-        resources = []
+        resources = Discovered()
         groups = await self.discover_groups()
         semaphore = asyncio.Semaphore(8)
 
@@ -2840,8 +2927,6 @@ class GraphClient:
                     if exc.response.status_code in (403, 404):
                         return None
                     raise
-                except Exception:
-                    return None
 
             plan_list = plans.get("value", [])
             if not plan_list:
@@ -2865,14 +2950,16 @@ class GraphClient:
             *[_probe_group(group) for group in groups],
             return_exceptions=True,
         )
-        for result in results:
+        for group, result in zip(groups, results):
             if isinstance(result, dict):
                 resources.append(result)
+            elif isinstance(result, BaseException):
+                resources.unread(result, "PLANNER", id=group["external_id"])
         return resources
 
     async def discover_todo(self) -> List[Dict[str, Any]]:
         """Discover users whose To Do workload is accessible."""
-        resources = []
+        resources = Discovered()
         users = await self.discover_users()
         semaphore = asyncio.Semaphore(10)
 
@@ -2888,8 +2975,6 @@ class GraphClient:
                     if exc.response.status_code in (403, 404):
                         return None
                     raise
-                except Exception:
-                    return None
 
             list_items = lists.get("value", [])
             if not list_items:
@@ -2917,9 +3002,11 @@ class GraphClient:
             *[_probe_user(user) for user in users],
             return_exceptions=True,
         )
-        for result in results:
+        for user, result in zip(users, results):
             if isinstance(result, dict):
                 resources.append(result)
+            elif isinstance(result, BaseException):
+                resources.unread(result, "TODO", id=user["external_id"])
         return resources
     
     async def discover_all(self) -> List[Dict[str, Any]]:
@@ -3439,7 +3526,7 @@ class GraphClient:
         the cached metadata is stale or missing."""
         url = f"{self.GRAPH_URL}/identity/conditionalAccess/policies/{policy_id}"
         try:
-            return await self._get(url)
+            return await self._get_again(url)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
                 return None
@@ -3490,13 +3577,8 @@ class GraphClient:
         Requires BitlockerKey.Read.All — separate from the metadata-only
         BitlockerKey.ReadBasic.All used by the list endpoint."""
         url = f"{self.GRAPH_URL}/informationProtection/bitlocker/recoveryKeys/{key_id}"
-        try:
-            # $select=key promotes the actual recovery key into the response
-            return await self._get(url, params={"$select": "id,createdDateTime,deviceId,volumeType,key"})
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 404):
-                return None
-            raise
+        # $select=key promotes the actual recovery key into the response
+        return await self._get_again(url, params={"$select": "id,createdDateTime,deviceId,volumeType,key"})
 
     async def get_directory_audit_logs(self, filter_expr: str = None, top: int = 100) -> List[Dict[str, Any]]:
         """
@@ -3618,7 +3700,7 @@ class GraphClient:
         params: Optional[Dict[str, str]] = {"$top": "200"}
         out: List[Dict[str, Any]] = []
         while url:
-            page = await self._get(url, params=params)
+            page = await self._get_again(url, params=params)
             params = None
             out.extend(page.get("value") or [])
             url = page.get("@odata.nextLink")
@@ -3650,14 +3732,17 @@ class GraphClient:
                 return None
             raise
 
-    async def list_drive_folder_files(self, drive_id: str, folder_path: str) -> Dict[str, Dict[str, Any]]:
+    async def list_drive_folder_files(self, drive_id: str, folder_path: str, name: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """Files directly in a drive folder ('' = root): lower-cased name -> driveItem (name, size,
-        file.hashes). A missing folder is empty. All pages."""
+        file.hashes). A missing folder is empty. All pages. ``name``: only that file, if it is there. An upload that was
+        never finished is not listed; asked for by its path it looks like an empty file (real tenant, 2026-12-25)."""
         from urllib.parse import quote as _qseg
         quoted = "/".join(_qseg(seg, safe="") for seg in folder_path.split("/") if seg)
         url = f"{self.GRAPH_URL}/drives/{drive_id}/root" + (f":/{quoted}:" if quoted else "") + "/children"
         try:
-            resp = await self._get(url, params={"$select": "name,size,file", "$top": "1000"})
+            resp = await self._get(url, params={
+                "$select": "id,name,size,file,fileSystemInfo", "$top": "1000",
+                **({"$filter": "name eq '" + name.replace("'", "''") + "'"} if name else {})})
         except Exception as exc:
             if getattr(getattr(exc, "response", None), "status_code", 0) == 404 or "itemnotfound" in str(exc).lower():
                 return {}
@@ -3713,6 +3798,8 @@ class GraphClient:
             except Exception as e:
                 if _is_resync_gone(e) and delta_token and not resynced:
                     resynced = True
+                    if delta_holder is not None:
+                        delta_holder["resynced"] = True     # a full listing: it reports no deletions
                     url = bare_url
                     params = {"$top": "999"}
                     continue
@@ -3782,10 +3869,10 @@ class GraphClient:
         Graph API: GET /sites/{site-id}/sites
         """
         graph_site_id = site_id.replace("/", ",")
-        result = await self._get(f"{self.GRAPH_URL}/sites/{graph_site_id}/sites", params={"$top": "999"})
+        result = await self._get_again(f"{self.GRAPH_URL}/sites/{graph_site_id}/sites", params={"$top": "999"})
         all_value = result.get("value", [])
         while "@odata.nextLink" in result:
-            result = await self._get(result["@odata.nextLink"])
+            result = await self._get_again(result["@odata.nextLink"])
             all_value.extend(result.get("value", []))
         result["value"] = all_value
         return result
@@ -4553,13 +4640,13 @@ class GraphClient:
         """
         # No $top: the channels collection rejects it outright (400 "Query option
         # 'Top' is not allowed", live 2026-11-06). Pagination below fetches the rest.
-        result = await self._get(f"{self.GRAPH_URL}/teams/{team_id}/channels")
+        result = await self._get_again(f"{self.GRAPH_URL}/teams/{team_id}/channels")
         all_value = result.get("value", [])
 
         # Follow pagination
         while "@odata.nextLink" in result:
             next_url = result["@odata.nextLink"]
-            result = await self._get(next_url)
+            result = await self._get_again(next_url)
             all_value.extend(result.get("value", []))
 
         result["value"] = all_value
@@ -4583,7 +4670,7 @@ class GraphClient:
         result = None
         if modified_since:
             try:
-                result = await self._get(base, params={
+                result = await self._get_again(base, params={
                     "$top": "50", "$filter": f"lastModifiedDateTime gt {modified_since}"})
             except httpx.HTTPStatusError as e:
                 if getattr(e.response, "status_code", None) != 400:
@@ -4591,7 +4678,7 @@ class GraphClient:
                 print(f"[GraphClient] channel delta $filter refused (400) — saved token {channel_id[:12]}")
         try:
             if result is None:
-                result = await self._get(url, params=params)
+                result = await self._get_again(url, params=params)
         except httpx.HTTPStatusError as e:
             # Expired/invalid delta token → Graph returns 410 (or 400 per the
             # _PERMANENT_STATUSES note). Conservative FULL resync from the base
@@ -4601,7 +4688,7 @@ class GraphClient:
                     f"[GraphClient] channel delta token expired "
                     f"({e.response.status_code}) — full resync {channel_id[:12]}"
                 )
-                result = await self._get(base, params={"$top": "50"})
+                result = await self._get_again(base, params={"$top": "50"})
             else:
                 raise
         all_value = result.get("value", [])
@@ -4609,7 +4696,7 @@ class GraphClient:
         # Follow pagination
         while "@odata.nextLink" in result:
             next_url = result["@odata.nextLink"]
-            result = await self._get(next_url)
+            result = await self._get_again(next_url)
             all_value.extend(result.get("value", []))
 
         result["value"] = all_value
@@ -4618,11 +4705,11 @@ class GraphClient:
     async def list_channel_messages(self, team_id: str, channel_id: str) -> Dict[str, Any]:
         """Every root message of a channel, all history (GET .../messages, paged). The channel
         delta only reaches back ~8 months, so a channel's first backup lists instead."""
-        result = await self._get(f"{self.GRAPH_URL}/teams/{team_id}/channels/{channel_id}/messages",
+        result = await self._get_again(f"{self.GRAPH_URL}/teams/{team_id}/channels/{channel_id}/messages",
                                  params={"$top": "50"})
         value = list(result.get("value", []))
         while result.get("@odata.nextLink"):
-            result = await self._get(result["@odata.nextLink"])
+            result = await self._get_again(result["@odata.nextLink"])
             value.extend(result.get("value", []))
         return {"value": value}
 
@@ -4631,7 +4718,7 @@ class GraphClient:
         Get replies to a Teams channel message.
         Graph API: GET /teams/{team-id}/channels/{channel-id}/messages/{message-id}/replies
         """
-        return await self._get(
+        return await self._get_again(
             f"{self.GRAPH_URL}/teams/{team_id}/channels/{channel_id}/messages/{message_id}/replies",
             params={"$top": "50"}  # chatMessage cap; higher 400s
         )
@@ -4825,7 +4912,7 @@ class GraphClient:
         Get detailed user profile.
         Graph API: GET /users/{id}
         """
-        return await self._get(f"{self.GRAPH_URL}/users/{user_id}")
+        return await self._get_again(f"{self.GRAPH_URL}/users/{user_id}")
 
     async def get_user_manager(self, user_id: str) -> Dict[str, Any]:
         """
@@ -4833,23 +4920,25 @@ class GraphClient:
         Graph API: GET /users/{id}/manager
         """
         try:
-            return await self._get(f"{self.GRAPH_URL}/users/{user_id}/manager")
-        except Exception:
-            return {}
+            return await self._get_again(f"{self.GRAPH_URL}/users/{user_id}/manager")
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:   # has none
+                return {}
+            raise
 
     async def get_user_direct_reports(self, user_id: str) -> Dict[str, Any]:
         """
         Get user's direct reports.
         Graph API: GET /users/{id}/directReports
         """
-        return await self._get(f"{self.GRAPH_URL}/users/{user_id}/directReports", params={"$top": "999"})
+        return await self._get_again(f"{self.GRAPH_URL}/users/{user_id}/directReports", params={"$top": "999"})
 
     async def get_user_group_memberships(self, user_id: str) -> Dict[str, Any]:
         """
         Get user's group memberships.
         Graph API: GET /users/{id}/memberOf
         """
-        return await self._get(f"{self.GRAPH_URL}/users/{user_id}/memberOf", params={"$top": "999"})
+        return await self._get_again(f"{self.GRAPH_URL}/users/{user_id}/memberOf", params={"$top": "999"})
 
     async def get_group_members(self, group_id: str) -> Dict[str, Any]:
         """
@@ -5004,7 +5093,7 @@ class GraphClient:
         Get user contacts.
         Graph API: GET /users/{id}/contacts
         """
-        return await self._get(f"{self.GRAPH_URL}/users/{user_id}/contacts", params={"$top": "999"})
+        return await self._get_again(f"{self.GRAPH_URL}/users/{user_id}/contacts", params={"$top": "999"})
 
     async def get_calendar_events_delta(self, user_id: str, delta_token: str = None) -> Dict[str, Any]:
         """Get calendar events using the documented delta API.
@@ -5033,13 +5122,13 @@ class GraphClient:
                 "startDateTime": start,
                 "endDateTime": end,
             }
-        result = await self._get(url, params=params)
+        result = await self._get_again(url, params=params)
         all_value = result.get("value", [])
 
         # Follow pagination
         while "@odata.nextLink" in result:
             next_url = result["@odata.nextLink"]
-            result = await self._get(next_url)
+            result = await self._get_again(next_url)
             all_value.extend(result.get("value", []))
 
         result["value"] = all_value
@@ -6331,18 +6420,11 @@ class GraphClient:
     # captures these so restored files re-establish the exact same ACL set.
 
     async def list_file_permissions(self, drive_id: str, item_id: str) -> List[Dict[str, Any]]:
-        """List ACL grants on a OneDrive/SharePoint item. Empty list on 404
-        (item gone) or 403 (no permissions to read permissions — uncommon)."""
-        url = f"{self.GRAPH_URL}/drives/{drive_id}/items/{item_id}/permissions"
-        try:
-            result = await self._get(url, params={"$top": "200"})
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 404):
-                return []
-            raise
+        """List ACL grants on a OneDrive/SharePoint item. A refusal raises: no permissions and unread ones are not the same."""
+        result = await self._get_again(f"{self.GRAPH_URL}/drives/{drive_id}/items/{item_id}/permissions", params={"$top": "200"})
         items = result.get("value", []) or []
         while "@odata.nextLink" in result:
-            result = await self._get(result["@odata.nextLink"])
+            result = await self._get_again(result["@odata.nextLink"])
             items.extend(result.get("value", []))
         return items
 
@@ -6389,6 +6471,26 @@ class GraphClient:
                 if attempt == attempts - 1 or (status is not None and status < 500):
                     raise
                 await asyncio.sleep(retry_wait(status, None, attempt))
+
+    async def get_restored_series(self, user_id: str, master_id: str) -> dict:
+        """Read the destination master's cancellation evidence before resuming."""
+        return await self._get(
+            f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}",
+            params={"$select": "id,type,cancelledOccurrences"},
+        )
+
+    async def list_series_days(self, user_id: str, master_id: str, start: datetime, end: datetime) -> List[Dict[str, Any]]:
+        """The occurrences of a series between two instants, changed ones too. No $select: with one, Microsoft leaves out
+        occurrenceId even when it is asked for (2026-12-24)."""
+        url = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}/instances"
+        rows: List[Dict[str, Any]] = []
+        async for page in self._iter_pages(url, params={
+                "startDateTime": start.isoformat(), "endDateTime": end.isoformat()}):
+            rows += page.get("value") or []
+        return rows
+
+    async def update_event(self, user_id: str, event_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._patch(f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(event_id, safe='')}", changes)
 
     async def cancel_restored_calendar_occurrence(
         self, user_id: str, master_id: str, day: date, series_zone: Optional[str],
@@ -7024,7 +7126,9 @@ class GraphClient:
             # Empty path → return the tier root's id by fetching the
             # well-known folder descriptor. Cache on its own key.
             try:
-                resp = await self._get(f"{self.GRAPH_URL}/users/{user_id}/{root_segment}")
+                # Primary mailFolders is a collection. Address its well-known root explicitly.
+                root = "mailFolders/msgfolderroot" if root_segment == "mailFolders" else root_segment
+                resp = await self._get(f"{self.GRAPH_URL}/users/{user_id}/{root}")
                 root_id = resp.get("id") if isinstance(resp, dict) else None
             except Exception as e:
                 if _http_status(e) == 404:   # the tier is not provisioned; a throttle / 5xx reaches the caller
@@ -7049,7 +7153,7 @@ class GraphClient:
         # childFolders endpoint.
         is_primary_root = tier == "primary" or tier not in self._MAIL_TIER_ROOTS
         # An existing hidden folder is not in the answer unless asked for: its mails would not go back into it.
-        hidden_too = "&includeHiddenFolders=true" if is_primary_root else ""
+        hidden_too = {"includeHiddenFolders": "true"} if is_primary_root else {}
         if is_primary_root:
             root_list_path = f"/users/{user_id}/{root_segment}"
             root_create_path = f"/users/{user_id}/{root_segment}"
@@ -7065,16 +7169,19 @@ class GraphClient:
                 lookup_url = f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{parent_id}/childFolders"
             # $filter on displayName; Graph matches exactly (case-sensitive).
             safe_name = name.replace("'", "''")
-            list_url = f"{lookup_url}?$filter=displayName eq '{safe_name}'&$top=1{hidden_too}"
             try:
-                resp = await self._get(list_url)
+                resp = await self._get(lookup_url, params={
+                    "$filter": f"displayName eq '{safe_name}'", "$top": "1", **hidden_too,
+                })
             except Exception as e:
                 if _http_status(e) == 404:   # parent / tier gone; a throttle / 5xx reaches the caller
                     return None
                 raise
-            values = resp.get("value", []) if isinstance(resp, dict) else []
+            values = resp.get("value") if isinstance(resp, dict) else None
+            if not isinstance(values, list):
+                raise ValueError("Malformed mail folder listing")
             if values:
-                parent_id = values[0].get("id")
+                parent_id = values[0].get("id") if isinstance(values[0], dict) else None
             else:
                 # Create under the current parent.
                 if parent_id is None:
@@ -7083,8 +7190,8 @@ class GraphClient:
                     create_url = f"{self.GRAPH_URL}/users/{user_id}/mailFolders/{parent_id}/childFolders"
                 created = await self._post(create_url, {"displayName": name})
                 parent_id = created.get("id") if isinstance(created, dict) else None
-                if parent_id is None:
-                    return None
+            if not isinstance(parent_id, str) or not parent_id:
+                raise ValueError("Mail folder response is missing its id")
             # Cache incremental paths so partial overlaps of future calls
             # get free hits (e.g. /Inbox/A then /Inbox/B).
             partial = "/" + "/".join(segments[: i + 1])
@@ -7296,6 +7403,18 @@ class GraphClient:
         except Exception:
             return None
 
+    @staticmethod
+    async def _open_upload_session(c, url, headers, payload, file_system_info):
+        """``file_system_info``: the file's own dates (Graph's fileSystemInfo). Set after the upload they are a second
+        version of the file. A date Microsoft does not take must not cost the file: then without. It answers 400, or
+        404 for one long ago (1899), as if the place were missing (real tenant, 2026-12-25)."""
+        if file_system_info:
+            dated = {"item": {**payload["item"], "fileSystemInfo": file_system_info}}
+            resp = await resend_on_429(lambda: c.post(url, headers=headers, json=dated))
+            if resp.status_code == 429 or not 400 <= resp.status_code < 500:
+                return resp
+        return await resend_on_429(lambda: c.post(url, headers=headers, json=payload))
+
     async def upload_large_file_to_drive(
         self,
         drive_id: str,
@@ -7304,6 +7423,7 @@ class GraphClient:
         total_size: int,
         chunk_size: int = 10 * 1024 * 1024,
         conflict_behavior: str = "rename",
+        file_system_info: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Resumable upload for files >= 4 MB via Graph's uploadSession.
 
@@ -7333,7 +7453,7 @@ class GraphClient:
             }
         }
         async with self._http_session() as c:
-            session_resp = await resend_on_429(lambda: c.post(create_url, headers=create_headers, json=create_payload))
+            session_resp = await self._open_upload_session(c, create_url, create_headers, create_payload, file_system_info)
             if session_resp.status_code == 429:
                 raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:
@@ -7404,6 +7524,7 @@ class GraphClient:
         total_size: int,
         chunk_size: int = 10 * 1024 * 1024,
         conflict_behavior: str = "rename",
+        file_system_info: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Streaming analogue of upload_large_file_to_drive: takes an
         async byte iterator instead of a fully-buffered `bytes`.
@@ -7448,9 +7569,7 @@ class GraphClient:
         aligned = max(CHUNK_ALIGN, (chunk_size // CHUNK_ALIGN) * CHUNK_ALIGN)
 
         async with self._http_session() as c:
-            session_resp = await resend_on_429(lambda: c.post(
-                create_url, headers=create_headers, json=create_payload,
-            ))
+            session_resp = await self._open_upload_session(c, create_url, create_headers, create_payload, file_system_info)
             if session_resp.status_code == 429:
                 raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:
@@ -7847,6 +7966,10 @@ class GraphClient:
                         nxt = await self._upload_session_next_offset(client, upload_url)
                         if nxt is not None and nxt >= end + 1:
                             break
+                    if r.status_code == 412:
+                        # It overlapped a write of Exchange itself on the new message, as other writes do. Nothing
+                        # was attached: the caller sends the attachment again, in a new session.
+                        r.raise_for_status()
                     if r.status_code not in (200, 201, 202):
                         raise RuntimeError(
                             f"uploadSession chunk failed at {start}-{end}: HTTP {r.status_code}"
@@ -8127,10 +8250,10 @@ class GraphClient:
         Get group conversation threads.
         Graph API: GET /groups/{id}/threads
         """
-        result = await self._get(f"{self.GRAPH_URL}/groups/{group_id}/threads", params={"$top": "999"})
+        result = await self._get_again(f"{self.GRAPH_URL}/groups/{group_id}/threads", params={"$top": "999"})
         all_value = result.get("value", [])
         while "@odata.nextLink" in result:
-            result = await self._get(result["@odata.nextLink"])
+            result = await self._get_again(result["@odata.nextLink"])
             all_value.extend(result.get("value", []))
         result["value"] = all_value
         return result
@@ -8140,13 +8263,13 @@ class GraphClient:
         Get posts for a specific group thread.
         Graph API: GET /groups/{id}/threads/{thread-id}/posts
         """
-        result = await self._get(
+        result = await self._get_again(
             f"{self.GRAPH_URL}/groups/{group_id}/threads/{thread_id}/posts",
             params={"$top": "999", "$expand": f"attachments($select={ATTACHMENT_METADATA_SELECT})"},
         )
         all_value = result.get("value", [])
         while "@odata.nextLink" in result:
-            result = await self._get(result["@odata.nextLink"])
+            result = await self._get_again(result["@odata.nextLink"])
             all_value.extend(result.get("value", []))
         result["value"] = all_value
         return result
@@ -8217,13 +8340,13 @@ class GraphClient:
         else:
             return {"value": []}
 
-        result = await self._get(url, params={"$top": "999"})
+        result = await self._get_again(url, params={"$top": "999"})
         all_value = result.get("value", [])
 
         # Follow pagination
         while "@odata.nextLink" in result:
             next_url = result["@odata.nextLink"]
-            result = await self._get(next_url)
+            result = await self._get_again(next_url)
             all_value.extend(result.get("value", []))
 
         result["value"] = all_value
@@ -8277,14 +8400,14 @@ class GraphClient:
         Graph API: GET /users/{id}/todo/lists
         Permission: Tasks.Read.All
         """
-        return await self._get(f"{self.GRAPH_URL}/users/{user_id}/todo/lists", params={"$top": "999"})
+        return await self._get_again(f"{self.GRAPH_URL}/users/{user_id}/todo/lists", params={"$top": "999"})
 
     async def get_user_todo_tasks(self, user_id: str, list_id: str) -> Dict[str, Any]:
         """
         Get tasks in a To Do list.
         Graph API: GET /users/{id}/todo/lists/{list-id}/tasks
         """
-        return await self._get(
+        return await self._get_again(
             f"{self.GRAPH_URL}/users/{user_id}/todo/lists/{list_id}/tasks",
             params={"$top": "999"}
         )
@@ -8295,23 +8418,23 @@ class GraphClient:
         Graph API: GET /groups/{id}/planner/plans
         Permission: Tasks.Read.All
         """
-        return await self._get(f"{self.GRAPH_URL}/groups/{group_id}/planner/plans", params={"$top": "999"})
+        return await self._get_again(f"{self.GRAPH_URL}/groups/{group_id}/planner/plans", params={"$top": "999"})
 
     async def get_planner_buckets(self, plan_id: str) -> Dict[str, Any]:
         """Buckets of a plan (name, orderHint). Graph API: GET /planner/plans/{id}/buckets
         Permission: Tasks.Read.All"""
-        return await self._get(f"{self.GRAPH_URL}/planner/plans/{plan_id}/buckets")
+        return await self._get_again(f"{self.GRAPH_URL}/planner/plans/{plan_id}/buckets")
 
     async def get_planner_task_details(self, task_id: str) -> Dict[str, Any]:
         """Task details: description, checklist, references, previewType.
         Graph API: GET /planner/tasks/{task-id}/details
         Permission: Tasks.Read.All"""
-        return await self._get(f"{self.GRAPH_URL}/planner/tasks/{task_id}/details")
+        return await self._get_again(f"{self.GRAPH_URL}/planner/tasks/{task_id}/details")
 
     async def get_user_todo_task_checklist(self, user_id: str, list_id: str, task_id: str) -> Dict[str, Any]:
         """Checklist items nested under a To Do task.
         Graph API: GET /users/{id}/todo/lists/{list-id}/tasks/{task-id}/checklistItems"""
-        return await self._get(
+        return await self._get_again(
             f"{self.GRAPH_URL}/users/{user_id}/todo/lists/{list_id}/tasks/{task_id}/checklistItems",
             params={"$top": "999"},
         )
@@ -8319,7 +8442,7 @@ class GraphClient:
     async def get_user_todo_task_linked_resources(self, user_id: str, list_id: str, task_id: str) -> Dict[str, Any]:
         """Linked resources (attached URLs / apps) on a To Do task.
         Graph API: GET /users/{id}/todo/lists/{list-id}/tasks/{task-id}/linkedResources"""
-        return await self._get(
+        return await self._get_again(
             f"{self.GRAPH_URL}/users/{user_id}/todo/lists/{list_id}/tasks/{task_id}/linkedResources",
             params={"$top": "999"},
         )

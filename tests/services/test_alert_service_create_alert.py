@@ -100,6 +100,9 @@ class _FakeSession:
     def add(self, obj):
         self.added.append(obj)
 
+    async def commit(self):
+        pass
+
     async def flush(self):
         self.flushes += 1
 
@@ -155,6 +158,8 @@ def _client(sess) -> TestClient:
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(_al, "deliver_alert", AsyncMock())
     async def _no_audit(**fields):
         return None
 

@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Body
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, Response, JSONResponse
 from sqlalchemy import select, func, distinct, and_, any_, bindparam, or_, text, String, cast, DateTime
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.orm import aliased
@@ -20,12 +20,13 @@ from sqlalchemy.orm import aliased
 from shared.database import get_db, init_db, close_db, AsyncSession, async_session_factory
 from shared.models import Snapshot, SnapshotItem, Resource, SnapshotType, SnapshotStatus, ResourceType, ResourceStatus, Job, ChatItemVersion, SnapshotChatInventory, ChatCaptureAttempt, ChatThread, ChatThreadMessage, SnapshotChatPresentation
 from shared.chat_catalogue import materialize_chat_items, ChatCatalogueIntegrityError
-from shared.copy_executor import nul_safe_metadata
+from shared.json_projection import BACKFILL_METADATA_SQL, ITEM_METADATA_SQL, readable_json
 from shared.snapshot_reuse import (SnapshotNotFound, chat_rows, items_snapshot_id, items_scope, item_in_snapshot,
                                    item_in_point_union,
                                    CHAT_FAMILY_TYPES, anchor_families, point_params, point_rows_sql,
                                    restore_point)
 from shared.audit import internal_audit_headers
+from shared.folder_resolver import literal_contains_pattern
 from shared.config import settings
 # Producer-only; on-demand archive enrichment nudge. Defensive so this read API
 # still boots if the broker deps are ever absent — the trigger just no-ops.
@@ -34,7 +35,9 @@ try:
 except Exception:  # noqa: BLE001
     message_bus = None
 from shared.power_bi_snapshot import assemble_power_bi_items
-from shared.azure_storage import azure_storage_manager, workload_candidates_for_resource_type
+from shared.azure_storage import (
+    azure_storage_manager, workload_candidates_for_item, workload_candidates_for_resource_type,
+)
 from shared.mail_raw import (HEAVY_RAW_KEYS, MARKER as MAIL_RAW_MARKER, MailRawUnavailable, email_blob_reader,
                              load_mail_raw, raw_in_blob)
 from shared.schemas import (
@@ -61,14 +64,14 @@ async def _backfill_folder_paths():
         # OneDrive / SharePoint files — name is in parentReference.path.
         # Coerce empty path (root items) to "/" so the tree has a sensible
         # bucket instead of a nameless one.
-        """
+        f"""
         UPDATE snapshot_items
         SET folder_path = COALESCE(
             NULLIF(
               CASE
-                WHEN metadata->'raw'->'parentReference'->>'path' LIKE '%:%'
-                THEN split_part(metadata->'raw'->'parentReference'->>'path', ':', 2)
-                ELSE metadata->'raw'->'parentReference'->>'path'
+                WHEN {BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path' LIKE '%:%'
+                THEN split_part({BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path', ':', 2)
+                ELSE {BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path'
               END,
               ''
             ),
@@ -76,23 +79,23 @@ async def _backfill_folder_paths():
         )
         WHERE (folder_path IS NULL OR folder_path = '')
           AND item_type IN ('FILE', 'ONEDRIVE_FILE', 'SHAREPOINT_FILE')
-          AND metadata->'raw'->'parentReference'->>'path' IS NOT NULL
+          AND {BACKFILL_METADATA_SQL}->'raw'->'parentReference'->>'path' IS NOT NULL
         """,
         # Mail — opaque folder ID groups together at least.
-        """
+        f"""
         UPDATE snapshot_items
-        SET folder_path = 'folder:' || substr(metadata->'raw'->>'parentFolderId', 1, 12)
+        SET folder_path = 'folder:' || substr({BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId', 1, 12)
         WHERE (folder_path IS NULL OR folder_path = '')
           AND item_type = 'EMAIL'
-          AND metadata->'raw'->>'parentFolderId' IS NOT NULL
+          AND {BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId' IS NOT NULL
         """,
         # Contacts — same fallback.
-        """
+        f"""
         UPDATE snapshot_items
-        SET folder_path = 'folder:' || substr(metadata->'raw'->>'parentFolderId', 1, 12)
+        SET folder_path = 'folder:' || substr({BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId', 1, 12)
         WHERE (folder_path IS NULL OR folder_path = '')
           AND item_type IN ('USER_CONTACT', 'CONTACT')
-          AND metadata->'raw'->>'parentFolderId' IS NOT NULL
+          AND {BACKFILL_METADATA_SQL}->'raw'->>'parentFolderId' IS NOT NULL
         """,
     ]
     from shared.database import async_session_factory as _factory
@@ -283,7 +286,7 @@ async def _maybe_trigger_archive_enrichment(db: AsyncSession, items: List[Snapsh
 from shared.audit_middleware import AuditMiddleware  # Ops/Data Check 3: mutation-audit backstop
 app = FastAPI(title="Snapshot Service", version="1.0.0", lifespan=lifespan)
 app.add_middleware(AuditMiddleware, service_name="snapshot-service")
-from shared.auth_enforcement import AuthMiddleware, require_admin, confine_guest_path, is_admin  # Ops/Data Check 17
+from shared.auth_enforcement import AuthMiddleware, verified_user, require_admin, confine_guest_path, is_admin  # Ops/Data Check 17
 import re as _authz_re
 from starlette.requests import Request as _AuthzRequest
 
@@ -410,8 +413,8 @@ async def _assert_catalogue_links(db, snapshot, chat_id=None):
         or_(ChatItemVersion.id.is_(None), ChatItemVersion.tenant_id != SI.tenant_id,
             ChatItemVersion.logical_key != SI.external_id,
             ChatItemVersion.item_type != SI.item_type,
-            SI.extra_data["chat_id"].as_string().is_(None),
-            ChatItemVersion.chat_id != SI.extra_data["chat_id"].as_string())).limit(1))
+            readable_json(SI.extra_data)["chat_id"].as_string().is_(None),
+            ChatItemVersion.chat_id != readable_json(SI.extra_data)["chat_id"].as_string())).limit(1))
     if bad is not None:
         raise ChatCatalogueIntegrityError("new-format snapshot link has no owned captured version")
 
@@ -438,9 +441,9 @@ async def _catalogue_page(db, snapshot, *, page, size, item_type=None, chat_id=N
     if folder is not None and not chat_id:
         stmt = stmt.where(SI.folder_path == folder)
     if query:
-        stmt = stmt.where(or_(SI.name.ilike(f"%{query}%"),
-            ChatItemVersion.graph_id.ilike(f"%{query}%"),
-            ChatItemVersion.payload["body"]["content"].as_string().ilike(f"%{query}%")))
+        stmt = stmt.where(or_(SI.name.ilike(literal_contains_pattern(query)),
+            ChatItemVersion.graph_id.ilike(literal_contains_pattern(query)),
+            ChatItemVersion.payload["body"]["content"].as_string().ilike(literal_contains_pattern(query))))
     total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     # Source-created timestamps are immutable; the item UUID breaks ties.
     stmt = stmt.order_by(cast(ChatItemVersion.payload["createdDateTime"].as_string(), DateTime(timezone=True)).desc().nullslast(),
@@ -465,7 +468,7 @@ async def _catalogue_groups(db, snapshot, *, offset=0, limit=None):
         func.max(cast(ChatItemVersion.payload["createdDateTime"].as_string(), DateTime(timezone=True))).label("last_message_at"))
         .join(ChatCaptureAttempt, ChatCaptureAttempt.id == SnapshotChatInventory.capture_attempt_id)
         .outerjoin(SI, and_(SI.snapshot_id == SnapshotChatInventory.snapshot_id,
-            SI.extra_data["chat_id"].as_string() == SnapshotChatInventory.chat_id,
+            readable_json(SI.extra_data)["chat_id"].as_string() == SnapshotChatInventory.chat_id,
             SI.item_type.in_(messages)))
         .outerjoin(ChatItemVersion, ChatItemVersion.id == SI.chat_version_id)
         .where(SnapshotChatInventory.snapshot_id == snapshot.id)
@@ -514,13 +517,13 @@ async def _catalogue_blob_response(db, item, *, download):
             closed = True
             await manager.__aexit__(None, None, None)
     try:
-        from shared.chat_capture_storage import open_chat_blob_store
+        from shared.chat_capture_storage import open_chat_blob_store, suspect_content
         store = open_chat_blob_store(router, item.backend_id, tenant_id=item.tenant_id,
                                      source_resource_id=meta.get("source_resource_id"))
         properties = await store.get_properties(meta["container"], item.blob_path)
         if properties is None:
+            await suspect_content(async_session_factory, meta["object_id"])
             raise HTTPException(404, detail="Captured content is missing from storage")
-        snapshot = await db.get(Snapshot, item.snapshot_id)
         lease.assert_valid()
     except BaseException:
         await close_pin()
@@ -558,12 +561,9 @@ async def _catalogue_blob_response(db, item, *, download):
             # cannot satisfy Content-Length with corrupt captured bytes.
             if pending is not None:
                 yield pending
-            if download:
-                await _emit_download_audit(action="FILE_DOWNLOADED", outcome="SUCCESS",
-                    tenant_id=str(item.tenant_id), resource_id=str(snapshot.resource_id) if snapshot else None,
-                    resource_type=item.item_type, snapshot_id=str(item.snapshot_id),
-                    details={"itemId": str(item.id), "filename": item.name, "byteSize": size,
-                        "sha256": meta["sha256"]})
+        except Exception:
+            await suspect_content(async_session_factory, meta["object_id"])
+            raise
         finally:
             await close_pin()
     return StreamingResponse(stream(), media_type=media, headers=headers, background=BackgroundTask(close_pin))
@@ -639,8 +639,8 @@ async def _legacy_captured_message_response(db, snapshot, *, page, size, chat_id
         SnapshotItem.id.in_(selected.with_only_columns(SnapshotItem.id)),
         or_(SnapshotItem.tenant_id.is_(None), SnapshotItem.tenant_id == resource.tenant_id))
     if search:
-        stmt = stmt.where(or_(ChatThreadMessage.body_content.ilike(f'%{search}%'),
-            SnapshotItem.extra_data['raw']['body']['content'].as_string().ilike(f'%{search}%')))
+        stmt = stmt.where(or_(ChatThreadMessage.body_content.ilike(literal_contains_pattern(search)),
+            readable_json(SnapshotItem.extra_data)['raw']['body']['content'].as_string().ilike(literal_contains_pattern(search))))
     total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     rows = (await db.execute(stmt.order_by(ChatThreadMessage.created_date_time.desc().nullslast(),
         SnapshotItem.created_at.desc(), SnapshotItem.id).offset((page - 1) * size).limit(size))).all()
@@ -761,6 +761,7 @@ async def list_snapshots(
         filters.append(
             Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL])
         )
+        filters.append(Snapshot.extra_data["cancelled_at"].as_string().is_(None))  # being deleted
     if not include_empty:
         filters.append(Snapshot.item_count > 0)
 
@@ -1747,6 +1748,9 @@ def _real_restore_point():
             func.json_extract_path_text(Snapshot.extra_data, "skipped_concurrent"),
             "false",
         ).notin_(("true", "t", "1")),
+        # A cancelled run is being deleted. No build writes such a row any more
+        # (older ones did); a backup that had finished before the cancel has no mark.
+        func.json_extract_path_text(Snapshot.extra_data, "cancelled_at").is_(None),
     )
 
 
@@ -1816,16 +1820,8 @@ async def get_content_snapshots(
     # Pull every Tier 2 child of this resource in one shot. A shared / room mailbox's calendar and
     # contacts are backed up by its own Entra account's children (the Tier-1 mailbox backup reads
     # mail only; shared.tier2_discovery._defer_to_tier1_mailbox); its mail stays on its own snapshots.
-    in_scope = Resource.parent_resource_id == parent.id
-    if parent.type in (ResourceType.SHARED_MAILBOX, ResourceType.ROOM_MAILBOX):
-        acct = aliased(Resource)
-        in_scope = or_(in_scope, and_(
-            Resource.type.in_((ResourceType.USER_CALENDAR, ResourceType.USER_CONTACTS)),
-            Resource.parent_resource_id.in_(select(acct.id).where(
-                acct.tenant_id == parent.tenant_id, acct.external_id == parent.external_id,
-                acct.type == ResourceType.ENTRA_USER)),
-        ))
-    children = (await db.execute(select(Resource).where(in_scope))).scalars().all()
+    from shared.mailbox_scope import content_children
+    children = (await db.execute(select(Resource).where(content_children(parent)))).scalars().all()
     children_by_type: Dict[str, Resource] = {c.type.value: c for c in children}
 
     # Resource IDs we'll roll into snapshot count (parent + every child).
@@ -2054,8 +2050,8 @@ async def search_snapshot_items(
     if query:
         filters.append(
             or_(
-                SnapshotItem.name.ilike(f"%{query}%"),
-                SnapshotItem.external_id.ilike(f"%{query}%"),
+                SnapshotItem.name.ilike(literal_contains_pattern(query)),
+                SnapshotItem.external_id.ilike(literal_contains_pattern(query)),
             )
         )
 
@@ -2137,7 +2133,7 @@ async def _load_mail_raw_or_502(db: AsyncSession, snapshot_id: str, item: Snapsh
 # ==================== Content-Type-Specific Endpoints ====================
 
 
-async def _load_blob_context(db: AsyncSession, snapshot_id: str):
+async def _load_blob_context(db: AsyncSession, snapshot_id: str, *, drive_item=None):
     """Load the snapshot + resource + prepared shard/workload hints needed to read blobs
     for every item in this snapshot. Returns (shard, tenant_id, candidates) or (None, None, ()).
 
@@ -2154,9 +2150,20 @@ async def _load_blob_context(db: AsyncSession, snapshot_id: str):
     # Azure shard at all. Never gate on `azure_storage_manager.shards`: S3/SeaweedFS-only
     # deployments (TM) have none, and every blob read answered "source: none".
     try:
-        shard = azure_storage_manager.get_shard_for_resource(
-            str(resource.id), str(resource.tenant_id)
-        )
+        if drive_item is not None:
+            # The active backend can change after capture. A retained file
+            # can also belong to a different shard than its current resource.
+            from types import SimpleNamespace
+            if drive_item.tenant_id and drive_item.tenant_id != resource.tenant_id:
+                raise ValueError("file and snapshot tenants differ")
+            origin = (drive_item.extra_data or {}).get("source_resource_id") or resource.id
+            shard = azure_storage_manager.get_shard_for_item(SimpleNamespace(
+                resource_id=origin, tenant_id=resource.tenant_id, backend_id=drive_item.backend_id,
+            ))
+        else:
+            shard = azure_storage_manager.get_shard_for_resource(
+                str(resource.id), str(resource.tenant_id)
+            )
     except Exception as exc:
         logger.warning("no storage shard for resource %s: %s", resource.id, exc)
         return None, str(resource.tenant_id), ()
@@ -2577,6 +2584,7 @@ async def _paged_latest_items(
     size: int = 500,
     point=None,
     post_where: Optional[str] = None,
+    filter_latest: bool = False,
 ):
     """Newest-wins dedup + display sort + pagination, all database-side.
 
@@ -2614,23 +2622,23 @@ async def _paged_latest_items(
     source, where_parts, params = _row_source(sibling_ids, item_types, point)
     where_parts.append("si.item_type = ANY(:types)")
     params["types"] = list(item_types)
+    # On incremental drives a folder, name or timestamp may refer to an
+    # obsolete version. Apply these predicates only to the winning row.
+    predicates = [] if filter_latest else where_parts
     if folder is not None:
-        where_parts.append("si.folder_path = :folder")
+        predicates.append("si.folder_path = :folder")
         params["folder"] = folder
     if search:
-        where_parts.append("si.name ILIKE :search")
-        params["search"] = f"%{search}%"
-    # exclude_deleted hides an item whose NEWEST row is a deletion (OneDrive delta tombstone): the
-    # newest-wins dedup runs first, the filter after - filtering rows before it let the older live
-    # row win and the deleted file kept showing.
+        predicates.append("si.name ILIKE :search")
+        params["search"] = literal_contains_pattern(search)
     live = "si.is_deleted IS NOT TRUE" if exclude_deleted else "true"
-    # Caller-supplied row predicate (currently the OneDrive recency window —
-    # see list_snapshot_onedrive). Applied INSIDE the dedup subquery so the
-    # COUNT and the page agree, and folded into both cache keys below so a
-    # different window can never read another window's cached total.
     if extra_where:
-        where_parts.append(extra_where)
+        predicates.append(extra_where)
         params.update(extra_params or {})
+    if filter_latest and predicates:
+        if post_where:
+            predicates.append(post_where)
+        post_where = " AND ".join(f"({expr})" for expr in predicates)
     where_sql = " AND ".join(where_parts)
 
     sort_dir = "ASC" if sort_dir.upper() == "ASC" else "DESC"
@@ -2863,8 +2871,8 @@ async def list_snapshot_emails(
         # ->> on a json row holding a \u0000 escape anywhere fails the whole list, hence nul-safe.
         # ponytail: re-validates each winner's json (~3 us/row on 10 KB rows); a stored sort column if it shows.
         sort_sql=(
-            f"COALESCE({_MAIL_META}->'raw'->>'receivedDateTime', "
-            f"{_MAIL_META}->'raw'->>'sentDateTime', "
+            f"COALESCE({ITEM_METADATA_SQL}->'raw'->>'receivedDateTime', "
+            f"{ITEM_METADATA_SQL}->'raw'->>'sentDateTime', "
             "to_char(si.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), '')"
         ),
         sort_dir="DESC", page=page, size=size, point=point,
@@ -2910,9 +2918,6 @@ async def list_snapshot_emails(
     return {"content": [fmt(i) for i in items], "totalElements": total, "totalPages": max(1, (total+size-1)//size), "size": size, "number": page}
 
 
-_MAIL_META = nul_safe_metadata("si")
-
-
 _ARCHIVE_CATEGORY_MATCH = {
     # Which archive items belong under each content tab's "Online Archive"
     # folder, by MAPI class (extra_data.mapi_type) / friendly kind.
@@ -2923,8 +2928,8 @@ _ARCHIVE_CATEGORY_MATCH = {
 
 
 # _ARCHIVE_CATEGORY_MATCH as SQL over the newest row ``si`` of an item.
-_ARCH_MT = "COALESCE(si.metadata->>'mapi_type', '')"
-_ARCH_KIND = "COALESCE(si.metadata->>'kind', '')"
+_ARCH_MT = f"COALESCE({ITEM_METADATA_SQL}->>'mapi_type', '')"
+_ARCH_KIND = f"COALESCE({ITEM_METADATA_SQL}->>'kind', '')"
 _ARCHIVE_CATEGORY_SQL = {
     "mail": f"({_ARCH_MT} LIKE 'IPM.Note%' OR {_ARCH_KIND} = 'Email' OR ({_ARCH_MT} = '' AND {_ARCH_KIND} = ''))",
     "contacts": f"({_ARCH_MT} LIKE 'IPM.Contact%' OR {_ARCH_KIND} = 'Contact')",
@@ -2932,8 +2937,8 @@ _ARCHIVE_CATEGORY_SQL = {
                 f"OR strpos({_ARCH_KIND}, 'Calendar') > 0)",
 }
 # _arch_sort_key as SQL: enriched raw dates, the census' received date, else capture time.
-_ARCHIVE_SORT_SQL = ("COALESCE(NULLIF(si.metadata->'raw'->>'receivedDateTime', ''), "
-                     "NULLIF(si.metadata->'raw'->>'sentDateTime', ''), NULLIF(si.metadata->>'received', ''), "
+_ARCHIVE_SORT_SQL = (f"COALESCE(NULLIF({ITEM_METADATA_SQL}->'raw'->>'receivedDateTime', ''), "
+                     f"NULLIF({ITEM_METADATA_SQL}->'raw'->>'sentDateTime', ''), NULLIF({ITEM_METADATA_SQL}->>'received', ''), "
                      "to_char(si.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), '')")
 
 
@@ -3030,7 +3035,7 @@ async def _serve_archive_items(db: AsyncSession, snapshot_id: str, page: int = 1
     if folder is not None:
         filters.append(SnapshotItem.folder_path == folder)
     if search:
-        filters.append(SnapshotItem.name.ilike(f"%{search}%"))
+        filters.append(SnapshotItem.name.ilike(literal_contains_pattern(search)))
     all_rows = (await db.execute(select(SnapshotItem).where(*filters))).scalars().all()
     seen: set = set()
     deduped = []
@@ -3305,7 +3310,7 @@ async def list_snapshot_messages(
     where_parts = list(si_where_parts)
     if search:
         where_parts.append("ctm.body_content ILIKE :search")
-        params["search"] = f"%{search}%"
+        params["search"] = literal_contains_pattern(search)
 
     # The JOIN to chat_threads is keyed by (tenant_id, chat_id) — both
     # come from the snapshot_items pointer row, no need to load tenant
@@ -3423,15 +3428,15 @@ async def list_snapshot_messages(
     state_fp, cacheable = await _sibling_state_fingerprint(db, sibling_ids)
     durable_state = (await db.execute(text("""
         WITH tenant_scope AS (
-            SELECT DISTINCT tenant_id FROM snapshots WHERE id = ANY(:sids)
+            SELECT DISTINCT r.tenant_id FROM snapshots s JOIN resources r ON r.id = s.resource_id WHERE s.id = ANY(:sids)
         )
         SELECT MAX(ct.updated_at) AS updated_at, COUNT(ct.id) AS thread_count,
                EXISTS (
                    SELECT 1 FROM snapshots s
                    JOIN resources r ON r.id = s.resource_id
-                   WHERE s.tenant_id IN (SELECT tenant_id FROM tenant_scope)
+                   WHERE r.tenant_id IN (SELECT tenant_id FROM tenant_scope)
                      AND r.type = 'USER_CHATS'
-                     AND s.status IN ('IN_PROGRESS', 'PENDING_DELETION')
+                     AND s.status = 'IN_PROGRESS'   -- ix_snapshots_inprog_lease: never the whole history
                ) AS changing
         FROM chat_threads ct
         WHERE ct.tenant_id IN (SELECT tenant_id FROM tenant_scope)
@@ -3886,13 +3891,129 @@ async def list_snapshot_chat_groups(
         "hasMore": page * size < int(total or 0)}
 
 
+class _SnapshotDownload:
+    """One authorized download, from request through the final ASGI send."""
+
+    def __init__(self, resource, snapshot, user, *, download_id=None, file=False, **details):
+        self.resource_type = getattr(resource.type, "value", resource.type)
+        self.file = file
+        self.fields = dict(
+            tenant_id=str(resource.tenant_id), resource_id=str(resource.id),
+            resource_type=self.resource_type, resource_name=resource.display_name,
+            snapshot_id=str(snapshot.id), actor=user,
+        )
+        self.details = dict(download_id=download_id or str(uuid4()), **details)
+        self.count = 1
+        self.failed = 0
+
+    async def emit(self, outcome, **extra):
+        import anyio
+        with anyio.CancelScope(shield=True):
+            if self.file:
+                action = {
+                    "IN_PROGRESS": "FILE_DOWNLOAD_STARTED", "SUCCESS": "FILE_DOWNLOADED",
+                    "CANCELLED": "FILE_DOWNLOAD_CANCELLED", "FAILURE": "FILE_DOWNLOAD_FAILED",
+                }[outcome]
+                if outcome == "SUCCESS":
+                    extra["byteSize"] = extra["bytes_sent"]
+            else:
+                action = "AZURE_VM_DOWNLOAD" if self.resource_type == "AZURE_VM" else "AZURE_DB_DOWNLOAD"
+            await _emit_download_audit(**self.fields, action=action, outcome=outcome, item_count=self.count,
+                                       details={**self.details, "failed_count": self.failed, **extra})
+
+    async def run(self, build):
+        await self.emit("IN_PROGRESS")
+        try:
+            response = await build()
+            if isinstance(response, dict):
+                if self.file and (response.get("source") == "none" or (
+                        response.get("source") == "metadata" and _is_binary_item(self.details["itemType"])
+                )):
+                    raise HTTPException(502, "Stored file content is unavailable")
+                response = JSONResponse(response)
+            response.headers["Cache-Control"] = "private, no-store"
+            if self.file:
+                self.details["contentType"] = response.headers.get("content-type")
+                if response.headers.get("etag"):
+                    self.details["sha256"] = response.headers["etag"].strip('"')
+            return _SnapshotTransfer(response, self)
+        except asyncio.CancelledError:
+            await self.emit("CANCELLED")
+            raise
+        except Exception as exc:
+            await self.emit("FAILURE", http_status=getattr(exc, "status_code", 500))
+            raise
+
+
+class _SnapshotTransfer(Response):
+    """Keep cancellation distinct from a server-side read failure."""
+
+    def __init__(self, response, audit):
+        self.response = response
+        self.audit = audit
+        self.status_code = response.status_code
+        self.raw_headers = response.raw_headers
+        self.background = response.background
+
+    async def __call__(self, scope, receive, send):
+        sent = 0
+        outcome = "CANCELLED"
+
+        disconnected = False
+
+        async def forward(message):
+            nonlocal sent, outcome, disconnected
+            try:
+                await send(message)
+            except OSError:
+                disconnected = True
+                raise
+            if message["type"] == "http.response.body":
+                sent += len(message.get("body", b""))
+                if not message.get("more_body"):
+                    outcome = "PARTIAL" if self.audit.failed else "SUCCESS"
+
+        try:
+            await self.response(scope, receive, forward)
+        except asyncio.CancelledError:
+            outcome = "CANCELLED"
+            raise
+        except Exception:
+            # Older Starlette versions wrap send errors in ExceptionGroup.
+            outcome = "CANCELLED" if disconnected else "FAILURE"
+            raise
+        finally:
+            try:
+                # On a failed send Starlette may skip the catalogue pin cleanup.
+                if self.audit.file and outcome != "SUCCESS" and self.response.background:
+                    import anyio
+                    with anyio.CancelScope(shield=True):
+                        await self.response.background()
+            finally:
+                await self.audit.emit(outcome, bytes_sent=sent)
+
+
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/azure-db/export")
 async def azure_db_export(
     snapshot_id: str,
     items: Optional[str] = Query(None, description="Comma-separated SnapshotItem ids to export"),
     item_type: Optional[str] = Query(None, description="Fallback — export every item of this type in the snapshot"),
     db: AsyncSession = Depends(get_db),
+    user: dict = Depends(verified_user),
 ):
+    try:
+        snapshot = await db.get(Snapshot, UUID(snapshot_id))
+    except ValueError:
+        raise HTTPException(400, "Invalid snapshot_id")
+    resource = await db.get(Resource, snapshot.resource_id) if snapshot else None
+    if not resource or resource.type not in (ResourceType.AZURE_SQL_DB, ResourceType.AZURE_POSTGRESQL,
+                                              ResourceType.AZURE_POSTGRESQL_SINGLE):
+        raise HTTPException(404, "Azure database snapshot not found")
+    audit = _SnapshotDownload(resource, snapshot, user, mode="database")
+    return await audit.run(lambda: _build_db_download(snapshot_id, items, item_type, db, audit))
+
+
+async def _build_db_download(snapshot_id, items, item_type, db, audit):
     """Azure DB-aware download.
 
     Builds a ZIP (or single file when only one item is requested) tailored
@@ -3957,24 +4078,9 @@ async def azure_db_export(
 
     shard, tenant_id, candidates = await _load_blob_context(db, snapshot_id)
 
-    # Pull resource_type for audit scoping so the Activity feed's
-    # service filter can separate Azure SQL vs PostgreSQL downloads.
-    _snap = await db.get(Snapshot, UUID(snapshot_id))
-    _resource = await db.get(Resource, _snap.resource_id) if _snap else None
-    _resource_type = (
-        _resource.type.value if _resource and hasattr(_resource.type, "value")
-        else (str(_resource.type) if _resource else None)
-    )
-    await _emit_download_audit(
-        action="AZURE_DB_DOWNLOAD",
-        outcome="SUCCESS",
-        tenant_id=tenant_id,
-        resource_id=str(_resource.id) if _resource else None,
-        resource_type=_resource_type,
-        snapshot_id=snapshot_id,
-        item_count=len(snap_items),
-        details={"item_ids": [str(it.id) for it in snap_items][:50]},
-    )
+    audit.count = len(set(item_ids)) if item_ids else len(snap_items)
+    audit.failed = audit.count - len(snap_items)
+    audit.details["item_ids"] = [str(it.id) for it in snap_items[:50]]
 
     async def _fetch_item_bytes(item: SnapshotItem) -> tuple[str, bytes]:
         """Return (zip-path, bytes) for a single SnapshotItem per its
@@ -3989,13 +4095,15 @@ async def azure_db_export(
                 data = _json.dumps(raw, indent=2, default=str).encode("utf-8")
             else:
                 data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
-                if not data:
-                    data = b"{}"
+                if data is None:
+                    raise HTTPException(502, "Database configuration unavailable")
             return item.name or f"{(ed.get('server_name') or 'server')}-config.json", data
 
         if itype == "AZURE_DB_TABLE":
             rows_blob = ed.get("rows_blob_path") or item.blob_path
             payload = await _read_blob_json(shard, tenant_id, candidates, rows_blob) if rows_blob else {}
+            if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
+                raise HTTPException(502, "Table data unavailable")
             columns = payload.get("columns") or ed.get("columns") or []
             data_rows = payload.get("rows") or []
             buf = _io.StringIO()
@@ -4014,14 +4122,16 @@ async def azure_db_export(
 
         if itype == "AZURE_DB_SCHEMA_FILE":
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
-            if not data:
-                data = b""
+            if data is None:
+                raise HTTPException(502, "Schema file unavailable")
             folder = (item.folder_path or "").strip("/")
             zip_name = f"{folder}/{item.name}" if folder else (item.name or "schema")
             return zip_name, data
 
         # Unknown Azure DB type — fall back to raw bytes.
-        data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path) if item.blob_path else b""
+        data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path) if item.blob_path else None
+        if data is None:
+            raise HTTPException(502, "Database file unavailable")
         return item.name or str(item.id), data
 
     # Single-item fast path — skip the ZIP wrapper. This makes "download
@@ -4053,7 +4163,10 @@ async def azure_db_export(
                 path, data = await _fetch_item_bytes(it)
                 zf.writestr(path, data)
             except Exception as fe:
-                logger.warning("azure_db_export skipping %s: %s", it.id, fe)
+                audit.failed += 1
+                logger.warning("azure_db_export skipping %s: %s", it.id, type(fe).__name__)
+    if audit.failed >= audit.count:
+        raise HTTPException(502, "No database files available")
     zbuf.seek(0)
     return StreamingResponse(
         zbuf,
@@ -4431,9 +4544,9 @@ async def list_snapshot_onedrive(
     # is_deleted=true) are not restorable files — hidden via
     # exclude_deleted.
     if sort == "created_desc":
-        sort_sql, sort_dir = "COALESCE(si.metadata->'raw'->>'createdDateTime', '')", "DESC"
+        sort_sql, sort_dir = f"COALESCE({ITEM_METADATA_SQL}->'raw'->>'createdDateTime', '')", "DESC"
     elif sort == "modified_desc":
-        sort_sql, sort_dir = "COALESCE(si.metadata->'raw'->>'lastModifiedDateTime', '')", "DESC"
+        sort_sql, sort_dir = f"COALESCE({ITEM_METADATA_SQL}->'raw'->>'lastModifiedDateTime', '')", "DESC"
     else:
         sort_sql, sort_dir = "LOWER(COALESCE(si.name, ''))", "ASC"
 
@@ -4452,22 +4565,22 @@ async def list_snapshot_onedrive(
         # resources) store `metadata.structured` with NO `raw` key, so both
         # timestamps read NULL there. With a bare COALESCE(..,'') those rows
         # compare '' >= cutoff = false and 100% of them vanish — and because
-        # this predicate is applied INSIDE the dedup subquery, totalElements
+        # this predicate is applied to the newest rows, totalElements
         # would report the reduced number as the truth. That is a file browser
         # silently hiding a backup's contents, which is the one thing this
         # product must never do. A row we cannot date is kept and left for the
         # sort to order; "recent" is a convenience filter, not an authority on
         # what exists. Pinned by tests/services/test_onedrive_recency_window.py.
         recency_clauses.append(
-            f"(si.metadata->'raw'->>'{_field}' IS NULL"
-            f" OR si.metadata->'raw'->>'{_field}' = ''"
-            f" OR si.metadata->'raw'->>'{_field}' >= :{_bind})"
+            f"({ITEM_METADATA_SQL}->'raw'->>'{_field}' IS NULL"
+            f" OR {ITEM_METADATA_SQL}->'raw'->>'{_field}' = ''"
+            f" OR {ITEM_METADATA_SQL}->'raw'->>'{_field}' >= :{_bind})"
         )
         recency_params[_bind] = cutoff
 
     items, total = await _paged_latest_items(
         db, sibling_ids, list(ONEDRIVE_ITEM_TYPES),
-        folder=folder, search=search, exclude_deleted=True,
+        folder=folder, search=search, exclude_deleted=True, filter_latest=True,
         sort_sql=sort_sql, sort_dir=sort_dir,
         extra_where=(" AND ".join(recency_clauses) or None),
         extra_params=(recency_params or None),
@@ -4508,43 +4621,24 @@ async def list_onedrive_ids_by_prefix(
     )
     if not sibling_ids:
         sibling_ids = [UUID(snapshot_id)]
-    prefix = folder_prefix
-    if prefix == "/" or prefix == "":
-        # Root select → every file in the drive.
-        filters = [
-            SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
-            SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES),
-        ]
-    else:
-        # Match the folder itself AND any nested child (LIKE 'prefix%').
-        # Escape SQL LIKE wildcards in the prefix so a folder named with
-        # a literal `_` doesn't accidentally match sibling paths.
-        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        filters = [
-            SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
-            SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES),
-            (SnapshotItem.folder_path == prefix) | (SnapshotItem.folder_path.like(f"{escaped}/%", escape="\\")),
-        ]
-    rows = (await db.execute(
-        select(SnapshotItem.id, SnapshotItem.external_id, SnapshotItem.is_deleted)
-        .where(*filters)
-        .order_by(SnapshotItem.external_id, SnapshotItem.created_at.desc())
-    )).all()
-    # Newest-wins dedup by external_id. Rows without external_id are
-    # passed through (e.g. legacy ones); they can't collide with each
-    # other meaningfully since `id` is unique anyway. A newest row that is a
-    # deletion (tombstone, no blob) hides the file: never send it to restore.
-    seen: set = set()
-    deduped_ids: list = []
-    for row_id, ext_id, deleted in rows:
-        key = ext_id if ext_id else str(row_id)
-        if ext_id and key in seen:
-            continue
-        if ext_id:
-            seen.add(key)
-        if not deleted:
-            deduped_ids.append(str(row_id))
-    return {"ids": deduped_ids, "count": len(deduped_ids)}
+    # Choose the newest version before checking the folder. A move or
+    # pathless deletion must remove the old version from bulk selection.
+    key = func.coalesce(SnapshotItem.external_id, cast(SnapshotItem.id, String))
+    latest = (
+        select(SnapshotItem.id, SnapshotItem.folder_path, SnapshotItem.is_deleted)
+        .where(SnapshotItem.snapshot_id == any_(bindparam(None, list(sibling_ids), type_=ARRAY(PGUUID(as_uuid=True)))),
+               SnapshotItem.item_type.in_(ONEDRIVE_ITEM_TYPES))
+        .distinct(key)
+        .order_by(key, SnapshotItem.created_at.desc(), SnapshotItem.id.desc())
+        .subquery()
+    )
+    query = select(latest.c.id).where(latest.c.is_deleted.is_not(True))
+    prefix = folder_prefix.rstrip("/")
+    if prefix:
+        query = query.where(or_(latest.c.folder_path == prefix,
+                                latest.c.folder_path.startswith(prefix + "/", autoescape=True)))
+    ids = [str(row_id) for row_id in (await db.scalars(query))]
+    return {"ids": ids, "count": len(ids)}
 
 
 # A SharePoint restore point = its own list/REST rows (every list is re-read on every run) plus library files
@@ -4597,7 +4691,7 @@ def _files_filters(search: Optional[str], folder: Optional[str], recursive: bool
     from shared.folder_resolver import LIKE_ESCAPE, _prefix_and_exact_for
     filters = []
     if search:
-        filters.append(SnapshotItem.name.ilike(f"%{search}%"))
+        filters.append(SnapshotItem.name.ilike(literal_contains_pattern(search)))
     if folder:
         prefixes, exacts = _prefix_and_exact_for([folder])
         clause = SnapshotItem.folder_path.in_(exacts)
@@ -4774,30 +4868,48 @@ async def list_snapshot_contacts(
 
 
 # Rows whose blob is the item's binary content (the row's raw, if any, is only metadata about it).
-_BINARY_ITEM_TYPES = frozenset({"FILE", "ONEDRIVE_FILE", "SHAREPOINT_FILE", "FILE_VERSION",
-                                "ONENOTE_RESOURCE", "CHAT_HOSTED_CONTENT"})
+_DRIVE_FILE_TYPES = frozenset((*ONEDRIVE_ITEM_TYPES, "SHAREPOINT_FILE"))
+_BINARY_ITEM_TYPES = _DRIVE_FILE_TYPES | {"ONENOTE_RESOURCE", "CHAT_HOSTED_CONTENT"}
+
+
+def _is_binary_item(kind):
+    return kind in _BINARY_ITEM_TYPES or (kind or "").endswith("_ATTACHMENT")
+
 
 
 @app.get("/api/v1/resources/snapshots/{snapshot_id}/items/{item_id}/content")
-async def get_item_content(
+async def snapshot_item_content(
     snapshot_id: str,
     item_id: str,
     download: bool = Query(False, description="If true, stream as a file attachment with Content-Disposition"),
     db: AsyncSession = Depends(get_db),
+    user: dict = Depends(verified_user),
 ):
-    """Return the raw content of a snapshot item, reading from blob when present.
+    if not download:
+        return await get_item_content(snapshot_id, item_id, False, db)
 
-    Behavior:
-      - Blob-backed items (e.g. EMAIL_ATTACHMENT) stream the bytes. When the
-        payload parses as JSON we wrap it in `{"source":"blob","content":…}`
-        for frontend convenience; otherwise we stream octets with a proper
-        Content-Type (pulled from extra_data) and — if ?download=1 — a
-        Content-Disposition: attachment header carrying the original
-        filename so the browser saves it with the right name/extension.
-      - Inline items (extra_data.raw) return JSON as before.
-      - Missing items return an empty shape so the caller doesn't 404."""
-    from fastapi.responses import Response
+    # Resolve membership before attributing a request to a resource. An
+    # incremental point may legitimately read a row from a preceding point.
+    item, read_sid = await _resolve_content_item(db, snapshot_id, item_id)
+    azure = (item.item_type or "").startswith(("AZURE_DB_", "AZURE_VM_"))
+    if azure and item.snapshot_id != UUID(snapshot_id):
+        raise HTTPException(404, "Item not found")
+    snapshot = await db.get(Snapshot, UUID(snapshot_id))
+    resource = await db.get(Resource, snapshot.resource_id) if snapshot else None
+    if not resource:
+        raise HTTPException(404, "Resource not found")
+    if azure:
+        audit = _SnapshotDownload(resource, snapshot, user, mode="item", kind=item.item_type, item_id=item_id)
+    else:
+        audit = _SnapshotDownload(
+            resource, snapshot, user, file=True, mode="file", itemId=str(item.id), itemType=item.item_type,
+            filename=item.name, externalId=item.external_id, folderPath=item.folder_path,
+            blobPath=item.blob_path, parentResource=resource.display_name, sourceSnapshotId=str(item.snapshot_id),
+        )
+    return await audit.run(lambda: get_item_content(snapshot_id, item_id, True, db, resolved=(item, read_sid)))
 
+
+async def _resolve_content_item(db, snapshot_id, item_id):
     item = await db.get(SnapshotItem, UUID(item_id))
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
@@ -4809,6 +4921,31 @@ async def get_item_content(
         # A row the point's browse shows from another run or the user's other resource: read it with
         # its own snapshot's context (resource shard / containers; never a chat-catalogue row).
         read_sid = str(item.snapshot_id)
+    return item, read_sid
+
+
+async def get_item_content(
+    snapshot_id: str,
+    item_id: str,
+    download: bool = Query(False, description="If true, stream as a file attachment with Content-Disposition"),
+    db: AsyncSession = Depends(get_db),
+    *, resolved=None,
+):
+    """Return the raw content of a snapshot item, reading from blob when present.
+
+    Behavior:
+      - Blob-backed items (e.g. EMAIL_ATTACHMENT) stream the bytes. When the
+        payload parses as JSON we wrap it in `{"source":"blob","content":…}`
+        for frontend convenience; otherwise we stream octets with a proper
+        Content-Type (pulled from extra_data) and — if ?download=1 — a
+        Content-Disposition: attachment header carrying the original
+        filename so the browser saves it with the right name/extension.
+      - Inline items (extra_data.raw) return JSON as before.
+      - Missing rows return 404. Drive downloads require captured bytes
+        matching the backup receipt, including for zero-length files."""
+    from fastapi.responses import Response
+
+    item, read_sid = resolved or await _resolve_content_item(db, snapshot_id, item_id)
     catalogue = await _catalogue_snapshot(db, read_sid)
     if catalogue is not None:
         item = (await materialize_chat_items(db, [item]))[0]
@@ -4822,6 +4959,7 @@ async def get_item_content(
     # covers EMAIL_ATTACHMENT / CHAT_ATTACHMENT / CHAT_HOSTED_CONTENT
     # rows ≤256 KB. Check this before the blob path because inline rows
     # have blob_path=None by construction.
+    drive_file = item.item_type in _DRIVE_FILE_TYPES
     _ed_for_inline = item.extra_data or {}
     _inline_b64 = _ed_for_inline.get("inline_b64")
     data: Optional[bytes] = None
@@ -4829,9 +4967,11 @@ async def get_item_content(
     if _inline_b64 is not None:
         import base64 as _b64
         try:
-            data = _b64.b64decode(_inline_b64)
+            data = _b64.b64decode(_inline_b64, validate=drive_file or bool(download and resolved))
             source = "inline"
         except Exception as e:
+            if drive_file:
+                raise HTTPException(status_code=502, detail="Invalid stored file encoding") from e
             raise HTTPException(status_code=500, detail=f"Inline decode failed: {e}")
 
     if data is None and raw_in_blob(item):
@@ -4843,16 +4983,17 @@ async def get_item_content(
     # (its raw is only Graph metadata) or a blob-only row (attachment, archive item) reads through the
     # router - a file download used to save the metadata JSON, a blob-only row {"source": "none"}.
     _row_raw = _ed_for_inline.get("raw") or _ed_for_inline.get("structured")
-    _binary = item.item_type in _BINARY_ITEM_TYPES or (item.item_type or "").endswith("_ATTACHMENT")
+    _binary = _is_binary_item(item.item_type)
     # An enriched archive row carries preview JSON in raw; its download is still the captured item.
     _archive_download = download and item.item_type == "ARCHIVE_ITEM"
     if data is None and item.blob_path and (azure_storage_manager.shards or _binary or not _row_raw
                                             or _archive_download):
-        shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
-        if (item.item_type or "").startswith("GROUP_MAILBOX_"):
-            candidates = ("group-mailbox",)   # a unified group has no entry in the container map
-        elif (item.item_type or "").startswith("SHAREPOINT_"):
-            candidates = ("sharepoint", *candidates)   # files of lists; the map knows only the libraries' container
+        if drive_file:
+            shard, tenant_id, candidates = await _load_blob_context(db, read_sid, drive_item=item)
+        else:
+            shard, tenant_id, candidates = await _load_blob_context(db, read_sid)
+        # Group mail and the files of a group's site or of SharePoint lists are in their own containers.
+        candidates = tuple(dict.fromkeys((*workload_candidates_for_item(item.item_type), *candidates)))
         try:
             data = await _download_item_blob(shard, tenant_id, candidates, item.blob_path)
             source = "blob"
@@ -4861,6 +5002,16 @@ async def get_item_content(
         if data is None and _binary and (_row_raw or download):
             # Never hand back the metadata JSON, or an empty answer, as the file's bytes.
             raise HTTPException(status_code=502, detail="Stored file content is unavailable")
+    if drive_file and download:
+        from shared.drive_integrity import verify_drive_bytes
+        if data is None:
+            raise HTTPException(status_code=502, detail="Stored file content is unavailable")
+        try:
+            verify_drive_bytes(item, data, item.content_size)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Stored file failed integrity checks") from exc
+    if download and resolved and data is None and (_binary or item.item_type == "ARCHIVE_ITEM"):
+        raise HTTPException(502, "Stored file content is unavailable")
     if data is not None:
             import json as _json
             meta = item.extra_data or {}
@@ -4914,8 +5065,10 @@ async def get_item_content(
                 # backup time from Graph's `name` field, which already
                 # includes the extension).
                 import urllib.parse as _urlp
-                fname = (item.name or f"item-{item.id}").strip()
-                safe = _urlp.quote(fname)
+                fname = _re.sub(r"[\\/\x00-\x1f\x7f]+", "_", (item.name or "").strip())
+                if fname in {"", ".", ".."}:
+                    fname = f"item-{item.id}"
+                safe = _urlp.quote(fname, safe="")
                 # HTTP headers are latin-1 only. Graph-sourced filenames often
                 # carry chars like U+202F (narrow no-break space) that break
                 # Response() header encoding. Strip to ASCII for the plain
@@ -4924,47 +5077,6 @@ async def get_item_content(
                 ascii_fname = fname.encode("ascii", "replace").decode("ascii").replace('"', "'")
                 headers["Content-Disposition"] = f"attachment; filename=\"{ascii_fname}\"; filename*=UTF-8''{safe}"
 
-                # Audit: FILE_DOWNLOADED — one row per single-file download
-                # (distinct from bulk EXPORT_DOWNLOADED which bundles many
-                # items into a zip). Details carry enough to reconstruct
-                # what was pulled: item name, size, content-type, blob path,
-                # source folder. Fire-and-forget so a slow audit-service
-                # doesn't delay the actual download bytes.
-                try:
-                    import httpx as _httpx2
-                    # tenant_id lives on Resource, not Snapshot — snapshots
-                    # only link to their Resource. Look both up so the
-                    # audit row has proper scoping (tenant_id is what
-                    # /audit/events filters on).
-                    snap = await db.get(Snapshot, UUID(snapshot_id))
-                    resource = await db.get(Resource, snap.resource_id) if snap and snap.resource_id else None
-                    payload = {
-                        "action": "FILE_DOWNLOADED",
-                        "tenant_id": str(resource.tenant_id) if resource and resource.tenant_id else None,
-                        "actor_type": "USER",
-                        "resource_id": str(snap.resource_id) if snap and snap.resource_id else None,
-                        "resource_type": item.item_type,
-                        "resource_name": item.name,
-                        "outcome": "SUCCESS",
-                        "snapshot_id": snapshot_id,
-                        "details": {
-                            "itemId": str(item.id),
-                            "externalId": item.external_id,
-                            "itemType": item.item_type,
-                            "filename": fname,
-                            "folderPath": item.folder_path,
-                            "contentType": content_type,
-                            "byteSize": len(data),
-                            "blobPath": item.blob_path,
-                            "parentResource": resource.display_name if resource else None,
-                        },
-                    }
-                    async with _httpx2.AsyncClient(timeout=3.0) as _c:
-                        r = await _c.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", json=payload, headers=internal_audit_headers())
-                        if r.status_code >= 300:
-                            print(f"[FILE_DOWNLOADED audit] HTTP {r.status_code}: {r.text[:200]}", flush=True)
-                except Exception as _e:
-                    print(f"[FILE_DOWNLOADED audit] failed: {type(_e).__name__}: {_e}", flush=True)
             return Response(content=data, media_type=content_type, headers=headers)
 
     # Fall back to inline metadata (e.g. email bodies stored directly in extra_data)
@@ -4973,6 +5085,8 @@ async def get_item_content(
     if raw:
         return {"source": "metadata", "content": raw}
 
+    if download and resolved:
+        raise HTTPException(502, "Item content unavailable")
     return {"source": "none", "content": {}}
 
 
@@ -5097,7 +5211,7 @@ async def get_item_attachments(
     #     same snapshot).
     filters = [
         SnapshotItem.item_type.in_(["EMAIL_ATTACHMENT", "CHAT_ATTACHMENT", "ARCHIVE_ATTACHMENT"]),
-        func.json_extract_path_text(SnapshotItem.extra_data, "parent_item_id") == parent_msg_id,
+        func.json_extract_path_text(readable_json(SnapshotItem.extra_data), "parent_item_id") == parent_msg_id,
         or_(
             and_(
                 SnapshotItem.item_type.in_(["EMAIL_ATTACHMENT", "ARCHIVE_ATTACHMENT"]),
@@ -5182,37 +5296,26 @@ async def azure_item_download_audit(
     item_id: str,
     payload: dict = Body(...),
     db: AsyncSession = Depends(get_db),
+    user: dict = Depends(verified_user),
 ):
-    """Client-called audit emitter for downloads that assemble their
-    bytes entirely in the browser (VM config JSON / Disk / NIC /
-    Public IP JSON). The frontend POSTs here after saving the file
-    so the Audit + Activity feeds still carry a DOWNLOAD row even
-    for those bypass-the-server flows.
-
-    Body: { action?, kind?, notes? }"""
-    item = await db.get(SnapshotItem, UUID(item_id))
-    if not item:
-        raise HTTPException(status_code=404, detail="Snapshot item not found")
+    """Record browser-side VM JSON handoffs. All scope comes from the snapshot."""
+    try:
+        download_id = str(UUID(str(payload["downloadId"]))) if "downloadId" in payload else str(uuid4())
+        item = await db.get(SnapshotItem, UUID(item_id))
+    except ValueError:
+        raise HTTPException(400, "Invalid download or item id")
+    if not item or item.item_type not in {"AZURE_VM_CONFIG", "AZURE_VM_DISK", "AZURE_VM_NIC", "AZURE_VM_PUBLIC_IP"}:
+        raise HTTPException(404, "VM detail item not found")
     snapshot = await db.get(Snapshot, item.snapshot_id)
     resource = await db.get(Resource, snapshot.resource_id) if snapshot else None
-    rtype = (
-        resource.type.value if resource and hasattr(resource.type, "value")
-        else (str(resource.type) if resource else None)
-    )
-    await _emit_download_audit(
-        action=str(payload.get("action") or "AZURE_VM_DOWNLOAD"),
-        outcome="SUCCESS",
-        tenant_id=str(resource.tenant_id) if resource else None,
-        resource_id=str(resource.id) if resource else None,
-        resource_type=rtype,
-        snapshot_id=str(snapshot.id) if snapshot else None,
-        item_count=1,
-        details={
-            "kind": payload.get("kind") or item.item_type,
-            "item_id": item_id,
-            **({"notes": payload.get("notes")} if payload.get("notes") else {}),
-        },
-    )
+    if not resource or resource.type != ResourceType.AZURE_VM:
+        raise HTTPException(404, "VM resource not found")
+    outcome = payload.get("outcome", "SUCCESS")
+    if outcome not in ("IN_PROGRESS", "SUCCESS", "CANCELLED", "FAILURE", "PARTIAL"):
+        raise HTTPException(400, "Invalid download outcome")
+    audit = _SnapshotDownload(resource, snapshot, user, download_id=download_id,
+                           mode="browser_json", kind=item.item_type, item_id=str(item.id))
+    await audit.emit(outcome)
     return {"ok": True}
 
 
@@ -5220,18 +5323,22 @@ async def _emit_download_audit(
     *, action: str, outcome: str,
     tenant_id: Optional[str], resource_id: Optional[str], resource_type: Optional[str],
     snapshot_id: Optional[str] = None, item_count: int = 1,
+    actor: Optional[dict] = None, resource_name: Optional[str] = None,
     details: Optional[dict] = None,
 ) -> None:
     """Best-effort audit emission for user-triggered downloads.
     Never raises — audit-service downtime shouldn't block the download.
-    Reused by every Azure-flavored download endpoint (Azure DB export,
-    VM volume file / ZIP, VM config JSON) so the Activity + Audit feeds
-    show a consistent row per download."""
+    Used by Microsoft 365 and Azure downloads for both Activity and Audit."""
     try:
         payload = {
             "action": action,
             "tenant_id": tenant_id,
-            "actor_type": "USER",
+            "actor_id": str(actor["id"]) if actor and actor.get("id") else None,
+            "org_id": str(actor["org_id"]) if actor and actor.get("org_id") else None,
+            "actor_email": actor.get("email") if actor else None,
+            "snapshot_id": snapshot_id,
+            "resource_name": resource_name or "",
+            "actor_type": "SYSTEM" if actor and actor.get("_principal") == "internal" else "USER",
             "resource_id": resource_id,
             "resource_type": resource_type,
             "outcome": outcome,
@@ -5241,10 +5348,11 @@ async def _emit_download_audit(
                 "item_count": item_count,
             },
         }
-        async with _httpx.AsyncClient(timeout=5.0) as c:
-            await c.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", json=payload, headers=internal_audit_headers())
+        from shared.audit import emit_audit_event
+        await emit_audit_event(**payload)
     except Exception:
-        pass
+        logger.exception("Download audit emission failed for %s", action)
+
 
 _VM_DETAIL_CACHE: dict[str, tuple[dict, float]] = {}
 _VM_DETAIL_TTL = 60
@@ -5628,7 +5736,7 @@ async def _vm_list_dir(token: str, sub: str, rg: str, vm_name: str,
         ]
     stdout = await _run_script(token, sub, rg, vm_name, script, is_windows=is_windows)
     if stdout is None:
-        return []
+        raise HTTPException(502, "VM directory listing unavailable")
     out: list[dict] = []
     if is_windows:
         m = _re.search(r"(\[[\s\S]*\]|\{[\s\S]*\})", stdout)
@@ -5705,7 +5813,7 @@ async def _vm_read_file_bytes(
             except Exception:
                 return None
             offset += take
-        return bytes(buf)
+        return bytes(buf) if len(buf) == total else None
     else:
         safe = path.replace("'", "'\\''")
         len_script = [f"stat -c%s '{safe}' 2>/dev/null"]
@@ -5734,7 +5842,7 @@ async def _vm_read_file_bytes(
             except Exception:
                 return None
             offset += take
-        return bytes(buf)
+        return bytes(buf) if len(buf) == total else None
 
 
 @app.post("/api/v1/snapshot-items/{item_id}/vm-volume-download")
@@ -5750,17 +5858,25 @@ async def azure_vm_volume_download(
     Returns either the raw file (when paths is exactly one file) or
     a ZIP archive with the paths rooted at their basename so the
     original folder structure is preserved inside the archive."""
-    from shared.models import Tenant
-    paths = [p for p in (payload.get("paths") or []) if isinstance(p, str) and p]
-    if not paths:
-        raise HTTPException(status_code=400, detail="paths[] required")
-
     item = await db.get(SnapshotItem, UUID(item_id))
     if not item or (item.item_type or "").upper() != "AZURE_VM_VOLUME":
         raise HTTPException(status_code=404, detail="Volume item not found")
 
     snapshot = await db.get(Snapshot, item.snapshot_id)
-    resource = await db.get(Resource, snapshot.resource_id)
+    resource = await db.get(Resource, snapshot.resource_id) if snapshot else None
+    if not resource or resource.type != ResourceType.AZURE_VM:
+        raise HTTPException(404, "VM resource not found")
+    audit = _SnapshotDownload(resource, snapshot, _admin, volume_item_id=item_id, mode="volume")
+    return await audit.run(lambda: _build_volume_download(payload, db, item, resource, audit))
+
+
+async def _build_volume_download(payload, db, item, resource, audit):
+    from shared.models import Tenant
+    paths = [p for p in (payload.get("paths") or []) if isinstance(p, str) and p]
+    if not paths:
+        raise HTTPException(status_code=400, detail="paths[] required")
+
+    audit.count = len(paths)
     tenant = await db.get(Tenant, resource.tenant_id)
     sub = resource.azure_subscription_id
     rg = resource.azure_resource_group
@@ -5845,16 +5961,7 @@ async def azure_vm_volume_download(
         if data is None:
             raise HTTPException(status_code=502, detail="Failed to read file from VM")
         filename = path.rsplit("\\" if is_windows else "/", 1)[-1] or "download"
-        await _emit_download_audit(
-            action="AZURE_VM_DOWNLOAD",
-            outcome="SUCCESS",
-            tenant_id=str(tenant.id),
-            resource_id=str(resource.id),
-            resource_type="AZURE_VM",
-            snapshot_id=str(snapshot.id),
-            item_count=1,
-            details={"mode": "single_file", "path": path, "volume_item_id": item_id},
-        )
+        audit.details["mode"] = "single_file"
         return StreamingResponse(
             iter([data]),
             media_type="application/octet-stream",
@@ -5882,6 +5989,8 @@ async def azure_vm_volume_download(
                     data = await _vm_read_file_bytes(token, sub, rg, vm_name, child, is_windows=is_windows)
                     if data is not None:
                         yield (arc_child, data)
+                    else:
+                        audit.failed += 1
 
     zip_buf = _io.BytesIO()
     with _zipfile.ZipFile(zip_buf, "w", _zipfile.ZIP_DEFLATED) as zf:
@@ -5894,22 +6003,13 @@ async def azure_vm_volume_download(
                 data = await _vm_read_file_bytes(token, sub, rg, vm_name, p, is_windows=is_windows)
                 if data is not None:
                     zf.writestr(base, data)
-
+                else:
+                    audit.failed += 1
+    if audit.failed and not zf.filelist:
+        raise HTTPException(502, "No volume files available")
+    audit.details["mode"] = "zip"
+    audit.details["file_count"] = len(zf.filelist)
     zip_buf.seek(0)
-    await _emit_download_audit(
-        action="AZURE_VM_DOWNLOAD",
-        outcome="SUCCESS",
-        tenant_id=str(tenant.id),
-        resource_id=str(resource.id),
-        resource_type="AZURE_VM",
-        snapshot_id=str(snapshot.id),
-        item_count=len(paths),
-        details={
-            "mode": "zip",
-            "paths": paths[:10],
-            "volume_item_id": item_id,
-        },
-    )
     return StreamingResponse(
         zip_buf,
         media_type="application/zip",

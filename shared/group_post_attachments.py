@@ -64,7 +64,8 @@ class PostAttachments:
                 "SELECT p.external_id FROM snapshot_items p JOIN snapshots s ON s.id = p.snapshot_id "
                 "WHERE s.resource_id = CAST(:r AS uuid) AND p.item_type = 'GROUP_MAILBOX_POST' "
                 "AND p.external_id = ANY(CAST(:posts AS text[])) "
-                "AND (s.id = CAST(:own AS uuid) OR s.status::text IN ('COMPLETED', 'PARTIAL'))"),
+                "AND (s.id = CAST(:own AS uuid) "
+                "  OR (s.status::text IN ('COMPLETED', 'PARTIAL') AND s.extra_data->>'cancelled_at' IS NULL))"),
                 {"posts": post_ids, "r": str(self.resource_id), "own": str(self.row["snapshot_id"])}))
 
     async def missing(self, jobs, *, again=False):
@@ -76,7 +77,7 @@ class PostAttachments:
                 "SELECT a.external_id FROM snapshot_items a JOIN snapshots s ON s.id = a.snapshot_id "
                 f"WHERE a.parent_external_id = ANY(CAST(:posts AS text[])) AND a.item_type = '{TYPE}' "
                 "AND s.resource_id = CAST(:r AS uuid) AND (s.id = CAST(:own AS uuid) "
-                "  OR (NOT :again AND s.status::text IN ('COMPLETED', 'PARTIAL')))"),
+                "  OR (NOT :again AND s.status::text IN ('COMPLETED', 'PARTIAL') AND s.extra_data->>'cancelled_at' IS NULL))"),
                 {"posts": [j[1] for j in jobs], "r": str(self.resource_id), "own": str(self.row["snapshot_id"]),
                  "again": again}))
         out = []

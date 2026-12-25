@@ -1,0 +1,28 @@
+{% import '_macros.html.j2' as m %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'self' file: 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{{ thread_name }} — Message index</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main class="container">
+  <header class="thread-header">
+    <h1>{{ thread_name }}</h1>
+    <div class="meta">{{ links|length }} messages · oldest first</div>
+  </header>
+  <ol class="message-index">
+    {% for msg, path in links %}
+    <li><a href="{{ path | urlencode }}">
+      <strong>{{ msg.sender_name }}</strong> · {{ m.timestamp(msg) }}
+      <span>{% if msg.deleted_at %}This message was deleted{% elif msg.event %}{{ msg.event.kind | replace('_', ' ') | capitalize }}{% else %}{{ (msg.body_html | striptags | truncate(140)) or "Open message" }}{% endif %}</span>
+    </a></li>
+    {% endfor %}
+  </ol>
+</main>
+</body>
+</html>

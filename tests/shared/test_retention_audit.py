@@ -142,3 +142,15 @@ def test_archived_resource_reason():
     pol.archived_retention_mode = "KEEP_LAST"
     evs = _audit_events_for_deletion(snaps, to_delete, res, pol)
     assert all("archived-resource retention (KEEP_LAST)" in e.details["reason"] for e in evs)
+
+
+def test_archived_same_uses_normal_rule_and_records_historical_counts():
+    snaps, res, pol, to_delete = _snaps_and_ctx()
+    res.status = ResourceStatus.ARCHIVED
+    pol.archived_retention_mode = "SAME"
+    pol.gfs_weekly_count = 7
+    events = _audit_events_for_deletion(snaps, to_delete, res, pol)
+    pol.gfs_weekly_count = 2
+    assert events
+    assert all(e.details["reason"] == "outside GFS retention window" for e in events)
+    assert all(e.details["rule"]["gfs_weekly_count"] == 7 for e in events)

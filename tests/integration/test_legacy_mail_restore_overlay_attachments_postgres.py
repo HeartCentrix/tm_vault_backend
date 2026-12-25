@@ -45,7 +45,7 @@ async def test_legacy_mail_restore_finds_base_attachments_of_an_overlay_owned_me
     monkeypatch.setattr(database, "async_session_factory", db.factory)
     monkeypatch.setattr(router, "_backends", {str(db.backend): Storage()})
     overlay, _ = await db.snapshot(rid, OK, item_count=1, overlay_base_id=base)
-    await db.item(overlay, "m", "EMAIL", folder="Archive", metadata={"raw": {"subject": "s"}})
+    await db.item(overlay, "m", "EMAIL", folder="Archive", metadata={"raw": {"subject": "s"}, "attachments_skipped": "prior_skip"})
     posted = []
 
     class Graph:
@@ -69,5 +69,5 @@ async def test_legacy_mail_restore_finds_base_attachments_of_an_overlay_owned_me
             models.SnapshotItem.snapshot_id == overlay))).scalar_one()
         failed = await worker._restore_email_to_mailbox(
             Graph(), SimpleNamespace(external_id="u", type=SimpleNamespace(value="MAILBOX")), item, session)
-    assert failed == int(source == "corrupt")
+    assert failed == restore.MailAttachmentResult(int(source == "corrupt"), False)
     assert posted == ([] if source == "corrupt" else [("a.txt", b"hi")])

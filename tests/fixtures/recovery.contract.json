@@ -1,0 +1,31 @@
+{
+  "routes": {
+    "restore": "POST /jobs/restore",
+    "mailbox": "POST /jobs/restore/mailbox",
+    "onedrive": "POST /jobs/restore/onedrive",
+    "sharepoint": "POST /jobs/restore/sharepoint",
+    "entra": "POST /jobs/restore/entra-object",
+    "status": "GET /jobs/restore/{job_id}/status",
+    "history": "GET /jobs/restore/history",
+    "export": "POST /jobs/export",
+    "exportStatus": "GET /jobs/export/{job_id}/status",
+    "download": "GET /jobs/export/{job_id}/download",
+    "chat": "POST /exports/chat",
+    "estimate": "POST /exports/chat/estimate",
+    "chatStatus": "GET /exports/chat/{job_id}",
+    "cancelChat": "POST /exports/chat/{job_id}/cancel",
+    "cancel": "POST /jobs/{job_id}/cancel"
+  },
+  "partial": {
+    "jobId": "00000000-0000-0000-0000-000000000001",
+    "status": "PARTIAL",
+    "progress": 100,
+    "outcome": {
+      "restoredCount": 8,
+      "failedCount": 2,
+      "skippedCount": 0,
+      "manualActions": ["Review two messages."],
+      "summary": "2 of 10 items failed · Review two messages."
+    }
+  }
+}

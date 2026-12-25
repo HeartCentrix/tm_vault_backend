@@ -78,13 +78,15 @@ CREATE TABLE jobs (
     batch_resource_ids uuid[],
     spec json,
     created_at timestamp,
-    completed_at timestamp
+    completed_at timestamp,
+    retry_reason text
 );
 CREATE TABLE snapshots (
     id uuid PRIMARY KEY,
     job_id uuid,
     resource_id uuid,
     status text,
+    created_at timestamp DEFAULT now(),
     completed_at timestamp,
     bytes_added bigint DEFAULT 0,
     item_count bigint DEFAULT 0,
@@ -105,6 +107,11 @@ CREATE TABLE snapshot_partitions (
     files_uploaded integer DEFAULT 0,
     bytes_uploaded bigint DEFAULT 0,
     payload json
+);
+CREATE TABLE backup_batches (
+    id uuid PRIMARY KEY,
+    tenant_id uuid,
+    actor_email text
 );
 CREATE TABLE batch_pending_users (
     batch_id uuid,

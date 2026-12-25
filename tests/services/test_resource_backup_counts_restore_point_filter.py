@@ -225,8 +225,8 @@ def test_fragment_matches_snapshot_services_predicate_exactly():
         )
     )
     mine, theirs = _conjuncts(_FRAGMENT), _conjuncts(compiled)
-    assert len(mine) == 2, (
-        f"expected a status test AND a placeholder test; got {mine}"
+    assert len(mine) == 3, (
+        f"expected a status test, a placeholder test AND a cancel test; got {mine}"
     )
     assert mine == theirs, (
         "resource-service and snapshot-service disagree on the recovery-point "

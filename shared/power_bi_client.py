@@ -6,11 +6,15 @@ import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
+from shared import resource_progress
 from shared.config import settings
+from shared.graph_ratelimit import parse_retry_after, retry_wait
 from shared.security import decrypt_secret, encrypt_secret
 
 
@@ -18,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=10.0)
 _TOKEN_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
+_TRIES = 4
 
 
 class PowerBIClient:
@@ -47,12 +52,16 @@ class PowerBIClient:
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
         refresh_token: Optional[str] = None,
+        patience: float = 0.0,
     ):
+        """``patience``: seconds all repeats of this client (one backup of one workspace, one restore) may wait together.
+        None by default: a sign-in page does not wait."""
         self.tenant_id = tenant_id or settings.EFFECTIVE_POWER_BI_TENANT_ID
         self.client_id = client_id or settings.EFFECTIVE_POWER_BI_CLIENT_ID
         self.client_secret = client_secret or settings.EFFECTIVE_POWER_BI_CLIENT_SECRET
         self.refresh_token = refresh_token
         self._token_cache: Dict[str, tuple[str, datetime]] = {}
+        self.wait_left = patience
 
     @property
     def auth_mode(self) -> str:
@@ -153,7 +162,7 @@ class PowerBIClient:
             except (httpx.HTTPError, KeyError) as exc:
                 last_exc = exc
                 await asyncio.sleep(2**attempt)
-        raise RuntimeError(f"Could not acquire Power BI/Fabric token: {last_exc}")
+        raise RuntimeError(f"Could not acquire Power BI/Fabric token: {last_exc}") from last_exc
 
     async def _request(
         self,
@@ -165,28 +174,47 @@ class PowerBIClient:
         json: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> httpx.Response:
+        """One request. A throttle, and a server error or a lost connection of a read, is repeated: up to 4 tries, while
+        the wait fits into ``patience``. A 401 is asked once more with a new token: one that comes back is about a right,
+        not about an old token."""
         scope = self.POWER_BI_SCOPE if api == "powerbi" else self.FABRIC_SCOPE
-        token = await self._get_token(scope)
-        request_headers = {"Authorization": f"Bearer {token}"}
-        if headers:
-            request_headers.update(headers)
+        reads = method == "GET" or url.endswith("/getDefinition")
+        tries, renewed = 0, False
+        while True:
+            token = await self._get_token(scope)
+            response = lost = None
+            async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT) as client:
+                try:
+                    response = await client.request(method, url, params=params, json=json,
+                                                    headers={"Authorization": f"Bearer {token}", **(headers or {})})
+                except httpx.TransportError as exc:
+                    lost = exc
+            if response is not None and response.is_success:
+                return response
+            status = response.status_code if response is not None else None
+            if status == 401 and not renewed:
+                renewed = True
+                self._token_cache.pop(scope, None)
+                continue
+            tries += 1
+            wait = retry_wait(status, parse_retry_after(response.headers.get("Retry-After")) if response is not None else None, tries)
+            # A write is sent again after a 429 only: after anything else Microsoft may have done it.
+            if tries < _TRIES and wait <= self.wait_left and (status == 429 or (reads and (status is None or status >= 500))):
+                self.wait_left -= wait
+                resource_progress.throttled(wait)
+                await asyncio.sleep(wait)
+                continue
+            if lost is not None:
+                raise lost
+            raise httpx.HTTPStatusError(f"{status} from {url}: {(response.text or '')[:1000]}",
+                                        request=response.request, response=response)
 
-        async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT) as client:
-            response = await client.request(
-                method,
-                url,
-                params=params,
-                json=json,
-                headers=request_headers,
-            )
-            if response.is_error:
-                body = (response.text or "")[:1000]
-                raise httpx.HTTPStatusError(
-                    f"{response.status_code} from {url}: {body}",
-                    request=response.request,
-                    response=response,
-                )
-            return response
+    @staticmethod
+    def _json(response: httpx.Response) -> Any:
+        try:
+            return response.json() if response.content else {}
+        except ValueError as exc:   # a cut-off answer is a lost connection, not an answer
+            raise httpx.RemoteProtocolError("incomplete Power BI/Fabric answer") from exc
 
     async def _request_json(
         self,
@@ -199,14 +227,13 @@ class PowerBIClient:
         headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         response = await self._request(method, url, api=api, params=params, json=json, headers=headers)
-        if response.status_code == 204 or not response.content:
-            return {}
-        return response.json()
+        return self._json(response)
 
-    async def _poll_lro(self, location: str, api: str) -> Dict[str, Any]:
+    async def _poll_lro(self, operation: str, api: str, *, expect_result: bool = True) -> Dict[str, Any]:
         # Fabric LRO: polling {location} returns only the status envelope
         # ({status, percentComplete, ...}). The actual result lives at
         # {location}/result and must be fetched once status == "Succeeded".
+        location = f"{self.FABRIC_BASE_URL}/operations/{operation}"
         deadline = datetime.utcnow() + timedelta(minutes=3)
         while datetime.utcnow() < deadline:
             response = await self._request("GET", location, api=api)
@@ -214,22 +241,24 @@ class PowerBIClient:
                 await asyncio.sleep(int(response.headers.get("Retry-After", "3")))
                 continue
 
-            payload = response.json() if response.content else {}
+            payload = self._json(response)
             status = str(payload.get("status", "")).lower()
             if status in {"running", "inprogress", "notstarted"}:
                 await asyncio.sleep(int(response.headers.get("Retry-After", "3")))
                 continue
 
             if status == "succeeded":
+                if not expect_result:
+                    return {}
                 # Some older endpoints inline the result on the status object.
                 if isinstance(payload.get("result"), dict):
                     return payload["result"]
                 result_response = await self._request(
-                    "GET", location.rstrip("/") + "/result", api=api
+                    "GET", location + "/result", api=api
                 )
-                if result_response.status_code == 200 and result_response.content:
-                    return result_response.json()
-                return {}
+                if result_response.status_code in (200, 201) and result_response.content:
+                    return self._json(result_response)
+                raise RuntimeError("Fabric operation returned no result")
 
             if status in {"failed", "cancelled", "canceled"}:
                 raise RuntimeError(
@@ -237,8 +266,7 @@ class PowerBIClient:
                     f"{payload.get('error') or payload}"
                 )
 
-            # Unknown terminal status — return what we have so the caller can inspect.
-            return payload
+            raise RuntimeError("Unrecognized Fabric operation status")
         raise TimeoutError(f"Timed out waiting for Power BI/Fabric LRO: {location}")
 
     async def _request_lro_json(
@@ -247,18 +275,19 @@ class PowerBIClient:
         url: str,
         *,
         api: str,
+        expect_result: bool = True,
         params: Optional[Dict[str, Any]] = None,
         json: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         response = await self._request(method, url, api=api, params=params, json=json)
         if response.status_code == 202:
-            location = response.headers.get("Location")
-            if not location:
-                raise RuntimeError(f"Power BI/Fabric LRO response missing Location header for {url}")
-            return await self._poll_lro(location, api)
-        if response.status_code == 204 or not response.content:
-            return {}
-        return response.json()
+            # Location may name a regional host. Our token goes to our own address only: the operation is asked for there.
+            operation = (response.headers.get("x-ms-operation-id")
+                         or urlsplit(response.headers.get("Location") or "").path.rstrip("/").rpartition("/")[2])
+            if not re.fullmatch(r"[\w-]+", operation):
+                raise RuntimeError(f"Power BI/Fabric LRO response names no operation for {url}")
+            return await self._poll_lro(operation, api, expect_result=expect_result)
+        return self._json(response)
 
     async def list_workspaces(self) -> List[Dict[str, Any]]:
         payload = await self._request_json(
@@ -394,13 +423,22 @@ class PowerBIClient:
         return payload.get("value", [])
 
     async def list_fabric_items(self, workspace_id: str, item_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        payload = await self._request_json(
-            "GET",
-            f"{self.FABRIC_BASE_URL}/workspaces/{workspace_id}/items",
-            api="fabric",
-            params={"type": item_type} if item_type else None,
-        )
-        return payload.get("value", [])
+        url = f"{self.FABRIC_BASE_URL}/workspaces/{workspace_id}/items"
+        params = {"type": item_type} if item_type else {}
+        items = []
+        seen = set()
+        while True:
+            page = await self._request_json("GET", url, api="fabric", params=params or None)
+            if not isinstance(page.get("value"), list):
+                raise ValueError("Incomplete Fabric workspace inventory")
+            items.extend(page["value"])
+            token = page.get("continuationToken")
+            if not token and not page.get("continuationUri"):
+                return items
+            if not isinstance(token, str) or not token or token in seen:
+                raise ValueError("Invalid Fabric inventory continuation")
+            seen.add(token)
+            params = {**params, "continuationToken": token}
 
     async def get_dataset_datasources(self, workspace_id: str, dataset_id: str) -> List[Dict[str, Any]]:
         payload = await self._request_json(
@@ -468,6 +506,7 @@ class PowerBIClient:
             "POST",
             f"{self.FABRIC_BASE_URL}/workspaces/{workspace_id}/items/{item_id}/updateDefinition",
             api="fabric",
+            expect_result=False,
             params={"updateMetadata": str(update_metadata).lower()},
             json={"definition": definition},
         )

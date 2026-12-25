@@ -41,7 +41,7 @@ void extractEmailAddresses(const JsonValue& parent, vector<EmailAddress>& out)
         EmailAddress e;
         e.name    = getStr(el, "name");
         e.address = getStr(el, "address");
-        out.push_back(std::move(e));
+        if (!e.address.empty()) out.push_back(std::move(e));
     }
 }
 

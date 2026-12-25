@@ -63,9 +63,9 @@ def _contacts(monkeypatch, done_keys):
         async def list_contact_folders(self, user_id, **k):
             return [{"id": "folder-1", "displayName": "Restored"}]
 
-        async def list_restore_keys(self, path):
+        async def list_restore_key_ids(self, path):
             listed.append(path)
-            return set(done_keys)
+            return {key: f"contact-{key}" for key in done_keys}
         clean_contact_payload = staticmethod(GraphClient.clean_contact_payload)
     engine = contact_restore.ContactRestoreEngine(
         Graph(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE, graph_user_id="u",
@@ -334,12 +334,216 @@ def test_normal_onedrive_run_never_lists_the_target_folder(monkeypatch):
     assert listed == [] and len(uploads) == 4
 
 
+class _Drive:
+    """A drive that, like OneDrive, keeps the name of an upload session that was never finished: it is not listed, but an
+    upload that asks for "rename" gets "name 1.ext" (real tenant, 2026-12-23)."""
+    def __init__(self, files=(), unfinished=()):
+        self.files, self.unfinished, self.dated, self.asked = dict(files), set(unfinished), {}, []
+
+    async def list_drive_folder_files(self, drive_id, folder, name=None):
+        return {path.rsplit("/", 1)[1].lower(): f for path, f in self.files.items()
+                if path.rsplit("/", 1)[0] == folder and name in (None, path.rsplit("/", 1)[1])}
+
+    async def _put(self, drive_path, body, conflict_behavior):
+        path = drive_path
+        if conflict_behavior == "rename" and (path in self.files or path in self.unfinished):
+            path = path.replace(".", " 1.")
+        self.files[path] = {"id": path, "name": path.rsplit("/", 1)[1], "size": len(body), "file": {},
+                            "fileSystemInfo": {"createdDateTime": "2026-12-24T09:00:00Z", "lastModifiedDateTime": "2026-12-24T09:00:00Z"}}
+        return self.files[path]
+
+    async def upload_small_file_to_drive(self, drive_id, drive_path, body, conflict_behavior):
+        self.asked.append(conflict_behavior)
+        return await self._put(drive_path, body, conflict_behavior)
+
+    async def upload_large_file_to_drive(self, drive_id, drive_path, body, total_size, chunk_size, conflict_behavior, file_system_info=None):
+        self.asked.append(conflict_behavior)
+        file = await self._put(drive_path, body, conflict_behavior)
+        file["fileSystemInfo"].update(file_system_info or {})
+        return file
+
+    async def patch_drive_item_file_system_info(self, drive_id, drive_item_id, created_iso=None, modified_iso=None):
+        self.dated[drive_item_id] = (created_iso, modified_iso)
+
+
+def _drive_run(monkeypatch, drive, sizes, resumed=True, root="Restored", first=None):
+    import onedrive_restore
+    restore_passes.bind_job(JOB, None, resumed=resumed)
+    engine = onedrive_restore.OneDriveRestoreEngine(
+        drive, SimpleNamespace(id="r"), "drive-1", "t", onedrive_restore.Mode.SEPARATE_FOLDER, separate_folder_root=root)
+
+    async def blob(item):
+        return b"x" * item.content_size
+    monkeypatch.setattr(engine, "_read_blob_bytes", blob)
+    sizes = [(n, s) for n, both in sizes.items() for s in (both if isinstance(both, tuple) else (both,))]
+    items = [SimpleNamespace(id=f"{name}/{size}", external_id=name, name=name, folder_path="/drive/root:/Docs", content_size=size,
+                             extra_data={"raw": {"fileSystemInfo": {"createdDateTime": "2020-01-02T03:04:05Z",
+                                                                    "lastModifiedDateTime": "2021-02-03T04:05:06Z"}}})
+             for name, size in sizes]
+
+    async def go():
+        if first:
+            await first(engine)
+        return await engine.run(items)
+    return asyncio.run(go())
+
+
+def test_a_big_file_interrupted_in_the_middle_keeps_its_name_after_the_resume(monkeypatch):
+    drive = _Drive(unfinished={"Restored/Docs/big.zip"})
+    summary = _drive_run(monkeypatch, drive, {"big.zip": 5 * 1024 * 1024})
+    assert list(drive.files) == ["Restored/Docs/big.zip"]
+    assert (summary["created"], summary["renamed"], summary["failed"]) == (1, 0, 0)
+
+
+def test_a_resumed_big_file_never_replaces_another_file_at_its_path(monkeypatch):
+    drive = _Drive(files={"Restored/Docs/big.zip": {"id": "theirs", "name": "big.zip", "size": 7, "file": {}}})
+    summary = _drive_run(monkeypatch, drive, {"big.zip": 5 * 1024 * 1024})
+    assert drive.files["Restored/Docs/big.zip"]["id"] == "theirs" and "Restored/Docs/big 1.zip" in drive.files
+    assert (summary["renamed"], summary["failed"]) == (1, 0)
+
+
+BIG = 5 * 1024 * 1024
+
+
+def test_two_backed_up_files_of_one_path_both_come_back_on_a_resume(monkeypatch):
+    """Deleted and made again under its old name: two files of the backup, one path."""
+    drive = _Drive()
+    summary = _drive_run(monkeypatch, drive, {"big.zip": (BIG, BIG + 1)})
+    assert sorted(f["size"] for f in drive.files.values()) == [BIG, BIG + 1]
+    assert (summary["created"], summary["renamed"], summary["failed"]) == (1, 1, 0) and sorted(drive.asked) == ["rename", "replace"]
+
+
+def test_two_files_of_one_path_are_told_apart_before_the_first_is_there(monkeypatch):
+    """Both uploads run at the same time: neither finds the other at the path."""
+    class Slow(_Drive):
+        async def list_drive_folder_files(self, drive_id, folder, name=None):
+            await asyncio.sleep(0)
+            return {}
+    drive = Slow()
+    _drive_run(monkeypatch, drive, {"big.zip": (BIG, BIG + 1)})
+    assert sorted(drive.asked) == ["rename", "replace"]
+
+
+def test_a_file_added_after_the_folder_was_listed_is_not_replaced(monkeypatch):
+    """The folder is listed once per job; into the original folder a user can save at any time."""
+    drive = _Drive()
+
+    async def saved_meanwhile(engine):
+        await engine._listed_at("Docs/other.txt")
+        drive.files["Docs/big.zip"] = {"id": "theirs", "name": "big.zip", "size": 7, "file": {}}
+    _drive_run(monkeypatch, drive, {"big.zip": BIG}, root=None, first=saved_meanwhile)
+    assert drive.files["Docs/big.zip"]["id"] == "theirs" and "Docs/big 1.zip" in drive.files
+
+
+@pytest.mark.parametrize("asked", ["the folder", "the file"])
+def test_nothing_is_replaced_when_microsoft_does_not_say_what_is_there(monkeypatch, asked):
+    class Silent(_Drive):
+        async def list_drive_folder_files(self, drive_id, folder, name=None):
+            if (name is None) == (asked == "the folder"):
+                raise RuntimeError("503")
+            return {}
+    drive = Silent()
+    summary = _drive_run(monkeypatch, drive, {"big.zip": BIG})
+    if asked == "the folder":   # not known what the first run left there: named, not uploaded a second time
+        assert drive.asked == [] and (summary["created"], summary["failed"]) == (0, 1)
+    else:
+        assert drive.asked == ["rename"] and summary["created"] == 1
+
+
+def test_a_small_file_is_never_sent_with_replace(monkeypatch):
+    """It has no session that could hold its name."""
+    drive = _Drive()
+    _drive_run(monkeypatch, drive, {"a.txt": 3})
+    assert drive.asked == ["rename"]
+
+
+def test_a_throttled_big_file_keeps_its_right_to_its_name(monkeypatch):
+    import httpx
+
+    class Busy(_Drive):
+        async def _put(self, drive_path, body, conflict_behavior):
+            if len(self.asked) == 1:
+                req = httpx.Request("PUT", "https://graph.microsoft.com/v1.0/x")
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            return await super()._put(drive_path, body, conflict_behavior)
+
+    async def sleep(_):
+        return None
+    monkeypatch.setattr(restore_passes.asyncio, "sleep", sleep)
+    drive = Busy()
+    _drive_run(monkeypatch, drive, {"big.zip": BIG})
+    assert drive.asked == ["replace", "replace"]
+
+
+def test_a_big_file_brings_its_dates_with_the_upload(monkeypatch):
+    """Set afterwards they are a second version of the file (real tenant, 2026-12-24)."""
+    drive = _Drive()
+    summary = _drive_run(monkeypatch, drive, {"big.zip": BIG, "a.txt": 3}, resumed=False)
+    assert drive.files["Restored/Docs/big.zip"]["fileSystemInfo"] == {"createdDateTime": "2020-01-02T03:04:05Z",
+                                                                      "lastModifiedDateTime": "2021-02-03T04:05:06Z"}
+    assert list(drive.dated) == ["Restored/Docs/a.txt"] and summary["failed"] == 0
+
+
+def test_a_first_run_still_asks_for_a_free_name(monkeypatch):
+    drive = _Drive(files={"Restored/Docs/big.zip": {"id": "theirs", "name": "big.zip", "size": 7, "file": {}}})
+    _drive_run(monkeypatch, drive, {"big.zip": 5 * 1024 * 1024}, resumed=False)
+    assert drive.files["Restored/Docs/big.zip"]["id"] == "theirs"
+
+
+def test_a_file_uploaded_just_before_the_kill_gets_its_dates_on_the_resume(monkeypatch):
+    """Killed between the upload and its dates: the resumed run took the file as done, with today's date."""
+    today = {"createdDateTime": "2026-12-24T09:00:00Z", "lastModifiedDateTime": "2026-12-24T09:00:00Z"}
+    right = {"createdDateTime": "2020-01-02T03:04:05Z", "lastModifiedDateTime": "2021-02-03T04:05:06Z"}
+    drive = _Drive(files={f"Restored/Docs/{n}": {"id": n, "name": n, "size": 3, "file": {}, "fileSystemInfo": at}
+                          for n, at in (("a.txt", today), ("b.txt", right))})
+    summary = _drive_run(monkeypatch, drive, {"a.txt": 3, "b.txt": 3})
+    assert drive.dated == {"a.txt": ("2020-01-02T03:04:05Z", "2021-02-03T04:05:06Z")} and summary["created"] == 2
+
+
+@pytest.mark.parametrize("status,definite", [(403, True), (404, True), (410, True), (413, True), (423, True), (451, True),
+                                             (400, False), (409, False), (412, False), (429, False), (503, False), (None, False)])
+def test_a_file_whose_dates_are_not_set_is_restored_and_named(monkeypatch, status, definite):
+    """Microsoft's definite no (a locked file, say) is said in the result and is no failure: it would make every restore of
+    that library PARTIAL for ever. Anything that can pass, or be our fault, is one."""
+    import httpx
+
+    class Refusing(_Drive):
+        async def patch_drive_item_file_system_info(self, **k):
+            req = httpx.Request("PATCH", "https://graph.microsoft.com/v1.0/x")
+            raise (httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status, request=req)) if status
+                   else httpx.ReadTimeout(""))
+
+    async def sleep(_):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    drive = Refusing()
+    summary = _drive_run(monkeypatch, drive, {"a.txt": 3}, resumed=False)
+    assert list(drive.files) == ["Restored/Docs/a.txt"] and (summary["created"], summary["failed"]) == (1, 0 if definite else 1)
+    failed, notes = [(f["name"], f["reason"]) for f in restore_passes.failed_items()], restore_passes.item_notes()
+    if definite:
+        assert failed == [] and len(notes) == 1 and f"a.txt (HTTP {status})" in notes[0] and "Microsoft" in notes[0]
+    else:
+        assert failed == [("a.txt", f"dates_not_restored: {f'HTTP {status}' if status else 'ReadTimeout'}")] and notes == []
+
+
+def test_a_note_names_the_first_files_and_counts_the_rest():
+    restore_passes.bind_job(JOB, None)
+    assert restore_passes.item_notes() == []
+    for n in range(7):
+        restore_passes.item_noted("file(s) of a kind", f"{n}.txt")
+    restore_passes.item_noted("other", "x")
+    assert restore_passes.item_notes() == ["7 file(s) of a kind: 0.txt, 1.txt, 2.txt, 3.txt, 4.txt and 2 more.", "1 other: x."]
+    restore_passes.bind_job(JOB, None)
+    assert restore_passes.item_notes() == []
+
+
 def test_list_drive_folder_files_maps_file_names_and_reads_a_missing_folder_as_empty():
     graph = GraphClient.__new__(GraphClient)
-    calls = []
+    calls, asked = [], []
 
     async def get(url, params=None):
         calls.append(url)
+        asked.append(params)
         if "Gone" in url:
             raise RuntimeError("404 itemNotFound")
         return {"value": [{"name": "A b.txt", "size": 3, "file": {}}, {"name": "Sub", "folder": {}}]}
@@ -347,6 +551,8 @@ def test_list_drive_folder_files_maps_file_names_and_reads_a_missing_folder_as_e
     assert asyncio.run(graph.list_drive_folder_files("d", "R/x y")) == {"a b.txt": {"name": "A b.txt", "size": 3, "file": {}}}
     assert asyncio.run(graph.list_drive_folder_files("d", "")) .keys() == {"a b.txt"}
     assert asyncio.run(graph.list_drive_folder_files("d", "Gone")) == {}
+    assert asyncio.run(graph.list_drive_folder_files("d", "x", "O'Neil #1.txt")) and asked[-1]["$filter"] == "name eq 'O''Neil #1.txt'"
+    assert not any("$filter" in p for p in asked[:-1])
     assert calls[:2] == [f"{GraphClient.GRAPH_URL}/drives/d/root:/R/x%20y:/children",
                          f"{GraphClient.GRAPH_URL}/drives/d/root/children"]
 
@@ -712,7 +918,7 @@ class _TaskGraph:
     async def _get(self, url, params=None):
         self.gets.append(url)
         path = url[len(self.GRAPH_URL):]
-        return {"@odata.etag": "e", "value": self.reads[path]} if path in self.reads else {"@odata.etag": "e"}
+        return {"@odata.etag": "e", "value": self.reads.get(path, [])}
 
     async def _post(self, url, payload, headers=None):
         path = url[len(self.GRAPH_URL):]
@@ -860,9 +1066,39 @@ def test_planner_details_patch_sends_if_match_with_the_details_etag():
     assert graph.patches == [("/planner/tasks/new2/details",
                               {"description": "notes", "previewType": "automatic",
                                "checklist": {"c1": {"@odata.type": "#microsoft.graph.plannerChecklistItem",
-                                                    "title": "x", "isChecked": True, "orderHint": "85 !"}}},
+                                                    "title": "x", "isChecked": True, "orderHint": " !"}}},
                               {"If-Match": "e"})]
     assert out["restored_count"] == 3 and out["failed_count"] == 0
+
+
+def test_planner_details_keep_the_order_of_the_checklist_and_links_the_way_microsoft_takes_it():
+    """Microsoft refuses the order hints it calculated itself (400, real tenant 2026-12-23: no description, checklist or
+    link came back). It takes "<hint before> <hint after>!" (learn.microsoft.com, planner-order-hint-format)."""
+    import httpx
+
+    class Planner(_TaskGraph):
+        async def _patch(self, url, payload, headers=None):
+            hints = [v[f] for part, f in (("checklist", "orderHint"), ("references", "previewPriority"))
+                     for v in payload.get(part, {}).values()]
+            if any(not h.endswith("!") or set(h) - {" ", "!"} for h in hints):
+                req = httpx.Request("PATCH", url)
+                raise httpx.HTTPStatusError("400", request=req, response=httpx.Response(
+                    400, text="The order hint has an invalid format", request=req))
+            return await super()._patch(url, payload, headers)
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Plan"}), _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "a"}),
+             _row("PLANNER_TASK_DETAILS", "t1:details", taskId="t1", planId="p1")]
+    blob = {"description": "notes",
+            "checklist": {"g3": {"title": "third", "orderHint": "859"}, "g1": {"title": "first", "orderHint": "8585"},
+                          "g2": {"title": "second", "orderHint": "8586094707721254251P]"}},
+            "references": {"https%3A//b": {"alias": "B", "previewPriority": "9"}, "https%3A//a": {"alias": "A", "previewPriority": "85"}}}
+    graph = Planner({})
+    out = _task_run("_restore_planner_items", graph, items, False, payloads={"t1:details": blob})
+    assert (out["failed_count"], out["manual_actions"]) == (0, [])
+    [(_, sent, _)] = graph.patches
+    in_order = lambda part, hint, text: [v[text] for v in sorted(reversed(sent[part].values()), key=lambda v: v[hint])]  # noqa: E731
+    assert sent["description"] == "notes"
+    assert in_order("checklist", "orderHint", "title") == ["first", "second", "third"]
+    assert in_order("references", "previewPriority", "alias") == ["A", "B"]
 
 
 def test_planner_failures_land_in_failed_items_with_the_graph_reason():
@@ -884,11 +1120,11 @@ def test_todo_failures_land_in_failed_items_with_the_graph_reason():
     assert "quota exceeded" in failed[0]["reason"] and all(f["reason"] for f in failed)
 
 
-def test_todo_restore_receipts_the_list_it_creates():
+def test_todo_restore_receipts_the_list_and_tasks_it_creates():
     rec = _TaskReceipts()
     items = _todo_items()
     _task_run("_restore_todo_items", _TaskGraph({}), items, False, receipts=rec)
-    assert rec.log == [(str(items[0].id), "done", "new1")]
+    assert rec.log == [(str(item.id), "done", f"new{i}") for i, item in enumerate(items[:3], 1)]
 
 
 def test_resumed_todo_run_reuses_the_receipted_list_even_when_microsoft_renamed_it():
@@ -1040,3 +1276,158 @@ def test_separate_folder_date_is_the_jobs_so_a_resume_after_midnight_lands_in_th
     restore_passes.bind_job(JOB, None, resumed=datetime(2026, 12, 9, 23, 59), created_at=datetime(2026, 12, 9, 23, 59))
     assert restore_passes.restore_day() == "2026-12-09"
     assert _worker_module().RestoreWorker._conflict_path_prefix("SEPARATE_FOLDER") == "Restored by TM/2026-12-09/"
+
+
+@pytest.mark.parametrize("count", [3, 2051])
+async def test_interrupted_drive_pass_stops_and_joins_uploads_before_retry(monkeypatch, count):
+    """Cancel with the producer both finished and blocked on a full queue."""
+    import onedrive_restore as drive
+
+    monkeypatch.setattr(drive.settings, "ONEDRIVE_RESTORE_CONCURRENCY", 1)
+    engine = drive.OneDriveRestoreEngine(None, SimpleNamespace(id="r"), "user", "t", drive.Mode.OVERWRITE)
+    started, released, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def blocked(item):
+        attempts.append(item)
+        started.set()
+        try:
+            await released.wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(engine, "upload_one", blocked)
+    tasks_before = asyncio.all_tasks()
+    run = asyncio.create_task(engine.run(list(range(count))))
+    await asyncio.wait_for(started.wait(), 2)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert finished.is_set()
+    assert not (asyncio.all_tasks() - tasks_before)
+    assert attempts == [0]
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_redelivery_never_renames_a_duplicate_when_target_listing_fails(monkeypatch, recovers):
+    import httpx
+    import onedrive_restore as drive
+
+    restore_passes.bind_job(JOB, None, resumed=True)
+    monkeypatch.setenv("RESTORE_THROTTLE_WAIT_S", "0")
+    monkeypatch.setenv("RESTORE_THROTTLE_PASSES", "2")
+    calls = []
+
+    class Graph:
+        async def list_drive_folder_files(self, drive_id, folder):
+            calls.append(folder)
+            if not recovers or len(calls) == 1:
+                raise httpx.ReadTimeout("temporary listing failure")
+            return {**_at(5, name="one.txt"), **_at(5, name="two.txt")}
+
+    engine = drive.OneDriveRestoreEngine(Graph(), SimpleNamespace(id="r"), "drive", "t",
+                                         drive.Mode.SEPARATE_FOLDER, separate_folder_root="Restore")
+    reads = []
+
+    async def read(item):
+        reads.append(item.id)
+        return b"12345"
+
+    monkeypatch.setattr(engine, "_read_blob_bytes", read)
+    items = [SimpleNamespace(id=name, external_id=name, name=name, folder_path="/Documents",
+                             content_size=5, extra_data={"quickxor": "Q"}) for name in ("one.txt", "two.txt")]
+    result = asyncio.run(engine.run(items))
+    assert not reads
+    assert calls == ["Restore/Documents"] * 2
+    assert result["failed"] == (0 if recovers else 2)
+    assert result["created"] == (2 if recovers else 0)
+    if not recovers:
+        assert all("verify" in item["reason"] for item in result["items"])
+
+
+def test_contact_default_folder_uses_job_creation_minute_on_resume():
+    from datetime import datetime
+    created = datetime.fromisoformat("2026-12-10T05:29:00+05:30")
+    for resumed in (False, True):
+        restore_passes.bind_job(JOB, None, resumed=resumed, created_at=created)
+        engine = contact_restore.ContactRestoreEngine(
+            object(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE,
+            graph_user_id="u", worker_id="t")
+        assert engine._separate_root.endswith("/2026-12-09 23:59")
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"value": [{"title": "unknown"}]}])
+def test_planner_resume_stops_before_creating_when_listing_is_unverified(invalid):
+    from datetime import datetime
+
+    class Unknown(_TaskGraph):
+        async def _get(self, url, params=None):
+            if invalid is None:
+                raise RuntimeError("provider unavailable")
+            return invalid
+
+    graph = Unknown({})
+    with pytest.raises(RuntimeError, match="verify"):
+        _task_run("_restore_planner_items", graph, _planner_items(), datetime(2026, 12, 9))
+    assert not graph.posts
+
+
+@pytest.mark.parametrize("bad", ["plans", "buckets", "tasks", "details"])
+def test_planner_requires_creation_ids_and_safe_detail_preconditions(bad):
+    class Incomplete(_TaskGraph):
+        async def _post(self, url, payload, headers=None):
+            result = await super()._post(url, payload, headers)
+            return {} if url.endswith("/" + bad) else result
+
+        async def _get(self, url, params=None):
+            return {} if bad == "details" else await super()._get(url, params)
+
+    graph = Incomplete({})
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Build"}),
+             _row("PLANNER_BUCKET", "b1", planId="p1", raw={"name": "Doing"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "Task", "bucketId": "b1"}),
+             _row("PLANNER_TASK_DETAILS", "t1:details", taskId="t1", raw={"description": "saved"})]
+    out = _task_run("_restore_planner_items", graph, items, False)
+    n = ["plans", "buckets", "tasks", "details"].index(bad)
+    assert len(graph.posts) == min(n + 1, 3)
+    assert not graph.patches
+    assert (out["restored_count"], out["failed_count"]) == (n, 4 - n)
+    assert len(restore_passes.failed_items()) == 4 - n
+
+
+@pytest.mark.parametrize("show_task", [False, True])
+def test_todo_receipt_beats_duplicate_titles_and_lagging_lists(show_task):
+    from datetime import datetime
+    base = "/users/g1/todo/lists"
+    items = _todo_items()
+    items[2].extra_data["raw"]["title"] = "milk"
+    rec = _TaskReceipts({str(items[0].id): ("done", "L", None),
+                         str(items[1].id): ("done", "original", None)})
+    rows = [{"id": "second", "title": "milk"}]
+    if show_task:
+        rows.append({"id": "original", "title": "changed"})
+    graph = _TaskGraph({base: [{"id": "L", "displayName": "renamed"}],
+                        f"{base}/L/tasks": rows,
+                        f"{base}/L/tasks/original/checklistItems": [{"id": "i", "displayName": "organic"}]})
+    out = _task_run("_restore_todo_items", graph, items, datetime(2026, 12, 9), receipts=rec)
+    assert graph.posts == [(f"{base}/L/tasks/original/checklistItems", {"displayName": "2 litres"})]
+    assert (out["restored_count"], out["failed_count"]) == (5, 0)
+
+
+@pytest.mark.parametrize("kind", ["TODO_TASK_CHECKLIST", "TODO_TASK_LINKED"])
+@pytest.mark.parametrize("damage", ["orphan", "malformed", "short", "no_id"])
+def test_todo_incomplete_child_rows_are_named_failures(kind, damage):
+    class Graph(_TaskGraph):
+        async def _post(self, url, payload, headers=None):
+            result = await super()._post(url, payload, headers)
+            return {} if damage == "no_id" and url.endswith("/tasks") else result
+
+    graph = Graph({})
+    items = _todo_items()[:2]
+    child = _row(kind, "t1:child", listId="l1", taskId="missing" if damage == "orphan" else "t1",
+                 count=2 if damage == "short" else 1,
+                 raw={"value": "bad" if damage == "malformed" else [{"displayName": "entry"}]})
+    out = _task_run("_restore_todo_items", graph, [*items, child], False)
+    assert len(graph.posts) == 2
+    assert out["failed_count"] == (2 if damage == "no_id" else 1)
+    assert restore_passes.failed_items()[-1]["external_id"] == child.external_id
