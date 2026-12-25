@@ -1141,9 +1141,10 @@ async def _default_carry_forward(
                 "         AND src.parent_external_id = ANY(:ids))) "
                 "   AND NOT EXISTS ("
                 "         SELECT 1 FROM snapshot_items dst "
-                "          WHERE dst.snapshot_id = :tsid "
+                # a subselect, as in _carry_forward_prior_file_versions
+                "          WHERE dst.snapshot_id = (SELECT CAST(:tsid AS uuid)) "
                 "            AND dst.external_id = src.external_id "
-                "            AND dst.item_type = src.item_type"
+                "            AND dst.item_type = src.item_type OFFSET 0"
                 "       ) RETURNING item_type) "
                 "SELECT COUNT(*) FROM carried WHERE item_type = 'ARCHIVE_ITEM'"
             ),

@@ -219,6 +219,23 @@ async def test_the_versions_of_a_file_are_found_without_reading_the_drive(db, st
         assert copied == 1 and rows < 100, rows
 
 
+async def test_an_archive_item_is_not_compared_with_the_whole_new_backup(db, monkeypatch):
+    """The older copy, without the copy worker: 512 items took 15 s in a backup of 300,000."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "workers/backup-worker"))
+    import archive_backup
+    from shared import database
+    monkeypatch.setattr(database, "carry_forward_slot_session", db.slot)
+    n, prior = 3000, await db.snapshot("COMPLETED")
+    rows = [("ARCHIVE_ITEM", f"a{i}", "folder", {}, "n") for i in range(n)] + [("ARCHIVE_ATTACHMENT", "a0::1", "a0", {}, "n")]
+    await db.write(prior, rows)
+    await db.analyze()
+    target = await db.snapshot()
+    await db.write(target, rows[1:n])
+    copied, handled = await db.handled(archive_backup._default_carry_forward(str(target), str(prior), [f"a{i}" for i in range(9)]))
+    assert copied == 1 and handled < n, handled
+    assert await db.shown(target) == await db.shown(prior)
+
+
 # ── the same rows as before ─────────────────────────────────────────────────────────────────────
 
 async def _random_site(db, rnd):
