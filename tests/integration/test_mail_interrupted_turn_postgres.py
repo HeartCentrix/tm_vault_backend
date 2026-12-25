@@ -26,6 +26,7 @@ from shared.graph_batch import BatchResponse
 from shared.graph_client import GraphClient
 from shared.provider_runtime import ProviderWorkRunner
 from shared.storage.router import router
+from cancel_fakes import job_service, ops  # noqa: F401  (fixtures)
 import test_chat_catalogue_postgres as catalogue
 import test_user_content_backup_one_failure_postgres as content
 from test_backup_settlement_limits_postgres import minute_sweep
@@ -697,6 +698,50 @@ async def test_a_run_nobody_could_finish_after_its_cursors_moved(vault, monkeypa
     assert lost.status == "FAILED" and lost.cursors["inbox"] > 82
     monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
     vault.check_equal(await vault.run())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_run_cancelled_after_its_cursors_moved(vault, ops, monkeypatch, kind):
+    """Its worker is gone between the cursors and the status, then somebody presses Cancel: the row is removed, and with it
+    the only sign that those cursors are ahead."""
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    vault.stop_at({"in parts": "_carry_forward_partitioned_user_mail", "shared mailbox": "complete_snapshot"}.get(kind, "_settle_inline_snapshot_finalize"),
+                  "before", lost=True)
+    job = await vault.start()
+    await vault.go_on(job, until_stopped=True)
+    lost = await vault.point(job)
+    assert vault.stops == 1 and lost.cursors["inbox"] > 82
+
+    await ops.cancel(job)
+    await ops.sweep()
+
+    assert await ops.row(models.Snapshot, lost.id) is None
+    vault.no_more_stops()
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    nxt = await vault.run()
+    vault.check_equal(nxt)
+    assert nxt.status == "COMPLETED"
+
+
+async def test_a_failed_run_that_could_not_give_its_cursors_back(vault, ops, monkeypatch):
+    """The database refuses the status and the giving back. The row stays, also after the clean-up of cancelled runs, and
+    the next run sees to it."""
+    await up_to_the_second_backup(vault, monkeypatch, "one turn")
+    w, broke = vault.worker, AsyncMock(side_effect=RuntimeError("the connection broke"))
+    with monkeypatch.context() as here:
+        here.setattr(w, "_settle_inline_snapshot_finalize", broke)
+        here.setattr(w, "_rewind_partitioned_mail_state", AsyncMock(return_value=False))
+        here.setattr(w, "_append_resource_pending_evictions", AsyncMock())
+        failed = await vault.run()
+    assert failed.status == "FAILED" and failed.cursors["inbox"] > 82
+
+    await ops.sweep()
+
+    assert (await ops.row(models.Snapshot, failed.id)).status == models.SnapshotStatus.FAILED
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    nxt = await vault.run()
+    vault.check_equal(nxt)
+    assert nxt.status == "COMPLETED"
 
 
 @pytest.mark.parametrize("kind", KINDS)
