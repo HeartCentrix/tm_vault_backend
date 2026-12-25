@@ -36,7 +36,7 @@ async def as_production(store):
 
 BOX = {'/Inbox': (MAIN, 40), '/Notes': (MAIN, 4)}
 RI = {'Calendar Logging': [], 'Deletions': ['d1', 'd2', 'd3'], 'Purges': ['p1', 'p2'], 'SubstrateHolds': [], 'Versions': []}
-NOT_SHOWN, REFUSED, LEFT = 'archive_recoverable_not_given', 'archive_recoverable_refused', 'archive_recoverable_left'
+NOT_SHOWN, REFUSED, LEFT, TOO_LARGE = (f'archive_recoverable_{kind}' for kind in ('not_given', 'refused', 'left', 'too_large'))
 OPEN = ("The archive's mail is complete, only its Recoverable Items are open: not all of them were read in this backup, "
         "and the next backup goes on with the rest")
 
@@ -1039,6 +1039,96 @@ async def test_a_tree_larger_than_its_share_is_completed_by_the_next_backups_and
         if not b.gaps:
             break
     assert held == 1000 and run > 1 and len(exported) == len(set(exported)) == 1000
+
+
+TREE_TOO_LARGE = ("The archive's mail is complete, only its Recoverable Items are open: not all of them were read in this backup, "
+                  "and a folder of them is too large to be listed in one backup")
+
+
+def share_of(monkeypatch, listing, seconds=60):
+    """``listing()``: whether time is left to list the tree, ``seconds`` for one request; there is always enough for the export."""
+    monkeypatch.setattr(recoverable_items.RecoverableCapture, 'listing_seconds', lambda self, shares=1: 60 if shares > 1 else seconds if listing() else 0)
+    conf = runner.settings()
+    conf.ARCHIVE_FOLDER_CONCURRENCY = 1
+    return conf
+
+
+async def test_a_backup_begins_with_the_folders_of_the_tree_that_the_last_ones_did_not_reach(store, monkeypatch, worker_module):
+    """Twelve folders, time for two in each backup: after six all are in, and then the one read longest ago is next."""
+    names, read = [*(f'F{n:02}' for n in range(11)), 'F00/In'], []
+    tree = {MAIN: {name: [f'{name}-{k}' for k in range(3)] for name in names}}
+
+    async def run(folders=2, **changes):
+        source, before = Dumpster(recoverable=tree, **changes), len(read)
+        plain = source._get
+
+        async def get(url, params=None, on_activity=None, *, on_page=None):
+            if '-ri.F' in url and url.endswith('/items'):
+                read.append(url.split('-ri.')[1].split('/')[0])
+            return await plain(url, params, on_activity, on_page=on_page)
+        source._get = get
+        with monkeypatch.context() as patch:
+            conf = share_of(patch, lambda: len(read) - before < folders)
+            return await go(store, monkeypatch, worker_module, source, conf=conf)
+    for n in range(1, 7):
+        b = await run()
+        assert (b.status, b.reason, len(dumped(b.stored)), [g[0] for g in b.gaps]) == ('PARTIAL', OPEN, 6 * n, [LEFT])
+        assert n > 1 or b.gaps[0][1] == 1 + 12 - 2      # Recoverable Items itself; every folder is known before the first is read
+    assert len(read) == len(set(read)) == 12
+    for n in range(1, 4):
+        b = await run()
+        assert (b.status, len(dumped(b.stored)), b.exported) == ('PARTIAL', 36, [])
+        assert set(read[10 + 2 * n:12 + 2 * n]) == set(read[2 * n - 2:2 * n])
+        assert (await run(fails={MAIN + '/M-ri/childFolders': timeout})).status == 'PARTIAL' and len(read) == 12 + 2 * n     # which folders there are: no answer
+    b = await run(folders=99)
+    assert (b.status, b.reason, b.gaps, len(b.stored), b.exported) == ('COMPLETED', None, [], 80, [])
+    assert b.extra['archive_recoverable_capture']['turns'] == {}
+
+
+@pytest.mark.parametrize('answers', [True, False], ids=['too large', 'no answer'])
+async def test_a_folder_that_one_backup_cannot_list_is_named_as_such_and_does_not_keep_the_others_out(store, monkeypatch, worker_module, answers):
+    """What came of it is in the backup. The next one begins with it: cut off again, it does not fit, and the others go first from then
+    on. If Microsoft sent no page of it, nobody can say that it is too large."""
+    tree, read = {MAIN: {'Big': [f'big-{n}' for n in range(6)], **{f'F{n}': [f'f{n}'] for n in range(4)}}}, []
+    note, reason = (TOO_LARGE, TREE_TOO_LARGE) if answers else (LEFT, OPEN)
+
+    async def run(fits=False, folders=9):
+        source, used_up = Dumpster(recoverable=tree), []
+        plain = source._get
+        read.clear()
+
+        async def get(url, params=None, on_activity=None, *, on_page=None):
+            if '-ri.' in url and url.endswith('/items'):
+                read.append(url.split('-ri.')[1].split('/')[0])
+
+            async def first_half(page, link):
+                used_up.append(True)
+                if answers:
+                    await on_page({**page, 'value': page['value'][:3], '@odata.nextLink': url + '?$skip=3'}, link)
+                await asyncio.sleep(30)
+            return await plain(url, params, on_activity, on_page=first_half if 'ri.Big/items' in url and not fits else on_page)
+        source._get = get
+        with monkeypatch.context() as patch:
+            conf = share_of(patch, lambda: not used_up and len(read) < folders, 60 if answers else 2)
+            return await go(store, monkeypatch, worker_module, source, conf=conf)
+    first = await run()
+    assert (first.status, first.reason, {g[0] for g in first.gaps}) == ('PARTIAL', OPEN, {LEFT}) and read[-1] == 'Big'
+    second = await run()
+    assert read == ['Big'] and (second.status, second.reason) == ('PARTIAL', reason) and {g['side'] for g in second.api['archiveProviderGaps']} == {'backup'}
+    if answers:
+        assert (TOO_LARGE, 1, 3, ['/Recoverable Items/Big']) in second.gaps
+    for again in range(3):
+        b = await run()
+        others = answers or again % 2 == 0      # they go first, but one that got no page while it was last is first the next time
+        assert read[-1] == 'Big' and len(read) == (5 if others else 1) and (b.status, b.reason) == ('PARTIAL', reason)
+        assert dumped(b.stored) == {'f0', 'f1', 'f2', 'f3'} | ({'big-0', 'big-1', 'big-2'} if answers else set())
+        if others:
+            assert b.gaps == [(note, 1, 3 if answers else 6, ['/Recoverable Items/Big'])]
+    if answers:
+        b = await run(folders=1)        # not reached this time, but still known
+        assert 'Big' not in read and (b.reason, note in [g[0] for g in b.gaps]) == (reason, True)
+    b = await run(fits=True)
+    assert (b.status, b.reason, b.gaps, len(dumped(b.stored))) == ('COMPLETED', None, [], 10)
 
 
 async def test_a_failure_of_ours_while_the_tree_is_read_or_published_costs_the_archive_nothing(store, monkeypatch, worker_module):

@@ -530,13 +530,16 @@ class ArchiveCapture:
             await self.lock(db)
             await self._location(db, canonical_base(base))
 
+    def _next_first(self):
+        return Folder.phase.desc(), Folder.scope_key
+
     async def claim_scope(self):
         async with self.factory.begin() as db:
             await self.lock(db)
             row = await db.scalar(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                 Folder.capture_generation == self.generation, Folder.state == 'pending',
                 Folder.phase.in_(('tree', 'root', 'items', 'children')))
-                .order_by(Folder.phase.desc(), Folder.scope_key).limit(1).with_for_update(skip_locked=True))
+                .order_by(*self._next_first()).limit(1).with_for_update(skip_locked=True))
             if row is None:
                 return None
             row.state = 'reading'

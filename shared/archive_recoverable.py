@@ -3,7 +3,7 @@
 The archive itself is read, compared, checked and published exactly as without it; its ledger (shared/archive_capture.py) never
 holds a row of the tree. Once all of the archive is stored, the same run reads the tree into a second ledger (the same tables,
 another capture_generation), compares it with the last backup that holds the tree and exports what is new, for a bounded time.
-What that leaves is named and read by the next backup; the run is then PARTIAL and says that only the tree is
+What that leaves is named and read by the next backup, which begins with it; the run is then PARTIAL and says that only the tree is
 open (``archive_recoverable_open``). What Microsoft refuses is a note. Neither changes anything for the archive itself, in this run
 or a later one.
 
@@ -20,7 +20,8 @@ import re
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import BigInteger, cast, func, or_, select, text
+from sqlalchemy.dialects.postgresql import JSONB
 
 from shared.archive_capture import (ArchiveCapture, ArchivePageError, RECOVERABLE_PATH, _bounded, _lasting, digest, folder_base,
                                     knob, of_recoverable_items, page_base)
@@ -34,14 +35,19 @@ KEY = 'archive_recoverable_capture'     # snapshots.extra_data: this run's readi
 # (learn.microsoft.com/exchange/security-and-compliance/recoverable-items-folder/recoverable-items-folder).
 _SEARCH_FOLDERS = ('SearchDiscoveryHoldsItemFolder', 'SearchDiscoveryHoldsUnindexedItemFolder')
 
-NOT_SHOWN, REFUSED, LEFT = 'archive_recoverable_not_given', 'archive_recoverable_refused', 'archive_recoverable_left'
+NOT_SHOWN, REFUSED, LEFT, TOO_LARGE = (f'archive_recoverable_{kind}' for kind in ('not_given', 'refused', 'left', 'too_large'))
 _REASON = {
     NOT_SHOWN: 'Microsoft does not show the Recoverable Items folder of this archive mailbox',
     REFUSED: 'Microsoft lists or counts these Recoverable Items but does not hand them out',
     LEFT: 'Not all Recoverable Items were read in this backup; the next backup goes on with the rest',
+    TOO_LARGE: 'This folder of the Recoverable Items is too large to be listed in one backup; the items at the end of its list are not in the backup',
 }
-_OPEN = ("The archive's mail is complete{}, only its Recoverable Items are open: not all of them were read in this backup, "
-         "and the next backup goes on with the rest")
+_OPEN = "The archive's mail is complete{}, only its Recoverable Items are open: not all of them were read in this backup, and {}"
+_GOES_ON, _NEVER_FITS = 'the next backup goes on with the rest', 'a folder of them is too large to be listed in one backup'
+
+
+class ShareUsedUp(TimeoutError):
+    """A request that still waited when the time of the tree in this backup was used up. The ledger keeps its name (_cut)."""
 
 
 def switched_on():
@@ -137,7 +143,7 @@ class RecoverableCapture(ArchiveCapture):
                 last = await self._last_with_it(db, f" AND s.extra_data->'{KEY}'->>'mailboxes' IS NOT NULL")
                 last = last and await db.scalar(select(Snapshot.extra_data).where(Snapshot.id == UUID(last))) or {}
                 if last.get('archive_capture', {}).get('source', {}).get('base') == self.main:
-                    self.context.update(mailboxes=last[KEY]['mailboxes'])
+                    self.context.update(mailboxes=last[KEY]['mailboxes'], turns=last[KEY].get('turns', {}))
                 snap.extra_data = {**(snap.extra_data or {}), KEY: self.context}
             self.generation = UUID(self.context['generation'])
             known = self.context.get('mailboxes', {})
@@ -159,8 +165,8 @@ class RecoverableCapture(ArchiveCapture):
     def listing_seconds(self, shares=1):
         """What is left for the listing: as long as a request that Microsoft does not answer is given (PROVIDER_5XX_GIVE_UP_S), from
         the moment the tree was begun, whatever the turns and workers since."""
-        # ponytail: a tree whose listing alone takes longer (900 s are about a million items of one folder) is never read to its end;
-        # let the next backup begin with the folders this one did not reach if one ever shows up
+        # ponytail: a folder whose list alone takes longer (900 s are about a million items) is never read to its end, and named
+        # TOO_LARGE; let the next backup go on at the link where this one was cut off if one ever shows up
         return shares * _give_up_after_s() - (datetime.now(timezone.utc) - datetime.fromisoformat(self.context['since'])).total_seconds()
 
     def export_seconds(self):
@@ -169,6 +175,11 @@ class RecoverableCapture(ArchiveCapture):
 
     async def claim_scope(self):
         return await super().claim_scope() if self.listing_seconds() > 0 else None
+
+    def _next_first(self):
+        """The lists of folders, then the items of the folders in the order of their last turn (_turns)."""
+        turn = func.jsonb_extract_path_text(cast(self.context.get('turns', {}), JSONB), func.left(Folder.scope_key, _SHORT))
+        return Folder.phase == 'items', func.abs(func.coalesce(cast(turn, BigInteger), _NEVER)), Folder.phase.desc(), Folder.scope_key
 
     async def _location(self, db, base, root=None):
         key = (self.fence.snapshot_id, self.generation, digest(base, base, 'tree'))
@@ -385,11 +396,47 @@ async def _show(db, p, lasting):
     return int(stored[0]), int(stored[1]), expected
 
 
-def _why(row):
+# context['turns'], while one backup does not get through the tree: the start of a folder's scope_key -> when its items were last asked
+# for; 0: the end of the time cut its list off, and it is first in the next backup; below 0: it was first and cut off again.
+_SHORT, _NEVER = 16, 1
+
+
+def _open(row):
+    return row.state in ('pending', 'reading')
+
+
+def _cut(row):
+    return row.state == 'unresolved' and ((row.evidence or {}).get('error') or {}).get('type') == ShareUsedUp.__name__
+
+
+def _too_large(row, turns):
+    turn = turns.get(row.scope_key[:_SHORT], _NEVER)
+    return turn < 0 and _open(row) or turn <= 0 and _cut(row) and row.page_ordinal > 0      # without a page Microsoft did not answer
+
+
+async def _turns(db, p, turns):
+    """For the next backup; {}: every folder of the tree had its turn in this one."""
+    folders = (await db.scalars(select(Folder).where(Folder.snapshot_id == p['sid'], Folder.capture_generation == p['gen'],
+        Folder.phase.in_(('tree', 'items', 'children')), Folder.state != 'excluded'))).all()
+    unknown = {key: turns[key] for key in turns if any(row.phase != 'items' and row.state != 'complete' for row in folders)}
+    folders = [row for row in folders if row.phase == 'items']
+    if not unknown and not any(_open(row) or _cut(row) for row in folders):
+        return {}
+    now, new = int(datetime.now(timezone.utc).timestamp() * 1000), {}
+    for row in folders:
+        key = row.scope_key[:_SHORT]
+        if not _open(row):
+            new[key] = -now if _too_large(row, turns) else 0 if _cut(row) and turns.get(key, _NEVER) > 0 else now
+        elif key in turns:
+            new[key] = turns[key]
+    return {**unknown, **new}
+
+
+def _why(row, turns):
     """The note for a folder that was not read to the end; None: it changed while it was read, which Recoverable Items do."""
     error = (row.evidence or {}).get('error') or {}
-    if row.state in ('pending', 'reading'):
-        return LEFT
+    if _open(row) or _cut(row):
+        return TOO_LARGE if _too_large(row, turns) else LEFT
     if row.phase == 'tree':
         return NOT_SHOWN if _lasting(error.get('status')) or error.get('type') == 'ArchivePageError' else LEFT
     if row.gap_kind == 'count_changed_during_repair':
@@ -397,7 +444,7 @@ def _why(row):
     return REFUSED if _lasting(error.get('status')) or row.terminal_page else LEFT
 
 
-async def _notes(db, p):
+async def _notes(db, p, turns):
     """{kind: {count (folders), missing (items known but not stored), reason, status, code, paths (3)}}, as ArchiveCapture.provider_gaps."""
     said = {}
 
@@ -410,7 +457,7 @@ async def _notes(db, p):
             Folder.phase.in_(('tree', 'items', 'children')), Folder.state != 'excluded',
             or_(Folder.state != 'complete', Folder.evidence['basis'].as_string() == 'lives_in_main')).order_by(Folder.display_path)):
         error = row.evidence.get('error') or {}
-        if kind := _why(row):
+        if kind := _why(row, turns):
             add(kind, row.display_path, max(0, (row.declared_count or 0) - row.observed_count) if row.phase == 'items' else 0, error.get('status'), error.get('code'))
     for path, code, failed, count in await db.execute(text(f"""SELECT i.display_path, i.receipt->'error'->>'code' AS code, i.state='failed' AS failed,
                 count(DISTINCT i.external_id) FROM archive_item_work i LEFT JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id
@@ -431,7 +478,7 @@ async def publish(db, snapshot):
     if not context:
         return {}
     p = {'sid': snapshot.id, 'gen': UUID(context['generation']), 'prior': context['prior_snapshot_id']}
-    whole, stored, own_notes = False, (0, 0, 0), snapshot.extra_data.get('archive_provider_gaps')
+    whole, stored, turns, own_notes = False, (0, 0, 0), context.get('turns', {}), snapshot.extra_data.get('archive_provider_gaps')
     # The next backup is compared with the one that has the most of the archive's own items (ArchiveCapture.baseline).
     lasting = snapshot.delta_tokens_json['files_succeeded'] >= (snapshot.extra_data['archive_capture'].get('baseline_count') or 0)
     await db.execute(text(_LINEAR))
@@ -439,10 +486,10 @@ async def publish(db, snapshot):
         async with db.begin_nested():
             if not context.get('compared'):
                 await _compare(db, {**p, 'own': UUID(snapshot.extra_data['archive_capture']['generation'])})
-            stored, notes, whole = await _show(db, p, lasting), await _notes(db, p), True
+            stored, notes, after, whole = await _show(db, p, lasting), await _notes(db, p, turns), await _turns(db, p, turns), True
     except Exception as exc:        # ours; the archive itself is published without it, and the next backup reads it again
         logger.warning('[ARCHIVE] recoverable_items_not_published snapshot_id=%s error=%s: %s', snapshot.id, type(exc).__name__, exc)
-        stored, notes = (0, 0, 0), {}
+        stored, notes, after = (0, 0, 0), {}, turns
     held, size = (await db.execute(text(f"""SELECT count(*) FILTER (WHERE {of_recoverable_items('v')}), COALESCE(sum(v.content_size), 0)
         FROM snapshot_items_effective(CAST(:sid AS uuid)) v"""), p)).one()
     await db.execute(text('SET LOCAL enable_nestloop = on'))
@@ -459,11 +506,12 @@ async def publish(db, snapshot):
         extra['chat_carry_forward_failed'] = True
         for mark in ('archive_read_where_listed', 'archive_items_named_elsewhere'):
             extra.pop(mark, None)
-    extra[KEY] = {**context, 'mailboxes': dict((await db.execute(text("""SELECT base_url, evidence->>'root' FROM archive_folder_work
+    extra[KEY] = {**context, 'turns': after, 'mailboxes': dict((await db.execute(text("""SELECT base_url, evidence->>'root' FROM archive_folder_work
         WHERE snapshot_id=:sid AND capture_generation=:gen AND phase='tree' AND state<>'excluded'"""), p)).all())}
-    if LEFT in notes and not snapshot.delta_tokens_json['files_failed']:
+    if notes.keys() & {LEFT, TOO_LARGE} and not snapshot.delta_tokens_json['files_failed']:
         extra['archive_recoverable_open'] = True        # PARTIAL, but complete as far as the archive itself is concerned:
-        extra['failure_reason'] = extra['degraded_reason'] = _OPEN.format(' except for what this backup names' if own_notes else '')
+        extra['failure_reason'] = extra['degraded_reason'] = _OPEN.format(' except for what this backup names' if own_notes else '',
+                                                                          _NEVER_FITS if TOO_LARGE in notes else _GOES_ON)
         # so is its stamp. 2 counts in a COMPLETED backup only, 1 in both (snapshot_reuse.valid_stamp_sql).
         await db.execute(text('UPDATE snapshots SET inventory_stamp=1 WHERE id=:sid AND inventory_stamp=2'), p)
     snapshot.extra_data = extra
