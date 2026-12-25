@@ -48,9 +48,13 @@ def buckets(store, monkeypatch):
         monkeypatch.setattr(router, "_transition_state", "stable")
         container, made, used = azure_storage_manager.get_container_name(str(store.tenant), workload), [], set()
         for n in range(count):
-            rid, jid, sid = uuid4(), uuid4(), uuid4()
+            jid, sid = uuid4(), uuid4()
             fields, data = make(n)
-            bucket = s3.shard_for(str(store.tenant), str(rid))._forced_bucket
+            while True:     # the buckets in turn: by chance all could be in one
+                rid = uuid4()
+                bucket = s3.shard_for(str(store.tenant), str(rid))._forced_bucket
+                if len(names) == 1 or bucket == names[n % len(names)]:
+                    break
             used.add(bucket)
             objects[bucket, container, f"p/{n}"] = data
             async with store.factory.begin() as db:
