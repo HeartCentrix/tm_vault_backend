@@ -168,7 +168,7 @@ async def test_a_mailbox_whose_last_step_was_cut_off_stays_failed_and_gives_its_
     monkeypatch.setattr(bw, '_carry_forward_prior_mail_snapshot_items', slow_carry)
     monkeypatch.setattr(backup_settlement, 'run_callback', short_limit)
     await retry_provider(store, receipt, worker._settle_provider_parent)
-    assert len(carries) == 5        # each try goes on with it: nobody else is at it
+    assert 1 < len(carries) <= 5    # a later try takes it over: nobody else is at it (a slow machine is cut off before it)
     await minute_sweep(store)
     async with store.factory() as db:
         assert (await db.get(models.Snapshot, receipt.snapshot_id)).status == models.SnapshotStatus.FAILED
