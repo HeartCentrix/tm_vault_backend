@@ -3344,7 +3344,7 @@ async def download_export_zip(
 async def _open_export(result, tenant_id, path, filename, raw, probe, details, record):
     from urllib.parse import quote
     from fastapi.responses import Response
-    from shared.azure_storage import azure_storage_manager
+    from shared.azure_storage import azure_storage_manager, content_size
 
     catalogue = result.get("chat_catalogue_format") == 1
     if catalogue:
@@ -3381,11 +3381,12 @@ async def _open_export(result, tenant_id, path, filename, raw, probe, details, r
             raise HTTPException(503, "Export storage unavailable. Please retry.")
         raise HTTPException(404, "Export file is unavailable.")
 
-    # Catalogue storage properties include encryption overhead. Raw exports
-    # may have no recorded source size, so fall back to the object metadata.
-    size = int(props["size"])
+    # What the download delivers, not what the store holds: an object encrypted at rest is larger than its content.
+    # The recorded size of a single file is the backup's receipt: another length means a damaged file.
     if catalogue or (raw and result.get("size_bytes")):
         size = int(result["size_bytes"])
+    else:
+        size = await content_size(shard, container, path, int(props["size"]))
     if size < 0 or (not raw and size == 0):
         raise HTTPException(502, "Invalid export size.")
     details["byteSize"] = size

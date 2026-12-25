@@ -69,3 +69,16 @@ def test_tampered_salt_fails():
 def test_key_id_must_be_16_bytes():
     with pytest.raises(ValueError):
         envelope.encrypt_blob(b"x", envelope.new_dek(), b"short")
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 4096, 1 << 20])
+def test_the_length_of_the_content_is_known_from_the_first_bytes_and_the_stored_length(chunk):
+    dek, kid = os.urandom(32), os.urandom(16)
+    for size in {0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk, 3 * chunk + 1, 100, 115}:
+        sealed = envelope.encrypt_blob(b"x" * size, dek, kid, chunk_size=chunk)
+        assert envelope.content_size(sealed[:envelope.SIZE_HEAD], len(sealed)) == size
+
+
+def test_the_length_of_an_object_that_is_not_encrypted_is_its_stored_length():
+    for data in (b"", b"PK", b"TMVE", b"x" * 200):
+        assert envelope.content_size(data[:envelope.SIZE_HEAD], len(data)) == len(data)
