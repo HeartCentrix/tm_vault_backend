@@ -44,7 +44,7 @@ _SEAWEED_BOTO_CONFIG = _BotoConfig(
 
 from shared.storage.base import BlobInfo, BlobProps
 from shared.storage.errors import BackendUnreachableError, ImmutableBlobError
-from shared.crypto import runtime as _crypto_runtime
+from shared.crypto import envelope, runtime as _crypto_runtime
 
 
 def _record_blob_write(encrypted: bool) -> None:
@@ -610,6 +610,20 @@ class SeaweedStore:
                 return False
             raise BackendUnreachableError(str(e)) from e
         return head[:4] == b"TMVE"
+
+    async def content_size(self, container, path, stored: int) -> int:
+        """How many bytes a download of this object of ``stored`` bytes delivers. The object itself tells whether it is
+        encrypted: the setting for new writes can have changed since."""
+        if stored < envelope.SIZE_HEAD:
+            return stored
+        try:
+            async with self._client_ctx() as s3:
+                obj = await s3.get_object(Bucket=self._bucket(container), Key=self._key(container, path),
+                                          Range=f"bytes=0-{envelope.SIZE_HEAD - 1}")
+                head = await obj["Body"].read()
+        except ClientError as e:
+            raise BackendUnreachableError(str(e)) from e
+        return envelope.content_size(head, stored)
 
     async def download(self, container, path) -> Optional[bytes]:
         bucket, key = self._bucket(container), self._key(container, path)

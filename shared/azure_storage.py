@@ -561,6 +561,13 @@ class AzureStorageShard:
         return {"success": False, "error": "Copy timed out", "status": "timeout"}
 
 
+async def content_size(shard, container: str, path: str, stored: int) -> int:
+    """How many bytes a download of this object delivers, given the size the store reports. An object encrypted at rest is
+    larger in the store than its content; only SeaweedStore encrypts."""
+    known = getattr(getattr(shard, "_store", None), "content_size", None)
+    return await known(container, path, stored) if known else stored
+
+
 class _StoreFacade:
     """Backward-compat shim: exposes AzureStorageShard-shaped methods
     (upload_blob, download_blob, get_blob_properties, etc.) backed by
