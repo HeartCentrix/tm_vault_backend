@@ -21125,7 +21125,7 @@ class BackupWorker:
                 if not (snap.extra_data or {}).get("mail_totals"):
                     items, size = await mail_totals(s, snap.id, snap.overlay_base_id, ("EMAIL_ATTACHMENT",))
                     new = await self._compute_snapshot_delta_from_prior(
-                        s, snap.id, resource_id, items, size, current_job_id=job_id)
+                        s, snap.id, resource_id, items, size, current_job_id=job_id, in_pieces=True)
                     await self._patch_snapshot_extra_data(snapshot_id, {"mail_totals": [items, size, *new]})
             await compact_mail_overlay(async_session_factory, resource_id, snapshot_id)
         except Exception as exc:
@@ -33694,6 +33694,7 @@ class BackupWorker:
         current_item_count: int,
         current_bytes_total: int,
         current_job_id: Optional[uuid.UUID] = None,
+        in_pieces: bool = False,
     ) -> Tuple[int, int]:
         """Return (new_item_count, bytes_added) for a settling snapshot.
 
@@ -33787,16 +33788,24 @@ class BackupWorker:
         # ponytail: a 4x size ratio picks the per-row probe over the anti-join, because the planner
         # cannot see the snapshot ids the function resolves in its initplan. Full-vs-full keeps the
         # anti-join (faster there). Upgrade: store exact effective sizes and let the planner cost it.
-        probe = own_only or 4 * int(current_item_count or 0) <= int(prior[1] or 0)
-        row = (await session.execute(
-            text(
+        # ``in_pieces``: a mailbox of any size, in the closing step that has to show progress (mail_overlay._pieces).
+        probe = in_pieces or own_only or 4 * int(current_item_count or 0) <= int(prior[1] or 0)
+        from shared.mail_overlay import _IN_PIECE, _pieces
+
+        async def at_once():
+            yield {}
+        new, size = 0, 0
+        async for piece in (_pieces(session.scalar, snapshot_id, *([overlay[0]] if overlay and overlay[0] and not own_only else []))
+                            if in_pieces else at_once()):
+            row = (await session.execute(text(
                 "SELECT "
                 "  count(*) FILTER (WHERE cur.item_type NOT IN "
                 "    ('CHAT_ATTACHMENT','EMAIL_ATTACHMENT','CHAT_HOSTED_CONTENT')), "
                 "  COALESCE(SUM(cur.content_size), 0) "
                 + ("FROM snapshot_items cur WHERE cur.snapshot_id = CAST(:cur AS uuid) AND " if own_only
                    else "FROM snapshot_items_effective(CAST(:cur AS uuid)) cur WHERE ")
-                + "NOT EXISTS ("
+                + (_IN_PIECE.format(a="cur") if in_pieces else "") +
+                "NOT EXISTS ("
                 "    SELECT 1 FROM snapshot_items_effective(CAST(:pri AS uuid)) pri "
                 "    WHERE pri.external_id = cur.external_id "
                 "      AND pri.item_type = cur.item_type "
@@ -33809,10 +33818,9 @@ class BackupWorker:
                 # OFFSET 0 keeps the probe a per-row subplan: the row's key then reaches the function's
                 # UNION ALL as an index condition. As an anti-join it scanned the prior's whole inventory.
                 + (" OFFSET 0)" if probe else ")")
-            ),
-            {"cur": str(snapshot_id), "pri": str(prior_id)},
-        )).first()
-        return int(row[0] or 0), int(row[1] or 0)
+            ), {"cur": str(snapshot_id), "pri": str(prior_id), **piece})).first()
+            new, size = new + int(row[0] or 0), size + int(row[1] or 0)
+        return new, size
 
     async def _stamp_resource_from_snapshot_row(
         self, session: AsyncSession, resource: Resource,

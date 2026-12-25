@@ -1417,13 +1417,14 @@ async def test_a_long_closing_step_is_left_to_the_worker_that_is_at_it(vault, mo
             await backup_settlement.progressed()
         return await carry(**kwargs)
     monkeypatch.setattr(vault.mod, "_carry_forward_prior_mail_snapshot_items", long)
+    other = ProviderWorkRunner(vault.store.factory, vault.worker.resume_provider_work, vault.worker._settle_provider_parent)
+    permits = other.budget.control._value
     run = asyncio.create_task(vault.run())
     while not entered:
         await asyncio.sleep(0.05)
     started = asyncio.get_running_loop().time()
-    other = ProviderWorkRunner(vault.store.factory, vault.worker.resume_provider_work, vault.worker._settle_provider_parent)
     await asyncio.sleep(0.2)
-    assert vault.runner.budget.control._value == other.budget.control._value, "the renewals of all turns wait for these few permits"
+    assert vault.runner.budget.control._value == permits, "the renewals of all turns wait for these few permits"
     tried = 0
     while tried < 8 or asyncio.get_running_loop().time() - started < 3:       # longer than the step's limit of two seconds
         async with vault.store.factory.begin() as db:
@@ -1582,14 +1583,14 @@ async def test_the_older_build_wrote_the_status_first_and_the_carry_is_still_hel
     copy, copied_at = vault.mod._carry_forward_prior_mail_snapshot_items, []
 
     async def noted(**kwargs):
-        copied_at.append(vault.turns)
+        copied_at.append(vault.turns * vault.later + asyncio.get_running_loop().time())
         return await copy(**kwargs)
     monkeypatch.setattr(vault.mod, "_carry_forward_prior_mail_snapshot_items", noted)
 
     interrupted = await vault.run()
 
     assert vault.stops == 1 and (interrupted.status, interrupted.job) == ("COMPLETED", "COMPLETED")
-    assert copied_at[1] - copied_at[0] >= 4, "taken over before the 60 seconds were gone"
+    assert copied_at[1] - copied_at[0] >= 58, "taken over before the 60 seconds were gone"
     await the_next_backups_are_right(vault, monkeypatch, interrupted, start, before)
 
 
