@@ -105,7 +105,7 @@ class _ScheduledRun:
         return AuditEvent(
             action="RETENTION_RUN", actor_type="SYSTEM", tenant_id=self.tenant_id, org_id=self.org_id,
             resource_type="TENANT", resource_name=str(self.tenant_id),
-            outcome="FAILURE" if failed else "WARNING" if warning else "SUCCESS",
+            outcome="FAILURE" if failed or counts.get("failed_resources") else "WARNING" if warning else "SUCCESS",
             details={"run_id": self.id, "started_at": self.started, "dry_run": False,
                      "checked_resources": 0, "deleted_snapshots": 0, **counts,
                      "committed_batches_only": failed},
@@ -1428,6 +1428,8 @@ async def _iter_tenant_resources(
             select(Resource).where(Resource.id.in_(ids)).order_by(Resource.id)
         )).scalars().all()
         for res in rows:
+            session.expunge(res)    # a rollback would expire those still to come
+        for res in rows:
             yield res
         if len(ids) < size:
             return
@@ -1456,6 +1458,8 @@ async def enforce_retention_for_tenant(
     pol_rows = (await session.execute(
         select(SlaPolicy).where(SlaPolicy.tenant_id == tenant_id)
     )).scalars().all()
+    for p in pol_rows:
+        session.expunge(p)      # a rollback for one resource would expire them for the others
     policies_by_id = {p.id: p for p in pol_rows}
     default_policy = next((p for p in pol_rows if p.is_default), None)
 
@@ -1477,15 +1481,16 @@ async def enforce_retention_for_tenant(
     # any concurrent writers for the duration of the sweep.
     since_commit = 0
 
-    async for res in _iter_tenant_resources(session, tenant_id):
+    async def prune(res) -> bool:
+        """One resource. True when its backups were looked at."""
         stats["checked_resources"] += 1
         policy = policies_by_id.get(res.sla_policy_id) or default_policy
         if policy is None:
             stats["without_policy"] = stats.get("without_policy", 0) + 1
-            continue
+            return False
         if _is_on_hold(policy):
             stats["held"] += 1
-            continue
+            return False
 
         # Snapshots per resource are bounded (a single resource's
         # retention window) — load them in full, but only one resource
@@ -1494,7 +1499,7 @@ async def enforce_retention_for_tenant(
             select(Snapshot).where(Snapshot.resource_id == res.id)
         )).scalars().all()
         if not snaps:
-            continue
+            return False
 
         # Counter truth BEFORE any keep-set decision. Every selector below
         # reads item_count / bytes_total as its evidence of content, and
@@ -1579,12 +1584,26 @@ async def enforce_retention_for_tenant(
             stats["deferred_snapshots"] = stats.get("deferred_snapshots", 0) + deferred
         stats["deleted_snapshots"] += deleted
         stats["kept_snapshots"] += len(snaps) - deleted
+        return True
 
-        since_commit += 1
-        if since_commit >= RETENTION_COMMIT_EVERY:
-            await session.commit()
-            if run:
-                run.committed = stats.copy()
+    async for res in _iter_tenant_resources(session, tenant_id):
+        before = stats.copy()
+        try:
+            since_commit += await prune(res)
+            # What was deleted is committed at once: the failure of a later resource must not bring it back.
+            if since_commit >= RETENTION_COMMIT_EVERY or stats["deleted_snapshots"] > before["deleted_snapshots"]:
+                await session.commit()
+                if run:
+                    run.committed = stats.copy()
+                since_commit = 0
+        except Exception as exc:
+            print(f"[RETENTION] ERROR tenant={tenant_id} resource={res.id}: its backups stay, the next pass tries again: "
+                  f"{type(exc).__name__}: {exc}")
+            await session.rollback()
+            await session.execute(text("SELECT 1"))     # no database: that ends the sweep, it is not this resource's fault
+            stats.clear()
+            stats.update(before, checked_resources=before["checked_resources"] + 1,
+                         failed_resources=before.get("failed_resources", 0) + 1)
             since_commit = 0
 
     if run:

@@ -160,6 +160,9 @@ class _FakeSession:
             return _FakeResult(self._snaps.get(rid, []))
         return _FakeResult([])
 
+    def expunge(self, row):
+        pass
+
     async def commit(self):
         self.commits += 1
 

@@ -52,13 +52,22 @@ async def test_scheduled_run_correlates_actions_in_list_and_csv(db, monkeypatch)
     assert "".join([part async for part in scoped.body_iterator]) == body
 
 
-async def test_failure_after_checkpoint_excludes_rolled_back_batch(db, monkeypatch):
+@pytest.mark.parametrize("fails", ["the second resource", "the sweep"])
+async def test_failure_after_checkpoint_excludes_rolled_back_batch(db, monkeypatch, fails):
     monkeypatch.setattr(rc.settings, "RETENTION_DELETE_ENABLED", True)
     monkeypatch.setattr(rc, "RETENTION_COMMIT_EVERY", 1)
     _, first = await _history(db)
     _, second = await _history(db)
-    original = rc._delete_snapshots
+    original, resources = rc._delete_snapshots, rc._iter_tenant_resources
     calls = []
+
+    async def ends(session, tenant_id):
+        async for resource in resources(session, tenant_id):
+            yield resource
+            if calls:
+                raise RuntimeError("private provider details")
+    if fails == "the sweep":
+        monkeypatch.setattr(rc, "_iter_tenant_resources", ends)
 
     async def interrupt(session, ids, **kwargs):
         count = await original(session, ids, **kwargs)
@@ -69,16 +78,18 @@ async def test_failure_after_checkpoint_excludes_rolled_back_batch(db, monkeypat
 
     monkeypatch.setattr(rc, "_delete_snapshots", interrupt)
     results = await rc.enforce_retention_all_tenants(db.factory)
-    assert "error" in results[str(db.tenant)]
+    assert ("error" in results[str(db.tenant)]) == (fails == "the sweep")
     rows = await _events(db)
     run, = [e for e in rows if e.action == "RETENTION_RUN"]
+    assert run.details.get("failed_resources", 0) == int(fails == "the second resource")
     deletion, = [e for e in rows if e.action == "RETENTION_SNAPSHOT_DELETED"]
     assert run.outcome == "FAILURE" and run.details["deleted_snapshots"] == 1
     assert run.details["run_id"] == deletion.details["run_id"]
     assert "private" not in str(run.details)
-    assert deletion.snapshot_id == calls[0] and set(calls) == {first[1], second[1]}
+    assert deletion.snapshot_id == calls[0]
+    other, = {first[1], second[1]} - {calls[0]}
     async with db.factory() as session:
-        assert await session.get(m.Snapshot, calls[1]) is not None
+        assert await session.get(m.Snapshot, other) is not None
 
 
 async def test_deferred_run_is_visible_without_a_deletion(db, monkeypatch):
