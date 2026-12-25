@@ -67,6 +67,7 @@ def folder_facts(row, stage, recorded_as=None):
     counts = evidence.get("count_reconciliation") or {}
     error = evidence.get("error") or {}
     delta = evidence.get("delta_repair") or {}
+    tracked, proof = evidence.get("tracked") or {}, evidence.get("proof") or {}
     path = _path_label(row)
     info = {
         "snapshot_id": str(row.snapshot_id),
@@ -100,6 +101,12 @@ def folder_facts(row, stage, recorded_as=None):
         "delta_attempts": delta.get("attempts"),
         "delta_outcome": _label(delta.get("outcome")),
         "delta_reason": _label(delta.get("reason")),
+        "tracked_outcome": _label(tracked.get("outcome")),
+        "tracked_reason": _label(tracked.get("reason")),
+        "tracked_status": tracked.get("status"),
+        "tracked_named": tracked.get("named"),
+        "proof_counted": proof.get("counted"),
+        "proof_named": proof.get("again"),
     }
     info.update({name: counts.get(name) for name in (
         "original_observed", "original_count", "refreshed_count", "final_count",

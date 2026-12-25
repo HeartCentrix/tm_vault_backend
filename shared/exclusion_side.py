@@ -32,10 +32,13 @@ _SAYS_IT = {
     "attachment_list_empty": (MICROSOFT, "mail", "whose attachments Microsoft does not list"),
     "link_no_link": (MICROSOFT, "link", "Microsoft gives no address for"),
     "archive_count_gap": (MICROSOFT, "folder", "of the Online Archive where Microsoft counts more than it lists"),
+    "archive_item_refused": (MICROSOFT, "folder", "of the Online Archive with items Microsoft names but does not hand out"),
     "archive_count_unverified": (MICROSOFT, "folder", "of the Online Archive where Microsoft counts more than it lists"),
     **dict.fromkeys(("archive_list_refused", "folder_list_refused", "archive_list_unusable", "folder_list_unusable"),
                     (MICROSOFT, "folder", "tree of the Online Archive whose complete list Microsoft does not give")),
     **dict.fromkeys(("archive_folder_unplaced", "folder_unplaced"), (MICROSOFT, "folder", "of the Online Archive that Microsoft names without their place")),
+    "archive_recoverable_not_given": (MICROSOFT, "folder", "with the Recoverable Items of the Online Archive that Microsoft does not show"),
+    "archive_recoverable_refused": (MICROSOFT, "folder", "in the Recoverable Items of the Online Archive that Microsoft does not hand out completely"),
     "chat_refused": (MICROSOFT, "chat", "refused by Microsoft"),
     "chat_external": (MICROSOFT, "chat", "hosted by another organization"),
     # this backup's own unfinished work, done again by the next run
@@ -53,6 +56,8 @@ _SAYS_IT = {
     "permission_missing": (TENANT, "item", "the backup app has no permission to read"),
     "power_bi_admin_setting": (TENANT, "workspace", "whose permissions and lineage a Power BI tenant setting keeps closed"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
+    "archive_recoverable_left": (BACKUP, "folder", "in the Recoverable Items of the Online Archive not read completely"),
+    "archive_recoverable_too_large": (BACKUP, "folder", "in the Recoverable Items of the Online Archive too large to be listed in one backup"),
     "folder_list_unanswered": (BACKUP, "folder", "tree of the Online Archive whose complete list Microsoft did not answer"),
     "unlisted": (UNCLASSIFIED, "file", "counted without a stored reason"),
     **dict.fromkeys((

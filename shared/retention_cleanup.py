@@ -392,7 +392,9 @@ def _restore_rank(s: Snapshot) -> int:
     """
     if not _is_restorable(s):
         return 1
-    return 3 if _enum_val(getattr(s, "status", None)) == SnapshotStatus.COMPLETED.value else 2
+    # PARTIAL for the archive's Recoverable Items only (archive_recoverable.publish): all of the archive itself is in it.
+    return 3 if (_enum_val(getattr(s, "status", None)) == SnapshotStatus.COMPLETED.value
+                 or (getattr(s, "extra_data", None) or {}).get("archive_recoverable_open")) else 2
 
 
 def _bucket_candidates(snapshots: List[Snapshot]) -> List[Snapshot]:
@@ -995,8 +997,9 @@ async def _delete_snapshots(
     for sid in ids:
         heir = await _rehydrate_reuse_heir(session, sid, doomed_ids=doomed)
         if heir is None and sid in shown:
-            # A PARTIAL pointer never takes over: an older build would measure its next run by it. One set of rows is held
-            # either way. This one goes when the last backup that shows it does, or when the first that is left is COMPLETED.
+            # A PARTIAL pointer never takes over, except one whose Recoverable Items only are open (it carries the mark for
+            # older builds): an older build would measure its next run by it. One set of rows is held either way. This one goes
+            # when the last backup that shows it does, or when the first that is left may take over.
             logger.warning("[retention] snapshot=%s kept beyond its window: backups that are kept show its rows and "
                            "none may take them over", sid)
             doomed.discard(sid)
@@ -1125,11 +1128,13 @@ async def _rehydrate_reuse_heir(
 
     The heir MUST be COMPLETED: step 4 repoints descendants'
     ``reuse_of_snapshot_id`` at it, and validate_snapshot_reuse_target()
-    (shared/database.py) rejects a parent that is not COMPLETED, or not
-    older than its child. When the first surviving descendant is not
-    COMPLETED this returns None: _delete_snapshots then keeps the doomed row,
-    and any other caller's DELETE is refused by the reuse self-FK's ON DELETE
-    RESTRICT — loud, and the data stays put.
+    (shared/database.py) rejects a parent that is not COMPLETED, unless the
+    descendant says so (step 4), or not older than its child. PARTIAL for an
+    archive's Recoverable Items only counts as COMPLETED here: its own
+    inventory is whole. When the first surviving descendant is neither this
+    returns None: _delete_snapshots then keeps the doomed row, and any other
+    caller's DELETE is refused by the reuse self-FK's ON DELETE RESTRICT —
+    loud, and the data stays put.
 
     Returns the heir's id (when rehydration happened) or None
     (doomed_id had no surviving descendants).
@@ -1150,7 +1155,7 @@ async def _rehydrate_reuse_heir(
            AND reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:did AS UUID)
            AND id <> ALL(CAST(:doomed AS UUID[]))
-           AND status::text = 'COMPLETED'
+           AND (status::text = 'COMPLETED' OR status::text = 'PARTIAL' AND extra_data->>'archive_recoverable_open' = 'true')
          ORDER BY COALESCE(started_at, created_at) ASC
          LIMIT 1
          FOR UPDATE
@@ -1260,7 +1265,11 @@ async def _rehydrate_reuse_heir(
                    WHEN reuse_of_snapshot_id = CAST(:did AS UUID) THEN CAST(:heir AS UUID)
                    ELSE reuse_of_snapshot_id
                END,
-               reuse_chain_root_id = CAST(:heir AS UUID)
+               reuse_chain_root_id = CAST(:heir AS UUID),
+               -- validate_snapshot_reuse_target() lets a pointer at a PARTIAL snapshot pass only with this marker
+               extra_data = CASE WHEN (SELECT h.status::text FROM snapshots h WHERE h.id = CAST(:heir AS UUID)) = 'PARTIAL'
+                   THEN (COALESCE(extra_data::jsonb, '{}'::jsonb) || jsonb_build_object('archive_reused_partial_prior', CAST(:heir AS TEXT)))::json
+                   ELSE extra_data END
          WHERE reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:heir AS UUID)
            AND id <> ALL(CAST(:doomed AS UUID[]))

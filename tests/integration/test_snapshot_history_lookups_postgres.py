@@ -571,7 +571,8 @@ def _old_archive_backup():
 
 
 def _old_archive_capture():
-    return ('''SELECT s.id, s.item_count FROM snapshots s
+    # 0: the items its last listings left out (items_left_out); no backup here has any
+    return ('''SELECT s.id, s.item_count, 0 FROM snapshots s
                 WHERE s.resource_id=:rid AND s.id<>:tsid AND ''' + _old_copy_eligible() + '''
                 AND (s.overlay_base_id IS NOT NULL
                      OR EXISTS (SELECT 1 FROM snapshot_items i WHERE i.snapshot_id=s.id AND i.item_type='ARCHIVE_ITEM'))

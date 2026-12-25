@@ -366,7 +366,7 @@ async def test_stale_source_capture_cannot_attach_first_intent_to_replacement_wo
     worker.worker_id = "stale-capture-worker"
     try:
         with pytest.raises(copy_workflow.CopyWorkConflict):
-            await worker.backup_archive(object(), SimpleNamespace(id=store.resource), captured_snapshot,
+            await worker.backup_archive(object(), SimpleNamespace(id=store.resource, sla_policy_id=None), captured_snapshot,
                                         SimpleNamespace(id=store.tenant), {"partitionId": str(pid)} if pid else {})
     finally:
         if pid:

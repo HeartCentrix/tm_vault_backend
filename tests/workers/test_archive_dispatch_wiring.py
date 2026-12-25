@@ -58,6 +58,8 @@ async def test_bulk_and_single_archive_routes_share_pipeline_and_snapshot(monkey
     worker.complete_snapshot = AsyncMock()
     worker._stamp_resource_from_snapshot_row = AsyncMock()
     worker.fail_snapshot = AsyncMock()
+    monkeypatch.setenv("ARCHIVE_RECOVERABLE_ITEMS", "true")
+    worker.get_sla_policy = AsyncMock(return_value=SimpleNamespace(backup_exchange_recoverable=force_full))
 
     assert worker._HANDLER_TABLE["USER_ARCHIVE"] == "backup_archive"
     assert await worker._backup_resource_group([resource], tenant, message, "job") == result
@@ -66,6 +68,8 @@ async def test_bulk_and_single_archive_routes_share_pipeline_and_snapshot(monkey
     run.assert_awaited_once_with(
         graph, resource, snapshot, tenant, worker_id="archive-test", force_full=force_full,
         archive_fence=ArchiveFence("snapshot", "job", "resource", "tenant", 7, None), copy_capture=None,
+        recoverable=force_full,     # as the policy says; here simply another value per case
     )
+    worker.get_sla_policy.assert_awaited_once_with(resource, message)
     worker.complete_snapshot.assert_awaited_once()
     worker.fail_snapshot.assert_not_awaited()

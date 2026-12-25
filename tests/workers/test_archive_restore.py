@@ -15,7 +15,7 @@ import pytest
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 _WORKER = _ROOT / "workers" / "restore-worker"
-for _p in (str(_ROOT), str(_WORKER)):
+for _p in (str(_ROOT), str(_WORKER), str(pathlib.Path(__file__).parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -475,3 +475,130 @@ async def test_resumed_run_resends_a_pending_item_that_did_not_land(monkeypatch)
     out = await ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), receipts=rec).run(_ided("a", "b", "c"))
     assert out == {"created": 3, "failed": 0}
     assert len(calls) == 2 and len(folder) == 3      # b resent, c imported, one copy each
+
+
+@pytest.fixture
+def mailboxes(monkeypatch):
+    """The archive "MBX" and the active mailbox of user u1. ``refuses``: the mailbox that takes no import session;
+    ``no_folders``: the active mailbox's folders cannot be listed; ``last``: imports after which the session is refused."""
+    seen = {"imports": [], "sessions": [], "prepared": [], "refuses": None, "no_folders": None}
+
+    async def session(gc, mailbox_id, **kw):
+        seen["sessions"].append(mailbox_id)
+        if mailbox_id == seen["refuses"]:
+            raise RuntimeError("403 ErrorAccessDenied")
+        return ("https://o/import", seen.get("expires", "2999-01-01T00:00:00Z"))
+
+    async def import_item(post_json, url, folder_id, blob, **kw):
+        seen["imports"].append((blob, folder_id))
+        if len(seen["imports"]) == seen.get("last"):
+            seen["refuses"] = "MBX-primary"
+        return {"itemId": blob}
+
+    async def prepare(self, user_id, name):
+        seen["prepared"].append((user_id, name))
+        if seen["no_folders"]:
+            raise seen["no_folders"]
+        return "MBX-primary", "VISIBLE"
+    monkeypatch.setattr(archive_graph, "create_import_session", session)
+    monkeypatch.setattr(archive_graph, "import_item", import_item)
+    monkeypatch.setattr(ar.ArchiveRestoreEngine, "_prepare_primary_folder", prepare)
+    return seen
+
+
+def _deleted(name, folder="RI-Deletions"):
+    item = _Item(name, folder, blob=name.encode())
+    item.extra_data["source_mailbox"] = "recoverable"
+    item.id, item.folder_path = name, "/Recoverable Items/Deletions"
+    return item
+
+
+def _restore(items, **kw):
+    return ar.ArchiveRestoreEngine(object(), download_blob=_dl(None), post_json=None).run(items, **kw)
+
+
+@pytest.mark.asyncio
+async def test_recoverable_items_restore_to_a_visible_folder_of_the_active_mailbox_after_the_rest(mailboxes):
+    """In place would put them back into the archive's Recoverable Items, which no mail client shows
+    (dev tenant 2026-12-24: Microsoft takes the import there, HTTP 200)."""
+    items = [_deleted("gone"), _Item("a", "F1", blob=b"a")]
+    assert await _restore(items, user_id="u1") == {"created": 2, "failed": 0}
+    assert mailboxes["imports"] == [(b"a", "F1"), (b"gone", "VISIBLE")]
+    assert mailboxes["prepared"] == [("u1", "Recoverable Items")] and mailboxes["sessions"] == ["MBX", "MBX-primary"]
+    # A folder the operator chose takes everything, as before.
+    mailboxes["imports"].clear(), mailboxes["prepared"].clear()
+    assert await _restore(items, user_id="u1", target_folder="/Case 7") == {"created": 2, "failed": 0}
+    assert {folder for _, folder in mailboxes["imports"]} == {"VISIBLE"} and mailboxes["prepared"] == [("u1", "Case 7")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [{"refuses": "MBX-primary"}, {"no_folders": RuntimeError("503")}], ids=["no session", "no folders"])
+async def test_an_active_mailbox_that_takes_nothing_costs_only_the_recoverable_items(mailboxes, fault):
+    from shared import restore_passes
+    mailboxes.update(fault)
+    restore_passes.bind_job("job", None)
+    assert await _restore([_deleted("x"), _Item("a", "F1", blob=b"a"), _Item("b", "F2", blob=b"b"), _deleted("y")], user_id="u1") == {"created": 2, "failed": 2}
+    assert mailboxes["imports"] == [(b"a", "F1"), (b"b", "F2")]
+    assert [(f["external_id"], "RuntimeError" in f["reason"]) for f in restore_passes.failed_items()] == [("x", True), ("y", True)]
+
+
+@pytest.mark.asyncio
+async def test_what_was_restored_before_the_active_mailbox_refused_is_counted(mailboxes):
+    mailboxes.update(expires="2000-01-01T00:00:00Z", last=2)        # the session is renewed for every item
+    assert await _restore([_deleted("x"), _deleted("y"), _deleted("z")], user_id="u1") == {"created": 2, "failed": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [None, "/Case 7"])
+async def test_without_an_active_mailbox_recoverable_items_are_not_put_where_nobody_sees_them(mailboxes, target):
+    from shared import restore_passes
+    restore_passes.bind_job("job", None)
+    assert await _restore([_deleted("gone"), _Item("a", "F1", blob=b"a")], user_id=None, target_folder=target) == {"created": 1, "failed": 1}
+    assert mailboxes["imports"] == [(b"a", "F1")]
+    assert ["no known active mailbox" in f["reason"] for f in restore_passes.failed_items()] == [True]
+
+
+@pytest.mark.parametrize("item_ids,folders,asked", [
+    ([], [], False), (None, None, False), ([], ["/"], False), (["a"], [], False), ([], ["/Inbox"], False), ([], ["/", "/Inbox"], False),
+    (["gone"], [], True), ([], ["/Recoverable Items"], True), ([], ["/Recoverable Items/"], True), ([], ["Recoverable Items/Deletions"], True),
+    ([], ["/Recoverable Items/Purges"], False), ([], ["/Recover"], False)])
+def test_recoverable_items_are_restored_only_when_asked_for(item_ids, folders, asked):
+    ordinary, deleted = _Item("a", "F1"), _deleted("gone")
+    ordinary.id, ordinary.folder_path = "a", "/Inbox"
+    assert ar.without_recoverable_items([ordinary, deleted], item_ids, folders) == ([ordinary, deleted] if asked else [ordinary])
+
+
+@pytest.mark.parametrize("chosen,imported", [({}, [b"a"]), ({"itemIds": ["gone"]}, [b"a", b"gone"])], ids=["whole archive", "chosen"])
+def test_a_restore_of_the_whole_archive_leaves_them_out_and_says_so(mailboxes, monkeypatch, chosen, imported):
+    import asyncio
+    import uuid
+    from types import SimpleNamespace
+    from test_restore_throttle_passes import _worker_module
+    main = _worker_module()
+    monkeypatch.setitem(sys.modules, "archive_restore", ar)
+    rid, tid = uuid.uuid4(), uuid.uuid4()
+    resource = SimpleNamespace(id=rid, tenant_id=tid, type=SimpleNamespace(value="USER_ARCHIVE"), extra_data={"user_id": "u1"}, external_id="MBX")
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id = "test"
+
+    async def blob(it):
+        return it._blob
+    worker._download_archive_blob = blob
+
+    class Session:
+        async def get(self, model, key):
+            return {rid: resource, tid: SimpleNamespace(id=tid)}.get(key) or SimpleNamespace(resource_id=rid)
+
+    async def graph_client(tenant):
+        return SimpleNamespace()
+    worker.get_graph_client = graph_client
+    items = [_Item("a", "F1", blob=b"a"), _deleted("gone")]
+    items[0].id, items[0].folder_path = "a", "/Inbox"
+    for item in items:
+        item.item_type, item.snapshot_id, item.name = "ARCHIVE_ITEM", "s", item.external_id
+    result = asyncio.run(worker.restore_in_place(Session(), items, chosen, {}))
+    assert [b for b, _ in mailboxes["imports"]] == imported
+    assert (result["restored_count"], result["failed_count"]) == (len(imported), 0)
+    said = [a for a in result["manual_actions"] if "Recoverable Items" in a]
+    assert said == ([] if chosen else ["1 item(s) from the archive's Recoverable Items were not restored: a restore brings them back "
+                                       "only when they or their folder are selected."])
