@@ -118,7 +118,7 @@ async def group(store, rw, monkeypatch):  # noqa: F811
         assert result["output_mode"] == "zip"
         z = zipfile.ZipFile(io.BytesIO(blobs.objects[result["container"], result["blob_path"]]))
         return result, {n: z.read(n) for n in z.namelist() if n != "_MANIFEST.json"}
-    return SimpleNamespace(settled=settled, post=post, attachments=attachments, download=download, blobs=blobs, container=container)
+    return SimpleNamespace(settled=settled, row=row, post=post, attachments=attachments, download=download, blobs=blobs, container=container)
 
 
 def _parts(eml):

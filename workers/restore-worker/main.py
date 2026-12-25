@@ -3980,6 +3980,8 @@ class RestoreWorker:
             if item_type.startswith("POWER_FLOW"): return "power-automate"
             if item_type.startswith("POWER_DLP"): return "power-dlp"
             if item_type.startswith("ARCHIVE_"): return "archive"  # archive_backup.ARCHIVE_WORKLOAD
+            if item_type.startswith("PLANNER_"): return "planner"
+            if item_type.startswith("TODO_"): return "todo"
             return "files"
 
         # Per-request export-format selector. Calendar uses ICS | CSV
@@ -4119,6 +4121,12 @@ class RestoreWorker:
                     elif item.item_type.startswith("POWER_DLP"):
                         zip_file.writestr(
                             f"power_dlp/{item.external_id}.json",
+                            json.dumps(raw_data, indent=2),
+                        )
+                    elif item.item_type.startswith(("PLANNER_", "TODO_")):
+                        zip_file.writestr(
+                            f"{_workload_for_item(item.item_type)}/{item.item_type}/"
+                            f"{_safe_name(item.name)[:80]} {_safe_name(item.external_id)}.json",
                             json.dumps(raw_data, indent=2),
                         )
                     else:
