@@ -626,6 +626,39 @@ def _all_day_in_series_zone(series: dict, payload: dict) -> dict:
 # A time zone somebody made himself. Microsoft hands it out like this and refuses it back (400, real tenant 2026-12-25).
 _LOST_ZONE = "tzone://Microsoft/Custom"
 
+# Windows' names (Microsoft 365 uses them) of the zones that changed their clock at any time since 2015, after Unicode's
+# windowsZones list. Present names only: the image has no zone files for old ones (Europe/Kiev).
+_CLOCK_CHANGING_ZONES = {
+    "AUS Eastern Standard Time": "Australia/Sydney", "Alaskan Standard Time": "America/Anchorage", "Alberta Standard Time": "America/Edmonton",
+    "Aleutian Standard Time": "America/Adak", "Altai Standard Time": "Asia/Barnaul", "Astrakhan Standard Time": "Europe/Astrakhan",
+    "Atlantic Standard Time": "America/Halifax", "Azerbaijan Standard Time": "Asia/Baku", "Azores Standard Time": "Atlantic/Azores",
+    "British Columbia Standard Time": "America/Vancouver", "Cen. Australia Standard Time": "Australia/Adelaide",
+    "Central Brazilian Standard Time": "America/Cuiaba", "Central Europe Standard Time": "Europe/Budapest",
+    "Central European Standard Time": "Europe/Warsaw", "Central Standard Time": "America/Chicago",
+    "Central Standard Time (Mexico)": "America/Mexico_City", "Chatham Islands Standard Time": "Pacific/Chatham",
+    "Cuba Standard Time": "America/Havana", "E. Europe Standard Time": "Europe/Chisinau", "E. South America Standard Time": "America/Sao_Paulo",
+    "Easter Island Standard Time": "Pacific/Easter", "Eastern Standard Time": "America/New_York", "Eastern Standard Time (Mexico)": "America/Cancun",
+    "Egypt Standard Time": "Africa/Cairo", "FLE Standard Time": "Europe/Kyiv", "Fiji Standard Time": "Pacific/Fiji",
+    "GMT Standard Time": "Europe/London", "GTB Standard Time": "Europe/Bucharest", "Greenland Standard Time": "America/Nuuk",
+    "Haiti Standard Time": "America/Port-au-Prince", "Iran Standard Time": "Asia/Tehran", "Israel Standard Time": "Asia/Jerusalem",
+    "Jordan Standard Time": "Asia/Amman", "Lord Howe Standard Time": "Australia/Lord_Howe", "Magadan Standard Time": "Asia/Magadan",
+    "Magallanes Standard Time": "America/Punta_Arenas", "Manitoba Standard Time": "America/Winnipeg", "Middle East Standard Time": "Asia/Beirut",
+    "Montevideo Standard Time": "America/Montevideo", "Morocco Standard Time": "Africa/Casablanca", "Mountain Standard Time": "America/Denver",
+    "Mountain Standard Time (Mexico)": "America/Mazatlan", "N. Central Asia Standard Time": "Asia/Novosibirsk",
+    "Namibia Standard Time": "Africa/Windhoek", "New Zealand Standard Time": "Pacific/Auckland", "Newfoundland Standard Time": "America/St_Johns",
+    "Norfolk Standard Time": "Pacific/Norfolk", "North Korea Standard Time": "Asia/Pyongyang", "Pacific SA Standard Time": "America/Santiago",
+    "Pacific Standard Time": "America/Los_Angeles", "Pacific Standard Time (Mexico)": "America/Tijuana", "Paraguay Standard Time": "America/Asuncion",
+    "Qyzylorda Standard Time": "Asia/Qyzylorda", "Romance Standard Time": "Europe/Paris", "Saint Pierre Standard Time": "America/Miquelon",
+    "Sakhalin Standard Time": "Asia/Sakhalin", "Samoa Standard Time": "Pacific/Apia", "Sao Tome Standard Time": "Africa/Sao_Tome",
+    "Saratov Standard Time": "Europe/Saratov", "South Sudan Standard Time": "Africa/Juba", "Sudan Standard Time": "Africa/Khartoum",
+    "Syria Standard Time": "Asia/Damascus", "Tasmania Standard Time": "Australia/Hobart", "Tomsk Standard Time": "Asia/Tomsk",
+    "Tonga Standard Time": "Pacific/Tongatapu", "Transbaikal Standard Time": "Asia/Chita", "Turkey Standard Time": "Europe/Istanbul",
+    "Turks And Caicos Standard Time": "America/Grand_Turk", "US Eastern Standard Time": "America/Indiana/Indianapolis",
+    "Ulaanbaatar Standard Time": "Asia/Ulaanbaatar", "Venezuela Standard Time": "America/Caracas", "Volgograd Standard Time": "Europe/Volgograd",
+    "W. Europe Standard Time": "Europe/Berlin", "W. Mongolia Standard Time": "Asia/Hovd", "West Bank Standard Time": "Asia/Hebron",
+    "Yukon Standard Time": "America/Whitehorse",
+}
+
 
 def _series_zone(event: dict) -> str:
     return ((event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone") or ""
@@ -635,15 +668,14 @@ def _zone_that_fits(series: dict, starts: List[dict], zones: List[str]) -> Optio
     """The first of ``zones`` (Windows names) that explains the days of a series whose own zone is lost: on its first day's
     date, every day at the same time of day, also right before and after a clock change. Without a clock change between
     its days nothing tells the zones apart: None."""
-    from tzlocal.windows_tz import win_tz   # Windows name -> IANA name; installed with APScheduler
     starts = [series.get("start"), *starts]
     if not all(at and at.get("dateTime") and at.get("timeZone") == "UTC" for at in starts):     # Microsoft's answer to the backup
         return None
     days = [datetime.fromisoformat(at["dateTime"][:19]).replace(tzinfo=timezone.utc) for at in starts]
     for name in zones:
         try:
-            zone = ZoneInfo(win_tz.get(name, name))
-        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo(_CLOCK_CHANGING_ZONES.get(name, name))
+        except (ZoneInfoNotFoundError, ValueError, OSError):     # not in the list, or no zone data on this machine
             continue
         local = [day.astimezone(zone) for day in sorted(days)]
         if (len({day.time() for day in local}) == 1 and str(days[0].astimezone(zone).date()) == series["recurrence"]["range"].get("startDate")

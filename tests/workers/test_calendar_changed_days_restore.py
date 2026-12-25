@@ -20,7 +20,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import unquote
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 import pytest
@@ -605,6 +605,43 @@ def test_a_series_whose_zone_nobody_can_tell_is_named(case):
     _, status, failed = _restore(target, items)
     assert status in ("PARTIAL", "FAILED") and [f["external_id"] for f in failed] == ["old"] and "400" in failed[0]["reason"]
     assert len(target.series) == (0 if "neighbour" in case and not case["neighbour"] else 1)
+
+
+def test_a_series_in_a_lost_zone_needs_no_package_the_restore_worker_does_not_ask_for(monkeypatch):
+    """tzlocal knows the Windows names, but is there only because APScheduler brings it. Without it the import failed the whole job."""
+    for name in ("tzlocal", "tzlocal.windows_tz", "apscheduler", "tzdata"):
+        monkeypatch.setitem(sys.modules, name, None)        # its import raises
+    source, sid, items = _custom_zone()
+    target = Exchange()
+    _, status, failed = _restore(target, items)
+    assert (status, failed) == ("COMPLETED", []) and _of(target, source) == source.view() and len(target.series) == 2
+
+
+@pytest.mark.parametrize("error", [ZoneInfoNotFoundError("No time zone found"), PermissionError(13, "Permission denied"), ValueError("not a zone file")],
+                         ids=lambda e: type(e).__name__)
+def test_a_machine_without_zone_data_names_the_series_and_restores_the_rest(monkeypatch, error):
+    def none(name):
+        raise error
+    monkeypatch.setattr(rw, "ZoneInfo", none)
+    source, sid, items = _custom_zone()
+    target = Exchange()
+    _, status, failed = _restore(target, items)
+    assert status == "PARTIAL" and [f["external_id"] for f in failed] == ["old"] and "400" in failed[0]["reason"]
+    assert [s["body"]["recurrence"]["range"]["recurrenceTimeZone"] for s in target.series.values()] == ["Pacific Standard Time"]
+
+
+def test_the_names_of_the_zones_that_change_their_clock():
+    """All of Unicode's list (tzlocal has it, in the test packages), each under its present name: the image of the restore worker
+    has no files for old ones such as Europe/Kiev."""
+    win_tz = pytest.importorskip("tzlocal.windows_tz").win_tz
+    days = [datetime(2015, 1, 1, tzinfo=UTC) + timedelta(days=7 * n) for n in range(1100)]      # until 2036
+
+    def clock(name):
+        return [day.astimezone(ZoneInfo(name)).utcoffset() for day in days]
+    clocks = {name: clock(iana) for name, iana in win_tz.items()}
+    assert {name: clock(iana) for name, iana in rw._CLOCK_CHANGING_ZONES.items()} == {n: c for n, c in clocks.items() if len(set(c)) > 1}
+    present = {line.split("\t")[2].strip() for line in open("/usr/share/zoneinfo/zone.tab") if not line.startswith("#")}
+    assert set(rw._CLOCK_CHANGING_ZONES.values()) <= present
 
 
 @pytest.mark.parametrize("start", [None, {}, {"dateTime": "2026-10-12T17:30:00.0000000", "timeZone": "Pacific Standard Time"}])
