@@ -1704,6 +1704,8 @@ class ArchiveCapture:
             await self.note_sql('classify', began, 'error:' + (first_db_sqlstate(exc) or type(exc).__name__))
             raise
         await self.note_sql('classify', began, 'ok', pages=self._classified[0], items=self._classified[1])
+        if prior_id and not force_full:
+            await self._take_from_newest(prior_id)
         if not prior_id or (not force_full and await self._point_at_prior(prior_id)) or await self._overlay(prior_id):
             return
         async with self.factory.begin() as db:
@@ -1780,6 +1782,64 @@ class ArchiveCapture:
             self._classified[0] += 1
             self._classified[1] += advanced
             self.on_progress(advance=advanced)
+
+    async def _take_from_newest(self, prior_id, *, batch=1024):
+        """Items the source lacks and the newest backup holds are not exported again. The source of an archive that got smaller
+        stays its fullest backup of 30 days (baseline), so every run exported all that came since. By the rule for unchanged items
+        (_classify_pages) their rows are taken from the newest backup, attachments included. Row and receipt are one statement per
+        page: after a kill the next worker, of any build, goes on with the rest. ponytail: the rows are written again in every
+        run; a source that follows the newest backup would save them too."""
+        from shared.copy_executor import COPY_SOURCE_ELIGIBLE, COPY_SOURCE_WALK
+        p = self.params(tsid=self.fence.snapshot_id, rid=self.fence.resource_id, batch=batch, after='')
+        async with self.factory() as db:
+            newest = (await db.execute(text(f"""SELECT s.id, COALESCE(s.reuse_chain_root_id, s.id) AS root FROM snapshots s
+                WHERE {COPY_SOURCE_WALK} AND {COPY_SOURCE_ELIGIBLE} ORDER BY s.created_at DESC LIMIT 1"""), p)).first()
+        if newest is None or newest.root == prior_id:
+            return
+        p['newest'], taken = newest.id, 0
+        columns = [c.name for c in SnapshotItem.__table__.columns]
+        rows = f"""INSERT INTO snapshot_items ({','.join(columns)}) SELECT {','.join(
+            'gen_random_uuid()' if c == 'id' else 'CAST(:sid AS uuid)' if c == 'snapshot_id' else 'src.' + c for c in columns)} FROM """
+        while p['after'] is not None:
+            async with self.factory.begin() as db:
+                await _bounded(db, self.fence.snapshot_id, 'newest')
+                await self.lock(db)
+                # Literal ids, as in _overlay; compiling the plan takes longer than a page. The view is read by its whole key, once per
+                # item: attachments asked for by their parent read the whole index of the base for every item. A page is rows of the
+                # ledger in the order of its index, without the folders. The last item of a full page may go on in the next one and
+                # waits for it; an item seen in two versions (its folder was listed again) is exported.
+                await db.execute(text("SELECT set_config('plan_cache_mode','force_custom_plan',true), set_config('jit','off',true)"))
+                if not await db.scalar(text(f'SELECT 1 FROM snapshots s WHERE s.id=:newest AND {COPY_SOURCE_ELIGIBLE} FOR SHARE OF s'), p):
+                    break       # retention took it: the rest is exported
+                p['after'], count = (await db.execute(text(f"""WITH near AS MATERIALIZED (
+                    SELECT i.external_id, i.change_key FROM archive_item_work i WHERE i.snapshot_id=:sid AND i.capture_generation=:gen
+                      AND i.state='export_pending' AND i.external_id > :after ORDER BY i.external_id LIMIT :batch
+                ), page AS MATERIALIZED (SELECT external_id, min(change_key) AS change_key FROM near
+                    WHERE external_id < (SELECT max(external_id) FROM near) OR (SELECT count(*) FROM near) < :batch
+                    GROUP BY external_id HAVING count(DISTINCT change_key)=1 AND count(change_key)=count(*)
+                ), found AS MATERIALIZED (SELECT src.* FROM page CROSS JOIN LATERAL (
+                    SELECT v.* FROM snapshot_items_effective(CAST(:newest AS uuid)) v WHERE v.item_type='ARCHIVE_ITEM'
+                      AND v.external_id=page.external_id AND page.change_key ~ '[^[:space:]]'
+                      AND COALESCE(v.metadata->>'changeKey',v.metadata->>'change_key')=page.change_key AND v.blob_path IS NOT NULL
+                      AND v.content_hash IS NOT NULL AND v.content_size IS NOT NULL AND NOT COALESCE(v.is_deleted,false)
+                      AND NOT {of_recoverable_items('v')} LIMIT 1) src
+                ), taken AS ({rows} found src ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING RETURNING *
+                ), named AS MATERIALIZED (SELECT DISTINCT a.external_id FROM taken t CROSS JOIN LATERAL (SELECT n.external_id FROM snapshot_items n
+                    WHERE n.parent_external_id=t.external_id AND n.item_type='ARCHIVE_ATTACHMENT' OFFSET 0) a
+                ), attached AS ({rows} named CROSS JOIN LATERAL (SELECT v.* FROM snapshot_items_effective(CAST(:newest AS uuid)) v
+                    WHERE v.item_type='ARCHIVE_ATTACHMENT' AND v.external_id=named.external_id LIMIT 1) src
+                    ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING
+                ), stored AS (UPDATE archive_item_work i SET state='stored', receipt_item_id=t.id,
+                    receipt=json_build_object('kind','reuse','change_key',i.change_key,'hash',t.content_hash,'size',t.content_size,
+                        'blob_path',t.blob_path,'backend_id',t.backend_id::text,'encryption_key_id',t.encryption_key_id,
+                        'backup_version',t.backup_version,'reused_snapshot_id',CAST(:newest AS text))
+                    FROM taken t WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=t.external_id AND i.state='export_pending')
+                SELECT (SELECT max(external_id) FROM near WHERE external_id < (SELECT max(external_id) FROM near)
+                    AND (SELECT count(*) FROM near) = :batch), (SELECT count(*) FROM taken)"""), p)).one()
+            taken += count
+            self.on_progress(advance=0)
+        if taken:
+            logger.info('[ARCHIVE] snapshot %s: %d items taken from the newest backup %s, not exported again', self.fence.snapshot_id, taken, newest.id)
 
     async def _point_at_prior(self, prior_id):
         """An unchanged archive - complete census, every item copy_pending (same changeKey as a stored

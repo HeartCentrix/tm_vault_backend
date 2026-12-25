@@ -682,6 +682,23 @@ async def test_a_recovered_item_is_not_taken_from_the_tree_of_the_last_backup(st
     assert b.gaps == ([] if read else [(LEFT, 1, 0, ['/Recoverable Items/Deletions'])])
 
 
+async def test_a_recovered_item_is_not_taken_from_the_tree_of_the_newest_backup(store, monkeypatch, worker_module):
+    """The archive got smaller, so its source is not the newest backup, which shows the item in the tree."""
+    await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 50), '/Notes': (MAIN, 4)}))
+    await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 46), '/Notes': (MAIN, 4)}, {MAIN: {**RI, 'Deletions': ['i.Notes.4']}}))
+    for exported in (['i.Notes.4'], []):
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 46), '/Notes': (MAIN, 5)}, {MAIN: {**RI, 'Deletions': []}}))
+        assert (b.status, b.stored['i.Notes.4'], b.exported, len(own(b))) == ('COMPLETED', ('/Notes', None, False), exported, 51)
+
+
+async def test_what_the_newest_backup_holds_is_not_exported_again_when_only_its_tree_was_open(store, monkeypatch, worker_module):
+    """PARTIAL for the tree only: the archive's own items in it are whole."""
+    await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 50), '/Notes': (MAIN, 4)}))
+    for exported in (['i.Notes.4'], []):
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 46), '/Notes': (MAIN, 5)}, **PURGES_OPEN))
+        assert (b.status, b.reason, b.exported, len(own(b))) == ('PARTIAL', OPEN, exported, 51)
+
+
 @pytest.mark.parametrize('key', ['a', 'b'])
 async def test_an_item_seen_in_both_places_in_one_run_is_kept_once_where_the_archive_listed_it(store, monkeypatch, worker_module, key):
     source = Dumpster(recoverable={MAIN: {**RI, 'Deletions': ['d1', 'i.Inbox.39']}})

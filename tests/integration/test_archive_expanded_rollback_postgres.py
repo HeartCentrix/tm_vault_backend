@@ -143,3 +143,25 @@ async def test_forward_again_after_a64217d6_published_a_run_with_items_only_this
         return
     assert [run.status for run in after] == ['PARTIAL', 'COMPLETED'], [getattr(run, 'error', None) for run in after]
     assert (len(after[1].stored), after[1].result['new_item_count']) == (make().items, 0)
+
+
+@pytest.mark.parametrize('name', ['731bba0e', 'a64217d6'])
+async def test_a_run_that_took_items_from_the_newest_backup_can_be_finished_by_an_older_build_and_back(store, monkeypatch, worker_module, name):
+    """The archive holds less than its fullest backup, and one item that only the backup after it has."""
+    def make(new):
+        source = x.Expanded({**x.ONE, '/Inbox': (x.MAIN, 30)})
+        gone = {'i.Inbox.0', 'i.Inbox.1', 'i.Inbox.2'} if new else set()
+        source.tree['/Notes'] = (x.MAIN, 4 + new)
+        plain = source.items_of
+        source.items_of = lambda key, path, listing=0: [i for i in plain(key, path, listing) if i['id'] not in gone]
+        entry = source.entry
+        source.entry = lambda box, path: {**entry(box, path), **({'totalItemCount': 27} if path == '/Inbox' and new else {})}
+        return source
+    await builds.backup(store, monkeypatch, worker_module, make(0), 'this')
+    held = await builds.backup(store, monkeypatch, worker_module, make(1), name)
+    assert (held.status, held.result['new_item_count']) == ('COMPLETED', 1)
+    result, snapshot, _ = await one_run(store, monkeypatch, worker_module, lambda: make(2), ('this', 'export'), (name, None))
+    assert (snapshot.status.value, result['new_item_count'], result['files_failed']) == ('COMPLETED', 1, 0)      # Notes.4 was taken over, Notes.5 exported
+    after = await builds.backup(store, monkeypatch, worker_module, make(2), 'this')
+    assert (after.status, after.result['new_item_count']) == ('COMPLETED', 0)
+    assert set(after.stored) == set(await x.stored(store, snapshot)) and len(after.stored) == make(0).items - 3 + 2
