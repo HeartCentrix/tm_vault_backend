@@ -1750,20 +1750,25 @@ class ArchiveCapture:
                 # that page for conflicting observations, including already processed ones.
                 # Pick and transition the page under one fence. A restart need only scan
                 # for the remaining discovered rows, without transferring descriptors.
+                # Each item of the page is looked up by its key whatever the statistics say (OFFSET 0, ids as subselects):
+                # on statistics from before this census it counted as one row, and one page compared every item with every other.
+                sid, gen = '(SELECT CAST(:sid AS uuid))', '(SELECT CAST(:gen AS uuid))'
+                rows_of = lambda ids: f'''{ids} k CROSS JOIN LATERAL (SELECT x.*, x.ctid AS at FROM archive_item_work x
+                    WHERE x.snapshot_id={sid} AND x.capture_generation={gen} AND x.external_id=k.external_id OFFSET 0) i'''
                 after, advanced = (await db.execute(text(f'''WITH page AS (
                     SELECT DISTINCT i.external_id
                     FROM archive_item_work i JOIN archive_folder_work f
                       ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation
                      AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
-                    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded'
+                    WHERE i.snapshot_id={sid} AND i.capture_generation={gen} AND f.state<>'excluded'
                       AND i.external_id > :after AND i.state='discovered'
                     ORDER BY i.external_id LIMIT 1024
                 ), current AS (
                     SELECT i.external_id, count(DISTINCT jsonb_build_array(i.change_key)) AS proofs,
                         bool_or(i.gap_kind IS NOT NULL) AS failed
-                    FROM archive_item_work i JOIN archive_folder_work f
-                      ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
-                    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' AND i.external_id IN (SELECT external_id FROM page)
+                    FROM {rows_of('page')} JOIN archive_folder_work f
+                      ON f.snapshot_id={sid} AND f.capture_generation={gen} AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
+                    WHERE f.state<>'excluded'
                     GROUP BY i.external_id),
                 changed AS (UPDATE archive_item_work i SET state=CASE WHEN c.proofs>1 OR c.failed THEN 'failed'
                         WHEN NOT :full AND i.change_key ~ '[^[:space:]]' AND EXISTS (
@@ -1773,8 +1778,7 @@ class ArchiveCapture:
                           AND NOT {of_recoverable_items('p')})
                           THEN 'copy_pending' ELSE 'export_pending' END,
                         gap_kind=CASE WHEN c.proofs>1 OR c.failed THEN 'identity_conflict' ELSE NULL END
-                    FROM current c WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=c.external_id
-                    AND i.state='discovered')
+                    FROM (SELECT k.proofs, k.failed, i.at FROM {rows_of('current')} WHERE i.state='discovered') c WHERE i.ctid=c.at)
                 SELECT max(external_id), count(*) FROM page'''),
                     self.params(after=after, prior=prior_id, full=force_full))).one()
             if not advanced:

@@ -581,3 +581,96 @@ async def test_items_of_the_newest_backup_and_copies_of_the_source_make_one_whol
         summary = await archive_final_gate(db, await db.get(models.Snapshot, ledger.fence.snapshot_id), generation=ledger.generation)
     assert await _inventory(store, ledger.fence.snapshot_id) == _expected(items, {'m00': '1', 'n1': '1'})
     assert (summary['files_succeeded'], summary['files_failed'], summary['new_item_count']) == (38, 0, 0)
+
+
+# ── one page of the census: looked up by key, the same answers as before ────────────────────────
+
+_PAGE_AS_BEFORE = """WITH page AS (
+        SELECT DISTINCT i.external_id FROM archive_item_work i JOIN archive_folder_work f
+          ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
+        WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' AND i.external_id > :after AND i.state='discovered'
+        ORDER BY i.external_id LIMIT 1024
+    ), current AS (
+        SELECT i.external_id, count(DISTINCT jsonb_build_array(i.change_key)) AS proofs, bool_or(i.gap_kind IS NOT NULL) AS failed
+        FROM archive_item_work i JOIN archive_folder_work f
+          ON f.snapshot_id=i.snapshot_id AND f.capture_generation=i.capture_generation AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation
+        WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND f.state<>'excluded' AND i.external_id IN (SELECT external_id FROM page)
+        GROUP BY i.external_id),
+    changed AS (UPDATE archive_item_work i SET state=CASE WHEN c.proofs>1 OR c.failed THEN 'failed'
+            WHEN NOT :full AND i.change_key ~ '[^[:space:]]' AND EXISTS (
+              SELECT 1 FROM snapshot_items_effective(CAST(:prior AS uuid)) p WHERE p.item_type='ARCHIVE_ITEM'
+              AND p.external_id=i.external_id AND COALESCE(p.metadata->>'changeKey',p.metadata->>'change_key')=i.change_key
+              AND p.blob_path IS NOT NULL AND p.content_hash IS NOT NULL AND NOT COALESCE(p.is_deleted,false))
+              THEN 'copy_pending' ELSE 'export_pending' END,
+            gap_kind=CASE WHEN c.proofs>1 OR c.failed THEN 'identity_conflict' ELSE NULL END
+        FROM current c WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.external_id=c.external_id AND i.state='discovered')
+    SELECT max(external_id), count(*) FROM page"""
+
+
+async def _census(store, folders, items):
+    """A capture with these rows: folders {key: (state, generation)}, items [(folder, generation, id, change key, gap, state)]."""
+    ledger = await capture(store)
+    here = {'snapshot_id': ledger.fence.snapshot_id, 'capture_generation': ledger.generation}
+    async with store.factory.begin() as db:
+        await db.execute(models.ArchiveFolderWork.__table__.insert(), [dict(here, scope_key=k, phase='items', base_url=BASE, folder_id=k,
+            state=state, scope_generation=gen) for k, (state, gen) in folders.items()])
+        await db.execute(models.ArchiveItemWork.__table__.insert(), [dict(here, scope_key=k, scope_generation=gen, external_id=i, location='archive',
+            folder_id=k, change_key=ck, gap_kind=gap, state=state, page_ordinal=1) for k, gen, i, ck, gap, state in items])
+    return ledger
+
+
+@pytest.mark.parametrize('seed', range(6))
+async def test_a_page_of_the_census_gets_the_same_answers_as_before(store, monkeypatch, seed):
+    import random
+    from shared import archive_capture
+    rnd = random.Random(seed)
+    names = [f'm{n:03d}' for n in range(120)]
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'true')
+    prior, _ = await _run(store, {n: '1' for n in names[:80]})
+    if seed % 2:
+        prior, _ = await _run(store, {n: rnd.choice('1112') for n in names[5:80]})
+    async with store.factory.begin() as db:     # some rows of the last backup prove nothing
+        for column, value in (('blob_path', 'NULL'), ('content_hash', 'NULL'), ('is_deleted', 'true'), ('metadata', "'{}'::json")):
+            await db.execute(text(f"UPDATE snapshot_items SET {column} = {value} WHERE external_id = ANY(:ids)"), {'ids': rnd.sample(names, 3)})
+    folders = {'a': ('complete', 1), 'b': ('complete', 2), 'c': ('failed', 1), 'out': ('excluded', 1)}
+    items = [(k, gen, n, rnd.choice(('1', '1', '1', '2', '', None)), rnd.choice((None,) * 9 + ('gap',)), rnd.choice(('discovered',) * 5 + ('stored',)))
+             for n in names for k in folders for gen in (1, 2) if rnd.random() < 0.3]
+
+    async def answers(full):
+        ledger = await _census(store, folders, items)
+        await ledger._classify_pages(prior, full)
+        async with store.factory() as db:
+            return sorted(map(tuple, (await db.execute(text('SELECT external_id, scope_key, scope_generation, state, gap_kind FROM archive_item_work '
+                'WHERE snapshot_id = :s'), {'s': ledger.fence.snapshot_id})).all())), ledger._classified
+    now = [await answers(False), await answers(True)]
+    monkeypatch.setattr(archive_capture, 'text', lambda sql: text(_PAGE_AS_BEFORE if 'WITH page AS' in sql else sql))
+    assert now == [await answers(False), await answers(True)]
+    assert {r[3] for r in now[0][0]} == {'discovered', 'stored', 'failed', 'copy_pending', 'export_pending'}
+
+
+async def test_a_page_of_the_census_compares_no_item_with_the_whole_census(store):
+    """Postgres knew the statistics of other archives only: one page of an archive of 4,500 items was not done after two
+    minutes, and held the snapshot row all the time. Counted in rows the plan handles."""
+    from sqlalchemy import event
+    prior, _ = await _run(store, ITEMS)
+    await _census(store, {'a': ('complete', 1)}, [('a', 1, f'x{n}', '1', None, 'stored') for n in range(400)])
+    async with store.factory.begin() as db:
+        await db.execute(text('ANALYZE archive_item_work, archive_folder_work, snapshot_items'))
+    ledger, engine, pages = await _census(store, {f'f{n}': ('complete', 1) for n in range(20)}, [
+        (f'f{n % 20}', 1, f'm{n:04d}', '1', None, 'discovered') for n in range(300)]), store.factory.kw['bind'], []
+    record = lambda conn, cursor, statement, params, context, many: 'WITH page AS' in statement and pages.append((statement, params))
+    event.listen(engine.sync_engine, 'before_cursor_execute', record)
+    try:
+        await ledger._classify_pages(prior, False)
+    finally:
+        event.remove(engine.sync_engine, 'before_cursor_execute', record)
+    async with engine.connect() as conn:
+        await conn.execute(text("UPDATE archive_item_work SET state = 'discovered' WHERE snapshot_id = :s"), {'s': ledger.fence.snapshot_id})
+        plan = (await conn.exec_driver_sql('EXPLAIN (ANALYZE, FORMAT JSON) ' + pages[0][0], pages[0][1])).scalar_one()
+        await conn.rollback()
+
+    def handled(node):
+        rows = sum(node.get(k, 0) for k in ('Actual Rows', 'Rows Removed by Filter', 'Rows Removed by Join Filter'))
+        return rows * node['Actual Loops'] + sum(map(handled, node.get('Plans', ())))
+    rows = handled(plan[0]['Plan'])
+    assert rows < 200 * 300, rows       # it was 10 million
