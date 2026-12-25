@@ -1579,7 +1579,8 @@ async def test_the_older_build_wrote_the_status_first_and_the_carry_is_still_hel
     start, before = await in_parts(vault, monkeypatch)
     vault.later = 15
     vault.stop_at(*CLOSING["before the copy"], change=while_nobody_works)
-    vault.meanwhile = [STATUS_FIRST, "UPDATE snapshots SET extra_data = (extra_data::jsonb - 'mail_union_carry_by')::json"]
+    vault.meanwhile = [STATUS_FIRST]
+    monkeypatch.setattr(provider_work, "settlement_claim", lambda: None)     # it did not note who holds it
     copy, copied_at = vault.mod._carry_forward_prior_mail_snapshot_items, []
 
     async def noted(**kwargs):
