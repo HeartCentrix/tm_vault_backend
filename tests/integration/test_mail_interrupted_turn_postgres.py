@@ -779,6 +779,34 @@ async def test_new_mail_of_a_backup_with_a_gap_is_deleted_before_the_next(vault,
         vault.check_equal(nxt)
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_cancel_during_the_closing_step_stops_the_cursors_of_a_failed_part(vault, monkeypatch, cancelled):
+    """The cancel has given the cursors back. The closing step must not move them again."""
+    vault.real_attachments()
+    monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "1")
+    await up_to_the_second_backup(vault, monkeypatch, "in parts")
+    vault.graph.put("inbox", *[f"a-gap-{n}" for n in range(5)])
+    vault.graph.broken["list"] = refused(500)
+    move, cursors = vault.worker._move_cursors_of_failed_parts, []
+
+    async def inbox():
+        async with vault.store.factory() as db:
+            return await db.scalar(text("SELECT delta_token FROM mail_folder_delta WHERE folder_id = 'inbox'"))
+
+    async def cancelled_first(snapshot_id, *args):
+        async with vault.store.factory.begin() as db:
+            if cancelled:
+                await db.execute(text("UPDATE jobs SET status = 'CANCELLED' WHERE id = (SELECT job_id FROM snapshots WHERE id = :s)"), {"s": snapshot_id})
+            await db.execute(text("DELETE FROM mail_folder_delta"))
+        await move(snapshot_id, *args)
+        cursors.append(await inbox())
+    vault.worker._move_cursors_of_failed_parts = cancelled_first
+
+    await vault.run()
+
+    assert len(cursors) == 1 and (cursors[0] is None) is cancelled
+
+
 @pytest.mark.parametrize("kind", KINDS)
 async def test_no_backup_is_completed_while_attachments_are_still_caught_up(vault, monkeypatch, kind):
     """An outage left more gaps than one backup closes. Until the last one is closed, each backup says so."""
