@@ -1231,7 +1231,8 @@ async def _rehydrate_reuse_heir(
     # A descendant that pointed reuse_of_snapshot_id straight at the doomed row
     # gets pointed at the heir; every descendant's reuse_chain_root_id moves to
     # the heir. The heir is excluded (it was promoted in step 3). The heir is now
-    # a full snapshot, so the chain-root validation passes.
+    # a full snapshot, so the chain-root validation passes. Those deleted with the
+    # doomed row stay as they are: they are older than the heir, which the trigger refuses.
     await session.execute(text("""
         UPDATE snapshots
            SET reuse_of_snapshot_id = CASE
@@ -1241,7 +1242,8 @@ async def _rehydrate_reuse_heir(
                reuse_chain_root_id = CAST(:heir AS UUID)
          WHERE reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:heir AS UUID)
-    """), {"did": str(doomed_id), "heir": str(heir_id)})
+           AND id <> ALL(CAST(:doomed AS UUID[]))
+    """), {"did": str(doomed_id), "heir": str(heir_id), "doomed": [str(x) for x in doomed_ids]})
 
     logger.info(
         "[retention] rehydrated reuse heir snapshot=%s ← from doomed=%s",

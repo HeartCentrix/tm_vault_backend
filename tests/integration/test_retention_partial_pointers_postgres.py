@@ -1,4 +1,5 @@
-"""Retention: one resource that fails must not stop the others."""
+"""Retention of backups that own no rows and show those of an earlier one. And one resource that fails, which must not stop
+the others."""
 from datetime import datetime
 from uuid import uuid4
 
@@ -23,9 +24,31 @@ async def _backup(db, rid, items=(), status=DONE, *, at=None, **columns):
     return sid
 
 
+async def _pointer(db, rid, root, status, *, at=None):
+    """As shared.snapshot_reuse.point_at and the archive write it."""
+    sid = await _backup(db, rid, status=status, at=at)
+    async with db.factory.begin() as session:
+        await session.execute(text(
+            "UPDATE snapshots t SET reuse_of_snapshot_id = p.id, reuse_chain_root_id = p.id, item_count = p.item_count, "
+            "bytes_total = p.bytes_total, extra_data = json_build_object('archive_reused_partial_prior', p.id::text) "
+            "FROM snapshots p WHERE t.id = :t AND p.id = :p"), {"t": sid, "p": root})
+    return sid
+
+
 async def _left(db, rid):
     async with db.factory() as session:
         return set(await session.scalars(select(m.Snapshot.id).where(m.Snapshot.resource_id == rid)))
+
+
+async def test_an_unchanged_backup_is_deleted_together_with_the_first_that_show_it(db):
+    """Three backups a day, nothing new: the owner of the rows and the next two leave the window on the same day."""
+    rid = await db.resource()
+    root = await _backup(db, rid, "abcd")
+    pointers = [await _pointer(db, rid, root, DONE) for _ in range(5)]
+    async with db.factory.begin() as session:
+        assert await rc._delete_snapshots(session, {root, *pointers[:2]}) == 3
+    assert await _left(db, rid) == set(pointers[2:])
+    assert [len(await db.effective(p)) for p in pointers[2:]] == [4, 4, 4]
 
 
 @pytest.mark.parametrize("failure", ["database", "code", "connection", "commit"])
