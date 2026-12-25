@@ -7023,10 +7023,14 @@ class BackupWorker:
                     await session.execute(sa_update(Job).where(Job.id == job_id,
                         Job.status.in_((JobStatus.QUEUED, JobStatus.PENDING)),
                         Job.lease_token == original_job_token).values(status=JobStatus.RUNNING))
-                await run_db_transaction(async_session_factory, lambda session: provider_work.ensure_work(
-                    session, snapshot_id=snapshot.id, snapshot_token=snapshot.lease_token,
-                    job_token=original_job_token, continuation={'message': leaf_message}))
-                lease_unregister('snapshots', snapshot.id)
+                try:
+                    await run_db_transaction(async_session_factory, lambda session: provider_work.ensure_work(
+                        session, snapshot_id=snapshot.id, snapshot_token=snapshot.lease_token,
+                        job_token=original_job_token, continuation={'message': leaf_message}))
+                finally:
+                    # Also when it is refused, because the job was cancelled meanwhile: a lease renewed for a run
+                    # nobody works on kept the clean-up away from it for as long as this worker lives.
+                    lease_unregister('snapshots', snapshot.id)
             if missing == len(ids):
                 # Every member's resource is gone: no snapshot can ever appear, and a QUEUED job
                 # with none was republished every 3 min forever (L8). FAILED, not COMPLETED:

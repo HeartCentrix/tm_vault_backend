@@ -22,7 +22,7 @@ from test_chat_catalogue_entry_postgres import source_adapter  # noqa: F401  (fi
 from test_chat_catalogue_postgres import store  # noqa: F401  (fixture)
 from test_copy_worker_handoff_postgres import bw  # noqa: F401  (fixture)
 from test_split_onedrive_interrupted_after_hand_out_postgres import run  # noqa: F401  (fixture)
-from shared import lease, models, provider_runtime, reconciler
+from shared import lease, models, provider_runtime, provider_work, reconciler
 from shared.copy_runtime import CopyWorkRunner
 from shared.models import JobStatus, SnapshotStatus
 
@@ -270,3 +270,39 @@ async def test_a_site_cancelled_at_any_step_of_its_turn_is_over_at_once(rig, bw,
     assert (await rig.point(after)).status == SnapshotStatus.COMPLETED, rig.ends
     assert kept or case != "owes permissions" or "old" in rig.asked
     assert {"old", "new", "bad"} | ({"other"} if rig.options["divided"] else set()) <= await world.shown()
+
+
+class ReadOnly(Exception):
+    sqlstate = "25006"
+
+
+@pytest.mark.parametrize("moment", ["before the run exists", "before its work is written", "while the database takes no writes"])
+async def test_a_job_cancelled_while_its_message_is_taken_in_leaves_nothing(rig, monkeypatch, moment):
+    """The message is kept while the database is away. When it is back the job is cancelled: the message has done its part."""
+    ops, factory, worker = rig.ops, rig.ops.store.factory, rig.pairs[0][0]
+    rig.world.microsoft.put("old")
+    jid, tries = await rig.start(), []
+    step = worker if moment == "before the run exists" else provider_work
+    name = "create_snapshot" if moment == "before the run exists" else "ensure_work"
+    real = getattr(step, name)
+
+    async def first_cancelled(*args, **kwargs):
+        tries.append(1)
+        if len(tries) == 1:
+            await rig.cancel(jid)
+            if moment.startswith("while"):
+                raise ReadOnly("cannot execute INSERT in a read-only transaction")
+        return await real(*args, **kwargs)
+    monkeypatch.setattr(step, name, first_cancelled)
+    await rig.work()
+    print("INTAKE", moment, rig.ends, "tries", len(tries))
+    await finished(rig, jid)
+    assert rig.turns == []
+    async with factory.begin() as db:       # its lease runs out, unless this worker goes on renewing it
+        await db.execute(text("UPDATE snapshots SET lease_expires_at = now() - interval '1 minute' WHERE lease_expires_at IS NOT NULL"))
+    await lease.LeaseExtender(owner_id=worker._heartbeat.worker_uuid, session_factory=factory)._bump_once()
+    await rig.sweep()
+    assert await rig.point(jid) is None
+    after = await rig.start()
+    await rig.work()
+    assert (await rig.point(after)).status == SnapshotStatus.COMPLETED and "old" in await rig.world.shown()
