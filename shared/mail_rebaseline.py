@@ -30,7 +30,9 @@ MAIL_TYPES = ("USER_MAIL", "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX")
 # restore point, and the runs after it asked from its cursors on: COMPLETED, without what it had read. Such a run had
 # carried its mailbox over (the cursors moved next), or a cursor still has a date from while it was open. It counts until
 # the mailbox is queued here or a run lists it from the start. A run whose cursors were found in order has the mark, and
-# a mailbox in parts gives its cursors back when it is closed.
+# a mailbox in parts gives its cursors back when it is closed. But those builds called one in parts COMPLETED before its
+# unchanged mail was in. Cut off there, no later run copies from it, though its cursors moved. A run more than five hours
+# later gives them back (_reconcile_stale_mail_carry_state). It looks back a week: past that, what it had read is only in it.
 _LOST_MAIL = """EXISTS (
     SELECT 1 FROM snapshots f WHERE f.resource_id = r.id AND f.status = 'FAILED'
        AND to_char(f.created_at, 'YYYY-MM-DD"T"HH24:MI:SS') > COALESCE(r.metadata::jsonb->>'mail_rebaseline_at', '')
@@ -42,7 +44,17 @@ _LOST_MAIL = """EXISTS (
             AND u.status IN ('COMPLETED', 'PARTIAL') AND u.extra_data->'mail_bootstrap_origin'->>'cursor_free' = 'true')
        AND ((r.type::text = 'USER_MAIL' AND (f.overlay_base_id IS NOT NULL OR f.inventory_stamp IS NOT NULL))
             OR EXISTS (SELECT 1 FROM mail_folder_delta d WHERE d.resource_id = r.id
-                       AND d.updated_at BETWEEN f.created_at AND f.completed_at)))"""
+                       AND d.updated_at BETWEEN f.created_at AND f.completed_at)))
+  OR EXISTS (
+    SELECT 1 FROM snapshots f WHERE f.resource_id = r.id AND r.type::text = 'USER_MAIL' AND f.status IN ('COMPLETED', 'PARTIAL')
+       AND f.extra_data->>'mail_carry_forward_pending' = 'true' AND COALESCE(f.extra_data->>'mail_carry_forward_failed', '') <> 'true'
+       AND to_char(f.created_at, 'YYYY-MM-DD"T"HH24:MI:SS') > COALESCE(r.metadata::jsonb->>'mail_rebaseline_at', '')
+       AND COALESCE(f.completed_at, f.created_at) < NOW() - INTERVAL '7 days'
+       AND EXISTS (SELECT 1 FROM snapshot_partitions p WHERE p.snapshot_id = f.id)
+       AND EXISTS (SELECT 1 FROM snapshots u WHERE u.resource_id = r.id AND u.created_at > f.created_at
+            AND u.status IN ('COMPLETED', 'PARTIAL') AND COALESCE(u.extra_data->>'skipped_concurrent', '') <> 'true')
+       AND NOT EXISTS (SELECT 1 FROM snapshots u WHERE u.resource_id = r.id AND u.created_at > f.created_at
+            AND u.status IN ('COMPLETED', 'PARTIAL') AND u.extra_data->'mail_bootstrap_origin'->>'cursor_free' = 'true'))"""
 
 # Mailboxes the scheduler would back up anyway (active resource on an enabled SLA policy, active tenant,
 # licensed) with saved cursors (they carry, so they never re-enumerate on their own), no run in flight and no

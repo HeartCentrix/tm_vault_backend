@@ -327,7 +327,7 @@ class Vault:
         trash = {r.external_id for r in rows if r.source == "recoverable" and r.item_type == "EMAIL"}
         rows = [r for r in rows if r.source == "primary" and r.external_id.split("::")[0] not in trash]
         return SimpleNamespace(
-            trash=trash, notes=notes, id=snap.id, status=snap.status.value, job=job.status.value, extra=snap.extra_data or {}, items=snap.item_count,
+            job_id=job_id, trash=trash, notes=notes, id=snap.id, status=snap.status.value, job=job.status.value, extra=snap.extra_data or {}, items=snap.item_count,
             mails={r.external_id: int(r.subject.rsplit(" v", 1)[1]) for r in rows if r.item_type == "EMAIL"},
             folders={r.external_id: r.folder_path for r in rows if r.item_type == "EMAIL"},
             attachments={r.external_id.split("::")[0] for r in rows if r.item_type == "EMAIL_ATTACHMENT"}, cursors=cursors)
@@ -1013,11 +1013,44 @@ async def tonight(vault):
         return await queue_rebaseline(db, limit=20, max_attempts=0)     # no try left for the other reason
 
 
-async def a_day_goes_by(vault):
+async def a_day_goes_by(vault, hours=8):
+    p = {"h": hours}
     async with vault.store.factory.begin() as db:
-        await db.execute(text("UPDATE snapshots SET created_at = created_at - interval '8 hours', completed_at = completed_at - interval '8 hours'"))
-        await db.execute(text("UPDATE mail_folder_delta SET updated_at = updated_at - interval '8 hours'"))
-        await db.execute(CARRY_CLAIMED_EARLIER, {"s": 8 * 3600})
+        await db.execute(text("UPDATE snapshots SET created_at = created_at - make_interval(hours => :h), completed_at = completed_at - make_interval(hours => :h)"), p)
+        await db.execute(text("UPDATE mail_folder_delta SET updated_at = updated_at - make_interval(hours => :h)"), p)
+        await db.execute(CARRY_CLAIMED_EARLIER, {"s": hours * 3600})
+
+
+@pytest.mark.parametrize("healed_by", ["the next backup", "the night"])
+async def test_a_mailbox_in_parts_an_older_build_closed_without_its_unchanged_mail(vault, monkeypatch, healed_by):
+    """COMPLETED, cut off before the copy, its cursors moved. No later backup copies from it, so what it had read is
+    missing in them. A backup more than five hours later reads those folders from the start. If none came within a week,
+    the nightly re-baseline takes the mailbox, once."""
+    await up_to_the_second_backup(vault, monkeypatch, "in parts")
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    damaged = await vault.run()
+    async with vault.store.factory.begin() as db:
+        for statement in ("DELETE FROM snapshot_overlay_removals WHERE snapshot_id = :s", """
+                DELETE FROM snapshot_items i USING snapshots t WHERE i.snapshot_id = :s AND t.id = :s AND EXISTS (SELECT 1 FROM snapshot_items b
+                    WHERE b.snapshot_id <> :s AND b.external_id = i.external_id AND b.metadata::text = i.metadata::text)""", """
+                UPDATE snapshots SET overlay_base_id = NULL, inventory_stamp = NULL, extra_data = (extra_data::jsonb - 'mail_carried'
+                    || '{"mail_carry_forward_pending": true}')::json WHERE id = :s"""):
+            await db.execute(text(statement), {"s": damaged.id})
+    assert {"i-new", "a-new"} <= set((await vault.point(damaged.job_id)).mails) < set(vault.graph.live)
+    vault.graph.put("inbox", "i-soon")
+    if healed_by == "the night":
+        assert set(vault.graph.live) - set((await vault.run()).mails) >= {"i-new", "a-new"}, "soon after: taken for one still at work"
+        assert await tonight(vault) == [], "a run in the next hours heals it"
+        await a_day_goes_by(vault, 24 * 8)
+        assert await tonight(vault) == [vault.store.resource]
+    else:
+        await a_day_goes_by(vault)
+
+    vault.check_equal(await vault.run(**({"forceFullBackup": True} if healed_by == "the night" else {})))
+
+    await a_day_goes_by(vault, 24 * 8)
+    assert await tonight(vault) == []
+    vault.check_equal(await vault.run())
 
 
 @pytest.mark.parametrize("kind", ["one turn", "shared mailbox"])
@@ -1373,6 +1406,7 @@ async def test_a_full_copy_that_is_due_is_made_piece_by_piece(vault, monkeypatch
 async def test_a_long_closing_step_is_left_to_the_worker_that_is_at_it(vault, monkeypatch):
     """A mailbox has one receipt per part. The others used to try beside it, and gave the mailbox up after five tries."""
     await in_parts(vault, monkeypatch)
+    monkeypatch.setattr(backup_settlement, "RENEW_SECONDS", 0)
     carry, entered, goes_on = vault.mod._carry_forward_prior_mail_snapshot_items, [], asyncio.Event()
 
     async def long(**kwargs):
@@ -1387,6 +1421,8 @@ async def test_a_long_closing_step_is_left_to_the_worker_that_is_at_it(vault, mo
         await asyncio.sleep(0.05)
     started = asyncio.get_running_loop().time()
     other = ProviderWorkRunner(vault.store.factory, vault.worker.resume_provider_work, vault.worker._settle_provider_parent)
+    await asyncio.sleep(0.2)
+    assert vault.runner.budget.control._value == other.budget.control._value, "the renewals of all turns wait for these few permits"
     tried = 0
     while tried < 8 or asyncio.get_running_loop().time() - started < 3:       # longer than the step's limit of two seconds
         async with vault.store.factory.begin() as db:
@@ -1539,11 +1575,18 @@ async def test_the_older_build_wrote_the_status_first_and_the_carry_is_still_hel
     start, before = await in_parts(vault, monkeypatch)
     vault.later = 15
     vault.stop_at(*CLOSING["before the copy"], change=while_nobody_works)
-    vault.meanwhile = [STATUS_FIRST]
+    vault.meanwhile = [STATUS_FIRST, "UPDATE snapshots SET extra_data = (extra_data::jsonb - 'mail_union_carry_by')::json"]
+    copy, copied_at = vault.mod._carry_forward_prior_mail_snapshot_items, []
+
+    async def noted(**kwargs):
+        copied_at.append(vault.turns)
+        return await copy(**kwargs)
+    monkeypatch.setattr(vault.mod, "_carry_forward_prior_mail_snapshot_items", noted)
 
     interrupted = await vault.run()
 
     assert vault.stops == 1 and (interrupted.status, interrupted.job) == ("COMPLETED", "COMPLETED")
+    assert copied_at[1] - copied_at[0] >= 4, "taken over before the 60 seconds were gone"
     await the_next_backups_are_right(vault, monkeypatch, interrupted, start, before)
 
 
