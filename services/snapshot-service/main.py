@@ -3427,15 +3427,15 @@ async def list_snapshot_messages(
     state_fp, cacheable = await _sibling_state_fingerprint(db, sibling_ids)
     durable_state = (await db.execute(text("""
         WITH tenant_scope AS (
-            SELECT DISTINCT tenant_id FROM snapshots WHERE id = ANY(:sids)
+            SELECT DISTINCT r.tenant_id FROM snapshots s JOIN resources r ON r.id = s.resource_id WHERE s.id = ANY(:sids)
         )
         SELECT MAX(ct.updated_at) AS updated_at, COUNT(ct.id) AS thread_count,
                EXISTS (
                    SELECT 1 FROM snapshots s
                    JOIN resources r ON r.id = s.resource_id
-                   WHERE s.tenant_id IN (SELECT tenant_id FROM tenant_scope)
+                   WHERE r.tenant_id IN (SELECT tenant_id FROM tenant_scope)
                      AND r.type = 'USER_CHATS'
-                     AND s.status IN ('IN_PROGRESS', 'PENDING_DELETION')
+                     AND s.status = 'IN_PROGRESS'   -- ix_snapshots_inprog_lease: never the whole history
                ) AS changing
         FROM chat_threads ct
         WHERE ct.tenant_id IN (SELECT tenant_id FROM tenant_scope)
