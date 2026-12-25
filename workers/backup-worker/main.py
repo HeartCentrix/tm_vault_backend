@@ -2202,7 +2202,9 @@ async def _fetch_prior_file_etag_map(
                 "       metadata->>'version_id' AS version_id, "
                 "       metadata->>'versions_incomplete' AS versions_incomplete "
                 "  FROM snapshot_items "
-                " WHERE snapshot_id = :sid "
+                # The id is a subselect: Postgres may have no statistics of the last backup. Given the id as a value,
+                # it takes it for one row and reads all of its rows, for each file.
+                " WHERE snapshot_id = (SELECT CAST(:sid AS uuid)) "
                 "   AND ( "
                 "         (item_type = 'FILE'         AND external_id = ANY(:fids)) "
                 "      OR (item_type = 'FILE_VERSION' AND parent_external_id = ANY(:fids)) "
@@ -2296,9 +2298,10 @@ async def _carry_forward_prior_file_versions(
                 "   AND src.parent_external_id = ANY(:fids) "
                 "   AND NOT EXISTS ("
                 "         SELECT 1 FROM snapshot_items dst "
-                "          WHERE dst.snapshot_id = :tsid "
+                # a subselect, as in _fetch_prior_file_etag_map
+                "          WHERE dst.snapshot_id = (SELECT CAST(:tsid AS uuid)) "
                 "            AND dst.external_id = src.external_id "
-                "            AND dst.item_type = src.item_type"
+                "            AND dst.item_type = src.item_type OFFSET 0"
                 "       )"
             ),
             {"tsid": target_snapshot_id, "psid": prior_snap_id, "fids": file_ids},
@@ -2479,7 +2482,8 @@ from sqlalchemy.orm import selectinload
 
 from shared.audit import internal_audit_headers
 from shared.database import async_session_factory
-from shared.sp_overlay import BASE_OF_PRIOR as _SP_BASE_OF_PRIOR, sp_overlay_plan, try_sp_overlay  # noqa: E402
+from shared.sp_overlay import (  # noqa: E402
+    PRIOR_ROWS as _SP_PRIOR_ROWS, copy_carried_lists, note_carried, sp_overlay_plan, try_sp_overlay)
 from shared.lease import register as lease_register, unregister as lease_unregister
 from shared.models import (
     Resource, Tenant, Job, Snapshot, SnapshotItem, SnapshotPartition,
@@ -25760,31 +25764,25 @@ class BackupWorker:
                                          skip_external_ids=(), overlay: Optional[dict] = None) -> int:
         """Copy an unchanged list's rows from the prior restore point in one statement (blobs are
         retained, so their paths stay valid), except rows this run read again. Returns the rows copied.
-        With an ``overlay`` plan (shared.sp_overlay) only the prior overlay's own rows are copied; the
-        rest stay in the base for _finish_sp_overlay, and the return counts them as carried."""
+        With an ``overlay`` plan (shared.sp_overlay) the list is only noted, for _finish_sp_overlay."""
         from sqlalchemy import text as _text
+        if overlay is not None:
+            carried = await note_carried(async_session_factory, overlay, prior_snapshot_id, site_id, list_id, skip_external_ids)
+            if carried is not None:
+                return carried
         columns = [c.name for c in SnapshotItem.__table__.columns]
         values = ["gen_random_uuid()" if c == "id" else "CAST(:sid AS uuid)" if c == "snapshot_id"
                   else "now() AT TIME ZONE 'utc'" if c == "created_at" else "src." + c for c in columns]
         p = {"sid": str(snapshot_id), "prior": str(prior_snapshot_id), "site": site_id, "list": list_id,
-             "skip": list(skip_external_ids), "base": None}
-        rows_of_list = """FROM snapshot_items_effective(CAST(:prior AS uuid)) src
+             "skip": list(skip_external_ids)}
+        # IS NOT TRUE, not NOT: Postgres 14 compares with each id of a NOT ... ANY list in turn.
+        rows_of_list = f"""FROM {_SP_PRIOR_ROWS} src
                 WHERE src.metadata->>'source' = 'sp_rest' AND src.metadata->>'site_id' = :site
-                  AND src.metadata->>'list_id' = :list AND NOT (src.external_id = ANY(:skip))"""
+                  AND src.metadata->>'list_id' = :list AND (src.external_id = ANY(:skip)) IS NOT TRUE"""
         async with async_session_factory() as sess:
-            if overlay is not None:
-                base = await sess.scalar(_text(f"SELECT {_SP_BASE_OF_PRIOR}"), p)
-                if base is not None and overlay.setdefault("prior", p["prior"]) == p["prior"] \
-                        and overlay.setdefault("base", str(base)) == str(base):
-                    p["base"] = str(base)
             copied = (await sess.execute(_text(
                 "INSERT INTO snapshot_items (" + ",".join(columns) + ") SELECT " + ",".join(values) + " "
-                + rows_of_list + (" AND src.snapshot_id <> CAST(:base AS uuid)" if p["base"] else "")
-                + " ON CONFLICT (snapshot_id, external_id, item_type) DO NOTHING"), p)).rowcount
-            if p["base"]:
-                copied = await sess.scalar(_text("SELECT count(*) " + rows_of_list), p)
-                overlay["inherited"].add(f"{site_id} {list_id}")
-                overlay["skip"].update(p["skip"])
+                + rows_of_list + " ON CONFLICT (snapshot_id, external_id, item_type) DO NOTHING"), p)).rowcount
             await sess.commit()
         return int(copied or 0)
 
@@ -25792,12 +25790,8 @@ class BackupWorker:
         """Make the snapshot an overlay of the carried lists' base, or copy those lists in full."""
         if not overlay or not overlay.get("prior"):
             return
-        if await try_sp_overlay(async_session_factory, snapshot_id, overlay) is not None:
-            return
-        for key in sorted(overlay["inherited"]):
-            site_id, list_id = key.rsplit(" ", 1)
-            await self._copy_forward_sp_list_rows(snapshot_id, overlay["prior"], site_id, list_id,
-                                                  skip_external_ids=sorted(overlay["skip"]))
+        if await try_sp_overlay(async_session_factory, snapshot_id, overlay) is None:
+            await copy_carried_lists(async_session_factory, snapshot_id, overlay)
 
     async def _previous_sp_rest_rows(self, snapshot: Snapshot, site_id: str) -> Dict[str, Dict[str, Any]]:
         """The latest earlier restore point's list rows for this site (every run re-reads every list)."""
@@ -25810,13 +25804,13 @@ class BackupWorker:
                 {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at})
             if prev is None:
                 return {}
-            rows = (await sess.execute(_text("""
+            rows = (await sess.execute(_text(f"""
                 SELECT external_id, blob_path, content_hash, content_size, backend_id, content_checksum,
                        encryption_key_id, backup_version,
                        metadata->>'row_version' AS row_version, metadata->>'ghosted' AS ghosted, metadata->'file' AS file
-                FROM snapshot_items_effective(:prev) WHERE metadata->>'source' = 'sp_rest'
+                FROM {_SP_PRIOR_ROWS} src WHERE metadata->>'source' = 'sp_rest'
                   AND metadata->>'site_id' = :site AND metadata->>'row_version' IS NOT NULL"""),
-                {"prev": prev, "site": site_id})).mappings().all()
+                {"prior": prev, "site": site_id})).mappings().all()
         return {r["external_id"]: {**r, "ghosted": r["ghosted"] == "true",
                                    "file": json.loads(r["file"]) if isinstance(r["file"], str) else r["file"]}
                 for r in rows}
