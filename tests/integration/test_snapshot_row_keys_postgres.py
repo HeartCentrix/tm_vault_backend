@@ -47,8 +47,9 @@ async def test_the_group_post_note_is_kept_and_does_not_make_the_run_partial(run
     assert row.status == models.SnapshotStatus.COMPLETED and kept == NOTE
 
 
-async def test_a_shared_mailbox_still_fetching_earlier_attachments_stays_completed(run, store, bw, monkeypatch):  # noqa: F811
-    """The real shared-mailbox backup finds more missed attachments than one run fetches. Same end as on 731bba0e."""
+async def test_a_shared_mailbox_still_fetching_earlier_attachments_is_partial(run, store, bw, monkeypatch):  # noqa: F811
+    """The real shared-mailbox backup finds more missed attachments than one run fetches: attachments are still
+    missing at its end, so it is not Completed (it was up to a64217d6)."""
     monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "1")
 
     async def stored(*a, **k):
@@ -85,4 +86,4 @@ async def test_a_shared_mailbox_still_fetching_earlier_attachments_stays_complet
     await run.worker._backup_mailbox_delta(Graph(), resource, run.held, tenant, {})
     row = await run.end()
     assert row.extra_data["degraded_reason"] == "attachments of 1+ earlier messages still being recaptured"
-    assert row.status == models.SnapshotStatus.COMPLETED
+    assert row.status == models.SnapshotStatus.PARTIAL
