@@ -129,10 +129,10 @@ async def marks(store):
         return {(pin.object_id, pin.owner_kind) for pin in await session.scalars(select(models.ChatCataloguePin))}
 
 
-async def due_again(store):
-    """A day later."""
+async def due_again(store, hours=25):
+    """So much later."""
     async with store.factory.begin() as session:
-        await session.execute(text("UPDATE chat_catalogue_pins SET created_at = created_at - interval '25 hours'"))
+        await session.execute(text(f"UPDATE chat_catalogue_pins SET created_at = created_at - interval '{hours} hours'"))
 
 
 async def kinds(store):
@@ -289,6 +289,44 @@ async def test_the_clean_up_leaves_a_storage_that_does_not_answer_after_one_ques
     assert len(again) == 1 and again != [f"chat-catalogue/v1/{made[str(dead)][0]}"]
 
 
+async def test_objects_that_can_never_be_read_do_not_hide_a_loss_that_is_over(store):
+    """The storage is fine but for these: each stops one pass. More of them than there are passes in an hour."""
+    from shared.chat_capture_storage import settle_content_marks
+    ids = (await suspected(store, store.backend, each=15))[str(store.backend)]
+    async with store.factory.begin() as session:   # known as lost for a day, and back in the storage since
+        await session.execute(text("UPDATE chat_catalogue_pins SET owner_kind = 'lost' WHERE id = :id"), {"id": ids[14]})
+
+    async def there(path):
+        return object()
+    volumes = Volumes(**{str(store.backend): there})
+
+    async def broken(backend, path):
+        if str(ids[14]) not in path:
+            raise OSError("this object's volume is broken")
+        yield b"abc"
+    volumes.read = broken
+    for n in range(20):
+        if n == 12:
+            await due_again(store, hours=1)   # the first ones are due again
+        await settle_content_marks(store.factory, volumes)
+    assert await marks(store) == {(one, "suspect") for one in ids[:14]}
+
+
+async def test_an_error_of_the_database_ends_the_pass(store, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from shared import chat_capture_storage as storage_module
+    await suspected(store, store.backend, each=2)
+    asked = []
+
+    async def disconnected(*args):
+        asked.append(args)
+        raise OperationalError("select", {}, Exception("connection lost"))
+    monkeypatch.setattr(storage_module, "prove_content_lost", disconnected)
+    with pytest.raises(OperationalError):
+        await storage_module.settle_content_marks(store.factory, Volumes())
+    assert len(asked) == 1
+
+
 async def test_a_container_that_is_away_does_not_hold_up_the_others_of_its_storage(store):
     """Several tenants share a storage; one whole container is gone, and none of its objects can be proven lost."""
     from shared.chat_capture_storage import settle_content_marks
@@ -371,6 +409,9 @@ async def test_a_download_that_failed_for_another_reason_changes_nothing(store, 
         await clean_up(store, user)
         assert await kinds(store) == ["suspect"]
     user.serve(_links.MISSING)
+    await clean_up(store, user)
+    assert await kinds(store) == ["suspect"]   # an object that could not be read waits an hour
+    await due_again(store, hours=1)
     await clean_up(store, user)
     assert await kinds(store) == []
     await user.run()

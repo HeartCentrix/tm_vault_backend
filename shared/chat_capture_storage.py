@@ -130,8 +130,9 @@ async def prove_content_lost(session_factory, storage, object_id) -> bool:
 
 async def settle_content_marks(session_factory, storage, *, limit=500, seconds=240):
     """The clean-up pass asks the storages about the objects readers did not get, and once a day about the lost ones, which
-    may be back. A storage that does not answer is left alone after one question, until the next pass; the object asked for
-    then waits behind the others, so one that cannot be read does not hide them. Backups never wait for any of this."""
+    may be back, whoever waited longest first. A storage that does not answer is left alone after one question, until the next
+    pass; the object asked for then waits an hour, so one that can never be read does not hide the others. Backups never wait
+    for any of this."""
     loop = asyncio.get_running_loop()
     deadline, asked = loop.time() + seconds, 0
     due = (ChatCataloguePin.owner_kind.in_((SUSPECT, LOST)), ChatCataloguePin.created_at <= func.clock_timestamp())
@@ -143,7 +144,7 @@ async def settle_content_marks(session_factory, storage, *, limit=500, seconds=2
         async with session_factory() as session:
             objects = list(await session.scalars(select(ChatCataloguePin.id).join(
                 ChatBlobObject, ChatBlobObject.id == ChatCataloguePin.object_id).where(*due, ChatBlobObject.backend_id == backend_id)
-                .order_by(ChatCataloguePin.owner_kind.desc(), ChatCataloguePin.created_at, ChatCataloguePin.id).limit(limit - asked)))
+                .order_by(ChatCataloguePin.created_at, ChatCataloguePin.id).limit(limit - asked)))
         for object_id in objects:
             if loop.time() >= deadline:
                 return
@@ -158,8 +159,7 @@ async def settle_content_marks(session_factory, storage, *, limit=500, seconds=2
                                                     type(exc).__name__)
                 away, late = isinstance(exc, ChatStorageCaptureError), loop.time() >= deadline
                 if away or not late or asked == 1:
-                    # Its whole container is not there: in an hour. No pass can read a file this large to its end: once a day.
-                    wait = timedelta(hours=1) if away else timedelta(days=1 if late else 0)
+                    wait = timedelta(days=1) if late else timedelta(hours=1)   # late: no pass can read a file this large to its end
                     later = update(ChatCataloguePin).where(ChatCataloguePin.id == object_id).values(created_at=func.now() + wait)
                     await run_catalogue_transaction(session_factory, lambda session: session.execute(later))
                 if not away:
