@@ -77,6 +77,9 @@ async def go(store, monkeypatch, worker_module, source, recoverable=True, build=
     the code exportItems answers for it. ``turns``: how often a provider turn may be handed back."""
     from shared import azure_storage
     source.exported, source.uploads = [], []
+    if not resume:      # three backups a day
+        async with store.factory.begin() as db:
+            await db.execute(text("UPDATE snapshots SET created_at=created_at - interval '8 hours', started_at=started_at - interval '8 hours'"))
     parts = resume or await runner.setup(store)
     resource, snapshot, tenant, fence = parts
 
@@ -235,24 +238,61 @@ async def test_only_the_changes_of_the_tree_are_stored_when_the_archive_itself_i
     assert (sorted(back.exported), dumped(back.stored)) == (['Deletions-0', 'Deletions-1'], dumped(first.stored))
 
 
-async def test_a_tree_the_first_backup_did_not_hold_is_not_copied_from_run_to_run(store, monkeypatch, worker_module):
-    """After the update the base of every overlay is a backup without the tree: once this backup would copy more than a quarter of the
-    archive's rows from the last one, it becomes a base itself, with all of them, and the next ones store their changes only."""
-    async def rows_of(b):
-        async with store.factory() as db:
-            return await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), {'s': b.id})
-    before = await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
-    seen = []
+async def rows_of(store, b):
+    async with store.factory() as db:
+        return await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), {'s': b.id})
+
+
+@pytest.mark.parametrize('mails,tree,expected', [
+    (0, 60, [60, 104, 1, 2, 3]),            # the archive itself unchanged
+    (2, 60, [62, 108, 3, 6, 9]),            # of the archive itself alone: 2, 4, 2, 4, 6
+], ids=['only the tree changes', 'both change'])
+async def test_a_tree_the_first_backup_did_not_hold_is_not_copied_from_run_to_run(store, monkeypatch, worker_module, mails, tree, expected):
+    """After the update the base of every overlay is a backup without the tree. The first backup that would copy the tree from the last
+    one becomes a base itself; the next ones store what changed since, as they do for the archive's own items."""
+    before, seen, bases = await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6'), [], []
     for day in range(5):
-        b = await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {'Deletions': [f'd{n}' for n in range(day, day + 60)]}}))
-        assert (b.status, b.count, len(own(b)), len(dumped(b.stored)), len(b.exported)) == ('COMPLETED', 104, 44, 60, 1 if day else 60)
-        seen.append((await rows_of(b), b.base))
+        own_items = 44 + mails * (day + 1)
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, own_items - 4), '/Notes': (MAIN, 4)},
+            {MAIN: {'Deletions': [f'd{n}' for n in range(day, day + tree)]}}))
+        assert (b.status, b.count, len(own(b)), len(dumped(b.stored)), len(b.exported)) == ('COMPLETED', own_items + tree, own_items, tree, mails + (1 if day else tree))
+        seen.append(await rows_of(store, b))
+        bases.append(b.base)
         whole = b.id if day == 1 else whole if day > 1 else None
-    assert seen == [(60, before.id), (104, None), (1, whole), (2, whole), (3, whole)]
+    assert (seen, bases) == (expected, [before.id, None, whole, whole, whole])
+
+
+async def test_a_tenth_of_the_archive_is_copied_once_and_not_in_every_run(store, monkeypatch, worker_module):
+    """21 changed backups until the base is a week old would copy 100 rows each: twice what the base holds."""
+    await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 860)}), build='a64217d6')
+    seen = []
+    for day in range(6):
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 861 + day)}, {MAIN: {'Deletions': [f'd{n}' for n in range(day, day + 100)]}}))
+        assert (b.status, b.count, len(b.exported)) == ('COMPLETED', 961 + day, 2 if day else 101)
+        seen.append(await rows_of(store, b))
+    assert seen == [101, 962, 2, 4, 6, 8]
+
+
+async def test_a_few_items_are_copied_until_the_base_is_a_week_old(store, monkeypatch, worker_module):
+    """A whole copy of the archive for them would be more rows than that."""
+    first = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 860)}), build='a64217d6')
+    for day in range(4):
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 860)}, {MAIN: {'Deletions': [f'd{n}' for n in range(day, day + 20)]}}))
+        assert (b.status, b.base, await rows_of(store, b)) == ('COMPLETED', first.id, 20)
+
+
+async def test_a_backup_the_next_one_will_not_build_on_does_not_become_a_base(store, monkeypatch, worker_module):
+    """The archive is compared with the backup of 30 days that has the most of its own items. While it holds fewer, the next backup
+    builds on that one again, and a whole copy in every run would be for nothing."""
+    first = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 860)}), build='a64217d6')
+    for day in range(3):
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 855)}, many(98 + day)))
+        assert (b.status, b.base, await rows_of(store, b), len(own(b)), len(dumped(b.stored))) == ('COMPLETED', first.id, 100 + day, 855, 100 + day)
 
 
 async def test_a_change_of_the_tree_alone_keeps_what_the_last_backup_changed_of_the_archive_itself(store, monkeypatch, worker_module):
     """The last backup holds the archive's changes only; this one would point at it, but for the tree."""
+    monkeypatch.setenv('ARCHIVE_OVERLAY_MAX_AGE_DAYS', '1')     # the few rows of the tree are not worth a whole copy
     first = await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
     changed = {'/Inbox': (MAIN, 41), '/Notes': (MAIN, 3)}       # one mail came, one went
     last = await go(store, monkeypatch, worker_module, Dumpster(changed, many(5)))
@@ -311,6 +351,7 @@ async def test_without_the_switch_no_backup_shows_the_tree_of_an_earlier_one(sto
 async def test_what_a_run_keeps_of_folders_it_did_not_reach_is_never_of_the_tree(store, monkeypatch, worker_module, old, whole_copy, recoverable):
     """The archive's own reading knows no folder of the tree, so all of it looks unread there. What of it is kept is decided once, by
     the tree's own reading: here d1 and d3 left it, and without the switch none of it is shown."""
+    monkeypatch.setenv('ARCHIVE_OVERLAY_MAX_AGE_DAYS', '1')     # the few rows of the tree are not worth a whole copy
     tree, spread = {MAIN: RI, AUX1: {}, AUX2: {}}, {'/Inbox': (MAIN, 20), '/Old': (AUX1, 30), '/More': (AUX2, 10)}
     await go(store, monkeypatch, worker_module, Dumpster(spread), build='a64217d6')
     last = await go(store, monkeypatch, worker_module, Dumpster(spread, tree))

@@ -319,20 +319,23 @@ async def _become_overlay(db, p, root):
 
 
 async def _become_whole(db, p, base, copied):
-    """Rows its base lacks are copied by every backup until one is a base with them. By the rule of ArchiveCapture._overlay for the
-    archive's own changes this one becomes it: it takes over the rows it had from its base."""
+    """Rows its base lacks are copied by every changed backup until one is a base with them. This one becomes it, and takes over the
+    rows it had from its base, by the rules of ArchiveCapture._overlay for the archive's own changes, or when at the pace of the last
+    two backups the copies would be more rows than that before the base is too old."""
     from shared.retention_cleanup import _copy_base_rows
-    items, age_s = (await db.execute(text("""SELECT COALESCE(b.item_count, 0), EXTRACT(EPOCH FROM s.created_at - b.created_at)
-        FROM snapshots b, snapshots s WHERE b.id=:base AND s.id=:sid"""), {'sid': p['sid'], 'base': base})).one()
-    if copied > knob('ARCHIVE_OVERLAY_MAX_RATIO', 0.25) * items or age_s > knob('ARCHIVE_OVERLAY_MAX_AGE_DAYS', 7.0) * 86400:
+    items, age_s, pace_s = (await db.execute(text("""SELECT COALESCE(b.item_count, 0), EXTRACT(EPOCH FROM s.created_at - b.created_at),
+        EXTRACT(EPOCH FROM s.created_at - t.created_at) FROM snapshots s JOIN snapshots b ON b.id=:base JOIN snapshots t ON t.id=:prior
+        WHERE s.id=:sid"""), {'sid': p['sid'], 'base': base, 'prior': UUID(p['prior'])})).one()
+    limit_s = knob('ARCHIVE_OVERLAY_MAX_AGE_DAYS', 7.0) * 86400
+    if copied > knob('ARCHIVE_OVERLAY_MAX_RATIO', 0.25) * items or age_s > limit_s or copied * limit_s > items * pace_s:
         await _copy_base_rows(db, p['sid'], base)
         await db.execute(text('UPDATE snapshots SET overlay_base_id=NULL WHERE id=:sid'), {'sid': p['sid']})
         await db.execute(text('DELETE FROM snapshot_overlay_removals WHERE snapshot_id=:sid'), {'sid': p['sid']})
 
 
-async def _show(db, p):
+async def _show(db, p, lasting):
     """Make the snapshot show exactly what this run knows of the tree: (rows it stored, their bytes, rows it should show).
-    ``prior``: the backup the kept rows are of."""
+    ``prior``: the backup the kept rows are of. ``lasting``: the next backup will build on this one."""
     expected = await db.scalar(text(f'WITH {_WANTED} SELECT count(DISTINCT external_id) FROM wanted'), p)
     shape = (await db.execute(text('SELECT reuse_chain_root_id AS root, overlay_base_id AS base FROM snapshots WHERE id=:sid'), p)).one()
     base = shape.base
@@ -368,7 +371,7 @@ async def _show(db, p):
         await db.execute(text(_copied(f"{missing} JOIN snapshot_items src ON src.snapshot_id=w.snapshot_id AND src.snapshot_id=ANY(:homes)"
                                       " AND src.item_type='ARCHIVE_ATTACHMENT' AND src.parent_external_id=w.external_id")), q)
         copied = (await db.execute(text(_copied(f'{missing} JOIN snapshot_items src ON src.id=w.id AND src.snapshot_id=ANY(:homes)')), q)).rowcount
-        if base is not None and copied:
+        if base is not None and copied and lasting:
             await _become_whole(db, p, base, copied)
     stored = (await db.execute(text(f'WITH made AS ({_STORE} RETURNING content_size) SELECT count(*), COALESCE(sum(content_size), 0) FROM made'),
                                {'sids': [p['sid']]})).one()
@@ -422,12 +425,14 @@ async def publish(db, snapshot):
         return {}
     p = {'sid': snapshot.id, 'gen': UUID(context['generation']), 'prior': context['prior_snapshot_id']}
     whole, stored = False, (0, 0, 0)
+    # The next backup is compared with the one that has the most of the archive's own items (ArchiveCapture.baseline).
+    lasting = snapshot.delta_tokens_json['files_succeeded'] >= (snapshot.extra_data['archive_capture'].get('baseline_count') or 0)
     await db.execute(text(_LINEAR))
     try:
         async with db.begin_nested():
             if not context.get('compared'):
                 await _compare(db, {**p, 'own': UUID(snapshot.extra_data['archive_capture']['generation'])})
-            stored, notes, whole = await _show(db, p), await _notes(db, p), True
+            stored, notes, whole = await _show(db, p, lasting), await _notes(db, p), True
     except Exception as exc:        # ours; the archive itself is published without it, and the next backup reads it again
         logger.warning('[ARCHIVE] recoverable_items_not_published snapshot_id=%s error=%s: %s', snapshot.id, type(exc).__name__, exc)
         stored, notes = (0, 0, 0), {}
