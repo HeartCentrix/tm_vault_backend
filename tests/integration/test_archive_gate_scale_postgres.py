@@ -182,9 +182,9 @@ async def test_a_large_archive_that_got_smaller_is_built_on_its_newest_full_copy
     p = {'s': ledger.fence.snapshot_id}
     await fill(store, ledger, copies[1], 'copy_pending', items)
     async with store.factory.begin() as db:
-        await db.execute(text("DELETE FROM archive_item_work WHERE snapshot_id=:s AND external_id <= 'i'||lpad(CAST(:n AS text),9,'0')"), {**p, 'n': changes})
+        await db.execute(text("DELETE FROM archive_item_work WHERE snapshot_id=:s AND external_id <= :last"), {**p, 'last': f'i{changes:09d}'})
         await db.execute(text("""UPDATE archive_item_work SET state='export_pending', external_id='new'||external_id WHERE snapshot_id=:s
-            AND external_id > 'i'||lpad(CAST(:n AS text),9,'0')"""), {**p, 'n': items - changes})
+            AND external_id > :last"""), {**p, 'last': f'i{items - changes:09d}'})
         db.add(models.ArchiveFolderWork(snapshot_id=p['s'], capture_generation=ledger.generation, scope_key='list', phase='tree', base_url=MAIN,
                                         folder_id='', state='complete' if answered else 'unresolved', evidence={}))
     async with store.factory.begin() as db:
