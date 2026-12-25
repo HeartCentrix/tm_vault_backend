@@ -1,22 +1,24 @@
 """A SharePoint site incremental becomes an OVERLAY of a full base snapshot instead of copying every
 unchanged list row forward (same scheme as shared.mail_overlay, docs/mail-overlay-snapshots.md).
 
-During the run a carried list (backup_sharepoint _copy_forward_sp_list_rows) copies only the prior
-overlay's own rows of that list; every other row it would have copied stays in the base. At the end
-build_sp_overlay hides each base row the full copy would not have held, drops own rows identical to
-their base row, and checks the compaction caps; any failure copies the carried lists in full instead.
+During the run a carried list (backup_sharepoint _copy_forward_sp_list_rows) is only noted. At the end
+build_sp_overlay copies the prior overlay's own rows of the carried lists; every other row stays in the
+base. It hides each base row the full copy would not have held, drops own rows identical to their base
+row, and checks the compaction caps; any failure copies the carried lists in full instead.
 Railway 2026-11-06: a no-change incremental of 19 sites wrote 5,763 identical list rows.
 
 Library files (item_type FILE) stay sparse: they are not overlay types.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Optional
 
 from sqlalchemy import text
 from shared.database import _EFFECTIVE_ITEMS
-from shared.json_projection import BASE_METADATA_SQL
+from shared.json_projection import BASE_METADATA_SQL, _metadata_sql
+from shared.mail_overlay import _COPY_COLUMNS
 
 SP_OVERLAY_TYPES = ("SHAREPOINT_LIST", "SHAREPOINT_FILE", "SHAREPOINT_FOLDER", "SHAREPOINT_LIST_ITEM")
 _TYPES = "('" + "', '".join(SP_OVERLAY_TYPES) + "')"
@@ -35,6 +37,17 @@ _TARGET = "(SELECT CAST(:tsid AS uuid))"
 _OWNED = """EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = """ + _TARGET + """
     AND own.item_type = {a}.item_type AND own.external_id = {a}.external_id OFFSET 0)"""
 
+# The carried rows of the prior, of all lists in one statement: one for each list read the whole prior each time.
+_LIST_KEY = "({m}->>'site_id') || ' ' || ({m}->>'list_id')".format(m=_metadata_sql("src.metadata"))
+_IS_LIST_ROW = _metadata_sql("src.metadata") + "->>'source' = 'sp_rest'"
+_COPY_CARRIED = (
+    f"INSERT INTO snapshot_items (id, snapshot_id, {_COPY_COLUMNS}, created_at) SELECT gen_random_uuid(), CAST(:tsid AS uuid), "
+    f"{', '.join('src.' + c for c in _COPY_COLUMNS.split(', '))}, now() AT TIME ZONE 'utc' FROM {{rows}} src WHERE {_IS_LIST_ROW} "
+    f"AND {_LIST_KEY} = ANY(CAST(:inherited AS text[])) AND (src.external_id = ANY(CAST(:skip AS text[]))) IS NOT TRUE "
+    "ON CONFLICT (snapshot_id, external_id, item_type) DO NOTHING")
+_ROOT_OF_PRIOR = "(SELECT COALESCE(s.reuse_chain_root_id, s.id) FROM snapshots s WHERE s.id = CAST(:prior AS uuid))"
+_OWN_ROWS = f"(SELECT * FROM snapshot_items WHERE snapshot_id = {_ROOT_OF_PRIOR} AND {_ROOT_OF_PRIOR} <> CAST(:base AS uuid))"
+
 # Columns that make an own row the same captured item as its base row.
 _SAME = ("parent_external_id", "name", "folder_path", "content_hash", "content_checksum", "content_size",
          "blob_path", "encryption_key_id", "is_deleted", "backend_id")
@@ -47,8 +60,35 @@ def sp_overlay_enabled(env=None) -> bool:
 
 
 def sp_overlay_plan() -> Optional[dict]:
-    """Per-run state the carry fills (prior, base, carried lists, rows read again); None = full copy."""
-    return {"inherited": set(), "skip": set()} if sp_overlay_enabled() else None
+    """Per-run state the carry fills (prior, base, rows per list, carried lists, rows read again); None = full copy."""
+    return {"inherited": set(), "skip": set(), "lock": asyncio.Lock()} if sp_overlay_enabled() else None
+
+
+async def note_carried(session_scope, plan, prior, site_id, list_id, skip) -> Optional[int]:
+    """Note a carried list for the end of the run and return how many of its rows are carried, or None if ``prior`` is
+    not the plan's. The first list of the run reads how many rows each list of the prior has, for all of them."""
+    async with plan["lock"]:
+        if "prior" not in plan:
+            async with session_scope() as session:
+                base = await session.scalar(text(f"SELECT {BASE_OF_PRIOR}"), {"prior": str(prior)})
+                rows = (await session.execute(text(
+                    f"SELECT {_LIST_KEY}, count(*) FROM {PRIOR_ROWS} src WHERE {_IS_LIST_ROW} GROUP BY 1"), {"prior": str(prior)})).all()
+            if base is None:
+                return None
+            plan.update(prior=str(prior), base=str(base), rows=dict(map(tuple, rows)))
+    if plan["prior"] != str(prior):
+        return None
+    plan["inherited"].add(f"{site_id} {list_id}")
+    plan["skip"].update(skip)
+    return max(0, plan["rows"].get(f"{site_id} {list_id}", 0) - len(set(skip)))
+
+
+async def copy_carried_lists(session_scope, target_snapshot_id, plan) -> None:
+    """The full copy: every row the prior shows of the carried lists, except those read again."""
+    async with session_scope() as session:
+        await session.execute(text(_COPY_CARRIED.format(rows=PRIOR_ROWS)), {
+            "tsid": str(target_snapshot_id), "prior": plan["prior"], "inherited": sorted(plan["inherited"]), "skip": sorted(plan["skip"])})
+        await session.commit()
 
 
 def _env_float(name, default):
@@ -86,6 +126,7 @@ async def build_sp_overlay(session, *, target_snapshot_id, prior, base, inherite
                                "WHERE id = CAST(:tsid AS uuid)"), p)
     # A retried run of the same snapshot recomputes what it hides.
     await session.execute(text("DELETE FROM snapshot_overlay_removals WHERE snapshot_id = CAST(:tsid AS uuid)"), p)
+    await session.execute(text(_COPY_CARRIED.format(rows=_OWN_ROWS)), p)
     # Hide every base row the full copy would not hold: it holds this run's own rows plus, of a carried
     # list, the prior's rows not read again (_copy_forward_sp_list_rows).
     await session.execute(text(

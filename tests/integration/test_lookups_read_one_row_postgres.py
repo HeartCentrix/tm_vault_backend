@@ -107,6 +107,9 @@ async def db(monkeypatch):
         async with factory() as s:
             return [tuple(r) for r in (await s.execute(text(sql), p)).all()]
 
+    async def shown(sid):
+        return sorted(await q("SELECT item_type, external_id, name, metadata->>'row_version' FROM snapshot_items_effective(:s)", s=sid))
+
     async def handled(call):
         """(what the call returns, the rows its statements handled)"""
         plans.clear()
@@ -167,6 +170,29 @@ async def test_a_large_site_reads_each_row_a_few_times(db, monkeypatch, step):
     assert rows < 60 * n, f"{rows} rows handled for a site of {n}"
 
 
+@pytest.mark.parametrize("days, own", [("7", 0), ("0", 3000)])
+async def test_the_last_backup_is_read_once_per_run_not_once_per_list(db, monkeypatch, days, own):
+    """Each carried list read the whole last backup twice, an empty one too. ``days`` 0: the full copy that is due."""
+    monkeypatch.setenv("SHAREPOINT_OVERLAY_MAX_AGE_DAYS", days)
+    n, plan = 3000, db.module.sp_overlay_plan()
+    base = await db.snapshot("COMPLETED")
+    await db.write(base, [_row(i, lst=f"list-{i % 60}") for i in range(n)])
+    prior = await db.snapshot("COMPLETED", base)
+    await db.write(prior, [_row(i, 2, lst=f"list-{i % 60}") for i in range(120)])
+    await db.analyze()
+    target = await db.snapshot()
+
+    async def a_run():
+        carried = [await db.worker._copy_forward_sp_list_rows(target, prior, SITE, f"list-{k}", overlay=plan) for k in range(90)]
+        await db.worker._finish_sp_overlay(target, plan)
+        return carried
+    carried, rows = await db.handled(a_run())
+    assert carried == [n // 60] * 60 + [0] * 30
+    assert rows < 60 * n, f"{rows} rows handled for a site of {n}"
+    assert await db.shown(target) == await db.shown(prior)
+    assert await db.q("SELECT count(*) FROM snapshot_items WHERE snapshot_id = :s", s=target) == [(own or 120,)]
+
+
 @pytest.mark.parametrize("statistics", ["of the last backup", "of neither"])
 async def test_the_versions_of_a_file_are_found_without_reading_the_drive(db, statistics):
     n = 3000
@@ -195,64 +221,103 @@ async def test_the_versions_of_a_file_are_found_without_reading_the_drive(db, st
 
 # ── the same rows as before ─────────────────────────────────────────────────────────────────────
 
-_LIST_AS_BEFORE = """SELECT src.item_type, src.external_id, src.name FROM snapshot_items_effective(CAST(:prior AS uuid)) src
-    WHERE src.metadata->>'source' = 'sp_rest' AND src.metadata->>'site_id' = 'site-1'
-      AND src.metadata->>'list_id' = :list AND NOT (src.external_id = ANY(CAST(:skip AS text[])))"""
-_HIDDEN_AS_BEFORE = """SELECT b.item_type, b.external_id FROM snapshot_items b
-    WHERE b.snapshot_id = :base AND b.item_type IN ('SHAREPOINT_LIST', 'SHAREPOINT_FILE', 'SHAREPOINT_FOLDER', 'SHAREPOINT_LIST_ITEM')
-      AND NOT EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = :tsid
-                        AND own.item_type = b.item_type AND own.external_id = b.external_id)
-      AND NOT (b.metadata->>'source' = 'sp_rest' AND (b.metadata->>'site_id') || ' ' || (b.metadata->>'list_id') = ANY(CAST(:inherited AS text[]))
-               AND NOT b.external_id = ANY(CAST(:skip AS text[]))
-               AND b.id IN (SELECT e.id FROM snapshot_items_effective(CAST(:prior AS uuid)) e WHERE e.snapshot_id = CAST(:base AS uuid)))"""
-_KEPT_AS_BEFORE = """SELECT o.item_type, o.external_id, o.name FROM snapshot_items o WHERE o.snapshot_id = :tsid AND NOT EXISTS (
-    SELECT 1 FROM snapshot_items b WHERE b.snapshot_id = :base AND b.item_type = o.item_type AND b.external_id = o.external_id
-       AND b.name = o.name AND b.metadata::jsonb = o.metadata::jsonb)"""
-
-
-@pytest.mark.parametrize("seed", range(12))
-async def test_a_site_keeps_the_rows_it_kept_before(db, monkeypatch, seed):
-    from shared.sp_overlay import try_sp_overlay
-    monkeypatch.setenv("SHAREPOINT_OVERLAY_MAX_RATIO", "99")
-    rnd = random.Random(seed)
+async def _random_site(db, rnd):
+    """(prior, plan of one run): eight lists, and what a run does with each. ``write`` is what it stores for the list,
+    ``carry`` the ids it read again (None: the list is not carried)."""
     kinds = ("SHAREPOINT_FILE", "SHAREPOINT_FOLDER", "SHAREPOINT_LIST_ITEM")
-    everything = [_row(i, kind=rnd.choice(kinds), source=rnd.choice(("sp_rest",) * 9 + ("graph",))) for i in range(90)]
     pick = lambda rows, share: [r for r in rows if rnd.random() < share]
     changed = lambda rows, v: [(*r[:3], {**r[3], "row_version": str(v)}, f"n{v}") for r in rows]
-    lists = [("SHAREPOINT_LIST", f"list-{k}", None, {"site_id": SITE, "rest_complete": True}, "L") for k in range(3)]
+    names = ("same", "same-2", "changed", "read-whole", "gone", "refused", "half-read", "empty")
+    everything = [_row(i, lst=names[i % 7], kind=rnd.choice(kinds), source=rnd.choice(("sp_rest",) * 9 + ("graph",))) for i in range(140)]
+    lists = {name: ("SHAREPOINT_LIST", name, None, {"site_id": SITE, "rest_complete": True}, "L") for name in (*names, "new")}
     base = await db.snapshot("COMPLETED")
-    await db.write(base, lists + (in_base := pick(everything, 0.8)))
+    await db.write(base, [lists[k] for k in names] + (in_base := pick(everything, 0.8)))
     prior = base
-    if seed % 4:
+    if rnd.random() < 0.8:
         prior = await db.snapshot("COMPLETED", base)
-        await db.write(prior, changed(own := pick(everything, 0.3), 2) + [lists[0]])
+        await db.write(prior, changed(own := pick(everything, 0.3), 2) + [lists["same"]])
         await db.remove(prior, [r[:2] for r in pick([r for r in in_base if r not in own], 0.2)])
-    target, full = await db.snapshot(), await db.snapshot()
-    read_again = [r for r in everything if r[1].startswith("list-0")]
-    skip = [r[1] for r in pick(read_again, 0.6)]
-    mine = changed(pick([r for r in read_again if r[1] in skip], 0.7), 3)
-    for sid in (target, full):
-        await db.write(sid, lists + mine)
+    of = lambda name: [r for r in everything if r[3]["list_id"] == name]
+    again = pick(of("changed"), 0.5)
+    run = {"same": ([], []), "same-2": ([], []), "empty": ([], []), "refused": ([], None),
+           "changed": (changed(pick(again, 0.8), 3), [r[1] for r in again]),   # one read again and not stored is missing
+           "read-whole": (changed(pick(of("read-whole"), 0.7), 3), None), "half-read": (changed(of("half-read")[:5], 3), None),
+           "new": ([_row(900 + i, 3, lst="new") for i in range(4)], None)}
+    return prior, {name: (lists[name], *run[name]) for name in run}
 
-    shown = await db.q("SELECT external_id, metadata->>'row_version' FROM snapshot_items_effective(:p) WHERE metadata->>'source' = 'sp_rest'", p=prior)
+
+async def _expected(db, prior, run):
+    """What the full copy, one statement for each list, held."""
+    rows = {}
+    for name, (own_list, written, carry) in run.items():
+        rows |= {r[:2]: (r[4], r[3].get("row_version")) for r in (own_list, *written)}
+        if carry is not None:
+            for kind, ext, n, version in await db.q(
+                    """SELECT src.item_type, src.external_id, src.name, src.metadata->>'row_version' FROM snapshot_items_effective(:p) src
+                       WHERE src.metadata->>'source' = 'sp_rest' AND src.metadata->>'site_id' = 'site-1' AND src.metadata->>'list_id' = :l
+                         AND NOT (src.external_id = ANY(CAST(:skip AS text[])))""", p=prior, l=name, skip=carry):
+                rows.setdefault((kind, ext), (n, version))
+    return sorted((*k, *v) for k, v in rows.items())
+
+
+async def _run_site(db, target, prior, run, plan, stop_after=None):
+    for i, (name, (own_list, written, carry)) in enumerate(run.items()):
+        if i == stop_after:
+            return
+        async with db.factory.begin() as s:   # as the worker does: a row an earlier turn stored stays
+            for kind, ext, parent, meta, label in (own_list, *written):
+                await s.execute(text("INSERT INTO snapshot_items (id, snapshot_id, tenant_id, backend_id, item_type, external_id, name, folder_path, content_size, metadata, "
+                                     "is_deleted) VALUES (gen_random_uuid(), :s, :t, :b, :k, :e, :n, 'f', 1, CAST(:m AS json), false) ON CONFLICT DO NOTHING"),
+                                {"s": target, "t": db.tenant, "b": db.backend, "k": kind, "e": ext, "n": label, "m": json.dumps(meta)})
+        if carry is not None:
+            await db.worker._copy_forward_sp_list_rows(target, prior, SITE, name, skip_external_ids=carry, overlay=plan)
+    await db.worker._finish_sp_overlay(target, plan)
+
+
+@pytest.mark.parametrize("way", ["short form", "full copy due", "short form off", "killed between two lists", "a second worker on its libraries"])
+@pytest.mark.parametrize("seed", range(6))
+async def test_a_site_keeps_the_rows_it_kept_before(db, monkeypatch, seed, way):
+    rnd = random.Random(seed)
+    monkeypatch.setenv("SHAREPOINT_OVERLAY_MAX_RATIO", "99")
+    monkeypatch.setenv("SHAREPOINT_OVERLAY_MAX_AGE_DAYS", "0" if way == "full copy due" else "9")
+    monkeypatch.setenv("SHAREPOINT_OVERLAY_ENABLED", "0" if way == "short form off" else "1")
+    prior, run = await _random_site(db, rnd)
+    target, plan = await db.snapshot(), db.module.sp_overlay_plan
+    if way == "killed between two lists":
+        await _run_site(db, target, prior, run, plan(), stop_after=rnd.randrange(1, 8))
+    if way == "a second worker on its libraries":
+        drive = [("FILE", f"file-{i}", None, {}, "n") for i in range(20)]
+        await asyncio.gather(_run_site(db, target, prior, run, plan()), *(db.write(target, [f]) for f in drive))
+        assert {r for r in await db.shown(target) if r[0] == "FILE"} == {("FILE", f"file-{i}", "n", None) for i in range(20)}
+    else:
+        await _run_site(db, target, prior, run, plan())
+    assert [r for r in await db.shown(target) if r[0] != "FILE"] == await _expected(db, prior, run)
     async with db.factory() as s:
-        snap = await s.get(models.Snapshot, target)
-    assert sorted((k, v["row_version"]) for k, v in (await db.worker._previous_sp_rest_rows(snap, SITE)).items()) == sorted(shown)
-    assert set((await db.worker._previous_sp_lists(snap, SITE))[1]) == {"list-0", "list-1", "list-2"}
+        assert ((await s.get(models.Snapshot, target)).overlay_base_id is None) == (way in ("full copy due", "short form off"))
 
-    plan, before = db.module.sp_overlay_plan(), {tuple(r) for r in await db.q("SELECT item_type, external_id, name FROM snapshot_items WHERE snapshot_id = :s", s=full)}
-    inherited = rnd.sample(["list-0", "list-1", "list-2"], 2)
-    for name in inherited:
-        again = skip if name == "list-0" else []
-        expected = await db.q(_LIST_AS_BEFORE, prior=str(prior), list=name, skip=again)
-        assert await db.worker._copy_forward_sp_list_rows(target, prior, SITE, name, skip_external_ids=again, overlay=plan) == len(expected)
-        assert await db.worker._copy_forward_sp_list_rows(full, prior, SITE, name, skip_external_ids=again) == len(expected)
-        before |= set(expected)
-    assert {*await db.q("SELECT item_type, external_id, name FROM snapshot_items WHERE snapshot_id = :s", s=full)} == before
 
-    hidden = await db.q(_HIDDEN_AS_BEFORE, base=base, tsid=target, prior=str(prior), skip=skip if "list-0" in inherited else [],
-                        inherited=[f"{SITE} {name}" for name in inherited])
-    kept = await db.q(_KEPT_AS_BEFORE, base=base, tsid=target)
-    assert await try_sp_overlay(db.factory, target, plan)
-    assert sorted(await db.q("SELECT item_type, external_id FROM snapshot_overlay_removals WHERE snapshot_id = :s", s=target)) == sorted(hidden)
-    assert sorted(await db.q("SELECT item_type, external_id, name FROM snapshot_items WHERE snapshot_id = :s", s=target)) == sorted(kept)
+async def test_two_sites_of_one_run_share_one_reading(db):
+    """A site and its subsite are read at the same time, with one plan."""
+    prior, target, plan = await db.snapshot("COMPLETED"), await db.snapshot(), db.module.sp_overlay_plan()
+    sub = [(k, e.replace("list", "sub"), p, {**m, "site_id": "site-2", "list_id": "sub-0"}, n) for k, e, p, m, n in map(_row, range(7))]
+    await db.write(prior, [_row(i) for i in range(9)] + sub)
+    carried, rows = await db.handled(asyncio.gather(*(
+        db.worker._copy_forward_sp_list_rows(target, prior, site, name, overlay=plan, skip_external_ids=again)
+        for site, name, again in ((SITE, "list-0", ["list-0:3"]), (SITE, "list-1", ()), ("site-2", "sub-0", ()), ("site-2", "list-1", ())))))
+    assert carried == [2, 3, 7, 0] and rows < 100, rows
+    await db.handled(db.worker._finish_sp_overlay(target, plan))
+    assert [r[1] for r in await db.shown(target)] == sorted(["list-0:0", "list-0:6", "list-1:1", "list-1:4", "list-1:7"] + [r[1] for r in sub])
+    # the last backup is a full one: nothing of it is copied, not even to be dropped again
+    inserts = [p["Plans"][0] for p in (json.loads(x)["Plan"] for x in db.plans) if p.get("Operation") == "Insert" and p["Relation Name"] == "snapshot_items"]
+    assert [p["Actual Rows"] for p in inserts] == [0]
+
+
+async def test_a_list_of_another_last_backup_than_the_others_is_copied_at_once(db):
+    first, second = await db.snapshot("COMPLETED"), await db.snapshot("COMPLETED")
+    target, plan = await db.snapshot(), db.module.sp_overlay_plan()
+    await db.write(first, [_row(i) for i in range(9)])
+    await db.write(second, [_row(i, 2) for i in range(9)])
+    assert await db.worker._copy_forward_sp_list_rows(target, first, SITE, "list-0", overlay=plan) == 3
+    assert await db.worker._copy_forward_sp_list_rows(target, second, SITE, "list-1", overlay=plan) == 3
+    await db.worker._finish_sp_overlay(target, plan)
+    assert [(r[1], r[3]) for r in await db.shown(target)] == [(f"list-{i % 3}:{i}", "2" if i % 3 else "1") for i in (0, 3, 6, 1, 4, 7)]
