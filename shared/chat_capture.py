@@ -775,6 +775,8 @@ async def _stored_copy(row, child, parent_id, error, *, scope, keeper, factory, 
     if row.lost and await prove_content_lost(factory, storage, row.object_id):
         return None, row
     payload = {**child, **{field: row.payload[field] for field in ("captured_content_type", "captured_name") if field in row.payload}}
+    if not row.lost:   # kept and named: whether the file changed since is unknown while the container refuses us
+        payload[SOURCE_EXCLUSION_FIELD] = {"reason": "loop_kept", "http_status": error.status_code, "code": _identifier(error.code)}
     source = {field: row.content.get(field) for field in ("source_drive_id", "source_item_id", "source_etag", "source_ctag")}
     kept = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage, item_type="CHAT_ATTACHMENT",
                            graph_id=child["id"], parent_id=parent_id, payload=payload, source=source)

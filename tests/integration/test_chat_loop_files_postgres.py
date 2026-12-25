@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from shared import models
 from shared.chat_capture_graph import StrictChatGraphSource
@@ -20,7 +20,7 @@ from test_chat_catalogue_entry_postgres import source_adapter  # noqa: F401  (fi
 from test_chat_catalogue_postgres import store  # noqa: F401  (fixture)
 from test_chat_changed_only_postgres import msg, stamp
 from test_chat_lost_content_postgres import user  # noqa: F401  (fixture)
-from test_chat_page_links_postgres import _links, cycle, microsoft  # noqa: F401  (fixtures)
+from test_chat_page_links_postgres import _links, _shown, cycle, microsoft  # noqa: F401  (fixtures)
 from test_graph_admission_redis import redis_client  # noqa: F401  (fixture)
 from test_chat_reask_postgres import now, weekly
 
@@ -173,7 +173,7 @@ FORMS = {"full path": {"id": "f", "contentType": "reference", "contentUrl": _lin
 
 @pytest.mark.parametrize("read_again", ["weekly check", "message edited", "full backup"])
 @pytest.mark.parametrize("form", FORMS)
-async def test_a_stored_loop_file_stays_when_the_next_reader_s_app_is_refused(chat, microsoft, monkeypatch, form, read_again):
+async def test_a_stored_loop_file_stays_when_the_next_reader_s_app_is_refused(store, chat, microsoft, monkeypatch, form, read_again):
     """An administrator opens a container for one app of the pool; the next run reads the chat as another one."""
     message = chat.source.messages["links"][1]
     message["attachments"] = [dict(FORMS[form])]
@@ -184,13 +184,30 @@ async def test_a_stored_loop_file_stays_when_the_next_reader_s_app_is_refused(ch
     assert result["outcome"] == "complete" and [data for data, *_ in stored.values()] == [b"bytes"], result["failure_reason"]
     answer(microsoft, opened=False)
     microsoft.answers.update({("driveItem", _links.LOOP): _links.NO_SUCH_FILE, ("graph", f"/drives/lib/items/{_loop.ITEM}"): _links.REFUSED})
+    said = {"reason": "loop_kept", "http_status": 403, "code": "accessDenied"}   # a newer version would not be seen
+    kept = {name: (data, said, current) for name, (data, _, current) in stored.items()}
+    rows = []
+    with monkeypatch.context() as due:
+        weekly(due)
+        if "edited" in read_again:
+            message.update(body={"content": "edited"}, lastModifiedDateTime=stamp(now()), etag="edited")
+        for _ in range(3):
+            scope, result = await chat(full_backup="full" in read_again)
+            assert result["outcome"] == "complete" and chat.files == kept, result["failure_reason"]
+            assert AT in microsoft.asked   # asked for, and refused
+            async with store.factory() as session:
+                rows.append([await session.scalar(select(func.count()).select_from(table)) for table in (
+                    models.ChatItemVersion, models.ChatInventory, models.ChatBlobObject)])
+    assert rows[1] == rows[2]
+    scope, result = await chat()   # nothing due: the note stays with the file, nobody is asked
+    assert result["outcome"] == "complete" and chat.files == kept and [q for q in microsoft.asked if q[0] != "host"] == []
+    shown, = (await _shown(store, scope))["reasons"]
+    assert (shown["reason"], shown["side"], shown["files"]) == ("loop_kept", "tenant", 1) and "saved version" in shown["text"]
+    answer(microsoft, opened=True)
+    microsoft.answers["driveItem", _links.LOOP] = FILE
     weekly(monkeypatch)
-    if "edited" in read_again:
-        message.update(body={"content": "edited"}, lastModifiedDateTime=stamp(now()), etag="edited")
-    for _ in range(2):
-        _, result = await chat(full_backup="full" in read_again)
-        assert result["outcome"] == "complete" and chat.files == stored, result["failure_reason"]
-        assert AT in microsoft.asked   # asked for, and refused
+    _, result = await chat()
+    assert result["outcome"] == "complete" and chat.files == stored, result["failure_reason"]
 
 
 @pytest.mark.parametrize("full", [False, True])

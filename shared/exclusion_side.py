@@ -75,6 +75,7 @@ _WITH_ANSWER = {
     "onedrive_locked": (TENANT, "file", "in a locked OneDrive"),
     "site_locked": (TENANT, "file", "on a locked SharePoint site"),
     "loop_component": (TENANT, "file", "of Loop, in a workspace the backup app has no access to"),
+    "loop_kept": (TENANT, "file", "of Loop kept as last saved, in a workspace that refuses the backup app now"),
     "no_mailbox": (TENANT, "workload", "without an Exchange Online mailbox"),
 }
 _REFUSED = (403, 404, 410, 413, 423, 451)   # not 400: a request Microsoft calls malformed may be ours

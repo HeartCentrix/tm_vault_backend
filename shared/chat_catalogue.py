@@ -787,7 +787,8 @@ async def _staged(session, inventory, scope):
         primary_item_count += int(item.item_type not in _CHILD_TYPES)
         # Settlement's source_unavailable_items (was SQL: object_id IS NULL AND payload->>field = 'true').
         flag = item.payload.get(SOURCE_UNAVAILABLE_FIELD) if isinstance(item.payload, Mapping) else None
-        if version.object_id is None and (flag is True or flag == "true"):
+        kept = version.object_id is not None and SOURCE_EXCLUSION_FIELD in (item.payload or {})   # saved earlier, refused now
+        if kept or version.object_id is None and (flag is True or flag == "true"):
             unavailable_item_count += 1
             # Why, for the customer's view of the backup: EXCLUSION_LABEL's fields -> count, a few file names.
             info = item.payload.get(SOURCE_EXCLUSION_FIELD)

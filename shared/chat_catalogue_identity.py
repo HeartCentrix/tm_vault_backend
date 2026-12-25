@@ -471,6 +471,8 @@ _EXCLUSION_REASONS = {
     "sharepoint_site": "The link opens a SharePoint site, not a file. The link is kept.",
     "loop_component": "This Loop component is not backed up. It is stored in a Loop workspace container, and Microsoft requires a "
                       "tenant administrator to grant the backup app guest access to Loop containers before any app can read it.",
+    "loop_kept": "The saved version of this Loop component is kept. Its Loop workspace container refuses the backup app now, so a newer "
+                 "version, if there is one, is not backed up. It is " + _ASKED_AGAIN,
     "loop_unanswered": "The message keeps the link to this Loop component. Its file was asked for and Microsoft has not given it yet. It is "
                        + _ASKED_AGAIN,
     "onedrive_owner_left": "The OneDrive that holds this file is locked and its owner {}, " + _CLOSED.format(
