@@ -5,9 +5,9 @@ holds a row of the tree. Once all of the archive is stored, the same run reads t
 another capture_generation), compares it with the last backup that holds the tree and exports what is new, for a bounded time.
 What that leaves is named and read by the next backup. Whatever happens to the tree is a note, never a status.
 
-Until the run ends its rows wait in the snapshot as STAGED, a type nothing reads. ``publish`` shows them in the transaction that
-ends the run, together with the marks for other backups: a worker of an older build that ends the run instead leaves a backup of
-the archive itself, against which no build fails."""
+What is exported waits in the ledger until the run ends. ``publish`` makes it rows of the backup in the transaction that ends the
+run, together with the marks for other builds: whoever ends the run instead (an older build, the worker's clean-up, a cancel) or
+reads it before finds the archive itself and nothing else."""
 from __future__ import annotations
 
 from collections import Counter
@@ -28,7 +28,6 @@ from shared.provider_http import _give_up_after_s
 logger = logging.getLogger(__name__)
 
 KEY = 'archive_recoverable_capture'     # snapshots.extra_data: this run's reading of the tree
-STAGED = 'ARCHIVE_RECOVERABLE_STAGED'
 # Below DiscoveryHolds. Microsoft: "internal search-processing folders", they "don't store recoverable mailbox content"
 # (learn.microsoft.com/exchange/security-and-compliance/recoverable-items-folder/recoverable-items-folder).
 _SEARCH_FOLDERS = ('SearchDiscoveryHoldsItemFolder', 'SearchDiscoveryHoldsUnindexedItemFolder')
@@ -78,7 +77,8 @@ class RecoverableCapture(ArchiveCapture):
     """The ledger of the tree. Per mailbox of the archive it begins with one question, where its Recoverable Items are (phase
     'tree', folder_id = the mailbox); from there on they are folders like any other. States of an item once compared: kept (the
     last backup that holds the tree has it: receipt_item_id), elsewhere (this run stored it as the archive's own), else to be
-    exported, with the row of its last version in receipt_item_id until the new one is stored."""
+    exported, with the row of its last version in receipt_item_id until the new one is stored (receipt.row: the row it becomes)."""
+    dedup = False       # nothing says that this run uses another backup's file before it ends: a clean-up of that one would delete it
 
     def __init__(self, archive):
         super().__init__(archive.factory, archive.fence)
@@ -165,9 +165,20 @@ class RecoverableCapture(ArchiveCapture):
             snap.extra_data = {**snap.extra_data, KEY: self.context}
 
     async def commit_rows(self, rows):
-        # Marked as the primary mailbox's are: a restore puts them into a folder one can see.
-        return await super().commit_rows([{**row, 'item_type': STAGED, 'metadata': {**row['metadata'], 'source_mailbox': 'recoverable'}}
-                                          for row in rows])
+        stored = []
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            for row in rows:
+                for o in (observations := await self._observed(db, row)):
+                    o.state, o.receipt_item_id = 'stored', None
+                    o.receipt = {'kind': 'export', 'hash': row['content_hash'], 'row': {
+                        'tenant_id': str(row['tenant_id']), 'backend_id': str(row['backend_id']), 'backup_version': 1,
+                        **{k: row.get(k) for k in ('name', 'content_size', 'blob_path', 'encryption_key_id')},
+                        # Marked as the primary mailbox's are: a restore puts them into a folder one can see.
+                        'metadata': {**row['metadata'], 'source_mailbox': 'recoverable'}}}
+                if observations:
+                    stored.append({'external_id': row['external_id'], 'bytes': row['content_size']})
+        return stored
 
 
 # The tree as backup :prior holds it.
@@ -220,7 +231,8 @@ _GONE = "(i.state='failed' AND COALESCE(i.receipt->'error'->>'code','') ~* 'Item
 # What this backup shows of the tree: rows of an earlier backup (kept, or not replaced yet) and those this run stored (fresh).
 _WANTED = f"""wanted AS MATERIALIZED (SELECT DISTINCT i.external_id, i.receipt_item_id AS id, i.change_key, i.receipt->>'hash' AS hash,
         i.state='stored' AS fresh FROM archive_item_work i
-    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.state<>'elsewhere' AND i.receipt_item_id IS NOT NULL AND NOT {_GONE})"""
+    WHERE i.snapshot_id=:sid AND i.capture_generation=:gen AND i.state<>'elsewhere' AND (i.state='stored' OR i.receipt_item_id IS NOT NULL)
+        AND NOT {_GONE})"""
 # Of these, the ones the base of an overlay holds already.
 _THERE = f"""there AS MATERIALIZED (SELECT b.external_id FROM wanted w JOIN snapshot_items b ON b.snapshot_id=CAST(:base AS uuid) AND b.item_type={_ITEM}
         AND b.external_id=w.external_id WHERE NOT w.fresh AND {of_recoverable_items('b')} AND b.content_hash=w.hash AND {_KEY_OF.format('b')}=w.change_key)"""
@@ -232,6 +244,23 @@ def _copied(source):
     values = ['gen_random_uuid()' if c == 'id' else ':sid' if c == 'snapshot_id' else 'src.' + c for c in columns]
     return (f"INSERT INTO snapshot_items ({','.join(columns)}) SELECT {','.join(values)} FROM {source} "
             'ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING')
+
+
+# The exported items of runs as rows of their backups; what is no part of a receipt is a column of the ledger.
+_STORE = f"""INSERT INTO snapshot_items SELECT r.* FROM (
+        SELECT DISTINCT ON (i.snapshot_id, i.external_id) (i.receipt->'row')::jsonb || jsonb_build_object('id', gen_random_uuid(),
+            'snapshot_id', i.snapshot_id, 'item_type', {_ITEM}, 'external_id', i.external_id, 'parent_external_id', i.folder_id,
+            'folder_path', i.display_path, 'content_hash', i.receipt->>'hash', 'content_checksum', i.receipt->>'hash', 'is_deleted', false,
+            'created_at', now() AT TIME ZONE 'UTC') AS made
+        FROM archive_item_work i WHERE i.snapshot_id=ANY(CAST(:sids AS uuid[])) AND i.state='stored' AND i.receipt->'row' IS NOT NULL
+        ORDER BY i.snapshot_id, i.external_id, i.scope_key) w
+    CROSS JOIN LATERAL jsonb_populate_record(CAST(NULL AS snapshot_items), w.made) r ON CONFLICT (snapshot_id,external_id,item_type) DO NOTHING"""
+
+
+async def store_exported(db, snapshot_ids):
+    """For whoever deletes runs that did not end: their exported items as rows, by which their files are found and deleted."""
+    if snapshot_ids and (await db.execute(text(f'WITH made AS ({_STORE} RETURNING 1) SELECT 1 FROM made LIMIT 1'), {'sids': list(snapshot_ids)})).first():
+        await db.commit()
 
 
 async def _become_overlay(db, p, root):
@@ -303,10 +332,8 @@ async def _show(db, p):
         copied = (await db.execute(text(_copied(f'{missing} JOIN snapshot_items src ON src.id=w.id AND src.snapshot_id=ANY(:homes)')), q)).rowcount
         if base is not None and copied:
             await _become_whole(db, p, base, copied)
-    stored = (await db.execute(text(f"""WITH made AS (UPDATE snapshot_items s SET item_type={_ITEM} WHERE s.snapshot_id=:sid AND s.item_type=:staged
-            AND NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id=:sid AND o.item_type={_ITEM} AND o.external_id=s.external_id)
-            RETURNING s.content_size) SELECT count(*), COALESCE(sum(content_size), 0) FROM made"""), {**p, 'staged': STAGED})).one()
-    await db.execute(text('DELETE FROM snapshot_items WHERE snapshot_id=:sid AND item_type=:staged'), {**p, 'staged': STAGED})
+    stored = (await db.execute(text(f'WITH made AS ({_STORE} RETURNING content_size) SELECT count(*), COALESCE(sum(content_size), 0) FROM made'),
+                               {'sids': [p['sid']]})).one()
     return int(stored[0]), int(stored[1]), expected
 
 
@@ -366,7 +393,6 @@ async def publish(db, snapshot):
     except Exception as exc:        # ours; the archive itself is published without it, and the next backup reads it again
         logger.warning('[ARCHIVE] recoverable_items_not_published snapshot_id=%s error=%s: %s', snapshot.id, type(exc).__name__, exc)
         stored, notes = (0, 0, 0), {}
-        await db.execute(text('DELETE FROM snapshot_items WHERE snapshot_id=:sid AND item_type=:staged'), {**p, 'staged': STAGED})
     held, size = (await db.execute(text(f"""SELECT count(*) FILTER (WHERE {of_recoverable_items('v')}), COALESCE(sum(v.content_size), 0)
         FROM snapshot_items_effective(CAST(:sid AS uuid)) v"""), p)).one()
     await db.execute(text('SET LOCAL enable_nestloop = on'))

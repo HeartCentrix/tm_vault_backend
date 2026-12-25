@@ -430,6 +430,8 @@ class ArchiveFence:
 
 
 class ArchiveCapture:
+    dedup = True        # an export may use a file another backup holds already
+
     def __init__(self, factory, fence, *, max_locations=None, recoverable=False):
         self.factory, self.fence = factory, fence
         self.recoverable = recoverable      # this run reads Recoverable Items too, afterwards and apart (shared/archive_recoverable.py)
@@ -1747,27 +1749,33 @@ class ArchiveCapture:
                 Item.state.notin_(('stored', 'failed', 'export_busy')))
                 .values(state='failed', gap_kind=kind[:64], **({'receipt': provider_error.ref(noted)} if noted else {})))
 
+    async def _observed(self, db, row):
+        """The observations of an exported item; none (and they are failed) when the item is not the one that was listed."""
+        if (row['snapshot_id'], row['tenant_id']) != (self.fence.snapshot_id, self.fence.tenant_id):
+            raise ArchiveConflict('archive receipt target identity differs')
+        observations = list((await db.scalars(select(Item).join(Folder,
+            (Folder.snapshot_id == Item.snapshot_id) & (Folder.capture_generation == Item.capture_generation)
+            & (Folder.scope_key == Item.scope_key) & (Folder.scope_generation == Item.scope_generation)).where(
+            Item.snapshot_id == self.fence.snapshot_id, Item.capture_generation == self.generation,
+            Item.external_id == row['external_id'], Folder.state != 'excluded'))).all())
+        if any(o.change_key != row['metadata'].get('changeKey') or o.gap_kind for o in observations):
+            for o in observations:
+                o.state, o.gap_kind = 'failed', 'source_changed'
+            return []
+        return observations
+
     async def commit_rows(self, rows):
         """The target row and per-item receipt commit together after upload."""
         stored = []
         async with self.factory.begin() as db:
             await self.lock(db)
             for row in rows:
-                if (row['snapshot_id'], row['tenant_id']) != (self.fence.snapshot_id, self.fence.tenant_id):
-                    raise ArchiveConflict('archive receipt target identity differs')
                 row = {'backup_version': 1, **row}
                 iid, ck = row['external_id'], row['metadata'].get('changeKey')
-                observations = list((await db.scalars(select(Item).join(Folder,
-                    (Folder.snapshot_id == Item.snapshot_id) & (Folder.capture_generation == Item.capture_generation)
-                    & (Folder.scope_key == Item.scope_key) & (Folder.scope_generation == Item.scope_generation)).where(
-                    Item.snapshot_id == self.fence.snapshot_id, Item.capture_generation == self.generation,
-                    Item.external_id == iid, Folder.state != 'excluded'))).all())
-                if not observations or any(o.change_key != ck or o.gap_kind for o in observations):
-                    for o in observations:
-                        o.state, o.gap_kind = 'failed', 'source_changed'
+                if not (observations := await self._observed(db, row)):
                     continue
                 prior = await db.scalar(select(SnapshotItem).where(SnapshotItem.snapshot_id == self.fence.snapshot_id,
-                    SnapshotItem.item_type == row['item_type'], SnapshotItem.external_id == iid))
+                    SnapshotItem.item_type == 'ARCHIVE_ITEM', SnapshotItem.external_id == iid))
                 if prior is None:
                     await db.execute(insert(SnapshotItem.__table__).values(row))
                     prior = await db.get(SnapshotItem, row['id'])

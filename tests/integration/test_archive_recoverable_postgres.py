@@ -76,7 +76,7 @@ async def go(store, monkeypatch, worker_module, source, recoverable=True, build=
     """One backup, or its rest by another worker (``resume``: the parts of a run that was LOST). ``item_errors``: item id ->
     the code exportItems answers for it. ``turns``: how often a provider turn may be handed back."""
     from shared import azure_storage
-    source.exported = []
+    source.exported, source.uploads = [], []
     parts = resume or await runner.setup(store)
     resource, snapshot, tenant, fence = parts
 
@@ -91,6 +91,7 @@ async def go(store, monkeypatch, worker_module, source, recoverable=True, build=
             yield await export(*args, **kwargs)
 
         async def upload(tenant_id, checksum, container, path, *args, **kwargs):
+            source.uploads.append((path, checksum))
             return {'success': True, 'blob_path': path}
         patch.setattr('shared.archive_provider.export_items_spooled', spooled)
         patch.setattr(azure_storage, 'upload_blob_with_dedup', upload)
@@ -356,6 +357,7 @@ async def test_a_folder_that_lives_elsewhere_does_not_show_the_way(store, monkey
     source.top_of_home = True
     b = await go(store, monkeypatch, worker_module, source)
     assert (b.status, b.gaps, len(b.stored)) == ('COMPLETED', [], 10)
+    assert source.asked[f'{MAIN}/{source.tag(AUX1)}-top'] == 0       # its own folders lead there first
 
 
 async def test_a_folder_in_it_that_only_the_archives_list_of_all_folders_names_is_left_out_as_before(store, monkeypatch, worker_module):
@@ -561,30 +563,50 @@ async def test_a_question_microsoft_does_not_answer_is_left_to_the_next_backup(s
     await go(store, monkeypatch, worker_module, Dumpster())
     b = await go(store, monkeypatch, worker_module, Dumpster(fails={question: answer}))
     left = (2, ['/Recoverable Items/Purges']) if 'Purges' in question else (0, ['/Recoverable Items'])
-    assert (b.status, b.reason, b.stamp, b.gaps) == ('COMPLETED', None, 2, [(LEFT, 1, *left)])
+    assert (b.status, b.reason, b.stamp, b.is_point, b.gaps) == ('COMPLETED', None, 2, True, [(LEFT, 1, *left)])
     assert b.api['archiveProviderGaps'][0]['side'] == 'backup'
     assert len(own(b)) == 44 and len(dumped(b.stored)) == 5 and b.exported == []
     b = await go(store, monkeypatch, worker_module, Dumpster())
     assert (b.status, b.gaps, len(b.stored), b.exported) == ('COMPLETED', [], 49, [])
 
 
+async def test_after_a_backup_with_an_open_tree_the_archive_itself_goes_on_as_after_a_complete_one(store, monkeypatch, worker_module):
+    """What it is compared with, what it is measured by, what it points at or builds on, what it asks and exports."""
+    days = [BOX, BOX, BOX, {**BOX, '/Inbox': (MAIN, 41)}, {**BOX, '/Inbox': (MAIN, 41)}, {**BOX, '/Inbox': (MAIN, 41)}]
+    seen = {}
+    for name, fails in (('answered', {}), ('open', {MAIN + '/M-ri.Purges/items': timeout, MAIN + '/M-ri.Versions/items': server_error})):
+        made = []
+        for box in days:
+            source = Dumpster(box, fails=fails)
+            b = await go(store, monkeypatch, worker_module, source)
+            assert (b.status, b.reason, [g[0] for g in b.gaps]) == ('COMPLETED', None, [LEFT] if fails else [])
+            capture, order = b.extra['archive_capture'], [m.id for m, _ in made]
+            named = lambda sid: order.index(sid) if sid in order else sid and 'itself'
+            made.append((b, (named(b.pointer), named(b.base), str(capture.get('prior_snapshot_id')) == str(order[-1]) if order else None, capture.get('baseline_count'), b.is_point,
+                sorted(own(b)), [i for i in b.exported if i[:2] == 'i.'], [url for url, _ in source.log if '-r' not in url])))
+        seen[name] = [facts for _, facts in made]
+        async with store.factory.begin() as db:
+            await db.execute(text("UPDATE snapshots SET status='FAILED'"))
+    assert seen['open'] == seen['answered'] and seen['open'][1][0] == 0 and seen['open'][4][0] == 3
+
+
 async def test_what_was_not_read_is_kept_and_what_was_read_and_is_gone_is_not(store, monkeypatch, worker_module):
     await go(store, monkeypatch, worker_module, Dumpster())
     b = await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {**RI, 'Deletions': ['d2', 'd9'], 'Purges': []}}, fails={MAIN + '/M-ri.Purges/items': timeout}))
-    assert dumped(b.stored) == {'d2', 'd9', 'p1', 'p2'} and b.gaps == [(LEFT, 1, 0, ['/Recoverable Items/Purges'])]
+    assert dumped(b.stored) == {'d2', 'd9', 'p1', 'p2'} and (b.status, b.gaps) == ('COMPLETED', [(LEFT, 1, 0, ['/Recoverable Items/Purges'])])
 
 
 async def test_101_folders_of_the_tree_that_do_not_answer_cost_the_archive_nothing(store, monkeypatch, worker_module):
     folders = {f'Purges/K{i:03}': ['x'] for i in range(101)}
     b = await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {**RI, **folders}}, fails={f'{MAIN}/M-ri.{f.replace("/", ".")}/items': timeout for f in folders}))
-    assert (b.status, len(own(b)), dumped(b.stored)) == ('COMPLETED', 44, {'d1', 'd2', 'd3', 'p1', 'p2'})
+    assert (b.status, b.reason, len(own(b)), dumped(b.stored)) == ('COMPLETED', None, 44, {'d1', 'd2', 'd3', 'p1', 'p2'})
     assert b.gaps == [(LEFT, 101, 101, [f'/Recoverable Items/Purges/K{i:03}' for i in range(3)])]
 
 
 async def test_an_empty_archive_with_a_recoverable_folder_that_does_not_answer_is_not_failed(store, monkeypatch, worker_module):
     source = Dumpster({'/Inbox': (MAIN, 0)}, {MAIN: {'Purges': []}}, fails={MAIN + '/M-ri.Purges/items': timeout})
     b = await go(store, monkeypatch, worker_module, source)
-    assert (b.status, b.stored) == ('COMPLETED', {})
+    assert (b.status, b.reason, b.stored) == ('COMPLETED', None, {})
 
 
 async def test_an_item_that_expired_between_its_listing_and_its_export_is_no_gap(store, monkeypatch, worker_module):
@@ -787,9 +809,9 @@ async def test_a_tree_larger_than_its_share_is_completed_by_the_next_backups_and
                 return await plain(self, **kw)
             patch.setattr(recoverable_items.RecoverableCapture, 'export_batch', until_its_share_is_used_up)
             b = await go(store, monkeypatch, worker_module, source)
-        assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == ('COMPLETED', None, 44, 2, True)
         assert len(dumped(b.stored)) > held       # every run brings more
         exported, held = exported + b.exported, len(dumped(b.stored))
+        assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == ('COMPLETED', None, 44, 2, True)
         assert b.gaps == ([] if held == 1000 else [(LEFT, 1, 1000 - held, ['/Recoverable Items/Deletions'])])
         if not b.gaps:
             break
@@ -804,7 +826,7 @@ async def test_a_failure_of_ours_while_the_tree_is_read_or_published_costs_the_a
         with monkeypatch.context() as patch:
             patch.setattr(*((recoverable_items, name) if name == '_show' else (recoverable_items.RecoverableCapture, name)), broken)
             b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 39), '/Notes': (MAIN, 4)}, many(4)))
-        assert (b.status, b.reason, len(own(b)), b.stamp) == ('COMPLETED', None, 43, 2), name
+        assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == ('COMPLETED', None, 43, 2, True), name
         assert [g[0] for g in b.gaps] == [LEFT], name
     b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 39), '/Notes': (MAIN, 4)}, many(4)))
     assert (b.status, b.gaps, len(dumped(b.stored)), len(own(b))) == ('COMPLETED', [], 6, 43)
@@ -839,6 +861,106 @@ async def test_an_older_build_after_a_rollback_does_not_fail_and_nothing_is_expo
         assert (name, b.status, len(b.stored), len(b.exported)) == (name, 'COMPLETED', count, new)
 
 
+async def open_run(store, monkeypatch, worker_module, source):
+    """A run whose worker is lost when all of the tree is exported."""
+    plain = runner.archive._run_recoverable
+
+    async def then_lost(*args, **kw):
+        await plain(*args, **kw)
+        raise asyncio.CancelledError
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.archive, '_run_recoverable', then_lost)
+        lost = await go(store, patch, worker_module, source)
+    assert lost.status == 'LOST' and not dumped(lost.stored)
+    return lost
+
+
+MORE = {'/Inbox': (MAIN, 41), '/Notes': (MAIN, 4)}
+
+
+@pytest.mark.parametrize('after', ['this', 'a64217d6'])
+async def test_a_run_the_worker_gives_up_shows_nothing_of_the_tree(store, monkeypatch, worker_module, after):
+    """_reap_orphan_snapshots_for_job ends it with the rows it holds, and the next run is measured by them."""
+    await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
+    lost = await open_run(store, monkeypatch, worker_module, Dumpster(MORE, many(58)))
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'recoverable'
+    await worker._reap_orphan_snapshots_for_job(str(lost.parts[1].job_id), 'time limit')
+    async with store.factory() as db:
+        assert tuple((await db.execute(text('SELECT status::text, item_count FROM snapshots WHERE id=:s'), {'s': lost.parts[1].id})).one()) == ('PARTIAL', 45)
+    for name in (after, 'this', 'this'):
+        b = await go(store, monkeypatch, worker_module, Dumpster(MORE, many(58)), build=name)
+        assert (name, b.status, len(own(b)), len(dumped(b.stored))) == (name, 'COMPLETED', 45, 60 if name == 'this' else 0)
+
+
+async def test_retention_finds_nothing_of_the_tree_in_a_run_an_older_build_ended(store, monkeypatch, worker_module):
+    """It counts all rows of the backup that inherits those of a deleted one."""
+    from shared.retention_cleanup import _delete_snapshots
+    first = await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
+    lost = await open_run(store, monkeypatch, worker_module, Dumpster(MORE, many(58)))
+    b = await go(store, monkeypatch, worker_module, Dumpster(MORE, many(58)), build='a64217d6', resume=lost.parts)
+    async with store.factory.begin() as db:
+        await db.execute(text('SET CONSTRAINTS ALL DEFERRED'))
+        assert await _delete_snapshots(db, {first.id}) == 1
+        assert await db.scalar(text('SELECT item_count FROM snapshots WHERE id=:s'), {'s': b.id}) == 45
+    for name in ('a64217d6', 'this', 'this'):
+        b = await go(store, monkeypatch, worker_module, Dumpster(MORE, many(58)), build=name)
+        assert (name, b.status, len(own(b))) == (name, 'COMPLETED', 45)
+
+
+def scheduler_sweep(factory):
+    """_sweep_cancelled_snapshots as the scheduler runs it (importing that module starts its runtime)."""
+    import ast
+    import pathlib
+    from shared.copy_workflow import copy_source_pinned_sql
+    names = {'_sweep_cancelled_snapshots', 'CANCELLED_SWEEP_BLOBS_SQL'}
+    tree = ast.parse((pathlib.Path(__file__).parents[2] / 'services/backup-scheduler/main.py').read_text())
+    body = [n for n in ast.walk(tree) if getattr(n, 'name', None) in names or isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) in names]
+    scope = {'text': text, 'async_session_factory': factory, 'copy_source_pinned_sql': copy_source_pinned_sql}
+    exec(compile(ast.Module(body=body, type_ignores=[]), 'backup-scheduler', 'exec'), scope)
+    return scope['_sweep_cancelled_snapshots']
+
+
+@pytest.mark.parametrize('who', ['scheduler', 'worker and job-service'])
+async def test_the_files_of_a_cancelled_run_go_with_it(store, monkeypatch, worker_module, who):
+    """Both go by the rows of the run. No file of another backup is touched."""
+    from shared.backup_cleanup import cleanup_cancelled_snapshots
+    from shared.storage.router import router
+    first = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(20)))
+    source, deleted = Dumpster(MORE, many(58)), []
+    lost = await open_run(store, monkeypatch, worker_module, source)
+    stored = {path for path, _ in source.uploads}
+    assert len(stored) == 1 + 38
+
+    class Files:
+        async def delete(self, container, path):
+            deleted.append(path)
+        delete_blob = delete
+    monkeypatch.setattr(router, 'get_store_by_id', lambda backend: Files())
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE jobs SET status='CANCELLED' WHERE id=:j"), {'j': lost.parts[1].job_id})
+        await db.execute(text('UPDATE snapshots SET lease_expires_at=NULL WHERE id=:s'), {'s': lost.parts[1].id})
+    for _again in range(2):
+        if who == 'scheduler':
+            await scheduler_sweep(store.factory)()
+        else:
+            await cleanup_cancelled_snapshots(job_id=lost.parts[1].job_id, session_factory=store.factory, shard=Files(), container_resolver=lambda item: 'archive')
+    assert set(deleted) == stored
+    async with store.factory() as db:
+        assert await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), {'s': lost.parts[1].id}) == 0
+    assert len(await rows(store, first.snapshot)) == 66
+    b = await go(store, monkeypatch, worker_module, Dumpster(MORE, many(58)))
+    assert (b.status, len(own(b)), len(dumped(b.stored))) == ('COMPLETED', 45, 60)
+
+
+async def test_an_export_of_the_tree_shares_no_file_with_another_backup(store, monkeypatch, worker_module):
+    """Until the run ends nothing says that it uses the file: a clean-up of the other one would delete it."""
+    source = Dumpster()
+    await go(store, monkeypatch, worker_module, source)
+    assert {path.rpartition('/')[2][0]: bool(checksum) for path, checksum in source.uploads} == {'i': True, 'd': False, 'p': False}
+
+
 @pytest.mark.parametrize('where', ['export', 'exported'])
 @pytest.mark.parametrize('old', ['731bba0e', 'de18e14b', 'a64217d6'])
 async def test_a_run_begun_here_and_finished_by_an_older_build_fails_no_later_run_of_either(store, monkeypatch, worker_module, old, where):
@@ -856,9 +978,8 @@ async def test_a_run_begun_here_and_finished_by_an_older_build_fails_no_later_ru
                         (runner.archive, '_run_recoverable', lost_after(runner.archive._run_recoverable))))
         lost = await go(store, patch, worker_module, Dumpster(recoverable=many(58)))
     assert lost.status == 'LOST' and not dumped(lost.stored)
-    async with store.factory() as db:
-        staged = await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE item_type=:t'), {'t': recoverable_items.STAGED})
-    assert staged == (60 if where == 'exported' else 0)
+    async with store.factory() as db:       # nothing that anyone could count, list, restore or delete one by one
+        assert await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), {'s': lost.parts[1].id}) == 0
     b = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(58)), build=old, resume=lost.parts)
     assert (b.status, len(b.stored), b.count) == ('COMPLETED', 44, 44)
     for name in (old, old, 'this', old, 'this', 'this'):

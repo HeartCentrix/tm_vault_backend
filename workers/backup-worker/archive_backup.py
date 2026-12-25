@@ -1908,11 +1908,12 @@ def _make_durable_persist(resource, snapshot, tenant, ledger, settings):
                 await ledger.fail_items([iid], 'empty_export_data')
                 continue
             path = azure_storage_manager.build_blob_path(str(tenant.id), str(resource.id), str(snapshot.id), iid)
+            known_by = checksum if ledger.dedup else None
             if isinstance(encoded, SpooledArchiveData):
-                result = await upload_blob_with_dedup_from_file(tenant.id, checksum, container,
+                result = await upload_blob_with_dedup_from_file(tenant.id, known_by, container,
                     path, encoded.path, shard, file_size=data_size, max_retries=3)
             else:
-                result = await upload_blob_with_dedup(tenant.id, checksum, container, path, data, shard, max_retries=3)
+                result = await upload_blob_with_dedup(tenant.id, known_by, container, path, data, shard, max_retries=3)
             if not isinstance(result, dict) or not result.get('success'):
                 await ledger.fail_items([iid], 'upload_failed')
                 continue

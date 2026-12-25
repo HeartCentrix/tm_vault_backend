@@ -1717,6 +1717,11 @@ async def cleanup_cancelled_snapshots(
         if not snapshot_ids:
             return stats
 
+    # What an archive run exported of its Recoverable Items is no row yet; the files are found by rows.
+    from shared.archive_recoverable import store_exported
+    async with session_factory() as session:
+        await store_exported(session, [sid for sid in snapshot_ids if sid not in protected_roots])
+
     # --- 2. Stream-delete blobs in batches -----------------------------
     # Keyset pagination on item id so a worker crash mid-cleanup can
     # resume cheaply on the next call (idempotent: missing blobs = no-op).

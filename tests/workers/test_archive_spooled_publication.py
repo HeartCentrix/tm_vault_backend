@@ -38,6 +38,7 @@ async def test_spooled_content_uses_existing_storage_and_commits_only_after_uplo
     async def no_sleep(*args): pass
     monkeypatch.setattr(storage.asyncio, 'sleep', no_sleep)
     class Ledger:
+        dedup = True
         async def fail_items(self, ids, reason): failures.append((ids, reason))
         async def commit_rows(self, batch):
             assert uploads
