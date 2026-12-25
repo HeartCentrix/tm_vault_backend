@@ -291,13 +291,35 @@ async def test_a_few_items_are_copied_until_the_base_is_a_week_old(store, monkey
         assert (b.status, b.base, await rows_of(store, b)) == ('COMPLETED', first.id, 20)
 
 
-async def test_a_backup_the_next_one_will_not_build_on_does_not_become_a_base(store, monkeypatch, worker_module):
-    """The archive is compared with the backup of 30 days that has the most of its own items. While it holds fewer, the next backup
-    builds on that one again, and a whole copy in every run would be for nothing."""
-    first = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 860)}), build='a64217d6')
-    for day in range(3):
-        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 855)}, many(98 + day)))
-        assert (b.status, b.base, await rows_of(store, b), len(own(b)), len(dumped(b.stored))) == ('COMPLETED', first.id, 100 + day, 855, 100 + day)
+@pytest.mark.parametrize('new,rows_a_run', [(0, [100, 955, 0, 0, 0]), (1, [100, 956, 1, 2, 3])], ids=['nothing changes', 'an item of the tree more every run'])
+async def test_the_tree_of_an_archive_that_got_smaller_is_copied_once_a_week_and_not_in_every_run(store, monkeypatch, worker_module, new, rows_a_run):
+    """The archive is compared with its fullest backup of 30 days, which has no tree here. With the tree the next backup builds on the
+    newest full copy of the last week instead, if that one holds all it takes from the fullest."""
+    await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 860)}), build='a64217d6')
+
+    async def run(day):
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 855)}, many(98 + day * new)))
+        assert (b.status, len(own(b)), len(dumped(b.stored)), len(b.exported)) == ('COMPLETED', 855, 100 + day * new, new if day else 100)
+        return await rows_of(store, b)
+    assert [await run(day) for day in range(5)] == rows_a_run
+    async with store.factory.begin() as db:     # a week later that copy is too old as well
+        await db.execute(text("UPDATE snapshots SET created_at=created_at - interval '7 days', started_at=started_at - interval '7 days'"))
+    assert [await run(day) for day in (5, 6, 7)] == [955 + 5 * new, new, 2 * new]
+
+
+@pytest.mark.parametrize('meanwhile', ['nowhere', 'in Recoverable Items'])
+async def test_a_full_copy_that_lacks_an_item_of_the_archive_is_not_built_on(store, monkeypatch, worker_module, meanwhile):
+    """A mail that the fullest backup holds was away when the copy was made, and is back under its old id."""
+    fullest = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(9)))
+    trees = many(9)
+    if meanwhile != 'nowhere':
+        trees[MAIN]['Deletions'].append('i.Inbox.39')
+    with monkeypatch.context() as patch:
+        patch.setenv('ARCHIVE_OVERLAY_ENABLED', 'false')
+        copy = await go(store, monkeypatch, worker_module, Dumpster({**BOX, '/Inbox': (MAIN, 39)}, trees))
+    assert copy.base is None and ('i.Inbox.39' in dumped(copy.stored)) == (meanwhile != 'nowhere')
+    b = await go(store, monkeypatch, worker_module, Dumpster({**BOX, '/Inbox': (MAIN, 41)}, many(9)))
+    assert (b.status, b.base, len(own(b)), len(dumped(b.stored)), b.exported) == ('COMPLETED', fullest.id, 45, 11, ['i.Inbox.40']) and b.stored['i.Inbox.39'][1] is None
 
 
 async def test_a_change_of_the_tree_alone_keeps_what_the_last_backup_changed_of_the_archive_itself(store, monkeypatch, worker_module):
@@ -539,7 +561,8 @@ async def test_a_day_of_use_exports_what_the_day_brought(store, monkeypatch, wor
     """Every day the user deletes a mail, and three more items are in Recoverable Items."""
     for day in range(6):
         b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 60 - day), '/Notes': (MAIN, 4)}, many(20 + 3 * day)))
-        assert (b.status, len(b.exported), b.base is None) == ('COMPLETED', 3 if day else 86, day == 0)     # an overlay: only the changes are rows
+        # Only the changes are rows; on day 3 the six copied ones, 21 times until the base is a week old, would be more than all 86.
+        assert (b.status, len(b.exported), b.base is None) == ('COMPLETED', 3 if day else 86, day in (0, 3))
 
 
 @pytest.mark.parametrize('changed,whole_copy', [(11, False), (12, True)])

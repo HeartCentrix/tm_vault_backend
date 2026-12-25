@@ -1852,16 +1852,18 @@ class ArchiveCapture:
             await db.execute(text('SET LOCAL enable_nestloop = on'))
         return True
 
-    async def _newer_full_copy(self, db, prior_id, max_age, pending):
-        """What _overlay builds on when the base of the source is too old. The source is the fullest backup of 30 days (baseline):
+    async def _newer_full_copy(self, db, prior_id, base_id, max_age, pending):
+        """What _overlay builds on when the base of the source is too old, and always in an archive with Recoverable Items: only that
+        copy may hold them, and every run would copy them again. The source is the fullest backup of 30 days (baseline):
         an archive that got smaller has no fuller one since, and every run would copy it in full again. Its newest full copy does as
         well if it holds all that this run takes from the source: every unchanged item, and with folders out of reach what the source
         shows of them, in the same version. None: a full copy, and the next run builds on that."""
         from shared.copy_executor import COPY_SOURCE_ELIGIBLE
         newer = (await db.execute(text(f"""SELECT s.id, s.overlay_base_id FROM snapshots s WHERE s.resource_id=:rid AND s.id<>:tsid
             AND s.created_at >= (SELECT created_at FROM snapshots WHERE id=:tsid) - make_interval(secs => :age)
+            AND s.created_at > (SELECT created_at FROM snapshots WHERE id=:base)
             AND s.overlay_base_id IS NULL AND s.reuse_of_snapshot_id IS NULL AND {COPY_SOURCE_ELIGIBLE}
-            ORDER BY s.created_at DESC LIMIT 1"""), {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id, 'age': max_age})).first()
+            ORDER BY s.created_at DESC LIMIT 1"""), {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id, 'base': base_id, 'age': max_age})).first()
         if newer is None:
             return None
         key = "COALESCE({0}.metadata->>'changeKey',{0}.metadata->>'change_key')"
@@ -1917,12 +1919,13 @@ class ArchiveCapture:
                 if prior is None or snap.reuse_of_snapshot_id is not None:
                     return False
                 base_id, max_age = prior.overlay_base_id or prior.id, knob('ARCHIVE_OVERLAY_MAX_AGE_DAYS', 7.0) * 86400
-                if await db.scalar(text('SELECT EXTRACT(EPOCH FROM t.created_at - b.created_at) > :age FROM snapshots t, snapshots b '
-                                        'WHERE t.id=:sid AND b.id=:base'), self.params(base=base_id, age=max_age)):
-                    prior = await self._newer_full_copy(db, prior.id, max_age, pending)
-                    if prior is None:
+                too_old = await db.scalar(text('SELECT EXTRACT(EPOCH FROM t.created_at - b.created_at) > :age FROM snapshots t, snapshots b '
+                                               'WHERE t.id=:sid AND b.id=:base'), self.params(base=base_id, age=max_age))
+                if too_old or self.recoverable:
+                    if newer := await self._newer_full_copy(db, prior.id, base_id, max_age, pending):
+                        prior, base_id = newer, newer.id
+                    elif too_old:
                         return False
-                    base_id = prior.id
                 # KEY SHARE: retention's DELETE of the base waits for this transaction, then sees the dependent.
                 base = (await db.execute(text("""SELECT created_at, item_count,
                     COALESCE((delta_tokens_json->>'items_recoverable')::bigint, 0) AS recoverable FROM snapshots WHERE id=:base

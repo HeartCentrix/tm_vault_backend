@@ -351,9 +351,9 @@ async def _become_whole(db, p, base, copied):
         await db.execute(text('DELETE FROM snapshot_overlay_removals WHERE snapshot_id=:sid'), {'sid': p['sid']})
 
 
-async def _show(db, p, lasting):
+async def _show(db, p):
     """Make the snapshot show exactly what this run knows of the tree: (rows it stored, their bytes, rows it should show).
-    ``prior``: the backup the kept rows are of. ``lasting``: the next backup will build on this one."""
+    ``prior``: the backup the kept rows are of."""
     expected = await db.scalar(text(f'WITH {_WANTED} SELECT count(DISTINCT external_id) FROM wanted'), p)
     shape = (await db.execute(text('SELECT reuse_chain_root_id AS root, overlay_base_id AS base FROM snapshots WHERE id=:sid'), p)).one()
     base = shape.base
@@ -389,7 +389,7 @@ async def _show(db, p, lasting):
         await db.execute(text(_copied(f"{missing} JOIN snapshot_items src ON src.snapshot_id=w.snapshot_id AND src.snapshot_id=ANY(:homes)"
                                       " AND src.item_type='ARCHIVE_ATTACHMENT' AND src.parent_external_id=w.external_id")), q)
         copied = (await db.execute(text(_copied(f'{missing} JOIN snapshot_items src ON src.id=w.id AND src.snapshot_id=ANY(:homes)')), q)).rowcount
-        if base is not None and copied and lasting:
+        if base is not None and copied:
             await _become_whole(db, p, base, copied)
     stored = (await db.execute(text(f'WITH made AS ({_STORE} RETURNING content_size) SELECT count(*), COALESCE(sum(content_size), 0) FROM made'),
                                {'sids': [p['sid']]})).one()
@@ -479,15 +479,12 @@ async def publish(db, snapshot):
         return {}
     p = {'sid': snapshot.id, 'gen': UUID(context['generation']), 'prior': context['prior_snapshot_id']}
     whole, stored, turns, own_notes = False, (0, 0, 0), context.get('turns', {}), snapshot.extra_data.get('archive_provider_gaps')
-    # The next backup is compared with the one that has the most of the archive's own items (ArchiveCapture.baseline).
-    numbers = snapshot.delta_tokens_json
-    lasting = numbers['files_succeeded'] - numbers.get('items_left_out', 0) >= (snapshot.extra_data['archive_capture'].get('baseline_count') or 0)
     await db.execute(text(_LINEAR))
     try:
         async with db.begin_nested():
             if not context.get('compared'):
                 await _compare(db, {**p, 'own': UUID(snapshot.extra_data['archive_capture']['generation'])})
-            stored, notes, after, whole = await _show(db, p, lasting), await _notes(db, p, turns), await _turns(db, p, turns), True
+            stored, notes, after, whole = await _show(db, p), await _notes(db, p, turns), await _turns(db, p, turns), True
     except Exception as exc:        # ours; the archive itself is published without it, and the next backup reads it again
         logger.warning('[ARCHIVE] recoverable_items_not_published snapshot_id=%s error=%s: %s', snapshot.id, type(exc).__name__, exc)
         stored, notes, after = (0, 0, 0), {}, turns
