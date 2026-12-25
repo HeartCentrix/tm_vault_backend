@@ -383,8 +383,10 @@ async def test_a_file_no_pass_can_read_to_its_end_waits_a_day(store):
     await settle_content_marks(store.factory, volumes, seconds=0.5)
     assert await marks(store) == {(ids[0], "suspect")}   # the next one starts behind it
     volumes.asked.clear()
-    await settle_content_marks(store.factory, volumes, seconds=0.5)
-    assert volumes.asked == []   # and does not read it again and again
+    for hours in (0, 23):
+        await due_again(store, hours=hours)
+        await settle_content_marks(store.factory, volumes, seconds=0.5)
+        assert volumes.asked == []   # and does not read it again and again
 
 
 async def test_the_clean_up_is_bounded_in_number_and_time(store):
