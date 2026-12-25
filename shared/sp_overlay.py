@@ -15,6 +15,7 @@ import os
 from typing import Optional
 
 from sqlalchemy import text
+from shared.database import _EFFECTIVE_ITEMS
 from shared.json_projection import BASE_METADATA_SQL
 
 SP_OVERLAY_TYPES = ("SHAREPOINT_LIST", "SHAREPOINT_FILE", "SHAREPOINT_FOLDER", "SHAREPOINT_LIST_ITEM")
@@ -24,8 +25,15 @@ _TYPES = "('" + "', '".join(SP_OVERLAY_TYPES) + "')"
 BASE_OF_PRIOR = ("(SELECT COALESCE(t.overlay_base_id, t.id) FROM snapshots s "
                  "JOIN snapshots t ON t.id = COALESCE(s.reuse_chain_root_id, s.id) WHERE s.id = CAST(:prior AS uuid))")
 
-_OWNED = """EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = CAST(:tsid AS uuid)
-    AND own.item_type = {a}.item_type AND own.external_id = {a}.external_id)"""
+# What :prior shows, each base row checked by its full key. Filtered on metadata, a site looks like one row to
+# Postgres, and through snapshot_items_effective() it then read all own rows of the prior for each row of the base.
+PRIOR_ROWS = "(" + _EFFECTIVE_ITEMS.format(snapshot="CAST(:prior AS uuid)", fence=" OFFSET 0") + ")"
+
+# The id is a subselect, as in shared.mail_overlay: Postgres has no statistics of an open snapshot. Given its id as a
+# value, it takes it for one row and reads all of its rows for each row of the base.
+_TARGET = "(SELECT CAST(:tsid AS uuid))"
+_OWNED = """EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = """ + _TARGET + """
+    AND own.item_type = {a}.item_type AND own.external_id = {a}.external_id OFFSET 0)"""
 
 # Columns that make an own row the same captured item as its base row.
 _SAME = ("parent_external_id", "name", "folder_path", "content_hash", "content_checksum", "content_size",
@@ -87,15 +95,15 @@ async def build_sp_overlay(session, *, target_snapshot_id, prior, base, inherite
         f" AND NOT ({BASE_METADATA_SQL}->>'source' = 'sp_rest'"
         f"          AND (COALESCE({BASE_METADATA_SQL}->>'site_id', '') || ' ' || COALESCE({BASE_METADATA_SQL}->>'list_id', ''))"
         "              = ANY(CAST(:inherited AS text[]))"
-        "          AND NOT b.external_id = ANY(CAST(:skip AS text[]))"
-        "          AND b.id IN (SELECT e.id FROM snapshot_items_effective(CAST(:prior AS uuid)) e"
-        "                        WHERE e.snapshot_id = CAST(:base AS uuid)))"
+        # IS NOT TRUE, not NOT: Postgres 14 compares with each id of a NOT ... ANY list in turn.
+        "          AND (b.external_id = ANY(CAST(:skip AS text[]))) IS NOT TRUE"
+        f"          AND EXISTS (SELECT 1 FROM {PRIOR_ROWS} e WHERE e.id = b.id OFFSET 0))"
         " ON CONFLICT DO NOTHING"), p)
     # An own row identical to its base row adds nothing: the base row shows through (no removal above).
     same = " AND ".join(f"o.{c} IS NOT DISTINCT FROM b.{c}" for c in _SAME)
     await session.execute(text(
         "DELETE FROM snapshot_items o USING snapshot_items b "
-        f"WHERE o.snapshot_id = CAST(:tsid AS uuid) AND o.item_type IN {_TYPES} "
+        f"WHERE o.snapshot_id = {_TARGET} AND o.item_type IN {_TYPES} "
         "AND b.snapshot_id = CAST(:base AS uuid) AND b.item_type = o.item_type AND b.external_id = o.external_id "
         # Never compare lossy projections for deduplication. Prefer retaining
         # an extra row if the JSON spelling differs and jsonb cannot read it.

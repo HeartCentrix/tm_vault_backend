@@ -2479,7 +2479,8 @@ from sqlalchemy.orm import selectinload
 
 from shared.audit import internal_audit_headers
 from shared.database import async_session_factory
-from shared.sp_overlay import BASE_OF_PRIOR as _SP_BASE_OF_PRIOR, sp_overlay_plan, try_sp_overlay  # noqa: E402
+from shared.sp_overlay import (  # noqa: E402
+    BASE_OF_PRIOR as _SP_BASE_OF_PRIOR, PRIOR_ROWS as _SP_PRIOR_ROWS, sp_overlay_plan, try_sp_overlay)
 from shared.lease import register as lease_register, unregister as lease_unregister
 from shared.models import (
     Resource, Tenant, Job, Snapshot, SnapshotItem, SnapshotPartition,
@@ -25768,9 +25769,10 @@ class BackupWorker:
                   else "now() AT TIME ZONE 'utc'" if c == "created_at" else "src." + c for c in columns]
         p = {"sid": str(snapshot_id), "prior": str(prior_snapshot_id), "site": site_id, "list": list_id,
              "skip": list(skip_external_ids), "base": None}
-        rows_of_list = """FROM snapshot_items_effective(CAST(:prior AS uuid)) src
+        # IS NOT TRUE, not NOT: Postgres 14 compares with each id of a NOT ... ANY list in turn.
+        rows_of_list = f"""FROM {_SP_PRIOR_ROWS} src
                 WHERE src.metadata->>'source' = 'sp_rest' AND src.metadata->>'site_id' = :site
-                  AND src.metadata->>'list_id' = :list AND NOT (src.external_id = ANY(:skip))"""
+                  AND src.metadata->>'list_id' = :list AND (src.external_id = ANY(:skip)) IS NOT TRUE"""
         async with async_session_factory() as sess:
             if overlay is not None:
                 base = await sess.scalar(_text(f"SELECT {_SP_BASE_OF_PRIOR}"), p)
@@ -25810,13 +25812,13 @@ class BackupWorker:
                 {"rid": snapshot.resource_id, "sid": snapshot.id, "at": snapshot.created_at})
             if prev is None:
                 return {}
-            rows = (await sess.execute(_text("""
+            rows = (await sess.execute(_text(f"""
                 SELECT external_id, blob_path, content_hash, content_size, backend_id, content_checksum,
                        encryption_key_id, backup_version,
                        metadata->>'row_version' AS row_version, metadata->>'ghosted' AS ghosted, metadata->'file' AS file
-                FROM snapshot_items_effective(:prev) WHERE metadata->>'source' = 'sp_rest'
+                FROM {_SP_PRIOR_ROWS} src WHERE metadata->>'source' = 'sp_rest'
                   AND metadata->>'site_id' = :site AND metadata->>'row_version' IS NOT NULL"""),
-                {"prev": prev, "site": site_id})).mappings().all()
+                {"prior": prev, "site": site_id})).mappings().all()
         return {r["external_id"]: {**r, "ghosted": r["ghosted"] == "true",
                                    "file": json.loads(r["file"]) if isinstance(r["file"], str) else r["file"]}
                 for r in rows}
