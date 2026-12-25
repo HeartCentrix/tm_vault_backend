@@ -25287,7 +25287,8 @@ class BackupWorker:
 
                     new_delta, listed_drives = files.get("@odata.deltaLink"), _listed_drives(items, resource, permissions_owed, delta_token)
                     permissions_in = await self._settle_permissions(
-                        graph_client, snapshot, gaps, listed_drives, permissions_owed, held=() if new_delta else listed_drives, resumed=False)
+                        graph_client, snapshot, gaps, listed_drives, permissions_owed, resumed=False,
+                        held=() if new_delta and not failed_count else listed_drives)
                     await self._note_gaps(snapshot, gaps)
                     # Store per-file outcome tracking on snapshot (use delta_tokens_json for JSON storage)
                     snapshot.delta_tokens_json = snapshot.delta_tokens_json or {}
@@ -26003,8 +26004,9 @@ class BackupWorker:
     async def _permissions_owed(self, resource_id, snapshot, cursors: Dict[str, str]) -> Dict[str, Optional[List[str]]]:
         """{library: the restore points that can have marks of it, oldest first}, taken out of ``cursors`` (the rows of
         sharepoint_drive_delta). The pointer names the first; every later one counts too, because a run may have ended before
-        it moved the pointer. []: none of them owes anything. None: the first is no restore point (any more), so the library
-        has to be listed in full."""
+        it moved the pointer. []: none of them owes anything. None: the first is no restore point (any more), or not one of the
+        last 30, so the library has to be listed in full. (The search reads every file row of them, and a file that is never
+        stored keeps the first pointer for good.)"""
         pointers = snapshot._permission_pointers = {
             key[len(_UNREAD_IN):]: cursors.pop(key) for key in [k for k in cursors if k.startswith(_UNREAD_IN)]}
         if not pointers:
@@ -26012,10 +26014,9 @@ class BackupWorker:
         async with async_session_factory() as session:
             since = [str(i) for i in await session.scalars(select(Snapshot.id).where(
                 Snapshot.resource_id == resource_id,
-                Snapshot.created_at >= select(func.min(Snapshot.created_at)).where(
-                    Snapshot.id.in_([uuid.UUID(i) for i in pointers.values()])).scalar_subquery(),
                 or_(Snapshot.id == snapshot.id, Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL])),
-            ).order_by(Snapshot.created_at, Snapshot.id))]
+            ).order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(30))][::-1]
+            since = since[min((since.index(i) for i in pointers.values() if i in since), default=len(since)):]
             marks = await session.execute(text(
                 f"SELECT i.external_id, i.metadata->'structured'->'{_UNREAD}', i.metadata->'structured'->>'drive_id' "
                 "FROM snapshot_items i JOIN snapshots s ON s.id = i.snapshot_id "
@@ -26024,7 +26025,9 @@ class BackupWorker:
             marks = [(i, json.loads(m) if isinstance(m, str) else m, d) for i, m, d in marks]
         snapshot._permissions_owed = {i: m for i, m, _ in marks}
         owing = {d for _, m, d in marks if not m.get("settled")}
-        return {d: None if i not in since else since[since.index(i):] if d in owing else [] for d, i in pointers.items()}
+        # A pointer to this very run is of an earlier try. What that one read is only here, so it stays until this run has ended.
+        return {d: None if i not in since else since[since.index(i):] if d in owing or i == str(snapshot.id) else []
+                for d, i in pointers.items()}
 
     async def _settle_permissions(self, graph_client, snapshot, gaps, listed, owed, *, held, resumed) -> Dict[str, Optional[str]]:
         """After the files. Asks again for the permissions an earlier run could not read, of the files this run's listing did
@@ -26054,7 +26057,7 @@ class BackupWorker:
         kept = {}
         for drive in {*owed, *owing} & set(listed):
             before = owed.get(drive, [])
-            if before != [] and drive in held and listed[drive] is None:
+            if before != [] and drive in held and (listed[drive] is None or before is None):
                 continue   # it may have lost a file with an older mark, which the next listing does not bring: the older
                            # pointer stays, and covers this run's marks too
             # Also when all was read: should this run fail in the end, the library is listed in full. The next one removes it.
@@ -32815,6 +32818,7 @@ class BackupWorker:
             # producer. Shape: {site_id: {drive_id: deltaLink}}.
             "new_drive_tokens": {},
             "listed": {},   # _settle_permissions
+            "drives": None,  # the ids of the main site's libraries, once Microsoft has listed them
         }
 
         # --- Producers ----------------------------------------------------
@@ -32839,6 +32843,8 @@ class BackupWorker:
             # Diagnostic: count what we actually enumerate + stream.
             try:
                 drives = await graph_client.list_sharepoint_site_drives(site_id)
+                if site_id == resource.external_id:
+                    stats["drives"] = {d.get("id") for d in drives}
                 print(f"[{self.worker_id}]   [SP_DRIVES] {site_label}: enumerated {len(drives)} drive(s)"
                       + (" — " + ", ".join(f"{d.get('name','?')}({d.get('driveType','?')})" for d in drives[:8]) if drives else ""))
             except Exception as exc:
@@ -33383,6 +33389,12 @@ class BackupWorker:
             # After the marks: an own list row identical to its base row is dropped there.
             await self._finish_sp_overlay(snapshot.id, sp_overlay)
 
+        # A library that owes something and was not listed is gone, or cannot be listed. Its files are asked for all the same:
+        # they stay named while they are owed, and Microsoft's "not found" ends it. In a divided site the first part does this,
+        # for a library that no part has.
+        _elsewhere = set() if _sp_allowed_drive_ids is None else stats["drives"] if _sp_owns_inventory else None
+        if _elsewhere is not None:
+            stats["listed"].update({d: set() for d in permissions_owed if d not in stats["listed"] and d not in _elsewhere})
         _sp_advance_tokens = sharepoint_advanceable_drive_tokens(stats)
         permissions_in = await self._settle_permissions(
             graph_client, snapshot, gaps, stats["listed"], permissions_owed, resumed=_sp_earlier_files,
