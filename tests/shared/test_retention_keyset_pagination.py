@@ -128,6 +128,9 @@ class _KeysetSession:
             return _Result(self._snaps.get(rid, []))
         return _Result([])
 
+    def expunge(self, row):
+        pass
+
     async def commit(self):
         self.commits += 1
         self.pages_at_commit.append(len(self.id_pages))

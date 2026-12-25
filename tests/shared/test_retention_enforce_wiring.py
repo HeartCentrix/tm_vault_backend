@@ -65,6 +65,9 @@ class _FakeSession:
     def add(self, obj):
         self.added.append(obj)
 
+    def expunge(self, row):
+        pass
+
     async def commit(self):
         self.commits += 1
 

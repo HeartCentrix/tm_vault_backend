@@ -4786,8 +4786,10 @@ async def run_retention_cleanup():
         total_deleted = sum(r.get("deleted_snapshots", 0) for r in results.values() if isinstance(r, dict))
         total_kept = sum(r.get("kept_snapshots", 0) for r in results.values() if isinstance(r, dict))
         total_held = sum(r.get("held", 0) for r in results.values() if isinstance(r, dict))
+        total_failed = sum(r.get("failed_resources", 0) for r in results.values() if isinstance(r, dict))
         errors = [tid for tid, r in results.items() if isinstance(r, dict) and "error" in r]
-        print(f"[RETENTION] === COMPLETE: deleted={total_deleted}, kept={total_kept}, on_hold={total_held}, errors={len(errors)} ===")
+        print(f"[RETENTION] === COMPLETE: deleted={total_deleted}, kept={total_kept}, on_hold={total_held}, "
+              f"failed_resources={total_failed}, errors={len(errors)} ===")
         for tid in errors:
             print(f"[RETENTION]   tenant {tid}: {results[tid].get('error')}")
     except Exception as e:

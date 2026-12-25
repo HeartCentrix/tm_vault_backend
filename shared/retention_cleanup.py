@@ -105,7 +105,7 @@ class _ScheduledRun:
         return AuditEvent(
             action="RETENTION_RUN", actor_type="SYSTEM", tenant_id=self.tenant_id, org_id=self.org_id,
             resource_type="TENANT", resource_name=str(self.tenant_id),
-            outcome="FAILURE" if failed else "WARNING" if warning else "SUCCESS",
+            outcome="FAILURE" if failed or counts.get("failed_resources") else "WARNING" if warning else "SUCCESS",
             details={"run_id": self.id, "started_at": self.started, "dry_run": False,
                      "checked_resources": 0, "deleted_snapshots": 0, **counts,
                      "committed_batches_only": failed},
@@ -988,9 +988,24 @@ async def _delete_snapshots(
     # out), so the EXISTS probe short-circuits cheaply. Overlays come
     # first (ORDER BY above): a doomed overlay's pointer heir becomes an
     # overlay of the same base, which that base's own pass must then see.
+    # So must it see an overlay that stays because no pointer may take its rows.
+    shown = {row[0] for row in (await session.execute(text(
+        "SELECT DISTINCT reuse_chain_root_id FROM snapshots WHERE reuse_chain_root_id = ANY(CAST(:ids AS uuid[])) "
+        "AND id <> ALL(CAST(:ids AS uuid[]))"), {"ids": [str(i) for i in ids]})).fetchall()}
     for sid in ids:
         heir = await _rehydrate_reuse_heir(session, sid, doomed_ids=doomed)
+        if heir is None and sid in shown:
+            # A PARTIAL pointer never takes over: an older build would measure its next run by it. One set of rows is held
+            # either way. This one goes when the last backup that shows it does, or when the first that is left is COMPLETED.
+            logger.warning("[retention] snapshot=%s kept beyond its window: backups that are kept show its rows and "
+                           "none may take them over", sid)
+            doomed.discard(sid)
+            folds.pop(sid, None)
+            continue
         await _rehydrate_overlay_dependents(session, sid, pointer_heir=heir, doomed_ids=doomed)
+    ids = [i for i in ids if i in doomed]
+    if not ids:
+        return 0
     # After the heirs took their copies: the doomed sparse rows still current move to the next kept point.
     for sid, (keeper, window) in folds.items():
         await _fold_sparse_rows(session, sid, keeper, window)
@@ -1110,10 +1125,11 @@ async def _rehydrate_reuse_heir(
 
     The heir MUST be COMPLETED: step 4 repoints descendants'
     ``reuse_of_snapshot_id`` at it, and validate_snapshot_reuse_target()
-    (shared/database.py) rejects a parent that is not COMPLETED. When no
-    surviving descendant is COMPLETED this returns None and the caller's
-    DELETE is refused by the reuse self-FK's ON DELETE RESTRICT — loud, and
-    the data stays put.
+    (shared/database.py) rejects a parent that is not COMPLETED, or not
+    older than its child. When the first surviving descendant is not
+    COMPLETED this returns None: _delete_snapshots then keeps the doomed row,
+    and any other caller's DELETE is refused by the reuse self-FK's ON DELETE
+    RESTRICT — loud, and the data stays put.
 
     Returns the heir's id (when rehydration happened) or None
     (doomed_id had no surviving descendants).
@@ -1126,7 +1142,12 @@ async def _rehydrate_reuse_heir(
     heir_row = (await session.execute(text("""
         SELECT id
           FROM snapshots
-         WHERE reuse_chain_root_id = CAST(:did AS UUID)
+         WHERE NOT EXISTS (SELECT 1 FROM snapshots older  -- it could not point at a younger heir
+                            WHERE older.reuse_chain_root_id = CAST(:did AS UUID) AND older.id <> snapshots.id
+                              AND older.id <> ALL(CAST(:doomed AS UUID[]))
+                              AND COALESCE(older.started_at, older.created_at)
+                                  <= COALESCE(snapshots.started_at, snapshots.created_at))
+           AND reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:did AS UUID)
            AND id <> ALL(CAST(:doomed AS UUID[]))
            AND status::text = 'COMPLETED'
@@ -1231,7 +1252,8 @@ async def _rehydrate_reuse_heir(
     # A descendant that pointed reuse_of_snapshot_id straight at the doomed row
     # gets pointed at the heir; every descendant's reuse_chain_root_id moves to
     # the heir. The heir is excluded (it was promoted in step 3). The heir is now
-    # a full snapshot, so the chain-root validation passes.
+    # a full snapshot, so the chain-root validation passes. Those deleted with the
+    # doomed row stay as they are: they are older than the heir, which the trigger refuses.
     await session.execute(text("""
         UPDATE snapshots
            SET reuse_of_snapshot_id = CASE
@@ -1241,7 +1263,8 @@ async def _rehydrate_reuse_heir(
                reuse_chain_root_id = CAST(:heir AS UUID)
          WHERE reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:heir AS UUID)
-    """), {"did": str(doomed_id), "heir": str(heir_id)})
+           AND id <> ALL(CAST(:doomed AS UUID[]))
+    """), {"did": str(doomed_id), "heir": str(heir_id), "doomed": [str(x) for x in doomed_ids]})
 
     logger.info(
         "[retention] rehydrated reuse heir snapshot=%s ← from doomed=%s",
@@ -1428,6 +1451,8 @@ async def _iter_tenant_resources(
             select(Resource).where(Resource.id.in_(ids)).order_by(Resource.id)
         )).scalars().all()
         for res in rows:
+            session.expunge(res)    # a rollback would expire those still to come
+        for res in rows:
             yield res
         if len(ids) < size:
             return
@@ -1456,6 +1481,8 @@ async def enforce_retention_for_tenant(
     pol_rows = (await session.execute(
         select(SlaPolicy).where(SlaPolicy.tenant_id == tenant_id)
     )).scalars().all()
+    for p in pol_rows:
+        session.expunge(p)      # a rollback for one resource would expire them for the others
     policies_by_id = {p.id: p for p in pol_rows}
     default_policy = next((p for p in pol_rows if p.is_default), None)
 
@@ -1477,15 +1504,16 @@ async def enforce_retention_for_tenant(
     # any concurrent writers for the duration of the sweep.
     since_commit = 0
 
-    async for res in _iter_tenant_resources(session, tenant_id):
+    async def prune(res) -> bool:
+        """One resource. True when its backups were looked at."""
         stats["checked_resources"] += 1
         policy = policies_by_id.get(res.sla_policy_id) or default_policy
         if policy is None:
             stats["without_policy"] = stats.get("without_policy", 0) + 1
-            continue
+            return False
         if _is_on_hold(policy):
             stats["held"] += 1
-            continue
+            return False
 
         # Snapshots per resource are bounded (a single resource's
         # retention window) — load them in full, but only one resource
@@ -1494,7 +1522,7 @@ async def enforce_retention_for_tenant(
             select(Snapshot).where(Snapshot.resource_id == res.id)
         )).scalars().all()
         if not snaps:
-            continue
+            return False
 
         # Counter truth BEFORE any keep-set decision. Every selector below
         # reads item_count / bytes_total as its evidence of content, and
@@ -1579,12 +1607,26 @@ async def enforce_retention_for_tenant(
             stats["deferred_snapshots"] = stats.get("deferred_snapshots", 0) + deferred
         stats["deleted_snapshots"] += deleted
         stats["kept_snapshots"] += len(snaps) - deleted
+        return True
 
-        since_commit += 1
-        if since_commit >= RETENTION_COMMIT_EVERY:
-            await session.commit()
-            if run:
-                run.committed = stats.copy()
+    async for res in _iter_tenant_resources(session, tenant_id):
+        before = stats.copy()
+        try:
+            since_commit += await prune(res)
+            # What was deleted is committed at once: the failure of a later resource must not bring it back.
+            if since_commit >= RETENTION_COMMIT_EVERY or stats["deleted_snapshots"] > before["deleted_snapshots"]:
+                await session.commit()
+                if run:
+                    run.committed = stats.copy()
+                since_commit = 0
+        except Exception as exc:
+            print(f"[RETENTION] ERROR tenant={tenant_id} resource={res.id}: its backups stay, the next pass tries again: "
+                  f"{type(exc).__name__}: {exc}")
+            await session.rollback()
+            await session.execute(text("SELECT 1"))     # no database: that ends the sweep, it is not this resource's fault
+            stats.clear()
+            stats.update(before, checked_resources=before["checked_resources"] + 1,
+                         failed_resources=before.get("failed_resources", 0) + 1)
             since_commit = 0
 
     if run:
