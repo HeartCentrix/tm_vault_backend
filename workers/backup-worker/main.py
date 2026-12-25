@@ -6814,6 +6814,34 @@ class BackupWorker:
         except Exception as audit_err:
             print(f"[{self.worker_id}] [AuditLogger] lifecycle emit failed: {audit_err}")
 
+    async def _take_in(self, message):
+        """Persist a delivery as work, however long the database is away. A restart used up both deliveries of a
+        message within milliseconds: it went to the dead letters and what was not yet taken in was never worked on.
+        Intake only writes rows and can be repeated, and the message stays unacknowledged meanwhile."""
+        from shared.db_retry import is_database_away
+        from shared.lease import run_bounded
+
+        async def takes_work():
+            async def ask():
+                async with async_session_factory() as session:
+                    return await session.scalar(text("SELECT current_setting('transaction_read_only')"))
+            try:
+                return await run_bounded(ask(), 10) == "off"
+            except Exception:
+                return False
+        tries = 0
+        while True:
+            try:
+                return await self._enqueue_provider_message(message)
+            except Exception as exc:
+                tries += 1
+                if (tries > settings.MAX_RETRIES or not is_database_away(exc)) and await takes_work():
+                    raise
+                wait = min(30, 2 ** min(tries - 1, 5))
+                print(f"[{self.worker_id}] [INTAKE] database away, message kept, trying again in {wait}s: "
+                      f"{type(exc).__name__}: {str(exc)[:200]}")
+                await asyncio.sleep(wait)
+
     async def _enqueue_provider_message(self, message):
         """Persist intake before acknowledging; polling survives broker loss."""
         from shared import provider_work
@@ -7838,7 +7866,7 @@ class BackupWorker:
         # resourceIds / resourceId — they identify work via partitionId.
         from shared.provider_work import enabled as provider_enabled, current_claim
         if provider_enabled() and current_claim() is None:
-            if await self._enqueue_provider_message(message):
+            if await self._take_in(message):
                 return {'provider_waiting': True}
         if message.get("messageType") == "BACKUP_ONEDRIVE_PARTITION":
             await self._process_onedrive_partition_message(message)
@@ -32178,6 +32206,7 @@ class BackupWorker:
                     "id": uuid.uuid4(),
                     "snapshot_id": snapshot.id,
                     "tenant_id": tenant.id,
+                    "backend_id": snapshot.backend_id,
                     "external_id": ext_id,
                     "item_type": "ONEDRIVE_FILE",
                     "name": (f.get("name") or "")[:255],
@@ -32575,7 +32604,7 @@ class BackupWorker:
                     check_provider_turn()
                     await drive_queue.put(item)
                 # A library listed without a delta token (first run, reset, resync) reports no deletions.
-                full_listings = [d for d in per_drive_out if not per_drive_in.get(d)]
+                full_listings = [d for d, out in per_drive_out.items() if not per_drive_in.get(d) or out.get("resynced")]
                 if full_listings:
                     try:
                         stats["drive_tombstones"] = stats.get("drive_tombstones", 0) + \
@@ -33102,6 +33131,7 @@ class BackupWorker:
             })
             snapshot.delta_tokens_json = _sp_tracking
             async with async_session_factory() as _fs:
+                await _verify_turn_owner(_fs)       # a turn that lost its lease counts its refused writes as failed files
                 await _fs.execute(
                     sa_update(Snapshot)
                     .where(Snapshot.id == snapshot.id)

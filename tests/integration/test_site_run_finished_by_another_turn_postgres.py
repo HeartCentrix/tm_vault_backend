@@ -228,7 +228,7 @@ async def test_a_file_restored_between_the_turns_is_stored(run):
     assert await run.files() == {"back": "back-v2"}
 
 
-async def test_a_late_write_of_the_first_turn_replaces_nothing(run):
+async def test_a_late_write_of_the_first_turn_replaces_nothing(run, store):
     """The first turn lost its lease while it downloaded; the second has finished the listing."""
     await run.cursor("0")
     run.site.put("edited", "edited-v1")
@@ -254,6 +254,31 @@ async def test_a_late_write_of_the_first_turn_replaces_nothing(run):
     run.site.live = current
 
     assert await run.files() == {"edited": "edited-v2", "deleted": None}
+    async with store.factory() as db:       # its refused writes are not failed files of the backup
+        snapshot = await db.get(models.Snapshot, run.scope.snapshot_id)
+        assert "files_failed" not in (snapshot.delta_tokens_json or {})
+
+
+@pytest.mark.parametrize("expires", ["at once", "on the second page"])
+async def test_an_expired_cursor_lists_the_library_in_full_and_what_is_gone_is_recorded(run, expires):
+    """Microsoft forgets a cursor after a while (410): the library is listed from the start, without deletions."""
+    from shared.graph_client import GraphClient
+    await run.earlier_backup("kept", "gone")
+    await run.cursor("https://graph.invalid/delta?token=old")
+    run.site.put("kept", "kept-v2")
+    graph = GraphClient.__new__(GraphClient)
+
+    async def answer(url, params=None):
+        if url.endswith("token=old") and expires != "at once":
+            return {"value": [dict(run.site.live["kept"])], "@odata.nextLink": "https://graph.invalid/delta?token=old&page=2"}
+        if "token=old" in url:
+            raise RuntimeError(f"Client error '410 Gone' for url '{url}'")
+        return {"value": [dict(item) for item in run.site.live.values()], "@odata.deltaLink": "https://graph.invalid/delta?token=new"}
+    graph._get, graph.list_sharepoint_site_drives = answer, run.site.list_sharepoint_site_drives
+    run.site.iter_sharepoint_site_all_drive_items = graph.iter_sharepoint_site_all_drive_items
+    result = await run.turn()
+    assert result["files_failed"] == 0 and (await run.cursor()).endswith("token=new")
+    assert await run.files() == {"kept": "kept-v2", "gone": None}
 
 
 async def test_the_last_word_of_one_listing_wins(run):

@@ -111,3 +111,27 @@ def test_s3_sink_failure_is_raised_not_ignored():
     src = _Source()
     with pytest.raises(RuntimeError):
         _run(_S3Dest(src, ok=False), src)
+
+
+def test_members_are_taken_one_at_a_time():
+    """The list may be as long as a mailbox has files: it is read as the ZIP is written, not before."""
+    taken, seen = [], []
+
+    def members():
+        for n in range(50):
+            taken.append(n)
+            yield f"{n}.bin", bytes([n]) * CHUNK
+
+    class Dest(_S3Dest):
+        async def upload_blob_stream(self, container, path, byte_stream, total_size, metadata=None, **k):
+            async for c in byte_stream:
+                seen.append(len(taken))
+                self.data.extend(c)
+            return {"success": True}
+    dest = Dest(None)
+    asyncio.run(stream_zip_to_block_blob(dest_shard=dest, dest_container="c", dest_blob_path="x.zip", members=members(),
+                                         member_source_shard=None, manifest_bytes=lambda: b"%d" % len(taken), block_size=CHUNK))
+    z = zipfile.ZipFile(io.BytesIO(bytes(dest.data)))
+    assert seen[0] == 1 and z.testzip() is None
+    assert [i.filename for i in z.infolist()] == [f"{n}.bin" for n in range(50)] + ["_MANIFEST.json"]
+    assert z.read("49.bin") == bytes([49]) * CHUNK and z.read("_MANIFEST.json") == b"50"

@@ -4233,7 +4233,7 @@ async def run_backup_verification():
     import hashlib as _hashlib
     import random
     from shared.models import Snapshot, SnapshotStatus, SnapshotItem, Resource, Alert
-    from shared.azure_storage import azure_storage_manager, workload_candidates_for_resource_type
+    from shared.azure_storage import azure_storage_manager, workload_candidates_for_item
 
     print("[VERIFY] === START: backup integrity sample ===")
     cutoff = datetime.utcnow() - timedelta(hours=BACKUP_VERIFY_LOOKBACK_HOURS)
@@ -4288,7 +4288,7 @@ async def run_backup_verification():
                 # Find the right container for this item — same workload mapping
                 # the backup worker uses on write.
                 rtype = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
-                workloads = workload_candidates_for_resource_type(rtype) or ("entra",)
+                workloads = workload_candidates_for_item(item.item_type, rtype) or ("entra",)
                 shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(resource.tenant_id))
 
                 content: bytes | None = None
@@ -4528,6 +4528,14 @@ async def consume_backup_dlq():
                         await session.commit()
                     await msg.ack()
                 except Exception as e:
+                    from shared.db_retry import is_database_away
+                    if is_database_away(e):
+                        # The message stays here and is written down once the
+                        # database is back.
+                        print(f"[DLQ] database away, message kept: {type(e).__name__}: {e}")
+                        await asyncio.sleep(30)
+                        await msg.reject(requeue=True)
+                        continue
                     # Ack anyway — this is a DLQ, so rejecting would either
                     # re-queue in a tight loop or (with no onward route) drop
                     # the message regardless. The raw body was already

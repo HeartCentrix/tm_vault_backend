@@ -13,12 +13,17 @@ assembly, blob upload, checkpointing, and progress reporting.
 from __future__ import annotations
 
 import asyncio
+import itertools
+import json
 import logging
 import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 # ---------------------------------------------------------------------------
 # Tunables (all env-configurable for production deployment)
@@ -218,8 +223,27 @@ async def _memory_pressure_check(items_processed: int) -> None:
 from pst_writers.mail import MailPstWriter
 from pst_writers.calendar import CalendarPstWriter
 from pst_writers.contact import ContactPstWriter
+from shared.restore_passes import failed_items, item_failed
 
 logger = logging.getLogger(__name__)
+
+# Raw rows that are a file: without a stored object their content is lost. Other kinds hold it in the row.
+_FILE_TYPES = {"FILE", "ONEDRIVE_FILE", "FILE_VERSION", "SHAREPOINT_FILE"}
+
+
+def _file_size(item) -> int:
+    """The size Microsoft listed; the row's own size counts its metadata when nothing was stored."""
+    raw = (getattr(item, "extra_data", None) or {}).get("raw")
+    listed = raw.get("size") if isinstance(raw, dict) else None
+    return int(getattr(item, "content_size", 0) or 0) if listed is None else int(listed)
+
+
+def _name_failed(row, why) -> None:
+    """Name a failed row, or a message as the writer saw it (Graph JSON), in the job's result."""
+    if isinstance(row, dict):
+        item_failed(row.get("id"), row.get("id"), row.get("subject") or row.get("displayName") or row.get("id"), why)
+    else:
+        item_failed(getattr(row, "id", None) or row.external_id, row.external_id, getattr(row, "name", None) or row.external_id, why)
 
 
 def _safe_name(s: str) -> str:
@@ -699,6 +723,7 @@ class PstExportOrchestrator:
 
             import time as _time
             t0 = _time.monotonic()
+            lost: list = []
             try:
                 writer = WriterClass()
                 async with _get_write_semaphore():
@@ -715,6 +740,7 @@ class PstExportOrchestrator:
                 item_counts[item_type] += write_result.item_count
                 failed_counts[item_type] += write_result.failed_count
                 skipped_counts[item_type] += write_result.skipped_count
+                lost = getattr(write_result, "lost", [])
 
                 # When a group produced zero PSTs, surface the skip
                 # reason so the caller (job-service download endpoint,
@@ -832,6 +858,9 @@ class PstExportOrchestrator:
                     "error": str(exc)[:200],
                 })
                 failed_counts[item_type] += len(items_to_write)
+                lost = [(it, str(exc) or type(exc).__name__) for it in items_to_write]
+            for row, why in lost:   # outside the handler: not an answer of Microsoft
+                _name_failed(row, why)
 
         def _resource_key_for(item) -> str:
             """Map item → resource_id. With sibling-snapshot unioning,
@@ -898,34 +927,57 @@ class PstExportOrchestrator:
         cancelled = False
         # Raw-file members for the final zip — populated when raw_file_types
         # is non-empty (e.g. OneDrive files alongside PSTs in a "Download
-        # all" export). Each entry is (arcname, container, blob_path).
-        raw_members: list = []
+        # all" export). One JSON line each, on disk: a mailbox can have more
+        # files than fit in memory. Gone when closed.
+        raw_list = tempfile.TemporaryFile("w+", encoding="utf-8", dir=self.workdir)
         raw_count = 0
+        block_size = int(os.environ.get("PST_ZIP_BLOCK_SIZE", str(4 * 1024 * 1024)))
         # Tenant-scoped container resolver (lazy: built on first use).
         _container_cache: dict = {}
 
+        from shared.azure_storage import azure_storage_manager, with_item_resource, workload_candidates_for_item
+        from shared.storage.errors import BackendNotFoundError
+
         def _resolve_raw_container(item) -> str:
-            """Pick the source container for a raw item based on its type."""
-            it = item.item_type
-            workload = "files"
-            if it.startswith("SHAREPOINT"):
-                workload = "sharepoint"
-            elif it in {"FILE", "ONEDRIVE_FILE", "FILE_VERSION"}:
-                workload = "files"
-            cached = _container_cache.get(workload)
-            if cached is not None:
-                return cached
-            try:
-                from shared.azure_storage import azure_storage_manager
+            """The source container of a raw item, by its type."""
+            workload = (workload_candidates_for_item(item.item_type) or ("files",))[0]
+            if workload not in _container_cache:
                 tid = getattr(self, "tenant_id", "") or ""
-                if tid:
-                    cached = azure_storage_manager.get_container_name(tid, workload)
-                else:
-                    cached = workload
-            except Exception:
-                cached = workload
-            _container_cache[workload] = cached
-            return cached
+                _container_cache[workload] = azure_storage_manager.get_container_name(tid, workload) if tid else workload
+            return _container_cache[workload]
+
+        async def _list_file(arcname, item) -> None:
+            """Only what reading and naming the file needs."""
+            item = await with_item_resource(item)
+            fields = {k: getattr(item, k, None) for k in ("id", "external_id", "item_type", "name", "content_size", "blob_path",
+                                                          "tenant_id", "resource_id", "backend_id")}
+            raw_list.write(json.dumps([arcname, _resolve_raw_container(item), fields], default=str) + "\n")
+
+        def _listed_files():
+            raw_list.seek(0)
+            for line in raw_list:
+                arcname, container, fields = json.loads(line)
+                file = SimpleNamespace(**fields)
+                yield arcname, (partial(_stored_file, file, container, file.blob_path)
+                                if file.blob_path else b"")       # an empty file is stored without an object
+
+        async def _stored_file(item, container, path):
+            """A raw member's bytes, read when its turn in the ZIP comes. A missing object reads as nothing, without
+            an error: such a file is failed and named, as in the ZIP download (file_export._stored_file)."""
+            nonlocal raw_count
+            size, why = 0, "missing in the backup storage"
+            try:
+                shard = azure_storage_manager.get_shard_for_item(item)      # the storage and bucket of the row, not today's
+            except BackendNotFoundError:
+                shard, why = None, "the storage it was backed up to is not connected"
+            if shard is not None:
+                async for chunk in shard.download_blob_stream(container, path, chunk_size=block_size):
+                    size += len(chunk)
+                    yield chunk
+            if not size and getattr(item, "content_size", 0):
+                raw_count -= 1
+                failed_counts[item.item_type] += 1
+                _name_failed(item, why)
 
         async for batch in self.item_stream_factory():
             for item in batch:
@@ -934,8 +986,12 @@ class PstExportOrchestrator:
                 if item.item_type in self.raw_file_types:
                     blob_path = getattr(item, "blob_path", None)
                     if not blob_path:
-                        continue
-                    container = _resolve_raw_container(item)
+                        if item.item_type not in _FILE_TYPES or getattr(item, "is_deleted", False):
+                            continue
+                        if _file_size(item):
+                            _name_failed(item, "not stored by the backup")
+                            failed_counts[item.item_type] += 1
+                            continue
                     name = item.name or item.external_id
                     folder = item.folder_path or "root"
                     workload_dir = (
@@ -947,7 +1003,7 @@ class PstExportOrchestrator:
                     assert ".." not in arcname.split("/") and not arcname.startswith("/"), (
                         f"unsafe arcname: {arcname!r}"
                     )
-                    raw_members.append((arcname, container, blob_path))
+                    await _list_file(arcname, item)
                     raw_count += 1
                     items_seen += 1
                     continue
@@ -958,6 +1014,7 @@ class PstExportOrchestrator:
                 # JSON: count them failed, as EML/MBOX do, never crash the writer on the blob.
                 if not _archive_pst_exportable(item):
                     failed_counts["ARCHIVE_ITEM"] += 1
+                    _name_failed(item, "could not be converted from the archive format")
                     continue
                 group_key = _compute_group_key(item)
                 if group_key in completed_keys:
@@ -1030,16 +1087,15 @@ class PstExportOrchestrator:
         zip_blob_path = f"pst-exports/{self.job_id}/{self.job_id}.zip"
         total_size = 0
         pst_filenames: list = []
-        members: list = []
+        psts: list = []
         for entry in pst_blob_paths:
-            members.append((entry["filename"], self.dest_container, entry["blob_path"]))
+            psts.append((entry["filename"], self.dest_container, entry["blob_path"]))
             pst_filenames.append(entry["filename"])
             total_size += int(entry.get("size") or 0)
         # Raw-file members go in the same zip — OneDrive/SharePoint files
         # land under their workload subfolder so end-users see a clear
         # tree: `mail.pst`, `calendar.pst`, `onedrive/path/to/file.docx`.
-        for raw in raw_members:
-            members.append(raw)
+        members = itertools.chain(psts, _listed_files())
 
         manifest = {
             "job_id": self.job_id,
@@ -1049,21 +1105,20 @@ class PstExportOrchestrator:
                 {"filename": e["filename"], "size": e.get("size"), "type": e.get("item_type")}
                 for e in pst_blob_paths
             ],
-            "raw_file_count": raw_count,
             "raw_workloads_included": sorted(self.raw_file_types) if self.raw_file_types else [],
             "item_counts_by_type": dict(item_counts),
-            "failed_counts_by_type": dict(failed_counts),
             "skipped_counts_by_type": dict(skipped_counts),
             "skipped_groups": skipped_groups,
             "total_size_bytes": total_size,
         }
-        import json as _json
-        manifest_bytes = _json.dumps(manifest, indent=2).encode("utf-8")
 
-        block_size = int(os.environ.get("PST_ZIP_BLOCK_SIZE", str(4 * 1024 * 1024)))
+        def _manifest_bytes() -> bytes:
+            """Built last: only then is it known which raw files were missing."""
+            return json.dumps({**manifest, "raw_file_count": raw_count, "failed_counts_by_type": dict(failed_counts),
+                               "failed_items": [i["name"] for i in failed_items()]}, indent=2).encode("utf-8")
 
         try:
-            if not members:
+            if not psts and not raw_count:
                 # Empty selection — nothing to zip, just record the result.
                 logger.info("[pst_export] no PSTs produced, skipping final ZIP")
                 upload_success = True
@@ -1075,7 +1130,7 @@ class PstExportOrchestrator:
                         dest_blob_path=zip_blob_path,
                         members=members,
                         member_source_shard=self.storage_shard,
-                        manifest_bytes=manifest_bytes,
+                        manifest_bytes=_manifest_bytes,
                         block_size=block_size,
                     )
                     upload_success = True
@@ -1120,6 +1175,7 @@ class PstExportOrchestrator:
             }
         finally:
             await rate_limit.__aexit__(None, None, None)
+            raw_list.close()
             _cleanup_dir(self.workdir)
             await self._safe_progress(100)
 
