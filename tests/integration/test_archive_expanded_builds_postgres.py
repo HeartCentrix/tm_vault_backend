@@ -191,6 +191,22 @@ async def test_a_folder_with_a_gap_costs_one_more_question_and_only_it_changes(s
         assert items2 == items and [f for f in folders2 if f['display_path'] != '/Calendar'] == [f for f in folders if f['display_path'] != '/Calendar']
 
 
+async def test_a_gap_that_never_closes_ends_every_run_as_before(store, monkeypatch, worker_module):
+    """PARTIAL with the folder and its numbers, the same requests on every run and nothing exported again."""
+    def sources():
+        return [x.Expanded({**ONE, '/Calendar': (MAIN, 5)}, calendar={'/Calendar': ((0, 1), (0, 1), (1,), (0, 1))}) for _ in range(5)]
+    before, after = [await in_a_row(store, monkeypatch, worker_module, sources(), name) for name in ('a64217d6', 'this')]
+    for old, new in zip(before, after, strict=True):
+        for part in ('status', 'stored', 'stamp', 'api', 'result'):
+            assert new[part] == old[part], part
+        assert (new['status'], new['extra']['failure_reason']) == ('PARTIAL', old['extra']['failure_reason']) == ('PARTIAL', '1 folder count_shortfall (Calendar)')
+        numbers = [[(c['path'], c['declared'], c['observed']) for c in run['kept']['failure_breakdown']['folder_checks']] for run in (old, new)]
+        assert numbers == [[('Calendar', 5, 2)]] * 2
+        assert old['requests'] == [r for r in new['requests'] if x.TRACKED not in r[0]] and len(new['requests']) == len(after[0]['requests'])
+        assert not MARKS & new['extra'].keys() and 'archive_provider_gaps' not in new['extra']
+    assert [run['result']['new_item_count'] for run in after][1:] == [0] * 4
+
+
 async def test_the_comparison_sees_a_changed_build(store, monkeypatch, worker_module):
     """731bba0e keeps less of a 404 than de18e14b."""
     old, new = [await in_a_row(store, monkeypatch, worker_module, SHAPES['404'](), name) for name in ('731bba0e', 'de18e14b')]

@@ -1334,6 +1334,25 @@ async def test_an_item_only_the_first_listing_names_is_stored_when_nothing_more_
     assert (snapshot.status.value, in_calendar(await stored(store, snapshot))) == ('PARTIAL', [0, 1, 2])
 
 
+async def test_an_item_a_later_listing_names_again_counts(store, monkeypatch, worker_module):
+    """The first listing named item 2, the second and the change listing did not. The added question names all five."""
+    source = calendar(first=(0, 1, 2), second=(0, 1), delta=(1,), tracked=range(5))
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+
+
+@pytest.mark.parametrize('other', ['/C', '/D'])         # its key sorts before the calendar's, and after it
+async def test_an_item_that_moved_to_another_folder_is_stored_there(store, monkeypatch, worker_module, other):
+    """Item 3 keeps its id. The first listing of the calendar still names it, the other folder lists it by then."""
+    source = calendar(first=(0, 1, 3), second=(0, 1), delta=(1,))
+    source.tree[other] = (MAIN, 1)
+    plain = source.items_of
+    source.items_of = lambda key, path, listing=0: [{**item, 'id': 'i.Calendar.3'} for item in plain(key, path, listing)] if path == other else plain(key, path, listing)
+    _, snapshot, _ = await finish(store, monkeypatch, worker_module, source)
+    async with store.factory() as db:
+        where = (await db.scalars(select(SnapshotItem.parent_external_id).where(SnapshotItem.snapshot_id == snapshot.id, SnapshotItem.external_id == 'i.Calendar.3'))).all()
+    assert where == ['M.' + other[1:]]
+
+
 class Changing(Expanded):
     """``when``: end of a url (with TRACKED for the added question) -> what happens in the calendar as soon as it is asked for the n-th time:
     (n, items that leave, items that come). ``never``: items no listing names."""
@@ -1449,6 +1468,22 @@ async def test_a_gap_a_listing_closes_stays_closed(store, monkeypatch, worker_mo
     again = answer == 'names fewer'         # the listing that closed it is asked once more
     assert (source.asked[CALENDAR], source.asked[CALENDAR + '/delta']) == ((2 + again, 0) if by == 'second listing' else (2, 1 + again))
     assert source.asked[CALENDAR + TRACKED] == (answer != 'no count')
+
+
+async def test_an_item_deleted_while_the_folder_is_checked_costs_a_second_check_and_no_gap(store, monkeypatch, worker_module):
+    """The change listing closes the gap rightly. Then item 4 is deleted between the count and the listing after it: 5 counted, 4 named."""
+    source = calendar(delta=range(5), tracked=range(5))
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        from shared.graph_client import _prefer
+        if 'track-changes' in _prefer().get('Prefer', '') and not source.asked[CALENDAR + TRACKED]:
+            source.calendar['/Calendar'], source.tree['/Calendar'] = ((0, 1), (0, 1), range(4), range(4)), (MAIN, 4)
+        return await plain(url, params, on_activity, on_page=on_page)
+    source._get = get
+    _, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert (snapshot.status.value, gaps(api), in_calendar(await stored(store, snapshot))) == ('COMPLETED', [], [0, 1, 2, 3, 4])
+    assert source.asked[CALENDAR + TRACKED] == 2
 
 
 async def test_an_item_deleted_since_the_folder_was_counted_costs_no_question(store, monkeypatch, worker_module):
