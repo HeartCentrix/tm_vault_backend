@@ -941,10 +941,6 @@ class StrictChatGraphSource:
 
     async def _resolve_link(self, source_url: str) -> dict:
         source_url, rejection = _graph_reference(source_url)
-        parsed = urlsplit(source_url)
-        if (container := container_of(parsed.path)) and isinstance(
-                closed := self._site_drives.get((parsed.hostname, container.lower())), GraphSourceRefused):
-            raise copy(closed)   # known in this run: no question about any single link into it
         direct = graph_file_path(source_url) if rejection is None else None
         path = direct or _share_path(source_url)
         try:

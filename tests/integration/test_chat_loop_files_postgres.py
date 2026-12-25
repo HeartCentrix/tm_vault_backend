@@ -132,13 +132,12 @@ async def test_a_completed_chat_stays_complete_when_its_loop_files_are_first_ask
 
 
 async def test_a_new_loop_card_microsoft_does_not_answer_for_leaves_the_chat_open(chat, microsoft):
-    chat.source.messages["links"][1]["attachments"] = [dict(CARD)]   # nothing else in the chat says its container is closed
     microsoft.answers["driveItem", _loop.CARD_LINK] = (503, "serviceNotAvailable")
     _, result = await chat()
     assert result["outcome"] == "partial" and "1 attachments unresolved" in result["failure_reason"]
     answer(microsoft, opened=True)
     _, result = await chat()
-    assert result["outcome"] == "complete" and by_form(chat.files) == {"card": STORED["card"]}
+    assert result["outcome"] == "complete" and by_form(chat.files) == STORED
 
 
 async def test_a_stored_card_is_carried_shown_and_resumed_like_any_file(store, user):
@@ -192,6 +191,21 @@ async def test_a_stored_loop_file_stays_when_the_next_reader_s_app_is_refused(ch
         _, result = await chat(full_backup="full" in read_again)
         assert result["outcome"] == "complete" and chat.files == stored, result["failure_reason"]
         assert AT in microsoft.asked   # asked for, and refused
+
+
+@pytest.mark.parametrize("full", [False, True])
+async def test_a_file_microsoft_gives_by_its_link_is_stored_although_its_container_refuses_us(chat, microsoft, full):
+    """Reading the files of a container and reading the container are separate rights. A dead link before it changes nothing."""
+    gone = _links.LOOP.replace("Plan.loop", "Gone.loop")
+    chat.source.messages["links"][1]["attachments"] = [{"id": name, "contentType": "reference", "contentUrl": link, "name": f"{name}.loop"}
+                                                       for name, link in (("gone", gone), ("plan", _links.LOOP), ("gone2", gone + "?2"))]
+    microsoft.answers.update({("driveItem", gone): _links.NO_SUCH_FILE, ("driveItem", gone + "?2"): _links.NO_SUCH_FILE,
+                              ("driveItem", _links.LOOP): {**FILE, "name": "plan.loop"}, ("graph", f"/drives/lib/items/{_loop.ITEM}"): FILE})
+    for _ in range(2):
+        _, result = await chat(full_backup=full)
+        assert result["outcome"] == "complete", result["failure_reason"]
+        assert chat.files == {"plan": (b"bytes", None, None), "gone": (None, CLOSED, None), "gone2": (None, CLOSED, None)}
+        assert microsoft.asked.count(AT) == 1
 
 
 async def test_a_stored_file_of_a_onedrive_locked_since_is_a_note(chat, microsoft, monkeypatch):

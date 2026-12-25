@@ -199,7 +199,8 @@ async def test_a_container_is_asked_about_once_in_a_run_whatever_it_answers(monk
         later = await asyncio.gather(*(ask(source, n) for n in range(60, 120)))
     assert set(tried.values()) == {one}
     assert not [question for question in edge.asked if question[0] in ("container", "libraries")]
-    assert len([question for question in edge.asked if question == ("link",)]) == (0 if state in ("closed", "locked") else 60)
+    # Each link is asked for itself: a refused container says nothing about it (reading its files is a right of its own).
+    assert len([question for question in edge.asked if question == ("link",)]) == 60
     seen = {(error.status_code, getattr(error, "code", None), chat_capture._source_unavailable(error, "CHAT_ATTACHMENT")) for error in (*first, *later)}
     if state == "closed":
         assert {error.site for error in (*first, *later)} == {f"https://{HOST}/contentstorage/CSP_{n}" for n in range(6)}

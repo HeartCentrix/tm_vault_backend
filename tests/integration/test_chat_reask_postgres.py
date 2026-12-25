@@ -33,7 +33,6 @@ LINKS = {
 SITES = {"loop_component": "/contentstorage/CSP_1", "onedrive_owner_left": "/personal/jane_doe_contoso_com",
          "onedrive_locked": "/personal/bob_contoso_com", "site_locked": "/sites/Closed"}
 ALL, NONE = set(LINKS), set()
-REACHED = ALL - {"loop_component"}   # an incremental run asks first whether the container opened: closed, it asks nothing about links into it
 
 
 def item(name, **more):
@@ -170,8 +169,8 @@ def weekly(monkeypatch, pages=None):
 
 
 TRIGGERS = {
-    "a next run, nothing changed": NONE, "b new message in the chat": NONE, "c its message edited": REACHED,
-    "d weekly check due": REACHED, "d weekly check due, slices off": REACHED, "d weekly check due and a new message": REACHED,
+    "a next run, nothing changed": NONE, "b new message in the chat": NONE, "c its message edited": ALL,
+    "d weekly check due": ALL, "d weekly check due, slices off": ALL, "d weekly check due and a new message": ALL,
     "f requested full backup": ALL, "g site answers again": set(SITES)}
 
 
@@ -209,7 +208,7 @@ async def test_a_weekly_check_in_slices_asks_when_its_slice_reaches_the_message(
         await user.run()
         assert user.result["outcome"] == "complete" and user.source.message_calls == []
         asked.append(user.asked())
-    assert asked[0] == NONE and asked[1] | asked[2] == REACHED and not asked[1] & asked[2] and user.stored() == REACHED
+    assert asked[0] == NONE and asked[1] | asked[2] == ALL and not asked[1] & asked[2] and user.stored() == ALL
 
 
 async def test_the_same_answer_at_the_weekly_check_changes_nothing(user, monkeypatch):
@@ -218,10 +217,10 @@ async def test_the_same_answer_at_the_weekly_check_changes_nothing(user, monkeyp
     for _ in range(3):
         await user.run()
         assert user.result["outcome"] == "complete", user.result["failure_reason"]
-        assert user.asked() == REACHED and user.files == before and await user.rows() == rows
+        assert user.asked() == ALL and user.files == before and await user.rows() == rows
         links = [q[1] for q in user.edge.asked if q[0] == "driveItem"]
         # Once per file and check; the second question for a denied download pins the file's version (_share_stream).
-        assert {name: links.count(LINKS[name]) for name in LINKS} == {**dict.fromkeys(LINKS, 1), "app_content_denied": 2, "loop_component": 0}
+        assert {name: links.count(LINKS[name]) for name in LINKS} == {**dict.fromkeys(LINKS, 1), "app_content_denied": 2}
 
 
 # No verdict, or another one than the recorded: each a refusal of the edge, or how the connection fails.
@@ -260,10 +259,10 @@ async def test_only_success_changes_a_recorded_file_at_the_weekly_check(user, mo
     before, rows = user.files, await user.rows()
     await user.run()
     kept(user, before)
-    assert user.asked() == REACHED and await user.rows() == rows
+    assert user.asked() == ALL and await user.rows() == rows
     serve(user)   # and it is still asked for: the next check that gets the file stores it
     await user.run()
-    assert user.result["outcome"] == "complete" and user.stored() == REACHED
+    assert user.result["outcome"] == "complete" and user.stored() == ALL
 
 
 @pytest.mark.parametrize("answer", ["503", "404"])
@@ -276,7 +275,7 @@ async def test_only_success_changes_a_recorded_file_on_every_route(user, monkeyp
     before = user.files
     await user.run(*changed, full_backup="full" in route)
     kept(user, before)
-    assert user.asked() == (ALL if "full" in route else REACHED)
+    assert user.asked() == ALL
 
 
 async def test_a_reopened_site_that_does_not_answer_for_the_file_is_asked_again_by_the_next_run(user):
@@ -356,7 +355,7 @@ async def test_a_former_members_files_are_not_asked_for_by_the_weekly_check(user
     user.messages.append({**msg(400), "chatId": "links", "messageType": "systemEventMessage", "eventDetail": {
         "@odata.type": "#microsoft.graph.membersDeletedEventMessageDetail", "members": [{"id": "principal-alpha"}]}})
     await user.run()
-    assert user.result["outcome"] == "complete" and user.asked() == REACHED   # read once more, as a former member
+    assert user.result["outcome"] == "complete" and user.asked() == ALL   # read once more, as a former member
     serve(user)
     weekly(monkeypatch)
     await user.run()
