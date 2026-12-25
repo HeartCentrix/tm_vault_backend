@@ -1,4 +1,4 @@
-"""SharePoint sites: a lookup in a backup reads one row, not the whole backup.
+"""SharePoint sites and file versions: a lookup in a backup reads one row, not the whole backup.
 
 Postgres has no statistics of the backup being written, and often none of the last one. Given such an id as a value it
 takes the backup for one row, and reads or compares all of its rows for each row it looks up: a site of 300,000 rows did
@@ -165,6 +165,32 @@ async def test_a_large_site_reads_each_row_a_few_times(db, monkeypatch, step):
             target, prior, SITE, "list-1", overlay=plan))
         assert got == n // 3
     assert rows < 60 * n, f"{rows} rows handled for a site of {n}"
+
+
+@pytest.mark.parametrize("statistics", ["of the last backup", "of neither"])
+async def test_the_versions_of_a_file_are_found_without_reading_the_drive(db, statistics):
+    n = 3000
+    async def fill(sid, files):
+        await db.write(sid, [("FILE", f"f{i}", None, {"structured": {"source_etag": f"e{i}"}}, "n") for i in files])
+        await db.write(sid, [("FILE_VERSION", f"f{i}::v1", f"f{i}", {"version_id": "1"}, "n") for i in files if sid == prior or i])
+    if statistics == "of neither":   # small backups of others are all Postgres knows
+        for k in range(100):
+            await db.write(await db.snapshot("COMPLETED"), [("FILE", f"g{k}-{i}", None, {}, "n") for i in range(10)]
+                           + [("FILE_VERSION", f"g{k}-{i}::v1", f"g{k}-{i}", {}, "n") for i in range(10)])
+        await db.analyze()
+    prior = await db.snapshot("COMPLETED")
+    await fill(prior, range(n))
+    if statistics == "of the last backup":
+        await db.analyze()
+    target = await db.snapshot()
+    await fill(target, range(n))
+    (_, etags, versions), rows = await db.handled(db.module._fetch_prior_file_etag_map(
+        resource_id=str(db.resource), current_snapshot_id=str(target), file_ids=["f0"], prior_snap_id=str(prior)))
+    assert (etags, versions) == ({"f0": "e0"}, {"f0": {"1"}}) and rows < 100, rows
+    if statistics == "of the last backup":
+        copied, rows = await db.handled(db.module._carry_forward_prior_file_versions(
+            target_snapshot_id=str(target), prior_snap_id=str(prior), file_ids=["f0", "f1"]))
+        assert copied == 1 and rows < 100, rows
 
 
 # ── the same rows as before ─────────────────────────────────────────────────────────────────────

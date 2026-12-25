@@ -2202,7 +2202,9 @@ async def _fetch_prior_file_etag_map(
                 "       metadata->>'version_id' AS version_id, "
                 "       metadata->>'versions_incomplete' AS versions_incomplete "
                 "  FROM snapshot_items "
-                " WHERE snapshot_id = :sid "
+                # The id is a subselect: Postgres may have no statistics of the last backup. Given the id as a value,
+                # it takes it for one row and reads all of its rows, for each file.
+                " WHERE snapshot_id = (SELECT CAST(:sid AS uuid)) "
                 "   AND ( "
                 "         (item_type = 'FILE'         AND external_id = ANY(:fids)) "
                 "      OR (item_type = 'FILE_VERSION' AND parent_external_id = ANY(:fids)) "
@@ -2296,9 +2298,10 @@ async def _carry_forward_prior_file_versions(
                 "   AND src.parent_external_id = ANY(:fids) "
                 "   AND NOT EXISTS ("
                 "         SELECT 1 FROM snapshot_items dst "
-                "          WHERE dst.snapshot_id = :tsid "
+                # a subselect, as in _fetch_prior_file_etag_map
+                "          WHERE dst.snapshot_id = (SELECT CAST(:tsid AS uuid)) "
                 "            AND dst.external_id = src.external_id "
-                "            AND dst.item_type = src.item_type"
+                "            AND dst.item_type = src.item_type OFFSET 0"
                 "       )"
             ),
             {"tsid": target_snapshot_id, "psid": prior_snap_id, "fids": file_ids},
