@@ -759,7 +759,8 @@ async def test_a_message_with_a_gap_that_is_gone_is_no_error(vault, monkeypatch,
 
 
 @pytest.mark.parametrize("kind", KINDS)
-async def test_new_mail_of_a_backup_with_a_gap_is_deleted_before_the_next(vault, monkeypatch, kind):
+@pytest.mark.parametrize("failure", ["list", "content"])
+async def test_new_mail_of_a_backup_with_a_gap_is_deleted_before_the_next(vault, monkeypatch, failure, kind):
     """Microsoft does not name the deletion of a mail that the cursor never gave (asked 2026-12-25). A restore point that
     has mail its cursors do not know shows it for ever, once it is deleted."""
     vault.real_attachments()
@@ -768,7 +769,7 @@ async def test_new_mail_of_a_backup_with_a_gap_is_deleted_before_the_next(vault,
     await up_to_the_second_backup(vault, monkeypatch, kind)
     for broken in (1, 5):       # so few that the run names them; more than one run catches up on
         vault.graph.put("inbox", *[f"a-gap-{broken}-{n}" for n in range(broken)], f"i-soon-gone-{broken}")
-        vault.graph.broken["content"] = refused(500)
+        vault.graph.broken[failure] = refused(500)
         await vault.run()
         vault.graph.broken.clear()
         vault.graph.delete(f"i-soon-gone-{broken}")
@@ -1439,20 +1440,22 @@ async def test_a_long_closing_step_is_left_to_the_worker_that_is_at_it(vault, mo
     vault.check_equal(point)
 
 
-async def test_an_error_of_the_cut_off_itself_is_not_a_failed_copy(vault, monkeypatch):
+@pytest.mark.parametrize("where", ["_carry_forward_prior_mail_snapshot_items", "build_mail_overlay"])
+async def test_an_error_of_the_cut_off_itself_is_not_a_failed_copy(vault, monkeypatch, where):
     """The database driver answers a cut-off with "connection is closed"."""
     start, before = await in_parts(vault, monkeypatch)
-    carry, tried = vault.mod._carry_forward_prior_mail_snapshot_items, []
+    module = vault.mod if hasattr(vault.mod, where) else mail_overlay
+    carry, tried = getattr(module, where), []
 
-    async def closed(**kwargs):
+    async def closed(*args, **kwargs):
         tried.append(1)
         if len(tried) == 1:
             try:
                 await asyncio.sleep(60)
             except asyncio.CancelledError:
                 raise RuntimeError("connection is closed")
-        return await carry(**kwargs)
-    monkeypatch.setattr(vault.mod, "_carry_forward_prior_mail_snapshot_items", closed)
+        return await carry(*args, **kwargs)
+    monkeypatch.setattr(module, where, closed)
 
     point = await vault.run()
 
