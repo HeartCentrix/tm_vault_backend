@@ -852,12 +852,14 @@ async def test_rows_whose_backup_retention_takes_meanwhile_are_named_and_read_ag
 # --- two builds, two workers (review 2, 11) ------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize('old', ['de18e14b', 'a64217d6'])
-async def test_an_older_build_after_a_rollback_does_not_fail_and_nothing_is_exported_twice(store, monkeypatch, worker_module, old):
-    """They know nothing of the difference and fail a run below 90 % of the best backup of 30 days."""
-    await go(store, monkeypatch, worker_module, Dumpster(), build=old)
+@pytest.mark.parametrize('box', [BOX, {'/Inbox': (MAIN, 40), '/Old': (AUX1, 4)}], ids=['one mailbox', 'several'])
+@pytest.mark.parametrize('old', ['731bba0e', 'de18e14b', 'a64217d6'])
+async def test_an_older_build_after_a_rollback_does_not_fail_and_nothing_is_exported_twice(store, monkeypatch, worker_module, old, box):
+    """They know nothing of the difference and fail a run below 90 % of the best backup of 30 days. a64217d6 goes on from a backup it
+    may mistake for one of its own over several mailboxes (archive_read_where_listed), whatever else that one says."""
+    await go(store, monkeypatch, worker_module, Dumpster(box), build=old)
     for name, count, new in (('this', 104, 60), (old, 44, 0), (old, 44, 0), ('this', 104, 0), ('this', 104, 0)):
-        b = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(58)), build=name)
+        b = await go(store, monkeypatch, worker_module, Dumpster(box, {AUX1: {}, **many(58)}), build=name)
         assert (name, b.status, len(b.stored), len(b.exported)) == (name, 'COMPLETED', count, new)
 
 

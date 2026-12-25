@@ -405,8 +405,10 @@ async def publish(db, snapshot):
         extra['archive_provider_gaps'] = {**(extra.get('archive_provider_gaps') or {}), **notes}
     if whole or held:
         extra['archive_recoverable'] = True     # the next run compares the tree with this one
-    if held:
-        extra['chat_carry_forward_failed'] = True       # older builds count the tree as the archive's own (_NOT_FOR_OLDER_BUILDS)
+    if held:        # older builds count the tree as the archive's own, and heed this mark only without the others they know
+        extra['chat_carry_forward_failed'] = True
+        for mark in ('archive_read_where_listed', 'archive_items_named_elsewhere'):
+            extra.pop(mark, None)
     snapshot.extra_data = extra
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), 'items_recoverable': int(held), 'recoverable_exported': stored[0]}
     logger.info('[ARCHIVE] recoverable_items snapshot_id=%s held=%d stored=%d notes=%s', snapshot.id, held, stored[0],
