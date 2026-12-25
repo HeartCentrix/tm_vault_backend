@@ -1817,6 +1817,30 @@ class ArchiveCapture:
             await db.execute(text('SET LOCAL enable_nestloop = on'))
         return True
 
+    async def _newer_full_copy(self, db, prior_id, max_age, pending):
+        """What _overlay builds on when the base of the source is too old. The source is the fullest backup of 30 days (baseline):
+        an archive that got smaller has no fuller one since, and every run would copy it in full again. Its newest full copy does as
+        well if it holds all that this run takes from the source: every unchanged item, and with folders out of reach what the source
+        shows of them, in the same version. None: a full copy, and the next run builds on that."""
+        from shared.copy_executor import COPY_SOURCE_ELIGIBLE
+        newer = (await db.execute(text(f"""SELECT s.id, s.overlay_base_id FROM snapshots s WHERE s.resource_id=:rid AND s.id<>:tsid
+            AND s.created_at >= (SELECT created_at FROM snapshots WHERE id=:tsid) - make_interval(secs => :age)
+            AND s.overlay_base_id IS NULL AND s.reuse_of_snapshot_id IS NULL AND {COPY_SOURCE_ELIGIBLE}
+            ORDER BY s.created_at DESC LIMIT 1"""), {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id, 'age': max_age})).first()
+        if newer is None:
+            return None
+        key = "COALESCE({0}.metadata->>'changeKey',{0}.metadata->>'change_key')"
+        held = f"""NOT EXISTS (SELECT 1 FROM snapshot_items b WHERE b.snapshot_id=:base AND b.item_type='ARCHIVE_ITEM' AND b.blob_path IS NOT NULL
+            AND b.content_hash IS NOT NULL AND NOT COALESCE(b.is_deleted,false) AND b.external_id={{}}.external_id AND {key.format('b')}={{}})"""
+        lacks = [pending + ' AND ' + held.format('i', 'i.change_key')]
+        if await self._out_of_reach(db):
+            lacks.append(f"""SELECT 1 FROM snapshot_items_effective(CAST(:prior AS uuid)) u WHERE u.item_type='ARCHIVE_ITEM'
+                AND {_NOT_REACHED} AND {held.format('u', key.format('u'))}""")
+        for query in lacks:
+            if await db.scalar(text(f'SELECT EXISTS ({query})'), self.params(prior=prior_id, base=newer.id)):
+                return None
+        return newer
+
     async def _overlay(self, prior_id):
         """A changed archive becomes an OVERLAY of a full base (docs/mail-overlay-snapshots.md) instead
         of ARCHIVE_CARRY copying every unchanged row: TM's largest archive is 1.1 M items, a few hundred
@@ -1824,7 +1848,7 @@ class ArchiveCapture:
         (copied, as the carry would); every other base row whose item is not an unchanged census item is
         a removal, so snapshot_items_effective() reads exactly what the full copy would hold. Declined
         (False, nothing written) past ARCHIVE_OVERLAY_MAX_RATIO churn of the base's items or
-        ARCHIVE_OVERLAY_MAX_AGE_DAYS since it, so a chain re-bases on a full copy.
+        ARCHIVE_OVERLAY_MAX_AGE_DAYS since it (_newer_full_copy), so a chain re-bases on a full copy.
         ARCHIVE_OVERLAY_ENABLED=false copies as before."""
         import os
         if os.getenv('ARCHIVE_OVERLAY_ENABLED', 'true').strip().lower() in ('0', 'false', 'no', 'off'):
@@ -1862,13 +1886,18 @@ class ArchiveCapture:
                     {'prior': prior_id, 'rid': self.fence.resource_id})).first()
                 if prior is None or snap.reuse_of_snapshot_id is not None:
                     return False
-                base_id = prior.overlay_base_id or prior.id
+                base_id, max_age = prior.overlay_base_id or prior.id, knob('ARCHIVE_OVERLAY_MAX_AGE_DAYS', 7.0) * 86400
+                if await db.scalar(text('SELECT EXTRACT(EPOCH FROM t.created_at - b.created_at) > :age FROM snapshots t, snapshots b '
+                                        'WHERE t.id=:sid AND b.id=:base'), self.params(base=base_id, age=max_age)):
+                    prior = await self._newer_full_copy(db, prior.id, max_age, pending)
+                    if prior is None:
+                        return False
+                    base_id = prior.id
                 # KEY SHARE: retention's DELETE of the base waits for this transaction, then sees the dependent.
                 base = (await db.execute(text("""SELECT created_at, item_count FROM snapshots WHERE id=:base
                     AND status IN ('COMPLETED','PARTIAL') AND extra_data->>'cancelled_at' IS NULL FOR KEY SHARE"""),
                     {'base': base_id})).first()
-                if base is None or (snap.created_at - base.created_at).total_seconds() > knob(
-                        'ARCHIVE_OVERLAY_MAX_AGE_DAYS', 7.0) * 86400:
+                if base is None or (snap.created_at - base.created_at).total_seconds() > max_age:
                     return False
                 # A database still on the mail-only snapshot_items_effective() would not inherit archive rows.
                 if 'ARCHIVE_ATTACHMENT' not in (await db.scalar(text(

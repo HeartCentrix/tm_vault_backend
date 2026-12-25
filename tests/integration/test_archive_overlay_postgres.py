@@ -329,8 +329,62 @@ async def test_a_run_that_did_not_reach_a_folder_keeps_what_the_last_backup_show
     for _again in range(2):
         shown, base, summary = await _unread_run(store, {'f': less}, listed=False)
         assert shown == {**less, **kept} and summary['files_succeeded'] == 40
-        assert bool(base) == (why == 'difference')
+        assert bool(base) == (why == 'difference' or why == 'too old' and bool(_again))     # the first full copy is built on
     shown, _, summary = await _unread_run(store, {'f': less, 'quiet': quiet2})       # there again: nothing of it is exported
     assert shown == {**less, **kept} and summary['new_item_count'] == 1      # n1: compared with the fullest backup
     shown, _, _ = await _unread_run(store, {'f': less, 'quiet': {'q3': '1'}})        # read: what is gone is gone
     assert shown == {**less, 'q3': '1', 'q3::att1': '1'}
+
+
+async def _days_pass(store, days):
+    async with store.factory.begin() as db:
+        await db.execute(text('UPDATE snapshots SET created_at = created_at - make_interval(days => :days)'), {'days': days})
+
+
+async def _newest(store):
+    async with store.factory() as db:
+        return await db.scalar(text('SELECT id FROM snapshots ORDER BY created_at DESC LIMIT 1'))
+
+
+@pytest.mark.parametrize('listed', [True, False], ids=['every folder read', 'a folder could not be read'])
+async def test_an_archive_that_got_smaller_is_copied_in_full_once_a_week_and_not_on_every_run(store, monkeypatch, listed):
+    """Its fullest backup of 30 days stays the source. Once that one is too old to be built on, the newest full copy is."""
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'true')
+    quiet = {'q0': '1', 'q1': '1'}
+    await _unread_run(store, {'f': ITEMS, 'quiet': quiet}, attachments=('m00', 'q0'))
+    less = {i: ck for i, ck in ITEMS.items() if i != 'm05'}
+    changed = {**{i: ck for i, ck in less.items() if i != 'm06'}, 'm01': '2', 'n1': '1'}        # one deleted, one changed, one new
+    kept = {**quiet, 'm00::att1': '1', 'q0::att1': '1'}
+    for _week in range(2):
+        await _days_pass(store, 8)
+        rows = []
+        for items in (less, less, less, less, changed):
+            shown, _, summary = await _unread_run(store, {'f': items, **({'quiet': quiet} if listed else {})}, listed=listed)
+            assert shown == {**items, **kept} and summary['new_item_count'] == (2 if items is changed else 0)
+            rows.append((await _newest(store), *await _shape(store, await _newest(store))))
+        full = rows[0][0]
+        assert [row[1:] for row in rows] == [(None, 43, 0), *[(full, 0, 0)] * 3, (full, 2, 2)]
+
+
+@pytest.mark.parametrize('lacks', ['an item', 'the version of an item', 'the content of an item', 'an item of a folder that could not be read', 'its version', 'an end'])
+async def test_a_full_copy_is_built_on_only_if_it_holds_all_that_the_run_takes_over(store, monkeypatch, lacks):
+    monkeypatch.setenv('ARCHIVE_OVERLAY_ENABLED', 'true')
+    unread = lacks in ('an item of a folder that could not be read', 'its version')
+    quiet = {'q0': '1', 'q1': '1'}
+    await _unread_run(store, {'f': ITEMS, 'quiet': quiet})
+    await _days_pass(store, 8)
+    less = {i: ck for i, ck in ITEMS.items() if i != 'm05'}
+    then = {'an item': {i: ck for i, ck in less.items() if i != 'm07'}, 'the version of an item': {**less, 'm07': '2'}}.get(lacks, less)
+    await _unread_run(store, {'f': then, 'quiet': {'an item of a folder that could not be read': {'q1': '1'}, 'its version': {**quiet, 'q0': '2'}}.get(lacks, quiet)})
+    copy = await _newest(store)
+    assert (await _shape(store, copy))[0] is None
+    async with store.factory.begin() as db:
+        if lacks == 'the content of an item':
+            await db.execute(text("UPDATE snapshot_items SET blob_path=NULL WHERE snapshot_id=:s AND external_id='m07'"), {'s': copy})
+        if lacks == 'an end':
+            await db.execute(text("""UPDATE snapshots SET extra_data=(extra_data::jsonb || '{"cancelled_at": "2026-12-25"}')::json WHERE id=:s"""), {'s': copy})
+    for again in range(2):
+        shown, base, summary = await _unread_run(store, {'f': less, **({} if unread else {'quiet': quiet})}, listed=not unread)
+        assert shown == {**less, **quiet} and summary['new_item_count'] == 0
+        assert base == (copy if again else None)
+        copy = await _newest(store)
