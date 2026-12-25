@@ -486,6 +486,24 @@ async def test_the_old_onedrive_path_asks_again_after_a_run_that_kept_the_cursor
     assert delta == "3" and "a" in asked and third.permissions["a"] == [{"id": "of-a"}] and (third.status, third.marks_in) == ("COMPLETED", [third.id])
 
 
+async def test_the_old_onedrive_path_lists_in_full_until_every_file_is_stored(run, store, bw, monkeypatch):
+    """The restore point with the marks is gone, and the full listing that makes up for it could not store the file."""
+    cursors, failing = _old_worker(run, store, monkeypatch, bw), {"a": _refused(500)}
+    asked = _permissions(run, failing)
+    for key in ("a", "b"):
+        run.site.put(key, key)
+    delta, first = await _old_run(run, store, None, first=True)
+    async with store.factory.begin() as db:
+        (await db.get(models.Snapshot, first.id)).status = models.SnapshotStatus.FAILED
+    run.site.downloads = {"a": _lost}
+    held, second = await _old_run(run, store, delta)
+    assert (held, second.status, second.marks_in) == ("2", "PARTIAL", [first.id])
+    run.site.downloads = {}
+    failing.clear()
+    _, third = await _old_run(run, store, held)
+    assert cursors == [None, None, None] and third.permissions["a"] == [{"id": "of-a"}] and third.status == "COMPLETED"
+
+
 async def test_a_run_that_reads_everything_notes_nothing(run, store):
     run.site.put("a", "a")
     await run.turn()

@@ -5149,7 +5149,8 @@ async def _backup_contacts_for_user(
         pages = 0
         while next_url and pages < 50:
             try:
-                page_data = await graph_client._get(next_url)
+                with repeat_500():
+                    page_data = await graph_client._get(next_url)
             except Exception as exc:
                 logger.warning("Deleted-contact fetch failed on %s: %s", next_url, exc)
                 if not no_mailbox_reason(exc):

@@ -120,6 +120,10 @@ def client(monkeypatch, request):
             return httpx.Response(200, json={"value": [{"id": "d1"}, {"id": "d2"}]})
         if path.startswith("/deviceManagement/") and scenario == "device-owners":
             return httpx.Response(200, json={"value": []})
+        if scenario == "contacts" and path.startswith("/users/u1/"):
+            if path.endswith("/contacts/delta"):
+                return httpx.Response(200, json={"value": [{"id": "c1", "parentFolderId": "f"}], "@odata.deltaLink": f"{BASE}{path}?token=1"})
+            return httpx.Response(200, json={"value": []})
         if path == "/devices/d1/registeredOwners":
             return httpx.Response(200, json={"value": [{"id": "o", "displayName": "A", "userPrincipalName": "a@x.invalid"}]})
         if path == "/devices/d2/registeredOwners":
@@ -353,27 +357,44 @@ def test_owners_of_devices_that_were_not_read_are_a_named_gap(directory_capture,
     assert result["entra_capture_incomplete"] is required
 
 
-@pytest.mark.parametrize("client", ["device-owners"], indirect=True)
-def test_one_passing_500_does_not_make_the_directory_partial(directory_capture, client, monkeypatch):
-    """One request per device and two per group: at 8,000 devices one 500 in 10,000 answers met every second run."""
-    client.owners_of_d2, met, real = 200, set(), client._http_session
+def _first_answer_is_500(client, monkeypatch, wanted=lambda url: True):
+    """Of every page whose address is ``wanted``. Returns the addresses."""
+    met, real = set(), client._http_session
 
     @asynccontextmanager
     async def session(*a, **k):
         async with real(*a, **k) as http:
-            async def get(url, **more):
-                if str(url) not in met:
-                    met.add(str(url))
+            async def get(url, params=None, **more):
+                page = str(httpx.URL(url, params=params) if params else url)
+                if page not in met and wanted(page):
+                    met.add(page)
                     return httpx.Response(500, request=httpx.Request("GET", url))
-                return await http.get(url, **more)
+                return await http.get(url, params=params, **more)
             yield SimpleNamespace(get=get)
 
     monkeypatch.setattr(client, "_http_session", session)
     monkeypatch.setattr("shared.graph_client.asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": AsyncMock()}))
+    return met
+
+
+@pytest.mark.parametrize("client", ["device-owners"], indirect=True)
+def test_one_passing_500_does_not_make_the_directory_partial(directory_capture, client, monkeypatch):
+    """One request per device and two per group: at 8,000 devices one 500 in 10,000 answers met every second run."""
+    client.owners_of_d2 = 200
+    met = _first_answer_is_500(client, monkeypatch)
     rows, result = directory_capture("INTUNE", "GROUPS")
     assert len(met) > 5 and "entra_coverage_gaps" not in result
     group, = [r.extra_data["raw"] for r in rows if r.item_type == "ENTRA_DIR_GROUP"]
     assert len(group["_owners"]) == 60 and len(group["_members"]) == group["_memberCount"] == 120
+
+
+@pytest.mark.parametrize("client", ["contacts"], indirect=True)
+def test_one_passing_500_of_a_users_contacts_names_nothing(client, monkeypatch):
+    """Which contacts have a photo, and the purged ones: read for every user at every run."""
+    met = _first_answer_is_500(client, monkeypatch, lambda url: "singleValueExtendedProperties" in url)
+    gaps, errors = _bw.CaptureGaps(), []
+    asyncio.run(_bw._backup_contacts_for_user(client, "u1", photo_store=AsyncMock(), enumeration_errors=errors, gaps=gaps))
+    assert len(met) == 2 and not gaps.note() and not errors
 
 
 @pytest.mark.parametrize("client", ["intune-unlicensed"], indirect=True)
