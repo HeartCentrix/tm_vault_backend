@@ -17,8 +17,9 @@ Architecture:
   Emails/Chats: Graph API → Python SDK → Azure Blob (JSON/MIME processing)
 """
 import asyncio
+import calendar
 import contextvars
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import functools
 import json
 import re
@@ -787,6 +788,15 @@ def _raise_chat_control_signal(error):
         JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned,
         SnapshotVanishedError, ProviderDeferred, ProviderBudgetExhausted,
     )):
+        raise error
+
+
+def _raise_if_stopped(error):
+    """Cancelled, another owner, or this turn's budget is spent: no content gap. A deferred request is one, the next
+    backup asks again."""
+    from shared.provider_runtime import ProviderBudgetExhausted
+    if not isinstance(error, Exception) or isinstance(error, (
+            JobCancelledMidFlight, ChatCatalogueWorkLeaseMoved, RunAbandoned, SnapshotVanishedError, ProviderBudgetExhausted)):
         raise error
 
 
@@ -2727,6 +2737,76 @@ def _malware_blocked(err_text: str) -> bool:
     return _extract_http_status(err_text or "") == 403 and MALWARE_DETECTED in err_text
 
 
+@asynccontextmanager
+async def _noted(worker, snapshot, scope: str):
+    """The gaps of a step whose stored work is not read again by a later turn: noted also when this turn is paused, and
+    each turn adds its own."""
+    gaps = CaptureGaps()
+    try:
+        yield gaps
+    finally:
+        if gaps.note():
+            await worker._note_gaps(snapshot, gaps, f"{scope} {uuid.uuid4().hex[:8]}")
+
+
+# In the row of a file whose sharing permissions were not read (metadata.structured): {status, runs, since, run[, settled]}.
+# The next run finds these rows through ``<prefix><library id>`` in sharepoint_drive_delta, whose value is the snapshot that
+# has them: one short entry per library, beside its cursor, which moves on. Older workers never look that id up.
+_UNREAD = "permissions_unread"
+_UNREAD_IN = "permissions:"
+
+
+def _unread_mark(error, before, snapshot_id) -> Optional[Dict[str, Any]]:
+    """The mark for ``error``; None when it is Microsoft's definite answer. ``before``: the mark of an earlier run. The same
+    server error on several runs over days (shared/capture_gaps.persistent) is settled: named, and no longer asked for
+    before the file changes."""
+    from shared.exclusion_side import BACKUP, exclusion_side
+    status, now = _http_status(error), datetime.now(timezone.utc)
+    if status is not None and exclusion_side("part_not_read", status) != BACKUP:
+        return None
+    before = before if before and before.get("status") == status else {}
+    mark = {"status": status, "runs": before.get("runs", 0) + (before.get("run") != str(snapshot_id)),
+            "since": before.get("since") or now.isoformat(), "run": str(snapshot_id)}
+    if (status or 0) >= 500 and persistent(mark["runs"], datetime.fromisoformat(mark["since"])):
+        mark["settled"] = True
+    return mark
+
+
+def _listed_drives(items, resource, owed, delta_token) -> Dict[str, Optional[Set[str]]]:
+    """``listed`` of _settle_permissions for a drive read in one listing."""
+    listed: Dict[str, Set[str]] = {drive: set() for drive in owed}
+    for item in items:
+        listed.setdefault(str(item.get("_drive_id") or (item.get("parentReference") or {}).get("driveId") or resource.external_id),
+                          set()).add(str(item.get("id")))
+    return listed if delta_token else dict.fromkeys(listed)
+
+
+def _note_file(gaps, result) -> None:
+    """Name what the backup of one file (``result`` of backup_single_file) left out. Permissions still owed have a mark in
+    the file's row instead."""
+    kind = {"skipped_malware": "malware", "skipped_not_downloadable": "no_download"}.get(result.get("method"))
+    if kind:
+        gaps.add(result.get("file_name"), kind=kind)
+    unread = result.get("permissions_error")
+    if isinstance(unread, Exception):
+        gaps.add(f"Sharing permissions of {result.get('file_name')}", unread)
+
+
+def _power_bi_right_missing(exc) -> Optional[str]:
+    """The reason key of an answer that is about a right of the backup app: a 401 that came back for a new token too
+    (PowerBIClient._request), or no token at all for this API (Microsoft's sign-in refused it)."""
+    token = _http_status(exc.__cause__) if _http_status(exc) is None else None
+    return "permission_missing" if _http_status(exc) == 401 or token in (400, 401, 403) else None
+
+
+def _once_a_day(key: str, since: datetime, now: datetime) -> bool:
+    """Whether the time of day of ``key`` lies between two runs. Every key has its own, so the runs of a day share the work.
+    For what may change without a word in the listing (the layout of a report)."""
+    second = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % 86400
+    day = [(calendar.timegm(t.utctimetuple()) - second) // 86400 for t in (since, now)]
+    return day[1] > day[0]
+
+
 class OneDriveFilesPartlyFailed(EnumerationFailed):
     """Some files of a drive still failed after their inline re-fetch; the rest are durable.
     A single-shard drive settles PARTIAL (the cursor is only promoted on COMPLETED, and the
@@ -4580,7 +4660,7 @@ from shared.message_bus import (
     create_onedrive_partition_message,
 )
 from shared.config import settings
-from shared.graph_client import GraphClient
+from shared.graph_client import GraphClient, _http_status, repeat_500
 from shared.graph_ratelimit import GraphRetryExhaustedError
 from shared.multi_app_manager import multi_app_manager
 from shared.metadata_extractor import MetadataExtractor
@@ -4589,6 +4669,7 @@ from shared.power_platform_client import PowerPlatformClient
 from shared.power_bi_snapshot import (
     POWER_BI_INCREMENTAL_STRATEGY_VERSION,
     assemble_power_bi_items,
+    fabric_definition,
     build_power_bi_item_key,
     should_force_power_bi_full_snapshot,
 )
@@ -4800,7 +4881,7 @@ CONTACT_HAS_PICTURE_EP = "Boolean {00062004-0000-0000-C000-000000000046} Id 0x80
 
 async def _capture_contact_photos(
     graph_client, user_id: str, changed: Dict[str, Dict[str, Any]],
-    folder_ids, photo_store, errors: Optional[List[str]] = None, strict: bool = True,
+    folder_ids, photo_store, errors: Optional[List[str]] = None, strict: bool = True, gaps=None,
 ) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
     """``(photos, unresolved)``: photo metadata ``{cid -> {blob_path, container,
     sha256, size, contentType}}`` for the CHANGED contacts that have a photo,
@@ -4814,7 +4895,9 @@ async def _capture_contact_photos(
     ``(container, blob_path)``. A failure leaves the contact row intact
     and is reported to the optional error sink: every failure when ``strict``
     (a full backup), else only reads Microsoft throttled (the run settles
-    PARTIAL, its delta cursor holds and the next run reads the contact again)."""
+    PARTIAL, its delta cursor holds and the next run reads the contact again). A photo our storage did not
+    take is such a failure too. ``gaps`` (shared/capture_gaps) names the photos Microsoft did not give."""
+    gaps = CaptureGaps() if gaps is None else gaps
     from shared.restore_passes import is_retryable_read_failure
     base = f"{graph_client.GRAPH_URL}/users/{user_id}"
     lists: Dict[str, Set[str]] = {}  # folder listing url -> changed contact ids in it
@@ -4833,7 +4916,8 @@ async def _capture_contact_photos(
         pages, listing_exc = 0, None
         try:
             while url and pages < CONTACTS_DELTA_MAX_PAGES:
-                page = await graph_client._get(url, params=params)
+                with repeat_500():
+                    page = await graph_client._get(url, params=params)
                 for c in (page or {}).get("value") or []:
                     if any(str((ep or {}).get("value")).lower() == "true"
                            for ep in c.get("singleValueExtendedProperties") or []):
@@ -4846,6 +4930,8 @@ async def _capture_contact_photos(
                            user_id, url[:120], type(exc).__name__, exc)
         if url and is_retryable_read_failure(listing_exc):
             unresolved |= lists[list_url]
+        elif listing_exc is not None:
+            gaps.add("Photos of contacts", listing_exc)
         if url and errors is not None and (strict or is_retryable_read_failure(listing_exc)):
             errors.append("contact photo listing did not complete")
 
@@ -4857,11 +4943,18 @@ async def _capture_contact_photos(
             async with sem:
                 data, ctype = await graph_client.get_contact_photo(user_id, cid)
             if not data:
+                gaps.add(f"Photo of contact {changed[cid].get('displayName') or cid}", answered=True)
                 if errors is not None and strict:
                     errors.append("flagged contact photo returned no data")
                 return
             sha = hashlib.sha256(data).hexdigest()
-            container, blob_path = await photo_store(sha, data)
+            try:
+                container, blob_path = await photo_store(sha, data)
+            except Exception as exc:
+                unresolved.add(cid)
+                if errors is not None:
+                    errors.append(f"contact photo not stored ({type(exc).__name__})")
+                return
             out[cid] = {"blob_path": blob_path, "container": container, "sha256": sha,
                         "size": len(data), "contentType": ctype or "image/jpeg"}
         except Exception as exc:
@@ -4869,6 +4962,8 @@ async def _capture_contact_photos(
                            user_id, cid, type(exc).__name__, exc)
             if is_retryable_read_failure(exc):
                 unresolved.add(cid)
+            else:
+                gaps.add(f"Photo of contact {changed[cid].get('displayName') or cid}", exc)
             if errors is not None and (strict or is_retryable_read_failure(exc)):
                 errors.append(f"contact photo capture failed ({type(exc).__name__})")
 
@@ -4882,6 +4977,7 @@ async def _backup_contacts_for_user(
     enumeration_errors: Optional[List[str]] = None,
     photo_store=None,
     require_complete: bool = False,
+    gaps=None,
 ):
     """Aggregate a user's contacts from /contactFolders + (optionally)
     Deleted Items + Recoverable Items folders.
@@ -4913,7 +5009,9 @@ async def _backup_contacts_for_user(
     absent from the run and the caller must settle it PARTIAL.
     With ``require_complete``, report incomplete contact walks and photo
     reads to the same sink so an operator's full backup can be retried.
+    ``gaps`` (shared/capture_gaps) names photos and purged contacts that were not read.
     """
+    gaps = CaptureGaps() if gaps is None else gaps
     from shared.config import settings
 
     select_fields = (
@@ -5079,9 +5177,12 @@ async def _backup_contacts_for_user(
         pages = 0
         while next_url and pages < 50:
             try:
-                page_data = await graph_client._get(next_url)
+                with repeat_500():
+                    page_data = await graph_client._get(next_url)
             except Exception as exc:
                 logger.warning("Deleted-contact fetch failed on %s: %s", next_url, exc)
+                if not no_mailbox_reason(exc):
+                    gaps.add("Contacts in Recoverable Items", exc)
                 break
             all_rows.extend(page_data.get("value", []) or [])
             next_url = page_data.get("@odata.nextLink")
@@ -5147,7 +5248,7 @@ async def _backup_contacts_for_user(
     if photo_store is not None and aggregated:
         photos, _photo_unresolved = await _capture_contact_photos(
             graph_client, user_id, dict(aggregated), photo_fids, photo_store,
-            errors=enumeration_errors, strict=require_complete,
+            errors=enumeration_errors, strict=require_complete, gaps=gaps,
         )
         for cid in _photo_unresolved:
             aggregated.pop(cid, None)
@@ -5386,7 +5487,7 @@ async def fetch_channel_replies(graph_client, team_id, channel_id, roots,
             if errors is not None:
                 status = (exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
                           else exc.status_code if isinstance(exc, ProviderReadError) else None)
-                errors[mid] = (status in (403, 404, 410), f"{type(exc).__name__}: {exc}"[:200])
+                errors[mid] = (status in (403, 404, 410), (f"HTTP {status} " if status else "") + f"{type(exc).__name__}: {exc}"[:200])
     return replies
 
 
@@ -5409,14 +5510,15 @@ def _channel_since(dt: datetime) -> str:
 
 
 async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_client, team_id,
-                              ch_list, *, force_full: bool = False) -> Tuple[int, int, List[str]]:
+                              ch_list, *, force_full: bool = False, gaps=None) -> Tuple[int, int, List[str]]:
     """Back up every channel in ``ch_list`` (messages, replies) for the TEAMS_CHANNEL and M365_GROUP
     handlers; return (items, bytes, names of channels that failed). Incrementals read the reply chains
     changed since the channel's last read (get_channel_messages ``modified_since``) and re-read only
     those roots' replies, so the cost follows activity, not history. A failed channel keeps its old
     cursor, so the next run reads it again. A root whose replies stay unreadable is kept in
     channel_reply_retry and re-read next run (the channel is reported, so the run settles PARTIAL)
-    until _CHANNEL_REPLY_RETRY_RUNS consecutive permission/not-found failures record it as inaccessible."""
+    until _CHANNEL_REPLY_RETRY_RUNS consecutive permission/not-found failures record it as inaccessible.
+    ``gaps`` (shared/capture_gaps) gets the inaccessible reply chains of every run and the pictures left out."""
     from shared.provider_runtime import ProviderBudgetExhausted, ProviderTurnDeferred
 
     shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
@@ -5439,6 +5541,8 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
     new_listed: Dict[str, bool] = {}
     new_retry: Dict[str, Dict[str, int]] = {}
     gave_up: Dict[str, Dict[str, str]] = {}
+    read_whole: Dict[str, Set[str]] = {}
+    gaps = CaptureGaps() if gaps is None else gaps
 
     hosted_sem = asyncio.Semaphore(settings.chat_hosted_content_concurrency)
     graph_url = getattr(graph_client, "GRAPH_URL", GraphClient.GRAPH_URL)
@@ -5464,6 +5568,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
                 except httpx.HTTPStatusError as e:
                     if e.response is not None and e.response.status_code in (404, 410):
                         print(f"[{worker_id}]   [CHANNEL_HC] {ch_name}/{mid}: inline image gone ({e.response.status_code})")
+                        gaps.add(f"Picture in channel {ch_name}", e)
                         return None
                     raise
                 buf = bytearray()
@@ -5478,6 +5583,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
             data = bytes(buf)
             if not data and size:
                 print(f"[{worker_id}]   [CHANNEL_HC] {ch_name}/{mid}: inline image over size cap ({size} B)")
+                gaps.add(f"Picture in channel {ch_name} ({size} bytes)", kind="too_large")
                 return None
             digest = hashlib.sha256(data).hexdigest()
             # Graph IDs can make the leaf exceed SeaweedFS's 255-byte filename limit.
@@ -5597,6 +5703,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
             if msgs.get("@odata.deltaLink"):
                 new_tokens[ch_id] = msgs["@odata.deltaLink"]
             new_since[ch_id] = read_from
+        read_whole[ch_id] = {m.get("id") for m in todo} - set(reply_errors)
         new_retry[ch_id] = {}
         for rid, (permanent, why) in reply_errors.items():
             runs = retry.get(rid, 0) + 1 if permanent else 0
@@ -5627,6 +5734,7 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
         if not isinstance(r, tuple):
             print(f"[{worker_id}]   [CHANNEL FAIL] {resource.display_name}/{ch.get('displayName')}: "
                   f"{type(r).__name__}: {r}")
+    unreadable: List[Tuple[str, str]] = []
     if new_since or new_retry:
         async with async_session_factory() as sess:
             # Sibling group shards update different channels on the same resource row.
@@ -5647,16 +5755,22 @@ async def drain_team_channels(worker_id, resource, tenant, snapshot, graph_clien
                         **(channel_extra.get("channel_history_listed") or {}), **new_listed}
                 retry_map = {**(channel_extra.get("channel_reply_retry") or {}), **new_retry}
                 channel_extra["channel_reply_retry"] = {k: v for k, v in retry_map.items() if v}
-                if gave_up:
-                    lost = dict(channel_extra.get("channel_reply_inaccessible") or {})
-                    for ch_id, roots in gave_up.items():
-                        lost[ch_id] = {**(lost.get(ch_id) or {}), **roots}
-                    channel_extra["channel_reply_inaccessible"] = lost
+                lost = {ch_id: {rid: why for rid, why in roots.items() if rid not in read_whole.get(ch_id, ())}
+                        for ch_id, roots in (channel_extra.get("channel_reply_inaccessible") or {}).items()}
+                for ch_id, roots in gave_up.items():
+                    lost[ch_id] = {**(lost.get(ch_id) or {}), **roots}
+                if lost:
+                    channel_extra["channel_reply_inaccessible"] = {ch_id: roots for ch_id, roots in lost.items() if roots}
+                unreadable = [(ch.get("displayName") or ch.get("id"), why) for ch in ch_list
+                              for why in (lost.get(ch.get("id")) or {}).values()]
                 r.extra_data = channel_extra
                 await sess.commit()
     for result in results:
         if isinstance(result, ProviderTurnDeferred):
             raise result
+    for ch_name, why in unreadable:   # still in no backup, whatever this run read
+        status = _extract_http_status(why)
+        gaps.add(f"Replies in channel {ch_name}", kind=f"part_not_read_{status}" if status else "part_not_read")
     return items, size, failed
 
 
@@ -6033,6 +6147,12 @@ def _library_has_drive(lst: Dict[str, Any], drive_urls: Set[str]) -> bool:
     library it actually lists is backed up by the drive pass."""
     url = _normal_web_url(lst.get("webUrl"))
     return bool(url) and url in drive_urls
+
+
+def _completes_permissions(new: Dict[str, Any], stored: Dict[str, Any]) -> bool:
+    """The same version of the file, stored by an earlier turn without its sharing permissions, and ``new`` has read them."""
+    return (all(new.get(key) == stored.get(key) for key in ("source_etag", "source_modified")) and not stored.get("permissions")
+            and _UNREAD not in new and bool(new.get("permissions") or _UNREAD in stored))
 
 
 def _newer_file_listing(new: Dict[str, Any], stored: Dict[str, Any]) -> bool:
@@ -11014,15 +11134,17 @@ class BackupWorker:
                             raise RuntimeError(f"photo upload failed: {(_res or {}).get('error')}")
                         return _container, _path
 
+                    gaps = CaptureGaps()
                     out_rows, _new_contact_deltas, _expired_contact_deltas = await _backup_contacts_for_user(
                         graph_client, user_id, item_limit=ITEM_LIMIT,
                         prior_deltas=_prior_contact_deltas,
                         enumeration_errors=_contact_enum_errors,
                         photo_store=_store_contact_photo if snapshot is not None else None,
-                        require_complete=_full_contacts,
+                        require_complete=_full_contacts, gaps=gaps,
                     )
                     if _contact_enum_errors and not out_rows and await self._note_no_mailbox(graph_client, user_id, snapshot, "USER_CONTACTS"):
                         return []
+                    await self._note_gaps(snapshot, gaps)
                     # A fresh full walk reports no deletions: tombstone what it no longer sees.
                     if _full_contacts and not _contact_enum_errors and snapshot is not None:
                         out_rows += await _unseen_contact_tombstones(snapshot, {r[2] for r in out_rows})
@@ -19543,6 +19665,15 @@ class BackupWorker:
         # The terminal write persists the in-memory extra_data, not row-only keys.
         snapshot.extra_data = {**{k: v for k, v in (getattr(snapshot, "extra_data", None) or {}).items() if k not in gone}, **note}
 
+    async def _note_part_failed(self, snapshot, part: str, exc: Exception) -> None:
+        """A whole part of a group or team (its mail, its channels, its site) was not backed up: named, and PARTIAL unless
+        Microsoft refused it. The parts beside it are kept."""
+        _raise_if_stopped(exc)
+        logger.warning("[%s] %s not backed up: %s: %s", self.worker_id, part, type(exc).__name__, exc)
+        gaps = CaptureGaps()
+        gaps.add(part, exc, ref=provider_error.note(exc, "group_part", snapshot=snapshot.id))
+        await self._note_gaps(snapshot, gaps, part)
+
     async def _refused_hidden_folder(self, graph_client, user_id, snapshot, folder_tree, fid, exc) -> bool:
         """True, and named in the snapshot's details, when Microsoft refuses to read a hidden folder: ``exc``, and the
         same answer when the folder is asked again from its start (so a dead cursor is not a refusal). Such a folder was
@@ -23832,6 +23963,7 @@ class BackupWorker:
                 await session.commit()
 
         file_sem = asyncio.Semaphore(file_concurrency)
+        gaps = CaptureGaps()   # files Microsoft lists but does not hand out: each turn asks for all of them again
         state = {"uploaded_count": 0, "bytes_uploaded": 0, "failed_count": 0}
         updates: List[Tuple[str, str, int, str, Dict[str, Any]]] = []
         download_sources: Dict[str, Dict[str, Any]] = {}
@@ -24404,9 +24536,10 @@ class BackupWorker:
                         )
                         return
                     except RuntimeError as e:
-                        # Whiteboards, OneNote pages, cloud-native objects have a
-                        # 'file' facet but aren't downloadable — skip silently.
+                        # Whiteboards, OneNote pages, cloud-native objects have a 'file' facet but
+                        # aren't downloadable, and a site can forbid every download: named.
                         if "downloadurl" in str(e).lower() or "download url" in str(e).lower():
+                            gaps.add(file_name, kind="no_download")
                             return
                         state["failed_count"] += 1
                         print(f"[{self.worker_id}] [USER_ONEDRIVE] download-url fetch failed for {file_name}: {e}")
@@ -24573,6 +24706,7 @@ class BackupWorker:
                         return _REFETCH
                     if _malware_blocked(err_text):
                         print(f"[{self.worker_id}] [USER_ONEDRIVE] skipped {file_name}: {MALWARE_SKIP_REASON}")
+                        gaps.add(file_name, kind="malware")
                         return
                     state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] stream-backup failed for {file_name}: {err_text}")
@@ -24588,6 +24722,7 @@ class BackupWorker:
                         return _REFETCH
                     if _malware_blocked(err_msg):
                         print(f"[{self.worker_id}] [USER_ONEDRIVE] skipped {file_name}: {MALWARE_SKIP_REASON}")
+                        gaps.add(file_name, kind="malware")
                         return
                     state["failed_count"] += 1
                     print(f"[{self.worker_id}] [USER_ONEDRIVE] blob upload failed for {file_name}: {err_msg}")
@@ -24677,6 +24812,7 @@ class BackupWorker:
                 await flusher_task
                 await _flush_updates()
 
+        await self._note_gaps(snapshot, gaps, str((partition_record or {}).get("partition_id") or ""))
         if state["failed_count"]:
             # Files reused from an earlier run are a restore point too: only a drive with nothing
             # durable at all fails outright.
@@ -25189,7 +25325,9 @@ class BackupWorker:
                     # BACKUP_STARTED emitted once at the outer entry
                     # (_process_single_backup); see comment in
                     # _backup_user_content_parallel for the rationale.
-                    delta_token = (resource.extra_data or {}).get("delta_token")
+                    permissions_owed = await self._permissions_owed(
+                        resource.id, snapshot, await self._load_sharepoint_drive_deltas(resource.id))
+                    delta_token = None if None in permissions_owed.values() else (resource.extra_data or {}).get("delta_token")
 
                     if resource_type == "ONEDRIVE":
                         files = await graph_client.get_drive_items_delta(resource.external_id, delta_token)
@@ -25218,7 +25356,10 @@ class BackupWorker:
                     failed_items = []
                     res_bytes = 0
 
+                    gaps = CaptureGaps()
                     for r in file_results:
+                        if isinstance(r, dict):
+                            _note_file(gaps, r)
                         if isinstance(r, Exception):
                             failed_count += 1
                             failed_items.append({"id": "unknown", "name": "unknown", "reason": str(r)})
@@ -25243,6 +25384,11 @@ class BackupWorker:
                                       f"method={r.get('method','?')} reason={r.get('reason','no reason')}")
                             res_bytes += r.get("size", 0)
 
+                    new_delta, listed_drives = files.get("@odata.deltaLink"), _listed_drives(items, resource, permissions_owed, delta_token)
+                    permissions_in = await self._settle_permissions(
+                        graph_client, snapshot, gaps, listed_drives, permissions_owed, resumed=False,
+                        held=listed_drives if failed_count else ())
+                    await self._note_gaps(snapshot, gaps)
                     # Store per-file outcome tracking on snapshot (use delta_tokens_json for JSON storage)
                     snapshot.delta_tokens_json = snapshot.delta_tokens_json or {}
                     snapshot.delta_tokens_json["files_total"] = len(items)
@@ -25259,7 +25405,9 @@ class BackupWorker:
                         await sess.commit()
 
                     # Update delta token
-                    new_delta = files.get("@odata.deltaLink")
+                    for drive, sid in permissions_in.items():
+                        if not await self._keep_permissions_owed(resource.id, snapshot, drive, sid):
+                            new_delta = None
                     if new_delta:
                         resource.extra_data = resource.extra_data or {}
                         resource.extra_data["delta_token"] = new_delta
@@ -25562,13 +25710,14 @@ class BackupWorker:
             upload_result = await upload_blob_with_retry(
                 container, blob_path, b"", shard,
                 metadata={"source": "empty", "original-name": file_name})
+            unread = None
             if upload_result.get("success"):
-                await self._create_file_snapshot_item(
+                unread = await self._create_file_snapshot_item(
                     snapshot, tenant, file_id, file_name, 0, blob_path, {}, file_item, drive_id,
                     graph_client=graph_client,
                 )
             return {"success": upload_result.get("success", False), "size": 0, "method": "empty",
-                    "item_id": file_id, "file_name": file_name}
+                    "item_id": file_id, "file_name": file_name, "permissions_error": unread}
 
         # Idempotency: check if blob already exists with matching etag
         source_etag = (file_item.get("eTag") or "")[:64]
@@ -25597,7 +25746,7 @@ class BackupWorker:
             except Exception:
                 _donor = None
             if _donor:
-                await self._create_file_snapshot_item(
+                unread = await self._create_file_snapshot_item(
                     snapshot, tenant, file_id, file_name, file_size_hint, unchanged[0],
                     {"sha256": unchanged[1], "quickxor": qxh}, file_item, drive_id,
                     graph_client=graph_client,
@@ -25607,7 +25756,8 @@ class BackupWorker:
                     file_item, container, shard, source_etag,
                 )
                 return {"success": True, "size": 0, "method": "reused_unchanged",
-                        "blob_path": unchanged[0], "item_id": file_id, "file_name": file_name}
+                        "blob_path": unchanged[0], "item_id": file_id, "file_name": file_name,
+                        "permissions_error": unread}
 
         return await self._stream_file_snapshot(
             tenant, snapshot, file_item, graph_client, drive_id, file_id, file_name,
@@ -25680,7 +25830,7 @@ class BackupWorker:
                 )
             if not upload_result.get("success"):
                 raise RuntimeError(f"blob upload failed: {upload_result.get('error')}")
-            await self._create_file_snapshot_item(
+            unread = await self._create_file_snapshot_item(
                 snapshot, tenant, file_id, file_name, size, blob_path,
                 {"sha256": sha256, "quickxor": qxh}, file_item, drive_id,
                 graph_client=graph_client,
@@ -25693,7 +25843,7 @@ class BackupWorker:
 
             return {"success": True, "size": size, "method": "streaming",
                     "blob_path": blob_path, "sha256": sha256,
-                    "item_id": file_id, "file_name": file_name}
+                    "item_id": file_id, "file_name": file_name, "permissions_error": unread}
         except Exception as e:
             if _malware_blocked(str(e)):
                 print(f"[{self.worker_id}] FILE SKIP {file_name}: {MALWARE_SKIP_REASON}")
@@ -25837,14 +25987,21 @@ class BackupWorker:
         metadata["source_modified"] = file_item.get("lastModifiedDateTime") or ""
         content_hash = hashes.get("sha256") or hashes.get("quickxor") or ""
 
-        # Best-effort permission capture. Failure here doesn't fail the file
-        # backup — we'd rather have the bytes without the ACL than nothing.
+        # Permission capture. Failure here doesn't fail the file backup — we'd rather have the
+        # bytes without the ACL than nothing: a refusal is returned, anything else leaves a mark.
+        permissions_error = None
         if graph_client and metadata.get("drive_id"):
             try:
                 perms = await graph_client.list_file_permissions(metadata["drive_id"], file_id)
                 if perms:
                     metadata["permissions"] = perms
             except Exception as pe:
+                mark = _unread_mark(pe, (getattr(snapshot, "_permissions_owed", None) or {}).get(file_id), snapshot.id)
+                if mark:
+                    metadata[_UNREAD] = mark
+                    snapshot._permissions_unread = True
+                else:
+                    permissions_error = pe
                 print(f"[{self.worker_id}]   [PERMS WARN] {file_name}: {type(pe).__name__}: {pe}")
 
         # SharePoint delta pages can return the same file twice (when a file
@@ -25918,6 +26075,7 @@ class BackupWorker:
                 flush=True,
             ),
         )
+        return permissions_error
 
     async def _replace_older_file_row(self, session, snapshot, row) -> None:
         """This snapshot already has a row of the file: an earlier turn's, or this listing's first occurrence of it.
@@ -25938,8 +26096,149 @@ class BackupWorker:
                 if row["external_id"] in getattr(snapshot, "_listed_deleted", ()):
                     return
             elif not _newer_file_listing(row["metadata"]["structured"], (stored[1] or {}).get("structured") or {}):
-                return
+                if not _completes_permissions(row["metadata"]["structured"], (stored[1] or {}).get("structured") or {}):
+                    return
+                if owned:
+                    await session.execute(sa_update(table).where(*this_file).values(metadata=row["metadata"]))
+                    return
         await session.execute(sa_update(table).where(*this_file).values(**row, is_deleted=False))
+
+    async def _permissions_owed(self, resource_id, snapshot, cursors: Dict[str, str]) -> Dict[str, Optional[List[str]]]:
+        """{library: the restore points that can have marks of it, oldest first}, taken out of ``cursors`` (the rows of
+        sharepoint_drive_delta). The pointer names the first; every later one counts too, because a run may have ended before
+        it moved the pointer. []: none of them owes anything. None: the first is no restore point (any more), or not one of the
+        last 30, so the library has to be listed in full. (The search reads every file row of them, and a file that is never
+        stored keeps the first pointer for good.)"""
+        pointers = snapshot._permission_pointers = {
+            key[len(_UNREAD_IN):]: cursors.pop(key) for key in [k for k in cursors if k.startswith(_UNREAD_IN)]}
+        if not pointers:
+            return {}
+        async with async_session_factory() as session:
+            since = [str(i) for i in await session.scalars(select(Snapshot.id).where(
+                Snapshot.resource_id == resource_id,
+                or_(Snapshot.id == snapshot.id, Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL])),
+            ).order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(30))][::-1]
+            since = since[min((since.index(i) for i in pointers.values() if i in since), default=len(since)):]
+            marks = await session.execute(text(
+                f"SELECT i.external_id, i.metadata->'structured'->'{_UNREAD}', i.metadata->'structured'->>'drive_id' "
+                "FROM snapshot_items i JOIN snapshots s ON s.id = i.snapshot_id "
+                f"WHERE i.snapshot_id = ANY(CAST(:ids AS uuid[])) AND i.item_type = 'FILE' AND i.metadata->'structured'->'{_UNREAD}' IS NOT NULL "
+                "ORDER BY s.created_at, s.id"), {"ids": since})
+            marks = [(i, json.loads(m) if isinstance(m, str) else m, d) for i, m, d in marks]
+        snapshot._permissions_owed = {i: m for i, m, _ in marks}
+        owing = {d for _, m, d in marks if not m.get("settled")}
+        # A pointer to this very run is of an earlier try. What that one read is only here, so it stays until this run has ended.
+        return {d: None if i not in since else since[since.index(i):] if d in owing or i == str(snapshot.id) else []
+                for d, i in pointers.items()}
+
+    async def _settle_permissions(self, graph_client, snapshot, gaps, listed, owed, *, held, resumed) -> Dict[str, Optional[str]]:
+        """After the files. Asks again for the permissions an earlier run could not read, of the files this run's listing did
+        not bring (``listed``: {library: ids, None when it was listed in full}), and names every file that still has a mark.
+        Returns {library: the first snapshot that can have marks of it, None for none} where that changed: to be stored before
+        the library's cursor. ``held``: the libraries whose cursor stays. ``resumed``: an earlier turn of this run stored files."""
+        from shared.provider_read import ProviderReadError
+        for drive, points in owed.items():
+            if points and listed.get(drive) is not None:
+                for before in reversed(points):   # this run's own first: what it adds below is not asked for twice
+                    await self._ask_permissions_again(graph_client, snapshot, gaps, drive, before, listed[drive])
+        owing = {}
+        if resumed or getattr(snapshot, "_permissions_unread", False):
+            async with async_session_factory() as session:
+                rows = (await session.execute(text(
+                    f"SELECT name, metadata->'structured'->>'drive_id', metadata->'structured'->'{_UNREAD}' FROM snapshot_items "
+                    f"WHERE snapshot_id = :sid AND item_type = 'FILE' AND metadata->'structured'->'{_UNREAD}' IS NOT NULL "
+                    "AND is_deleted IS NOT TRUE AND metadata->'structured'->>'drive_id' = ANY(:drives) ORDER BY external_id"),
+                    {"sid": str(snapshot.id), "drives": sorted(map(str, listed))})).all()
+            for name, drive, mark in rows:
+                mark = json.loads(mark) if isinstance(mark, str) else mark
+                if mark.get("settled"):
+                    gaps.add(f"Sharing permissions of {name}", kind="permissions_unreadable")
+                    continue
+                gaps.add(f"Sharing permissions of {name}", ProviderReadError("permissions", status=mark.get("status")))
+                owing[drive] = str(snapshot.id)
+        kept = {}
+        for drive in {*owed, *owing} & set(listed):
+            before = owed.get(drive, [])
+            if before != [] and drive in held and (listed[drive] is None or before is None):
+                continue   # it may have lost a file with an older mark, which the next listing does not bring: the older
+                           # pointer stays, and covers this run's marks too
+            # Also when all was read: should this run fail in the end, the library is listed in full. The next one removes it.
+            kept[drive] = str(snapshot.id) if before != [] or drive in owing else None
+        return kept
+
+    async def _ask_permissions_again(self, graph_client, snapshot, gaps, drive, before, listed) -> None:
+        """The marked files of ``drive`` in the snapshot ``before``, but for those ``listed`` now or stored again since. Each
+        gets a row in this restore point: its last one, with the permissions or with the mark of one more try.
+        "Stored again" is a row of a later restore point. A failed or cancelled run is none: nobody can restore from it. One
+        that has not ended may still fail, so its row counts only when it has another version: that is not put back."""
+        from shared.provider_runtime import check_provider_turn
+        from sqlalchemy.dialects.postgresql import insert as _pg_insert
+        table, sem, after = SnapshotItem.__table__, asyncio.Semaphore(8), ""
+        marked = text(f"""metadata->'structured'->'{_UNREAD}' IS NOT NULL AND metadata->'structured'->'{_UNREAD}'->>'settled' IS NULL
+            AND metadata->'structured'->>'drive_id' = :drive AND NOT EXISTS (
+                SELECT 1 FROM snapshots o JOIN snapshots s ON s.resource_id = o.resource_id AND s.created_at > o.created_at
+                  JOIN snapshot_items n ON n.snapshot_id = s.id AND n.external_id = snapshot_items.external_id AND n.item_type = 'FILE'
+                 WHERE o.id = snapshot_items.snapshot_id
+                   AND (s.id = CAST(:now AS uuid) OR s.status IN ('COMPLETED', 'PARTIAL')
+                        OR (s.status = 'IN_PROGRESS' AND n.metadata->'structured'->>'source_etag'
+                            IS DISTINCT FROM snapshot_items.metadata->'structured'->>'source_etag')))""")
+
+        async def ask(row):
+            structured = dict(row["metadata"]["structured"])
+            mark = structured.pop(_UNREAD)
+            async with sem:
+                try:
+                    if found := await graph_client.list_file_permissions(drive, row["external_id"]):
+                        structured["permissions"] = found
+                except Exception as exc:
+                    mark = _unread_mark(exc, mark, snapshot.id)
+                    if mark is None:
+                        gaps.add(f"Sharing permissions of {row['name']}", exc)
+                        return None
+                    structured[_UNREAD], snapshot._permissions_unread = mark, True
+            return {**row, "id": uuid.uuid4(), "snapshot_id": snapshot.id, "created_at": datetime.utcnow(),
+                    "metadata": {**row["metadata"], "structured": structured}}
+
+        while True:
+            check_provider_turn()
+            async with async_session_factory() as session:
+                page = [dict(r) for r in (await session.execute(select(table).where(
+                    table.c.snapshot_id == uuid.UUID(before), table.c.item_type == "FILE", table.c.is_deleted.is_not(True),
+                    table.c.external_id > after, marked).order_by(table.c.external_id).limit(500),
+                    {"drive": drive, "now": str(snapshot.id)})).mappings()]
+            if not page:
+                return
+            after = page[-1]["external_id"]
+            rows = [r for r in await asyncio.gather(*(ask(r) for r in page if r["external_id"] not in listed)) if r]
+            if not rows:
+                continue
+            async with async_session_factory() as session:
+                await _verify_turn_owner(session)
+                new = _pg_insert(table).values(rows)
+                await session.execute(new.on_conflict_do_update(   # an earlier turn of this run asked, without an answer
+                    index_elements=["snapshot_id", "external_id", "item_type"], set_={"metadata": new.excluded["metadata"]},
+                    where=text(f"snapshot_items.metadata->'structured'->'{_UNREAD}' IS NOT NULL")))
+                await session.commit()
+
+    async def _keep_permissions_owed(self, resource_id, snapshot, drive, snapshot_id: Optional[str]) -> bool:
+        """Store where the next run begins to look for the marks of a library. A pointer this run has not seen (the table did
+        not load) stays: it is the older one. False: not stored, so the library's cursor must not move."""
+        key = {"rid": str(resource_id), "did": _UNREAD_IN + drive}
+        try:
+            async with async_session_factory() as session:
+                if snapshot_id is None:
+                    await session.execute(text("DELETE FROM sharepoint_drive_delta WHERE resource_id = :rid AND drive_id = :did"), key)
+                else:
+                    await session.execute(text(
+                        "INSERT INTO sharepoint_drive_delta (resource_id, drive_id, delta_token, updated_at) VALUES (:rid, :did, :tok, NOW()) "
+                        "ON CONFLICT (resource_id, drive_id) DO UPDATE SET delta_token = EXCLUDED.delta_token, updated_at = NOW() "
+                        "WHERE sharepoint_drive_delta.delta_token = :seen"),
+                        {**key, "tok": snapshot_id, "seen": snapshot._permission_pointers.get(drive)})
+                await session.commit()
+            return True
+        except Exception as exc:
+            logger.warning("[%s] unread permissions of library %s not remembered, its cursor stays: %s", self.worker_id, drive, exc)
+            return False
 
     # Default 0 — version capture is DISABLED by design.
     #
@@ -27698,8 +27997,8 @@ class BackupWorker:
                     print(f"[{self.worker_id}]   [CONTACTS] Done — {len(items)} found")
                     return items
                 except httpx.HTTPStatusError as e:
-                    if e.response.status_code in (404, 403):
-                        print(f"[{self.worker_id}]   [CONTACTS] Skipped — no Exchange Online license or no mailbox")
+                    if no_mailbox_reason(e):
+                        print(f"[{self.worker_id}]   [CONTACTS] Skipped — no mailbox")
                         return []
                     raise
 
@@ -27714,8 +28013,8 @@ class BackupWorker:
                     print(f"[{self.worker_id}]   [CALENDAR] Done — {len(items)} found")
                     return items, calendars.get("@odata.deltaLink")
                 except httpx.HTTPStatusError as e:
-                    if e.response.status_code in (404, 403):
-                        print(f"[{self.worker_id}]   [CALENDAR] Skipped — no Exchange Online license or no mailbox")
+                    if no_mailbox_reason(e):
+                        print(f"[{self.worker_id}]   [CALENDAR] Skipped — no mailbox")
                         return [], None
                     raise
 
@@ -27723,42 +28022,30 @@ class BackupWorker:
                 if not backup_entra_core:
                     return []
                 print(f"[{self.worker_id}]   [MANAGER] Fetching...")
-                try:
-                    manager = await graph_client.get_user_manager(obj_id)
-                    if manager:
-                        print(f"[{self.worker_id}]   [MANAGER] Done — {manager.get('displayName', 'N/A')}")
-                        return [("USER_MANAGER", manager)]
-                    print(f"[{self.worker_id}]   [MANAGER] No manager found")
-                    return []
-                except Exception as e:
-                    print(f"[{self.worker_id}]   [MANAGER] Failed — {e}")
-                    return []
+                manager = await graph_client.get_user_manager(obj_id)
+                if manager:
+                    print(f"[{self.worker_id}]   [MANAGER] Done — {manager.get('displayName', 'N/A')}")
+                    return [("USER_MANAGER", manager)]
+                print(f"[{self.worker_id}]   [MANAGER] No manager found")
+                return []
 
             async def fetch_direct_reports():
                 if not backup_entra_core:
                     return []
                 print(f"[{self.worker_id}]   [DIRECT_REPORTS] Fetching...")
-                try:
-                    reports = await graph_client.get_user_direct_reports(obj_id)
-                    items = [("USER_DIRECT_REPORT", r) for r in reports.get("value", [])]
-                    print(f"[{self.worker_id}]   [DIRECT_REPORTS] Done — {len(items)} found")
-                    return items
-                except Exception as e:
-                    print(f"[{self.worker_id}]   [DIRECT_REPORTS] Failed — {e}")
-                    return []
+                reports = await graph_client.get_user_direct_reports(obj_id)
+                items = [("USER_DIRECT_REPORT", r) for r in reports.get("value", [])]
+                print(f"[{self.worker_id}]   [DIRECT_REPORTS] Done — {len(items)} found")
+                return items
 
             async def fetch_group_memberships():
                 if not backup_entra_core:
                     return []
                 print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Fetching...")
-                try:
-                    groups = await graph_client.get_user_group_memberships(obj_id)
-                    items = [("USER_GROUP_MEMBERSHIP", g) for g in groups.get("value", [])]
-                    print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Done — {len(items)} found")
-                    return items
-                except Exception as e:
-                    print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Failed — {e}")
-                    return []
+                groups = await graph_client.get_user_group_memberships(obj_id)
+                items = [("USER_GROUP_MEMBERSHIP", g) for g in groups.get("value", [])]
+                print(f"[{self.worker_id}]   [GROUP_MEMBERSHIPS] Done — {len(items)} found")
+                return items
 
             # Run ALL API calls in parallel
             results = await asyncio.gather(
@@ -27779,18 +28066,23 @@ class BackupWorker:
                 if isinstance(result, BaseException) and not isinstance(result, Exception):
                     raise result
 
-            # Collect all items
+            # Collect all items; a part that raised is named, the others are kept.
             cal_delta = None
-            for result in results:
+            gaps = CaptureGaps()
+            for part, result in zip(("Profile", "Contacts", "Calendar", "Manager", "Direct reports", "Group memberships"), results):
                 if isinstance(result, Exception):
+                    _raise_if_stopped(result)
+                    print(f"[{self.worker_id}]   [ENTRA_USER] {part} not read — {type(result).__name__}: {result}")
+                    gaps.add(part, result, ref=provider_error.note(result, "entra_user", snapshot=snapshot.id))
                     continue
-                if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], str):
+                if isinstance(result, tuple):
                     # Calendar result with delta token
                     items_to_backup.extend(result[0])
                     cal_delta = result[1]
                 elif isinstance(result, list):
                     items_to_backup.extend(result)
 
+            await self._note_gaps(snapshot, gaps)
             # Save calendar delta token
             if cal_delta:
                 async with async_session_factory() as sess:
@@ -27840,10 +28132,8 @@ class BackupWorker:
                     bytes_added += mailbox_bytes
                     item_count += mbx_count
                 except Exception as mbx_exc:
-                    logger.warning(
-                        "[%s] Group mailbox backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, mbx_exc,
-                    )
+                    if not getattr(mbx_exc, "gap_noted", False):
+                        await self._note_part_failed(snapshot, "Group mailbox", mbx_exc)
             elif backup_group_mailbox and group_mail_enabled and not is_unified:
                 print(f"[{self.worker_id}]   [GROUP_MAILBOX] Skipping {resource.display_name}: mail-enabled but not Unified (classification={meta.get('group_classification')})")
 
@@ -27868,10 +28158,7 @@ class BackupWorker:
                 except ProviderBudgetExhausted:
                     raise
                 except Exception as ch_exc:
-                    logger.warning(
-                        "[%s] Team channels backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, ch_exc,
-                    )
+                    await self._note_part_failed(snapshot, "Team channels", ch_exc)
 
             # Pull the group's SharePoint team-site content so the
             # Recovery "Site" tab has data. Every Unified M365 group has
@@ -27882,6 +28169,7 @@ class BackupWorker:
             # Recovery view sees SHAREPOINT_* rows alongside the mail /
             # channel rows.
             if is_unified:
+                site_ext_id = ""
                 try:
                     site_resp = await graph_client._get(
                         f"{graph_client.GRAPH_URL}/groups/{obj_id}/sites/root",
@@ -27909,10 +28197,10 @@ class BackupWorker:
                         bytes_added += int(sp_result.get("bytes_added", 0))
                         item_count += int(sp_result.get("item_count", 0))
                 except Exception as sp_exc:
-                    logger.warning(
-                        "[%s] Team site SP backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, sp_exc,
-                    )
+                    if not site_ext_id and _http_status(sp_exc) == 404:
+                        print(f"[{self.worker_id}]   [TEAM_SITE] {resource.display_name} has no site (404)")
+                    else:
+                        await self._note_part_failed(snapshot, "Team site", sp_exc)
 
         elif resource_type == "ENTRA_APP":
             # Application registration — fetch via /applications?$filter=id eq '{id}'
@@ -27935,6 +28223,11 @@ class BackupWorker:
                 if dev.get("id") == obj_id:
                     items_to_backup.append(("DEVICE", dev))
                     break
+
+        if resource_type in ("ENTRA_APP", "ENTRA_SERVICE_PRINCIPAL", "ENTRA_DEVICE") and not items_to_backup:
+            gaps = CaptureGaps()   # the whole list was read, and it is not there
+            gaps.add(resource.display_name or obj_id, kind="part_not_read_404")
+            await self._note_gaps(snapshot, gaps)
 
         # Upload all items in parallel, then bulk-insert DB records
         upload_tasks = []
@@ -28313,10 +28606,11 @@ class BackupWorker:
             else:
                 print(f"[{self.worker_id}]   [CHANNELS] Found {len(ch_list)} channels — backing up ALL in parallel")
 
-            ch_items, ch_bytes, ch_failed = await drain_team_channels(
-                self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
-                force_full=force_full,
-            )
+            async with _noted(self, snapshot, "channels") as gaps:
+                ch_items, ch_bytes, ch_failed = await drain_team_channels(
+                    self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
+                    force_full=force_full, gaps=gaps,
+                )
             item_count += ch_items
             bytes_added += ch_bytes
             if ch_failed:
@@ -28346,13 +28640,12 @@ class BackupWorker:
                         item_count += mbx_count
                         bytes_added += mbx_bytes
                 except Exception as mbx_exc:
-                    logger.warning(
-                        "[%s] Team group-mailbox backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, mbx_exc,
-                    )
+                    if not getattr(mbx_exc, "gap_noted", False):
+                        await self._note_part_failed(snapshot, "Group mailbox", mbx_exc)
 
                 # SharePoint team-site content (incl. subsites — backup_sharepoint
                 # enumerates them internally).
+                site_ext_id = ""
                 try:
                     site_resp = await graph_client._get(
                         f"{graph_client.GRAPH_URL}/groups/{team_id}/sites/root",
@@ -28377,10 +28670,10 @@ class BackupWorker:
                         bytes_added += int(sp_result.get("bytes_added", 0))
                         item_count += int(sp_result.get("item_count", 0))
                 except Exception as sp_exc:
-                    logger.warning(
-                        "[%s] Team site SP backup skipped for %s: %s",
-                        self.worker_id, resource.display_name, sp_exc,
-                    )
+                    if not site_ext_id and _http_status(sp_exc) == 404:
+                        print(f"[{self.worker_id}]   [TEAM_SITE] {resource.display_name} has no site (404)")
+                    else:
+                        await self._note_part_failed(snapshot, "Team site", sp_exc)
 
         elif resource.type.value == "TEAMS_CHAT":
             item_count, bytes_added = await self._backup_single_chat(resource, tenant, snapshot, graph_client)
@@ -28466,10 +28759,11 @@ class BackupWorker:
                 await _bulk_upsert_snapshot_items(sess, snapshot_item_rows(channel_info_rows))
             total_items += len(channel_info_rows)
 
-        ch_items, ch_bytes, ch_failed = await drain_team_channels(
-            self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
-            force_full=force_full,
-        )
+        async with _noted(self, snapshot, "channels") as gaps:
+            ch_items, ch_bytes, ch_failed = await drain_team_channels(
+                self.worker_id, resource, tenant, snapshot, graph_client, team_id, ch_list,
+                force_full=force_full, gaps=gaps,
+            )
         total_items += ch_items
         total_bytes += ch_bytes
         if ch_failed:
@@ -28747,6 +29041,7 @@ class BackupWorker:
         uploaded_by_hash: Dict[str, Tuple[str, int]] = {}  # content_hash -> (blob_path, size)
         failed_hashes: set = set()
         pending_db_rows: List[SnapshotItem] = []
+        waiting: List[Tuple] = []   # messages whose upload had not ended when their page was written
 
         async def upload_worker(content_hash: str, blob_path: str, content_bytes: bytes):
             """Upload one message, record outcome for the DB-commit pass."""
@@ -28761,6 +29056,23 @@ class BackupWorker:
                         failed_hashes.add(content_hash)
                 except Exception:
                     failed_hashes.add(content_hash)
+
+        def chat_row(msg_id, msg, content_bytes, content_hash, blob_path, cid, *, dedup):
+            chat_topic = chat_topics.get(cid, cid)
+            return SnapshotItem(
+                snapshot_id=snapshot.id, tenant_id=tenant.id,
+                external_id=msg_id, item_type="TEAMS_CHAT_MESSAGE",
+                name=msg.get("body", {}).get("content", "")[:100] or msg_id,
+                folder_path=f"chats/{chat_topic}",
+                content_hash=content_hash, content_size=len(content_bytes),
+                blob_path=blob_path,
+                extra_data={
+                    "raw": msg, "chatId": cid,
+                    "chatTopic": chat_topic, "exportedVia": user_id,
+                    "dedup": dedup,
+                },
+                content_checksum=content_hash,
+            )
 
         async def flush_pending_db_rows():
             """Commit accumulated SnapshotItem rows, clear the buffer."""
@@ -28856,11 +29168,9 @@ class BackupWorker:
 
             # Build SnapshotItem rows for messages whose upload has completed
             # OR whose content is already in DB (dedup). Messages still uploading
-            # get picked up by subsequent flushes (their content_hash stays
-            # in-flight until upload_worker resolves).
+            # wait for a later page or the end of the stream.
+            prepared, waiting = waiting + prepared, []
             for msg_id, msg, content_bytes, content_hash, blob_path, cid in prepared:
-                chat_topic = chat_topics.get(cid, cid)
-                folder_path = f"chats/{chat_topic}"
                 if content_hash in existing_blobs:
                     final_blob_path = existing_blobs[content_hash]
                     dedup_reused += 1
@@ -28869,26 +29179,10 @@ class BackupWorker:
                     final_blob_path, size = uploaded_by_hash[content_hash]
                     total_bytes += size
                 else:
-                    # Upload still in flight OR failed — skip. A later page's
-                    # dedup SELECT will catch this message's hash as "already
-                    # persisted" and create the SnapshotItem then. For heavy
-                    # users this means rows commit after their uploads finish,
-                    # not per-page.
+                    waiting.append((msg_id, msg, content_bytes, content_hash, blob_path, cid))
                     continue
-                pending_db_rows.append(SnapshotItem(
-                    snapshot_id=snapshot.id, tenant_id=tenant.id,
-                    external_id=msg_id, item_type="TEAMS_CHAT_MESSAGE",
-                    name=msg.get("body", {}).get("content", "")[:100] or msg_id,
-                    folder_path=folder_path,
-                    content_hash=content_hash, content_size=len(content_bytes),
-                    blob_path=final_blob_path,
-                    extra_data={
-                        "raw": msg, "chatId": cid,
-                        "chatTopic": chat_topic, "exportedVia": user_id,
-                        "dedup": content_hash in existing_blobs,
-                    },
-                    content_checksum=content_hash,
-                ))
+                pending_db_rows.append(chat_row(msg_id, msg, content_bytes, content_hash, final_blob_path, cid,
+                                                dedup=content_hash in existing_blobs))
 
             if len(pending_db_rows) >= DB_COMMIT_EVERY:
                 await flush_pending_db_rows()
@@ -28910,15 +29204,13 @@ class BackupWorker:
             )
             await asyncio.gather(*in_flight_uploads, return_exceptions=True)
 
-        # One more pass over messages whose uploads finished AFTER their page
-        # committed: they weren't in uploaded_by_hash during their page's
-        # build-rows step. Pull the complete set of snapshot_items rows by
-        # content_checksum and add any still-missing msgs.
-        # Simplest approach: re-scan all uploaded hashes that aren't already
-        # in pending_db_rows by external_id. For correctness, we rely on
-        # dedup lookup on the next run catching anything we missed here.
-        # In practice the semaphore keeps most uploads quick enough that
-        # nearly everything gets committed on its original page.
+        gaps = CaptureGaps()
+        for msg_id, msg, content_bytes, content_hash, blob_path, cid in waiting:
+            if content_hash not in uploaded_by_hash:
+                gaps.add(f"Message of chat {chat_topics.get(cid, cid)}")
+                continue
+            total_bytes += len(content_bytes)
+            pending_db_rows.append(chat_row(msg_id, msg, content_bytes, content_hash, blob_path, cid, dedup=False))
         await flush_pending_db_rows()
 
         if dedup_reused:
@@ -28927,6 +29219,9 @@ class BackupWorker:
                 f"dedup: {dedup_reused} messages reused existing blobs"
             )
 
+        await self._note_gaps(snapshot, gaps)
+        if gaps.owed:
+            new_delta_link = None   # the next run reads these messages again
         if new_delta_link:
             async with async_session_factory() as session:
                 r = await session.get(Resource, resource.id) if await _may_move_cursor(session, snapshot.id) else None
@@ -29000,11 +29295,20 @@ class BackupWorker:
             "full_reason": full_reason,
         }
 
+        gaps, unlisted = CaptureGaps(), {}
         artifacts, capabilities = await self._collect_power_bi_artifacts(
             power_bi_client,
             workspace_id,
             resource.display_name,
+            unlisted,
         )
+        for part, exc in unlisted.values():
+            gaps.add(part, exc, kind=_power_bi_right_missing(exc), ref=provider_error.note(exc, "power_bi", snapshot=snapshot.id))
+        if not capabilities["governance_complete"]:
+            # Only Microsoft's admin scan has them, and a tenant setting closes it to apps: named, never owed.
+            owed, exc = gaps.owed, capabilities.pop("scan_error", None)
+            gaps.add("Permissions and lineage", exc, answered=True, kind="power_bi_admin_setting" if _http_status(exc) in (401, 403) else None)
+            gaps.owed = owed
 
         current_artifacts = {
             build_power_bi_item_key(artifact["item_type"], artifact["external_id"]): artifact
@@ -29018,6 +29322,8 @@ class BackupWorker:
         bytes_added = 0
         manual_actions: List[str] = []
         unsupported_artifacts: List[str] = []
+        definitions_owed: List[str] = []   # asked for by the next run, whatever their time of day
+        owed_before = set((previous_state["latest_snapshot_extra"] or {}).get("definitions_owed") or ())
 
         # PERF #11: parallelize per-artifact payload build + upload via gather under sem(8).
         # Each artifact does an independent Power BI REST call + blob upload, so
@@ -29027,21 +29333,51 @@ class BackupWorker:
 
         async def _process_artifact(artifact_key: str, artifact: Dict):
             async with _pbi_sem:
-                previous_item = previous_items.get(artifact_key)
-                should_materialize = snapshot_type == SnapshotType.FULL or self._power_bi_artifact_changed(previous_item, artifact)
-                if not should_materialize:
-                    return None
+                previous_item, full = previous_items.get(artifact_key), snapshot_type == SnapshotType.FULL
+                before = getattr(previous_item, "extra_data", None) or {}
+                changed = self._power_bi_artifact_changed(previous_item, artifact)
+                if not full and not changed:
+                    if not artifact["definition_supported"]:
+                        return None
+                    if artifact_key not in owed_before and not _once_a_day(
+                            artifact_key, previous_state["latest_created_at"], snapshot.created_at):
+                        if before.get("definition_gap"):   # still without one
+                            gaps.add(artifact["name"], kind=before["definition_gap"])
+                        return None
 
                 payload, blob_bytes = await self._build_power_bi_artifact_payload(
                     power_bi_client,
                     workspace_id,
                     artifact,
                 )
-                content_hash = hashlib.sha256(blob_bytes).hexdigest()
-                previous_checksum = getattr(previous_item, "content_checksum", None) if previous_item else None
-                if previous_checksum and previous_checksum == content_hash:
+                error, reused = payload["error"], None
+                if error:
+                    # A failed or empty Fabric operation is Microsoft's answer too, without an HTTP status.
+                    owed = gaps.owed
+                    gap = gaps.add(artifact["name"], error, kind=_power_bi_right_missing(error),
+                                   answered=isinstance(error, RuntimeError) and not error.__cause__,
+                                   ref=provider_error.note(error, "power_bi", snapshot=snapshot.id, item=artifact["external_id"]))
+                    manual_actions.extend(payload["manual_actions"])
+                    payload["summary"]["definition_gap"] = gap
+                    had_one = previous_item is not None and not before.get("manual_actions")
+                    if had_one or gaps.owed > owed:
+                        definitions_owed.append(artifact_key)
+                    if had_one:   # the last good copy stays in the newest restore point
+                        if not full:
+                            return None
+                        reused = previous_item
+                    elif not full and not changed and before.get("definition_gap") == gap:
+                        return None
+                elif not full and before.get("payload_checksum") == payload["summary"]["payload_checksum"]:
                     return None
+                if reused is not None:
+                    return {"item": SnapshotItem(
+                        snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=reused.backend_id or snapshot.backend_id,
+                        **{key: getattr(reused, key) for key in ("external_id", "item_type", "name", "folder_path", "content_hash",
+                                                                 "content_checksum", "content_size", "blob_path", "extra_data")},
+                        is_deleted=False), "bytes": 0, "unsupported_label": None}
 
+                content_hash = hashlib.sha256(blob_bytes).hexdigest()
                 blob_path = azure_storage_manager.build_blob_path(
                     str(tenant.id),
                     str(resource.id),
@@ -29054,7 +29390,7 @@ class BackupWorker:
 
                 item = SnapshotItem(
                     snapshot_id=snapshot.id,
-                    tenant_id=tenant.id,
+                    tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=artifact["external_id"],
                     item_type=artifact["item_type"],
                     name=artifact["name"],
@@ -29071,7 +29407,6 @@ class BackupWorker:
                     "bytes": len(blob_bytes),
                     "unsupported_label": (f"{artifact['item_type']}:{artifact['name']}"
                                           if not payload["restore_supported"] else None),
-                    "manual_actions": payload["manual_actions"],
                 }
 
         if current_artifacts:
@@ -29090,14 +29425,15 @@ class BackupWorker:
                 bytes_added += _r["bytes"]
                 if _r["unsupported_label"]:
                     unsupported_artifacts.append(_r["unsupported_label"])
-                manual_actions.extend(_r["manual_actions"])
             if len(current_artifacts) >= 4:
                 print(f"[PERF][POWERBI] processed {len(current_artifacts)} artifacts in {time.time()-_t0_pbi:.2f}s")
 
         if snapshot_type == SnapshotType.INCREMENTAL:
             for artifact_key, previous_item in previous_items.items():
-                if artifact_key in current_artifacts:
-                    continue
+                if (artifact_key in current_artifacts or artifact_key in unlisted or previous_item.item_type in unlisted
+                        or (not capabilities["governance_complete"]
+                            and previous_item.item_type in ("POWER_BI_PERMISSIONS", "POWER_BI_LINEAGE"))):
+                    continue   # there, or not known to be gone
 
                 tombstone_summary = {
                     **(getattr(previous_item, "extra_data", {}) or {}),
@@ -29109,7 +29445,7 @@ class BackupWorker:
                 db_items.append(
                     SnapshotItem(
                         snapshot_id=snapshot.id,
-                        tenant_id=tenant.id,
+                        tenant_id=tenant.id, backend_id=snapshot.backend_id,
                         external_id=previous_item.external_id,
                         item_type=previous_item.item_type,
                         name=previous_item.name,
@@ -29119,6 +29455,11 @@ class BackupWorker:
                         is_deleted=True,
                     )
                 )
+
+        if gaps.owed:
+            tracking = dict(snapshot.delta_tokens_json or {})
+            tracking["files_failed"] = int(tracking.get("files_failed") or 0) + gaps.owed
+            snapshot.delta_tokens_json = tracking
 
         if db_items:
             async with async_session_factory() as item_session:
@@ -29136,12 +29477,13 @@ class BackupWorker:
                     await item_session.commit()
 
         snapshot.extra_data = {
-            **(snapshot.extra_data or {}),
+            **(snapshot.extra_data or {}), **gaps.note(),
             "admin_scan_available": capabilities["admin_scan_available"],
             "partial_governance_capture": not capabilities["governance_complete"],
             "assembled_artifact_count": len(current_artifacts),
             "manual_actions": sorted(set(manual_actions)),
             "unsupported_artifacts": sorted(set(unsupported_artifacts)),
+            **({"definitions_owed": sorted(definitions_owed)} if definitions_owed else {}),
         }
 
         return {
@@ -29183,6 +29525,7 @@ class BackupWorker:
                     "latest_snapshot_extra": None,
                     "base_full_snapshot_id": None,
                     "latest_full_created_at": None,
+                    "latest_created_at": None,
                 }
 
             snapshot_ids = [snapshot.id for snapshot in snapshots]
@@ -29206,6 +29549,7 @@ class BackupWorker:
                     or (str(latest_full.id) if latest_full else None)
                 ),
                 "latest_full_created_at": latest_full.created_at if latest_full else None,
+                "latest_created_at": latest_snapshot.created_at,
             }
 
     async def _collect_power_bi_artifacts(
@@ -29213,7 +29557,9 @@ class BackupWorker:
         power_bi_client: PowerBIClient,
         workspace_id: str,
         workspace_name: str,
+        unlisted: Dict[str, Tuple[str, Exception]],
     ) -> tuple[List[Dict[str, Any]], Dict[str, bool]]:
+        """``unlisted`` gets every item type (or single item key) that could not be read: its name and the error."""
         artifacts: List[Dict[str, Any]] = []
         capabilities = {
             "admin_scan_available": False,
@@ -29223,15 +29569,18 @@ class BackupWorker:
         try:
             scan_result = await power_bi_client.scan_workspaces([workspace_id])
             workspaces = scan_result.get("workspaces", [])
-            if workspaces:
+            if len(workspaces) == 1 and workspaces[0].get("id") == workspace_id:
                 capabilities["admin_scan_available"] = True
                 capabilities["governance_complete"] = True
                 artifacts.extend(self._power_bi_artifacts_from_scan(workspaces[0]))
         except Exception as exc:
+            _raise_chat_control_signal(exc)
+            capabilities["scan_error"] = exc
             logger.warning("Power BI admin scan unavailable for workspace %s: %s", workspace_id, exc)
 
         if not artifacts:
-            artifacts.extend(await self._power_bi_artifacts_from_workspace_apis(power_bi_client, workspace_id, workspace_name))
+            artifacts.extend(await self._power_bi_artifacts_from_workspace_apis(
+                power_bi_client, workspace_id, workspace_name, unlisted))
 
         dataset_runtime_artifacts: List[Dict[str, Any]] = []
         for artifact in artifacts:
@@ -29242,6 +29591,7 @@ class BackupWorker:
                         workspace_id,
                         artifact["external_id"],
                         artifact["name"],
+                        unlisted,
                     )
                 )
 
@@ -29406,6 +29756,7 @@ class BackupWorker:
         workspace_id: str,
         dataset_id: str,
         dataset_name: str,
+        unlisted: Dict[str, Tuple[str, Exception]],
     ) -> List[Dict[str, Any]]:
         artifacts: List[Dict[str, Any]] = []
 
@@ -29422,7 +29773,10 @@ class BackupWorker:
                 )
             )
         except Exception as exc:
+            _raise_chat_control_signal(exc)
             logger.warning("Failed to collect Power BI datasources for %s: %s", dataset_id, exc)
+            unlisted[build_power_bi_item_key("POWER_BI_DATASOURCE", f"{dataset_id}:datasources")] = (
+                f"Data sources of {dataset_name}", exc)
 
         try:
             refresh_schedule = await power_bi_client.get_dataset_refresh_schedule(workspace_id, dataset_id)
@@ -29437,7 +29791,10 @@ class BackupWorker:
                 )
             )
         except Exception as exc:
+            _raise_chat_control_signal(exc)
             logger.warning("Failed to collect Power BI refresh schedule for %s: %s", dataset_id, exc)
+            unlisted[build_power_bi_item_key("POWER_BI_REFRESH_SCHEDULE", f"{dataset_id}:refresh-schedule")] = (
+                f"Refresh schedule of {dataset_name}", exc)
 
         return artifacts
 
@@ -29446,6 +29803,7 @@ class BackupWorker:
         power_bi_client: PowerBIClient,
         workspace_id: str,
         workspace_name: str,
+        unlisted: Dict[str, Tuple[str, Exception]],
     ) -> List[Dict[str, Any]]:
         artifacts = [
             self._build_power_bi_artifact_descriptor(
@@ -29534,7 +29892,9 @@ class BackupWorker:
                     )
                 )
         except Exception as exc:
+            _raise_chat_control_signal(exc)
             logger.warning("Failed to list Power BI dataflows for workspace %s: %s", workspace_id, exc)
+            unlisted["POWER_BI_DATAFLOW"] = ("List of dataflows", exc)
 
         return artifacts
 
@@ -29567,15 +29927,7 @@ class BackupWorker:
         }
 
     def _power_bi_change_token(self, artifact: Dict[str, Any]) -> str:
-        token_parts = [
-            artifact.get("modifiedDateTime") or artifact.get("createdDateTime") or artifact.get("createdDate") or "",
-            artifact.get("modifiedBy") or artifact.get("createdBy") or artifact.get("configuredBy") or "",
-            artifact.get("datasetId") or artifact.get("id") or artifact.get("objectId") or "",
-            artifact.get("name") or artifact.get("displayName") or "",
-            str(len(artifact.get("tiles", []))) if isinstance(artifact.get("tiles"), list) else "",
-            str(len(artifact.get("datasourceUsages", []))) if isinstance(artifact.get("datasourceUsages"), list) else "",
-        ]
-        return "|".join(str(part) for part in token_parts)
+        return hashlib.sha256(json.dumps(artifact, sort_keys=True, default=str).encode()).hexdigest()
 
     def _power_bi_artifact_changed(self, previous_item: Optional[SnapshotItem], artifact: Dict[str, Any]) -> bool:
         if previous_item is None:
@@ -29589,7 +29941,7 @@ class BackupWorker:
         workspace_id: str,
         artifact: Dict[str, Any],
     ) -> tuple[Dict[str, Any], bytes]:
-        definition = None
+        definition = error = None
         restore_supported = artifact["restore_supported"]
         manual_actions: List[str] = []
 
@@ -29600,20 +29952,27 @@ class BackupWorker:
                     artifact["external_id"],
                     format=artifact.get("definition_format"),
                 )
+                definition = fabric_definition(definition)
             except Exception as exc:
+                _raise_chat_control_signal(exc)
+                definition, error = None, exc
                 restore_supported = False
-                manual_actions.append(f"Definition capture unavailable: {exc}")
+                manual_actions.append(f"{artifact['name']}: definition capture unavailable ({type(exc).__name__}).")
 
         payload = {
             "artifact": artifact["artifact"],
             "definition": definition,
-            "capturedAt": datetime.utcnow().isoformat(),
             "restoreSupported": restore_supported,
             "definitionFormat": artifact.get("definition_format"),
             "fabricItemType": artifact.get("fabric_item_type"),
         }
+        # Compare content independently of capture time. Full backups always
+        # write every artifact so they remain independently recoverable.
+        payload_checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+        payload["capturedAt"] = datetime.utcnow().isoformat()
         blob_bytes = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         summary = {
+            "payload_checksum": payload_checksum,
             "workspace_id": workspace_id,
             "change_token": artifact["change_token"],
             "restore_supported": restore_supported,
@@ -29627,6 +29986,7 @@ class BackupWorker:
             "summary": summary,
             "restore_supported": restore_supported,
             "manual_actions": manual_actions,
+            "error": error,
         }, blob_bytes
 
     async def _backup_user_content_single(self, graph_client: GraphClient, resource: Resource,
@@ -29745,8 +30105,7 @@ class BackupWorker:
                 await session.commit()
             print(f"[{self.worker_id}] [METADATA COMPLETE] {resource_type}: {resource.display_name} — 1 item")
             return {"item_count": 1, "bytes_added": len(content_bytes)}
-        print(f"[{self.worker_id}] [METADATA FAILED] {resource_type}: {resource.display_name} — {result.get('error')}")
-        return {"item_count": 0, "bytes_added": 0}
+        raise RuntimeError(f"{resource_type} metadata upload failed: {result.get('error')}")
 
     async def _backup_planner(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                               tenant: Tenant, obj_id: str) -> Dict:
@@ -29757,24 +30116,33 @@ class BackupWorker:
           PLANNER_BUCKET       - bucket (name, orderHint): restore recreates it and maps task bucketIds
           PLANNER_TASK         - task summary
           PLANNER_TASK_DETAILS - description / checklist / references (may 404 on stale tasks)
-        Per-task failures are counted and stored in snapshot.delta_tokens_json['files_failed'];
+        What could not be read or stored is named (shared/capture_gaps); what is owed is counted in
+        snapshot.delta_tokens_json['files_failed'];
         fatal plan-listing errors propagate to the parent for FAILED marking."""
         print(f"[{self.worker_id}] [PLANNER START] {resource.display_name} ({obj_id})")
         bytes_added = 0
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "planner")
         db_items: List[SnapshotItem] = []
-        files_failed = 0
         # Unchanged items reuse the prior full snapshot's blob; a wholly unchanged run points at it.
         from shared.item_reuse import PriorItems
         prior_items = await PriorItems.load(async_session_factory, resource.id, snapshot.id)
 
-        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str):
+        gaps = CaptureGaps()
+
+        def _gap(name: str, error, item: str) -> None:
+            _raise_if_stopped(error)
+            gaps.add(name, error, counted=True, ref=provider_error.note(error, "planner", snapshot=snapshot.id, item=item))
+
+        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str, name: str):
             reused = prior_items.blob(item_type, ext_id, digest)
             if reused:
                 return reused
             r = await upload_blob_with_retry(container, path, data, shard)
-            return path if r.get("success") else None
+            if not r.get("success"):
+                gaps.add(name)
+                return None
+            return path
 
         plans = await graph_client.get_planner_plans_for_group(obj_id)
         plan_list = plans.get("value", [])
@@ -29790,14 +30158,14 @@ class BackupWorker:
             async with _task_sem:
                 _items: List[SnapshotItem] = []
                 _bytes = 0
-                _failed = 0
                 task_id = task.get("id", str(uuid.uuid4()))
+                task_name = task.get("title") or task_id
                 tb = json.dumps(task).encode()
                 th = hashlib.sha256(tb).hexdigest()
                 tp = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}"
                 )
-                tp = await _put("PLANNER_TASK", task_id, tp, tb, th)
+                tp = await _put("PLANNER_TASK", task_id, tp, tb, th, f"Task {task_name}")
                 if tp:
                     _items.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29812,10 +30180,9 @@ class BackupWorker:
                 try:
                     details = await graph_client.get_planner_task_details(task_id)
                 except Exception as e:
-                    _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Task details failed for {task_id}: {e}")
-                    provider_error.note(e, "planner", snapshot=snapshot.id, item=task_id)
-                    return _items, _bytes, _failed
+                    _gap(f"Details of task {task_name}", e, task_id)
+                    return _items, _bytes
 
                 if details:
                     db = json.dumps(details).encode()
@@ -29823,7 +30190,7 @@ class BackupWorker:
                     dp = azure_storage_manager.build_blob_path(
                         str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}_details"
                     )
-                    dp = await _put("PLANNER_TASK_DETAILS", f"{task_id}:details", dp, db, dh)
+                    dp = await _put("PLANNER_TASK_DETAILS", f"{task_id}:details", dp, db, dh, f"Details of task {task_name}")
                     if dp:
                         _items.append(SnapshotItem(
                             snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29834,20 +30201,20 @@ class BackupWorker:
                             content_checksum=dh,
                         ))
                         _bytes += len(db)
-                return _items, _bytes, _failed
+                return _items, _bytes
 
         async def _process_plan(plan: Dict):
             async with _plan_sem:
                 _items: List[SnapshotItem] = []
                 _bytes = 0
-                _failed = 0
                 plan_id = plan.get("id", str(uuid.uuid4()))
+                plan_name = plan.get("title") or plan_id
                 content_bytes = json.dumps(plan).encode()
                 content_hash = hashlib.sha256(content_bytes).hexdigest()
                 blob_path = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"plan_{plan_id}"
                 )
-                blob_path = await _put("PLANNER_PLAN", plan_id, blob_path, content_bytes, content_hash)
+                blob_path = await _put("PLANNER_PLAN", plan_id, blob_path, content_bytes, content_hash, f"Plan {plan_name}")
                 if blob_path:
                     _items.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29862,9 +30229,8 @@ class BackupWorker:
                     buckets = (await graph_client.get_planner_buckets(plan_id)).get("value") or []
                 except Exception as e:
                     buckets = []
-                    _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Buckets list failed for plan {plan_id}: {e}")
-                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
+                    _gap(f"Buckets of plan {plan_name}", e, plan_id)
                 for bucket in buckets:
                     bucket_id = bucket.get("id")
                     bb = json.dumps(bucket).encode()
@@ -29872,7 +30238,7 @@ class BackupWorker:
                     bp = azure_storage_manager.build_blob_path(
                         str(tenant.id), str(resource.id), str(snapshot.id), f"bucket_{bucket_id}"
                     )
-                    bp = await _put("PLANNER_BUCKET", bucket_id, bp, bb, bh)
+                    bp = await _put("PLANNER_BUCKET", bucket_id, bp, bb, bh, f"Bucket {bucket.get('name') or bucket_id}")
                     if bp:
                         _items.append(SnapshotItem(
                             snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -29886,10 +30252,9 @@ class BackupWorker:
                 try:
                     tasks = await graph_client.get_planner_tasks(plan_id=plan_id)
                 except Exception as e:
-                    _failed += 1
                     print(f"[{self.worker_id}]   [PLANNER] Tasks list failed for plan {plan_id}: {e}")
-                    provider_error.note(e, "planner", snapshot=snapshot.id, item=plan_id)
-                    return _items, _bytes, _failed
+                    _gap(f"Tasks of plan {plan_name}", e, plan_id)
+                    return _items, _bytes
 
                 _task_list = tasks.get("value", []) or []
                 if _task_list:
@@ -29901,11 +30266,10 @@ class BackupWorker:
                         if isinstance(_tr, tuple):
                             _items.extend(_tr[0])
                             _bytes += _tr[1]
-                            _failed += _tr[2]
                         else:
-                            _failed += 1
+                            _gap(f"Task of plan {plan_name}", _tr, plan_id)
                             print(f"[{self.worker_id}]   [PLANNER] Task task error: {_tr}")
-                return _items, _bytes, _failed
+                return _items, _bytes
 
         if plan_list:
             _plan_results = await asyncio.gather(
@@ -29916,14 +30280,14 @@ class BackupWorker:
                 if isinstance(_pr, tuple):
                     db_items.extend(_pr[0])
                     bytes_added += _pr[1]
-                    files_failed += _pr[2]
                 else:
-                    files_failed += 1
+                    _gap("Plan", _pr, str(resource.id))
                     print(f"[{self.worker_id}]   [PLANNER] Plan task error: {_pr}")
             if len(plan_list) >= 2:
                 print(f"[PERF][PLANNER] processed {len(plan_list)} plans in {time.time()-_t0_planner:.2f}s")
 
-        if not files_failed:
+        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **gaps.note()}
+        if not gaps.owed:
             pointed = await prior_items.point_if_unchanged(async_session_factory, snapshot.id, db_items, "planner_reused_prior")
             if pointed:
                 print(f"[{self.worker_id}] [PLANNER COMPLETE] {resource.display_name} — unchanged, reusing prior snapshot")
@@ -29933,10 +30297,10 @@ class BackupWorker:
                 session.add_all(db_items)
                 await session.commit()
 
-        if files_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": files_failed}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
-        print(f"[{self.worker_id}] [PLANNER COMPLETE] {resource.display_name} — {len(db_items)} items, {files_failed} failures")
+        print(f"[{self.worker_id}] [PLANNER COMPLETE] {resource.display_name} — {len(db_items)} items, {gaps.owed} failures")
         return {"item_count": len(db_items), "bytes_added": bytes_added}
 
     async def _backup_todo(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
@@ -29948,41 +30312,48 @@ class BackupWorker:
           TODO_TASK               - task summary (title, body, dueDate, reminders)
           TODO_TASK_CHECKLIST     - nested subtasks
           TODO_TASK_LINKED        - attached URLs / app references
-        Per-task failures counted in snapshot.delta_tokens_json['files_failed'];
+        What could not be read or stored is named (shared/capture_gaps); what is owed is counted in
+        snapshot.delta_tokens_json['files_failed'];
         fatal list errors propagate."""
         print(f"[{self.worker_id}] [TODO START] {resource.display_name} ({obj_id})")
         bytes_added = 0
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "todo")
         db_items: List[SnapshotItem] = []
-        files_failed = 0
         # Unchanged items reuse the prior full snapshot's blob; a wholly unchanged run points at it.
         from shared.item_reuse import PriorItems
         prior_items = await PriorItems.load(async_session_factory, resource.id, snapshot.id)
 
-        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str):
+        gaps = CaptureGaps()
+
+        def _gap(name: str, error, item: str) -> None:
+            _raise_if_stopped(error)
+            gaps.add(name, error, counted=True, ref=provider_error.note(error, "todo", snapshot=snapshot.id, item=item))
+
+        async def _put(item_type: str, ext_id: str, path: str, data: bytes, digest: str, name: str):
             reused = prior_items.blob(item_type, ext_id, digest)
             if reused:
                 return reused
             r = await upload_blob_with_retry(container, path, data, shard)
-            return path if r.get("success") else None
+            if not r.get("success"):
+                gaps.add(name)
+                return None
+            return path
 
         async def backup_task_extras(list_id: str, task_id: str, task_title: str):
             """Fetch checklistItems and linkedResources for a task; return (items, bytes)."""
-            nonlocal files_failed
             extras: List[SnapshotItem] = []
             extras_bytes = 0
 
-            for kind, fetch_fn, item_type in (
-                ("checklist", graph_client.get_user_todo_task_checklist, "TODO_TASK_CHECKLIST"),
-                ("linked",    graph_client.get_user_todo_task_linked_resources, "TODO_TASK_LINKED"),
+            for kind, fetch_fn, item_type, part in (
+                ("checklist", graph_client.get_user_todo_task_checklist, "TODO_TASK_CHECKLIST", "Checklist"),
+                ("linked",    graph_client.get_user_todo_task_linked_resources, "TODO_TASK_LINKED", "Links"),
             ):
                 try:
                     payload = await fetch_fn(obj_id, list_id, task_id)
                 except Exception as e:
-                    files_failed += 1
                     print(f"[{self.worker_id}]   [TODO] {kind} fetch failed for task {task_id}: {e}")
-                    provider_error.note(e, "todo", snapshot=snapshot.id, item=task_id)
+                    _gap(f"{part} of task {task_title}", e, task_id)
                     continue
                 values = payload.get("value", []) if isinstance(payload, dict) else []
                 if not values:
@@ -29992,7 +30363,7 @@ class BackupWorker:
                 path = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}_{kind}"
                 )
-                path = await _put(item_type, f"{task_id}:{kind}", path, data, h)
+                path = await _put(item_type, f"{task_id}:{kind}", path, data, h, f"{part} of task {task_title}")
                 if path:
                     extras.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -30006,8 +30377,8 @@ class BackupWorker:
             return extras, extras_bytes
 
         async def backup_todo_list(lst):
-            nonlocal files_failed
             list_id = lst.get("id", str(uuid.uuid4()))
+            list_name = lst.get("displayName") or list_id
             local_items: List[SnapshotItem] = []
             local_bytes = 0
 
@@ -30016,7 +30387,7 @@ class BackupWorker:
             lp = azure_storage_manager.build_blob_path(
                 str(tenant.id), str(resource.id), str(snapshot.id), f"list_{list_id}"
             )
-            lp = await _put("TODO_LIST", list_id, lp, lb, lh)
+            lp = await _put("TODO_LIST", list_id, lp, lb, lh, f"List {list_name}")
             if lp:
                 local_items.append(SnapshotItem(
                     snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -30030,9 +30401,8 @@ class BackupWorker:
             try:
                 tasks = await graph_client.get_user_todo_tasks(obj_id, list_id)
             except Exception as e:
-                files_failed += 1
                 print(f"[{self.worker_id}]   [TODO] Tasks fetch failed for list {list_id}: {e}")
-                provider_error.note(e, "todo", snapshot=snapshot.id, item=list_id)
+                _gap(f"Tasks of list {list_name}", e, list_id)
                 return local_items, local_bytes
 
             for task in tasks.get("value", []):
@@ -30042,7 +30412,7 @@ class BackupWorker:
                 tp = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"task_{task_id}"
                 )
-                tp = await _put("TODO_TASK", task_id, tp, tb, th)
+                tp = await _put("TODO_TASK", task_id, tp, tb, th, f"Task {task.get('title') or task_id}")
                 if tp:
                     local_items.append(SnapshotItem(
                         snapshot_id=snapshot.id, tenant_id=tenant.id,
@@ -30054,6 +30424,8 @@ class BackupWorker:
                     ))
                     local_bytes += len(tb)
 
+                if task.get("hasAttachments"):
+                    gaps.add(f"Attached files of task {task.get('title') or task_id}", kind="not_supported")
                 extras, extras_bytes = await backup_task_extras(list_id, task_id, task.get("title", task_id))
                 local_items.extend(extras)
                 local_bytes += extras_bytes
@@ -30070,9 +30442,11 @@ class BackupWorker:
                 db_items.extend(r[0])
                 bytes_added += r[1]
             else:
+                _gap("List", r, str(resource.id))
                 print(f"[{self.worker_id}]   [TODO] List task error: {r}")
 
-        if not files_failed:
+        snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **gaps.note()}
+        if not gaps.owed:
             pointed = await prior_items.point_if_unchanged(async_session_factory, snapshot.id, db_items, "todo_reused_prior")
             if pointed:
                 print(f"[{self.worker_id}] [TODO COMPLETE] {resource.display_name} — unchanged, reusing prior snapshot")
@@ -30082,17 +30456,17 @@ class BackupWorker:
                 session.add_all(db_items)
                 await session.commit()
 
-        if files_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": files_failed}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
-        print(f"[{self.worker_id}] [TODO COMPLETE] {resource.display_name} — {len(db_items)} items, {files_failed} failures")
+        print(f"[{self.worker_id}] [TODO COMPLETE] {resource.display_name} — {len(db_items)} items, {gaps.owed} failures")
         return {"item_count": len(db_items), "bytes_added": bytes_added}
 
     async def _backup_onenote(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                               tenant: Tenant, obj_id: str) -> Dict:
         """Backup OneNote notebooks, sections, and pages (including HTML body + inline resources) for a user.
 
-        Three item types are written:
+        Five item types are written:
           ONENOTE_NOTEBOOK  - notebook metadata JSON
           ONENOTE_SECTION   - section metadata JSON
           ONENOTE_PAGE      - page metadata JSON
@@ -30100,23 +30474,28 @@ class BackupWorker:
           ONENOTE_RESOURCE  - inline image/attachment referenced by a page
         Partial failures (e.g. single page content 404) are logged and skipped;
         a top-level fatal error re-raises so the parent handler can mark the
-        snapshot FAILED."""
+        snapshot FAILED. Every part left out is named (shared/capture_gaps)."""
         print(f"[{self.worker_id}] [ONENOTE START] {resource.display_name} ({obj_id})")
-        import re
+        from shared.onenote_page import PageResources
         bytes_added = 0
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "onenote")
         db_items: List[SnapshotItem] = []
-        files_failed = 0
-        resource_url_re = re.compile(r'data-fullres-src="([^"]+)"|src="(https://graph\.microsoft\.com/[^"]+)"')
+        gaps = CaptureGaps()
 
-        async def _upload(path: str, data: bytes) -> bool:
+        def _gap(name: str, error, item: str, *, counted: bool = False) -> None:
+            gaps.add(name, error, counted=counted, ref=provider_error.note(error, "onenote", snapshot=snapshot.id, item=item))
+
+        async def _upload(path: str, data: bytes, name: str) -> bool:
             r = await upload_blob_with_retry(container, path, data, shard)
-            return bool(r.get("success"))
+            if not r.get("success"):
+                gaps.add(name)
+                return False
+            return True
 
         async def backup_page(user_id: str, page: Dict, nb_id: str, sec_id: str):
-            nonlocal files_failed
             pg_id = page.get("id", str(uuid.uuid4()))
+            pg_name = page.get("title") or pg_id
             local_items: List[SnapshotItem] = []
             local_bytes = 0
 
@@ -30126,9 +30505,9 @@ class BackupWorker:
             pp = azure_storage_manager.build_blob_path(
                 str(tenant.id), str(resource.id), str(snapshot.id), f"page_{pg_id}"
             )
-            if await _upload(pp, pb):
+            if await _upload(pp, pb, f"Page {pg_name}"):
                 local_items.append(SnapshotItem(
-                    snapshot_id=snapshot.id, tenant_id=tenant.id,
+                    snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=pg_id, item_type="ONENOTE_PAGE",
                     name=page.get("title", pg_id),
                     content_hash=ph, content_size=len(pb), blob_path=pp,
@@ -30142,18 +30521,17 @@ class BackupWorker:
             try:
                 html = await graph_client.get_onenote_page_content(user_id, pg_id)
             except Exception as e:
-                files_failed += 1
                 print(f"[{self.worker_id}]   [ONENOTE] Page content fetch failed for {pg_id}: {e}")
-                provider_error.note(e, "onenote", snapshot=snapshot.id, item=pg_id)
+                _gap(f"Page {pg_name}", e, pg_id, counted=True)
 
             if html:
                 hh = hashlib.sha256(html).hexdigest()
                 hp = azure_storage_manager.build_blob_path(
                     str(tenant.id), str(resource.id), str(snapshot.id), f"page_{pg_id}_content"
                 )
-                if await _upload(hp, html):
+                if await _upload(hp, html, f"Page {pg_name}"):
                     local_items.append(SnapshotItem(
-                        snapshot_id=snapshot.id, tenant_id=tenant.id,
+                        snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                         external_id=f"{pg_id}:content", item_type="ONENOTE_PAGE_CONTENT",
                         name=(page.get("title") or pg_id) + " (content)",
                         content_hash=hh, content_size=len(html), blob_path=hp,
@@ -30166,11 +30544,7 @@ class BackupWorker:
                 # 3. inline resources (images / attachments) — dedupe URLs per page
                 # PERF #8: parallelize resource fetches with bounded sem(8)
                 try:
-                    urls: List[str] = []
-                    for m in resource_url_re.finditer(html.decode("utf-8", errors="replace")):
-                        u = m.group(1) or m.group(2)
-                        if u and u not in urls:
-                            urls.append(u)
+                    urls = list(PageResources(html).types)
 
                     _res_sem = asyncio.Semaphore(8)
                     _t0_res = time.time()
@@ -30179,26 +30553,27 @@ class BackupWorker:
                         async with _res_sem:
                             try:
                                 data = await graph_client.get_onenote_resource(u)
-                                rid_match = re.search(r"resources/([^/?]+)", u)
-                                rid = rid_match.group(1) if rid_match else hashlib.md5(u.encode()).hexdigest()[:16]
+                                # A resource can appear on multiple pages. Each page must
+                                # keep its own association and storage path.
+                                rid = hashlib.sha256(json.dumps([pg_id, u]).encode()).hexdigest()
                                 rhash = hashlib.sha256(data).hexdigest()
                                 rpath = azure_storage_manager.build_blob_path(
                                     str(tenant.id), str(resource.id), str(snapshot.id), f"resource_{rid}"
                                 )
-                                if await _upload(rpath, data):
+                                if await _upload(rpath, data, f"Picture or file of page {pg_name}"):
                                     return (SnapshotItem(
-                                        snapshot_id=snapshot.id, tenant_id=tenant.id,
+                                        snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                                         external_id=rid, item_type="ONENOTE_RESOURCE",
                                         name=rid,
                                         content_hash=rhash, content_size=len(data), blob_path=rpath,
                                         extra_data={"pageId": pg_id, "sourceUrl": u},
                                         content_checksum=rhash,
-                                    ), len(data), False)
-                                return (None, 0, False)
+                                    ), len(data))
+                                return (None, 0)
                             except Exception as e:
                                 print(f"[{self.worker_id}]   [ONENOTE] Resource fetch failed for {u}: {e}")
-                                provider_error.note(e, "onenote", snapshot=snapshot.id, item=pg_id)
-                                return (None, 0, True)
+                                _gap(f"Picture or file of page {pg_name}", e, pg_id, counted=True)
+                                return (None, 0)
 
                     if urls:
                         _res_results = await asyncio.gather(
@@ -30207,24 +30582,24 @@ class BackupWorker:
                         )
                         for _r in _res_results:
                             if isinstance(_r, tuple):
-                                _it, _sz, _failed = _r
+                                _it, _sz = _r
                                 if _it is not None:
                                     local_items.append(_it)
                                     local_bytes += _sz
-                                if _failed:
-                                    files_failed += 1
                             else:
-                                files_failed += 1
+                                _gap(f"Picture or file of page {pg_name}", _r, pg_id, counted=True)
                                 print(f"[{self.worker_id}]   [ONENOTE] Resource task error: {_r}")
                         if len(urls) >= 5:
                             print(f"[PERF][ONENOTE-RES] page={pg_id} fetched {len(urls)} resources in {time.time()-_t0_res:.2f}s")
                 except Exception as e:
+                    _gap(f"Pictures and files of page {pg_name}", e, pg_id)
                     print(f"[{self.worker_id}]   [ONENOTE] Resource parse failed for {pg_id}: {e}")
 
             return local_items, local_bytes
 
         async def backup_notebook(nb: Dict):
             nb_id = nb.get("id", str(uuid.uuid4()))
+            nb_name = nb.get("displayName") or nb_id
             local_items: List[SnapshotItem] = []
             local_bytes = 0
 
@@ -30233,9 +30608,9 @@ class BackupWorker:
             nb_p = azure_storage_manager.build_blob_path(
                 str(tenant.id), str(resource.id), str(snapshot.id), f"notebook_{nb_id}"
             )
-            if await _upload(nb_p, nb_b):
+            if await _upload(nb_p, nb_b, f"Notebook {nb_name}"):
                 local_items.append(SnapshotItem(
-                    snapshot_id=snapshot.id, tenant_id=tenant.id,
+                    snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                     external_id=nb_id, item_type="ONENOTE_NOTEBOOK",
                     name=nb.get("displayName", nb_id),
                     content_hash=nb_h, content_size=len(nb_b), blob_path=nb_p,
@@ -30246,6 +30621,7 @@ class BackupWorker:
             try:
                 sections = await graph_client.get_onenote_sections(obj_id, nb_id)
             except Exception as e:
+                _gap(f"Sections of notebook {nb_name}", e, nb_id)
                 print(f"[{self.worker_id}]   [ONENOTE] Sections fetch failed for notebook {nb_id}: {e}")
                 return local_items, local_bytes
 
@@ -30259,14 +30635,15 @@ class BackupWorker:
                     _local_items: List[SnapshotItem] = []
                     _local_bytes = 0
                     sec_id = sec.get("id", str(uuid.uuid4()))
+                    sec_name = sec.get("displayName") or sec_id
                     sb = json.dumps(sec).encode()
                     sh = hashlib.sha256(sb).hexdigest()
                     sp = azure_storage_manager.build_blob_path(
                         str(tenant.id), str(resource.id), str(snapshot.id), f"section_{sec_id}"
                     )
-                    if await _upload(sp, sb):
+                    if await _upload(sp, sb, f"Section {sec_name}"):
                         _local_items.append(SnapshotItem(
-                            snapshot_id=snapshot.id, tenant_id=tenant.id,
+                            snapshot_id=snapshot.id, tenant_id=tenant.id, backend_id=snapshot.backend_id,
                             external_id=sec_id, item_type="ONENOTE_SECTION",
                             name=sec.get("displayName", sec_id),
                             content_hash=sh, content_size=len(sb), blob_path=sp,
@@ -30285,8 +30662,10 @@ class BackupWorker:
                                 _local_items.extend(pr[0])
                                 _local_bytes += pr[1]
                             else:
+                                _gap(f"Page of section {sec_name}", pr, sec_id)
                                 print(f"[{self.worker_id}]   [ONENOTE] Page task error: {pr}")
                     except Exception as e:
+                        _gap(f"Pages of section {sec_name}", e, sec_id)
                         print(f"[{self.worker_id}]   [ONENOTE] Pages fetch failed for section {sec_id}: {e}")
                     return _local_items, _local_bytes
 
@@ -30300,6 +30679,7 @@ class BackupWorker:
                         local_items.extend(_sr[0])
                         local_bytes += _sr[1]
                     else:
+                        _gap(f"Section of notebook {nb_name}", _sr, nb_id)
                         print(f"[{self.worker_id}]   [ONENOTE] Section task error: {_sr}")
                 if len(_sec_list) >= 3:
                     print(f"[PERF][ONENOTE-SEC] notebook={nb_id} processed {len(_sec_list)} sections in {time.time()-_t0_sec:.2f}s")
@@ -30316,6 +30696,7 @@ class BackupWorker:
                 db_items.extend(r[0])
                 bytes_added += r[1]
             else:
+                _gap("Notebook", r, str(resource.id))
                 print(f"[{self.worker_id}]   [ONENOTE] Notebook task error: {r}")
 
         if db_items:
@@ -30323,10 +30704,11 @@ class BackupWorker:
                 session.add_all(db_items)
                 await session.commit()
 
-        if files_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": files_failed}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
+        snapshot.extra_data = {**(snapshot.extra_data or {}), **gaps.note()}
 
-        print(f"[{self.worker_id}] [ONENOTE COMPLETE] {resource.display_name} — {len(db_items)} items, {files_failed} failures")
+        print(f"[{self.worker_id}] [ONENOTE COMPLETE] {resource.display_name} — {len(db_items)} items, {gaps.owed} failures")
         return {"item_count": len(db_items), "bytes_added": bytes_added}
 
     # ==================== Power Platform (Apps / Flows / DLP) ====================
@@ -30380,14 +30762,20 @@ class BackupWorker:
 
         # Non-fatal: also export the full .zip package (includes compiled canvas XAML + assets).
         # If the app type doesn't support package export (e.g. model-driven), export_app_package
-        # returns None; transient failures are logged and counted.
-        package_failed = False
+        # returns None. Either way it is named.
+        gaps = CaptureGaps()
         try:
             pkg_bytes = await client.export_app_package(env_id, app_id, resource.display_name)
         except Exception as e:
             print(f"[{self.worker_id}] [POWER_APP] package export failed for {app_id}: {e}")
             pkg_bytes = None
-            package_failed = True
+            _raise_if_stopped(e)
+            # An operation Microsoft reports as failed is its answer too, without an HTTP status.
+            gaps.add(f"Package of app {resource.display_name}", e, answered=type(e) is RuntimeError, counted=True,
+                     ref=provider_error.note(e, "power_apps", snapshot=snapshot.id, item=app_id))
+        else:
+            if not pkg_bytes:
+                gaps.add(f"Package of app {resource.display_name}", answered=True)
 
         if pkg_bytes:
             pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
@@ -30406,13 +30794,16 @@ class BackupWorker:
                     content_checksum=pkg_hash,
                 ))
                 total_bytes += len(pkg_bytes)
+            else:
+                gaps.add(f"Package of app {resource.display_name}")
 
         async with async_session_factory() as session:
             session.add_all(items_added)
             await session.commit()
 
-        if package_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": 1}
+        snapshot.extra_data = {**(snapshot.extra_data or {}), **gaps.note()}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
         print(f"[{self.worker_id}] [POWER_APP COMPLETE] {resource.display_name} — {len(items_added)} items, {total_bytes} bytes")
         return {"item_count": len(items_added), "bytes_added": total_bytes}
@@ -30433,8 +30824,11 @@ class BackupWorker:
         except httpx.HTTPStatusError as e:
             print(f"[{self.worker_id}] [POWER_FLOW] fetch failed ({e.response.status_code}): {e.response.text[:200]}")
             raise
-        # Connections are advisory — non-fatal if endpoint doesn't return them
+        # Connections are advisory (the definition has the references): not every kind of flow has the endpoint
+        gaps = CaptureGaps()
         connections = await client.get_flow_connections(env_id, flow_id)
+        if connections.get("refused"):
+            gaps.add(f"Connections of flow {resource.display_name}", kind=f"part_not_read_{connections['refused']}")
 
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "power-automate")
@@ -30482,15 +30876,22 @@ class BackupWorker:
                     content_checksum=conn_hash,
                 ))
                 bytes_added += len(conn_bytes)
+            else:
+                gaps.add(f"Connections of flow {resource.display_name}")
 
         # Non-fatal: flow package ZIP (includes connection references + custom connector refs).
-        package_failed = False
         try:
             pkg_bytes = await client.export_flow_package(env_id, flow_id, resource.display_name)
         except Exception as e:
             print(f"[{self.worker_id}] [POWER_FLOW] package export failed for {flow_id}: {e}")
             pkg_bytes = None
-            package_failed = True
+            _raise_if_stopped(e)
+            # An operation Microsoft reports as failed is its answer too, without an HTTP status.
+            gaps.add(f"Package of flow {resource.display_name}", e, answered=type(e) is RuntimeError, counted=True,
+                     ref=provider_error.note(e, "power_automate", snapshot=snapshot.id, item=flow_id))
+        else:
+            if not pkg_bytes:
+                gaps.add(f"Package of flow {resource.display_name}", answered=True)
 
         if pkg_bytes:
             pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
@@ -30509,13 +30910,16 @@ class BackupWorker:
                     content_checksum=pkg_hash,
                 ))
                 bytes_added += len(pkg_bytes)
+            else:
+                gaps.add(f"Package of flow {resource.display_name}")
 
         async with async_session_factory() as session:
             session.add_all(items_added)
             await session.commit()
 
-        if package_failed:
-            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": 1}
+        snapshot.extra_data = {**(snapshot.extra_data or {}), **gaps.note()}
+        if gaps.owed:
+            snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), "files_failed": gaps.owed}
 
         print(f"[{self.worker_id}] [POWER_FLOW COMPLETE] {resource.display_name} — {len(items_added)} items, {bytes_added} bytes")
         return {"item_count": len(items_added), "bytes_added": bytes_added}
@@ -30703,7 +31107,7 @@ class BackupWorker:
                               optional_statuses: frozenset = frozenset({403}),
                               singleton: bool = False) -> List[Dict[str, Any]]:
             try:
-                data = await graph_client._get(url, params=params)
+                data = await graph_client._get_again(url, params=params)
                 if singleton:
                     if data.get("id"):
                         return [data]
@@ -30734,7 +31138,7 @@ class BackupWorker:
                 reached_last_page = not page.get("@odata.nextLink")
 
             try:
-                await graph_client._get(f"{base}/groups/{group_id}/{collection}",
+                await graph_client._get_again(f"{base}/groups/{group_id}/{collection}",
                     params={"$top": "999", "$select": "id,displayName,userPrincipalName,mail"}, on_page=collect)
                 if not reached_last_page:
                     raise ValueError("Graph group relation walk did not reach its last page")
@@ -30859,70 +31263,28 @@ class BackupWorker:
             for d in entra_devices:
                 d["_intune_bucket"] = "Devices"
 
-            # Bulk-resolve device owners via /v1.0/$batch (perf #7
-            # 2026-05-17): was 1 serial Graph call per device (N
-            # devices = N round-trips). graph_client.batch chunks
-            # at GRAPH_BATCH_MAX_SIZE internally; a tenant with 500
-            # devices goes from 500 sequential calls to ~25 \$batch
-            # posts. We only need the first registered owner per
-            # device for the "_owner_display" / "_owner_upn" hints.
-            from shared.graph_batch import BatchRequest as _BReq
-            _dids = [d.get("id") for d in entra_devices if d.get("id")]
-            _downers_by_did: Dict[str, List[Dict[str, Any]]] = {}
-            if _dids:
-                _dbt0 = time.monotonic()
-                _d_reqs = [
-                    _BReq(
-                        id=_did, method="GET",
-                        url=(
-                            f"/devices/{_did}/registeredOwners?$top=1"
-                            f"&$select=id,displayName,userPrincipalName"
-                        ),
-                    )
-                    for _did in _dids
-                ]
-                try:
-                    _d_resp = await graph_client.batch(_d_reqs)
-                    for _did, _r in _d_resp.items():
-                        if 200 <= _r.status < 300:
-                            _downers_by_did[_did] = (
-                                (_r.body or {}).get("value") or []
-                            )
-                    print(
-                        f"[{self.worker_id}] [PERF] entra devices owners "
-                        f"$batch: {len(_dids)} devices in "
-                        f"{time.monotonic() - _dbt0:.2f}s"
-                    )
-                except Exception as _de:
-                    logger.warning(
-                        "[%s] [ENTRA_DIR] devices $batch owners failed "
-                        "(%s) — falling back to parallel per-device "
-                        "(asyncio.gather sem=8)",
-                        self.worker_id, _de,
-                    )
-                    _dsem = asyncio.Semaphore(8)
+            # The first registered owner of each device, eight devices at a time. (A $batch of these was refused by
+            # graph_batch before it was sent: an owner list may have more pages.)
+            _dsem = asyncio.Semaphore(8)
 
-                    async def _one_did(_did: str):
-                        async with _dsem:
-                            return _did, await _safe_fetch(
-                                f"{base}/devices/{_did}/registeredOwners",
-                                {"$top": "1", "$select": "id,displayName,userPrincipalName"},
-                            )
-
-                    _d_par_results = await asyncio.gather(
-                        *(_one_did(_d) for _d in _dids),
-                        return_exceptions=True,
-                    )
-                    for _r in _d_par_results:
-                        if isinstance(_r, tuple):
-                            _did, _o = _r
-                            _downers_by_did[_did] = _o
-
-            for d in entra_devices:
-                owners = _downers_by_did.get(d.get("id"), [])
+            async def _device_owner(device: Dict[str, Any]) -> None:
+                async with _dsem:
+                    try:
+                        owners = (await graph_client._get_again(f"{base}/devices/{device['id']}/registeredOwners", params={
+                            "$top": "1", "$select": "id,displayName,userPrincipalName"})).get("value") or []
+                    except (ProviderBudgetExhausted, ProviderTurnDeferred):
+                        raise
+                    except Exception as exc:
+                        logger.warning("[%s] [ENTRA_DIR] device %s owners → %s", self.worker_id, device["id"], exc)
+                        return _record_coverage_gap("/devices/{id}/registeredOwners", "INTUNE", exc, optional=True, relation=True,
+                                                    optional_statuses=frozenset({403, 404}))
                 if owners:
-                    d["_owner_display"] = owners[0].get("displayName")
-                    d["_owner_upn"] = owners[0].get("userPrincipalName")
+                    device["_owner_display"] = owners[0].get("displayName")
+                    device["_owner_upn"] = owners[0].get("userPrincipalName")
+
+            for result in await asyncio.gather(*(_device_owner(d) for d in entra_devices if d.get("id")), return_exceptions=True):
+                if isinstance(result, BaseException):
+                    raise result
             # Without an Intune license these answer 400 "not applicable to target tenant".
             _intune_unlicensed = frozenset({400, 403})
             comp_policies = await _safe_fetch(f"{base}/deviceManagement/deviceCompliancePolicies", category="INTUNE",
@@ -30962,7 +31324,10 @@ class BackupWorker:
         (e.g. permission lost between discovery and backup)."""
         print(f"[{self.worker_id}] [CA POLICY START] {resource.display_name}")
         definition = await graph_client.get_conditional_access_policy(resource.external_id)
-        if definition is None:
+        if definition is None:   # gone: what discovery last saw is stored, and the run says so
+            gaps = CaptureGaps()
+            gaps.add(f"Current definition of {resource.display_name}", kind="part_not_read_404")
+            await self._note_gaps(snapshot, gaps)
             cached = (resource.extra_data or {}).get("raw")
             if not cached:
                 print(f"[{self.worker_id}] [CA POLICY] policy {resource.external_id} not found and no cached copy — skipping")
@@ -31008,8 +31373,15 @@ class BackupWorker:
         returned by /recoveryKeys/{id}?$select=key — without BitlockerKey.Read.All
         we fall back to metadata-only (still useful for inventory)."""
         print(f"[{self.worker_id}] [BITLOCKER START] {resource.display_name}")
-        full = await graph_client.get_bitlocker_key_value(resource.external_id)
-        if full is None:
+        gaps = CaptureGaps()
+        try:
+            full = await graph_client.get_bitlocker_key_value(resource.external_id)
+            if not full.get("key"):
+                gaps.add("Recovery key", answered=True)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code not in (403, 404):
+                raise
+            gaps.add("Recovery key", e, ref=provider_error.note(e, "bitlocker", snapshot=snapshot.id))
             full = {
                 "id": resource.external_id,
                 "deviceId": (resource.extra_data or {}).get("device_id"),
@@ -31017,6 +31389,7 @@ class BackupWorker:
                 "createdDateTime": (resource.extra_data or {}).get("created_at"),
                 "_metadata_only": True,  # marker — no key bytes available
             }
+        await self._note_gaps(snapshot, gaps)
 
         shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(tenant.id))
         container = azure_storage_manager.get_container_name(str(tenant.id), "entra")
@@ -32142,7 +32515,9 @@ class BackupWorker:
         """Backup a single OneDrive with parallel file downloads"""
         print(f"[{self.worker_id}] [ONEDRIVE START] {resource.display_name} (drive: {resource.external_id})")
 
-        delta_token = (resource.extra_data or {}).get("delta_token")
+        permissions_owed = await self._permissions_owed(
+            resource.id, snapshot, await self._load_sharepoint_drive_deltas(resource.id))
+        delta_token = None if None in permissions_owed.values() else (resource.extra_data or {}).get("delta_token")
         print(f"[{self.worker_id}]   [FILES] Fetching drive items (paginated, delta)...")
         try:
             files = await graph_client.get_drive_items_delta(resource.external_id, delta_token)
@@ -32267,7 +32642,10 @@ class BackupWorker:
         actual_uploads = 0
         skips = {}
         failures = 0
+        gaps = CaptureGaps()
         for r in file_results:
+            if isinstance(r, dict):
+                _note_file(gaps, r)
             if isinstance(r, Exception):
                 failures += 1
                 print(f"[{self.worker_id}]   [FILE FAIL] unknown: {type(r).__name__}: {r}")
@@ -32298,6 +32676,13 @@ class BackupWorker:
         print(f"[{self.worker_id}]   [FILES] Done — {total_items} uploaded, {failed} failed, {total_bytes} bytes")
 
         new_delta = files.get("@odata.deltaLink")
+        listed_drives = _listed_drives(files.get("value", []), resource, permissions_owed, delta_token)
+        permissions_in = await self._settle_permissions(
+            graph_client, snapshot, gaps, listed_drives, permissions_owed, held=() if new_delta and not failed else listed_drives, resumed=False)
+        await self._note_gaps(snapshot, gaps)
+        for drive, sid in permissions_in.items():
+            if not await self._keep_permissions_owed(resource.id, snapshot, drive, sid):
+                new_delta = None
         if failed:
             # Honest terminal state + cursor gate. Previously this Tier-1
             # path counted failures only in the log: complete_snapshot saw
@@ -32367,9 +32752,12 @@ class BackupWorker:
         # ignore the legacy {site_id: {drive_id: tok}} nesting and
         # pass a flat {drive_id: tok} into the producer; iter_
         # sharepoint_site_all_drive_items only looks up by drive_id.
-        _new_table_drive_tokens = {} if force_full else await self._load_sharepoint_drive_deltas(
+        _new_table_drive_tokens = await self._load_sharepoint_drive_deltas(
             resource.id,
         )
+        permissions_owed = await self._permissions_owed(resource.id, snapshot, _new_table_drive_tokens)
+        if force_full:
+            _new_table_drive_tokens = {}
         _legacy_nested = delta_state.get("drive_delta_tokens_by_site") or {}
         # Flatten the legacy nested map so call sites that lookup by
         # drive_id alone (the new path) get a uniform shape.
@@ -32381,7 +32769,7 @@ class BackupWorker:
                         _legacy_flat[str(_did)] = str(_tok)
         # Merge: new table wins on conflict (more recent + atomic).
         _merged_drive_tokens: Dict[str, str] = {
-            **_legacy_flat, **_new_table_drive_tokens,
+            **_legacy_flat, **_new_table_drive_tokens, **{d: "" for d, points in permissions_owed.items() if points is None},
         }
         drive_delta_tokens_by_site: Dict[str, Dict[str, str]] = _legacy_nested
 
@@ -32391,17 +32779,30 @@ class BackupWorker:
         site_targets: List[tuple[str, str, Optional[str]]] = [
             (resource.external_id, resource.display_name, delta_token)
         ]
+        gaps = CaptureGaps()
         try:
-            subsites = await graph_client.get_sharepoint_subsites(resource.external_id) if _sp_owns_inventory else {"value": []}
-            for subsite in subsites.get("value", []):
-                subsite_id = (subsite.get("id") or "").replace(",", "/")
-                if not subsite_id:
+            # Graph lists a site's direct subsites only; theirs are asked for one level at a time.
+            parents, known = [(resource.external_id, resource.display_name)] if _sp_owns_inventory else [], {resource.external_id}
+            while parents:
+                parent_id, parent_label = parents.pop(0)
+                try:
+                    subsites = await graph_client.get_sharepoint_subsites(parent_id)
+                except Exception as exc:
+                    if parent_id == resource.external_id:
+                        raise
+                    gaps.add(f"Subsites of {parent_label}", exc, ref=provider_error.note(
+                        exc, "sharepoint_subsites", snapshot=getattr(snapshot, "id", None), sharepoint_site=parent_id))
                     continue
-                site_targets.append((
-                    subsite_id,
-                    subsite.get("displayName") or subsite.get("name") or subsite_id,
-                    subsite_delta_tokens.get(subsite_id),
-                ))
+                for subsite in subsites.get("value", []):
+                    subsite_id = (subsite.get("id") or "").replace(",", "/")
+                    if not subsite_id or subsite_id in known:
+                        continue
+                    known.add(subsite_id)
+                    # Below the first level the path tells two "Archive" apart; the first level keeps the name it always had.
+                    label = "/".join(([] if parent_id == resource.external_id else [parent_label])
+                                     + [subsite.get("displayName") or subsite.get("name") or subsite_id])
+                    site_targets.append((subsite_id, label, subsite_delta_tokens.get(subsite_id)))
+                    parents.append((subsite_id, label))
         except Exception as exc:
             _subsite_enum_failed = True
             logger.warning("Failed to enumerate SharePoint subsites for %s: %s", resource.display_name, exc)
@@ -32523,6 +32924,8 @@ class BackupWorker:
             # Per-(site, drive) delta tokens written by the multi-drive
             # producer. Shape: {site_id: {drive_id: deltaLink}}.
             "new_drive_tokens": {},
+            "listed": {},   # _settle_permissions
+            "drives": None,  # the ids of the main site's libraries, once Microsoft has listed them
         }
 
         # --- Producers ----------------------------------------------------
@@ -32547,6 +32950,8 @@ class BackupWorker:
             # Diagnostic: count what we actually enumerate + stream.
             try:
                 drives = await graph_client.list_sharepoint_site_drives(site_id)
+                if site_id == resource.external_id:
+                    stats["drives"] = {d.get("id") for d in drives}
                 print(f"[{self.worker_id}]   [SP_DRIVES] {site_label}: enumerated {len(drives)} drive(s)"
                       + (" — " + ", ".join(f"{d.get('name','?')}({d.get('driveType','?')})" for d in drives[:8]) if drives else ""))
             except Exception as exc:
@@ -32605,6 +33010,7 @@ class BackupWorker:
                     await drive_queue.put(item)
                 # A library listed without a delta token (first run, reset, resync) reports no deletions.
                 full_listings = [d for d, out in per_drive_out.items() if not per_drive_in.get(d) or out.get("resynced")]
+                stats["listed"].update({d: None if d in full_listings else seen_by_drive.get(d) or set() for d in per_drive_out})
                 if full_listings:
                     try:
                         stats["drive_tombstones"] = stats.get("drive_tombstones", 0) + \
@@ -32695,6 +33101,8 @@ class BackupWorker:
             except Exception as exc:
                 # Unknown coverage: keep leaving libraries to the drive pass (no duplicate bytes).
                 drive_urls = None
+                gaps.add(f"Libraries of {site_label} that are not document drives", exc,
+                         ref=provider_error.note(exc, "sharepoint_drives", snapshot=snapshot.id, sharepoint_site=site_id))
                 logger.warning("SharePoint drive list for %s failed: %s", site_label, exc)
 
             for lst in (lists_resp.get("value") or []):
@@ -32875,6 +33283,7 @@ class BackupWorker:
                         # record instead of logged 357 times per run.
                         stats["list_dupes"] = stats.get("list_dupes", 0) + 1
                 except Exception as exc:
+                    stats["rest_fail"] += 1   # no row, so nothing says the list was read: the next run reads it again
                     logger.warning("list-folder persist failed for %s/%s: %s", site_label, display, exc)
 
                 if is_library and not is_catalog and (drive_urls is None or _library_has_drive(lst, drive_urls)):
@@ -32885,6 +33294,8 @@ class BackupWorker:
                     # come from the drive producer, and this REST pass adds
                     # the list-item columns on top. So do libraries Graph
                     # never lists as drives (Site Assets, Style Library).
+                    if drive_urls is None:
+                        sp_lists_incomplete.add((site_id, lst_id))   # not known: read it next run
                     continue
                 if not (sp_hostname and sp_site_web_url):
                     logger.warning("Cannot derive SP site URL for %s, skipping list items", site_label)
@@ -33012,6 +33423,7 @@ class BackupWorker:
                 except Exception as exc:
                     logger.warning("SharePoint deletion record for %s failed: %s", item.get("id"), exc)
             if isinstance(r, dict):
+                _note_file(gaps, r)
                 if r.get("success"):
                     stats["drive_ok"] += 1
                     stats["drive_bytes"] += r.get("size", 0)
@@ -33025,6 +33437,8 @@ class BackupWorker:
                           f"reason={r.get('reason','no reason')}")
 
         async def rest_item(work):
+            if work["row"].get("Attachments") is True:
+                gaps.add(f"Attached files of item {work['row'].get('Id')} in list {work['list_display']}", kind="not_supported")
             try:
                 await self._backup_sp_rest_row(
                     resource=resource,
@@ -33085,6 +33499,17 @@ class BackupWorker:
             # After the marks: an own list row identical to its base row is dropped there.
             await self._finish_sp_overlay(snapshot.id, sp_overlay)
 
+        # A library that owes something and was not listed is gone, or cannot be listed. Its files are asked for all the same:
+        # they stay named while they are owed, and Microsoft's "not found" ends it. In a divided site the first part does this,
+        # for a library that no part has.
+        _elsewhere = set() if _sp_allowed_drive_ids is None else stats["drives"] if _sp_owns_inventory else None
+        if _elsewhere is not None:
+            stats["listed"].update({d: set() for d in permissions_owed if d not in stats["listed"] and d not in _elsewhere})
+        _sp_advance_tokens = sharepoint_advanceable_drive_tokens(stats)
+        permissions_in = await self._settle_permissions(
+            graph_client, snapshot, gaps, stats["listed"], permissions_owed, resumed=_sp_earlier_files,
+            held=set(stats["listed"]) - {d for per_drive in _sp_advance_tokens.values() for d in per_drive})
+        await self._note_gaps(snapshot, gaps, str((_PARTITION_LEASE_CTX.get() or {}).get("partition_id") or "site"))
         total_items = stats["drive_ok"] + stats["list_folders"] + stats["rest_rows"]
         total_bytes = stats["drive_bytes"] + stats["rest_bytes"]
 
@@ -33188,7 +33613,6 @@ class BackupWorker:
         # demonstrated problem.
         # Per drive (2026-11-06): a drive failure holds back only that drive's cursor; see
         # sharepoint_advanceable_drive_tokens. enum_fail still holds back every drive.
-        _sp_advance_tokens = sharepoint_advanceable_drive_tokens(stats)
         if _sp_cursor_blocking:
             print(f"[{self.worker_id}] [SHAREPOINT] {_sp_cursor_blocking} drive/enumeration "
                   f"failure(s) — NOT advancing the delta cursor of drive(s) "
@@ -33198,8 +33622,12 @@ class BackupWorker:
             print(f"[{self.worker_id}] [SHAREPOINT] {_sp_rest_fail} list/REST file(s) failed "
                   f"but the drive delta is unaffected — "
                   f"advancing drive delta cursors")
+        for _drive_id, _sid in permissions_in.items():
+            if not await self._keep_permissions_owed(resource.id, snapshot, _drive_id, _sid):
+                for _per_drive in _sp_advance_tokens.values():
+                    _per_drive.pop(_drive_id, None)
         for _site_id_key, _per_drive in _sp_advance_tokens.items():
-            for _drive_id, _tok in _per_drive.items():
+            for _drive_id, _tok in list(_per_drive.items()):
                 await self._upsert_sharepoint_drive_delta(
                     resource.id, str(_drive_id), str(_tok),
                 )
@@ -34609,7 +35037,7 @@ class BackupWorker:
     def get_power_bi_client(self, tenant: Tenant) -> PowerBIClient:
         return PowerBIClient(
             tenant_id=tenant.external_tenant_id or settings.EFFECTIVE_POWER_BI_TENANT_ID,
-            refresh_token=PowerBIClient.get_refresh_token_from_tenant(tenant),
+            refresh_token=PowerBIClient.get_refresh_token_from_tenant(tenant), patience=600.0,
         )
 
     def get_power_platform_client(self, tenant: Tenant) -> PowerPlatformClient:
@@ -34969,12 +35397,15 @@ class BackupWorker:
 
         try:
             threads = await graph_client.get_group_threads(group_id)
+        except ProviderBudgetExhausted:
+            raise
         except Exception as exc:   # the callers log it and go on: the run must not say it is complete
             if refused_for_good(_http(exc)):
                 await self._patch_snapshot_extra_data(snapshot.id, {"group_post_attachments": {
                     "stored": 0, "refused": [f"all group posts (HTTP {_http(exc)})"], "left": 0}})
             else:
                 await _partial(f"group mailbox not read: {type(exc).__name__}")
+            exc.gap_noted = True
             raise
         thread_list = threads.get("value", []) or []
 

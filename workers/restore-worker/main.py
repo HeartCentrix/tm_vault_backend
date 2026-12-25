@@ -7121,7 +7121,7 @@ class RestoreWorker:
     def get_power_bi_client(self, tenant: Tenant) -> PowerBIClient:
         return PowerBIClient(
             tenant_id=tenant.external_tenant_id or settings.EFFECTIVE_POWER_BI_TENANT_ID,
-            refresh_token=PowerBIClient.get_refresh_token_from_tenant(tenant),
+            refresh_token=PowerBIClient.get_refresh_token_from_tenant(tenant), patience=600.0,
         )
 
     async def update_job_status(

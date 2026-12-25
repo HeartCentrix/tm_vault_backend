@@ -573,11 +573,11 @@ def _flaky_reply_graph(readable_bad=lambda: False, failure_status=403):
     return _Graph(), batched
 
 
-def _drain(graph, extra):
+def _drain(graph, extra, **more):
     return asyncio.run(_bw.drain_team_channels(
         "w", SimpleNamespace(id=uuid.uuid4(), display_name="Team", extra_data=extra),
         SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4(), backend_id=None),
-        graph, "team", [{"id": "c1", "displayName": "General"}]))
+        graph, "team", [{"id": "c1", "displayName": "General"}], **more))
 
 
 def test_an_unreadable_reply_chain_is_retried_then_recorded_inaccessible(monkeypatch):
@@ -792,3 +792,58 @@ def test_a_big_channel_keeps_the_roots_a_throttled_turn_stored(monkeypatch):
     # dates from the snapshot's first turn, not this one.
     mark = datetime.strptime(stored.extra_data["channel_modified_since"]["b"], "%Y-%m-%dT%H:%M:%SZ")
     assert mark <= started
+
+
+def test_replies_recorded_inaccessible_are_named_by_every_run_until_they_can_be_read(monkeypatch):
+    """After the third refusal the channel settled COMPLETED and no run said again that these replies are in no backup."""
+    stored, rows = SimpleNamespace(extra_data={"channel_history_listed": {"c1": True}}), []
+    _env(monkeypatch, stored, rows)
+    state = {"ok": False}
+    graph, _ = _flaky_reply_graph(lambda: state["ok"])
+
+    def named(listed=()):
+        gaps = _bw.CaptureGaps()
+
+        async def changed(team_id, ch_id, delta_token=None, modified_since=None):
+            return {"value": [{"id": i} for i in listed], "@odata.deltaLink": "dl"}
+
+        graph.get_channel_messages = changed
+        _, _, failed = _drain(graph, dict(stored.extra_data), gaps=gaps)
+        return failed, gaps.note(), gaps.owed
+
+    for _ in range(2):
+        failed, note, _ = named(["bad"])
+        assert failed and note == {}   # still asked for: the channel is PARTIAL
+    refused = {"capture_gaps": {"part_not_read_403": {"count": 1, "names": ["Replies in channel General"]}}}
+    assert named(["bad"]) == ([], refused, 0)
+    assert named() == ([], refused, 0)   # a quiet run
+    state["ok"] = True
+    assert named(["bad"]) == ([], {}, 0) and not stored.extra_data["channel_reply_inaccessible"]
+
+
+@pytest.mark.parametrize("status,size,kind", [(404, 3, "part_not_read_404"), (200, 99_000_000, "too_large")])
+def test_a_channel_picture_left_out_is_named(monkeypatch, status, size, kind):
+    stored, rows = SimpleNamespace(extra_data={"channel_history_listed": {"c1": True}}), []
+    _env(monkeypatch, stored, rows)
+    request = httpx.Request("GET", "https://graph.microsoft.com/v1.0/x")
+
+    class _Graph:
+        async def list_channel_messages(self, team_id, ch_id):
+            return {"value": [{"id": "m1", "body": {"content": '<img src="https://graph/hostedContents/h1/$value">'}}], "@odata.deltaLink": "dl"}
+
+        async def batch(self, requests):
+            return {r.id: SimpleNamespace(status=200, body={"value": []}) for r in requests}
+
+        async def get_hosted_content(self, ch_id, mid, hc_id, url=None):
+            if status != 200:
+                raise httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(status, request=request))
+
+            async def stream():
+                yield b"x"
+            return stream(), "image/png", size
+
+    gaps = _bw.CaptureGaps()
+    _, _, failed = _drain(_Graph(), dict(stored.extra_data), gaps=gaps)
+    assert not failed and [r.external_id for r in rows] == ["m1"] and gaps.owed == 0
+    ((found, row),) = gaps.note()["capture_gaps"].items()
+    assert found == kind and row["count"] == 1 and "Picture in channel General" in row["names"][0]

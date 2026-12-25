@@ -58,3 +58,22 @@ async def test_a_group_whose_threads_cannot_be_listed(group, status, refused):  
     graph.down = status
     await group.run(graph)
     assert group.partial == (not refused) and group.refused == refused
+
+
+async def test_the_end_of_the_turns_budget_is_no_gap_of_the_group(group, bw, store, monkeypatch):  # noqa: F811
+    """And a listing that failed says it was noted, so the group does not name it a second time."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from shared.provider_runtime import ProviderBudgetExhausted
+    worker = bw.BackupWorker.__new__(bw.BackupWorker)
+    worker.worker_id, worker._stamp_snapshot_degraded, worker._patch_snapshot_extra_data = "test", AsyncMock(), AsyncMock()
+    monkeypatch.setattr(bw, "async_session_factory", store.factory)
+    scope = await store.new_scope()
+    for error, noted in ((ProviderBudgetExhausted("spent"), False), (RuntimeError("reset"), True)):
+        async with store.factory() as s:
+            args = [await s.get(m, i) for m, i in ((models.Resource, store.resource), (models.Tenant, store.tenant),
+                                                   (models.Snapshot, scope.snapshot_id))]
+        with pytest.raises(type(error)) as raised:
+            await worker.backup_group_mailbox_content(*args, SimpleNamespace(get_group_threads=AsyncMock(side_effect=error)))
+        assert getattr(raised.value, "gap_noted", False) == noted and worker._stamp_snapshot_degraded.await_count == noted
