@@ -309,6 +309,8 @@ async def test_objects_that_can_never_be_read_do_not_hide_a_loss_that_is_over(st
         if n == 12:
             await due_again(store, hours=1)   # the first ones are due again
         await settle_content_marks(store.factory, volumes)
+        if n == 0:   # by age, whatever they are
+            assert (ids[14], "lost") in await marks(store)
     assert await marks(store) == {(one, "suspect") for one in ids[:14]}
 
 
@@ -355,6 +357,10 @@ async def test_known_losses_nearby_do_not_hide_that_the_container_is_there(store
     async with store.factory.begin() as session:
         await session.execute(text("UPDATE chat_catalogue_pins SET owner_kind = 'lost' WHERE id = ANY(:ids)"), {"ids": ids[1:11]})
     assert await prove_content_lost(store.factory, volumes, ids[11])
+    async with store.factory.begin() as session:   # deleted on purpose, maybe not yet everywhere: no witness
+        await session.execute(text("UPDATE chat_blob_objects SET state = 'DELETED' WHERE id = :id"), {"id": ids[0]})
+    with pytest.raises(Exception, match="stored objects of this container"):
+        await prove_content_lost(store.factory, volumes, ids[11])
 
 
 async def test_a_file_no_pass_can_read_to_its_end_waits_a_day(store):
@@ -516,9 +522,11 @@ async def test_a_lost_file_microsoft_refuses_is_named_at_once_and_asked_for_week
     complete(user, STORED)
 
 
-async def test_a_lost_file_microsoft_does_not_answer_for_now_is_asked_for_by_every_run(store, lost):
-    """The chat stays complete with what it has; the loss stays known."""
-    lost.serve((503, "serviceNotAvailable"))
+@pytest.mark.parametrize("answer", [(503, "serviceNotAvailable"), *((status, code, inner, {"Retry-After": "120"}) for status, code, inner in (
+    (429, "activityLimitReached", None), (403, "accessDenied", None), (404, "itemNotFound", None), (423, "notAllowed", "resourceLocked")))])
+async def test_a_lost_file_microsoft_does_not_answer_for_now_is_asked_for_by_every_run(store, lost, answer):
+    """The chat stays complete with what it has; the loss stays known. A refusal that asks to wait is no verdict."""
+    lost.serve(answer)
     for _ in range(2):
         await lost.run()
         complete(lost)
@@ -613,6 +621,45 @@ async def test_two_captures_may_bring_the_same_lost_bytes_back_at_once(store, lo
                                                session_factory=store.factory, **source) and len(lost.storage.uploads) == uploads
     async with store.factory() as session:   # a running capture owns it: the clean-up may not take it away before it is staged
         assert (await session.get(models.ChatBlobObject, gone)).capture_attempt_id == leases[0].attempt_id
+
+
+async def test_a_capture_that_lost_its_lease_brings_nothing_back(store, lost, tmp_path, monkeypatch):
+    """Another worker has the chat by then: its mark stays, and this capture ends instead of storing the file elsewhere."""
+    import hashlib
+    from shared.chat_capture_storage import restore_lost_content
+    from shared.chat_catalogue import ChatCatalogueConflict
+    (tmp_path / "f").write_bytes(b"bytes")
+    spooled = SimpleNamespace(path=str(tmp_path / "f"), size=5, sha256=hashlib.sha256(b"bytes").hexdigest())
+    scope, (gone, _) = await store.new_scope(), *(await marks(store))
+    lease, upload = await store.begin(scope), type(lost.storage).upload_from_file
+
+    async def slow(self, *args, **kwargs):
+        info = await upload(self, *args, **kwargs)
+        async with store.factory.begin() as session:
+            await session.execute(text("UPDATE chat_capture_attempts SET expires_at = now() - interval '1 second' WHERE id = :id"), {"id": lease.attempt_id})
+        return info
+    monkeypatch.setattr(type(lost.storage), "upload_from_file", slow)
+    with pytest.raises(ChatCatalogueConflict):
+        await restore_lost_content(object_id=gone, scope=scope, lease=lease, spooled=spooled, storage=lost.storage, session_factory=store.factory,
+                                   source_drive_id="d", source_item_id="plan", source_etag="v", source_ctag=None)
+    assert await marks(store) == {(gone, "lost")}
+
+
+async def test_a_good_object_with_the_same_bytes_comes_before_a_lost_one(store, lost):
+    from shared.chat_capture_storage import same_content_object
+    (gone, _), = await marks(store)
+    scope, good = await store.new_scope(), uuid4()
+    lease = await store.begin(scope)
+    async with store.factory.begin() as session:
+        obj = await session.get(models.ChatBlobObject, gone)
+        same = {"sha256": obj.sha256, "size": obj.size, "encrypted": False}
+        found = (await session.execute(same_content_object(scope, **same, or_lost=True))).one()
+        assert (found[0].id, found.lost) == (gone, True) and await session.scalar(same_content_object(scope, **same)) is None
+        session.add(models.ChatBlobObject(id=good, tenant_id=obj.tenant_id, backend_id=obj.backend_id, container=obj.container, path=obj.path + "-2",
+            sha256=obj.sha256, size=obj.size, state="LIVE", capture_attempt_id=lease.attempt_id))
+        await session.flush()
+        found = (await session.execute(same_content_object(scope, **same, or_lost=True))).one()
+        assert (found[0].id, found.lost) == (good, False)
 
 
 async def test_what_a_mark_means(store, lost):
