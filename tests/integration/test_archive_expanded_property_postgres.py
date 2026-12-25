@@ -204,12 +204,12 @@ CHANGING = [*range(FIRST, FIRST + int(os.getenv('ARCHIVE_PROPERTY_CHANGING', '3'
 
 
 async def lost_a_tenth(store):
-    """The last run FAILED: does it really find less than nine tenths of what the last listings of its measure named?"""
+    """The last run FAILED: do its last ordinary listings really name less than nine tenths of what those of its measure named?"""
     async with store.factory() as db:
         now, measure = (await db.execute(text("""SELECT s.id, CAST(s.extra_data->'archive_capture'->>'prior_snapshot_id' AS uuid) FROM snapshots s ORDER BY s.created_at DESC LIMIT 1"""))).one()
         found, named = [await db.scalar(text(f"""SELECT count(DISTINCT i.external_id) FROM archive_item_work i JOIN archive_folder_work f ON f.snapshot_id=i.snapshot_id
-            AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation AND f.state<>'excluded' WHERE i.snapshot_id=:s {more}"""), {'s': s})
-            for s, more in ((now, ''), (measure, "AND i.page_ordinal>=0 AND i.state='stored'"))]
+            AND f.scope_key=i.scope_key AND f.scope_generation=i.scope_generation AND f.state<>'excluded' WHERE i.snapshot_id=:s AND i.page_ordinal>0 {more}"""), {'s': s})
+            for s, more in ((now, ''), (measure, "AND i.state='stored'"))]
     return found * 10 < named * 9
 
 

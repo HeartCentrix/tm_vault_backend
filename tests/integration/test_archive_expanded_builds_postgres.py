@@ -259,6 +259,57 @@ async def test_items_only_the_first_listing_named_are_no_measure_for_the_next_ru
         assert run.status == status, getattr(run, 'error', None)
 
 
+@pytest.mark.parametrize('elsewhere', [{}, {'/X': (x.AUX1, 1)}], ids=['one mailbox', 'two mailboxes'])
+@pytest.mark.parametrize('later', ['times out', 'HTTP 500', 'names no more', 'the second listing names fewer', 'three of 18 are deleted'])
+async def test_the_90_percent_check_ends_as_on_a64217d6(store, monkeypatch, worker_module, later, elsewhere):
+    """The first backup holds 21 items, 3 of them named by the added question only. What it says later is no measure: neither is the
+    archive smaller when it fails, nor whole because of what it names when items are really gone."""
+    ends = {}
+    for name in ('a64217d6', 'this'):
+        for run in range(4):
+            source = with_calendar(8, **elsewhere)
+            if run and later == 'names no more':
+                source.calendar = {'/Calendar': ((0, 1), (0, 1), (1,), (0, 1))}
+            elif run and later == 'the second listing names fewer':
+                source.calendar = {'/Calendar': ((0, 1), (0,), (1,), (0, 1))}
+            elif run and later == 'three of 18 are deleted':
+                source.tree['/Inbox'] = (MAIN, 5)
+            elif run:
+                source.fails = {x.CALENDAR + x.TRACKED: x.timeout if later == 'times out' else x.server_error}
+            ends.setdefault(name, []).append(await backup(store, monkeypatch, worker_module, source, name))
+        async with store.factory.begin() as db:     # the next build starts from nothing too
+            await db.execute(text("UPDATE snapshots SET status='FAILED'"))
+    old, new = [[run.status for run in ends[name]] for name in ('a64217d6', 'this')]
+    if later == 'three of 18 are deleted':      # over several mailboxes a64217d6 has the gap as a reason; here is none left, and an archive that shrank without one is refused
+        assert old[1:] == ['PARTIAL' if elsewhere else 'FAILED'] * 3 and new[1:] == ['FAILED'] * 3
+        return
+    assert new == ['COMPLETED', *old[1:]] and set(old[1:]) == {'PARTIAL'}, getattr(ends['this'][1], 'error', None)
+    for a, b in zip(ends['a64217d6'][1:], ends['this'][1:]):
+        assert set(a.stored) <= set(b.stored)
+
+
+async def test_of_two_equal_measures_the_fuller_backup_is_the_source(store, monkeypatch, worker_module):
+    """The run of a64217d6 in between lacks the 3 items of the added question: they are copied from the backup before it."""
+    assert [(await backup(store, monkeypatch, worker_module, with_calendar(60), name)).result['new_item_count'] for name in ('this', 'a64217d6', 'this')] == [73, 0, 0]
+
+
+async def test_only_stored_items_are_left_out_of_the_measure(store, monkeypatch, worker_module):
+    source = x.calendar(tracked=(0, 1, 3, 4))
+    source.refuses = {'i.Calendar.4': 'ErrorInternalServerError'}       # not in the backup, so not in its size either
+    run = await backup(store, monkeypatch, worker_module, source, 'this')
+    assert (len(run.stored), run.kept['items_left_out']) == (4, 1)
+
+
+@pytest.mark.parametrize('other', ['/C', '/D'])         # its key sorts before the calendar's, and after it
+async def test_an_item_that_another_folder_lists_stays_in_the_measure(store, monkeypatch, worker_module, other):
+    source = x.calendar(first=(0, 1), second=(0, 1), delta=(1,), tracked=(0, 1, 3))
+    source.tree[other] = (MAIN, 1)
+    plain = source.items_of
+    source.items_of = lambda key, path, listing=0: [{**item, 'id': 'i.Calendar.3'} for item in plain(key, path, listing)] if path == other else plain(key, path, listing)
+    run = await backup(store, monkeypatch, worker_module, source, 'this')
+    assert 'i.Calendar.3' in run.stored and 'items_left_out' not in run.kept
+
+
 @pytest.mark.parametrize('name', ['731bba0e', 'a64217d6'])
 async def test_an_older_build_measures_itself_against_that_backup_as_before(store, monkeypatch, worker_module, name):
     assert (await backup(store, monkeypatch, worker_module, first_names_two_more(36), 'this')).status == 'PARTIAL'

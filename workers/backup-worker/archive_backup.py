@@ -2033,7 +2033,7 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
         summary = await ledger.summary(census_only=True)
         await ledger.log_folder_gaps(summary)
         floor = getattr(settings, 'ARCHIVE_MIN_COVERAGE_PCT', 90)
-        coverage = 100 * summary['items_enumerated'] / baseline if baseline else None
+        coverage = 100 * (summary['items_enumerated'] - await ledger.left_out()) / baseline if baseline else None
         several = summary.get('several_mailboxes')
         if baseline and floor > 0 and coverage < floor:
             # An archive that shrank without a word is refused. One over several mailboxes that can name folders it did not
