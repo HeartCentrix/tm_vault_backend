@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import random
 import re
 from uuid import uuid4
 
@@ -944,6 +945,86 @@ async def test_incremental_retries_attachments_its_partial_history_never_capture
     assert await _heal(db, rid, target, job) == ["b", "d", "e"]   # d: its throttled download is fetched again
     assert await _heal(db, rid, target, job, folder_ids=["F1"]) == ["b", "d"]   # a shard heals its own folders
     assert len(await _heal(db, rid, target, job, limit=1)) == 1
+
+
+_GAPS_AS_BEFORE = """
+    SELECT e.external_id FROM snapshot_items_effective(:s) e
+     WHERE e.item_type = 'EMAIL' AND e.metadata->>'attachments_skipped' IS NULL
+       AND (CAST(:f AS text) IS NULL OR e.metadata->'raw'->>'parentFolderId' = :f)
+       AND (((e.metadata->'raw'->>'hasAttachments' = 'true' OR e.metadata->'raw'->>'_tmvAttachmentHint' IS NOT NULL)
+             AND e.external_id NOT IN (SELECT COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1))
+                 FROM snapshot_items_effective(:s) a WHERE a.item_type = 'EMAIL_ATTACHMENT'))
+         OR e.external_id IN (SELECT COALESCE(u.parent_external_id, split_part(u.external_id, '::', 1))
+                 FROM snapshot_items_effective(:s) u WHERE u.item_type = 'EMAIL_ATTACHMENT' AND u.metadata->>'resolved' = 'false'
+                  AND COALESCE(u.metadata->>'permanent', '') <> 'true'
+                  AND COALESCE(u.metadata->>'attachment_kind', '') NOT LIKE '%referenceAttachment'))"""
+
+
+async def test_the_gaps_found_are_the_same_as_with_the_older_query(db):
+    from shared.mail_snapshot_reuse import _gap_messages
+    rng, found = random.Random(210), 0
+    for _ in range(12):
+        rid = await db.resource()
+        base, _ = await db.snapshot(rid, models.SnapshotStatus.PARTIAL)
+        prior, _ = await db.snapshot(rid, models.SnapshotStatus.PARTIAL, overlay_base_id=base)
+        rows, removed = [], []
+        for sid in (base, prior):
+            for n in range(60):
+                if rng.random() < .3:
+                    continue
+                mid = f"m{n}"
+                raw = {"id": mid, "parentFolderId": rng.choice(["F1", "F2"]), "hasAttachments": rng.random() < .6}
+                if rng.random() < .2:
+                    raw["_tmvAttachmentHint"] = {"minimum": 1}
+                rows.append((sid, "EMAIL", mid, None, {"raw": raw, **({"attachments_skipped": "x"} if rng.random() < .1 else {})}))
+                for k in range(rng.choice([0, 0, 1, 2])):       # some of a message that is not there, some without the parent's column
+                    of = mid if rng.random() < .9 else f"gone{n}"
+                    meta = {"resolved": rng.random() < .6, **({"permanent": True} if rng.random() < .2 else {}),
+                            **({"attachment_kind": "#microsoft.graph.referenceAttachment"} if rng.random() < .2 else {})}
+                    rows.append((sid, "EMAIL_ATTACHMENT", f"{of}::{sid.hex[:4]}{k}", of if rng.random() < .7 else None, meta))
+                if sid == prior and rng.random() < .2:
+                    removed.append(("EMAIL", f"m{rng.randrange(60)}"))
+        async with db.factory.begin() as session:
+            for sid, kind, ext, parent, meta in rows:
+                session.add(models.SnapshotItem(snapshot_id=sid, tenant_id=db.tenant, backend_id=db.backend, item_type=kind, external_id=ext,
+                                                parent_external_id=parent, name="n", folder_path="Inbox", extra_data=meta))
+            for kind, ext in set(removed):
+                await session.execute(text("INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) VALUES (:s, :k, :e)"),
+                                      {"s": prior, "k": kind, "e": ext})
+        async with db.factory() as session:
+            for sid in (base, prior):
+                for folder in (None, "F1"):
+                    before = sorted(await session.scalars(text(_GAPS_AS_BEFORE), {"s": sid, "f": folder}))
+                    now = sorted(m["id"] for m in await _gap_messages(session, sid, folder_ids=folder and [folder], limit=1000))
+                    assert now == before
+                    assert len(await _gap_messages(session, sid, folder_ids=folder and [folder], limit=3)) == min(3, len(before))
+                    found += len(before)
+    assert found > 200
+
+
+def _rows_handled(plan):
+    """Rows that all steps of an executed plan passed on, read again or compared."""
+    loops = plan["Actual Loops"]
+    return (loops * (plan["Actual Rows"] + plan.get("Rows Removed by Join Filter", 0) + plan.get("Rows Removed by Filter", 0))
+            + sum(_rows_handled(p) for p in plan.get("Plans", ())))
+
+
+async def test_the_gap_query_of_a_large_mailbox_compares_no_message_with_every_attachment(db):
+    """1,000,000 messages with 200,000 attachments: not finished after 13 minutes, and that turn has no time limit."""
+    from sqlalchemy import event
+    from shared.mail_snapshot_reuse import _gap_messages
+    n = 10000
+    _, _, prior = await _large_history(db, n)
+    asked = []
+    event.listen(db.factory.kw["bind"].sync_engine, "before_cursor_execute",
+                 lambda c, cursor, statement, params, context, many: asked.append((statement, params)))
+    async with db.factory() as session:
+        await session.execute(text("SET LOCAL work_mem = '64kB'"))      # the list of attachments does not fit
+        await _gap_messages(session, prior)
+        connection = (await (await session.connection()).get_raw_connection()).driver_connection
+        for statement, params in [q for q in asked if "snapshot_items" in q[0]]:
+            plan = (await connection.fetchval("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + statement, *params))[0]["Plan"]
+            assert (handled := _rows_handled(plan)) < 120 * n, f"each message was compared with every attachment: {handled}"
 
 
 async def _extra(db, sid):

@@ -200,19 +200,25 @@ def _retryable_gap(a):
 
 
 async def _gap_messages(session, prior_id, *, folder_ids=None, limit=1000):
+    from shared.database import _EFFECTIVE_ITEMS
     p = {"prior": str(prior_id), "lim": int(limit), "whitelist": folder_ids is not None,
          "fids": [str(f) for f in (folder_ids or []) if f]}
-    m = nul_safe_metadata("e")
+    m, a = nul_safe_metadata("e"), "e"
+    shown = "(" + _EFFECTIVE_ITEMS.format(snapshot="CAST(:prior AS uuid)", fence=" OFFSET 0") + ") e"
+    # Messages and attachments grouped by message, not joined: for a snapshot the planner does not know, or whose
+    # attachments do not fit into work_mem, it compared every message with every attachment (hours, for a large mailbox).
+    ids = (await session.scalars(text(
+        f"SELECT id FROM (SELECT e.external_id AS id, true AS message, ({m}->'raw'->>'hasAttachments') = 'true' "
+        f"      OR {m}->'raw'->>'_tmvAttachmentHint' IS NOT NULL AS has_files, false AS gap "
+        f"    FROM {shown} WHERE e.item_type = 'EMAIL' AND ({m}->>'attachments_skipped') IS NULL "
+        f"    AND (NOT :whitelist OR ({m}->'raw'->>'parentFolderId') = ANY(CAST(:fids AS TEXT[]))) "
+        f"  UNION ALL SELECT {_parent(a)}, false, false, {_retryable_gap(a)} FROM {shown} WHERE e.item_type = 'EMAIL_ATTACHMENT') x "
+        "GROUP BY id HAVING bool_or(message) AND (bool_or(gap) OR bool_or(has_files) AND bool_and(message)) LIMIT :lim"), p)).all()
+    if not ids:
+        return []
     rows = await session.scalars(text(
-        f"SELECT {m}->'raw' FROM snapshot_items_effective(CAST(:prior AS uuid)) e "
-        f"WHERE e.item_type = 'EMAIL' AND ({m}->>'attachments_skipped') IS NULL "
-        f"AND (NOT :whitelist OR ({m}->'raw'->>'parentFolderId') = ANY(CAST(:fids AS TEXT[]))) "
-        f"AND (((({m}->'raw'->>'hasAttachments') = 'true' OR {m}->'raw'->>'_tmvAttachmentHint' IS NOT NULL) AND e.external_id NOT IN (SELECT {_parent('a')} "
-        "    FROM snapshot_items_effective(CAST(:prior AS uuid)) a WHERE a.item_type = 'EMAIL_ATTACHMENT' "
-        f"    AND {_parent('a')} IS NOT NULL)) "
-        f"  OR e.external_id IN (SELECT {_parent('u')} FROM snapshot_items_effective(CAST(:prior AS uuid)) u "
-        f"    WHERE u.item_type = 'EMAIL_ATTACHMENT' AND {_retryable_gap('u')})) "
-        "LIMIT :lim"), p)
+        f"SELECT {m}->'raw' FROM {shown} WHERE e.item_type = 'EMAIL' AND e.external_id = ANY(CAST(:ids AS TEXT[]))"),
+        {"prior": p["prior"], "ids": ids})
     return [r for r in rows if isinstance(r, dict)]
 
 
