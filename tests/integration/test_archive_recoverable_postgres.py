@@ -6,12 +6,14 @@ work-with-archive-mailboxes). There it is called ``archiverecoverableitemsroot``
 Whatever happens to the tree, the archive itself is read, compared, checked and published as without it: AS_WITHOUT."""
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from uuid import uuid4
 import asyncio
 
 import pytest
 from sqlalchemy import select, text
 
 import shared.archive_recoverable as recoverable_items
+import test_archive_capture_postgres as capture
 import test_archive_expanded_builds_postgres as builds
 import test_archive_expanded_postgres as x
 import test_archive_runner_postgres as runner
@@ -26,9 +28,17 @@ from test_archive_runner_postgres import store
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(900)]
 
+
+@pytest.fixture(autouse=True)
+async def as_production(store):
+    """The database refuses a backup that points at a PARTIAL one without saying so."""
+    await capture._with_reuse_rule(store)
+
 BOX = {'/Inbox': (MAIN, 40), '/Notes': (MAIN, 4)}
 RI = {'Calendar Logging': [], 'Deletions': ['d1', 'd2', 'd3'], 'Purges': ['p1', 'p2'], 'SubstrateHolds': [], 'Versions': []}
 NOT_SHOWN, REFUSED, LEFT = 'archive_recoverable_not_given', 'archive_recoverable_refused', 'archive_recoverable_left'
+OPEN = ("The archive's mail is complete, only its Recoverable Items are open: not all of them were read in this backup, "
+        "and the next backup goes on with the rest")
 
 
 class Dumpster(x.Expanded):
@@ -396,7 +406,7 @@ async def test_an_auxiliary_mailbox_whose_last_folder_is_deleted_is_still_asked(
         assert (b.status, b.gaps, len(dumped(b.stored)), len(b.exported)) == ('COMPLETED', [], 28, exported)
     for listing, tree, note in ((timeout, timeout, LEFT), (x.missing, timeout, LEFT), (x.missing, x.missing, NOT_SHOWN)):     # named, and what it held is kept
         b = await go(store, monkeypatch, worker_module, Dumpster(left, now, fails={AUX1: listing, AUX1 + '/Aux1-root/childFolders': tree}))
-        assert (b.status, b.gaps, len(dumped(b.stored))) == ('COMPLETED', [(note, 1, 0, ['/Recoverable Items'])], 28)
+        assert (b.status, b.gaps, len(dumped(b.stored))) == ('PARTIAL' if note == LEFT else 'COMPLETED', [(note, 1, 0, ['/Recoverable Items'])], 28)
     for fails in ({AUX1: x.missing}, {}):       # a refused list does not close the way there
         b = await go(store, monkeypatch, worker_module, Dumpster(left, now, fails=fails))
         assert (b.status, b.gaps, len(dumped(b.stored)), b.exported) == ('COMPLETED', [], 28, [])
@@ -590,6 +600,9 @@ async def test_whatever_the_tree_answers_the_archive_itself_is_published_as_with
     expected = await as_without(store, monkeypatch, worker_module, *[SHAPES[shape](tree) for tree in DAYS[days]])
     for tree, before in zip(DAYS[days], expected, strict=True):
         b = await go(store, monkeypatch, worker_module, SHAPES[shape](tree))
+        if b.status == 'PARTIAL':       # only the tree is open: a full inventory of the archive itself all the same
+            assert shape == 'timeout' and b.reason == OPEN and before[0] == 'COMPLETED'
+            before = ('PARTIAL', before[1], 1, before[3])
         assert said(b) == before
         if b.status != 'FAILED' and b.shown is not None:
             assert {i for i, mark in b.shown if not mark} == own(b)
@@ -642,7 +655,7 @@ async def test_a_recovered_item_is_not_taken_from_the_tree_of_the_last_backup(st
     await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {**RI, 'Deletions': ['i.Inbox.40']}}))
     b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 41), '/Notes': (MAIN, 4)}, {MAIN: {**RI, 'Deletions': []}},
                                                              fails={} if read else {MAIN + '/M-ri.Deletions/items': timeout}))
-    assert (b.status, b.stored['i.Inbox.40'], b.exported, len(own(b)), dumped(b.stored)) == ('COMPLETED', ('/Inbox', None, False), ['i.Inbox.40'], 45, {'p1', 'p2'})
+    assert (b.status, b.stored['i.Inbox.40'], b.exported, len(own(b)), dumped(b.stored)) == ('COMPLETED' if read else 'PARTIAL', ('/Inbox', None, False), ['i.Inbox.40'], 45, {'p1', 'p2'})
     assert b.gaps == ([] if read else [(LEFT, 1, 0, ['/Recoverable Items/Deletions'])])
 
 
@@ -660,7 +673,7 @@ async def test_an_item_seen_in_both_places_in_one_run_is_kept_once_where_the_arc
     assert (b.status, b.gaps, b.stored['i.Inbox.39'], len(b.stored), b.exported.count('i.Inbox.39')) == ('COMPLETED', [], ('/Inbox', None, False), 47, 1)
 
 
-# --- what Microsoft does not give, and what the share does not reach: a note, never a status (review 3, 4, 5, 10) ---------------
+# --- what Microsoft does not give is a note, what the share does not reach makes the backup PARTIAL (review 3, 4, 5, 10) ---------
 
 
 @pytest.mark.parametrize('changes,status', [({'recoverable': {}}, None), ({'fails': {ROOT_LIST: http(403)}}, 403), ({'fails': {ROOT_LIST: x.missing}}, 404)],
@@ -683,7 +696,7 @@ async def test_a_question_microsoft_does_not_answer_is_left_to_the_next_backup(s
     await go(store, monkeypatch, worker_module, Dumpster())
     b = await go(store, monkeypatch, worker_module, Dumpster(fails={question: answer}))
     left = (2, ['/Recoverable Items/Purges']) if 'Purges' in question else (0, ['/Recoverable Items'])
-    assert (b.status, b.reason, b.stamp, b.is_point, b.gaps) == ('COMPLETED', None, 2, True, [(LEFT, 1, *left)])
+    assert (b.status, b.reason, b.stamp, b.is_point, b.gaps) == ('PARTIAL', OPEN, 1, True, [(LEFT, 1, *left)])
     assert b.api['archiveProviderGaps'][0]['side'] == 'backup'
     assert len(own(b)) == 44 and len(dumped(b.stored)) == 5 and b.exported == []
     b = await go(store, monkeypatch, worker_module, Dumpster())
@@ -699,7 +712,8 @@ async def test_after_a_backup_with_an_open_tree_the_archive_itself_goes_on_as_af
         for box in days:
             source = Dumpster(box, fails=fails)
             b = await go(store, monkeypatch, worker_module, source)
-            assert (b.status, b.reason, [g[0] for g in b.gaps]) == ('COMPLETED', None, [LEFT] if fails else [])
+            assert (b.status, b.reason) == (('PARTIAL', OPEN) if fails else ('COMPLETED', None))
+            assert b.snapshot.extra_data.get('degraded_reason') == b.reason
             capture, order = b.extra['archive_capture'], [m.id for m, _ in made]
             named = lambda sid: order.index(sid) if sid in order else sid and 'itself'
             made.append((b, (named(b.pointer), named(b.base), str(capture.get('prior_snapshot_id')) == str(order[-1]) if order else None, capture.get('baseline_count'), b.is_point,
@@ -710,23 +724,112 @@ async def test_after_a_backup_with_an_open_tree_the_archive_itself_goes_on_as_af
     assert seen['open'] == seen['answered'] and seen['open'][1][0] == 0 and seen['open'][4][0] == 3
 
 
+async def test_a_gap_of_the_archive_itself_stays_the_reason_when_the_tree_is_open_too(store, monkeypatch, worker_module):
+    b = await go(store, monkeypatch, worker_module, Dumpster(fails={MAIN + '/M.Notes/items': timeout, MAIN + '/M-ri.Purges/items': timeout}))
+    assert b.status == 'PARTIAL' and b.reason and b.reason != OPEN and 'archive_recoverable_open' not in b.extra and LEFT in [g[0] for g in b.gaps]
+
+
+PURGES_OPEN = {'fails': {MAIN + '/M-ri.Purges/items': timeout}}
+
+
+async def test_an_open_tree_beside_a_gap_of_the_archive_itself_changes_nothing_for_that_one(store, monkeypatch, worker_module):
+    """A run without one points at the last backup whether that one's tree was open or not."""
+    own_gap = {MAIN + '/M.Notes/items': timeout}
+    await go(store, monkeypatch, worker_module, Dumpster())
+    for what in ('open', 'both', 'both', 'own', 'open', 'none', 'open', 'none'):
+        fails = {**(own_gap if what in ('both', 'own') else {}), **(PURGES_OPEN['fails'] if what in ('both', 'open') else {})}
+        b = await go(store, monkeypatch, worker_module, Dumpster(fails=fails))
+        flag = b.extra.get('archive_recoverable_open', False)
+        assert (b.status, len(b.stored), flag) == ('COMPLETED' if what == 'none' else 'PARTIAL', 45 if what in ('both', 'own') else 49, what == 'open')
+        assert (bool(b.pointer), b.reason == OPEN, b.exported) == (what in ('open', 'none'), what == 'open', []), what
+
+
+async def test_a_folder_microsoft_refuses_is_no_longer_called_complete_when_the_tree_is_open(store, monkeypatch, worker_module):
+    """A note alone leaves the backup COMPLETED; the reason of the open tree must not deny it."""
+    box = {'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/Quiet': (MAIN, 2)}
+    b = await go(store, monkeypatch, worker_module, Dumpster(box, uncounted=('/Quiet',), fails={MAIN + '/delta': http(403), **PURGES_OPEN['fails']}))
+    assert (b.status, b.reason) == ('PARTIAL', OPEN.replace(' complete,', ' complete except for what this backup names,')) and b.extra['archive_recoverable_open']
+    assert 'archive_list_refused' in [g[0] for g in b.gaps]
+
+
+async def test_retention_keeps_the_newest_backup_of_a_period_also_when_its_tree_is_open(store, monkeypatch, worker_module):
+    """It holds all of the archive itself. A backup with a gap of the archive itself still stands behind a complete one."""
+    from datetime import datetime, timedelta
+    from shared.models import Snapshot
+    from shared.retention_cleanup import _gfs_keep_ids_inner
+    made = [await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40 + day), '/Notes': (MAIN, 4)}, fails=fails))
+            for day, fails in enumerate(({}, PURGES_OPEN['fails'], {MAIN + '/M.Notes/items': timeout}))]
+    async with store.factory() as db:
+        by_id = {s.id: s for s in await db.scalars(select(Snapshot).where(Snapshot.id.in_([b.id for b in made])))}
+    march = [by_id[b.id] for b in made]
+    for day, snap in enumerate(march):
+        snap.started_at = snap.created_at = datetime(2026, 3, 2, 6) + timedelta(days=day)
+        snap.item_count = snap.bytes_total = 9
+    april = Snapshot(id=uuid4(), started_at=datetime(2026, 4, 5), created_at=datetime(2026, 4, 5), status=march[0].status, item_count=60, bytes_total=99)
+    april.status = type(march[0].status)('COMPLETED')
+    kept = _gfs_keep_ids_inner([*march, april], SimpleNamespace(gfs_daily_count=0, gfs_weekly_count=0, gfs_monthly_count=12, gfs_yearly_count=0))
+    assert march[1].id in kept and march[2].id not in kept
+
+
+@pytest.mark.parametrize('order', [('whole', 'open', 'open'), ('open', 'open', 'open'), ('whole', 'open', 'whole', 'open'), ('open', 'whole', 'open')], ids='-'.join)
+@pytest.mark.parametrize('grows', [False, True], ids=['unchanged', 'a mail more every run'])
+async def test_retention_can_delete_the_backups_that_later_ones_with_an_open_tree_show(store, monkeypatch, worker_module, order, grows):
+    """One after the other, the oldest first. What the others show stays as it was."""
+    from shared.retention_cleanup import _delete_snapshots
+    made = [await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40 + n * grows), '/Notes': (MAIN, 4)}, **(PURGES_OPEN if what == 'open' else {})))
+            for n, what in enumerate(order)]
+    assert [b.status for b in made] == ['PARTIAL' if what == 'open' else 'COMPLETED' for what in order] and bool(made[-1].pointer) != grows
+    for n, oldest in enumerate(made[:-1], 1):
+        async with store.factory.begin() as db:
+            await db.execute(text('SET CONSTRAINTS ALL DEFERRED'))
+            assert await _delete_snapshots(db, {oldest.id}) == 1
+        assert [await rows(store, b.snapshot) for b in made[n:]] == [b.stored for b in made[n:]]
+    b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40 + (len(order) - 1) * grows), '/Notes': (MAIN, 4)}))
+    assert (b.status, b.stored.keys() - made[-1].stored.keys() - {'p1', 'p2'}, [i for i in b.exported if i[:2] == 'i.']) == ('COMPLETED', set(), [])
+
+
+@pytest.mark.parametrize('how', ['begin_resume', 'recover'])
+@pytest.mark.parametrize('status,flag,state', [('PARTIAL', True, 'COMPLETED'), ('PARTIAL', False, 'PARTIAL'), ('FAILED', True, 'PARTIAL')],
+                         ids=['only the tree is open', 'a gap of its own', 'failed'])
+async def test_the_copy_job_of_a_backup_with_an_open_tree_is_complete(store, monkeypatch, worker_module, how, status, flag, state):
+    """Its worker was lost after the end of the run. A copy job that is not COMPLETED takes the backup away from every later run."""
+    from shared.backup_settlement import recover
+    from shared.copy_workflow import begin_resume
+    from shared.models import CopyWorkflow
+    b, owner, key = await go(store, monkeypatch, worker_module, Dumpster(**PURGES_OPEN)), uuid4(), uuid4()
+    assert b.extra['archive_recoverable_open'] is True
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE snapshots SET status=CAST(:st AS snapshotstatus), extra_data=(extra_data::jsonb || jsonb_build_object("
+                              "'archive_recoverable_open', CAST(:f AS boolean)))::json WHERE id=:s"), {'s': b.id, 'st': status, 'f': flag})
+        db.add(CopyWorkflow(id=key, tenant_id=store.tenant, resource_id=store.resource, job_id=b.snapshot.job_id, target_snapshot_id=b.id, leaf_key=str(b.id), state='WAITING'))
+    if how == 'begin_resume':
+        assert await begin_resume(store.factory, key, owner) is None
+    else:
+        async with store.factory.begin() as db:
+            await db.execute(text("UPDATE copy_workflows SET lease_owner_id=:o, lease_expires_at=clock_timestamp() + interval '1 minute' WHERE id=:k"), {'o': owner, 'k': key})
+        async with store.factory.begin() as db:
+            await recover(db, CopyWorkflow, key, owner, 0)
+    async with store.factory() as db:
+        assert await db.scalar(text('SELECT state FROM copy_workflows WHERE id=:k'), {'k': key}) == state
+
+
 async def test_what_was_not_read_is_kept_and_what_was_read_and_is_gone_is_not(store, monkeypatch, worker_module):
     await go(store, monkeypatch, worker_module, Dumpster())
     b = await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {**RI, 'Deletions': ['d2', 'd9'], 'Purges': []}}, fails={MAIN + '/M-ri.Purges/items': timeout}))
-    assert dumped(b.stored) == {'d2', 'd9', 'p1', 'p2'} and (b.status, b.gaps) == ('COMPLETED', [(LEFT, 1, 0, ['/Recoverable Items/Purges'])])
+    assert dumped(b.stored) == {'d2', 'd9', 'p1', 'p2'} and (b.status, b.gaps) == ('PARTIAL', [(LEFT, 1, 0, ['/Recoverable Items/Purges'])])
 
 
 async def test_101_folders_of_the_tree_that_do_not_answer_cost_the_archive_nothing(store, monkeypatch, worker_module):
     folders = {f'Purges/K{i:03}': ['x'] for i in range(101)}
     b = await go(store, monkeypatch, worker_module, Dumpster(recoverable={MAIN: {**RI, **folders}}, fails={f'{MAIN}/M-ri.{f.replace("/", ".")}/items': timeout for f in folders}))
-    assert (b.status, b.reason, len(own(b)), dumped(b.stored)) == ('COMPLETED', None, 44, {'d1', 'd2', 'd3', 'p1', 'p2'})
+    assert (b.status, b.reason, len(own(b)), dumped(b.stored)) == ('PARTIAL', OPEN, 44, {'d1', 'd2', 'd3', 'p1', 'p2'})
     assert b.gaps == [(LEFT, 101, 101, [f'/Recoverable Items/Purges/K{i:03}' for i in range(3)])]
 
 
 async def test_an_empty_archive_with_a_recoverable_folder_that_does_not_answer_is_not_failed(store, monkeypatch, worker_module):
     source = Dumpster({'/Inbox': (MAIN, 0)}, {MAIN: {'Purges': []}}, fails={MAIN + '/M-ri.Purges/items': timeout})
     b = await go(store, monkeypatch, worker_module, source)
-    assert (b.status, b.reason, b.stored) == ('COMPLETED', None, {})
+    assert (b.status, b.reason, b.stored) == ('PARTIAL', OPEN, {})
 
 
 async def test_an_item_that_expired_between_its_listing_and_its_export_is_no_gap(store, monkeypatch, worker_module):
@@ -750,7 +853,7 @@ async def test_an_item_microsoft_refuses_is_named_with_its_code_and_its_last_ver
 
 async def test_an_item_exchange_is_too_busy_for_is_left_to_the_next_backup(store, monkeypatch, worker_module):
     b = await go(store, monkeypatch, worker_module, Dumpster(), item_errors={'d2': 'ErrorServerBusy'})
-    assert (b.status, b.gaps, b.new) == ('COMPLETED', [(LEFT, 1, 1, ['/Recoverable Items/Deletions'])], 48)
+    assert (b.status, b.gaps, b.new) == ('PARTIAL', [(LEFT, 1, 1, ['/Recoverable Items/Deletions'])], 48)
     b = await go(store, monkeypatch, worker_module, Dumpster())
     assert (b.exported, b.gaps, len(b.stored)) == (['d2'], [], 49)
 
@@ -766,7 +869,7 @@ async def test_a_changed_item_that_cannot_be_read_keeps_its_last_version(store, 
         return await plain(url, params, on_activity, on_page=other if on_page else None)
     source._get, source.keys = get, {'d2': 'b'}
     b = await go(store, monkeypatch, worker_module, source, item_errors={'d2': 'ErrorServerBusy'})
-    assert (b.status, len(b.stored), b.exported) == ('COMPLETED', 49, ['d2'])
+    assert (b.status, len(b.stored), b.exported) == ('PARTIAL', 49, ['d2'])
     for inbox, exported in ((40, ['d2']), (41, ['i.Inbox.40'])):        # then the last version is kept, not the one in the base of both
         source.tree = {'/Inbox': (MAIN, inbox), '/Notes': (MAIN, 4)}
         b = await go(store, monkeypatch, worker_module, source)
@@ -815,7 +918,7 @@ def without_parent(source):
 async def test_every_answer_to_the_question_for_the_tree_leaves_the_archive_complete(store, monkeypatch, worker_module, answer):
     make, note = ANSWERS[answer]
     b = await go(store, monkeypatch, worker_module, make())
-    assert (b.status, b.reason, [g[0] for g in b.gaps], len(own(b)), dumped(b.stored)) == ('COMPLETED', None, [note], 44, set())
+    assert (b.status, b.reason, [g[0] for g in b.gaps], len(own(b)), dumped(b.stored)) == (*(('PARTIAL', OPEN) if note == LEFT else ('COMPLETED', None)), [note], 44, set())
 
 
 @pytest.mark.parametrize('lanes', [1, 3])
@@ -835,7 +938,7 @@ async def test_a_question_for_the_tree_that_must_wait_holds_no_item_of_the_archi
     assert first.status == 'LOST' and len(source.exported) == 6      # all of the archive itself, in the first turn
     listed = [url for url, _ in source.log if url.endswith('/items')]
     b = await go(store, monkeypatch, worker_module, source, conf=conf, resume=first.parts, turns=500)
-    assert (b.status, b.gaps, len(b.stored)) == ('COMPLETED', [(LEFT, 1, 0, ['/Recoverable Items'])], 6)
+    assert (b.status, b.gaps, len(b.stored)) == ('PARTIAL', [(LEFT, 1, 0, ['/Recoverable Items'])], 6)
     assert [url for url, _ in source.log if url.endswith('/items')] == listed and source.exported == []      # nothing of it is read again,
     assert len(compared) == 1       # or compared and copied again
     assert asyncio.get_running_loop().time() - began < 30
@@ -870,7 +973,7 @@ async def test_a_wait_microsoft_asks_for_is_waited_out_within_the_share(store, m
         return await plain(url, params, on_activity, on_page=on_page)
     source._get, began = get, asyncio.get_running_loop().time()
     b = await go(store, monkeypatch, worker_module, source)
-    assert (b.status, [g[0] for g in b.gaps], len(own(b))) == ('COMPLETED', note, 44)
+    assert (b.status, [g[0] for g in b.gaps], len(own(b))) == ('PARTIAL' if note else 'COMPLETED', note, 44)
     assert dumped(b.stored) == {*RI['Deletions'], *RI['Purges']} - ({*RI['Purges'], *(RI['Deletions'] if question == ROOT_LIST else [])} if note else set())
     assert asyncio.get_running_loop().time() - began < 20
 
@@ -901,7 +1004,7 @@ async def test_a_wait_cut_off_with_the_share_does_not_hand_the_finished_run_back
         b = await go(store, monkeypatch, worker_module, source)
     finally:
         runtime._EXECUTION.reset(token)
-    assert (b.status, [g[0] for g in b.gaps], len(own(b)), execution.unwaited, execution.deferred) == ('COMPLETED', [LEFT], 44, {1: other}, None)
+    assert (b.status, [g[0] for g in b.gaps], len(own(b)), execution.unwaited, execution.deferred) == ('PARTIAL', [LEFT], 44, {1: other}, None)
 
 
 async def test_the_tree_keeps_its_worker_although_others_wait(store, monkeypatch, worker_module):
@@ -931,7 +1034,7 @@ async def test_a_tree_larger_than_its_share_is_completed_by_the_next_backups_and
             b = await go(store, monkeypatch, worker_module, source)
         assert len(dumped(b.stored)) > held       # every run brings more
         exported, held = exported + b.exported, len(dumped(b.stored))
-        assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == ('COMPLETED', None, 44, 2, True)
+        assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == (*(('COMPLETED', None, 44, 2) if held == 1000 else ('PARTIAL', OPEN, 44, 1)), True)
         assert b.gaps == ([] if held == 1000 else [(LEFT, 1, 1000 - held, ['/Recoverable Items/Deletions'])])
         if not b.gaps:
             break
@@ -946,7 +1049,7 @@ async def test_a_failure_of_ours_while_the_tree_is_read_or_published_costs_the_a
         with monkeypatch.context() as patch:
             patch.setattr(*((recoverable_items, name) if name == '_show' else (recoverable_items.RecoverableCapture, name)), broken)
             b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 39), '/Notes': (MAIN, 4)}, many(4)))
-        assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == ('COMPLETED', None, 43, 2, True), name
+        assert (b.status, b.reason, len(own(b)), b.stamp, b.is_point) == ('PARTIAL', OPEN, 43, 1, True), name
         assert [g[0] for g in b.gaps] == [LEFT], name
     b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 39), '/Notes': (MAIN, 4)}, many(4)))
     assert (b.status, b.gaps, len(dumped(b.stored)), len(own(b))) == ('COMPLETED', [], 6, 43)
@@ -964,7 +1067,7 @@ async def test_rows_whose_backup_retention_takes_meanwhile_are_named_and_read_ag
     with monkeypatch.context() as patch:
         patch.setattr(recoverable_items.RecoverableCapture, 'compare', then_deleted)
         b = await go(store, patch, worker_module, source)
-    assert (b.status, b.reason, len(own(b)), dumped(b.stored), b.gaps) == ('COMPLETED', None, 43, set(), [(LEFT, 1, 5, ['/Recoverable Items'])])
+    assert (b.status, b.reason, len(own(b)), dumped(b.stored), b.gaps) == ('PARTIAL', OPEN, 43, set(), [(LEFT, 1, 5, ['/Recoverable Items'])])
     b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 39), '/Notes': (MAIN, 4)}))
     assert (b.status, b.gaps, sorted(b.exported)) == ('COMPLETED', [], ['d1', 'd2', 'd3', 'p1', 'p2'])
 

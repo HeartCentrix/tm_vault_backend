@@ -47,7 +47,6 @@ _SAYS_IT = {
     "link_left": (BACKUP, "link", "not asked for yet"),
     "run_incomplete": (BACKUP, "workload", "with its own failure reason"),
     "archive_recoverable_left": (BACKUP, "folder", "in the Recoverable Items of the Online Archive not read completely"),
-    "archive_recoverable_too_large": (BACKUP, "folder", "in the Recoverable Items of the Online Archive too large to be listed in one backup"),
     "folder_list_unanswered": (BACKUP, "folder", "tree of the Online Archive whose complete list Microsoft did not answer"),
     "unlisted": (UNCLASSIFIED, "file", "counted without a stored reason"),
     **dict.fromkeys((

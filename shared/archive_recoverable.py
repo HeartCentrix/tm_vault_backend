@@ -3,7 +3,9 @@
 The archive itself is read, compared, checked and published exactly as without it; its ledger (shared/archive_capture.py) never
 holds a row of the tree. Once all of the archive is stored, the same run reads the tree into a second ledger (the same tables,
 another capture_generation), compares it with the last backup that holds the tree and exports what is new, for a bounded time.
-What that leaves is named and read by the next backup. Whatever happens to the tree is a note, never a status.
+What that leaves is named and read by the next backup; the run is then PARTIAL and says that only the tree is
+open (``archive_recoverable_open``). What Microsoft refuses is a note. Neither changes anything for the archive itself, in this run
+or a later one.
 
 What is exported waits in the ledger until the run ends. ``publish`` makes it rows of the backup in the transaction that ends the
 run, together with the marks for other builds: whoever ends the run instead (an older build, the worker's clean-up, a cancel) or
@@ -38,6 +40,8 @@ _REASON = {
     REFUSED: 'Microsoft lists or counts these Recoverable Items but does not hand them out',
     LEFT: 'Not all Recoverable Items were read in this backup; the next backup goes on with the rest',
 }
+_OPEN = ("The archive's mail is complete{}, only its Recoverable Items are open: not all of them were read in this backup, "
+         "and the next backup goes on with the rest")
 
 
 def switched_on():
@@ -427,7 +431,7 @@ async def publish(db, snapshot):
     if not context:
         return {}
     p = {'sid': snapshot.id, 'gen': UUID(context['generation']), 'prior': context['prior_snapshot_id']}
-    whole, stored = False, (0, 0, 0)
+    whole, stored, own_notes = False, (0, 0, 0), snapshot.extra_data.get('archive_provider_gaps')
     # The next backup is compared with the one that has the most of the archive's own items (ArchiveCapture.baseline).
     lasting = snapshot.delta_tokens_json['files_succeeded'] >= (snapshot.extra_data['archive_capture'].get('baseline_count') or 0)
     await db.execute(text(_LINEAR))
@@ -457,6 +461,11 @@ async def publish(db, snapshot):
             extra.pop(mark, None)
     extra[KEY] = {**context, 'mailboxes': dict((await db.execute(text("""SELECT base_url, evidence->>'root' FROM archive_folder_work
         WHERE snapshot_id=:sid AND capture_generation=:gen AND phase='tree' AND state<>'excluded'"""), p)).all())}
+    if LEFT in notes and not snapshot.delta_tokens_json['files_failed']:
+        extra['archive_recoverable_open'] = True        # PARTIAL, but complete as far as the archive itself is concerned:
+        extra['failure_reason'] = extra['degraded_reason'] = _OPEN.format(' except for what this backup names' if own_notes else '')
+        # so is its stamp. 2 counts in a COMPLETED backup only, 1 in both (snapshot_reuse.valid_stamp_sql).
+        await db.execute(text('UPDATE snapshots SET inventory_stamp=1 WHERE id=:sid AND inventory_stamp=2'), p)
     snapshot.extra_data = extra
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), 'items_recoverable': int(held), 'recoverable_exported': stored[0]}
     logger.info('[ARCHIVE] recoverable_items snapshot_id=%s held=%d stored=%d notes=%s', snapshot.id, held, stored[0],
