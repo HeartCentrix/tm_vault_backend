@@ -281,7 +281,7 @@ async def recover(db, model, work_id, owner, generation):
             failed = await db.scalar(select(exists(select(m.CopyWorkTask.id).where(
                 m.CopyWorkTask.workflow_id == work_id, m.CopyWorkTask.capture_attempt == row.capture_attempt,
                 m.CopyWorkTask.state != 'COMPLETED'))))
-            row.state = 'COMPLETED' if not failed and leaf.status == 'COMPLETED' else 'PARTIAL'
+            row.state = 'COMPLETED' if not failed and (leaf.status == 'COMPLETED' or leaf.status == 'PARTIAL' and (snap.extra_data or {}).get('archive_recoverable_open')) else 'PARTIAL'
         row.completed_at, row.parent_settle_pending = clock, True
         await db.flush()
 

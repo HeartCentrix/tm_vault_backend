@@ -5,6 +5,7 @@ from collections import Counter
 import pytest
 from sqlalchemy import select
 
+from shared.graph_client import _prefer
 from shared.models import ArchiveFolderWork as Folder
 from shared.provider_read import ProviderReadError
 from test_archive_capture_postgres import BASE, capture
@@ -21,6 +22,7 @@ class ShortFolders(Source):
         self.modes = modes
         self.probes = Counter()
         self.reads = Counter()
+        self.proofs = Counter()
 
     async def _get(self, url, params=None, on_activity=None, *, on_page=None):
         if url == BASE:
@@ -35,6 +37,10 @@ class ShortFolders(Source):
             return {'id': key, 'totalItemCount': 2}
         first, second = [{'id': key + suffix, 'changeKey': 'a', 'type': 'IPM.Note', 'size': 3}
                          for suffix in ['-1', '-2']]
+        if 'track-changes' in _prefer().get('Prefer', ''):      # as measured: every page has a deltaLink, an empty one is the last
+            self.proofs[key] += 'token' not in url
+            return await on_page({'value': [] if 'token' in url else [first, second] if mode in ('shortfall', '404') else [first],
+                                  '@odata.deltaLink': f'{BASE}/{key}/items?$deltatoken=t'}, url)
         if url.endswith('/items'):
             self.reads[key] += 1
             if mode == 'mixed_failure':
@@ -84,6 +90,7 @@ async def test_reported_distribution_and_imported_404s_get_real_receipts(store, 
     assert snapshot.delta_tokens_json['scopes_delta_verified'] == 45
     assert source.probes == Counter(modes.keys())
     assert set(source.reads.values()) == {2}
+    assert source.proofs == Counter(key for key, mode in modes.items() if mode != 'missing')       # without a count there is nothing to prove
     async with store.factory() as db:
         rows = (await db.scalars(select(Folder).where(Folder.snapshot_id == snapshot.id,
             Folder.phase == 'items'))).all()
@@ -97,10 +104,12 @@ async def test_inconclusive_delta_never_overrides_a_gap_or_leaks_work(store, mon
              'loop', 'first_lost', 'short', 'truncated', '403', 'mixed_failure']
     source = ShortFolders({key: key for key in modes})
     result, snapshot, stats = await run(store, monkeypatch, source)
-    # 'short' (Microsoft's own complete delta still short) is recorded, not failed; every inconclusive
-    # delta and every other refusal stays a failed folder.
+    # 'short' (Microsoft's own complete delta still short) is recorded, not failed; every inconclusive delta and every other
+    # refusal stays a failed folder. What a delta that was read to its end names is stored all the same, and so is what
+    # only the first listing named.
+    more = {'changed': 1, 'replaced': 2, 'first_lost': 2}
     assert result['files_failed'] == len(modes) - 1
-    assert result['item_count'] == sum(stats['batches']) == len(modes) - 2
+    assert result['item_count'] == sum(stats['batches']) == len(modes) - 2 + sum(more.values())
     assert source.probes == Counter(modes[:-2])
     assert snapshot.delta_tokens_json['folders_failed'] == len(modes) - 1
     assert snapshot.delta_tokens_json['folders_noted'] == 1
@@ -203,6 +212,12 @@ async def test_large_folder_with_one_hole_only_adds_the_missing_item(store):
                 return await on_page({'value': [folder]}, url)
             if url == BASE + '/large':
                 return folder
+            if 'track-changes' in _prefer().get('Prefer', ''):
+                graph_calls['proof'] += 1
+                start = int(url.partition('=')[2] or 0)
+                end = min(total, start + 200)
+                return await on_page({'value': [{'id': f'i{i}', 'changeKey': 'a', 'size': 3, 'type': 'IPM.Note'} for i in range(start, end)],
+                                      '@odata.deltaLink': f'{BASE}/large/items?$deltatoken={end}'}, url)
             delta = url.endswith('/delta')
             graph_calls['delta' if delta else 'ordinary'] += 1
             n = total if delta else total - 1
@@ -234,7 +249,7 @@ async def test_large_folder_with_one_hole_only_adds_the_missing_item(store):
     assert summary['folders_failed'] == 0
     assert summary['items_enumerated'] == total
     assert summary['files_failed'] == total  # Discovery never replaces storage receipts.
-    assert graph_calls == {'ordinary': 2, 'delta': 1}
+    assert graph_calls == {'ordinary': 2, 'delta': 1, 'proof': -(-total // 200) + 1}
 
 
 async def test_throttle_does_not_publish_or_retry_inside_the_same_turn(store):

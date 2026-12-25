@@ -119,3 +119,152 @@ async def test_the_overlay_of_a_large_archive_keeps_what_an_unanswered_list_left
         removed = await db.scalar(text('SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id=:s'), gone)
     print(f'OVERLAY list answered={answered}: removals {took[0]:.1f} s, removed={removed}')
     assert removed == (items // FOLDERS if answered else 0) and took[0] < 60
+    async with store.factory.begin() as db:         # what a full copy takes over of the folder that was not read
+        await ledger.lock(db)
+        begun = monotonic()
+        await ledger._keep_unread(db, first.fence.snapshot_id, 'snapshot_items_effective(CAST(:prior AS uuid))')
+        spent = monotonic() - begun
+        kept = await db.scalar(text('SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s'), gone)
+    print(f'OVERLAY kept rows of an unread folder: {kept} in {spent:.1f} s')
+    assert kept == items // FOLDERS and spent < 60
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize('before', ['a full backup', 'a difference'])
+async def test_a_difference_is_stored_in_time_on_statistics_from_before_the_run(store, monkeypatch, before):
+    """850,000 items, 3,000 of them new, no autovacuum in between: the planner takes the run's rows for a handful. The first
+    statement that compares the whole backup with the whole census was planned as a nested loop and never ended."""
+    items = int(os.getenv('ARCHIVE_OVERLAY_TEST_ROWS', '850000'))
+    monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '120')
+    async with store.factory.begin() as db:
+        for table in ('archive_item_work', 'archive_folder_work', 'snapshot_items', 'snapshot_overlay_removals'):
+            await db.execute(text(f'ALTER TABLE {table} SET (autovacuum_enabled = false)'))
+            await db.execute(text(f'ANALYZE {table}'))
+    first = await capture(store)
+    async with store.factory.begin() as db:
+        await db.execute(text(STORED), dict(sid=first.fence.snapshot_id, tenant=store.tenant, backend=store.backend, folders=FOLDERS, items=items))
+        await db.execute(text("UPDATE snapshots SET status='COMPLETED', item_count=:n WHERE id=:s"), {'n': items, 's': first.fence.snapshot_id})
+    prior = first
+    if before == 'a difference':        # it owns every hundredth item
+        prior = await capture(store)
+        async with store.factory.begin() as db:
+            await db.execute(text(STORED.replace('generate_series(1,:items) g', 'generate_series(1,:items,100) g')),
+                             dict(sid=prior.fence.snapshot_id, tenant=store.tenant, backend=store.backend, folders=FOLDERS, items=items))
+            await db.execute(text("UPDATE snapshots SET status='COMPLETED', item_count=:n, overlay_base_id=:b WHERE id=:s"),
+                             {'n': items, 's': prior.fence.snapshot_id, 'b': first.fence.snapshot_id})
+    ledger = await capture(store)
+    await fill(store, ledger, first.fence.snapshot_id, 'copy_pending', items)
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE archive_item_work SET state='export_pending' WHERE snapshot_id=:s AND external_id <= 'i000003000'"), {'s': ledger.fence.snapshot_id})
+    begun = monotonic()
+    assert await ledger._overlay(prior.fence.snapshot_id)
+    spent = monotonic() - begun
+    async with store.factory() as db:
+        removed = await db.scalar(text('SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id=:s'), {'s': ledger.fence.snapshot_id})
+    print(f'OVERLAY on old statistics, after {before}: {items} items, {removed} removed or changed, {spent:.1f} s')
+    assert removed >= 3000 and spent < 400          # 52 s and 107 s on a busy machine; no single statement over 120 s
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize('answered', [True, False], ids=['list answers', 'list does not answer'])
+@pytest.mark.parametrize('changes', [0, 360], ids=['unchanged', 'changed'])
+async def test_a_large_archive_that_got_smaller_is_built_on_its_newest_full_copy(store, monkeypatch, changes, answered, items=859_000):
+    """The fullest backup, 100 items more, is too old to be built on; the full copy after it is a day old. ``changes`` items are
+    gone since, and as many are new. Needs about 4 GB of database for three times the archive."""
+    copies = []
+    for held, days in ((items + 100, 8), (items, 1)):
+        copies.append((await capture(store)).fence.snapshot_id)
+        async with store.factory.begin() as db:
+            await db.execute(text(STORED), dict(sid=copies[-1], tenant=store.tenant, backend=store.backend, folders=FOLDERS, items=held))
+            await db.execute(text("""UPDATE snapshots SET status='COMPLETED', item_count=:n, created_at=created_at - make_interval(days => :d)
+                WHERE id=:s"""), {'n': held, 'd': days, 's': copies[-1]})
+    ledger = await capture(store)
+    p = {'s': ledger.fence.snapshot_id}
+    await fill(store, ledger, copies[1], 'copy_pending', items)
+    async with store.factory.begin() as db:
+        await db.execute(text("DELETE FROM archive_item_work WHERE snapshot_id=:s AND external_id <= :last"), {**p, 'last': f'i{changes:09d}'})
+        await db.execute(text("""UPDATE archive_item_work SET state='export_pending', external_id='new'||external_id WHERE snapshot_id=:s
+            AND external_id > :last"""), {**p, 'last': f'i{items - changes:09d}'})
+        db.add(models.ArchiveFolderWork(snapshot_id=p['s'], capture_generation=ledger.generation, scope_key='list', phase='tree', base_url=MAIN,
+                                        folder_id='', state='complete' if answered else 'unresolved', evidence={}))
+    async with store.factory.begin() as db:
+        await db.execute(text('ANALYZE archive_item_work, snapshot_items'))
+    took, engine = [], store.factory.kw['bind'].sync_engine
+
+    @event.listens_for(engine, 'before_cursor_execute')
+    def begin(conn, cursor, statement, parameters, context, many):
+        context.begun = monotonic()
+
+    @event.listens_for(engine, 'after_cursor_execute')
+    def end(conn, cursor, statement, parameters, context, many):
+        took.append((monotonic() - context.begun, statement))
+    assert (await ledger.baseline())[0] == copies[0]
+    begun = monotonic()
+    assert await ledger._overlay(copies[0])
+    whole = monotonic() - begun
+    held = [spent for spent, statement in took if 'SELECT EXISTS (SELECT' in statement and 'NOT EXISTS (SELECT 1 FROM snapshot_items b' in statement]
+    async with store.factory() as db:
+        base, own, removed = (await db.execute(text("""SELECT overlay_base_id, (SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s),
+            (SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id=:s) FROM snapshots WHERE id=:s"""), p)).one()
+    print(f'SMALLER {items} items, {changes} gone and new, list answered={answered}: does the copy hold all {[round(t, 1) for t in held]} s, '
+          f'_overlay in all {whole:.1f} s, rows {own}, removals {removed}')
+    assert (base, own, removed) == (copies[1], 0, 2 * changes) and len(held) == 2 - answered and max(held) < 60
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize('statistics', ['fresh', 'from before'])
+@pytest.mark.parametrize('form', ['a difference', 'a full copy'])
+async def test_what_came_after_the_fullest_backup_of_a_large_archive_is_taken_from_the_newest_in_time(store, monkeypatch, form, statistics, items=859_000):
+    """30,000 items came since the fullest backup, a few more are gone. The newest backup holds them. The full copy needs about
+    4 GB of database."""
+    newer = 30_000
+    monkeypatch.setenv('ARCHIVE_STATEMENT_TIMEOUT_S', '120')
+    tables = ('archive_item_work', 'archive_folder_work', 'snapshot_items', 'snapshot_overlay_removals')
+    async with store.factory.begin() as db:
+        for table in tables:
+            await db.execute(text(f'ALTER TABLE {table} SET (autovacuum_enabled = false)'))
+            await db.execute(text(f'ANALYZE {table}'))
+
+    async def backup(first, last, count, base=None):
+        sid = (await capture(store)).fence.snapshot_id
+        async with store.factory.begin() as db:
+            await db.execute(text(STORED.replace('generate_series(1,:items) g', 'generate_series(CAST(:first AS integer),CAST(:last AS integer)) g')),
+                             dict(sid=sid, tenant=store.tenant, backend=store.backend, folders=FOLDERS, first=first, last=last))
+            await db.execute(text("UPDATE snapshots SET status='COMPLETED', item_count=:n, overlay_base_id=:b WHERE id=:s"), {'n': count, 's': sid, 'b': base})
+        return sid
+    kept = newer + 101                                          # the first item that is still there
+    fullest = await backup(1, items + 100, items + 100)
+    if form == 'a full copy':
+        newest = await backup(kept, items + 100 + newer, items)
+    else:
+        newest = await backup(items + 101, items + 100 + newer, items, base=fullest)
+        async with store.factory.begin() as db:
+            await db.execute(text("""INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) SELECT :s, item_type, external_id
+                FROM snapshot_items WHERE snapshot_id=:b AND external_id < :kept"""), {'s': newest, 'b': fullest, 'kept': f'i{kept:09d}'})
+    ledger = await capture(store)
+    p = {'s': ledger.fence.snapshot_id}
+    await fill(store, ledger, fullest, 'copy_pending', items)
+    async with store.factory.begin() as db:
+        await db.execute(text("DELETE FROM archive_item_work WHERE snapshot_id=:s AND external_id < :kept"), {**p, 'kept': f'i{kept:09d}'})
+        await db.execute(text(OBSERVED.replace(':state', "'export_pending'") + ' AND s.external_id > :last'),
+                         dict(sid=p['s'], gen=ledger.generation, base=newest, last=f'i{items + 100:09d}'))
+        if statistics == 'fresh':
+            for table in tables:
+                await db.execute(text(f'ANALYZE {table}'))
+    counted = """SELECT (SELECT count(*) FROM snapshot_items WHERE snapshot_id=:s), (SELECT count(*) FROM archive_item_work WHERE snapshot_id=:s AND state='export_pending'),
+        (SELECT count(*) FROM archive_item_work WHERE snapshot_id=:s), (SELECT count(*) FROM snapshot_overlay_removals WHERE snapshot_id=:s)"""
+    async with store.factory() as db:
+        assert (await db.execute(text(counted), p)).one() == (0, newer, items, 0)
+    assert (await ledger.baseline())[0] == fullest
+    begun = monotonic()
+    await ledger._take_from_newest(fullest)
+    spent = monotonic() - begun
+    async with store.factory() as db:
+        assert (await db.execute(text(counted), p)).one() == (newer, 0, items, 0)
+    begun = monotonic()
+    assert await ledger._overlay(fullest)
+    async with store.factory() as db:
+        own, _, _, removed = (await db.execute(text(counted), p)).one()
+    print(f'NEWER {items} items, {newer} newer than the fullest backup, newest={form}, statistics {statistics}: taken over in {spent:.1f} s, '
+          f'then _overlay {monotonic() - begun:.1f} s, rows {own}, removals {removed}, left to export 0 of {newer}')
+    assert (own, removed) == (newer, newer + 100) and spent < 120

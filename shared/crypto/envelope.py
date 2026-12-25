@@ -64,6 +64,21 @@ def is_encrypted(data: bytes) -> bool:
     return len(data) >= _HEADER_LEN and data[:4] == ENV_MAGIC and data[4] == ENV_VERSION
 
 
+# As many first bytes of an object as content_size needs: both headers.
+SIZE_HEAD = _HEADER_LEN + framer._HEADER_LEN
+
+
+def content_size(head: bytes, stored: int) -> int:
+    """How many bytes come out of an object of ``stored`` bytes that begins with ``head``. An envelope is larger than its
+    content, by the two headers and a length and a tag per chunk. Anything else has the length it is stored with. For an
+    envelope that was cut off this is more than can be read of it: reading it raises."""
+    if not (is_encrypted(head) and framer.is_encrypted(head[_HEADER_LEN:])):
+        return stored
+    chunk, extra = int.from_bytes(head[_HEADER_LEN + 6:_HEADER_LEN + 10], "big"), 4 + framer._TAG_LEN
+    sealed = stored - SIZE_HEAD
+    return max(sealed - extra * max(-(-sealed // (chunk + extra)), 1), 0)
+
+
 def read_key_id(data: bytes) -> bytes:
     """The 16-byte DEK id that sealed this blob, for DEK resolution."""
     if not is_encrypted(data):

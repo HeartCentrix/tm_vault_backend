@@ -1466,6 +1466,8 @@ async def startup():
                 # a slow backend doesn't pin the whole sweep.
                 try:
                     async with async_session_factory() as ds:
+                        from shared.archive_recoverable import store_exported
+                        await store_exported(ds, [sid])
                         items = (await ds.execute(
                             text(CANCELLED_SWEEP_BLOBS_SQL),
                             {"sid": sid},

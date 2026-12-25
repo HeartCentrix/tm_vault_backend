@@ -85,7 +85,9 @@ async def run(store, monkeypatch, source, *, pause=0):
         stats['batches'].append(len(ids))
         stats['export_active'] += 1
         stats['peak'] = max(stats['peak'], stats['export_active'])
-        return {'value': [{'itemId': iid, 'changeKey': 'a', 'data': base64.b64encode(b'abc').decode()} for iid in ids]}
+        refused = getattr(source, 'refuses', {})        # item -> Microsoft's error code for it
+        return {'value': [{'itemId': iid, 'error': {'code': refused[iid]}} if iid in refused else
+                          {'itemId': iid, 'changeKey': 'a', 'data': base64.b64encode(b'abc').decode()} for iid in ids]}
     monkeypatch.setattr('shared.archive_provider.export_items', export)
     from contextlib import asynccontextmanager
     @asynccontextmanager

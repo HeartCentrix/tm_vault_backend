@@ -31698,7 +31698,9 @@ class BackupWorker:
         FAILED snapshot — never a COMPLETED-empty one after a real error."""
         from archive_backup import run_archive_backup
         from shared.archive_capture import ArchiveFence
+        from shared.archive_recoverable import switched_on
         from shared.copy_workflow import copy_collection
+        policy = await self.get_sla_policy(resource, message) if switched_on() else None
         _copy_partition_id = (message or {}).get("partitionId")
         _copy_claim = _partition_lease_record(_copy_partition_id) if _copy_partition_id else None
         with copy_collection(
@@ -31722,6 +31724,8 @@ class BackupWorker:
                         if _copy_claim and _copy_claim["lease"].owner_id is not None else None,
                 ),
                 copy_capture=capture,
+                # As for the primary mailbox (_usermail_recoverable_tier).
+                recoverable=bool(getattr(policy, "backup_exchange_recoverable", False)),
                 force_full=bool((message or {}).get("forceFullBackup") or (message or {}).get("type") == "FULL"),
             )
 
@@ -34764,6 +34768,7 @@ class BackupWorker:
 
     async def _complete_archive_snapshot(self, snapshot, result):
         """Receipt gate and terminal publication share one fenced transaction."""
+        from shared import archive_recoverable
         from shared.archive_capture import ArchiveConflict, _bounded, archive_final_gate, statement_limit_s
         from shared.copy_workflow import has_pending_copy, verify_copy_resume
         from shared.db_retry import first_db_sqlstate, run_with_db_retry
@@ -34809,10 +34814,11 @@ class BackupWorker:
                 summary = await archive_final_gate(db, live, generation=generation)
                 if (live.extra_data or {}).get('partitioned'):
                     return None
-                live.item_count = int(summary['files_succeeded'])
-                live.new_item_count = int(summary.get('new_item_count', result.get('new_item_count', 0)))
-                live.bytes_total = int(summary.get('bytes_total', result.get('bytes_total', 0)))
-                live.bytes_added = int(summary.get('bytes_added', result.get('bytes_added', 0)))
+                tree = await archive_recoverable.publish(db, live)      # {} without Recoverable Items
+                live.item_count = int(summary['files_succeeded']) + tree.get('items_recoverable', 0)
+                live.new_item_count = int(summary.get('new_item_count', result.get('new_item_count', 0))) + tree.get('recoverable_exported', 0)
+                live.bytes_total = int(tree.get('bytes_total', summary.get('bytes_total', result.get('bytes_total', 0))))
+                live.bytes_added = int(summary.get('bytes_added', result.get('bytes_added', 0))) + tree.get('recoverable_bytes', 0)
                 live.status = SnapshotStatus.PARTIAL if summary['files_failed'] else SnapshotStatus.COMPLETED
                 if ((live.extra_data or {}).get(SNAPSHOT_DEGRADED_REASON_KEY)
                         or (live.extra_data or {}).get('copy_required_failed')):

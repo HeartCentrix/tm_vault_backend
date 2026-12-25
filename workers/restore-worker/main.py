@@ -54,7 +54,7 @@ from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, fai
 from shared.power_bi_client import PowerBIClient
 from shared.power_bi_snapshot import assemble_power_bi_items, fabric_definition
 from shared.power_platform_client import PowerPlatformClient
-from shared.azure_storage import azure_storage_manager, with_item_resource
+from shared.azure_storage import azure_storage_manager, content_size, with_item_resource
 from calendar_restore import (
     _LOST_ZONE, _afi_transform_event_for_restore, _all_day_in_series_zone, _calendar_cancelled_dates, _changed_day_payload,
     _event_to_csv_row, _event_to_ics, _html_escape, _ics_series_members, _occurrence_day, _series_children_restored_by_master,
@@ -1627,6 +1627,7 @@ class RestoreWorker:
         mail_capture_gaps = 0
         contact_photo_failures = 0
         incomplete_calendar_series = 0
+        recoverable_left_out = 0
         sp_list_skips: Counter = Counter()
 
         for resource_id, resource_items in resource_groups.items():
@@ -1915,7 +1916,11 @@ class RestoreWorker:
             archive_items = [it for it in resource_items if it.item_type == "ARCHIVE_ITEM"]
             if archive_items:
                 resource_items = [it for it in resource_items if it.item_type != "ARCHIVE_ITEM"]
-                from archive_restore import ArchiveRestoreEngine, ImportReceipts
+                from archive_restore import ArchiveRestoreEngine, ImportReceipts, without_recoverable_items
+                fetched = len(archive_items)
+                archive_items = without_recoverable_items(archive_items, message.get("itemIds"), spec.get("folderPaths"))
+                recoverable_left_out += fetched - len(archive_items)
+            if archive_items:
                 a_engine = ArchiveRestoreEngine(
                     graph_client,
                     download_blob=self._download_archive_blob,
@@ -2046,6 +2051,11 @@ class RestoreWorker:
         manual_actions.extend(workload_actions)
         manual_actions.extend(_contact_photo_actions(contact_photo_failures))
         manual_actions.extend(_calendar_failure_actions(incomplete_calendar_series))
+        if recoverable_left_out:
+            manual_actions.append(
+                f"{recoverable_left_out} item(s) from the archive's Recoverable Items were not restored: a restore brings them back "
+                "only when they or their folder are selected."
+            )
         if total_entra_skipped:
             manual_actions.append(f"{total_entra_skipped} selected Entra item(s) are download-only. Export them as JSON.")
         if total_entra_membership_gaps:
@@ -3974,8 +3984,8 @@ class RestoreWorker:
     async def _sharepoint_blob_location(
         self, item: SnapshotItem,
     ) -> Optional[Tuple[str, int]]:
-        """Probe which container holds the item's captured bytes and the
-        blob's authoritative size — WITHOUT downloading it. Same
+        """Probe which container holds the item's captured bytes and how
+        many there are — WITHOUT downloading them. Same
         two-container search for drive and REST captures. The returned
         container is used for both buffered and streaming reads.
 
@@ -3998,6 +4008,8 @@ class RestoreWorker:
             container = azure_storage_manager.get_container_name(tenant_id, workload)
             try:
                 props = await probe(container, blob_path)
+                if props is not None:   # an object encrypted at rest is larger than the file
+                    size = await content_size(shard, container, blob_path, int(props.get("size") or 0))
             except Exception as exc:
                 print(
                     f"[{self.worker_id}] [SP-RESTORE] blob head "
@@ -4007,7 +4019,7 @@ class RestoreWorker:
                 probe_errors.append(f"{container}: {type(exc).__name__}: {exc}")
                 continue
             if props is not None:
-                return container, int(props.get("size") or 0)
+                return container, size
         if probe_errors:
             raise RuntimeError(
                 f"blob HEAD failed for {item.item_type} {item.external_id} "
