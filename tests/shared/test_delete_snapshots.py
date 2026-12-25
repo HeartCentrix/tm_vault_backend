@@ -29,6 +29,8 @@ class _FakeSession:
         self.events = []   # ordered ("rehydrate", sid) / ("execute", sql-prefix)
 
     async def execute(self, stmt, params=None):
+        if str(stmt).startswith("SELECT DISTINCT reuse_chain_root_id"):
+            return _ExecResult(0, [])       # no pointers
         if str(stmt).strip().startswith("SELECT"):
             self.events.append(("guard", str(stmt)))
             return _ExecResult(0, [(uuid.UUID(sid),) for sid in params["ids"]])

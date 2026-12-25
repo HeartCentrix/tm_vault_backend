@@ -988,9 +988,24 @@ async def _delete_snapshots(
     # out), so the EXISTS probe short-circuits cheaply. Overlays come
     # first (ORDER BY above): a doomed overlay's pointer heir becomes an
     # overlay of the same base, which that base's own pass must then see.
+    # So must it see an overlay that stays because no pointer may take its rows.
+    shown = {row[0] for row in (await session.execute(text(
+        "SELECT DISTINCT reuse_chain_root_id FROM snapshots WHERE reuse_chain_root_id = ANY(CAST(:ids AS uuid[])) "
+        "AND id <> ALL(CAST(:ids AS uuid[]))"), {"ids": [str(i) for i in ids]})).fetchall()}
     for sid in ids:
         heir = await _rehydrate_reuse_heir(session, sid, doomed_ids=doomed)
+        if heir is None and sid in shown:
+            # A PARTIAL pointer never takes over: an older build would measure its next run by it. One set of rows is held
+            # either way. This one goes when the last backup that shows it does, or when the first that is left is COMPLETED.
+            logger.warning("[retention] snapshot=%s kept beyond its window: backups that are kept show its rows and "
+                           "none may take them over", sid)
+            doomed.discard(sid)
+            folds.pop(sid, None)
+            continue
         await _rehydrate_overlay_dependents(session, sid, pointer_heir=heir, doomed_ids=doomed)
+    ids = [i for i in ids if i in doomed]
+    if not ids:
+        return 0
     # After the heirs took their copies: the doomed sparse rows still current move to the next kept point.
     for sid, (keeper, window) in folds.items():
         await _fold_sparse_rows(session, sid, keeper, window)
@@ -1110,10 +1125,11 @@ async def _rehydrate_reuse_heir(
 
     The heir MUST be COMPLETED: step 4 repoints descendants'
     ``reuse_of_snapshot_id`` at it, and validate_snapshot_reuse_target()
-    (shared/database.py) rejects a parent that is not COMPLETED. When no
-    surviving descendant is COMPLETED this returns None and the caller's
-    DELETE is refused by the reuse self-FK's ON DELETE RESTRICT — loud, and
-    the data stays put.
+    (shared/database.py) rejects a parent that is not COMPLETED, or not
+    older than its child. When the first surviving descendant is not
+    COMPLETED this returns None: _delete_snapshots then keeps the doomed row,
+    and any other caller's DELETE is refused by the reuse self-FK's ON DELETE
+    RESTRICT — loud, and the data stays put.
 
     Returns the heir's id (when rehydration happened) or None
     (doomed_id had no surviving descendants).
@@ -1126,7 +1142,12 @@ async def _rehydrate_reuse_heir(
     heir_row = (await session.execute(text("""
         SELECT id
           FROM snapshots
-         WHERE reuse_chain_root_id = CAST(:did AS UUID)
+         WHERE NOT EXISTS (SELECT 1 FROM snapshots older  -- it could not point at a younger heir
+                            WHERE older.reuse_chain_root_id = CAST(:did AS UUID) AND older.id <> snapshots.id
+                              AND older.id <> ALL(CAST(:doomed AS UUID[]))
+                              AND COALESCE(older.started_at, older.created_at)
+                                  <= COALESCE(snapshots.started_at, snapshots.created_at))
+           AND reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:did AS UUID)
            AND id <> ALL(CAST(:doomed AS UUID[]))
            AND status::text = 'COMPLETED'

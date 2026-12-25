@@ -573,6 +573,8 @@ class _RecordingDeleteSession:
 
     async def execute(self, statement, params=None, *a, **kw):
         sql = str(statement)
+        if sql.startswith("SELECT DISTINCT reuse_chain_root_id"):
+            return _FakeResult([])      # no pointers
         if sql.strip().upper().startswith("SELECT"):
             self.guard_selected = True
             return _FakeResult([(i,) for i in self._deletable])
