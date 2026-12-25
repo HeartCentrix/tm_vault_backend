@@ -19,7 +19,6 @@ graph-proxy	services/graph-proxy/Dockerfile
 delta-token	services/delta-token/Dockerfile
 progress-tracker	services/progress-tracker/Dockerfile
 audit-service	services/audit-service/Dockerfile
-search-service	services/search-service/Dockerfile
 report-service	services/report-service/Dockerfile
 backup-worker	workers/backup-worker/Dockerfile
 restore-worker	workers/restore-worker/Dockerfile

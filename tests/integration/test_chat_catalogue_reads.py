@@ -291,7 +291,7 @@ async def test_export_holds_durable_pin_through_pipeline_and_releases_it(store, 
         db.add(models.Job(id=export_id, type=models.JobType.EXPORT, tenant_id=store.tenant,
             status=models.JobStatus.RUNNING, spec=spec))
     seen = []
-    async def pipeline(sess, job_id, given_spec, resolved, job, *, read_lease=None):
+    async def pipeline(sess, job_id, given_spec, resolved, job, *, read_lease=None, audit_fields=None):
         assert resolved.messages[0].extra_data["raw"]["body"]["content"] == "body"
         assert read_lease is not None
         read_lease.assert_valid()
@@ -507,3 +507,27 @@ async def test_restore_zip_writes_placeholder_for_never_captured_attachment(stor
         assert name.endswith(".UNAVAILABLE.txt")
         assert "Attachment unavailable: not captured at backup time (" in archive.read(name).decode()
         assert "https://source.invalid/gone.docx" in archive.read(name).decode()
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "other_version"])
+async def test_export_requires_the_selected_inventory_attachment(store, export_scope, hosted, damage):
+    from shared.chat_catalogue import ChatCatalogueIntegrityError
+
+    child = inline_child(b"selected", hosted=hosted)
+    scope, _, _ = await store.capture([parent_for(child), child])
+    replacement = inline_child(b"later", hosted=hosted)
+    newer, _, _ = await store.capture([parent_for(replacement), replacement])
+    async with store.factory.begin() as db:
+        rows = await links(db, scope.snapshot_id)
+        parent = next(row for row in rows if row.item_type == "TEAMS_CHAT_MESSAGE")
+        link = next(row for row in rows if row.item_type == child.item_type)
+        if damage == "missing":
+            await db.delete(link)
+        else:
+            changed = next(row for row in await links(db, newer.snapshot_id) if row.item_type == child.item_type)
+            link.chat_version_id = changed.chat_version_id
+        await db.flush()
+        with pytest.raises(ChatCatalogueIntegrityError, match="inventory|attachment"):
+            await export_scope.resolve(db, resource_id=scope.resource_id,
+                snapshot_ids=[scope.snapshot_id], thread_path=None, item_ids=[parent.id])

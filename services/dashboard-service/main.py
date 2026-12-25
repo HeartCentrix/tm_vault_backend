@@ -45,7 +45,7 @@ def _bucket_date(dt: datetime, tz: ZoneInfo) -> _date:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(tz).date()
-from sqlalchemy import select, func, text, and_, or_, event
+from sqlalchemy import select, func, text, and_, or_, event, tuple_
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -292,17 +292,18 @@ async def get_overview(
     if tenantId:
         filters.append(Resource.tenant_id == UUID(tenantId))
     
-    total = (await db.execute(select(func.count(Resource.id)).where(*filters))).scalar() or 0
-    protected = (await db.execute(select(func.count(Resource.id)).where(Resource.sla_policy_id.isnot(None), *filters))).scalar() or 0
-    
-    # Use naive datetime to match Job.created_at declared as
-    # TIMESTAMP WITHOUT TIME ZONE. asyncpg raises DataError on a
-    # tz-aware >= naive-column compare. Sibling queries in this file
-    # (status/24hour, status/7day, …) already follow this pattern.
-    yesterday = datetime.utcnow() - timedelta(hours=24)
-    failed = (await db.execute(select(func.count(Job.id)).where(Job.status == JobStatus.FAILED, Job.type == JobType.BACKUP, Job.created_at >= yesterday, *filters))).scalar() or 0
-    pending = (await db.execute(select(func.count(Job.id)).where(Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]), Job.type == JobType.BACKUP, *filters))).scalar() or 0
-    
+    # Count assignable resources once, using the same universe as the Protection tabs.
+    visible_types = set().union(*PROTECTION_BUCKETS.values(), *AZURE_PROTECTION_BUCKETS.values())
+    total, protected = (await db.execute(
+        select(func.count(Resource.id), func.count(Resource.sla_policy_id)).where(
+            *filters, Resource.type.in_(visible_types - PROTECTION_SCOPE_EXCLUDED_TYPES),
+            text(MAILBOX_ACCOUNT_SCOPE_SQL.format(a="resources")),
+        )
+    )).one()
+    # Always scope jobs by Job.tenant_id. Resource predicates on a Job-only
+    # query introduce a cartesian product with the tenant's resource list.
+    status = await get_24hour_status(tenantId=tenantId, serviceType=None, db=db)
+
     storage = (await db.execute(
         select(func.sum(Resource.storage_bytes))
         .where(exclude_tier2_storage_dupes_clause(), *filters)
@@ -312,8 +313,8 @@ async def get_overview(
     return {
         "totalResources": total,
         "protectedResources": protected,
-        "failedBackups": failed,
-        "pendingBackups": pending,
+        "failedBackups": status["failures"],
+        "pendingBackups": status["inProgress"],
         "storageUsed": format_bytes(storage),
         "lastBackupTime": last_backup.isoformat() if last_backup else None,
     }
@@ -339,31 +340,37 @@ def _build_service_clause(service_key, service_resource_types):
     )
 
 
+_ACTIVE_BACKUP_STATES = (
+    JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING, JobStatus.CANCELLING,
+)
+
+
 def _batch_group_key(job_id, status, spec, result, created_at, tenant_id):
-    """Compute the Activity-style batch key for a Job row.
+    """Match Activity's batch_id fallback to job ID, even for simultaneous jobs."""
+    return tenant_id, str((spec or {}).get("batch_id") or job_id)
 
-    A single operator click ("Backup all 9 users") fans out into N Job
-    rows in the DB: one per (tenant, routing_key) partition for the
-    parent ENTRA_USER bulk, plus more rows for the Tier-2 child fan-out
-    that discovery-worker enqueues. All these rows share a `batch_id`
-    in `spec` (job-service propagates it through every stage), so
-    grouping by that key collapses them back to ONE logical task.
 
-    For pre-batch_id legacy rows (and SLA-scheduled jobs that don't
-    share a batch), the fallback (tenant, triggered_by, second-precision
-    created_at) is the same grouping the Audit / Activity tab uses, so
-    every dashboard surface counts the same way.
-    """
-    spec = spec or {}
-    batch_id = spec.get("batch_id")
-    if batch_id:
-        return (tenant_id, "BATCH", str(batch_id))
-    trigger = str(spec.get("triggered_by") or "")
-    created_key = (
-        created_at.replace(microsecond=0).isoformat()
-        if created_at else ""
+async def _backup_rows(db, tenant_id, service_key, since, *, include_active=False):
+    """Include earlier siblings so a late child cannot restart the batch's clock."""
+    filters = [Job.type == JobType.BACKUP]
+    if tenant_id:
+        filters.append(Job.tenant_id == UUID(tenant_id))
+    recent = Job.created_at >= since
+    if include_active:
+        recent = or_(recent, Job.status.in_(_ACTIVE_BACKUP_STATES))
+    batch = Job.spec["batch_id"].as_string()
+    candidates = select(Job.tenant_id, batch).where(*filters, recent, batch != "").correlate(None)
+    stmt = select(
+        Job.id, Job.status, Job.spec, Job.result, Job.created_at, Job.tenant_id,
+    ).select_from(Job).where(
+        *filters, or_(recent, tuple_(Job.tenant_id, batch).in_(candidates))
     )
-    return (tenant_id, trigger, created_key)
+    clause = _build_service_clause(service_key, resource_types_for_service(service_key))
+    if clause is not None:
+        stmt = stmt.outerjoin(Resource, Job.resource_id == Resource.id).outerjoin(
+            Tenant, Job.tenant_id == Tenant.id
+        ).where(clause)
+    return (await db.execute(stmt)).all()
 
 
 def _roll_up_group_outcome(children):
@@ -373,10 +380,10 @@ def _roll_up_group_outcome(children):
     to the whole batch:
       * success   — every child COMPLETED with no failed/skipped items
       * warnings  — at least one child PARTIAL or COMPLETED with
-                    failed/skipped items, OR at least one child RETRYING
+                    failed/skipped items
       * failures  — at least one child FAILED
-      * inflight  — at least one child still RUNNING/QUEUED and no
-                    child has failed yet. Counted nowhere (the card
+      * inflight  — at least one child still active and no
+                    child has failed yet. Counted separately (the weekly chart
                     only shows finished outcomes).
       * cancelled — every child CANCELLED. Counted nowhere.
     Returns "success" | "warnings" | "failures" | None.
@@ -384,8 +391,7 @@ def _roll_up_group_outcome(children):
     statuses = [s for s, _ in children]
     results = [r or {} for _, r in children]
     any_failed = any(s == JobStatus.FAILED for s in statuses)
-    any_retrying = any(s == JobStatus.RETRYING for s in statuses)
-    any_running = any(s in (JobStatus.RUNNING, JobStatus.QUEUED) for s in statuses)
+    any_running = any(s in _ACTIVE_BACKUP_STATES for s in statuses)
     any_completed = any(s in (JobStatus.COMPLETED, JobStatus.PARTIAL) for s in statuses)
     any_partial = JobStatus.PARTIAL in statuses or any(
         int(r.get("failed_count") or 0) > 0
@@ -397,13 +403,11 @@ def _roll_up_group_outcome(children):
         return "failures"
     if any_running:
         return None  # in-flight — not an outcome yet
-    if any_retrying:
-        return "warnings"
     if any_completed and any_partial:
         return "warnings"
     if any_completed:
         return "success"
-    return None  # all cancelled / pending — not counted
+    return None  # all cancelled — not counted
 
 
 # How long an in-flight batch may run before the 24-hour card calls it
@@ -442,7 +446,7 @@ def _group_inflight_state(children, oldest_created_at, now):
     statuses = [s for s, _ in children]
     if any(s == JobStatus.FAILED for s in statuses):
         return None
-    if not any(s in (JobStatus.RUNNING, JobStatus.QUEUED) for s in statuses):
+    if not any(s in _ACTIVE_BACKUP_STATES for s in statuses):
         return None
     if oldest_created_at is None:
         return "inflight"
@@ -457,36 +461,9 @@ async def get_24hour_status(
     db: AsyncSession = Depends(get_db),
 ):
     service_key = parse_service_type(serviceType)
-    service_resource_types = resource_types_for_service(service_key)
-
-    # Use naive datetime to match TIMESTAMP WITHOUT TIME ZONE
-    yesterday = datetime.utcnow() - timedelta(hours=24)
-    filters = [Job.type == JobType.BACKUP, Job.created_at >= yesterday]
-    if tenantId:
-        filters.append(Job.tenant_id == UUID(tenantId))
-
-    service_clause = _build_service_clause(service_key, service_resource_types)
-
-    # One pass: fetch every backup Job in the window, group by batch
-    # key, and tally outcomes per group. This is the same grouping the
-    # Activity tab uses (audit-service _group_batch_jobs), so a 9-user
-    # bulk click that the audit tab shows as one row also counts as one
-    # "task" here — matching the operator's mental model of "one click
-    # = one task." Counting raw Job rows (the old behavior) leaked the
-    # backend's queue partitioning + Tier-2 fan-out into the dashboard.
-    jobs_stmt = (
-        select(
-            Job.id, Job.status, Job.spec, Job.result,
-            Job.created_at, Job.tenant_id,
-        )
-        .select_from(Job)
-        .outerjoin(Resource, Job.resource_id == Resource.id)
-        .outerjoin(Tenant, Job.tenant_id == Tenant.id)
-        .where(*filters)
-    )
-    if service_clause is not None:
-        jobs_stmt = jobs_stmt.where(service_clause)
-    rows = (await db.execute(jobs_stmt)).all()
+    now = datetime.utcnow()
+    yesterday = now - timedelta(hours=24)
+    rows = await _backup_rows(db, tenantId, service_key, yesterday, include_active=True)
 
     from collections import defaultdict
     groups: dict = defaultdict(list)
@@ -499,11 +476,12 @@ async def get_24hour_status(
             if prev is None or r.created_at < prev:
                 group_started[key] = r.created_at
 
-    now = datetime.utcnow()
     success = warnings = failures = in_progress = stalled = 0
     oldest_in_progress = None
     for key, children in groups.items():
         outcome = _roll_up_group_outcome(children)
+        if outcome and group_started.get(key, now) < yesterday:
+            continue
         if outcome == "success":
             success += 1
             continue
@@ -513,7 +491,7 @@ async def get_24hour_status(
         if outcome == "failures":
             failures += 1
             continue
-        # outcome is None: cancelled/pending (invisible by design) OR
+        # outcome is None: cancelled (invisible by design) OR
         # in-flight, which used to be invisible by accident. See
         # _STALL_AFTER_SECONDS.
         started = group_started.get(key)
@@ -560,35 +538,11 @@ async def get_7day_status(
     db: AsyncSession = Depends(get_db),
 ):
     service_key = parse_service_type(serviceType)
-    service_resource_types = resource_types_for_service(service_key)
     client_tz = _resolve_tz(tz)
-
-    # Use naive datetime to match TIMESTAMP WITHOUT TIME ZONE
-    seven_days_ago = datetime.utcnow() - timedelta(days=7)
-    filters = [Job.type == JobType.BACKUP, Job.created_at >= seven_days_ago]
-    if tenantId:
-        filters.append(Job.tenant_id == UUID(tenantId))
-
-    service_clause = _build_service_clause(service_key, service_resource_types)
-
-    # Group by batch key per Activity semantics so a single bulk click
-    # (which fans out into multiple Job rows internally) registers as
-    # ONE task on the dashboard, on its earliest-child date. Counting
-    # raw Job rows (the old behavior) double/triple-counted the same
-    # operator action.
-    jobs_stmt = (
-        select(
-            Job.id, Job.status, Job.spec, Job.result,
-            Job.created_at, Job.tenant_id,
-        )
-        .select_from(Job)
-        .outerjoin(Resource, Job.resource_id == Resource.id)
-        .outerjoin(Tenant, Job.tenant_id == Tenant.id)
-        .where(*filters)
-    )
-    if service_clause is not None:
-        jobs_stmt = jobs_stmt.where(service_clause)
-    rows = (await db.execute(jobs_stmt)).all()
+    today_in_tz = _bucket_date(datetime.utcnow(), client_tz)
+    first_day = today_in_tz - timedelta(days=6)
+    since = datetime.combine(first_day, datetime.min.time(), client_tz).astimezone(timezone.utc)
+    rows = await _backup_rows(db, tenantId, service_key, since.replace(tzinfo=None))
 
     # Group → per-group earliest date + outcome → daily tally.
     from collections import defaultdict
@@ -619,7 +573,6 @@ async def get_7day_status(
     # Fill all 7 days, padding missing days with zeros. The "today"
     # anchor must also be in client tz — otherwise we'd pad based on
     # UTC's today and the bucketed rows wouldn't line up.
-    today_in_tz = _bucket_date(datetime.utcnow(), client_tz)
     daily_status = []
     for i in range(7):
         date = today_in_tz - timedelta(days=6-i)

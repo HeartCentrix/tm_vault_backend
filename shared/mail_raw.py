@@ -105,6 +105,28 @@ def require_attachment_list(message, attachments, error_type):
         raise error_type("mail attachment list omitted a known attachment")
 
 
+def attachments_skipped_at_backup(item) -> bool:
+    """A skip receipt identifies an affected message, not a known file count. cid_not_in_mime is none: the mail names a
+    picture that is not in it in Microsoft either, so no restore point has it."""
+    metadata = getattr(item, "extra_data", None)
+    return isinstance(metadata, dict) and (metadata.get("attachments_skipped") or "cid_not_in_mime") != "cid_not_in_mime"
+
+
+def export_mail_key(item, parent_id=None):
+    """Join a message and its children within one mailbox and workload.
+
+    Standalone writers without resource metadata receive a single-mailbox
+    index keyed by message id. Recovery stamps the owner on every selected
+    row, including rows carried from other snapshots.
+    """
+    owner = getattr(item, "_export_resource_id", None)
+    external_id = parent_id if parent_id is not None else getattr(item, "external_id", None)
+    if owner is None:
+        return external_id
+    archive = item.item_type in {"ARCHIVE_ITEM", "ARCHIVE_ATTACHMENT"}
+    return str(owner), archive, external_id
+
+
 def attachment_parent(item, *, selected=None):
     """Resolve an attachment parent across the three catalog formats. Never guess on conflict."""
     meta = (getattr(item, "extra_data", None) or {}).get("parent_item_id")

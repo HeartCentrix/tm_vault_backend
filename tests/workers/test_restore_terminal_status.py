@@ -316,7 +316,8 @@ def test_export_notification_silent_on_2xx(fake_httpx, monkeypatch, capsys):
 
 
 def test_process_restore_message_uses_the_decision_and_passes_error_message():
-    src = inspect.getsource(_rw.RestoreWorker.process_restore_message)
+    assert "self._process_restore_message(message)" in inspect.getsource(_rw.RestoreWorker.process_restore_message)
+    src = inspect.getsource(_rw.RestoreWorker._process_restore_message)
     assert "decide_restore_terminal_status(restore_type, result)" in src
     assert "error_message=decision.error_message" in src
     assert 'result["done_with_errors"] = True' in src

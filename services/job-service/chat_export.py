@@ -32,6 +32,9 @@ from sqlalchemy.orm import aliased
 from shared.config import settings
 from shared.database import AsyncSession, get_db
 from shared.message_bus import message_bus
+from shared.export_jobs import export_dispatch
+from shared.m365_recovery import recovery_scope
+from shared.audit import emit_audit_event
 from shared.models import (
     Job,
     JobStatus,
@@ -442,6 +445,7 @@ async def trigger(
     spec = {
         **req.model_dump(),
         "kind": KIND,
+        "restore_type": "CHAT_THREAD",
         "idempotency_key": idempotency_key,
         "userEmail": user.get("email", ""),
         "userId": user.get("id", ""),
@@ -472,16 +476,12 @@ async def trigger(
     sess.add(job)
     await sess.commit()
 
-    # Fire-and-forget publish. If RabbitMQ is disabled or down, the job stays
-    # PENDING; admin/cron can retrigger. Don't 500 the user for a broker blip.
-    try:
+    async with export_dispatch(sess, job, res, message_bus):
         await message_bus.publish(Q, {"jobId": str(job.id), "tenantId": str(user_tenant)})
-    except Exception as exc:
-        print(f"[chat_export] publish failed for job {job.id}: {exc}")
 
     return {
         "jobId": str(job.id),
-        "status": "PENDING",
+        "status": job.status.value,
         "estimatedMessages": count,
         "estimatedBytes": int(est_bytes),
         "softCapWarning": est_bytes > soft_cap,
@@ -490,6 +490,7 @@ async def trigger(
 
 
 def _job_snapshot(job: Job) -> dict:
+    from shared.export_jobs import export_availability
     status_val = job.status.value if hasattr(job.status, "value") else str(job.status)
     out = {
         "jobId": str(job.id),
@@ -497,7 +498,7 @@ def _job_snapshot(job: Job) -> dict:
         "createdAt": job.created_at.isoformat() if job.created_at else None,
         "updatedAt": job.updated_at.isoformat() if job.updated_at else None,
     }
-    if job.status == JobStatus.COMPLETED and job.result:
+    if job.status in (JobStatus.COMPLETED, JobStatus.PARTIAL) and job.result:
         op = job.result or {}
         out["download"] = {
             "url": op.get("signed_url"),
@@ -512,8 +513,12 @@ def _job_snapshot(job: Job) -> dict:
             "format": (job.spec or {}).get("exportFormat"),
             "layoutMode": (job.spec or {}).get("layoutMode"),
         }
-    if job.status == JobStatus.FAILED and job.result:
-        out["error"] = (job.result or {}).get("error", {"code": "UNKNOWN"})
+    out.update(export_availability(job))
+    if out.get("exportExpired"):
+        out.pop("download", None)
+    if job.status == JobStatus.FAILED:
+        from shared.job_outcome import error_body, failure_outcome
+        out["error"] = error_body(failure_outcome(job)["diagnostic"], (job.result or {}).get("error"))
     return out
 
 
@@ -551,6 +556,30 @@ async def status_or_sse(
     if "text/event-stream" not in (request.headers.get("Accept") or ""):
         return _job_snapshot(job)
 
+    if _job_snapshot(job).get("exportExpired"):
+        # An old completion event may no longer exist in Redis.
+        return StreamingResponse(iter(['event: error\ndata: {"code":"EXPORT_EXPIRED"}\n\n']),
+                                 media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    if job.status == JobStatus.FAILED:
+        data = json.dumps(_job_snapshot(job)["error"])
+        return StreamingResponse(iter([f"event: error\ndata: {data}\n\n"]),
+                                 media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    def frame(data):
+        # Older workers and cached events may still include exception text.
+        from shared.job_outcome import error_body, failure_diagnostic
+        try:
+            body = json.loads(data)
+        except (ValueError, TypeError):
+            return "progress", "{}"
+        if not isinstance(body, dict):
+            return "progress", "{}"
+        event = body.get("event", "progress")
+        if event == "error":
+            body = error_body(failure_diagnostic(body.get("code"), body.get("message")), body)
+        return event, json.dumps(body)
+
     async def event_stream():
         r = Redis.from_url(settings.REDIS_URL_FULL)
         ps = r.pubsub()
@@ -558,19 +587,17 @@ async def status_or_sse(
         await ps.subscribe(channel)
         # Replay the most-recent progress snapshot so clients reconnecting
         # mid-export see current state instead of silence until the next tick.
-        last = await r.get(f"chat_export:last:{job_id}")
-        if last:
-            last_str = last.decode() if isinstance(last, bytes) else last
-            yield f"event: progress\ndata: {last_str}\n\n"
         try:
+            last = await r.get(f"chat_export:last:{job_id}")
+            if last:
+                evt, data = frame(last)
+                yield f"event: {evt}\ndata: {data}\n\n"
+                if evt in ("complete", "error", "cancelled"):
+                    return
             async for msg in ps.listen():
                 if msg["type"] != "message":
                     continue
-                data = msg["data"].decode() if isinstance(msg["data"], bytes) else msg["data"]
-                try:
-                    evt = json.loads(data).get("event", "progress")
-                except (ValueError, TypeError):
-                    evt = "progress"
+                evt, data = frame(msg["data"])
                 yield f"event: {evt}\ndata: {data}\n\n"
                 if evt in ("complete", "error", "cancelled"):
                     break
@@ -627,18 +654,19 @@ async def cancel(
     await _ensure_job_access(sess, user, job)
     scope = _chat_export_scope(job)
     terminal = (JobStatus.COMPLETED, JobStatus.PARTIAL, JobStatus.FAILED, JobStatus.CANCELLED)
-    if job.status in terminal:
+    if job.status in (*terminal, JobStatus.CANCELLING):
         return {"status": job.status.value}
     # The worker can finish between authorization and this update.
     changed = await sess.execute(
         update(Job)
-        .where(*scope, Job.status.notin_(terminal))
-        .values(status=JobStatus.CANCELLING, updated_at=datetime.now(timezone.utc).replace(tzinfo=None))
+        .where(*scope, Job.status.notin_((*terminal, JobStatus.CANCELLING)))
+        .values(status=JobStatus.CANCELLING, updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                spec={**job.spec, "cancelled_by": {"id": str(user.get("id") or ""), "email": user.get("email")}})
         .execution_options(synchronize_session=False)
     )
     if changed.rowcount == 0:
         current = await sess.scalar(select(Job.status).where(*scope))
-        if current in terminal:
+        if current in (*terminal, JobStatus.CANCELLING):
             return {"status": current.value}
         raise HTTPException(409, detail={"error": "JOB_CHANGED"})
     await sess.commit()
@@ -666,10 +694,13 @@ async def force_delete(
         "force_deleted_at": datetime.now(timezone.utc).isoformat(),
     }
     changed = await sess.execute(
-        update(Job).where(*scope).values(status=JobStatus.CANCELLED, result=new_result)
+        update(Job).where(*scope).values(status=JobStatus.CANCELLED, result=new_result,
+            completed_at=func.coalesce(Job.completed_at, datetime.utcnow()))
         .execution_options(synchronize_session=False)
     )
     if changed.rowcount == 0:
         raise HTTPException(409, detail={"error": "JOB_CHANGED"})
+    fields = recovery_scope(job, None, user)
     await sess.commit()
+    await emit_audit_event(action="CHAT_EXPORT_FORCE_DELETED", outcome="SUCCESS", actor_type="USER", **fields)
     return None

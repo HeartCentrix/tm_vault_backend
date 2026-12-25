@@ -22,13 +22,23 @@ async def provider_work_summaries(session, *, job_ids):
         return {}
     rows = (await session.execute(text('''
         WITH selected AS MATERIALIZED (
-            SELECT id,job_id,state,next_eligible_at,created_at,parent_settle_pending,lease_expires_at
-            FROM provider_work WHERE job_id=ANY(CAST(:ids AS uuid[]))
+            -- made_good: an incomplete attempt whose resource a later attempt of the same run backed up completely is
+            -- no unfinished work (as made_good in shared/batch_rollup). CASE: only incomplete leaves pay for the lookup.
+            SELECT w.id,w.job_id,w.state,next_eligible_at,w.created_at,parent_settle_pending,w.lease_expires_at,
+                CASE WHEN w.state IN ('FAILED','PARTIAL') THEN EXISTS (
+                    SELECT 1 FROM snapshots bad JOIN jobs bj ON bj.id=bad.job_id
+                      JOIN snapshots good ON good.resource_id=bad.resource_id AND good.created_at > bad.created_at
+                      JOIN jobs gj ON gj.id=good.job_id
+                     WHERE bad.id=w.snapshot_id AND bad.status::text IN ('PARTIAL','FAILED') AND good.status::text='COMPLETED'
+                       AND COALESCE(good.extra_data->>'skipped_concurrent','false') <> 'true'
+                       AND (gj.id=bj.id OR gj.spec->>'batch_id'=bj.spec->>'batch_id')
+                ) ELSE false END AS made_good
+            FROM provider_work w WHERE w.job_id=ANY(CAST(:ids AS uuid[]))
         ), units AS (
             SELECT w.job_id,
                 count(*) FILTER (WHERE u.state IN ('PENDING','RUNNING')) AS pending_units,
                 count(*) FILTER (WHERE u.state='COMPLETED') AS completed_units,
-                count(*) FILTER (WHERE u.state IN ('FAILED','CANCELLED')) AS failed_units,
+                count(*) FILTER (WHERE u.state IN ('FAILED','CANCELLED') AND NOT w.made_good) AS failed_units,
                 sum(u.attempts) AS reserved_provider_attempts,
                 sum(u.waited_s) AS retry_wait_s
             FROM selected w JOIN provider_work_units u ON u.work_id=w.id GROUP BY w.job_id
@@ -37,7 +47,7 @@ async def provider_work_summaries(session, *, job_ids):
                 CASE WHEN bool_or(state IN ('RESUMING','DRAINING') AND lease_expires_at > statement_timestamp()) THEN 'RUNNING'
                      WHEN bool_or(state IN ('WAITING','RESUMING','DRAINING')) THEN 'WAITING'
                      WHEN bool_or(parent_settle_pending) THEN 'SETTLING'
-                     WHEN bool_or(state IN ('FAILED','PARTIAL','CANCELLED')) THEN 'INCOMPLETE'
+                     WHEN bool_or(state IN ('FAILED','PARTIAL','CANCELLED') AND NOT made_good) THEN 'INCOMPLETE'
                      ELSE 'COMPLETE' END AS state,
                 count(*) FILTER (WHERE state IN ('DRAINING','WAITING','RESUMING')) AS pending_leaves,
                 count(*) FILTER (WHERE state='WAITING' AND next_eligible_at > statement_timestamp()) AS cooldown_leaves,

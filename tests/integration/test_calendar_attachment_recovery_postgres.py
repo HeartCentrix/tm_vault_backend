@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 import test_chat_catalogue_postgres as catalogue
 import test_copy_worker_handoff_postgres as handoff
-from shared import copy_workflow, models
+from shared import copy_workflow, database, models
 from shared.graph_batch import BatchResponse
 from shared.provider_runtime import ProviderWorkRunner
 from shared.storage.router import router
@@ -62,6 +62,8 @@ class Calendar:
 async def test_event_repair_does_not_advance_on_failed_upload(store, bw, monkeypatch):
     monkeypatch.setenv("PROVIDER_WORK_ENABLED", "true")
     monkeypatch.setattr(bw, "async_session_factory", store.factory)
+    # Progress updates import the factory at call time. Keep them on this test loop and schema.
+    monkeypatch.setattr(database, "async_session_factory", store.factory)
     monkeypatch.setattr(copy_workflow, "async_session_factory", store.factory)
     monkeypatch.setattr(router, "_active_backend_id", str(store.backend))
     async with store.factory.begin() as db:
@@ -212,6 +214,8 @@ async def test_an_event_with_a_link_attachment_is_stored_whole_and_older_backups
 
 async def test_expiry_and_throttling_leave_siblings_and_newer_owners_alone(store, bw, monkeypatch):
     monkeypatch.setattr(bw, "async_session_factory", store.factory)
+    # Progress updates import the factory at call time. Keep them on this test loop and schema.
+    monkeypatch.setattr(database, "async_session_factory", store.factory)
     owner = bw.pending_cursor_owner_key(bw.CALENDAR_DELTA_TOKENS_PENDING_KEY)
     other = str(uuid4())
     async with store.factory.begin() as db:

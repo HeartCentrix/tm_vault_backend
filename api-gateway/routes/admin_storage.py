@@ -56,7 +56,9 @@ async def _require_user_from_header_or_query(request: Request) -> dict:
         token = request.cookies.get("access_token")
     if not token:
         raise HTTPException(status_code=401, detail="missing bearer token")
-    return _get_user_from_token(token)
+    user = _get_user_from_token(token)
+    request.scope["tmvault_user"] = user
+    return user
 
 
 async def _require_admin_from_header_or_query(request: Request) -> dict:
@@ -267,6 +269,9 @@ async def submit_toggle(
     finally:
         await db.close()
 
+    from shared.admin_audit import record
+    record({"table": "storage_toggle_events", "id": str(event_id), "kind": "create",
+            "from_backend_id": str(from_id), "to_backend_id": str(req.target_backend_id), "fields": ["status"]})
     # Enqueue toggle message
     conn = await aio_pika.connect_robust(_rmq_url())
     try:
@@ -403,6 +408,9 @@ async def abort_toggle(
             "RETURNING status",
             event_id,
         )
+        if claimed is not None:
+            from shared.admin_audit import record
+            record({"table": "storage_toggle_events", "id": str(event_id), "kind": "update", "fields": ["status"]})
         if claimed is None:
             row = await db.fetchrow(
                 "SELECT status FROM storage_toggle_events WHERE id=$1", event_id,

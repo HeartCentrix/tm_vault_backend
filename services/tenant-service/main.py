@@ -129,9 +129,9 @@ async def lifespan(app: FastAPI):
 from shared.audit import internal_audit_headers  # Check 17: internal call auth
 from shared.audit_middleware import AuditMiddleware  # Ops/Data Check 3: mutation-audit backstop
 app = FastAPI(title="Tenant Service", version="1.0.0", lifespan=lifespan)
-app.add_middleware(AuditMiddleware, service_name="tenant-service")
-from shared.auth_enforcement import AuthMiddleware  # Ops/Data Check 17: verified principal required
+from shared.auth_enforcement import AuthMiddleware, verified_user  # Ops/Data Check 17: verified principal required
 app.add_middleware(AuthMiddleware, service_name="tenant-service", require_admin_for_mutations=True, enforce_tenant_scope=True)
+app.add_middleware(AuditMiddleware, service_name="tenant-service")
 
 
 @app.get("/health")
@@ -506,6 +506,7 @@ async def backup_user_with_discovery(
     user_resource_id: str,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
+    principal: dict = Depends(verified_user),
 ):
     """Fire-and-forget user backup: returns 202 immediately, then in the
     background runs Tier 2 content discovery and queues a bulk backup for
@@ -562,11 +563,12 @@ async def backup_user_with_discovery(
     except Exception as _e:
         # bytes_expected is ETA-only — non-fatal if the rollup query fails.
         bytes_expected = None
+    from shared.audit import principal_actor
     db.add(BackupBatch(
         id=batch_row_id,
         tenant_id=tenant_uuid,
         source="manual_user",
-        actor_email=None,  # request-scope user identity not propagated here yet
+        actor_email=principal_actor(principal)["actor_email"],
         scope_user_ids=[user_id],
         bytes_expected=int(bytes_expected) if bytes_expected else None,
         status="IN_PROGRESS",
@@ -725,6 +727,7 @@ async def update_app_settings_endpoint(
 ):
     """Update the global app settings. Validates time (HH:MM) + timezone."""
     try:
+        before = await get_app_settings(db, for_update=True)
         result = await update_app_settings(
             db, discovery_time=request.discovery_time, timezone=request.timezone,
             job_retry_max=request.job_retry_max,
@@ -733,6 +736,10 @@ async def update_app_settings_endpoint(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     await db.commit()
+    from shared.admin_audit import record
+    fields = sorted(key for key in result if result[key] != before.get(key))
+    if fields:
+        record({"table": "app_settings", "kind": "update", "fields": fields})
     return result
 
 
@@ -900,6 +907,7 @@ async def download_usage_report(tenant_id: str, db: AsyncSession = Depends(get_d
 import base64 as _b64
 import json as _json
 from shared.models import TenantSecret
+from shared.alert_preferences import SECRET_TYPE as ALERT_SECRET
 from shared.security import encrypt_secret
 
 
@@ -926,7 +934,7 @@ async def list_tenant_secrets(
 ):
     """Return every secret for a tenant (optionally filtered by type)."""
     tenant_uuid = UUID(tenant_id)
-    stmt = select(TenantSecret).where(TenantSecret.tenant_id == tenant_uuid)
+    stmt = select(TenantSecret).where(TenantSecret.tenant_id == tenant_uuid, TenantSecret.type != ALERT_SECRET)
     if type:
         stmt = stmt.where(TenantSecret.type == type)
     stmt = stmt.order_by(TenantSecret.created_at.desc())
@@ -943,7 +951,7 @@ async def create_tenant_secret(
     """Create a new tenant secret. `payload` is encrypted before persist."""
     tenant_uuid = UUID(tenant_id)
     stype = (body.get("type") or "").strip()
-    if not stype:
+    if not stype or stype == ALERT_SECRET:
         raise HTTPException(status_code=400, detail="`type` is required")
     name = (body.get("name") or "").strip()
     if not name:
@@ -985,7 +993,7 @@ async def get_tenant_secret(
     db: AsyncSession = Depends(get_db),
 ):
     row = await db.get(TenantSecret, UUID(secret_id))
-    if not row or str(row.tenant_id) != tenant_id:
+    if not row or row.type == ALERT_SECRET or str(row.tenant_id) != tenant_id:
         raise HTTPException(status_code=404, detail="Secret not found")
     return _secret_to_response(row)
 
@@ -996,7 +1004,7 @@ async def delete_tenant_secret(
     db: AsyncSession = Depends(get_db),
 ):
     row = await db.get(TenantSecret, UUID(secret_id))
-    if not row or str(row.tenant_id) != tenant_id:
+    if not row or row.type == ALERT_SECRET or str(row.tenant_id) != tenant_id:
         raise HTTPException(status_code=404, detail="Secret not found")
     await db.delete(row)
     await db.commit()

@@ -1,6 +1,7 @@
 """With several buckets a stored object lies in the bucket of its resource. The downloads looked in one bucket for all
 of them: the files in the others were named "missing in the backup storage", the messages failed."""
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,7 +84,11 @@ async def zip_of(rows, store, monkeypatch, fmt="ZIP"):
 
     async def zipped(*, members, **kwargs):
         for name, read in members:
-            got[name] = b"".join([chunk async for chunk in read()])
+            content = read()
+            if inspect.isawaitable(content):     # a file checked first: its bytes, or None when it is left out
+                content = await content
+            if content is not None:
+                got[name] = content if isinstance(content, bytes) else b"".join([chunk async for chunk in content])
     monkeypatch.setattr(file_export, "stream_zip_to_block_blob", zipped)
     restore_passes.bind_job("job", None)
     for row in rows:

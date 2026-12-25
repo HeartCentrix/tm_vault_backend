@@ -29,7 +29,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from shared import provider_error
 from shared.azure_storage import azure_storage_manager, with_item_resource
-from shared.mail_raw import attachment_parent, MailRawUnavailable, email_blob_reader, load_mail_raw, raw_in_blob
+from shared.mail_raw import (
+    attachment_parent, attachments_skipped_at_backup, MailRawUnavailable, email_blob_reader, load_mail_raw, raw_in_blob,
+)
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared.models import Resource, SnapshotItem
@@ -154,6 +156,7 @@ class ItemOutcome:
     reason: Optional[str] = None
     links_in_body: int = 0   # link attachments not recreated: their link is in the mail's text
     provider_error: Optional[str] = None   # id of its shared/provider_error record
+    skipped_at_backup: bool = False
 
 
 # ----- Engine ----------------------------------------------------------
@@ -928,7 +931,7 @@ class MailRestoreEngine:
         plan = self.build_plan(items)
         if not plan.messages:
             return {"created": 0, "updated": 0, "skipped": 0, "failed": 0,
-                    "partial": 0, "attachments_failed": 0, "items": []}
+                    "partial": 0, "attachments_failed": 0, "messages_with_skipped_attachments": 0, "items": []}
 
         folder_map: Dict[BucketKey, Optional[str]] = {}
         sieve: Dict[str, Dict[str, str]] = {}
@@ -950,6 +953,13 @@ class MailRestoreEngine:
                         sieve=sieve,
                         attachments=plan.attachments.get(msg.external_id, []),
                     ), resend_5xx=True)   # its create never raises a 5xx: only a PATCH can
+                    # The original skip receipt survives retries. No child
+                    # row exists to make replay report these missing files.
+                    # Everything the backup has is restored: said, not failed.
+                    if (outcome.outcome in ("created", "updated") and not plan.attachments.get(msg.external_id)
+                            and attachments_skipped_at_backup(msg)):
+                        outcome.skipped_at_backup = True
+                        outcome.reason = ", ".join(filter(None, [outcome.reason, "attachments_skipped_at_backup"]))
                     item_done()
                     return outcome, None
                 except Exception as e:
@@ -981,11 +991,13 @@ class MailRestoreEngine:
                     item_done()
 
         summary = {"created": 0, "updated": 0, "skipped": 0, "failed": 0,
-                   "partial": 0, "attachments_failed": 0, "links_in_body": 0}
+                   "partial": 0, "attachments_failed": 0, "links_in_body": 0,
+                   "messages_with_skipped_attachments": 0}
         for o in outcomes:
             summary[o.outcome] = summary.get(o.outcome, 0) + 1
             summary["attachments_failed"] += o.attachments_failed
             summary["links_in_body"] += o.links_in_body
+            summary["messages_with_skipped_attachments"] += o.skipped_at_backup
             if o.outcome in ("failed", "partial"):
                 item_failed(o.item_id, o.external_id, None, o.reason, error=o.provider_error)
         # A partial message was created (kept) but lost attachments: it is in

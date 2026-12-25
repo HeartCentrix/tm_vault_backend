@@ -76,11 +76,12 @@ def test_warning_messages_preserve_saved_evidence_and_zero_counts(audit, details
 
 
 @pytest.mark.parametrize("operation,status,sources", [
-    (None, None, ["batch", "warning", "discovery", "jobs"]),
+    (None, None, ["batch", "warning", "discovery", "jobs", "download"]),
     ("backup", "Warning", ["warning"]),
     ("discovery", None, ["discovery"]),
-    (None, "Done", ["batch", "discovery", "jobs"]),
+    (None, "Done", ["batch", "discovery", "jobs", "download"]),
     ("RESTORE", None, ["jobs"]),
+    ("DOWNLOAD", None, ["download"]),
 ])
 @pytest.mark.asyncio
 async def test_batch_feed_keeps_source_filters_and_fixed_scan_scope(audit, monkeypatch, operation, status, sources):
@@ -122,6 +123,10 @@ async def test_batch_feed_keeps_source_filters_and_fixed_scan_scope(audit, monke
                 queries.append("jobs")
                 assert params["created_at_1"] == _START
                 assert params["param_1"] == audit.ACTIVITY_SCAN_CAP
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            if set(params["action_1"]) == set(audit.M365_DOWNLOAD_ACTIONS):
+                queries.append("download")
+                assert params["param_1"] == 2 * audit.ACTIVITY_SCAN_CAP
                 return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
             assert params["occurred_at_1"] == _START
             assert params["occurred_at_2"] == _START + timedelta(days=1)
@@ -197,6 +202,8 @@ async def test_batch_feed_lists_completed_restore_jobs(audit, monkeypatch, opera
                 ])
             if "FROM jobs" in sql:
                 return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [restore]))
+            if "FROM audit_events" in sql and "audit_events.job_id = ANY" in sql:
+                return SimpleNamespace(all=lambda: [(restore.id, _TENANT, "requester@example.invalid")])
             if "FROM resources" in sql:
                 return SimpleNamespace(all=lambda: [(restore.resource_id, "Alex Mailbox")])
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
@@ -209,6 +216,7 @@ async def test_batch_feed_lists_completed_restore_jobs(audit, monkeypatch, opera
         operation=operation, status=None, page=1, size=50,
     )
     restores = [row for row in out["items"] if row["operation"] == "RESTORE"]
+    assert restores[0]["actorEmail"] == "requester@example.invalid"
     assert [(r["id"], r["status"], r["object"]) for r in restores] == [
         (str(restore.id), "Done", "Alex Mailbox"),
     ]

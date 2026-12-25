@@ -78,13 +78,17 @@ async def test_catalogue_equal_titles_keep_separate_chat_identities(store, snaps
         current = replace(scope, chat_id=chat_id)
         async with store.factory.begin() as db:
             lease = await api().begin_capture(db, scope=current, folder_path="chats/Planning")
-        items = [message(graph_id="same-message-id")]
+        items = [message(body="Q1_100%", graph_id="same-message-id")]
         await store.stage(lease, items)
         await store.observe(current, lease, items)
         await store.publish(lease)
     async with store.factory.begin() as db:
         groups = await snapshot_api.list_snapshot_chat_groups(str(scope.snapshot_id), db=db)
         assert {g["chatId"] for g in groups} == {"chat-a", "chat-b"}
+        for term, expected in [("q1_100%", 1), ("Q1%0", 0)]:
+            result = await snapshot_api.list_snapshot_messages(str(scope.snapshot_id), db=db,
+                page=1, size=50, chatId="chat-a", folder=None, search=term, presentation=True)
+            assert result["totalElements"] == len(result["content"]) == expected
         from fastapi import HTTPException
         with pytest.raises(HTTPException) as ambiguous:
             await snapshot_api.list_snapshot_messages(str(scope.snapshot_id), db=db,
@@ -370,7 +374,9 @@ async def test_generic_job_persists_the_chat_selector_instead_of_whole_snapshot_
         resource = await db.get(models.Resource, scope.resource_id)
     monkeypatch.setattr(module, 'authorize_export_scope', AsyncMock(return_value={resource.id: resource}))
     monkeypatch.setattr(module, 'authorize_restore_destinations', AsyncMock(return_value={}))
-    monkeypatch.setattr(module.settings, 'RABBITMQ_ENABLED', False)
+    publish = AsyncMock()
+    monkeypatch.setattr(module.settings, 'RABBITMQ_ENABLED', True)
+    monkeypatch.setattr(module, 'message_bus', SimpleNamespace(exchange=True, publish=publish))
     @asynccontextmanager
     async def audit_client(**kwargs):
         yield SimpleNamespace(post=AsyncMock(return_value=SimpleNamespace(status_code=200)))
@@ -380,7 +386,10 @@ async def test_generic_job_persists_the_chat_selector_instead_of_whole_snapshot_
             'selectionScope': 'SELECTED', 'chatId': 'chat-a', 'restoreType': 'EXPORT_ZIP'}, db=db,
             user={'id': str(uuid4()), 'email': 'synthetic@example.invalid', 'roles': ['SUPER_ADMIN']})
         job = await db.get(models.Job, UUID(result['jobId']))
-        assert job.spec['chatId'] == 'chat-a'
+        publish.assert_awaited_once()
+        sent = publish.await_args.args[1]
+        assert sent['snapshotIds'] == [str(scope.snapshot_id)]
+        assert sent['spec']['chatId'] == job.spec['chatId'] == 'chat-a'
         assert job.spec.get('item_ids', []) == []
 
 

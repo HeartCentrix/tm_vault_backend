@@ -35,6 +35,10 @@ def _make_handler(tree_applied: int, calls: dict):
 
     async def _connect(*a, **k):
         class _Conn:
+            def transaction(self):
+                from contextlib import nullcontext
+                return nullcontext()
+
             async def close(self):
                 return None
         return _Conn()
@@ -47,7 +51,7 @@ def _make_handler(tree_applied: int, calls: dict):
         calls["blob"] = schema_blob
         return 1
 
-    async def _apply_data(conn, tenant, data_prefix):
+    async def _apply_data(conn, tenant, data_prefix, **kwargs):
         calls["data"] = data_prefix
         return {"tables": 2, "rows": 10}
 
@@ -119,3 +123,14 @@ def test_current_format_snapshot_without_schema_blobs_uses_tree():
     assert calls["tree"] == "srv/db1/abc/"
     assert "blob" not in calls
     assert result["schema_statements_applied"] == 4
+
+
+def test_unknown_database_never_falls_back_to_primary_or_modifies_destination():
+    from unittest.mock import AsyncMock
+    import pytest
+    h = PostgresRestoreHandler()
+    h._ensure_target_database = AsyncMock()
+    snap = _snapshot({"database_name": "first", "data_prefixes": {"first": "srv/first/abc/"}})
+    with pytest.raises(ValueError, match="not captured"):
+        asyncio.run(h.restore(None, snap, dict(_PARAMS, drop_existing=True)))
+    h._ensure_target_database.assert_not_awaited()

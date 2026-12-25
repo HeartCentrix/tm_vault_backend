@@ -435,3 +435,47 @@ def test_trigger_records_the_resources_tenant_not_the_first_claim():
     src = inspect.getsource(_ce.trigger)
     assert "_user_tenant_id(user) or res.tenant_id" not in src
     assert "res.tenant_id" in src
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["database", "cached", "live"])
+@pytest.mark.parametrize("recorded", [False, True])
+async def test_failure_frames_never_replay_raw_worker_errors(monkeypatch, source, recorded):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from shared import job_outcome
+    monkeypatch.setattr(job_outcome, "SHOW_RECORDED_REASON", recorded)   # decision D1: True as on master
+    job = _job(TENANT_A, "owner")
+    job.status = JobStatus.FAILED if source == "database" else JobStatus.RUNNING
+    error = {"code": "private", "message": "403 Forbidden private"}
+    job.result = {"error": error}
+    payload = json.dumps({"event": "error", **error}).encode()
+    sess = AsyncMock()
+    sess.execute.return_value = MagicMock()
+    sess.execute.return_value.scalar_one_or_none.return_value = job
+    monkeypatch.setattr("shared.security._get_user_from_token", lambda _: {})
+    monkeypatch.setattr(_ce, "_ensure_job_access", AsyncMock())
+    redis = AsyncMock()
+    ps = AsyncMock()
+
+    async def listen():
+        yield {"type": "message", "data": payload}
+
+    ps.listen = listen
+    redis.pubsub = lambda: ps
+    redis.get.return_value = payload if source == "cached" else None
+    monkeypatch.setattr(_ce.Redis, "from_url", lambda *_: redis)
+    request = SimpleNamespace(headers={"Accept": "text/event-stream"})
+    response = await _ce.status_or_sse(str(job.id), request, "fixture", sess)
+    frame, = [part async for part in response.body_iterator]
+    assert frame.startswith("event: error\n")
+    if recorded:
+        body = json.loads(frame.split("data: ", 1)[1])
+        assert body["code"] == error["code"] and body["message"] == error["message"] and body["nextStep"]
+    else:
+        assert "ACCESS_DENIED" in frame and "nextStep" in frame and "private" not in frame
+    if source != "database":
+        ps.unsubscribe.assert_awaited_once()
+        redis.close.assert_awaited_once()

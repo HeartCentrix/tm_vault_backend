@@ -25,6 +25,8 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+from shared.mail_raw import export_mail_key
+
 # ---------------------------------------------------------------------------
 # Tunables (all env-configurable for production deployment)
 # ---------------------------------------------------------------------------
@@ -221,7 +223,7 @@ async def _memory_pressure_check(items_processed: int) -> None:
 # CLI; spawning the binary is deferred to write() so importing this
 # module doesn't require the binary to be present.
 from pst_writers.mail import MailPstWriter
-from pst_writers.calendar import CalendarPstWriter
+from pst_writers.calendar import CalendarPstWriter, CalendarSeriesSpool
 from pst_writers.contact import ContactPstWriter
 from shared.restore_passes import failed_items, item_failed
 
@@ -438,7 +440,7 @@ class PstExportOrchestrator:
         checkpoint_loader=None,    # async () -> dict | None
         checkpoint_saver=None,     # async (dict) -> None
         item_stream_factory=None,  # callable -> async-iterator of [SnapshotItem] batches
-        attachment_index=None,     # dict[str, list[SnapshotItem]] keyed by parent EMAIL.external_id
+        attachment_index=None,     # attachment rows indexed by export_mail_key
     ):
         self.job_id = job_id
         self.items = items
@@ -451,9 +453,8 @@ class PstExportOrchestrator:
         # Resumability hooks. ``checkpoint_loader`` returns the prior
         # checkpoint dict (or None for a fresh run); ``checkpoint_saver``
         # is called after each completed group so a worker crash mid-job
-        # can resume by skipping already-finished groups. The schema is:
-        #   { "completed_keys": [<group_key_str>, ...],
-        #     "pst_blobs": [{path, size, key}, ...] }
+        # can resume by skipping already-finished groups. Version 2 only
+        # records complete groups, their uploaded files and aggregate counts.
         # We persist intermediate PSTs to blob (durable) so they survive
         # the worker restart even though /tmp/<job_id> is wiped.
         self.checkpoint_loader = checkpoint_loader
@@ -533,18 +534,18 @@ class PstExportOrchestrator:
         back to the legacy bulk-list mode for callers passing
         ``items=...`` directly (tests, small inline cases)."""
         if self.item_stream_factory is not None:
-            return await self._run_streaming()
+            from contextlib import AsyncExitStack
+            async with AsyncExitStack() as stack:
+                stack.callback(_cleanup_dir, self.workdir)
+                return await self._run_streaming(stack)
         return await self._run_bulk()
 
-    async def _run_streaming(self) -> dict:
-        """Streaming PST export — fail-proof for 100GB+ mailboxes.
+    async def _run_streaming(self, stack) -> dict:
+        """Stream batches into PST parts, then assemble the final ZIP.
 
-        Pulls items batch-by-batch from ``item_stream_factory`` so the
-        worker never holds the full mailbox in RAM. Each group's PST is
-        uploaded to blob and the local file deleted as soon as the group
-        finishes, so /tmp never accumulates more than one in-flight
-        group's worth of bytes. Final step zips the per-group PSTs into
-        a single archive (the existing single-zip download contract).
+        Recurring calendar rows use temporary disk until all instances
+        are available. Upload each part before releasing its local file.
+        Only fully uploaded groups are reusable after a restart.
         """
         from collections import defaultdict
         from shared.azure_storage import upload_blob_with_retry_from_file  # noqa: F401  (used by _flush_group)
@@ -573,51 +574,85 @@ class PstExportOrchestrator:
         # to per-tenant or disable via PST_RATE_LIMIT_SCOPE.
         scope_key = self._resolve_rate_limit_scope_key()
         rate_limit = _RateLimit(scope_key, RATE_LIMIT_PER_KEY, RATE_LIMIT_SCOPE)
-        await rate_limit.__aenter__()
+        await stack.enter_async_context(rate_limit)
 
-        # Resumability — load prior progress and skip done groups.
-        # completed_keys doubles as the LIVE skip-filter on the stream, so
-        # only groups whose stream was fully exhausted may ever enter it
-        # (see _flush_group). flush_counts tracks how many PST "parts" a
-        # group has already flushed — persisted so a crash-resume keeps
-        # numbering (and blob keys) unique instead of overwriting prior
-        # parts. Resume of a partially-flushed group re-exports the whole
-        # group: duplicates across parts, never silent loss.
+        # The stream replays from the beginning. Legacy checkpoints mix
+        # partial and complete outputs without ownership, so rebuild them.
         completed_keys: set = set()
-        prior_blobs: list = []
-        flush_counts: dict = defaultdict(int)
+        durable_blobs: list = []
+        durable_items: dict = defaultdict(int)
+        durable_skips: dict = defaultdict(int)
+        durable_gaps = 0   # mails whose attachments the backup never had
         if self.checkpoint_loader is not None:
             try:
                 prior = await self.checkpoint_loader()
-                if prior:
-                    completed_keys = {
-                        tuple(k) if isinstance(k, list) else k
-                        for k in prior.get("completed_keys", [])
-                    }
-                    prior_blobs = list(prior.get("pst_blobs", []) or [])
-                    for _fp in prior.get("flushed_parts", []) or []:
-                        try:
-                            _fk, _fn = _fp
-                            flush_counts[
-                                tuple(_fk) if isinstance(_fk, list) else _fk
-                            ] = int(_fn)
-                        except Exception:
-                            continue
-                    logger.info(
-                        "[pst_export] resumed: %d groups done, %d PSTs uploaded",
-                        len(completed_keys), len(prior_blobs),
-                    )
+                if prior and prior.get("version") == 2:
+                    keys = {tuple(k) for k in prior["completed_keys"]}
+                    blobs = list(prior["pst_blobs"])
+                    counts = dict(prior["item_counts"])
+                    skips = dict(prior["skipped_counts"])
+                    completed_keys, durable_blobs = keys, blobs
+                    durable_items.update(counts)
+                    durable_skips.update(skips)
+                    durable_gaps = int(prior.get("attachment_gaps") or 0)
             except Exception as exc:
                 logger.warning("[pst_export] checkpoint load failed: %s", exc)
 
-        item_counts: dict = defaultdict(int)
+        flush_counts: dict = defaultdict(int)
+        group_blobs: dict = defaultdict(list)
+        group_items: dict = defaultdict(int)
+        group_skips: dict = defaultdict(int)
+        group_gaps: dict = defaultdict(int)
+        failed_keys: set = set()
+        item_counts: dict = defaultdict(int, durable_items)
         failed_counts: dict = defaultdict(int)
         # Items the writer deliberately dropped (series occurrences whose
         # master is in scope, dedup hits) — distinct from failed_counts
         # so the audit log doesn't flag intentional skips as data loss.
-        skipped_counts: dict = defaultdict(int)
+        skipped_counts: dict = defaultdict(int, durable_skips)
         skipped_groups: list = []
-        pst_blob_paths: list = list(prior_blobs)
+        pst_blob_paths: list = list(durable_blobs)
+        used_names = {entry["filename"].casefold() for entry in durable_blobs}
+        next_suffix: dict = defaultdict(lambda: 2)
+
+        def _reserve_name(path: Path) -> str:
+            # Distinct resources and sanitized folder names can share a
+            # label. Reserve the final writer-generated name, including
+            # any subparts produced by CLI bisection.
+            name = path.name
+            base = name.casefold()
+            while name.casefold() in used_names:
+                name = f"{path.stem}-{next_suffix[base]}{path.suffix}"
+                next_suffix[base] += 1
+            used_names.add(name.casefold())
+            return name
+
+        def _complete(key):
+            nonlocal durable_gaps
+            if key in failed_keys or key in completed_keys or not group_blobs.get(key):
+                return
+            completed_keys.add(key)
+            durable_blobs.extend(group_blobs.pop(key))
+            kind = group_metadata[key]["item_type"]
+            durable_items[kind] += group_items.pop(key)
+            durable_skips[kind] += group_skips.pop(key)
+            durable_gaps += group_gaps.pop(key, 0)
+
+        async def _save_checkpoint():
+            if self.checkpoint_saver is None:
+                return
+            try:
+                await self.checkpoint_saver({
+                    "version": 2,
+                    "completed_keys": [list(k) for k in completed_keys],
+                    "pst_blobs": list(durable_blobs),
+                    "item_counts": dict(durable_items),
+                    "skipped_counts": dict(durable_skips),
+                    "attachment_gaps": durable_gaps,
+                })
+            except Exception as exc:
+                logger.warning("checkpoint save failed: %s", exc)
+
         # Per-group accumulator. Memory bound = Σ(items per active group).
         accumulated: dict[tuple, list] = defaultdict(list)
         # Map of group_key -> filename + item_type for flushing.
@@ -636,7 +671,7 @@ class PstExportOrchestrator:
 
         def _est_bytes(item) -> int:
             size = int(getattr(item, "content_size", 0) or 0)
-            for att in self.attachment_index.get(getattr(item, "external_id", None), ()):
+            for att in self.attachment_index.get(export_mail_key(item), ()):
                 size += int(getattr(att, "content_size", 0) or 0)
             return size
 
@@ -657,12 +692,6 @@ class PstExportOrchestrator:
             (flush threshold / total-accumulated cap) emit a PST *part*
             and leave the group open — more items for it are still
             arriving on the stream."""
-            print(
-                f"[pst_export.FLUSH_TOP] group_key={group_key} "
-                f"accumulated_size={len(accumulated.get(group_key, []))} "
-                f"index_size={len(self.attachment_index)}",
-                flush=True,
-            )
             items_to_write = accumulated.pop(group_key, [])
             accumulated_bytes.pop(group_key, None)
             if not items_to_write:
@@ -683,21 +712,10 @@ class PstExportOrchestrator:
             # Stamp pre-fetched attachment siblings onto each EMAIL item so
             # MailPstWriter._collect_graph_item can inline their bytes.
             # Other item types are unaffected.
-            print(
-                f"[pst_export.flush_group] item_type={item_type} "
-                f"attachment_index_size={len(self.attachment_index)} "
-                f"items_to_write={len(items_to_write)}",
-                flush=True,
-            )
             if item_type in ("EMAIL", "ARCHIVE_ITEM") and self.attachment_index:
                 for it in items_to_write:
-                    matched = self.attachment_index.get(it.external_id, [])
+                    matched = self.attachment_index.get(export_mail_key(it), [])
                     it._email_attachment_items = matched
-                    print(
-                        f"[pst_export.flush_group] stamp ext_id={it.external_id[:40]}... "
-                        f"matched_atts={len(matched)}",
-                        flush=True,
-                    )
 
             # Every flush of the same group is its own PST part. A group
             # larger than the flush threshold flushes multiple times and
@@ -737,10 +755,14 @@ class PstExportOrchestrator:
                         ),
                         timeout=GROUP_TIMEOUT_S,
                     )
-                item_counts[item_type] += write_result.item_count
                 failed_counts[item_type] += write_result.failed_count
                 skipped_counts[item_type] += write_result.skipped_count
                 lost = getattr(write_result, "lost", [])
+                group_skips[group_key] += write_result.skipped_count
+                if write_result.failed_count:
+                    failed_keys.add(group_key)
+                if write_result.item_count and not write_result.pst_paths:
+                    raise RuntimeError("PST writer reported items without output files")
 
                 # When a group produced zero PSTs, surface the skip
                 # reason so the caller (job-service download endpoint,
@@ -766,13 +788,14 @@ class PstExportOrchestrator:
                 # Upload each produced PST to blob immediately, then
                 # delete the local file. This bounds /tmp regardless of
                 # total mailbox size.
-                uploads_ok = True
                 for pst_path in write_result.pst_paths:
-                    if not pst_path.exists():
-                        continue
-                    blob_key = f"pst-exports/{self.job_id}/{pst_path.name}"
+                    written, gaps = write_result.part_counts[pst_path]
+                    filename = _reserve_name(pst_path)
+                    blob_key = f"pst-exports/{self.job_id}/{filename}"
                     try:
                         size = pst_path.stat().st_size
+                        if not size:
+                            raise ValueError("Empty PST output")
                         upload_res = await upload_blob_with_retry_from_file(
                             container_name=self.dest_container,
                             blob_path=blob_key,
@@ -784,25 +807,25 @@ class PstExportOrchestrator:
                                 "type": item_type,
                             },
                         )
-                        if upload_res.get("success"):
-                            pst_blob_paths.append({
-                                "blob_path": blob_key,
-                                "filename": pst_path.name,
-                                "size": size,
-                                "item_type": item_type,
-                            })
-                        else:
-                            uploads_ok = False
-                            logger.error(
-                                "PST upload failed for %s: %s",
-                                pst_path.name, upload_res.get("error"),
-                            )
-                            skipped_groups.append({
-                                "key": str(group_key),
-                                "filename": pst_path.name,
-                                "reason": "upload_failed",
-                                "error": str(upload_res.get("error"))[:200],
-                            })
+                        if not upload_res.get("success"):
+                            raise RuntimeError(upload_res.get("error") or "PST upload failed")
+                        entry = {
+                            "blob_path": blob_key, "filename": filename,
+                            "size": size, "item_type": item_type,
+                        }
+                        pst_blob_paths.append(entry)
+                        group_blobs[group_key].append(entry)
+                        item_counts[item_type] += written
+                        group_items[group_key] += written
+                        group_gaps[group_key] += gaps
+                    except Exception as exc:
+                        failed_keys.add(group_key)
+                        failed_counts[item_type] += written
+                        logger.error("PST upload failed for %s: %s", filename, exc)
+                        skipped_groups.append({
+                            "key": str(group_key), "filename": filename,
+                            "reason": "upload_failed", "error": str(exc)[:200],
+                        })
                     finally:
                         # upload_blob_with_retry_from_file already unlinks
                         # on success; this is a defensive belt-and-braces
@@ -812,16 +835,8 @@ class PstExportOrchestrator:
                         except Exception:
                             pass
 
-                # completed_keys doubles as the live skip-filter at the top
-                # of the stream loop. A group may only enter it once its
-                # stream is exhausted (final flush) AND its PSTs are durably
-                # uploaded — marking it on a mid-stream threshold flush
-                # silently dropped every remaining item of the group (a
-                # 10k-item Inbox truncated to its first 1000 with status
-                # 'done'). Failed uploads also stay un-completed so a crash
-                # resume retries them instead of skipping the group.
-                if final and uploads_ok:
-                    completed_keys.add(group_key)
+                if final:
+                    _complete(group_key)
                 _elapsed = _time.monotonic() - t0
                 logger.info(
                     "[pst_export] group %s flushed: items=%d psts=%d in %.2fs",
@@ -836,19 +851,9 @@ class PstExportOrchestrator:
                         amount=write_result.failed_count,
                     )
 
-                # Persist checkpoint after each group. Survives crash.
-                if self.checkpoint_saver is not None:
-                    try:
-                        await self.checkpoint_saver({
-                            "completed_keys": [list(k) for k in completed_keys],
-                            "pst_blobs": pst_blob_paths,
-                            "flushed_parts": [
-                                [list(k), n] for k, n in flush_counts.items()
-                            ],
-                        })
-                    except Exception as exc:
-                        logger.warning("checkpoint save failed: %s", exc)
+                await _save_checkpoint()
             except Exception as exc:
+                failed_keys.add(group_key)
                 logger.exception(
                     "[pst_export] flush_group %s FAILED: %s", group_key, exc,
                 )
@@ -930,6 +935,7 @@ class PstExportOrchestrator:
         # all" export). One JSON line each, on disk: a mailbox can have more
         # files than fit in memory. Gone when closed.
         raw_list = tempfile.TemporaryFile("w+", encoding="utf-8", dir=self.workdir)
+        stack.callback(raw_list.close)
         raw_count = 0
         block_size = int(os.environ.get("PST_ZIP_BLOCK_SIZE", str(4 * 1024 * 1024)))
         # Tenant-scoped container resolver (lazy: built on first use).
@@ -979,7 +985,49 @@ class PstExportOrchestrator:
                 failed_counts[item.item_type] += 1
                 _name_failed(item, why)
 
-        async for batch in self.item_stream_factory():
+        async def _cancel_requested():
+            if self.cancel_check is None:
+                return False
+            try:
+                return await self.cancel_check()
+            except Exception as exc:
+                logger.debug("cancel check failed: %s", exc)
+                return False
+
+        async def _batches():
+            nonlocal items_seen, cancelled
+            staged = 0
+            series = None
+            async for batch in self.item_stream_factory():
+                ready = []
+                for item in batch:
+                    if item.item_type == "CALENDAR_EVENT" and item.item_type in self.include_types:
+                        extra = getattr(item, "extra_data", None)
+                        raw = extra.get("raw") if isinstance(extra, dict) else None
+                        if isinstance(raw, dict) and (
+                            raw.get("seriesMasterId") or (raw.get("recurrence") and raw.get("id"))
+                        ):
+                            if series is None:
+                                series = CalendarSeriesSpool(stack, self.workdir)
+                            series.add(_resource_key_for(item), item, raw)
+                            staged += 1
+                            if staged % CANCEL_CHECK_INTERVAL == 0 and await _cancel_requested():
+                                cancelled = True
+                                return
+                            if raw.get("seriesMasterId"):
+                                # Recount children from the stream on every run,
+                                # independently of completed master checkpoints.
+                                skipped_counts["CALENDAR_EVENT"] += 1
+                                items_seen += 1
+                            continue
+                    ready.append(item)
+                yield ready
+            if series is not None:
+                for master in series.masters():
+                    yield [master]
+
+        last_progress = 5
+        async for batch in _batches():
             for item in batch:
                 # Raw-file path: don't go through the PST writer; collect
                 # blob coordinates for the final zip stream.
@@ -1018,10 +1066,18 @@ class PstExportOrchestrator:
                     continue
                 group_key = _compute_group_key(item)
                 if group_key in completed_keys:
+                    items_seen += 1
                     continue
                 _register_metadata(group_key, item)
+                # Flush before admitting a large message with attachments.
+                # A single oversized message still travels as a unit.
+                estimate = _est_bytes(item)
+                if (flush_bytes > 0 and accumulated.get(group_key)
+                        and accumulated_bytes[group_key] + estimate > flush_bytes):
+                    await _flush_group(group_key)
+                    await _memory_pressure_check(items_seen)
                 accumulated[group_key].append(item)
-                accumulated_bytes[group_key] += _est_bytes(item)
+                accumulated_bytes[group_key] += estimate
                 items_seen += 1
 
                 # Per-group flush
@@ -1031,20 +1087,9 @@ class PstExportOrchestrator:
                     await _flush_group(group_key)
                     await _memory_pressure_check(items_seen)
 
-                # Cancellation poll: cheap DB check every N items, lets
-                # an admin stop a runaway whale-mailbox job mid-flight.
-                if (self.cancel_check is not None
-                        and items_seen % CANCEL_CHECK_INTERVAL == 0):
-                    try:
-                        if await self.cancel_check():
-                            logger.warning(
-                                "[pst_export] job=%s cancelled at item=%d",
-                                self.job_id, items_seen,
-                            )
-                            cancelled = True
-                            break
-                    except Exception as exc:
-                        logger.debug("cancel check failed: %s", exc)
+                if items_seen % CANCEL_CHECK_INTERVAL == 0 and await _cancel_requested():
+                    cancelled = True
+                    break
             if cancelled:
                 break
 
@@ -1069,27 +1114,30 @@ class PstExportOrchestrator:
             if items_seen > 0:
                 # Cap at 80% — final 20% is for ZIP + upload.
                 pct = min(80, 5 + int(items_seen ** 0.5 / 10))
-                await self._safe_progress(pct)
+                if pct > last_progress:
+                    await self._safe_progress(pct)
+                    last_progress = pct
 
-        # Flush remaining accumulated groups. The stream is exhausted, so
-        # these flushes are final — groups become resumable-complete here.
-        for group_key in list(accumulated.keys()):
-            await _flush_group(group_key, final=True)
+        # Groups ending exactly on a flush boundary have no tail to
+        # write. Only exhaustion proves that their last part was final.
+        if not cancelled:
+            for group_key in list(group_blobs):
+                if group_key not in accumulated:
+                    _complete(group_key)
+            await _save_checkpoint()
+            for group_key in list(accumulated):
+                await _flush_group(group_key, final=True)
 
         await self._safe_progress(85)
 
-        # Final ZIP step: stream per-group PSTs from blob → zipstream-ng
-        # → dest blob, never touching /tmp for the archive bytes. Memory
-        # ceiling = block_size (~4MB) on Azure or zip-size on Seaweed.
-        # Reuses the production-tested helper from mail_export so both
-        # backends behave identically here.
+        # Stream uploaded parts and raw members into the final archive.
         from mail_export import stream_zip_to_block_blob
         zip_blob_path = f"pst-exports/{self.job_id}/{self.job_id}.zip"
         total_size = 0
         pst_filenames: list = []
         psts: list = []
         for entry in pst_blob_paths:
-            psts.append((entry["filename"], self.dest_container, entry["blob_path"]))
+            psts.append((entry["filename"], self.dest_container, entry["blob_path"], self.storage_shard, entry["size"]))
             pst_filenames.append(entry["filename"])
             total_size += int(entry.get("size") or 0)
         # Raw-file members go in the same zip — OneDrive/SharePoint files
@@ -1144,7 +1192,7 @@ class PstExportOrchestrator:
                 status = "cancelled"
             elif not upload_success:
                 status = "upload_failed"
-            elif skipped_groups:
+            elif skipped_groups or any(failed_counts.values()):
                 status = "done_with_errors"
             elif not pst_filenames:
                 status = "no_psts"
@@ -1169,14 +1217,12 @@ class PstExportOrchestrator:
                 "item_counts_by_type": dict(item_counts),
                 "failed_counts_by_type": dict(failed_counts),
                 "skipped_counts_by_type": dict(skipped_counts),
+                "messages_with_skipped_attachments": durable_gaps + sum(group_gaps.values()),
                 "skipped_groups": skipped_groups,
                 "granularity": self.granularity,
                 "items_processed": items_seen,
             }
         finally:
-            await rate_limit.__aexit__(None, None, None)
-            raw_list.close()
-            _cleanup_dir(self.workdir)
             await self._safe_progress(100)
 
     async def _run_bulk(self) -> dict:
@@ -1220,7 +1266,7 @@ class PstExportOrchestrator:
                 _ed = getattr(_it, "extra_data", None) or {}
                 _parent = _ed.get("parent_item_id")
                 if _parent:
-                    local_index.setdefault(_parent, []).append(_it)
+                    local_index.setdefault(export_mail_key(_it, _parent), []).append(_it)
             if local_index:
                 self.attachment_index = local_index
         planner = PstGroupPlanner()
@@ -1325,7 +1371,7 @@ class PstExportOrchestrator:
                 if group.item_type in ("EMAIL", "ARCHIVE_ITEM") and self.attachment_index:
                     for _it in group.items:
                         _it._email_attachment_items = self.attachment_index.get(
-                            _it.external_id, []
+                            export_mail_key(_it), []
                         )
 
                 # Per-group exception isolation: a failed group must not poison

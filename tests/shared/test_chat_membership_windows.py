@@ -111,3 +111,9 @@ def test_only_a_former_member_of_a_group_chat_listed_here_is_windowed():
     assert not _departed(dict(GROUP, chatType="oneOnOne"), ME, "home")    # 1:1 members never change
     assert not _departed(dict(GROUP, members=[]), ME, "home")             # membership unknown
     assert not _departed(dict(GROUP, tenantId="other"), ME, "home")      # another tenant lists us differently
+
+
+def test_former_member_cannot_place_an_undated_message_inside_a_window():
+    unknown = [msg("missing", None), msg("invalid", "unavailable")]
+    assert visible([], unknown) == []
+    assert visible([(None, at("2026-12-04T10:00:00Z"))], unknown) == []

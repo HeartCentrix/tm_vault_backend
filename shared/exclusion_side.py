@@ -48,6 +48,7 @@ _SAYS_IT = {
     "permissions_unreadable": (MICROSOFT, "file", "whose sharing permissions Microsoft answered with the same error on several backups"),
     "too_large": (BACKUP, "file", "larger than this backup stores"),
     "not_supported": (BACKUP, "item", "of a kind this backup does not store"),
+    "stored_file_damaged": (BACKUP, "file", "whose stored copy is not what the backup recorded"),
     "part_unfinished": (BACKUP, "item", "not finished"),
     "permission_missing": (TENANT, "item", "the backup app has no permission to read"),
     "power_bi_admin_setting": (TENANT, "workspace", "whose permissions and lineage a Power BI tenant setting keeps closed"),

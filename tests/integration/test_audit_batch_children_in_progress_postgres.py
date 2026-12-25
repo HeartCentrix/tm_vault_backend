@@ -92,6 +92,7 @@ async def test_parentless_resources_of_any_type_are_listed_in_the_drilldown(stor
 
 async def test_partial_job_reason_reaches_the_drilldown_and_the_activity_rows(store, monkeypatch):
     # TM #35: the operator must see why a backup is PARTIAL, per resource and on the row.
+    from sqlalchemy import update
     from shared.batch_rollup import job_issues_sql
     scope = await store.new_scope()
     batch_id = str(uuid4())
@@ -126,6 +127,20 @@ async def test_partial_job_reason_reaches_the_drilldown_and_the_activity_rows(st
         none = (await session.execute(text(job_issues_sql("j.id = :jid")), {"jid": uuid4()})).one()
     assert (row.issue_count, row.issue_name, row.issue_reason) == (1, "Mail — Han Kim", "2 folder walk(s) failed")
     assert none.issue_count == 0
+
+    async with store.factory.begin() as session:
+        await session.execute(update(models.Snapshot).where(
+            models.Snapshot.job_id == job_id, models.Snapshot.resource_id == mail_id
+        ).values(status=models.SnapshotStatus.FAILED, extra_data={"failure_reason": "403 Forbidden private"}))
+    from shared import job_outcome
+
+    async def shown():
+        body = await _as.get_batch_children(batch_id)
+        return next(c for r in body["resources"] for c in (r.get("children") or []) if c["type"] == "USER_MAIL")["reason"]
+    assert await shown() == "403 Forbidden private"   # decision D1, as on master
+    monkeypatch.setattr(job_outcome, "SHOW_RECORDED_REASON", False)   # the dev-ak side
+    reason = await shown()
+    assert "Access denied" in reason and "private" not in reason
 
 
 async def test_partial_drilldown_shows_folder_and_chat_breakdown(store, monkeypatch):
@@ -212,7 +227,7 @@ async def test_partial_batch_and_job_rows_in_the_activity_list_say_why(store, mo
         return {item["id"]: item["details"] for item in body["items"]}
     batch_rows, job_rows = await rows("batch"), await rows("job")
     assert batch_rows[str(batch_id)].endswith("· Mail — Han Kim: MS 500 on 4 folders"), batch_rows
-    assert job_rows[str(single_id)] == "Completed · Mail — Han Kim: MS 500 on 4 folders", job_rows
+    assert job_rows[str(single_id)] == "Partial · Mail — Han Kim: MS 500 on 4 folders", job_rows
 
 
 async def test_batch_activity_lists_restore_and_export_jobs(store, monkeypatch):

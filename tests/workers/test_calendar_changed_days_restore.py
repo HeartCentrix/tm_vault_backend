@@ -40,6 +40,7 @@ _spec = importlib.util.spec_from_file_location("rw_calendar_changed_days", _WORK
 rw = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = rw
 _spec.loader.exec_module(rw)
+import calendar_restore  # noqa: E402
 
 ZONES = {"UTC": "UTC", "Pacific Standard Time": "America/Los_Angeles", "New Zealand Standard Time": "Pacific/Auckland",
          "Romance Standard Time": "Europe/Paris", "Eastern Standard Time": "America/New_York"}
@@ -210,7 +211,7 @@ def _at(first, last, zone="Pacific Standard Time"):
     return {"start": {"dateTime": first, "timeZone": zone}, "end": {"dateTime": last, "timeZone": zone}}
 
 
-def _restore(target, items, resumed=False, files=()):
+def _restore(target, items, resumed=False, files=(), to_other=False):
     async def go():
         graph = GraphClient("app", "secret", "tenant")
         http = httpx.AsyncClient(transport=httpx.MockTransport(target))
@@ -241,7 +242,8 @@ def _restore(target, items, resumed=False, files=()):
             return b"file"
         worker.get_graph_client, worker._download_blob_content = client, content
         restore_passes.bind_job("job", None, resumed=resumed)
-        result = await worker.restore_in_place(Session(), items, {}, {})
+        result = await (worker.restore_cross_resource(Session(), items, {}, {"targetResourceId": str(RESOURCE)}) if to_other
+                        else worker.restore_in_place(Session(), items, {}, {}))
         result["manual_actions"] = [*result["manual_actions"], *restore_passes.item_notes()]      # as process_restore_message does
         return result, rw.decide_restore_terminal_status("IN_PLACE", result).status.value, restore_passes.failed_items()
     return asyncio.run(go())
@@ -276,6 +278,13 @@ def test_moved_edited_and_cancelled_days_come_back_as_they_were():
     result, status, failed = _restore(target, source.backup(sid))
     assert target.view() == source.view()
     assert (status, result["restored_count"], result["failed_count"], failed) == ("COMPLETED", 1, 0, [])
+
+
+def test_changed_days_also_come_back_in_another_users_calendar():
+    source, sid = _changed_series()
+    target = Exchange()
+    _, status, failed = _restore(target, source.backup(sid), to_other=True)
+    assert target.view() == source.view() and (status, failed) == ("COMPLETED", [])
 
 
 def test_neighbouring_days_of_a_daily_series_are_not_mixed_up():
@@ -622,7 +631,7 @@ def test_a_series_in_a_lost_zone_needs_no_package_the_restore_worker_does_not_as
 def test_a_machine_without_zone_data_names_the_series_and_restores_the_rest(monkeypatch, error):
     def none(name):
         raise error
-    monkeypatch.setattr(rw, "ZoneInfo", none)
+    monkeypatch.setattr(calendar_restore, "ZoneInfo", none)
     source, sid, items = _custom_zone()
     target = Exchange()
     _, status, failed = _restore(target, items)
@@ -639,9 +648,9 @@ def test_the_names_of_the_zones_that_change_their_clock():
     def clock(name):
         return [day.astimezone(ZoneInfo(name)).utcoffset() for day in days]
     clocks = {name: clock(iana) for name, iana in win_tz.items()}
-    assert {name: clock(iana) for name, iana in rw._CLOCK_CHANGING_ZONES.items()} == {n: c for n, c in clocks.items() if len(set(c)) > 1}
+    assert {name: clock(iana) for name, iana in calendar_restore._CLOCK_CHANGING_ZONES.items()} == {n: c for n, c in clocks.items() if len(set(c)) > 1}
     present = {line.split("\t")[2].strip() for line in open("/usr/share/zoneinfo/zone.tab") if not line.startswith("#")}
-    assert set(rw._CLOCK_CHANGING_ZONES.values()) <= present
+    assert set(calendar_restore._CLOCK_CHANGING_ZONES.values()) <= present
 
 
 @pytest.mark.parametrize("start", [None, {}, {"dateTime": "2026-10-12T17:30:00.0000000", "timeZone": "Pacific Standard Time"}])

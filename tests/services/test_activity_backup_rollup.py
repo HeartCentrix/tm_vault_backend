@@ -317,7 +317,24 @@ def test_partial_batch_row_says_why():
     assert len(long["details"]) < 260 and long["details"].endswith("…")
 
 
-def test_failed_batch_row_says_why():
+def test_failed_batch_row_says_why(monkeypatch):
+    from shared import job_outcome
     out = shape_activity_row(_row(status="FAILED", issue_count=1, issue_name="Mail — Rohit", issue_reason="token expired"))
     assert out["details"] == "Failed — Mail — Rohit: token expired"
-    assert shape_activity_row(_row(status="FAILED"))["details"] == "Failed"
+    monkeypatch.setattr(job_outcome, "SHOW_RECORDED_REASON", False)   # decision D1, the dev-ak side
+    out = shape_activity_row(_row(status="FAILED", issue_count=1, issue_name="Mail — Rohit", issue_reason="token expired"))
+    assert out["details"].startswith("Failed — Mail — Rohit — Authentication failed.")
+    assert "Failure cause unavailable" in shape_activity_row(_row(status="FAILED"))["details"]
+
+
+@pytest.mark.parametrize("label,details", [
+    ("Done", "Completed"),
+    ("Partial", "Partial — 0 B backed up · Snapshot reason unavailable"),
+])
+def test_batch_merge_keeps_surviving_partial_reason(label, details):
+    original = {"id": "b", "batchId": "b", "status": "Done", "operation": "BACKUP",
+                "warnings": {"partial": 1}, "details": "Partial · Calendar capture incomplete"}
+    merged, = merge_backup_batch_rows([original], [{
+        "id": "b", "batchId": "b", "status": label, "operation": "BACKUP", "details": details}])
+    assert merged["details"] == original["details"]
+    assert merged["warnings"] == {"partial": 1}

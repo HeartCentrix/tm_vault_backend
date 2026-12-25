@@ -51,7 +51,9 @@ async def test_a_big_drive_of_the_older_type_is_split_and_stored(store, triggers
 @pytest.fixture
 def azure(store, monkeypatch):
     """The worker's own code; what talks to Azure needs its SDK, which the tests do not have, and is replaced."""
-    monkeypatch.setitem(sys.modules, "handlers", ModuleType("handlers"))
+    handlers = ModuleType("handlers")
+    handlers.__path__ = [str(Path(__file__).resolve().parents[2] / "workers/azure-workload-worker/handlers")]     # the rest is real
+    monkeypatch.setitem(sys.modules, "handlers", handlers)
     for kind, name in (("vm", "Vm"), ("sql", "Sql"), ("postgres", "Postgres")):
         for file, cls in ((f"{kind}_handler", f"{name}BackupHandler"), (f"{kind}_restore_handler", f"{name}RestoreHandler")):
             module = ModuleType(f"handlers.{file}")

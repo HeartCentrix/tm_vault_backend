@@ -843,6 +843,8 @@ async def azure_worker(ops, monkeypatch, backup):
         module = ModuleType(f"handlers.{name}".rstrip("."))
         if name:
             setattr(module, handlers[name], object)
+        else:
+            module.__path__ = [str(ROOT / "workers/azure-workload-worker/handlers")]     # the rest is real
         monkeypatch.setitem(sys.modules, module.__name__, module)
     spec = importlib.util.spec_from_file_location("azure_worker_cancel", ROOT / "workers/azure-workload-worker/main.py")
     azure = importlib.util.module_from_spec(spec)

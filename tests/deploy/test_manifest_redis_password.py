@@ -31,7 +31,12 @@ def test_configmap_enables_redis_for_every_pod():
 
 def test_every_service_gets_redis_password_from_the_secret():
     containers = _service_containers()
-    assert len(containers) >= 15, sorted(containers)
+    assert {
+        "alert-service", "api-gateway", "audit-service", "auth-service",
+        "backup-scheduler", "dashboard-service", "delta-token", "graph-proxy",
+        "job-service", "progress-tracker", "report-service", "resource-service",
+        "snapshot-service", "tenant-service",
+    } <= containers.keys()
     for name, c in containers.items():
         env = {e["name"]: e for e in c.get("env") or []}
         assert "REDIS_PASSWORD" in env, f"{name} would connect to Redis without the password"

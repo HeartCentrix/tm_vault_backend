@@ -88,6 +88,7 @@ _SHARED = os.path.abspath(os.path.join(_HERE, "..", "..", "shared"))
 if os.path.isdir(_SHARED) and os.path.dirname(_SHARED) not in sys.path:
     sys.path.insert(0, os.path.dirname(_SHARED))
 
+from shared.drive_integrity import DAMAGED  # noqa: E402
 from shared.mime_builder import AttachmentRef  # noqa: E402
 from shared.mail_raw import email_blob_reader, load_mail_raw  # noqa: E402
 
@@ -98,7 +99,12 @@ class AttachmentUnavailable(RuntimeError):
     """A captured attachment (it has ``blob_path``) could not be read back —
     storage outage or lost blob. Fails the whole message so the export
     counts it and ends PARTIAL; rows the backup never captured (no
-    ``blob_path`` / ``inline_b64``) are still skipped quietly."""
+    ``blob_path`` / ``inline_b64``) are still skipped quietly. ``why``: the
+    same for the customer, when it is known."""
+
+    def __init__(self, message, why=None):
+        super().__init__(message)
+        self.why = why
 
 
 async def fetch_message(item, shard, source_container: ContainerCandidates) -> Optional[dict]:
@@ -253,7 +259,7 @@ async def read_attachment_bytes(att, source_container: ContainerCandidates):
         raise AttachmentUnavailable("attachment storage unavailable")
     if expected:
         if (size is not None and len(data) != size) or hashlib.sha256(data).hexdigest() != expected:
-            raise AttachmentUnavailable("attachment receipt mismatch")
+            raise AttachmentUnavailable("attachment receipt mismatch", DAMAGED)
     elif not data and (size or not path):
         raise AttachmentUnavailable("unverified empty attachment")
     return data
@@ -275,6 +281,7 @@ async def gather_item_attachments(
     shard,
     source_container: ContainerCandidates,
     include_attachments: bool = True,
+    left_out: Optional[list] = None,
 ) -> List[AttachmentRef]:
     """Rebuild ``itemAttachment`` (mail-in-mail) rows as ``message/rfc822``
     :class:`AttachmentRef` objects so a nested email embeds natively in the
@@ -288,11 +295,10 @@ async def gather_item_attachments(
     The nested email's stored JSON bytes come from ``blob_path`` (downloaded via
     the same ``_download_first_hit`` machinery used for file attachments) or,
     when the backup inlined a small nested message, from
-    ``extra_data.inline_b64``.  A failure on any single row is logged and that
-    row skipped — never crash the whole message/export.  Rows over
-    ``PST_MAX_ATTACHMENT_BYTES`` are skipped to respect the memory cap.
+    ``extra_data.inline_b64``. One that cannot be used gives way to a small text
+    file with its name, and (name, why) is added to ``left_out``; without that
+    list it fails the message.
     """
-    import base64 as _b64
     import json as _json
     import os as _os
 
@@ -316,39 +322,22 @@ async def gather_item_attachments(
             continue  # referenceAttachment: a link, no bytes to embed
         name = getattr(att, "name", "?")
         try:
-            blob_path = getattr(att, "blob_path", None)
-            inline_b64 = ed.get("inline_b64")
-            raw: Optional[bytes] = None
-            if blob_path:
-                # ponytail: uses the folder shard for nested-email blobs;
-                # add per-att backend resolution if cross-backend toggles
-                # ever split a nested-email blob from its parent message.
-                containers = _normalize_containers(source_container, _row_containers(att))
-                raw, _hit = await _download_first_hit(shard, containers, blob_path)
-                if raw is None:
-                    raise AttachmentUnavailable(f"itemAttachment {name}: stored bytes unreadable")
-            elif inline_b64:
-                raw = _b64.b64decode(inline_b64)
+            raw = await read_attachment_bytes(att, source_container)
+            if raw is None:
+                continue   # the backup never had it: the export says so
             if not raw:
-                logger.warning(
-                    "gather_item_attachments: no bytes for itemAttachment %s", name
-                )
-                continue
+                raise AttachmentUnavailable(f"itemAttachment {name}: empty")
             if len(raw) > max_bytes:
-                logger.warning(
-                    "gather_item_attachments: skipping oversize itemAttachment "
-                    "%s (%d bytes > %d cap)", name, len(raw), max_bytes,
-                )
-                continue
+                raise AttachmentUnavailable(f"itemAttachment {name}: over size limit", "over the size limit of this export")
             nested = _json.loads(raw.decode("utf-8"))
             out.append(build_nested_message_attachment(nested))
-        except AttachmentUnavailable:
-            raise
         except Exception as exc:
-            logger.warning(
-                "gather_item_attachments: skipping itemAttachment %s: %s: %s",
-                name, type(exc).__name__, exc,
-            )
+            if left_out is None:
+                raise exc if isinstance(exc, AttachmentUnavailable) else AttachmentUnavailable(
+                    f"itemAttachment {name}: invalid nested message") from exc
+            why = getattr(exc, "why", None) or "stored content is not readable"
+            left_out.append((name, why))
+            out.append(AttachmentRef(f"{name}.txt", "text/plain", f"Attachment '{name}' is missing: {why}.".encode()))
     return out
 
 
@@ -359,42 +348,75 @@ async def _file_attachment_ref(att, ed: dict, source_container: ContainerCandida
     via ``blob_path``. Rows the backup could not resolve carry neither and are
     skipped; the backup already marked that snapshot PARTIAL. A captured row
     whose bytes cannot be read raises :class:`AttachmentUnavailable`."""
-    import base64 as _b64
-
     name = getattr(att, "name", None) or "attachment"
-    raw: Optional[bytes] = None
-    try:
-        if ed.get("inline_b64"):
-            raw = _b64.b64decode(ed["inline_b64"])
-        elif getattr(att, "blob_path", None):
-            from shared.azure_storage import azure_storage_manager, with_item_resource
-            raw, _hit = await _download_first_hit(
-                azure_storage_manager.get_shard_for_item(await with_item_resource(att)),
-                _normalize_containers(source_container, _row_containers(att)),
-                att.blob_path,
-            )
-    except Exception as exc:
-        raise AttachmentUnavailable(f"file attachment {name}: {type(exc).__name__}: {exc}") from exc
-    if raw is None and getattr(att, "blob_path", None) and not ed.get("inline_b64"):
-        raise AttachmentUnavailable(f"file attachment {name}: stored bytes unreadable")
-    if not raw:
-        logger.warning("file attachment %s: no stored bytes, skipped", name)
-        return None
-    if len(raw) > max_bytes:
-        logger.warning("file attachment %s: %d bytes over export cap %d", name, len(raw), max_bytes)
-        return AttachmentRef(
-            name=f"{name}.SKIPPED.txt", content_type="text/plain",
-            data_bytes=(f"[Attachment '{name}' was {len(raw)} bytes, over the "
-                        f"PST_MAX_ATTACHMENT_BYTES export cap of {max_bytes}.]").encode("utf-8"),
-        )
+    raw = stream = None
+    if getattr(att, "blob_path", None):
+        from shared.azure_storage import azure_storage_manager, with_item_resource
+        source = azure_storage_manager.get_shard_for_item(await with_item_resource(att))
+        if hasattr(source, "download_blob_stream"):
+            containers = _normalize_containers(source_container, _row_containers(att))
+            stream = _verified_attachment_stream(source, containers, att)
+    if stream is None:
+        raw = await read_attachment_bytes(att, source_container)
+        if raw is None:
+            return None
+    if raw is not None and len(raw) > max_bytes:
+        raise AttachmentUnavailable(f"file attachment {name}: exceeds in-memory size limit")
     cid = str(ed.get("content_id") or ed.get("contentId") or "").strip("<>")
     return AttachmentRef(
         name=name,
         content_type=ed.get("content_type") or "application/octet-stream",
-        data_bytes=raw,
+        data_bytes=raw, data_stream=stream,
         content_id=cid or None,
         inline=bool(ed.get("is_inline")),
     )
+
+
+async def _verified_attachment_stream(source, containers, row):
+    """Check the plaintext receipt before the caller publishes the spool."""
+    import hashlib
+    expected = getattr(row, "content_checksum", None)
+    size = getattr(row, "content_size", None)
+    digest = hashlib.sha256() if expected else None
+    received = 0
+    async for chunk in _attachment_stream(source, containers, row.blob_path):
+        received += len(chunk)
+        if digest is not None:
+            digest.update(chunk)
+        yield chunk
+    if digest is not None:
+        if (size is not None and received != size) or digest.hexdigest() != expected:
+            raise AttachmentUnavailable("attachment receipt mismatch")
+    elif not received and size:
+        raise AttachmentUnavailable("empty attachment stream")
+
+
+async def _attachment_stream(shard, containers, path):
+    """Only fall back before emitting bytes. A partial read must never
+    be concatenated with the beginning of a second copy."""
+    for container in containers:
+        started = False
+        try:
+            async for chunk in shard.download_blob_stream(container, path):
+                if chunk:
+                    started = True
+                    yield chunk
+            if started:
+                return
+            # A missing object may also yield no chunks. Preserve valid
+            # zero-byte files, including authenticated empty plaintext.
+            head = getattr(shard, "head_blob", None) or getattr(shard, "get_blob_properties", None)
+            if head is not None:
+                props = await head(container, path)
+                if props and props.get("size") == 0:
+                    return
+                encrypted = getattr(shard, "head_is_encrypted", None)
+                if props and encrypted and await encrypted(container, path):
+                    return
+        except Exception as exc:
+            if started:
+                raise AttachmentUnavailable(f"attachment {path}: interrupted stream") from exc
+    raise AttachmentUnavailable(f"attachment {path}: stored bytes unreadable")
 
 
 async def gather_attachments(
@@ -403,92 +425,14 @@ async def gather_attachments(
     source_container: ContainerCandidates,
     include_attachments: bool = True,
 ) -> List[AttachmentRef]:
-    """Build streaming :class:`AttachmentRef` objects for each attachment path.
-
-    Returns ``[]`` when ``include_attachments`` is False or ``att_paths`` is
-    empty.  Each returned ref carries an async generator that lazily streams
-    the bytes from ``shard.download_blob_stream`` on demand — no bytes are
-    downloaded until the consumer iterates.
-
-    Memory guard: if a single attachment exceeds ``PST_MAX_ATTACHMENT_BYTES``
-    we replace it with a small text placeholder explaining the truncation,
-    so a 100GB mailbox containing one 5GB attachment can't OOM the worker.
-    """
-    import os as _os
-    max_bytes = int(
-        _os.environ.get("PST_MAX_ATTACHMENT_BYTES", str(150 * 1024 * 1024))
-    )
-    if not include_attachments or not att_paths:
+    """Legacy path-only captures use the same lazy reader as rich rows."""
+    if not include_attachments:
         return []
-    container_candidates = _normalize_containers(source_container)
-    primary_container = container_candidates[0] if container_candidates else ""
-    out: List[AttachmentRef] = []
-    for path in att_paths:
-        # Probe size before streaming. If shard exposes blob metadata,
-        # use it; otherwise fall through and let the streaming consumer
-        # see the bytes (the mail writer base64-inlines them, so a single
-        # huge attachment can balloon the JSON payload — but at least
-        # the rest of the message processes).
-        size = -1
-        try:
-            if hasattr(shard, "get_blob_size"):
-                size = await shard.get_blob_size(primary_container, path)
-            elif hasattr(shard, "get_blob_properties"):
-                props = await shard.get_blob_properties(primary_container, path)
-                size = (
-                    getattr(props, "size", None)
-                    or (props or {}).get("size", -1) if isinstance(props, dict)
-                    else -1
-                )
-        except Exception:
-            size = -1
-
-        name = path.rsplit("/", 1)[-1]
-        if size > max_bytes:
-            placeholder = (
-                f"[Attachment '{name}' was {size / 1024**2:.1f} MB, exceeds "
-                f"PST_MAX_ATTACHMENT_BYTES ({max_bytes / 1024**2:.0f} MB). "
-                f"Original blob path: {path}]"
-            ).encode("utf-8")
-            logger.warning(
-                "gather_attachments: skipping oversize attachment %s (%d bytes)",
-                name, size,
-            )
-            async def _placeholder_gen(data=placeholder):
-                yield data
-            out.append(AttachmentRef(
-                name=f"{name}.SKIPPED.txt",
-                content_type="text/plain",
-                data_stream=_placeholder_gen(),
-            ))
-            continue
-
-        # Stream the bytes from whichever candidate container has a
-        # readable copy. We probe each container with a HEAD-style call
-        # (download_blob with a 1-byte Range would be ideal, but the
-        # shared shim doesn't expose it). Falling back to download_blob
-        # one-shot is acceptable — shard.download_blob returns None on
-        # NoSuchKey / NoSuchBucket without throwing.
-        async def _gen(p=path, candidates=container_candidates):
-            for cand in candidates:
-                try:
-                    async for chunk in shard.download_blob_stream(cand, p):
-                        yield chunk
-                    # If we got at least one chunk we're done; the
-                    # generator naturally returns when the iterator
-                    # exhausts.
-                    return
-                except Exception as exc:
-                    logger.debug(
-                        "attachment stream miss container=%s path=%s: %s: %s",
-                        cand, p, type(exc).__name__, exc,
-                    )
-            # All candidates failed: the bytes were captured, so this is a
-            # storage failure — fail the message rather than ship it empty.
-            raise AttachmentUnavailable(f"attachment {p}: stored bytes unreadable")
-        out.append(AttachmentRef(
-            name=name,
-            content_type="application/octet-stream",
-            data_stream=_gen(),
-        ))
-    return out
+    containers = _normalize_containers(source_container)
+    return [
+        AttachmentRef(
+            name=path.rsplit("/", 1)[-1], content_type="application/octet-stream",
+            data_stream=_attachment_stream(shard, containers, path),
+        )
+        for path in att_paths
+    ]

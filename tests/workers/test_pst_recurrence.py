@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from tests.workers.test_pstwriter_scale import _convert, _prop, _read, _text, _walk, pst_convert  # noqa: F401
+from tests.workers.test_pstwriter_scale import _convert, _prop, _read, _text, _walk
 
 LID_START_WHOLE = 0x8000
 LID_APPT_RECUR = 0x800E

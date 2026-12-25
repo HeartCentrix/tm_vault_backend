@@ -9,6 +9,7 @@ import logging
 import os
 import tempfile
 from uuid import UUID
+from datetime import datetime
 import aio_pika
 from sqlalchemy import select, update
 
@@ -19,6 +20,9 @@ from shared.azure_storage import (
     upload_blob_with_retry_from_file,
 )
 from shared.config import settings
+from shared.export_jobs import run_export
+from shared.audit import emit_audit_event
+from shared.m365_recovery import recovery_scope
 
 from workers.chat_export_worker.progress import publish
 from workers.chat_export_worker.scope import resolve
@@ -99,12 +103,14 @@ class BlobAttachmentSource(AttachmentSource):
             if head in {"tenant-data", "exports", "chat-blobs"}:
                 container, path = head, tail
 
-        # Probe size up-front (informational only — the consumer
-        # doesn't currently use it but downstream callers might).
+        # Probe size up-front: the packager leaves out a file whose
+        # content has another length. 0: not known.
         size = 0
         try:
             props = await shard.get_blob_properties(container, path)
-            if props:
+            # A sealed object is larger than its content, and its own seal proves the content.
+            sealed = getattr(shard, "head_is_encrypted", None)
+            if props and not (sealed and await sealed(container, path)):
                 size = int(props.get("size") or 0)
         except Exception:
             pass
@@ -115,6 +121,14 @@ class BlobAttachmentSource(AttachmentSource):
                     yield chunk
 
         return _stream(), "application/octet-stream", size
+
+
+def settled_result(summary: dict, messages: int):
+    """(status, outcome fields of jobs.result): PARTIAL, naming them, when attachments the backup has were left out."""
+    left_out = summary.get("left_out") or []
+    return (JobStatus.PARTIAL if left_out else JobStatus.COMPLETED), {
+        "exported_count": messages, **({"failed_count": len(left_out), "done_with_errors": True, "failed_items": [
+            {"item_id": None, "external_id": None, **x, "cause": "stored_file_damaged"} for x in left_out[:50]]} if left_out else {})}
 
 
 async def _update_job(sess, job_id, **values):
@@ -135,7 +149,12 @@ async def _check_cancelled(sess, job_id) -> bool:
 
 async def _settle_cancellation(sess, job_id):
     """A cancellation request may settle; another owner's terminal result may not."""
-    changed = await _update_job(sess, job_id, status=JobStatus.CANCELLED)
+    changed = await _update_job(sess, job_id, status=JobStatus.CANCELLED, completed_at=datetime.utcnow())
+    if changed:
+        job = await sess.get(Job, UUID(str(job_id)), populate_existing=True)
+        actor = (job.spec or {}).get("cancelled_by") or {}
+        await emit_audit_event(action="CHAT_EXPORT_CANCELLED", outcome="CANCELLED",
+                               actor_type="USER" if actor else "SYSTEM", **recovery_scope(job, None, actor))
     if changed or await _check_cancelled(sess, job_id):
         await publish(job_id, "cancelled", {})
 
@@ -145,14 +164,13 @@ async def consume_thread(message: aio_pika.IncomingMessage) -> None:
         body = json.loads(message.body)
         job_id = body["jobId"]
         log.info("job_started id=%s", job_id)
-        await publish(job_id, "progress", {"stage": "resolving", "percent": 5})
 
         async with async_session_factory() as sess:
             job = (await sess.execute(select(Job).where(Job.id == job_id))).scalar_one()
             if job.status == JobStatus.CANCELLING:
                 await _settle_cancellation(sess, job_id)
                 return
-            if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
+            if job.status not in _ACTIVE_EXPORT_STATUSES:
                 # Terminal already — e.g. a broker redelivery after a crash
                 # that landed between the COMPLETED commit and the ack, or a
                 # job an operator/reclaim already failed. Re-running would
@@ -161,14 +179,34 @@ async def consume_thread(message: aio_pika.IncomingMessage) -> None:
                 log.info("job_skipped_terminal id=%s status=%s", job_id, job.status)
                 return
 
-            await _execute_export_job(sess, job_id, job.spec or {}, job)
+            async def cancelled():
+                try:
+                    async with async_session_factory() as check:
+                        return await _check_cancelled(check, job_id)
+                except Exception:
+                    log.warning("export cancellation check failed job=%s", job_id)
+                    return False
+
+            if not await run_export(_execute_export_job(sess, job_id, job.spec or {}, job), cancelled):
+                await sess.rollback()
+                await _settle_cancellation(sess, job_id)
 
 
 async def _execute_export_job(sess, job_id, spec, job):
     from shared.chat_catalogue_gc import catalogue_read_pin
     from shared.chat_catalogue import ChatCatalogueIntegrityError
     from shared.models import SnapshotItem
+    fields = recovery_scope(job, None)
+    fields["details"]["restore_type"] = "CHAT_THREAD"
     try:
+        claimed = await sess.execute(update(Job).where(Job.id == job_id, Job.status.in_(_ACTIVE_EXPORT_STATUSES))
+                                     .values(status=JobStatus.RUNNING))
+        await sess.commit()
+        if not claimed.rowcount:
+            await _settle_cancellation(sess, job_id)
+            return
+        await emit_audit_event(action="CHAT_EXPORT_RUNNING", outcome="IN_PROGRESS", actor_type="WORKER", **fields)
+        await publish(job_id, "progress", {"stage": "resolving", "percent": 5})
         snapshot_ids = [UUID(str(value)) for value in spec.get("snapshotIds", [])]
         if not snapshot_ids and spec.get("itemIds"):
             snapshot_ids = list((await sess.scalars(select(SnapshotItem.snapshot_id).where(
@@ -180,7 +218,7 @@ async def _execute_export_job(sess, job_id, spec, job):
             scope = await resolve(sess, resource_id=spec["resourceId"],
                 snapshot_ids=spec.get("snapshotIds") or [], thread_path=spec.get("threadPath"),
                 item_ids=spec.get("itemIds") or [], chat_id=spec.get("chatId"))
-            await _run_pipeline(sess, job_id, spec, scope, job, read_lease=read_lease)
+            await _run_pipeline(sess, job_id, spec, scope, job, read_lease=read_lease, audit_fields=fields)
     except Exception as exc:
         log.exception("job_failed id=%s", job_id)
         await sess.rollback()
@@ -188,15 +226,17 @@ async def _execute_export_job(sess, job_id, spec, job):
             "capture_integrity_error" if isinstance(exc, ChatCatalogueIntegrityError) else "pipeline_error")
         failed = await sess.execute(update(Job).where(Job.id == job_id)
             .where(Job.status.in_(_ACTIVE_EXPORT_STATUSES))
-            .values(status=JobStatus.FAILED, result={"error": {"code": code, "message": str(exc)}}))
+            .values(status=JobStatus.FAILED, completed_at=datetime.utcnow(), result={"error": {"code": code, "message": str(exc)}}))
         await sess.commit()
         if not failed.rowcount:
             await _settle_cancellation(sess, job_id)
             return
-        await publish(job_id, "error", {"code": code, "message": str(exc)})
+        await emit_audit_event(action="CHAT_EXPORT_FAILED", outcome="FAILURE", actor_type="WORKER", **fields)
+        from shared.job_outcome import error_body, failure_diagnostic
+        await publish(job_id, "error", error_body(failure_diagnostic(code, str(exc)), {"code": code, "message": str(exc)}))
 
 
-async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> None:
+async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None, audit_fields=None) -> None:
     catalogue_export = bool(getattr(scope, "catalogue_snapshot_ids", ()))
     if catalogue_export and read_lease is None:
         from shared.chat_catalogue import ChatCatalogueIntegrityError
@@ -359,12 +399,14 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> N
     # overwrite a cancellation or another owner's terminal result.
     if read_lease is not None:
         read_lease.assert_valid()
+    status, outcome = settled_result(summary, len(render_messages))
     upd = await sess.execute(
         update(Job)
         .where(Job.id == job_id)
         .where(Job.status.in_(_ACTIVE_EXPORT_STATUSES))
         .values(
-            status=JobStatus.COMPLETED,
+            status=status,
+            completed_at=datetime.utcnow(),
             result={
                 "export_zip_blob_path": f"{account}/{container}/{blob_path}",
                 "blob_path": blob_path,
@@ -374,6 +416,7 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> N
                 "total_bytes": summary["total_bytes"],
                 "sha256": summary["sha256"],
                 "unavailable_attachment_count": summary.get("unavailable_attachment_count", 0),
+                **outcome,
                 **artifact_route,
             },
         )
@@ -382,6 +425,11 @@ async def _run_pipeline(sess, job_id, spec, scope, job, *, read_lease=None) -> N
     if (upd.rowcount or 0) == 0:
         await _settle_cancellation(sess, job_id)
         return
+    if audit_fields:
+        details = {**audit_fields["details"], "exported_count": len(render_messages),
+                   "unavailable_attachment_count": summary.get("unavailable_attachment_count", 0)}
+        await emit_audit_event(action="CHAT_EXPORT_COMPLETED", outcome="PARTIAL" if status == JobStatus.PARTIAL else "SUCCESS", actor_type="WORKER",
+                               **{**audit_fields, "details": details})
     try:
         await publish(
             job_id, "complete",

@@ -46,9 +46,11 @@ import os
 # Substrings that mark a skip as "the module could not be imported"
 # rather than a deliberate, meaningful skip (platform gate, opt-in
 # integration marker, ...). Matched case-insensitively against the skip
-# reason recorded at collection time.
+# reason recorded by pytest.
 _IMPORT_FAILURE_MARKERS = (
     "failed to import",
+    "could not import",
+    "cmake not available to build vendor/pstwriter",
     "not importable",
     "no module named",
     "modulenotfounderror",
@@ -58,13 +60,12 @@ _IMPORT_FAILURE_MARKERS = (
 
 _ALLOW_ENV = "TMVAULT_ALLOW_MISSING_TEST_DEPS"
 
-# (nodeid, reason) for every module skipped at collection time because of
-# an import failure.
+# Collection, fixture setup and test bodies can all skip on a missing dependency.
 _import_skips: list[tuple[str, str]] = []
 
 
 def _reason_of(report) -> str:
-    """Extract the skip reason from a CollectReport.
+    """Extract the skip reason from a collection or test report.
 
     A module-level ``pytest.skip(..., allow_module_level=True)`` surfaces
     as ``longrepr = (path, lineno, "Skipped: <reason>")``.
@@ -75,7 +76,24 @@ def _reason_of(report) -> str:
     return str(longrepr or "")
 
 
+def _allow_missing():
+    return os.environ.get(_ALLOW_ENV) == "1" and not os.environ.get("CI")
+
+
+def pytest_sessionstart(session):
+    _import_skips.clear()
+
+
 def pytest_collectreport(report):
+    _record_missing_dependency(report)
+
+
+def pytest_runtest_logreport(report):
+    if not hasattr(report, "wasxfail"):
+        _record_missing_dependency(report)
+
+
+def _record_missing_dependency(report):
     if getattr(report, "outcome", None) != "skipped":
         return
     reason = _reason_of(report)
@@ -87,17 +105,17 @@ def pytest_collectreport(report):
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
     if not _import_skips:
         return
-    allowed = bool(os.environ.get(_ALLOW_ENV))
+    allowed = _allow_missing()
     write = terminalreporter.write_line
     terminalreporter.section(
-        "UNIMPORTABLE TEST MODULES" + (" (allowed)" if allowed else " — FAILING RUN"),
+        "MISSING TEST DEPENDENCIES" + (" (allowed)" if allowed else " — FAILING RUN"),
         red=not allowed,
         yellow=allowed,
         bold=True,
     )
     write(
-        f"{len(_import_skips)} test module(s) were SKIPPED because they "
-        f"could not be imported. They tested nothing:"
+        f"{len(_import_skips)} test report(s) were SKIPPED because required "
+        f"dependencies were unavailable."
     )
     for nodeid, reason in _import_skips:
         write(f"  - {nodeid}")
@@ -120,7 +138,7 @@ def pytest_sessionfinish(session, exitstatus):
     Must not clobber an existing failure code — only promote a
     would-be-success (or the exit-5 'no tests collected') to a failure.
     """
-    if not _import_skips or os.environ.get(_ALLOW_ENV):
+    if not _import_skips or _allow_missing():
         return
     import pytest as _pytest
 

@@ -20,10 +20,15 @@ def render_thread_html(messages, thread_name: str, exported_at: datetime | None 
     )
 
 
-def render_message_html(message, thread_name: str, exported_at: datetime | None = None) -> str:
+def render_index_html(links, thread_name: str) -> str:
+    return _env.get_template("index.html.j2").render(links=links, thread_name=thread_name)
+
+
+def render_message_html(message, thread_name: str, exported_at: datetime | None = None,
+                        *, index: bool = False) -> str:
     tpl = _env.get_template("message.html.j2")
     return tpl.render(
-        msg=message,
+        msg=message, index=index,
         thread_name=thread_name,
         exported_at=(exported_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC"),
     )

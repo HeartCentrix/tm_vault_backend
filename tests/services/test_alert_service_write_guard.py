@@ -142,7 +142,10 @@ def _client(sess, user) -> TestClient:
 
 
 @pytest.fixture(autouse=True)
-def _clear_overrides():
+def _clear_overrides(monkeypatch):
+    from unittest.mock import AsyncMock
+    import shared.audit
+    monkeypatch.setattr(shared.audit, "emit_audit_event", AsyncMock())
     yield
     _al.app.dependency_overrides.clear()
 

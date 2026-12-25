@@ -137,3 +137,94 @@ def test_all_pages_restore_when_blobs_are_readable(monkeypatch):
     assert result["restored_count"] == 4
     bodies = [b for u, b in graph.posts if "/pages" in u]
     assert sorted(bodies) == [b"<html>A</html>", b"<html>B</html>"]
+
+
+def test_graph_wire_preserves_raw_html_and_embeds_page_owned_images_and_files(monkeypatch):
+    import hashlib
+    import httpx
+    import json
+    from email import policy
+    from email.parser import BytesParser
+    from unittest.mock import AsyncMock
+
+    main = _load_main()
+    graph = main.GraphClient.__new__(main.GraphClient)
+    graph._get_token = AsyncMock(return_value="fixture")
+    requests = []
+
+    def capture(request):
+        requests.append(request)
+        return httpx.Response(201, json={"id": f"new-{len(requests)}"})
+
+    graph._http_session = lambda: httpx.AsyncClient(transport=httpx.MockTransport(capture))
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.get_graph_client = AsyncMock(return_value=graph)
+    base = "https://graph.microsoft.com/v1.0/users/user-1/onenote/resources/"
+    image, file = base + "one/$value", base + "two/$value"
+    html = (f'<html><body><img src="{image}" data-src-type="image/png"/>'
+            f'<object data="{file}" type="application/pdf" data-attachment="doc.pdf"></object>'
+            f'<p>Text stays {image}</p></body></html>').encode()
+    data = {"blob/pgA": html, "blob/pgB": b"<html>B</html>", "image": b"\x89PNG\x00", "file": b"%PDF\xff"}
+    items = _onenote_items()
+    for key, url in (("image", image), ("file", file)):
+        row = _item("ONENOTE_RESOURCE", key, key, {"pageId": "pgA", "sourceUrl": url}, key)
+        row.content_checksum = hashlib.sha256(data[key]).hexdigest()
+        items.append(row)
+    monkeypatch.setattr(main.azure_storage_manager, "get_shard_for_item",
+                        lambda item: _ExplodingShard(data, set()))
+    result = asyncio.run(worker._restore_onenote_items(
+        None, SimpleNamespace(external_id="user-1"), items, None))
+    assert result["failed_count"] == 0 and not result["manual_actions"]
+    assert json.loads(requests[0].content) == {"displayName": "Notebook"}
+    assert len(requests) == 4
+    first, second = requests[-2:]
+    assert first.url.path.endswith("/sections/new-2/pages")
+    assert second.content == data["blob/pgB"] and second.headers["content-type"] == "text/html"
+    header = ("Content-Type: " + first.headers["content-type"] + "\r\n\r\n").encode()
+    mime = BytesParser(policy=policy.default).parsebytes(header + first.content)
+    parts = {part.get_param("name", header="content-disposition"): part for part in mime.iter_parts()}
+    presentation = parts.pop("Presentation").get_payload(decode=True).decode()
+    assert f"Text stays {image}" in presentation
+    assert len(parts) == 2
+    for name, part in parts.items():
+        key, attr = ("image", "src") if part.get_content_type() == "image/png" else ("file", "data")
+        assert f'{attr}="name:{name}"' in presentation
+        assert part.get_payload(decode=True) == data[key]
+
+
+def test_resume_reuses_parents_and_preserves_uncertain_or_partial_pages(monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    module = _load_main()
+    worker = module.RestoreWorker()
+    graph = _FakeGraph()
+    items = _onenote_items()
+    for item in items:
+        item.id = uuid4()
+    rows = {str(items[0].id): ("done", "book", None),
+            str(items[1].id): ("done", "section", None),
+            str(items[2].id): ("pending", None, None)}
+
+    async def mark(key, state, target=None):
+        rows[key] = (state, target, None)
+
+    receipts = SimpleNamespace(load=AsyncMock(side_effect=rows.copy), mark=mark)
+    monkeypatch.setattr(module, "job_resumed", lambda: True)
+    monkeypatch.setattr(worker, "_job_receipts", lambda: receipts)
+    monkeypatch.setattr(worker, "get_graph_client", AsyncMock(return_value=graph))
+    loader = AsyncMock(return_value=None)
+    monkeypatch.setattr(worker, "_load_snapshot_item_bytes", loader)
+
+    async def run():
+        return await worker._restore_onenote_items(None, SimpleNamespace(external_id="u"), items, None)
+
+    for _ in range(2):
+        result = asyncio.run(run())
+        assert result["restored_count"] == 3
+        assert result["failed_count"] == 2
+        assert any("interrupted" in action for action in result["manual_actions"])
+    assert rows[str(items[4].id)][:2] == ("placeholder", "new-1")
+    assert len(graph.posts) == 1
+    assert graph.posts[0][0].endswith("/sections/section/pages")
+    loader.assert_awaited_once()

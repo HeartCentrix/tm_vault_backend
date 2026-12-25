@@ -254,7 +254,7 @@ async def test_a_series_picked_by_hand_brings_its_changed_days_of_that_restore_p
         resource = await session.get(models.Resource, rid)
         series = [i for i in await worker.fetch_snapshot_items(session, [str(picked)], []) if i.external_id == "M"]
         message = {"snapshotIds": [str(picked), str(theirs)], "itemIds": [str(series[0].id)]}
-        found = await worker._changed_days_by_series(session, resource, series, message, {})
-        whole = await worker._changed_days_by_series(session, resource, series, {"snapshotIds": [str(picked)]}, {})
+        found = await worker._changed_days_by_series(session, series, message, {})
+        whole = await worker._changed_days_by_series(session, series, {"snapshotIds": [str(picked)]}, {})
     assert {k: [i.extra_data["raw"]["subject"] for i in v] for k, v in found.items()} == {"M": ["second version"]}
     assert whole == {"M": []}      # nothing picked by hand: the rows in hand are all there are, no query

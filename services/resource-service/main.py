@@ -4,6 +4,7 @@ from typing import Optional, Iterable, List, Dict, Any, Tuple
 from uuid import UUID, uuid4
 from datetime import datetime, timezone
 from datetime import timedelta
+import hashlib
 import httpx
 
 import time
@@ -56,6 +57,11 @@ async def lifespan(app: FastAPI):
 # UI_HIDDEN_TYPES now lives in shared.models so dashboard-service can apply
 # the same exclusion to its Protection Status GROUP BY. See that module for
 # the per-type rationale.
+
+
+def map_status(status: str) -> str:
+    """Keep restrictions visible to Protection alongside retained backup history."""
+    return "protected" if status == "ACTIVE" else (status or "DISCOVERED").lower()
 
 
 def format_bytes(bytes_val: int) -> str:
@@ -495,9 +501,9 @@ async def _auto_bind_new_resource(db: AsyncSession, resource: "Resource") -> Opt
 
 from shared.audit_middleware import AuditMiddleware  # Ops/Data Check 3: mutation-audit backstop
 app = FastAPI(title="Resource Service", version="1.0.0", lifespan=lifespan)
-app.add_middleware(AuditMiddleware, service_name="resource-service")
 from shared.auth_enforcement import AuthMiddleware  # Ops/Data Check 17: verified principal required
 app.add_middleware(AuthMiddleware, service_name="resource-service", require_admin_for_mutations=True, enforce_tenant_scope=True)
+app.add_middleware(AuditMiddleware, service_name="resource-service")
 
 
 USER_LINKED_TYPES = {
@@ -1024,9 +1030,6 @@ async def list_resources(
              "TODO": "todo", "ONENOTE": "onenote"}
         return m.get(t, t.lower() if t else "unknown")
 
-    def map_status(s):
-        return {"ACTIVE": "protected", "ARCHIVED": "archived", "SUSPENDED": "suspended"}.get(s, "discovered")
-
     def format_backup_size(bytes_val: int) -> str:
         """Format bytes to human-readable size string"""
         if not bytes_val or bytes_val == 0:
@@ -1327,9 +1330,6 @@ async def get_resources_by_type(
              "POWER_DLP": "power_dlp", "COPILOT": "copilot", "PLANNER": "planner",
              "TODO": "todo", "ONENOTE": "onenote"}
         return m.get(t, t.lower() if t else "unknown")
-
-    def map_status(s):
-        return {"ACTIVE": "protected", "ARCHIVED": "archived", "SUSPENDED": "suspended"}.get(s, "discovered")
 
     def format_backup_size(bytes_val: int) -> str:
         """Format bytes to human-readable size string"""
@@ -1706,6 +1706,9 @@ async def _bulk_assign_by_filter(
 
     flt = request.filter
     dry_run = bool(request.dryRun)
+    guarded = request.guardScope or request.expectedScope is not None
+    if guarded and not dry_run and not request.expectedScope:
+        raise HTTPException(status_code=400, detail="Preview the matching resources before applying changes.")
 
     if not flt.types:
         raise HTTPException(status_code=400, detail="filter.types must be a non-empty list")
@@ -1799,7 +1802,7 @@ async def _bulk_assign_by_filter(
         await db.execute(text("SELECT count(*)" + match_from), params)
     ).scalar() or 0
 
-    if dry_run:
+    if dry_run and not guarded:
         response = {"matched": int(matched), "assigned": 0, "dryRun": True}
         if unassign:
             # Mirror the execute unassign shape — a client reading
@@ -1809,6 +1812,7 @@ async def _bulk_assign_by_filter(
         return response
 
     CHUNK = 1000
+    confirmed_seeds: set = set()
     written_ids: set = set()
     affected = 0
     tier2_users: List[Any] = []
@@ -1822,7 +1826,7 @@ async def _bulk_assign_by_filter(
     expansion_candidates: Optional[List[Resource]] = None
 
     async def _flush(seed_ids: List[Any]) -> None:
-        nonlocal affected, expansion_candidates
+        nonlocal expansion_candidates
         if not seed_ids:
             return
         seeds = (
@@ -1853,6 +1857,11 @@ async def _bulk_assign_by_filter(
                 for r in expanded
                 if r.type == ResourceType.ENTRA_USER and r.id in new_id_set
             )
+        if not guarded:
+            await _write(new_ids)
+
+    async def _write(new_ids):
+        nonlocal affected
         for i in range(0, len(new_ids), CHUNK):
             sub = new_ids[i:i + CHUNK]
             if unassign:
@@ -1881,11 +1890,40 @@ async def _bulk_assign_by_filter(
         params,
     )
     async for rid in stream.scalars():
+        if guarded:
+            confirmed_seeds.add(rid)
         seed_buffer.append(rid)
         if len(seed_buffer) >= CHUNK:
             await _flush(seed_buffer)
             seed_buffer = []
     await _flush(seed_buffer)
+
+    if guarded:
+        # A count alone cannot detect one resource replacing another. Include
+        # linked rows and their existing policies, and lock the exact write set
+        # in a stable order while checking the confirmed preview.
+        targets = sorted(written_ids)
+        fingerprint = hashlib.sha256(f"{tenant_uuid}:{policy_id}".encode())
+        seen = 0
+        for offset in range(0, len(targets), CHUNK):
+            stmt = select(Resource.id, Resource.sla_policy_id, Resource.status).where(
+                Resource.tenant_id == tenant_uuid,
+                Resource.id.in_(targets[offset:offset + CHUNK]),
+            ).order_by(Resource.id)
+            if not dry_run:
+                stmt = stmt.with_for_update()
+            for rid, current_policy, status in (await db.execute(stmt)).all():
+                seen += 1
+                fingerprint.update(f"|{rid}:{rid in confirmed_seeds}:{current_policy}:{status.value}".encode())
+        token = fingerprint.hexdigest()
+        if (seen != len(targets) or len(confirmed_seeds) != matched
+                or not confirmed_seeds.issubset(written_ids)
+                or (not dry_run and token != request.expectedScope)):
+            raise HTTPException(status_code=409, detail="Matching resources or their protection changed. Refresh and preview again.")
+        if dry_run:
+            return {"matched": int(matched), "assigned": 0, "unassigned": 0, "dryRun": True,
+                    "scopeToken": token, "targetCount": seen}
+        await _write(targets)
 
     await db.commit()
     if tier2_users:
@@ -1945,6 +1983,8 @@ async def bulk_assign_policy(request: BulkAssignRequest, db: AsyncSession = Depe
             status_code=400,
             detail="Provide exactly one of resourceIds or filter",
         )
+    if has_ids and (request.guardScope or request.expectedScope is not None):
+        raise HTTPException(status_code=400, detail="Scope confirmation requires a filter")
     if has_ids and request.dryRun:
         # The id-list branch has no dry-run implementation; silently
         # ignoring the flag would perform REAL writes on what the client
@@ -1973,6 +2013,9 @@ async def bulk_assign_policy(request: BulkAssignRequest, db: AsyncSession = Depe
         result = await db.execute(stmt)
         resources = result.scalars().all()
 
+        if len({resource.tenant_id for resource in resources}) > 1:
+            raise HTTPException(status_code=400, detail="Resources must belong to a single tenant")
+        found_ids = {str(row.id) for row in resources}
         expanded_resources = await expand_linked_policy_scope(
             db, resources, exclude_torn_down=False
         )
@@ -1987,7 +2030,7 @@ async def bulk_assign_policy(request: BulkAssignRequest, db: AsyncSession = Depe
         return {
             "assigned": 0,
             "unassigned": len(expanded_resources),
-            "not_found": [],
+            "not_found": [rid for rid in request.resourceIds if rid not in found_ids],
         }
 
     try:

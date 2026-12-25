@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -228,16 +229,11 @@ public:
         addProp(tag, PropType::Binary, ptr, size);
     }
 
-    // MvInt32 storage: ulCount (4B) + ulCount × 4B int32 values.
+    // [MS-PST] 2.3.3.4.1 stores fixed-width arrays as packed values.
     void addMvInt32(uint16_t tag, const std::vector<int32_t>& values)
     {
         vector<uint8_t> payload;
-        payload.reserve(4 + values.size() * 4);
-        const uint32_t count = static_cast<uint32_t>(values.size());
-        payload.push_back(uint8_t(count));
-        payload.push_back(uint8_t(count >> 8));
-        payload.push_back(uint8_t(count >> 16));
-        payload.push_back(uint8_t(count >> 24));
+        payload.reserve(values.size() * 4);
         for (int32_t v : values) {
             uint32_t u = static_cast<uint32_t>(v);
             payload.push_back(uint8_t(u));
@@ -484,7 +480,7 @@ MailPcResult buildContactPc(const graph::GraphContact& c,
         pb.addUnicodeString(pid_contact::kHomeTelephone, c.homePhones.front());
     pb.addUnicodeString(pid_contact::kMobileTelephone, c.mobilePhone);
 
-    // Email (first only — see KNOWN_UNVERIFIED M8-1)
+    // The standard SMTP fields mirror the primary named slot.
     if (!c.emailAddresses.empty()) {
         pb.addUnicodeString(pid_contact::kEmailAddress,
                             c.emailAddresses.front().address);
@@ -519,47 +515,35 @@ MailPcResult buildContactPc(const graph::GraphContact& c,
     // contact carrying just an email + name.
     pb.addMvInt32(kLidContactItemData, {0, 0, 0, 0, 0, 0});
 
-    // M12.13 — bind Email1 to the contact via the AddressBookProvider
-    // family + Email1OriginalEntryId. M12.12 (PidLidContactItemData only)
-    // didn't make the contact land in the destination mailbox: scanpst
-    // showed the row passing on a clean PST, but the Import wizard still
-    // silently dropped it. REF carries all three of these props; without
-    // them Outlook treats Email1 as "slot exists but no entry bound" and
-    // discards the item as having no usable contact data.
-    if (!c.emailAddresses.empty()
-        && !c.emailAddresses.front().address.empty()) {
-        const auto& addr = c.emailAddresses.front().address;
-        const auto& nm   = c.emailAddresses.front().name;
-        const std::string& displayForEmail = nm.empty() ? displayName : nm;
-
-        // AddressBookProviderEmailList: 1-element array containing the
-        // single email slot index (4 = Email 1). REF carries this on
-        // every contact with at least one email address.
-        pb.addMvInt32(kLidAbProviderEmailList, {4});
-
-        // AddressBookProviderArrayType: bitmask of which email slots are
-        // populated. Bit 0 set (= 0x1) means "Email 1 only".
-        pb.addInt32(kLidAbProviderArrayType, 0x00000001u);
-
-        // Email1OriginalEntryId: OneOff EntryID for the email address.
-        // Outlook treats this as the contact's "primary email entry" and
-        // generates the People-view click-through from it. Without it,
-        // Email1 has no resolvable destination.
-        auto eid = graph::makeOneOffEntryId(displayForEmail, addr);
-        pb.addBinary(kLidEmail1OriginalEntryId, std::move(eid));
+    // Outlook supports three SMTP slots, each with its own OneOff EntryID.
+    struct EmailSlot {
+        uint16_t display, type, address, original, entryId;
+    };
+    constexpr EmailSlot slots[] = {
+        {kLidEmail1DisplayName, kLidEmail1AddressType, kLidEmail1EmailAddress,
+         kLidEmail1OriginalDisplayName, kLidEmail1OriginalEntryId},
+        {kLidEmail2DisplayName, kLidEmail2AddressType, kLidEmail2EmailAddress,
+         kLidEmail2OriginalDisplayName, kLidEmail2OriginalEntryId},
+        {kLidEmail3DisplayName, kLidEmail3AddressType, kLidEmail3EmailAddress,
+         kLidEmail3OriginalDisplayName, kLidEmail3OriginalEntryId},
+    };
+    vector<int32_t> used;
+    for (const auto& email : c.emailAddresses) {
+        if (used.size() == std::size(slots)) break;
+        if (email.address.empty()) continue;
+        const auto& slot = slots[used.size()];
+        const auto& name = email.name.empty() ? displayName : email.name;
+        const auto& label = name.empty() ? email.address : name;
+        pb.addUnicodeString(slot.display, label);
+        pb.addUnicodeString(slot.type, "SMTP");
+        pb.addUnicodeString(slot.address, email.address);
+        pb.addUnicodeString(slot.original, label);
+        pb.addBinary(slot.entryId, graph::makeOneOffEntryId(label, email.address));
+        used.push_back(static_cast<int32_t>(used.size()));
     }
-    if (!c.emailAddresses.empty()) {
-        const auto& addr = c.emailAddresses.front().address;
-        const auto& nm   = c.emailAddresses.front().name;
-        const std::string& displayForEmail = nm.empty() ? displayName : nm;
-        if (!displayForEmail.empty()) {
-            pb.addUnicodeString(kLidEmail1DisplayName,         displayForEmail);
-            pb.addUnicodeString(kLidEmail1OriginalDisplayName, displayForEmail);
-        }
-        if (!addr.empty()) {
-            pb.addUnicodeString(kLidEmail1AddressType,  "SMTP");
-            pb.addUnicodeString(kLidEmail1EmailAddress, addr);
-        }
+    if (!used.empty()) {
+        pb.addMvInt32(kLidAbProviderEmailList, used);
+        pb.addInt32(kLidAbProviderArrayType, (1u << used.size()) - 1u);
     }
 
     // PR_SEARCH_KEY (0x300B) — must match the value the parent

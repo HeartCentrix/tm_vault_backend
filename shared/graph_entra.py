@@ -178,6 +178,12 @@ async def patch_group(graph_client: Any, group_id: str, raw: Dict[str, Any]) -> 
     )
 
 
+def group_alias(raw: Dict[str, Any]) -> str:
+    """The mailNickname a recreated group gets. The directory backup keeps none for a group; a resumed restore knows
+    its own create by this one."""
+    return raw.get("mailNickname") or f"restored-{raw.get('id', 'grp')[-8:]}"
+
+
 async def create_group(graph_client: Any, raw: Dict[str, Any]) -> Optional[str]:
     """POST /groups requires displayName + mailEnabled + securityEnabled
     + mailNickname. Everything else is optional."""
@@ -186,7 +192,7 @@ async def create_group(graph_client: Any, raw: Dict[str, Any]) -> Optional[str]:
         return None
     payload.setdefault("mailEnabled", False)
     payload.setdefault("securityEnabled", True)
-    payload.setdefault("mailNickname", raw.get("mailNickname") or f"restored-{raw.get('id', 'grp')[-8:]}")
+    payload.setdefault("mailNickname", group_alias(raw))
     if "Unified" in (raw.get("groupTypes") or ()):
         # Else every member the restore puts back gets a welcome mail; this can be said only when the group is made.
         payload["resourceBehaviorOptions"] = ["WelcomeEmailDisabled"]

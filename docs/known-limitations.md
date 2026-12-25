@@ -1,24 +1,13 @@
-# Known limitations of this release
+# Known limitations and verification boundaries
 
-This release knowingly leaves the items below unfixed.
-Each entry says what it is, why it was left, and where it lives.
-Line numbers are approximate. Search for the named function if they have moved.
+Use this list with the revisions reported by `scripts/release_diagnostics.py`. The engineering package IDs below identify historical findings. Validate deployed settings independently. Local test results do not establish a customer's configuration, throughput or recovery time.
 
-## 1. The hidden Global Search page
+## 1. Search and history
 
-- **What.** The frontend still has a GlobalSearch page. No menu or link opens it.
-- **Why it does not work.** api-gateway has no `/api/v1/search` route. Any search sent from that page fails.
-- **Why it is left.** Nobody can reach the page, so nothing is broken for users.
-- **Risk if someone turns it back on.** search-service runs `ILIKE` over
-  `cast(extra_data, Text)` on every snapshot item (and over chat payload text).
-  No index can serve that. At TM scale it is a full table scan per search.
-  It must be redesigned before it is re-enabled.
-- **Where.** `services/search-service/main.py` (around line 420, the
-  `metadata_filter` and chat payload `ilike`). The missing route is in
-  `api-gateway/main.py`.
-- **Ops note.** TM's Kubernetes still runs a search-service pod.
-  It sits idle. See `deploy/taylor-morrison/k8s/40-services.yaml`.
-  It can be scaled to 0 or removed.
+- Global Search has no gateway endpoint. Old web bookmarks now open Recovery in the same tenant without replaying the query. Search the selected resource or restore point. Cross-workload full-text results are unavailable.
+- New manifests omit the idle service. Existing clusters need an inventory and staged [retirement](../deploy/taylor-morrison/k8s/search-retirement.md). Removing a manifest does not remove running objects.
+- Restore history shows entitled jobs and rechecks current resource ownership. It excludes downloads and exports, which appear in Activity. A user may lose visibility after reassignment or retention. A tenant-scoped UI request to an older gateway or service can fail. Deploy the paired job service first.
+- Exact totals require checking candidate jobs before paging. On large tenants, history latency can grow with job count. Avoid automatic polling. Benchmark on an isolated representative inventory before promising a response time.
 
 ## 2. The old chat writer (emergency switch only)
 
@@ -54,29 +43,25 @@ these need their own work package.
 
 | Item | Status | What is still open, and why | Where |
 |---|---|---|---|
-| B2 | partial | Each Recovery request now has a 30 s statement timeout. api-gateway still retries a GET once on ReadTimeout. This release did not change api-gateway. | `api-gateway/main.py` |
-| B3 | partial | The backend search, `resourceId` lookup and paging are done. The Recovery page must still use them. That is a separate frontend pull request to the tm_vault repo. | `services/snapshot-service/main.py`; frontend `src/pages/Recovery.tsx` |
+| B2 | partial | Each Recovery request now has a 30 s statement timeout. api-gateway still retries a GET once on ReadTimeout. | `api-gateway/main.py` |
 | CHATPATH-6 | partial | Settlement counters and overlay probes are fixed. Two fallbacks in `_overlay_unchanged` still return False. Then `publish_unchanged_inventories` copies every linked chat's rows in one INSERT…SELECT. That cost grows with the chat set. | `shared/chat_catalogue.py` |
 | A6/E1 | partial | `inventory_totals` now trusts the stamped totals of any pointer root, full or overlay. Left as partial in the report pending more checks of inline finalize totals. | `shared/snapshot_reuse.py` `inventory_totals` |
 | A2/E6 | skipped | A shard's cost is now linear in its ids. Chat shards are emergency-only. Mail shards are sized from the changed-folder set and bounded by one user's throttle. | backup-worker `main.py` |
 | A5 | partial | The terminal branches of `_admit_reserved` now set `completed_at`. Left partial because the OneDrive rescue can later flip a FAILED or PARTIAL receipt to COMPLETED. | `shared/provider_work.py` `_admit_reserved`; `shared/onedrive_rescue_settle.py` |
-| A4-queues | skipped | Old per-job RESOURCE queue rows are a fixed set. TM production has none. | `shared/provider_work.py` |
+| A4-queues | skipped | Check upgraded databases for legacy per-job RESOURCE queue rows. | `shared/provider_work.py` |
 | D[6] | partial | The cursor match count now counts only the new step. An undercount can only make the final check stricter, never mark a capture complete early. | `shared/chat_capture.py` (`count_from`, `advance_second`) |
 | D9 | partial | Graph cost per due run is bounded. Database cost per due run still grows with the chat: `_prior_rows` parses every json payload, and a quiet window copies the whole inventory. Delta inventories (CHATPATH3) are the real fix. | `shared/chat_capture.py` (`_prior_rows`, `_link_staged`) |
 | CHATPATH3 | partial | Memory use is bounded. Delta inventories are still open. They are also the fix for D9. | `shared/chat_capture.py` |
 | D7 | skipped | Microsoft documents a limit of 1 request per second per chat. The rate stays. | `shared/chat_capture_graph.py` |
 | CHATPATH7 | skipped | Covered by D7 and D9. The resumed-turn feed item went to the chatresume package. | `shared/chat_capture.py` |
 
-## 4. `\u0000` in json metadata outside the mail path
+## 4. Escaped null characters in stored JSON
 
-Mail carry, mail reuse and mail overlay now handle metadata that holds a
-`\u0000` escape. The same PG14 error can still happen in these places.
-None of them lose data.
+PostgreSQL can store `\u0000` in JSON and still refuse field extraction. Recovery uses read projections for snapshot item filters, dates and sorting. The projection substitutes a replacement character for NUL and preserves literal backslashes. The original metadata stays intact. SharePoint overlay deduplication compares exact JSON text when an escape could make JSONB conversion fail. Different spellings may retain an extra row.
 
-- `shared/mail_inline_attachments.py`: best effort; affected rows stay inline and are still carried.
-- Worker tier-1 secondary reuse: inside a try/except; failure means a fresh refetch.
-- SharePoint paths (`shared/sp_overlay.py`, backup-worker SharePoint list and rest_complete updates): need their own task.
-- `shared/onedrive_rescue_settle.py`: Graph file names cannot contain NUL.
+- Some inline mail attachments cannot be externalized and remain inline. Check the artifact before considering the job complete.
+- Secondary mailbox reuse can fall back to a fresh provider fetch. Older SharePoint list writers still use JSON operators directly, including when setting `rest_complete`. Review failed lists and rerun only after confirming the cause. Do not strip characters from stored backups.
+- The projection does not cover every JSON column or malformed Unicode sequence. [Projection tests](../tests/integration/test_json_projection_postgres.py) exercise query and source preservation separately.
 
 ## 5. Shared and room mailboxes: rows the tier-1 carry drops
 
@@ -95,5 +80,13 @@ P4 reads a marked mail or archive restore point alone in the mail list and searc
 tab badges, archive items and folders, and whole-point restore and export. Still read through every
 earlier backup: backups taken before this release (until re-baselined: `MAIL_REBASELINE_PER_NIGHT`),
 OneDrive, calendar, contacts and SharePoint files (P5), the storage summary headline, archive
-enrichment, and `/snapshots/search` without a restore point. Exporting two restore points of the same
-mailbox in one job returns each point's items; an item in both appears twice.
+enrichment, and `/snapshots/search` without a restore point.
+
+Multi-point exports resolve repeated selections per resource and inventory format. An explicit historical version may still appear alongside a newer one. Check the [multi-point tests](../tests/integration/test_multi_point_export_postgres.py) before changing how versions are identified.
+
+## 7. What needs an isolated live rehearsal
+
+- Simulated Graph, Azure and Fabric responses exercise routing, retry and error handling. Real consent, destination quotas, throttling and provider-side transformations need verification with disposable resources.
+- A parsed export proves only what its parser checks. Test PST import with the target client and check messages, calendars, photos and attachments.
+- A retention preview estimates logical expiry. It does not prove physical erasure, storage reclamation or the outcome of a later sweep.
+- No fleet throughput, upgrade duration or disaster recovery objective follows from passing local unit or browser tests. Record the build pair, migration head, workload shape and observed result for each rehearsal.

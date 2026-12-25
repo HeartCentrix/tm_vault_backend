@@ -63,9 +63,9 @@ def _contacts(monkeypatch, done_keys):
         async def list_contact_folders(self, user_id, **k):
             return [{"id": "folder-1", "displayName": "Restored"}]
 
-        async def list_restore_keys(self, path):
+        async def list_restore_key_ids(self, path):
             listed.append(path)
-            return set(done_keys)
+            return {key: f"contact-{key}" for key in done_keys}
         clean_contact_payload = staticmethod(GraphClient.clean_contact_payload)
     engine = contact_restore.ContactRestoreEngine(
         Graph(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE, graph_user_id="u",
@@ -444,7 +444,10 @@ def test_nothing_is_replaced_when_microsoft_does_not_say_what_is_there(monkeypat
             return {}
     drive = Silent()
     summary = _drive_run(monkeypatch, drive, {"big.zip": BIG})
-    assert drive.asked == ["rename"] and summary["created"] == 1
+    if asked == "the folder":   # not known what the first run left there: named, not uploaded a second time
+        assert drive.asked == [] and (summary["created"], summary["failed"]) == (0, 1)
+    else:
+        assert drive.asked == ["rename"] and summary["created"] == 1
 
 
 def test_a_small_file_is_never_sent_with_replace(monkeypatch):
@@ -915,7 +918,7 @@ class _TaskGraph:
     async def _get(self, url, params=None):
         self.gets.append(url)
         path = url[len(self.GRAPH_URL):]
-        return {"@odata.etag": "e", "value": self.reads[path]} if path in self.reads else {"@odata.etag": "e"}
+        return {"@odata.etag": "e", "value": self.reads.get(path, [])}
 
     async def _post(self, url, payload, headers=None):
         path = url[len(self.GRAPH_URL):]
@@ -1117,11 +1120,11 @@ def test_todo_failures_land_in_failed_items_with_the_graph_reason():
     assert "quota exceeded" in failed[0]["reason"] and all(f["reason"] for f in failed)
 
 
-def test_todo_restore_receipts_the_list_it_creates():
+def test_todo_restore_receipts_the_list_and_tasks_it_creates():
     rec = _TaskReceipts()
     items = _todo_items()
     _task_run("_restore_todo_items", _TaskGraph({}), items, False, receipts=rec)
-    assert rec.log == [(str(items[0].id), "done", "new1")]
+    assert rec.log == [(str(item.id), "done", f"new{i}") for i, item in enumerate(items[:3], 1)]
 
 
 def test_resumed_todo_run_reuses_the_receipted_list_even_when_microsoft_renamed_it():
@@ -1273,3 +1276,158 @@ def test_separate_folder_date_is_the_jobs_so_a_resume_after_midnight_lands_in_th
     restore_passes.bind_job(JOB, None, resumed=datetime(2026, 12, 9, 23, 59), created_at=datetime(2026, 12, 9, 23, 59))
     assert restore_passes.restore_day() == "2026-12-09"
     assert _worker_module().RestoreWorker._conflict_path_prefix("SEPARATE_FOLDER") == "Restored by TM/2026-12-09/"
+
+
+@pytest.mark.parametrize("count", [3, 2051])
+async def test_interrupted_drive_pass_stops_and_joins_uploads_before_retry(monkeypatch, count):
+    """Cancel with the producer both finished and blocked on a full queue."""
+    import onedrive_restore as drive
+
+    monkeypatch.setattr(drive.settings, "ONEDRIVE_RESTORE_CONCURRENCY", 1)
+    engine = drive.OneDriveRestoreEngine(None, SimpleNamespace(id="r"), "user", "t", drive.Mode.OVERWRITE)
+    started, released, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def blocked(item):
+        attempts.append(item)
+        started.set()
+        try:
+            await released.wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(engine, "upload_one", blocked)
+    tasks_before = asyncio.all_tasks()
+    run = asyncio.create_task(engine.run(list(range(count))))
+    await asyncio.wait_for(started.wait(), 2)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert finished.is_set()
+    assert not (asyncio.all_tasks() - tasks_before)
+    assert attempts == [0]
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_redelivery_never_renames_a_duplicate_when_target_listing_fails(monkeypatch, recovers):
+    import httpx
+    import onedrive_restore as drive
+
+    restore_passes.bind_job(JOB, None, resumed=True)
+    monkeypatch.setenv("RESTORE_THROTTLE_WAIT_S", "0")
+    monkeypatch.setenv("RESTORE_THROTTLE_PASSES", "2")
+    calls = []
+
+    class Graph:
+        async def list_drive_folder_files(self, drive_id, folder):
+            calls.append(folder)
+            if not recovers or len(calls) == 1:
+                raise httpx.ReadTimeout("temporary listing failure")
+            return {**_at(5, name="one.txt"), **_at(5, name="two.txt")}
+
+    engine = drive.OneDriveRestoreEngine(Graph(), SimpleNamespace(id="r"), "drive", "t",
+                                         drive.Mode.SEPARATE_FOLDER, separate_folder_root="Restore")
+    reads = []
+
+    async def read(item):
+        reads.append(item.id)
+        return b"12345"
+
+    monkeypatch.setattr(engine, "_read_blob_bytes", read)
+    items = [SimpleNamespace(id=name, external_id=name, name=name, folder_path="/Documents",
+                             content_size=5, extra_data={"quickxor": "Q"}) for name in ("one.txt", "two.txt")]
+    result = asyncio.run(engine.run(items))
+    assert not reads
+    assert calls == ["Restore/Documents"] * 2
+    assert result["failed"] == (0 if recovers else 2)
+    assert result["created"] == (2 if recovers else 0)
+    if not recovers:
+        assert all("verify" in item["reason"] for item in result["items"])
+
+
+def test_contact_default_folder_uses_job_creation_minute_on_resume():
+    from datetime import datetime
+    created = datetime.fromisoformat("2026-12-10T05:29:00+05:30")
+    for resumed in (False, True):
+        restore_passes.bind_job(JOB, None, resumed=resumed, created_at=created)
+        engine = contact_restore.ContactRestoreEngine(
+            object(), SimpleNamespace(id="r"), mode=contact_restore.MODE_SEPARATE,
+            graph_user_id="u", worker_id="t")
+        assert engine._separate_root.endswith("/2026-12-09 23:59")
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"value": [{"title": "unknown"}]}])
+def test_planner_resume_stops_before_creating_when_listing_is_unverified(invalid):
+    from datetime import datetime
+
+    class Unknown(_TaskGraph):
+        async def _get(self, url, params=None):
+            if invalid is None:
+                raise RuntimeError("provider unavailable")
+            return invalid
+
+    graph = Unknown({})
+    with pytest.raises(RuntimeError, match="verify"):
+        _task_run("_restore_planner_items", graph, _planner_items(), datetime(2026, 12, 9))
+    assert not graph.posts
+
+
+@pytest.mark.parametrize("bad", ["plans", "buckets", "tasks", "details"])
+def test_planner_requires_creation_ids_and_safe_detail_preconditions(bad):
+    class Incomplete(_TaskGraph):
+        async def _post(self, url, payload, headers=None):
+            result = await super()._post(url, payload, headers)
+            return {} if url.endswith("/" + bad) else result
+
+        async def _get(self, url, params=None):
+            return {} if bad == "details" else await super()._get(url, params)
+
+    graph = Incomplete({})
+    items = [_row("PLANNER_PLAN", "p1", raw={"title": "Build"}),
+             _row("PLANNER_BUCKET", "b1", planId="p1", raw={"name": "Doing"}),
+             _row("PLANNER_TASK", "t1", planId="p1", raw={"title": "Task", "bucketId": "b1"}),
+             _row("PLANNER_TASK_DETAILS", "t1:details", taskId="t1", raw={"description": "saved"})]
+    out = _task_run("_restore_planner_items", graph, items, False)
+    n = ["plans", "buckets", "tasks", "details"].index(bad)
+    assert len(graph.posts) == min(n + 1, 3)
+    assert not graph.patches
+    assert (out["restored_count"], out["failed_count"]) == (n, 4 - n)
+    assert len(restore_passes.failed_items()) == 4 - n
+
+
+@pytest.mark.parametrize("show_task", [False, True])
+def test_todo_receipt_beats_duplicate_titles_and_lagging_lists(show_task):
+    from datetime import datetime
+    base = "/users/g1/todo/lists"
+    items = _todo_items()
+    items[2].extra_data["raw"]["title"] = "milk"
+    rec = _TaskReceipts({str(items[0].id): ("done", "L", None),
+                         str(items[1].id): ("done", "original", None)})
+    rows = [{"id": "second", "title": "milk"}]
+    if show_task:
+        rows.append({"id": "original", "title": "changed"})
+    graph = _TaskGraph({base: [{"id": "L", "displayName": "renamed"}],
+                        f"{base}/L/tasks": rows,
+                        f"{base}/L/tasks/original/checklistItems": [{"id": "i", "displayName": "organic"}]})
+    out = _task_run("_restore_todo_items", graph, items, datetime(2026, 12, 9), receipts=rec)
+    assert graph.posts == [(f"{base}/L/tasks/original/checklistItems", {"displayName": "2 litres"})]
+    assert (out["restored_count"], out["failed_count"]) == (5, 0)
+
+
+@pytest.mark.parametrize("kind", ["TODO_TASK_CHECKLIST", "TODO_TASK_LINKED"])
+@pytest.mark.parametrize("damage", ["orphan", "malformed", "short", "no_id"])
+def test_todo_incomplete_child_rows_are_named_failures(kind, damage):
+    class Graph(_TaskGraph):
+        async def _post(self, url, payload, headers=None):
+            result = await super()._post(url, payload, headers)
+            return {} if damage == "no_id" and url.endswith("/tasks") else result
+
+    graph = Graph({})
+    items = _todo_items()[:2]
+    child = _row(kind, "t1:child", listId="l1", taskId="missing" if damage == "orphan" else "t1",
+                 count=2 if damage == "short" else 1,
+                 raw={"value": "bad" if damage == "malformed" else [{"displayName": "entry"}]})
+    out = _task_run("_restore_todo_items", graph, [*items, child], False)
+    assert len(graph.posts) == 2
+    assert out["failed_count"] == (2 if damage == "no_id" else 1)
+    assert restore_passes.failed_items()[-1]["external_id"] == child.external_id
