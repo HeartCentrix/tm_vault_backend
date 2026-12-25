@@ -1841,12 +1841,13 @@ async def _carry_forward_prior_mail_snapshot_items(
         "  FROM snapshot_items_effective(CAST(:prior AS uuid)) src "
         " WHERE true "
     )
+    # The id as a subselect and OFFSET 0: see mail_overlay._OWNED.
     not_exists_sql = (
         "   AND NOT EXISTS ("
         "         SELECT 1 FROM snapshot_items dst "
-        "          WHERE dst.snapshot_id = :tsid "
+        "          WHERE dst.snapshot_id = (SELECT CAST(:tsid AS uuid)) "
         "            AND dst.external_id = src.external_id "
-        "            AND dst.item_type = src.item_type"
+        "            AND dst.item_type = src.item_type OFFSET 0"
         "       )"
     )
     from shared.copy_executor import nul_safe_metadata
@@ -1876,11 +1877,11 @@ async def _carry_forward_prior_mail_snapshot_items(
         + "   AND src.item_type = 'EMAIL_ATTACHMENT' "
         + "   AND EXISTS ("
         + "         SELECT 1 FROM snapshot_items p "
-        + "          WHERE p.snapshot_id = :tsid "
+        + "          WHERE p.snapshot_id = (SELECT CAST(:tsid AS uuid)) "
         + "            AND p.item_type = 'EMAIL' "
         + "            AND p.external_id = COALESCE("
         + "                  src.parent_external_id, "
-        + "                  split_part(src.external_id, '::', 1))"
+        + "                  split_part(src.external_id, '::', 1)) OFFSET 0"
         + "       ) "
         + not_exists_sql
         + on_conflict_sql

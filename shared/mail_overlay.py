@@ -51,18 +51,20 @@ _PRIMARY_TIER = ("NOT EXISTS (SELECT 1 FROM snapshot_items sec WHERE sec.snapsho
                  "AND COALESCE(" + nul_safe_metadata("sec") + "->>'source_mailbox', 'primary') <> 'primary')")
 
 # OFFSET 0 here and below: probed row by row through the key. The planner has no statistics of rows written a moment ago,
-# and as a join it compared every row of the mailbox with every one of them.
-_OWNED = """EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = :tsid
+# and as a join it compared every row of the mailbox with every one of them. The snapshot's id as a subselect, for the
+# same reason: given the value, it takes a snapshot it does not know for one row, and reads all of it at each probe
+# through the index on snapshot_id alone.
+_OWNED = """EXISTS (SELECT 1 FROM snapshot_items own WHERE own.snapshot_id = (SELECT CAST(:tsid AS uuid))
     AND own.item_type = {a}.item_type AND own.external_id = {a}.external_id OFFSET 0)"""
 
 _PARENT = "COALESCE({a}.parent_external_id, split_part({a}.external_id, '::', 1))"
 
 # A base attachment whose message the prior overlay does not show.
-_PARENT_HIDDEN = f"""(NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id = CAST(:prior AS uuid)
+_PARENT_HIDDEN = f"""(NOT EXISTS (SELECT 1 FROM snapshot_items o WHERE o.snapshot_id = (SELECT CAST(:prior AS uuid))
         AND o.item_type = 'EMAIL' AND o.external_id = {_PARENT.format(a="b")} OFFSET 0)
-    AND (EXISTS (SELECT 1 FROM snapshot_overlay_removals r WHERE r.snapshot_id = CAST(:prior AS uuid)
+    AND (EXISTS (SELECT 1 FROM snapshot_overlay_removals r WHERE r.snapshot_id = (SELECT CAST(:prior AS uuid))
             AND r.item_type = 'EMAIL' AND r.external_id = {_PARENT.format(a="b")} OFFSET 0)
-        OR NOT EXISTS (SELECT 1 FROM snapshot_items m WHERE m.snapshot_id = CAST(:base AS uuid)
+        OR NOT EXISTS (SELECT 1 FROM snapshot_items m WHERE m.snapshot_id = (SELECT CAST(:base AS uuid))
             AND m.item_type = 'EMAIL' AND m.external_id = {_PARENT.format(a="b")} OFFSET 0)))"""
 
 _COPY_COLUMNS = ("tenant_id, item_type, external_id, parent_external_id, name, folder_path, content_hash, "
@@ -71,7 +73,7 @@ _COPY_COLUMNS = ("tenant_id, item_type, external_id, parent_external_id, name, f
 _COPY_INTO_TARGET = (
     f"INSERT INTO snapshot_items (id, snapshot_id, {_COPY_COLUMNS}, created_at) "
     f"SELECT gen_random_uuid(), :tsid, {', '.join('src.' + c for c in _COPY_COLUMNS.split(', '))}, NOW() "
-    "FROM snapshot_items src WHERE src.snapshot_id = :prior AND ")
+    "FROM snapshot_items src WHERE src.snapshot_id = (SELECT CAST(:prior AS uuid)) AND ")
 
 
 _IN_PIECE = "{a}.external_id > :after AND {a}.external_id <= :upto AND "
@@ -80,7 +82,7 @@ _IN_PIECE = "{a}.external_id > :after AND {a}.external_id <= :upto AND "
 async def _pieces(ask, *snapshots, size=1000):
     """The rows of these snapshots in ranges of external id, as many at a time as take a few seconds: a mailbox of any
     size goes through, and the closing step's time limit starts again after each (backup_settlement.progressed)."""
-    rows = " UNION ALL ".join(f"(SELECT external_id FROM snapshot_items WHERE snapshot_id = CAST(:s{n} AS uuid) "
+    rows = " UNION ALL ".join(f"(SELECT external_id FROM snapshot_items WHERE snapshot_id = (SELECT CAST(:s{n} AS uuid)) "
                               "AND external_id > :after ORDER BY external_id LIMIT :size)" for n in range(len(snapshots)))
     end = text(f"SELECT max(external_id) FROM (SELECT external_id FROM ({rows}) x ORDER BY external_id LIMIT :size) y")
     after, ids = "", {f"s{n}": str(s) for n, s in enumerate(snapshots)}
@@ -143,12 +145,11 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
     hide = ("INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) "
             "SELECT CAST(:tsid AS uuid), b.item_type, b.external_id FROM ")
     mail = "b.item_type IN ('EMAIL', 'EMAIL_ATTACHMENT') AND NOT " + _OWNED.format(a="b")
-    if from_overlay:
-        for source in ("snapshot_overlay_removals b WHERE b.snapshot_id = CAST(:prior AS uuid) AND ",
-                       "snapshot_items p JOIN snapshot_items b ON b.snapshot_id = CAST(:base AS uuid) AND b.item_type = p.item_type "
-                       "AND b.external_id = p.external_id WHERE p.snapshot_id = CAST(:prior AS uuid) AND "):
-            await session.execute(text(hide + source + mail + " ON CONFLICT DO NOTHING"), p)
-    in_base = "snapshot_items b WHERE b.snapshot_id = CAST(:base AS uuid) AND "
+    in_base = "snapshot_items b WHERE b.snapshot_id = (SELECT CAST(:base AS uuid)) AND "
+    superseded = ("snapshot_overlay_removals b WHERE b.snapshot_id = (SELECT CAST(:prior AS uuid)) AND ",
+                  "snapshot_items b WHERE b.snapshot_id = (SELECT CAST(:prior AS uuid)) AND EXISTS (SELECT 1 FROM snapshot_items i "
+                  "WHERE i.snapshot_id = (SELECT CAST(:base AS uuid)) AND i.item_type = b.item_type AND i.external_id = b.external_id "
+                  "OFFSET 0) AND ") if from_overlay else ()
     if p["excl_ids"]:
         await session.execute(text(hide + in_base + mail + " AND b.item_type = 'EMAIL' "
                                    "AND b.external_id = ANY(CAST(:excl_ids AS TEXT[])) ON CONFLICT DO NOTHING"), p)
@@ -158,6 +159,8 @@ async def build_mail_overlay(session, *, resource_id, target_snapshot_id, curren
     if from_overlay:
         unkeyed.append("(b.item_type = 'EMAIL_ATTACHMENT' AND " + _PARENT_HIDDEN + ")")
     async for piece in _pieces(session.scalar, p["base"]):
+        for source in superseded:
+            await session.execute(text(hide + source + _IN_PIECE.format(a="b") + mail + " ON CONFLICT DO NOTHING"), {**p, **piece})
         await session.execute(text(hide + in_base + _IN_PIECE.format(a="b") + mail + " AND (" + " OR ".join(unkeyed)
                                    + ") ON CONFLICT DO NOTHING"), {**p, **piece})
     if from_overlay:
@@ -247,8 +250,8 @@ async def compact_mail_overlay(session_scope, resource_id, snapshot_id) -> bool:
     async with session_scope() as s:
         base, due = (await s.execute(text(
             "SELECT b.id, t.created_at - b.created_at > make_interval(secs => :age) OR CAST(:ratio AS float8) * b.item_count < "
-            "(SELECT count(*) FROM snapshot_items i WHERE i.snapshot_id = t.id AND i.item_type = 'EMAIL' AND " + _PRIMARY_TIER.format(a="i")
-            + ") + (SELECT count(*) FROM snapshot_overlay_removals r WHERE r.snapshot_id = t.id AND r.item_type = 'EMAIL') "
+            "(SELECT count(*) FROM snapshot_items i WHERE i.snapshot_id = t.id AND i.item_type = 'EMAIL' AND NOT (i.blob_path IS NOT NULL "
+            "AND COALESCE(" + nul_safe_metadata("i") + "->>'source_mailbox', 'primary') <> 'primary')) + (SELECT count(*) FROM snapshot_overlay_removals r WHERE r.snapshot_id = t.id AND r.item_type = 'EMAIL') "
             "FROM snapshots t JOIN snapshots b ON b.id = t.overlay_base_id WHERE t.id = CAST(:tsid AS uuid)"), p)).first() or (None, False)
     if not due:
         return False
@@ -270,7 +273,7 @@ async def compact_mail_overlay(session_scope, resource_id, snapshot_id) -> bool:
                     copied += (await s.execute(text(
                         f"INSERT INTO snapshot_items (id, snapshot_id, {_COPY_COLUMNS}, created_at) SELECT gen_random_uuid(), "
                         f"CAST(:tsid AS uuid), {', '.join('e.' + c for c in _COPY_COLUMNS.split(', '))}, NOW() FROM {_SHOWN} e "
-                        f"WHERE e.snapshot_id = CAST(:base AS uuid) AND {_IN_PIECE.format(a='e')} true "
+                        f"WHERE e.snapshot_id = (SELECT CAST(:base AS uuid)) AND {_IN_PIECE.format(a='e')} true "
                         "ON CONFLICT (snapshot_id, external_id, item_type) DO NOTHING"), {**p, **piece})).rowcount or 0
                     await s.commit()
                     break

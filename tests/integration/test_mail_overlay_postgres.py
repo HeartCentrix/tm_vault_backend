@@ -4,6 +4,7 @@ snapshot, and every reader sees base + overlay through snapshot_items_effective(
 Rohit, 2026-11-05: 7,085 rows copied forward for one new message (245 s of a 464 s run)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 import json
 import os
@@ -820,6 +821,79 @@ async def test_overlay_new_item_count_reads_only_the_overlays_own_rows(twin):
         read = await _tuples_read(session) - before
     assert got == (await box.counters(sid))[2:]          # same answer the settle stored
     assert read < base_rows, f"read {read} snapshot_items tuples for {base_rows} base rows"
+
+
+async def _large_history(db, n=3000):
+    """A full backup of ``n`` messages, the last backup on top of it with ``n`` rows of its own, and an open one with a
+    few. The statistics know the first two: for Postgres the open one has a single row. Ids as long as Microsoft's."""
+    rid = await db.resource()
+    base, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, item_count=n)
+    prior, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, overlay_base_id=base, item_count=2 * n)
+    async with db.factory.begin() as session:
+        for sid, first in ((base, 0), (prior, n // 2)):
+            for kind, name, step in (("EMAIL", "'m' || lpad(i::text, 140, '0')", 1), ("EMAIL_ATTACHMENT", "'m' || lpad(i::text, 140, '0') || '::1'", 5)):
+                await session.execute(text(
+                    "INSERT INTO snapshot_items (id, snapshot_id, tenant_id, backend_id, item_type, external_id, parent_external_id, name, "
+                    "folder_path, content_size, metadata, is_deleted) SELECT gen_random_uuid(), :s, :t, :b, CAST(:k AS varchar), "
+                    f"{name}, CASE WHEN :k = 'EMAIL' THEN NULL ELSE split_part({name}, '::', 1) END, 'n', 'Inbox', 10, "
+                    "json_build_object('raw', json_build_object('id', i, 'hasAttachments', i % 5 = 0)), false "
+                    "FROM generate_series(CAST(:first AS int), CAST(:last AS int), CAST(:step AS int)) i"),
+                    {"s": sid, "t": db.tenant, "b": db.backend, "k": kind, "first": first, "last": first + n - 1, "step": step})
+        await session.execute(text("INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) "
+                                   "SELECT :p, 'EMAIL', 'm' || lpad(i::text, 140, '0') FROM generate_series(1, 50) i"), {"p": prior})
+        await session.execute(text("ANALYZE snapshot_items"))
+        await session.execute(text("ANALYZE snapshot_overlay_removals"))
+    return rid, base, prior
+
+
+async def _rows_read(db):
+    """snapshot_items rows read by everybody so far. A connection reports them when it ends."""
+    await db.factory.kw["bind"].dispose()
+    await asyncio.sleep(1.5)
+    async with db.factory() as session:
+        return int(await session.scalar(text(
+            "SELECT COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0) FROM pg_stat_user_tables "
+            "WHERE relname = 'snapshot_items' AND schemaname = current_schema()")) or 0)
+
+
+@pytest.mark.parametrize("step", ["what changed", "the totals", "what is new", "the full copy in pieces", "the full copy at once"])
+async def test_a_large_closing_reads_each_row_a_few_times(db, carry, monkeypatch, step):
+    """Asked "does the new backup have this message?" for each message, Postgres took the new backup for one row and read
+    all of it each time: 18 minutes for 9 % of a mailbox of 1,000,000."""
+    from shared import mail_overlay
+    n = 3000
+    rid, base, prior = await _large_history(db, n)
+    target, job = await db.snapshot(rid)
+    monkeypatch.setenv("MAIL_OVERLAY_MAX_AGE_DAYS", "0")
+    monkeypatch.setitem(mail_overlay._pieces.__kwdefaults__, "size", 500)
+    counted = {}
+
+    async def measured(name, call):
+        before = await _rows_read(db)
+        result = await call()
+        counted[name] = await _rows_read(db) - before
+        return result
+    if step == "the full copy at once":
+        assert await measured(step, lambda: carry(tenant_id=str(db.tenant), resource_id=str(rid), target_snapshot_id=str(target),
+                                                  current_job_id=job, overlay=False))
+    else:
+        assert await measured("what changed", lambda: mail_overlay.try_mail_overlay(
+            db.factory, resource_id=rid, target_snapshot_id=target, current_job_id=job, compact=False))
+    if step == "the totals":
+        async def totals():
+            async with db.factory() as session:
+                return await mail_overlay.mail_totals(session, target, base, ("EMAIL_ATTACHMENT",))
+        assert (await measured(step, totals))[0] > n
+    if step == "what is new":
+        async def new():
+            async with db.factory() as session:
+                return await _worker_module().BackupWorker._compute_snapshot_delta_from_prior(
+                    session, target, rid, 1, 1, current_job_id=job, in_pieces=True)
+        assert await measured(step, new) == (0, 0)
+    if step == "the full copy in pieces":
+        assert await measured(step, lambda: mail_overlay.compact_mail_overlay(db.factory, rid, target))
+    assert counted[step] < 60 * n, f"{counted[step]} rows read for a mailbox of {n}"
+    assert await db.effective(target) == await db.effective(prior)
 
 
 # ── Attachments a PARTIAL backup never captured ─────────────────────────────────────────────────
