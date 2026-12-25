@@ -124,17 +124,27 @@ async def drop_mail_rows(session, snapshot_id, ids) -> None:
     """), {"sid": snapshot_id, "ids": sorted(ids)})
 
 
-async def drop_mail_rows_not_listed(session, snapshot_id, folder_path, listed) -> int:
+async def drop_mail_rows_not_listed(session, snapshot_id, folder_id, folder_path, listed) -> int:
     """A later turn read a folder again from the run's own cursor, all of it (``listed``: the messages it was given).
-    A message an earlier turn stored there that is not among them came and went in between: Microsoft need not name
-    a deletion of something this cursor never saw."""
-    m = nul_safe_metadata("e")
+    A message an earlier turn stored there that is not among them came and went in between: Microsoft does not name
+    a deletion of something this cursor never gave (asked 2026-12-25)."""
     stored = await session.scalars(text(
+        "SELECT external_id FROM snapshot_items WHERE snapshot_id = CAST(:sid AS uuid) AND item_type = 'EMAIL' "
+        "AND folder_path = :path"), {"sid": str(snapshot_id), "path": folder_path or ""})
+    unlisted = set(stored) - set(listed)
+    if not unlisted:
+        return 0
+    m = nul_safe_metadata("e")
+    # Two folders can have one path: a folder "A/B", and "B" in "A". Recoverable Items can have it too.
+    gone = set(await session.scalars(text(
         "SELECT e.external_id FROM snapshot_items e WHERE e.snapshot_id = CAST(:sid AS uuid) AND e.item_type = 'EMAIL' "
-        f"AND e.folder_path = :path AND COALESCE({m}->>'source_mailbox', 'primary') = 'primary'"),
-        {"sid": str(snapshot_id), "path": folder_path or ""})
-    gone = set(stored) - set(listed)
+        f"AND e.external_id = ANY(CAST(:ids AS text[])) AND {m}->'raw'->>'parentFolderId' = :fid "
+        f"AND COALESCE({m}->>'source_mailbox', 'primary') = 'primary'"),
+        {"sid": str(snapshot_id), "ids": sorted(unlisted), "fid": str(folder_id)}))
     if gone:
+        from shared.provider_work import _owned, current_claim
+        if (claim := current_claim()) is not None:
+            await _owned(session, claim)    # a worker that was away must not delete what its successor stored
         await drop_mail_rows(session, snapshot_id, gone)
     return len(gone)
 
@@ -223,8 +233,12 @@ async def skip_message_attachments(session, snapshot_id, reasons, errors=None) -
         f"AND ({m}->>'attachments_skipped') IS NULL RETURNING s.why"), p)).all()
     # An idempotent retry can update zero rows. Distinguish an already
     # recorded skip from a missing parent before committing this batch.
-    if len(marked) != len(ids) and await messages_attachments_skipped(session, snapshot_id, ids) != set(ids):
-        raise RuntimeError("mail attachment skip receipt missing")
+    # A message an earlier backup has a gap of need not be in this one: gone from the mailbox, or, in a mailbox in
+    # parts, not carried yet. Nothing to mark then, and what was not read keeps its gap (PARTIAL) for the next backup.
+    if len(marked) != len(ids):
+        missing = set(ids) - await messages_attachments_skipped(session, snapshot_id, ids)
+        if any(reasons[i] not in ("message_deleted", "attachments_not_read") for i in missing):
+            raise RuntimeError("mail attachment skip receipt missing")
     if marked:
         await _queue_attachment_recheck(session, snapshot_id, ids)
     counts: dict = {}

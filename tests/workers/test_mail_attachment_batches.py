@@ -232,26 +232,38 @@ async def test_malformed_batch_collection_is_not_cached_as_complete(capture, bod
     assert graph.list_calls == ["m"]
 
 
-@pytest.mark.parametrize("landed,initial,partition,expected", [
-    (0, SnapshotStatus.IN_PROGRESS, None, SnapshotStatus.FAILED),
-    (1, SnapshotStatus.IN_PROGRESS, None, SnapshotStatus.FAILED),
-    (1, SnapshotStatus.COMPLETED, None, SnapshotStatus.PARTIAL),
-    (1, SnapshotStatus.IN_PROGRESS, "partition", SnapshotStatus.IN_PROGRESS),
+@pytest.mark.parametrize("landed,initial,expected", [
+    (0, SnapshotStatus.IN_PROGRESS, SnapshotStatus.FAILED),
+    (1, SnapshotStatus.IN_PROGRESS, SnapshotStatus.FAILED),
+    (1, SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL),
 ])
-async def test_required_listing_failure_cannot_reach_completed_finalize(capture, landed, initial, partition, expected):
+async def test_required_listing_failure_cannot_reach_completed_finalize(capture, landed, initial, expected):
     worker, resource, snapshot, tenant, ns = capture
     snapshot.item_count = landed
     snapshot.status = initial
     graph = Graph([{}], {"m": httpx.ReadError("provider details must not reach the reason")})
     result = await ns["capture_call"](worker, graph, resource, snapshot, tenant,
         [("EMAIL", "subject", "m", {"raw": {"id": "m", "hasAttachments": True}})],
-        {"partitionId": partition})
+        {"partitionId": None})
     assert result == {"item_count": 0, "bytes_added": 0, "failed": True}
     assert snapshot.status == expected and snapshot.status != SnapshotStatus.COMPLETED
     assert "attachment" in snapshot.extra_data["degraded_reason"]
     assert "provider details" not in snapshot.extra_data["degraded_reason"]
-    if partition:
-        assert worker.ledger[partition]["reason"] == "EnumerationFailed"
+
+
+async def test_a_part_names_a_list_it_cannot_read_and_stores_the_rest(capture):
+    worker, resource, snapshot, tenant, ns = capture
+    marked, reasons = [], []
+
+    async def mark(snapshot_id, label, skipped): marked.append(skipped)
+    async def stamp(snapshot_id, reason, extra=None): reasons.append(reason)
+    worker._stamp_snapshot_degraded, ns["_mark_mail_attachments_skipped"] = stamp, mark
+    graph = Graph([{"n": response("n", [attachment("file")])}], {"m": httpx.ReadError("provider details")})
+    result = await ns["capture_call"](worker, graph, resource, snapshot, tenant,
+        [("EMAIL", "subject", i, {"raw": {"id": i, "hasAttachments": True}}) for i in "mn"], {"partitionId": "part"})
+    assert result == "finalize_reached" and worker.ledger == {}
+    assert reasons == ["attachments of 1 message(s) not read: required mail attachment listing failed: ReadError"]
+    assert [sorted(s) for s in marked if s] == [["m"]]
 
 
 @pytest.mark.parametrize("stage", ["batch", "list", "content", "mime", "mime_result"])
@@ -435,21 +447,25 @@ async def test_failed_content_download_is_repaired_before_the_mailbox_settles(ca
     assert calls == ["binary", "binary"]
 
 
-def _http_error(status):
+def _http_error(status, code="ErrorItemNotFound"):
     request = httpx.Request("GET", "https://graph.microsoft.com/v1.0/x/$value")
-    return httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(status, request=request))
+    return httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(
+        status, json={"error": {"code": code}}, request=request))
 
 
-@pytest.mark.parametrize("status, permanent", [(429, False), (503, False), (404, True), (410, True)])
-async def test_a_failed_download_is_retryable_unless_microsoft_refused_it_for_good(capture, status, permanent):
+@pytest.mark.parametrize("status, code, permanent", [
+    (429, "", False), (503, "", False), (404, "ErrorItemNotFound", True), (410, "ErrorItemNotFound", True),
+    (404, "MailboxNotEnabledForRESTAPI", False)])
+async def test_a_failed_download_is_retryable_unless_microsoft_refused_it_for_good(capture, status, code, permanent):
     """A 429 that outlasted the retries is fetched again by the next run (the heal reads resolved=false
-    rows); a 404/410 is not asked for again every run."""
+    rows); a file that is gone is not asked for again every run. A mailbox that is away for a while also
+    answers 404: its files are still there."""
     att = attachment("binary")
     del att["contentBytes"]
     graph = Graph([{"m": response("m", [att])}, {"m": response("m", [att])}])
 
     async def fail(*args, **kwargs):
-        raise _http_error(status)
+        raise _http_error(status, code)
 
     graph.get_message_attachment_content = fail
     items, _ = await run_capture(capture, graph, ["m"])

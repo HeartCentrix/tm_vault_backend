@@ -5106,7 +5106,8 @@ class GraphClient:
                 try:
                     return await _expanded_files(self, parent, message_id, mail=True)
                 except httpx.HTTPStatusError as alternate:
-                    if (exc.response.status_code == alternate.response.status_code == 404
+                    from shared.mail_raw import message_not_found
+                    if (message_not_found(exc) and message_not_found(alternate)
                             and not getattr(alternate, "graph_continuation", False)):
                         return []
                     raise

@@ -20,7 +20,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
 
-from shared import backup_settlement, copy_workflow, mail_raw, models, provider_work
+from shared import backup_settlement, copy_workflow, mail_overlay, mail_raw, models, provider_work
 from shared.copy_runtime import CopyWorkRunner
 from shared.graph_batch import BatchResponse
 from shared.graph_client import GraphClient
@@ -91,25 +91,17 @@ class Mailbox(GraphClient):
 
     # --- attachments, for the real reader (vault.real_attachments) ---
     def _list(self, mid):
-        if "list" in self.broken:
-            raise self.broken["list"]
+        if error := self.broken.get("mailbox") or self.broken.get("list"):
+            raise error
         if mid not in self.live:
             raise refused(404)
         return [] if mid in self.short else [
             {"id": a["id"], "@odata.type": "#microsoft.graph.fileAttachment", "name": a["id"], "size": 3, "contentType": "text/plain"}
             for a in self._message(mid, self.live[mid])["attachments"]]
 
-    async def list_message_attachments(self, user_id, mid):
-        try:
-            return self._list(mid)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                return []               # as the client does: it asked twice
-            raise
-
     async def get_message_attachment_content(self, user_id, mid, aid):
-        if "content" in self.broken:
-            raise self.broken["content"]
+        if error := self.broken.get("mailbox") or self.broken.get("content"):
+            raise error
         if not any(a["id"] == aid for a in self._list(mid)):
             raise refused(404)
         return b"abc"
@@ -149,17 +141,27 @@ class Mailbox(GraphClient):
     async def _get(self, url, params=None, **kw):
         if "/beta/" in url:
             return {"value": []}
-        mid = url.rsplit("/messages/", 1)[1]
+        mid, _, part = url.rsplit("/messages/", 1)[1].partition("/")
+        if part == "attachments":
+            return {"value": self._list(mid)}
+        if "mailbox" in self.broken:
+            raise self.broken["mailbox"]
         mails = {**self.trash, **self.live}
         if mid not in mails:
             raise refused(404)
         return {**self._message(mid, mails[mid]), "changeKey": str(mails[mid].version)}
 
 
-def refused(status):
+CARRY_CLAIMED_EARLIER = text("""UPDATE snapshots SET extra_data = jsonb_set(extra_data::jsonb, '{mail_union_carry_claimed_at}',
+    to_jsonb(to_char((extra_data->>'mail_union_carry_claimed_at')::timestamp - make_interval(secs => :s), 'YYYY-MM-DD HH24:MI:SS')))::json
+    WHERE extra_data->>'mail_union_carry_claimed_at' IS NOT NULL""")
+
+
+def refused(status, code=None):
+    """Only this code says that the message is gone; a mailbox that is away for a while answers 404 as well."""
     request = httpx.Request("GET", "https://graph.invalid")
     return httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(
-        status, json={"error": {"code": "x", "message": "no"}}, request=request))
+        status, json={"error": {"code": code or ("ErrorItemNotFound" if status == 404 else "x"), "message": "no"}}, request=request))
 
 
 class Vault:
@@ -217,8 +219,8 @@ class Vault:
     def limit(self):
         """The closing step gets two seconds instead of 60. The last part leaves the closing to it."""
         self.limited, self.later, cut = True, 90, backup_settlement.run_callback
-        self.mp.setattr(backup_settlement, "run_callback", lambda callback, work, seconds: cut(
-            callback, work, 2 if self.limited else seconds))
+        self.mp.setattr(backup_settlement, "run_callback", lambda callback, work, seconds, renew=None: cut(
+            callback, work, 2 if self.limited else seconds, renew))
         close = self.worker._finalize_partitioned_snapshot
 
         async def by_the_closing_step_only(*args, **kwargs):
@@ -240,9 +242,7 @@ class Vault:
                 for statement in self.meanwhile:
                     await db.execute(text(statement))
                 self.meanwhile = ()
-            await db.execute(text("""UPDATE snapshots SET extra_data = jsonb_set(extra_data::jsonb, '{mail_union_carry_claimed_at}',
-                to_jsonb(to_char((extra_data->>'mail_union_carry_claimed_at')::timestamp - make_interval(secs => :s), 'YYYY-MM-DD HH24:MI:SS')))::json
-                WHERE extra_data->>'mail_union_carry_claimed_at' IS NOT NULL"""), {"s": self.later})
+            await db.execute(CARRY_CLAIMED_EARLIER, {"s": self.later})
 
     async def _one(self, call):
         self.lost = False
@@ -735,6 +735,216 @@ async def test_mail_deleted_while_it_is_backed_up(vault, monkeypatch, gone, kind
     assert set(nxt.mails) == set(vault.graph.live) and nxt.status == "COMPLETED"
 
 
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("failure", ["list", "content"])
+async def test_a_message_with_a_gap_that_is_gone_is_no_error(vault, monkeypatch, failure, kind):
+    """The last backup could not read its attachment. Before the next one the user deletes or moves the message: there is
+    nothing to note at a message that this restore point does not have."""
+    vault.real_attachments()
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    vault.graph.put("inbox", "a-deleted", "a-moved", "i-deleted")
+    vault.graph.broken[failure] = refused(500)
+    for _ in range(2):          # the first one may fail, the second names what it cannot read
+        gap = await vault.run()
+    assert gap.status == "PARTIAL"
+    vault.graph.broken.clear()
+    vault.graph.delete("a-deleted", "a-moved", "i-deleted")
+    vault.graph.put("sub", "a-moved-new-id", "a-fresh")
+
+    point = await vault.run()
+
+    vault.check_equal(point)
+    assert (point.status, point.job) == ("COMPLETED", "COMPLETED")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_new_mail_of_a_backup_with_a_gap_is_deleted_before_the_next(vault, monkeypatch, kind):
+    """Microsoft does not name the deletion of a mail that the cursor never gave (asked 2026-12-25). A restore point that
+    has mail its cursors do not know shows it for ever, once it is deleted."""
+    vault.real_attachments()
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "1")
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    for broken in (1, 5):       # so few that the run names them; more than one run catches up on
+        vault.graph.put("inbox", *[f"a-gap-{broken}-{n}" for n in range(broken)], f"i-soon-gone-{broken}")
+        vault.graph.broken["content"] = refused(500)
+        await vault.run()
+        vault.graph.broken.clear()
+        vault.graph.delete(f"i-soon-gone-{broken}")
+        for _ in range(6):
+            nxt = await vault.run()
+        assert nxt.status == "COMPLETED"
+        vault.check_equal(nxt)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_mailbox_that_is_away_has_not_deleted_its_mail(vault, monkeypatch, kind):
+    """While it is moved, or without a licence for a day, Microsoft answers 404 for all of it. That is not "deleted"."""
+    vault.real_attachments()
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    vault.graph.broken["mailbox"] = refused(404, "MailboxNotEnabledForRESTAPI")
+
+    away = await vault.run()
+
+    assert away.status in ("FAILED", "PARTIAL") and "message_deleted" not in away.notes.values()
+    vault.graph.broken.clear()
+    nxt = await vault.run()
+    vault.check_equal(nxt)
+    assert nxt.status == "COMPLETED"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_file_that_is_missing_while_its_message_is_there(vault, monkeypatch, kind):
+    """One file answers "not found". Whether the message was deleted, only the message can tell."""
+    vault.real_attachments()
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    vault.graph.broken["content"] = refused(404)
+
+    point = await vault.run()
+
+    assert point.status in ("FAILED", "PARTIAL") and "message_deleted" not in point.notes.values()
+
+
+async def test_the_reason_gives_the_number_and_the_limit(vault, monkeypatch):
+    """More messages than one run catches up on."""
+    vault.real_attachments()
+    monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "4")
+    await up_to_the_second_backup(vault, monkeypatch, "in parts", first=True)
+    vault.graph.put("inbox", *[f"a{n}" for n in range(1, 12)])
+    vault.graph.broken["list"] = refused(500)
+
+    point = await vault.run()
+
+    assert "attachments of 12 messages not read so far, and one run catches up on 4" in point.extra["degraded_reason"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("deleted_in", ["f1", "f2"])
+async def test_two_folders_with_one_path(vault, monkeypatch, kind, deleted_in):
+    """A folder may be called "Client/2026", beside a folder "2026" in "Client". What a later turn did not find in the
+    one must not be removed from the other."""
+    g = vault.graph
+    g.folder("f1", "Client/2026", "inbox")
+    g.folder("mid", "Client", "inbox")
+    g.folder("f2", "2026", "mid")
+    g.put("f1", "s1", "s2", "s3", unread=False)
+    g.put("f2", "t1", "t2", "t3", unread=False)
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    g.put("f1", "s-new")
+    g.put("f2", "t-new")
+    g.delete("s1" if deleted_in == "f1" else "t1")
+    vault.stop_at(*{"in parts": IN_PARTS, "shared mailbox": SHARED, "one turn": ONE_TURN}[kind][
+        "before a part notes its deletions" if kind == "in parts" else "before the carry"])
+
+    point = await vault.run()
+
+    assert vault.stops == 1 and point.status == "COMPLETED"
+    vault.check_equal(point)
+
+
+@pytest.mark.parametrize("kind", ["one turn", "shared mailbox"])
+async def test_a_worker_that_was_away_deletes_nothing_of_its_successor(vault, monkeypatch, kind):
+    """It read a folder and stood still. Its successor stored a message that came since. Then it goes on to clean up."""
+    from shared import mail_turn_resume
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    vault.stop_at("_carry_forward_prior_mail_snapshot_items")
+    real, kept = mail_turn_resume.drop_mail_rows_not_listed, []
+    ITS_ROWS = "FROM snapshot_items WHERE snapshot_id = :s AND external_id = 'i-of-the-successor'"
+
+    async def later(session, snapshot_id, folder_id, folder_path, listed):
+        if folder_id != "inbox" or kept:
+            return await real(session, snapshot_id, folder_id, folder_path, listed)
+        async with vault.store.factory.begin() as db:
+            await db.execute(text("UPDATE provider_work SET generation = generation + 1 WHERE state = 'RESUMING'"))
+            row = await db.scalar(select(models.SnapshotItem).where(
+                models.SnapshotItem.snapshot_id == snapshot_id, models.SnapshotItem.external_id == "i-new"))
+            columns = {c.key: getattr(row, c.key) for c in models.SnapshotItem.__mapper__.column_attrs}
+            db.add(models.SnapshotItem(**{**columns, "id": uuid4(), "external_id": "i-of-the-successor"}))
+        with pytest.raises(provider_work.ProviderWorkConflict):
+            await real(session, snapshot_id, folder_id, folder_path, listed)
+        await session.rollback()
+        async with vault.store.factory.begin() as db:
+            kept.append(await db.scalar(text("SELECT count(*) " + ITS_ROWS), {"s": snapshot_id}))
+            await db.execute(text("DELETE " + ITS_ROWS), {"s": snapshot_id})
+        raise provider_work.ProviderWorkConflict("taken over")
+    monkeypatch.setattr(mail_turn_resume, "drop_mail_rows_not_listed", later)
+
+    point = await vault.run()
+
+    assert kept == [1] and vault.stops == 1
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    vault.check_cursors(point)
+    vault.check_equal(await vault.run())
+
+
+@pytest.mark.parametrize("kind", ["one turn", "in parts"])
+@pytest.mark.parametrize("nth", [1, 3])
+async def test_an_edit_between_two_turns_in_a_folder_read_by_date(vault, monkeypatch, kind, nth):
+    """A big folder is read in slices of dates. The second turn reads the slices again: its version is the newer one."""
+    g, settings = vault.graph, vault.mod.settings
+    monkeypatch.setattr(settings, "MAIL_INTRA_FOLDER_MIN_BYTES", 1)
+    monkeypatch.setattr(settings, "MAIL_INTRA_FOLDER_TARGET_BYTES", 1000)
+    get, pages = g._get, g._iter_pages
+
+    async def sizes(url, params=None, **kw):
+        if "/beta/" in url:
+            return {"value": [{"id": f, "sizeInBytes": 4000} for f, (_, parent) in g.names.items() if parent == ROOT]}
+        return await get(url, params, **kw)
+
+    async def slices(url, params=None, **kw):
+        if url.endswith("/messages"):
+            fid = url.split("/mailFolders/")[1].split("/")[0]
+            g.requests.append((fid, "slice"))
+            yield {"value": [g._message(mid, m) for mid, m in g.live.items() if m.fid == fid]}
+            return
+        async for page in pages(url, params, **kw):
+            yield page
+    monkeypatch.setattr(g, "_get", sizes)
+    monkeypatch.setattr(g, "_iter_pages", slices)
+    await up_to_the_second_backup(vault, monkeypatch, kind, first=True)
+    vault.stop_at("_bulk_upsert_snapshot_items", "after", nth=nth,
+                  change=lambda g: [g.put(g.live[mid].fid, mid) for mid in ("i3", "i4", "q3", "q4")])
+
+    point = await vault.run()
+
+    assert vault.stops == 1 and "slice" in {r[1] for r in g.requests if r != "folders"}
+    vault.check_cursors(point)
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    vault.check_equal(await vault.run())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_folder_that_is_read_on_in_the_middle_keeps_its_first_pages(vault, monkeypatch, kind):
+    """The first turn stored a page and stopped, the second one goes on with the next page. That it was not given the
+    messages of the first page does not say that they are gone."""
+    g, rest = vault.graph, []
+    await up_to_the_second_backup(vault, monkeypatch, kind, first=True)
+    all_at_once = g._iter_pages
+
+    async def two_pages(url, params=None, **kw):
+        if url.endswith("page=2"):
+            yield rest[0]
+        elif "/mailFolders/inbox/" not in url or rest:
+            async for page in all_at_once(url, params, **kw):
+                yield page
+        else:
+            async for page in all_at_once(url, params, **kw):
+                rest.append({**page, "value": page["value"][9:]})
+                yield {"value": page["value"][:9], "@odata.nextLink": f"{g.GRAPH_URL}/users/u/mailFolders/inbox/messages/delta?page=2"}
+                vault.stops, vault.runner._closing = 1, True
+                vault.turn.cancel()
+                await asyncio.sleep(60)
+    monkeypatch.setattr(g, "_iter_pages", two_pages)
+
+    point = await vault.run()
+
+    assert rest and [r for r in g.requests if r[0] == "inbox"] == [("inbox", None)], "read from its start again"
+    vault.check_equal(point)
+    assert point.status == "COMPLETED"
+
+
 LOST_MAIL = """
     INSERT INTO mail_folder_delta (resource_id, folder_id, delta_token, updated_at)
     SELECT s.resource_id, f.key, f.value->>'token', s.completed_at FROM snapshots s, LATERAL (
@@ -807,6 +1017,7 @@ async def a_day_goes_by(vault):
     async with vault.store.factory.begin() as db:
         await db.execute(text("UPDATE snapshots SET created_at = created_at - interval '8 hours', completed_at = completed_at - interval '8 hours'"))
         await db.execute(text("UPDATE mail_folder_delta SET updated_at = updated_at - interval '8 hours'"))
+        await db.execute(CARRY_CLAIMED_EARLIER, {"s": 8 * 3600})
 
 
 @pytest.mark.parametrize("kind", ["one turn", "shared mailbox"])
@@ -1103,19 +1314,114 @@ async def test_a_closing_step_that_is_cut_off_every_time(vault, monkeypatch, ste
     await the_next_backups_are_right(vault, monkeypatch, interrupted, start, before)
 
 
-@pytest.mark.parametrize("compaction_due", [False, True])
-async def test_a_copy_slower_than_the_closing_step_is_not_tried_twice(vault, monkeypatch, compaction_due):
-    start, before = await in_parts(vault, monkeypatch)
-    if compaction_due:
-        monkeypatch.setenv("MAIL_OVERLAY_MAX_AGE_DAYS", "0")
-    vault.stop_at(*CLOSING["before the copy"], times=99, change=while_nobody_works, only=lambda asked: not asked.get("overlay"))
-
-    interrupted = await vault.run()
-
-    assert vault.stops == 1 and (interrupted.status, interrupted.job) == ("COMPLETED", "COMPLETED")
+async def stored(vault, point):
+    """(is an overlay, its own rows, base rows it hides)"""
     async with vault.store.factory() as db:
-        assert (await db.get(models.Snapshot, interrupted.id)).overlay_base_id      # not a copy, compaction due or not
-    await the_next_backups_are_right(vault, monkeypatch, interrupted, start, before)
+        return tuple((await db.execute(text(
+            "SELECT overlay_base_id IS NOT NULL, (SELECT count(*) FROM snapshot_items i WHERE i.snapshot_id = s.id), "
+            "(SELECT count(*) FROM snapshot_overlay_removals r WHERE r.snapshot_id = s.id) FROM snapshots s WHERE id = :s"), {"s": point.id})).one())
+
+
+async def test_a_mailbox_in_parts_is_closed_with_what_changed(vault, monkeypatch):
+    """Its unchanged mail was copied in full in every run: 60 seconds were gone before the first try was cut off."""
+    await in_parts(vault, monkeypatch)
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    monkeypatch.setenv("MAIL_OVERLAY_MAX_RATIO", "1")       # a few mails are a quarter of this mailbox
+    for n in range(4):
+        vault.graph.put("inbox", f"i-run-{n}", f"a-run-{n}")
+        vault.graph.delete(f"q{n + 5}")
+        point = await vault.run()
+        vault.check_equal(point)
+        assert (point.status, point.items) == ("COMPLETED", len(point.mails))
+        overlay, own, _ = await stored(vault, point)
+        assert overlay and own < 25
+
+
+@pytest.mark.parametrize("cut_off", ["never", "once", "every time"])
+async def test_a_full_copy_that_is_due_is_made_piece_by_piece(vault, monkeypatch, cut_off):
+    """Every piece is kept, and the backup is right without it too: cut off every time, it is due again in the next run."""
+    start, before = await in_parts(vault, monkeypatch)
+    monkeypatch.setenv("MAIL_OVERLAY_MAX_AGE_DAYS", "0")
+    monkeypatch.setitem(mail_overlay._pieces.__kwdefaults__, "size", 7)
+    compact, cuts = mail_overlay.compact_mail_overlay, []
+
+    async def cut(*args):
+        async def second_piece():
+            pieces.append(1)
+            if len(pieces) == 2 and len(cuts) < {"never": 0, "once": 1, "every time": 99}[cut_off]:
+                cuts.append(1)
+                await asyncio.sleep(60)
+        pieces = []
+        with monkeypatch.context() as here:
+            here.setattr(mail_overlay, "progressed", second_piece)
+            return await compact(*args)
+    monkeypatch.setattr(mail_overlay, "compact_mail_overlay", cut)
+
+    point = await vault.run()
+
+    assert (point.status, point.job, point.items) == ("COMPLETED", "COMPLETED", len(point.mails))
+    overlay, own, hidden = await stored(vault, point)
+    if cut_off == "every time":
+        assert overlay and len(cuts) >= 5
+        monkeypatch.setattr(mail_overlay, "compact_mail_overlay", compact)
+    else:
+        assert (overlay, hidden, len(cuts)) == (False, 0, {"never": 0, "once": 1}[cut_off]) and own > 81
+    await the_next_backups_are_right(vault, monkeypatch, point, start, before)
+    assert await stored(vault, await vault.run())       # and the one after them
+
+
+async def test_a_long_closing_step_is_left_to_the_worker_that_is_at_it(vault, monkeypatch):
+    """A mailbox has one receipt per part. The others used to try beside it, and gave the mailbox up after five tries."""
+    await in_parts(vault, monkeypatch)
+    carry, entered, goes_on = vault.mod._carry_forward_prior_mail_snapshot_items, [], asyncio.Event()
+
+    async def long(**kwargs):
+        entered.append(1)
+        while not goes_on.is_set():
+            await asyncio.sleep(0.05)
+            await backup_settlement.progressed()
+        return await carry(**kwargs)
+    monkeypatch.setattr(vault.mod, "_carry_forward_prior_mail_snapshot_items", long)
+    run = asyncio.create_task(vault.run())
+    while not entered:
+        await asyncio.sleep(0.05)
+    started = asyncio.get_running_loop().time()
+    other = ProviderWorkRunner(vault.store.factory, vault.worker.resume_provider_work, vault.worker._settle_provider_parent)
+    tried = 0
+    while tried < 8 or asyncio.get_running_loop().time() - started < 3:       # longer than the step's limit of two seconds
+        async with vault.store.factory.begin() as db:
+            await db.execute(text("UPDATE provider_work SET next_eligible_at = now() - interval '1 second' WHERE lease_expires_at IS NULL"))
+        tried += await other.settle_once()
+        await asyncio.sleep(0.05)
+    async with vault.store.factory() as db:
+        assert (await db.scalars(select(models.Snapshot.status).order_by(models.Snapshot.created_at.desc()).limit(1))).one().value == "IN_PROGRESS"
+    goes_on.set()
+
+    point = await run
+
+    assert entered == [1] and (point.status, point.job) == ("COMPLETED", "COMPLETED")
+    vault.check_equal(point)
+
+
+async def test_an_error_of_the_cut_off_itself_is_not_a_failed_copy(vault, monkeypatch):
+    """The database driver answers a cut-off with "connection is closed"."""
+    start, before = await in_parts(vault, monkeypatch)
+    carry, tried = vault.mod._carry_forward_prior_mail_snapshot_items, []
+
+    async def closed(**kwargs):
+        tried.append(1)
+        if len(tried) == 1:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                raise RuntimeError("connection is closed")
+        return await carry(**kwargs)
+    monkeypatch.setattr(vault.mod, "_carry_forward_prior_mail_snapshot_items", closed)
+
+    point = await vault.run()
+
+    assert len(tried) == 2 and (point.status, point.job) == ("COMPLETED", "COMPLETED")
+    await the_next_backups_are_right(vault, monkeypatch, point, start, before)
 
 
 async def test_a_first_backup_in_parts_has_nothing_to_carry(vault, monkeypatch):

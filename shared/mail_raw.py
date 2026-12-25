@@ -110,12 +110,20 @@ async def mail_is_gone(client, user_id, message_id):
     return await _message_now(client, user_id, message_id) is None
 
 
+def message_not_found(exc):
+    """Microsoft's answer for one message. A mailbox that is away (being moved, no licence) answers 404 to everything."""
+    try:
+        return exc.response.status_code in (404, 410) and exc.response.json()["error"]["code"] == "ErrorItemNotFound"
+    except Exception:
+        return False
+
+
 async def _message_now(client, user_id, message_id):
     try:
         return await client._get(f"{client.GRAPH_URL}/users/{user_id}/messages/{message_id}",
                                  params={"$select": "id,changeKey", **attachment_id_expansion()})
     except Exception as exc:
-        if getattr(getattr(exc, "response", None), "status_code", None) in (404, 410):
+        if message_not_found(exc):
             return None
         raise
 
