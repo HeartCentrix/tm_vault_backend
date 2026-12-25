@@ -26226,6 +26226,8 @@ class BackupWorker:
         key = {"rid": str(resource_id), "did": _UNREAD_IN + drive}
         try:
             async with async_session_factory() as session:
+                if not await _may_move_cursor(session, snapshot.id):
+                    return False
                 if snapshot_id is None:
                     await session.execute(text("DELETE FROM sharepoint_drive_delta WHERE resource_id = :rid AND drive_id = :did"), key)
                 else:

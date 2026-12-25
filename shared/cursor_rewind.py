@@ -36,7 +36,8 @@ _MAIL = f"""WITH {_RUN}, gone AS (
 DELETE FROM mail_folder_fingerprint f USING gone WHERE f.resource_id = gone.resource_id AND f.folder_id = gone.folder_id"""
 
 _SITES = f"""WITH {_RUN}
-DELETE FROM sharepoint_drive_delta d USING run WHERE d.resource_id = run.resource_id AND d.updated_at >= run.began"""
+DELETE FROM sharepoint_drive_delta d USING run WHERE d.resource_id = run.resource_id AND d.updated_at >= run.began
+   AND d.drive_id NOT LIKE 'permissions:%'"""   # no cursor: it names this run, which makes the next one list the library in full
 
 # A run writes its own start less the worker's _CHANNEL_SINCE_SLACK (10 minutes) for each channel it has read. A full run
 # that could not read every thread's replies leaves that mark, but not the lists of such threads.
