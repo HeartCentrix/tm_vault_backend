@@ -53,6 +53,37 @@ def without_content_note(names: List[str]) -> str:
             f"Microsoft gave the backup no usable content for them ({', '.join(str(n) for n in names[:5])}{more}).")
 
 
+def empty_containers(containers, items) -> List[str]:
+    """Paths of the folder, list and channel rows in ``containers`` with nothing of theirs in ``items``: a restore creates a
+    folder only together with its files. SharePoint's own lists (hidden ones, galleries) are not named: every site has some."""
+    if not containers:
+        return []
+    holds, lists = set(), set()
+    for item in items:
+        extra = item.extra_data if isinstance(item.extra_data, dict) else {}
+        lists.add(extra.get("list_id"))
+        for path in ((extra.get("server_relative_url") or "").rpartition("/")[0], item.folder_path or ""):
+            path = path.lower()
+            while path and path not in holds:       # with every folder above it
+                holds.add(path)
+                path = path.rpartition("/")[0]
+    empty = []
+    for row in containers:
+        extra = row.extra_data if isinstance(row.extra_data, dict) else {}
+        path = row.folder_path if row.item_type == "TEAMS_CHANNEL_INFO" else f"{row.folder_path}/{row.name}"
+        own = row.item_type == "SHAREPOINT_LIST" and any(extra.get(key) for key in ("hidden", "system", "is_catalog"))
+        if not (own or row.external_id in lists or path.lower() in holds
+                or (extra.get("server_relative_url") or "").lower() in holds):
+            empty.append(path)
+    return empty
+
+
+def empty_containers_note(paths: List[str]) -> str:
+    more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+    return (f"{len(paths)} folder(s), list(s) or channel(s) left out: this restore has no items under these paths, and does not "
+            f"create them empty ({', '.join(paths[:5])}{more}).")
+
+
 @dataclass
 class FileFolderExportResult:
     folder_name: str

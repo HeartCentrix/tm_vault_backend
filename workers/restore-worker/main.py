@@ -1705,14 +1705,21 @@ class RestoreWorker:
                         if not items_to_restore:
                             raise ValueError("No snapshot items found to restore")
 
-                    from file_export import listed_without_content, without_content_note
-                    templates = []
+                    from file_export import empty_containers, empty_containers_note, listed_without_content, without_content_note
+                    left_out: List[str] = []
                     if restore_type in ("IN_PLACE", "CROSS_USER", "CROSS_RESOURCE"):   # a download names them in its manifest too
+                        # A ticked library or site selects its folder and list rows too: no items, as in export_as_zip.
+                        containers = [it for it in items_to_restore if it.item_type in self._EXPORT_CONTAINER_ONLY_TYPES]
+                        if containers:
+                            items_to_restore = [it for it in items_to_restore if it.item_type not in self._EXPORT_CONTAINER_ONLY_TYPES]
+                            empty = empty_containers(containers, items_to_restore)
+                            left_out += [empty_containers_note(empty)] if empty else []
                         templates = [it for it in items_to_restore if listed_without_content(it)]
                         if templates:
                             items_to_restore = [it for it in items_to_restore if not listed_without_content(it)]
-                            if not items_to_restore:
-                                raise ValueError(without_content_note([it.name for it in templates]))
+                            left_out.append(without_content_note([it.name for it in templates]))
+                        if not items_to_restore:
+                            raise ValueError(" ".join(left_out) or "No snapshot items found to restore")
 
                     # Route to appropriate restore handler
                     handlers = {
@@ -1747,7 +1754,7 @@ class RestoreWorker:
                     # computed `failed` was never read. Partial runs now carry
                     # done_with_errors on job.result; the download endpoint
                     # serves a partial export file as before.
-                    notes = [*([without_content_note([it.name for it in templates])] if templates else []), *item_notes()]
+                    notes = [*left_out, *item_notes()]
                     if notes and isinstance(result, dict):
                         result["manual_actions"] = [*(result.get("manual_actions") or []), *notes]
                     if failed_items() and isinstance(result, dict):
