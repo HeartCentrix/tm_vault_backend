@@ -56,26 +56,31 @@ def server_error(url):
     return httpx.HTTPStatusError('500', request=httpx.Request('GET', url), response=httpx.Response(500))
 
 
+TRACKED = ' (track-changes)'
+
+
 class Expanded(Source):
     """``tree``: path -> (mailbox that holds it, items). ``unlisted``: paths childFolders leaves out. ``ghosts``: path ->
     further mailboxes that list it. ``overcount``: path -> children the main archive counts and nobody names.
     ``fails``: url -> the error it answers (every time). ``uncounted``: paths the main archive neither lists nor counts.
     ``aux_only``: paths created in an auxiliary mailbox, unknown to the main archive. ``undelta``, ``not_in_tree``: paths
-    childFolders/delta and the main archive's list of all folders leave out."""
+    childFolders/delta and the main archive's list of all folders leave out. ``calendar``: path -> numbers of the items that its
+    first listing, its second, its change listing (items/delta) and the listing with ``Prefer: odata.track-changes`` name."""
 
     def __init__(self, tree, *, unlisted=(), ghosts=None, overcount=None, fails=None, one_id=False, redirects=False,
-                 uncounted=(), aux_only=(), undelta=(), not_in_tree=()):
+                 uncounted=(), aux_only=(), undelta=(), not_in_tree=(), calendar=None):
         super().__init__()
         self.tree, self.unlisted, self.ghosts, self.overcount = tree, set(unlisted), ghosts or {}, overcount or {}
         self.fails, self.one_id, self.redirects = fails or {}, one_id, redirects
         self.uncounted, self.aux_only, self.undelta, self.not_in_tree = set(uncounted), set(aux_only), set(undelta), set(not_in_tree)
+        self.calendar = calendar or {}
         self.hidden = set()         # paths listed only when hidden folders are asked for
         self.unknown = set()        # ids no mailbox answers (404)
         self.change_key, self.asked, self.log, self.listed = {}, Counter(), [], Counter()
         self.tree_redirects = None      # the mailbox that answers for the main archive's list of all folders
         self.page_size, self.tree_adds, self.noise = 0, 0, False    # of the list of all folders: pages, other counts, a tombstone and a short context
         self.no_parents = False         # its entries lack parentFolderId, as Microsoft's example shows them
-        self.beside = False             # it names Recoverable Items too, beside the top folder
+        self.beside = False             # it names Recoverable Items too, beside the top folder ('well known': by its well-known name)
         self.top_of_home = False        # a top-level folder carries its home's parent id
         self.silent_roots = set()       # mailboxes whose top level lists nothing
         self.not_at_home = set()        # paths whose auxiliary mailbox does not know the main archive's id: only the redirect leads there
@@ -117,7 +122,27 @@ class Expanded(Source):
             return path
         raise missing(url)
 
+    def items_of(self, key, path, listing=0):
+        """What one listing of the folder at its home names: 0 the first, 1 the second, 2 items/delta, 3 the one with track-changes."""
+        named = self.calendar[path][listing] if path in self.calendar else range(self.tree[path][1])
+        return [{'id': f'i{path.replace("/", ".")}.{n}', 'changeKey': self.change_key.get((key, n), 'a'), 'size': 3, 'type': 'IPM.Note'} for n in named]
+
+    async def full_listing(self, url, params, on_page):
+        """``items`` with ``Prefer: odata.track-changes`` as measured on 2026-12-24: every page has a deltaLink, and the last page is the empty one."""
+        self.asked[url + TRACKED] += 1
+        self.log.append((url + TRACKED, sorted((params or {}).items())))
+        if url + TRACKED in self.fails:
+            raise self.fails[url + TRACKED](url)
+        assert url.endswith('/items') == (params == {'$select': 'id,changeKey,size,type'}), params
+        folder, _, token = url.partition('/items')
+        box, _, key = folder.rpartition('/')
+        rows, start = self.items_of(key, self.find(box, key, url), 3), int(token.partition('=')[2] or 0)
+        await on_page({'value': rows[start:start + 2], '@odata.deltaLink': f'{folder}/items?$deltatoken={min(start + 2, len(rows))}'}, url)
+
     async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+        from shared.graph_client import _prefer
+        if 'track-changes' in _prefer().get('Prefer', ''):
+            return await self.full_listing(url, params, on_page)
         self.asked[url] += 1
         self.log.append((url, sorted((params or {}).items())))
         if self.hidden and on_page and 'items' not in url and (params or {}).get('includeHiddenFolders') != 'true':
@@ -149,8 +174,7 @@ class Expanded(Source):
         if tail == 'childFolders/delta':
             return await on_page({'value': [self.entry(served, p) for p in self.below(served, path, direct=False) if p not in self.undelta],
                                   **end}, url)
-        items = [{'id': f'i{path.replace("/", ".")}.{n}', 'changeKey': self.change_key.get((key, n), 'a'), 'size': 3,
-                  'type': 'IPM.Note'} for n in range(self.tree[path][1] if served == home else 0)]
+        items = self.items_of(key, path, 2 if tail == 'items/delta' else self.asked[url] > 1) if served == home else []
         self.listed.update(i['id'] for i in items)
         away = {'@odata.context': served.replace('/admin/', '/$metadata#admin/') + f"('{key}')/items"} if served != box else {}
         return await on_page({'value': items, **away, **(end if tail == 'items/delta' else {})}, url)
@@ -162,6 +186,8 @@ class Expanded(Source):
         if self.beside:
             entries += [{'id': i, 'displayName': name, 'parentFolderId': parent, 'childFolderCount': 1, 'totalItemCount': 5}
                         for i, name, parent in (('M-ri-1', 'Deletions', 'M-ri'), ('M-ri', 'Recoverable Items', 'M-root'))]
+            if self.beside == 'well known':
+                entries[-1]['wellKnownName'] = 'archiverecoverableitemsroot'
         if self.no_parents:
             entries = [{k: v for k, v in entry.items() if k != 'parentFolderId'} for entry in entries]
         if self.noise:
@@ -497,12 +523,21 @@ async def test_a_database_shaped_like_user_cs_gets_the_missing_folders_back(stor
     assert await stored(store, snapshot) == every_item(source) and result['new_item_count'] == 0
 
 
+@pytest.mark.timeout(900)
 @pytest.mark.parametrize('make,lost', [
-    (lambda: user_c(), 0), (lambda: user_c(redirects=True), 0), (lambda: below_unknown(), 0), (lambda: below_unknown(fails={MAIN + '/M.A': missing}), 4),
-    (lambda: documented(), 0), (lambda: quiet(2, fails={MAIN + '/delta': timeout}), 2)],
-    ids=['user C', 'redirects', 'unknown parent', 'no place', 'through the main archive', 'list unanswered'])
-async def test_a_worker_lost_at_any_request_is_resumed_without_a_loss(store, make, lost):
+    (lambda: user_c(), 0), (lambda: user_c(redirects=True), 0), (lambda: below_unknown(), 0), (lambda: below_unknown(fails={MAIN + '/M.A': missing}), 1), (lambda: lives_elsewhere(), 0),
+    (lambda: documented(), 0), (lambda: quiet(2, fails={MAIN + '/delta': timeout}), 2),
+    (lambda: calendar(first=(0, 2), delta=(3,), tracked=(0, 1, 2, 3)), 1), (lambda: calendar(delta=range(5)), 0), (lambda: calendar(second=range(5)), 0),
+    (lambda: Changing({0, 1, 2, 3, 4, 9}, {'/M.Calendar/items': (2, [], [8]), '/M.Calendar': (2, [9], [])}, {4}), 0),        # 4 is lost, 9 is stored though it left
+    (lambda: Changing({0, 1, 2, 3, 4}, {'/M.Calendar/items/delta': (1, [], [8])}, {4}), 1)],
+    ids=['user C', 'redirects', 'unknown parent', 'no place', 'below one that lives elsewhere', 'through the main archive', 'list unanswered', 'calendar', 'closed by the change listing',
+         'closed by the second listing', 'one comes before it and one leaves after it', 'one comes before the change listing'])
+async def test_a_worker_lost_at_any_request_is_resumed_without_a_loss(store, monkeypatch, make, lost):
     source = make()
+    if isinstance(source, Changing):    # changes by the number of requests: one that is cut off beside the lost one would count too
+        conf = settings()
+        conf.ARCHIVE_FOLDER_CONCURRENCY = 1
+        monkeypatch.setitem(globals(), 'settings', lambda: conf)
     ledger = await capture(store)
     whole = await resume(store, source, ledger)
     assert whole['items_enumerated'] == source.items - lost
@@ -982,9 +1017,10 @@ async def test_a_folder_below_one_nobody_names_is_opened_through_its_parent(stor
 
 
 @pytest.mark.parametrize('answer,expected', [
-    (missing, ('COMPLETED', 4, [('archive_folder_unplaced', 2, 0, ['/B', '/C'])])), (timeout, ('PARTIAL', 4, [])), (server_error, ('PARTIAL', 4, []))],
+    (missing, ('COMPLETED', 1, [('archive_folder_unplaced', 1, 0, ['/B'])])), (timeout, ('PARTIAL', 4, [])), (server_error, ('PARTIAL', 4, []))],
     ids=['404', 'timeout', '500'])
-async def test_a_folder_whose_place_the_main_archive_does_not_say_is_named(store, monkeypatch, worker_module, answer, expected):
+async def test_a_folder_whose_place_the_main_archive_does_not_say_is_read_and_named(store, monkeypatch, worker_module, answer, expected):
+    """It is read under its own name, and C where it belongs, below B. A question left open is asked again by the next run."""
     source = below_unknown(fails={MAIN + '/M.A': answer})
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
     assert ran(result, snapshot, api, source) == expected
@@ -992,27 +1028,137 @@ async def test_a_folder_whose_place_the_main_archive_does_not_say_is_named(store
     if answer is missing:
         assert (api['archiveProviderGaps'][0]['side'], api['archiveProviderGaps'][0]['reason']) == (
             'microsoft', 'Microsoft names these folders in its list of all folders, but not where they belong')
+        assert await paths(store, snapshot, 'i.A.') == {'i.A.B.0': '/B', 'i.A.B.1': '/B', 'i.A.B.C.0': '/B/C'}
+        assert set(source.listed.values()) == {1}
+        result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+        assert ran(result, snapshot, api, source) == expected and result['new_item_count'] == 0
     else:
         assert '(B)' in snapshot.extra_data['failure_reason']
 
 
-async def test_a_folder_below_one_that_lives_elsewhere_is_named(store, monkeypatch, worker_module):
-    """Asked for A, the main archive redirects to Aux1, which answers with its own ids: no place in the main archive's tree."""
+async def paths(store, snapshot, prefix):
+    """Item -> path of the folder it was listed in."""
+    folders, items = await census(store, snapshot)
+    there = {f['scope_key']: f['display_path'] for f in folders if f['state'] != 'excluded'}
+    return {i['external_id']: there[i['scope_key']] for i in items if i['external_id'].startswith(prefix)}
+
+
+def lives_elsewhere():
     source = Expanded({**A_B, '/A': (AUX1, 1)}, uncounted=('/A',), not_in_tree=('/A',))
     source.silent_roots = {AUX1}
-    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 4, [('archive_folder_unplaced', 2, 0, ['/B', '/C'])])
+    return source
 
 
-@pytest.mark.parametrize('home,expected', [(MAIN, None), (AUX1, ('COMPLETED', 2, [('archive_folder_unplaced', 1, 0, ['/Quiet'])]))], ids=['asked', 'redirected'])
-async def test_a_list_of_all_folders_without_parent_ids_still_names_folders(store, monkeypatch, worker_module, home, expected):
-    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/P/K': (AUX1, 1), '/Quiet': (home, 2)}, uncounted=('/Quiet',))
+@pytest.mark.parametrize('there', ['listed there', 'not listed there'])
+async def test_a_folder_below_one_that_lives_elsewhere_is_read_below_it(store, monkeypatch, worker_module, there):
+    """Asked for A, the main archive redirects to Aux1, which answers with its own id for A: that is where A lives, and B lies
+    below it. Only when Aux1 itself does not list A its place is unknown."""
+    source = lives_elsewhere()
+    if there == 'listed there':
+        source.silent_roots = set()
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert await stored(store, snapshot) == every_item(source) and set(source.listed.values()) == {1}
+    assert await paths(store, snapshot, 'i.A.') == {'i.A.0': '/A', 'i.A.B.0': '/A/B', 'i.A.B.1': '/A/B', 'i.A.B.C.0': '/A/B/C'}
+    if there == 'listed there':
+        assert_complete(result, snapshot, api, source)
+    else:
+        assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_folder_unplaced', 1, 0, ['/A'])])
+
+
+@pytest.mark.parametrize('answer', ['redirects', '404'])
+async def test_a_deleted_folder_is_removed_unless_a_folder_above_one_without_a_place_stays_unread(store, monkeypatch, worker_module, answer):
+    """Every folder was read when the note is only about where A lies. After a 404 for A nobody knows what was in it."""
+    def source(**more):
+        made = lives_elsewhere() if answer == 'redirects' else below_unknown(fails={MAIN + '/M.A': missing})
+        made.tree = {**made.tree, **more}
+        return made
+    await finish(store, monkeypatch, worker_module, source(**{'/Gone': (MAIN, 2)}))
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source())
+    assert [kind for kind, *_ in gaps(api)] == ['archive_folder_unplaced']
+    assert [i for i in await stored(store, snapshot) if 'Gone' in i] == ([] if answer == 'redirects' else ['i.Gone.0', 'i.Gone.1'])
+
+
+@pytest.mark.parametrize('home', [MAIN, AUX1], ids=['asked', 'redirected'])
+async def test_a_list_of_all_folders_without_parent_ids_still_names_folders(store, monkeypatch, worker_module, home):
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/P/K': (AUX1, 1), '/Quiet': (home, 2), '/Quiet/Below': (MAIN, 1)}, uncounted=('/Quiet',))
     source.no_parents, source.silent_roots = True, {AUX1}
     result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
-    if expected:
-        assert ran(result, snapshot, api, source) == expected
+    if home == AUX1:
+        assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_folder_unplaced', 1, 0, ['/Quiet'])])
+        assert await paths(store, snapshot, 'i.Quiet.') == {'i.Quiet.0': '/Quiet', 'i.Quiet.1': '/Quiet', 'i.Quiet.Below.0': '/Quiet/Below'}
     else:
         assert_complete(result, snapshot, api, source)
+    assert set(source.listed.values()) == {1}
     assert source.asked[MAIN + '/M.Quiet'] == 1 and not source.asked[MAIN + '/M.P']      # only folders the run does not know
+
+
+async def test_a_folder_read_below_one_that_lives_elsewhere_is_named_by_the_main_archive(store, monkeypatch, worker_module):
+    """Aux1 lists B too and says it lives in the main archive, which answers 404 to Aux1's id for it. The main archive named B in
+    its list of all folders, and there it was read: no note."""
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3), '/A': (AUX1, 1), '/A/B': (MAIN, 2)}, uncounted=('/A',), not_in_tree=('/A',),
+                      ghosts={'/A/B': (AUX1,)})
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+    assert source.asked[MAIN + '/Aux1.A.B'] == 1 and set(source.listed.values()) == {1}
+
+
+async def test_a_folder_without_a_place_does_not_stand_for_a_missing_top_level_folder(store, monkeypatch, worker_module):
+    """The main archive counts three folders at the top and names two; B, which has no place, is none of them."""
+    source = Expanded({**A_B, '/Left_out': (MAIN, 2)}, uncounted=('/A',), not_in_tree=('/A', '/Left_out'), unlisted=('/Left_out',),
+                      fails={MAIN + '/M.A': missing})
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == (
+        'COMPLETED', 3, [('archive_count_gap', 1, 1, ['/']), ('archive_folder_unplaced', 1, 0, ['/B'])])
+
+
+@pytest.mark.parametrize('context', ['https://graph.microsoft.com/beta/$metadata#mailboxFolder/$entity', None], ids=['names no mailbox', 'none'])
+async def test_a_parents_answer_says_where_it_lives_by_its_mailbox_url_first(store, monkeypatch, worker_module, context):
+    source = below_unknown()
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        answer = await plain(url, params, on_activity, on_page=on_page)
+        return {**answer, '@odata.context': context} if url == MAIN + '/M.A' else answer
+    source._get = get
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+    assert source.asked[MAIN + '/M.A'] == 1
+
+
+async def test_a_folder_the_list_says_has_no_children_and_names_as_a_parent_is_listed(store, monkeypatch, worker_module):
+    source = below_unknown(fails={MAIN + '/M.A': missing})
+    entry = source.entry
+    source.entry = lambda box, path: {**entry(box, path), **({'childFolderCount': 0} if path == '/A/B' else {})}
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 1, [('archive_folder_unplaced', 1, 0, ['/B'])])
+
+
+@pytest.mark.parametrize('beside,why', [
+    ('nothing', None), ('well known', None), ('unnamed', None), ('unnamed', timeout), ('unnamed', server_error), ('nothing', timeout), ('well known', timeout)],
+    ids=lambda v: v if isinstance(v, str) else getattr(v, '__name__', 'answered the second time'))
+async def test_a_timeout_of_the_question_for_the_top_folder_is_no_note_on_recoverable_items(store, monkeypatch, worker_module, beside, why):
+    """What lies beside the top folder is left out on purpose; which folders those are only that question says, unless
+    Microsoft gives Recoverable Items its well-known name. Asked twice without an answer it is a question left open."""
+    def once(url):
+        del source.fails[url]
+        return timeout(url)
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3)}, fails={MAIN + '/M-top': why or once})
+    source.beside = '' if beside == 'nothing' else beside
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert gaps(api) == [] and [url for url in source.asked if 'M-ri' in url] == []
+    if why and beside == 'unnamed':
+        assert ran(result, snapshot, api, source) == ('PARTIAL', 0, [])
+        assert snapshot.extra_data['failure_reason'].startswith('1 folder ' + ('HTTP 500' if why is server_error else 'enumeration_failed'))
+        source.fails.clear()
+        result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    else:
+        assert source.asked[MAIN + '/M-top'] == 2
+    assert_complete(result, snapshot, api, source)
+
+
+async def test_folders_without_a_place_are_not_opened_where_they_may_be_recoverable_items(store, monkeypatch, worker_module):
+    """The main archive refuses to say what lies above its top folder: Recoverable Items cannot be told from other folders."""
+    source = Expanded({'/Inbox': (MAIN, 20), '/P': (AUX1, 3)}, fails={MAIN + '/M-top': http(403)})
+    source.beside = True
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert ran(result, snapshot, api, source) == ('COMPLETED', 0, [('archive_folder_unplaced', 2, 0, ['/Deletions', '/Recoverable Items'])])
+    assert [url for url in source.asked if 'M-ri' in url] == []
 
 
 async def test_recoverable_items_are_left_out_on_purpose(store, monkeypatch, worker_module):
@@ -1130,3 +1276,308 @@ async def test_a_list_of_all_folders_that_is_throttled_without_end_is_given_up_a
             pass
     assert turn == 16 and source.asked[MAIN + '/delta'] == 15        # 15 waits of a minute
     assert (summary['folders_failed'], summary['scopes_pending'], summary['items_enumerated']) == (1, 0, 4)     # the export goes on
+
+
+# --- a folder that counts more items than it lists ------------------------------------------------------------------------
+
+
+# User C's class 4: 5 counted, 2 listed on every read; the change listing leaves out listed ones too.
+def calendar(first=(0, 1), second=None, delta=(1,), tracked=None, **changes):
+    second = first if second is None else second
+    return Expanded({'/Inbox': (MAIN, 1), '/Calendar': (MAIN, 5)}, calendar={'/Calendar': (first, second, delta, second if tracked is None else tracked)}, **changes)
+
+
+CALENDAR = MAIN + '/M.Calendar/items'
+NOTED = ('COMPLETED', 3, [('archive_count_gap', 1, 3, ['/Calendar'])])
+
+
+def in_calendar(items):
+    return sorted(int(i.rsplit('.', 1)[1]) for i in items if 'Calendar' in i)
+
+
+async def test_items_only_the_listing_with_track_changes_names_are_stored(store, monkeypatch, worker_module):
+    source = calendar(tracked=range(5))
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
+    assert await stored(store, snapshot) == every_item(source)
+    asked = {url: n for url, n in source.asked.items() if url.endswith(TRACKED)}      # of the folder with the gap only, page by page to the empty one
+    assert asked == {CALENDAR + TRACKED: 2, **{f'{CALENDAR}?$deltatoken={n}{TRACKED}': 2 for n in (2, 4, 5)}}        # and again after the count
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
+    assert result['new_item_count'] == 0
+
+
+@pytest.mark.parametrize('shape,found', [
+    (dict(first=(0, 1), second=(0, 2), delta=(0,)), [0, 1, 2]), (dict(first=(0, 1), second=(0, 2), delta=(3,)), [0, 1, 2, 3]),
+    (dict(first=(0, 1, 2), second=(0, 3, 4), delta=()), [0, 1, 2, 3, 4]), (dict(first=(0, 1), delta=(2, 3, 4)), [0, 1, 2, 3, 4]),
+    (dict(first=(0, 1), delta=(0, 1, 2)), [0, 1, 2]), (dict(first=(0, 1), second=(0, 2), delta=(0, 1, 2)), [0, 1, 2])],
+    ids=['only the first listing', 'three listings', 'all by two listings', 'all with the change listing', 'the change listing one more', 'confirmed'])
+async def test_an_item_any_listing_names_is_stored(store, monkeypatch, worker_module, shape, found):
+    """Microsoft named it in this run: whatever the other listings say, it is asked for. The verdict stays: no listing gives all five."""
+    source = calendar(**shape)
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert in_calendar(await stored(store, snapshot)) == found
+    if {*shape['delta']} >= {*shape['first'], *shape.get('second', ())}:       # its own complete change listing names no more: as before
+        assert ran(result, snapshot, api, source) == ('COMPLETED', 5 - len(found), [('archive_count_gap', 1, 5 - len(found), ['/Calendar'])])
+    else:
+        assert ran(result, snapshot, api, source) == ('PARTIAL', 5 - len(found), [])
+
+
+@pytest.mark.parametrize('why', ['the count changes', 'the count times out', 'the second listing times out'])
+async def test_an_item_only_the_first_listing_names_is_stored_when_nothing_more_is_asked(store, monkeypatch, worker_module, why):
+    source = calendar(first=(0, 1, 2), second=(0, 1))
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        if why == 'the second listing times out' and url == CALENDAR and source.asked[url] or why == 'the count times out' and url == MAIN + '/M.Calendar':
+            raise timeout(url)
+        answer = await plain(url, params, on_activity, on_page=on_page)
+        return {**answer, 'totalItemCount': 6} if why == 'the count changes' and url == MAIN + '/M.Calendar' and source.asked[url] == 2 else answer
+    source._get = get
+    _, snapshot, _ = await finish(store, monkeypatch, worker_module, source)
+    assert (snapshot.status.value, in_calendar(await stored(store, snapshot))) == ('PARTIAL', [0, 1, 2])
+
+
+async def test_an_item_a_later_listing_names_again_counts(store, monkeypatch, worker_module):
+    """The first listing named item 2, the second and the change listing did not. The added question names all five."""
+    source = calendar(first=(0, 1, 2), second=(0, 1), delta=(1,), tracked=range(5))
+    assert_complete(*await finish(store, monkeypatch, worker_module, source), source)
+
+
+@pytest.mark.parametrize('other', ['/C', '/D'])         # its key sorts before the calendar's, and after it
+async def test_an_item_that_moved_to_another_folder_is_stored_there(store, monkeypatch, worker_module, other):
+    """Item 3 keeps its id. The first listing of the calendar still names it, the other folder lists it by then."""
+    source = calendar(first=(0, 1, 3), second=(0, 1), delta=(1,))
+    source.tree[other] = (MAIN, 1)
+    plain = source.items_of
+    source.items_of = lambda key, path, listing=0: [{**item, 'id': 'i.Calendar.3'} for item in plain(key, path, listing)] if path == other else plain(key, path, listing)
+    _, snapshot, _ = await finish(store, monkeypatch, worker_module, source)
+    async with store.factory() as db:
+        where = (await db.scalars(select(SnapshotItem.parent_external_id).where(SnapshotItem.snapshot_id == snapshot.id, SnapshotItem.external_id == 'i.Calendar.3'))).all()
+    assert where == ['M.' + other[1:]]
+
+
+class Changing(Expanded):
+    """``when``: end of a url (with TRACKED for the added question) -> what happens in the calendar as soon as it is asked for the n-th time:
+    (n, items that leave, items that come). ``never``: items no listing names."""
+
+    def __init__(self, items, when, never, **more):
+        super().__init__({'/Inbox': (MAIN, 40), '/Calendar': (MAIN, len(items)), **more})
+        self.there, self.when, self.never = set(items), when, never
+
+    async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+        from shared.graph_client import _prefer
+        asked = url + (TRACKED if 'track-changes' in _prefer().get('Prefer', '') else '')
+        for tail, (n, leave, come) in self.when.items():
+            if asked.endswith(tail) and self.asked[asked] == n - 1:
+                self.there = self.there - set(leave) | set(come)
+                self.tree['/Calendar'] = (MAIN, len(self.there))
+        self.calendar = {'/Calendar': (sorted(self.there - set(self.never)),) * 4}
+        return await super()._get(url, params, on_activity, on_page=on_page)
+
+
+@pytest.mark.parametrize('elsewhere', [{}, {'/X': (AUX1, 3)}], ids=['one mailbox', 'two mailboxes'])
+@pytest.mark.parametrize('when', [
+    {'/M.Calendar/items': (2, [9], [])}, {'/M.Calendar/items/delta': (1, [9], [])}, {'/M.Calendar/items/delta': (1, [], [8])},
+    {'/M.Calendar/items': (2, [], [8]), '/M.Calendar': (2, [9], [])}, {'/M.Calendar/items/delta': (1, [], [8]), '/M.Calendar': (3, [9], [])}, {'/M.Calendar/items/delta': (1, [], [8]), '/M.Calendar/items' + TRACKED: (1, [9], [])}, {'/M.Calendar/items' + TRACKED: (1, [9], [])},
+    {'/M.Calendar/items' + TRACKED: (1, [], [8])}, {'/M.Calendar/items' + TRACKED: (2, [], [8])}, {'/M.Calendar': (3, [9], [])},
+    {'/M.Calendar/items/delta': (1, [9], [8]), '/M.Calendar/items' + TRACKED: (1, [], [7])},
+    {'/M.Calendar/items' + TRACKED: (1, [], [8]), '/M.Calendar': (3, [9], [7]), '/M.Calendar?': (1, [], [])}],
+    ids=['one leaves after the first listing', 'before the change listing', 'one comes before the change listing',
+         'one comes before the second listing and one leaves after it', 'one comes before the change listing and one leaves before the count',
+         'and one leaves after the count', 'one leaves before the added question', 'one comes before it', 'one comes after the count',
+         'one leaves before the count', 'one goes, two come', 'both around the count'])
+async def test_an_item_that_goes_or_comes_during_the_run_never_stands_for_one_that_is_missing(store, monkeypatch, worker_module, when, elsewhere):
+    """Item 4 is counted and never named. As many items as were counted are in the run, but not the same ones."""
+    before = Changing({0, 1, 2, 3, 4, 9}, {}, {4}, **elsewhere)
+    assert (await finish(store, monkeypatch, worker_module, before))[1].status.value == 'COMPLETED'        # named by the change listing too: a note
+    source = Changing({0, 1, 2, 3, 4, 9}, when, {4}, **elsewhere)
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert 4 not in in_calendar(await stored(store, snapshot))
+    assert snapshot.status.value == 'PARTIAL' or [g[0] for g in gaps(api)] == ['archive_count_gap'], (snapshot.status.value, gaps(api))
+
+
+async def test_a_deleted_item_does_not_fill_the_gap_of_a_missing_one(store, monkeypatch, worker_module):
+    """The reviewer's shape: the change listing leaves out listed items too, so nothing but the numbers speaks for the folder."""
+    source = calendar(first=(0, 1, 2, 3, 9), second=(0, 1, 2, 3), delta=(1, 2, 3))
+    entry = source.entry
+    source.entry = lambda box, path: {**entry(box, path), **({'totalItemCount': 6} if path == '/Calendar' and not source.asked[CALENDAR] else {})}
+    source.items_of = lambda key, path, listing=0: [{'id': f'i{path.replace("/", ".")}.{n}', 'changeKey': 'a', 'size': 3, 'type': 'IPM.Note'}
+                                                    for n in (source.calendar[path][listing] if path == '/Calendar' else range(source.tree[path][1]))]
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert (snapshot.status.value, in_calendar(await stored(store, snapshot))) == ('PARTIAL', [0, 1, 2, 3, 9])
+
+
+async def numbers(store, snapshot, path='/Calendar'):
+    """(counted, found) of a folder's items, as the run reports them."""
+    return next((row['declared_count'], row['observed_count']) for row in (await census(store, snapshot))[0] if row['display_path'] == path and row['phase'] == 'items')
+
+
+async def test_an_item_only_the_first_listing_named_does_not_make_the_gap_smaller(store, monkeypatch, worker_module):
+    _, snapshot, _ = await finish(store, monkeypatch, worker_module, calendar(first=(0, 1, 9), second=(0, 1), delta=(1,)))
+    assert (await numbers(store, snapshot), in_calendar(await stored(store, snapshot))) == ((5, 2), [0, 1, 9])
+
+
+@pytest.mark.parametrize('listing', ['second', 'change'])
+async def test_a_count_that_rose_opens_the_gap_though_the_added_question_is_not_answered(store, monkeypatch, worker_module, listing):
+    """Item 4 is never named, 8 comes and closes the gap by the number. The count afterwards says 6."""
+    when = {'/M.Calendar/items/delta': (1, [], [8])} if listing == 'change' else {'/M.Calendar/items': (2, [], [8]), '/M.Calendar': (2, [9], [])}
+    source = Changing({0, 1, 2, 3, 4} | ({9} if listing == 'second' else set()), when, {4})
+    source.fails = {CALENDAR + TRACKED: timeout}
+    if listing == 'second':         # and another one comes before the count is read again
+        source.when['/M.Calendar'] = (2, [9], [])
+        plain = source._get
+
+        async def get(url, params=None, on_activity=None, *, on_page=None):
+            if url == MAIN + '/M.Calendar' and source.asked[url] == 2:
+                source.there |= {7}
+                source.tree['/Calendar'] = (MAIN, len(source.there))
+            return await plain(url, params, on_activity, on_page=on_page)
+        source._get = get
+    _, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    counted, found = await numbers(store, snapshot)
+    assert (counted, found < counted) == (6 if listing == 'change' else 7, True)
+    assert (snapshot.status.value, [g[0] for g in gaps(api)]) == (('COMPLETED', ['archive_count_gap']) if listing == 'change' else ('PARTIAL', []))
+
+
+async def test_a_change_listing_that_names_more_than_is_counted_leaves_the_refused_listing_noted(store, monkeypatch, worker_module):
+    source = calendar(delta=range(5), fails={CALENDAR: missing})
+    entry = source.entry
+    source.entry = lambda box, path: {**entry(box, path), **({'totalItemCount': 4} if path == '/Calendar' else {})}
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == ('COMPLETED', 0, [('archive_folder_gone', 1, None, ['/Calendar'])])
+
+
+@pytest.mark.parametrize('answer', [timeout, server_error, http(400)], ids=['timeout', '500', '400'])
+async def test_a_gap_the_change_listing_confirms_is_noted_whatever_the_added_question_answers(store, monkeypatch, worker_module, answer):
+    source = calendar(delta=(0, 1), fails={CALENDAR + TRACKED: answer})
+    assert ran(*await finish(store, monkeypatch, worker_module, source), source) == NOTED
+
+
+@pytest.mark.parametrize('by', ['second listing', 'change listing'])
+@pytest.mark.parametrize('answer', ['names all', 'names fewer', timeout, http(400), 'no count'])
+async def test_a_gap_a_listing_closes_stays_closed(store, monkeypatch, worker_module, by, answer):
+    """COMPLETED today and rightly so: only an answer that says there is more opens it again."""
+    source = calendar(second=range(5) if by == 'second listing' else None, delta=range(5), tracked=(0, 1) if answer == 'names fewer' else range(5),
+                      fails={CALENDAR + TRACKED: answer} if callable(answer) else {})
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        if answer == 'no count' and url == MAIN + '/M.Calendar' and source.asked[url] == 2:
+            raise timeout(url)
+        return await plain(url, params, on_activity, on_page=on_page)
+    source._get = get
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert_complete(result, snapshot, api, source)
+    assert await stored(store, snapshot) == every_item(source)
+    again = answer == 'names fewer'         # the listing that closed it is asked once more
+    assert (source.asked[CALENDAR], source.asked[CALENDAR + '/delta']) == ((2 + again, 0) if by == 'second listing' else (2, 1 + again))
+    assert source.asked[CALENDAR + TRACKED] == (answer != 'no count')
+
+
+async def test_an_item_deleted_while_the_folder_is_checked_costs_a_second_check_and_no_gap(store, monkeypatch, worker_module):
+    """The change listing closes the gap rightly. Then item 4 is deleted between the count and the listing after it: 5 counted, 4 named."""
+    source = calendar(delta=range(5), tracked=range(5))
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        from shared.graph_client import _prefer
+        if 'track-changes' in _prefer().get('Prefer', '') and not source.asked[CALENDAR + TRACKED]:
+            source.calendar['/Calendar'], source.tree['/Calendar'] = ((0, 1), (0, 1), range(4), range(4)), (MAIN, 4)
+        return await plain(url, params, on_activity, on_page=on_page)
+    source._get = get
+    _, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert (snapshot.status.value, gaps(api), in_calendar(await stored(store, snapshot))) == ('COMPLETED', [], [0, 1, 2, 3, 4])
+    assert source.asked[CALENDAR + TRACKED] == 2
+
+
+async def test_an_item_deleted_since_the_folder_was_counted_costs_no_question(store, monkeypatch, worker_module):
+    """Both listings name the four items that were counted between them."""
+    source = calendar(first=range(4))
+    entry = source.entry
+    source.entry = lambda box, path: {**entry(box, path), **({'totalItemCount': 4} if path == '/Calendar' and source.asked[CALENDAR] else {})}
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert (snapshot.status.value, gaps(api), in_calendar(await stored(store, snapshot))) == ('COMPLETED', [], [0, 1, 2, 3])
+    assert (source.asked[CALENDAR], source.asked[CALENDAR + '/delta'], source.asked[CALENDAR + TRACKED]) == (2, 0, 0)
+
+
+@pytest.mark.parametrize('why', ['timeout', 'full listing times out', 'full listing refused', 'change listing times out', 'the count times out', 'the count is another folder\'s'])
+async def test_a_question_left_open_closes_no_gap(store, monkeypatch, worker_module, why):
+    source = calendar(tracked=range(5))
+    source.fails = {'timeout': {CALENDAR: timeout}, 'full listing times out': {CALENDAR + TRACKED: timeout}, 'full listing refused': {CALENDAR + TRACKED: http(400)},
+                    'change listing times out': {CALENDAR + '/delta': timeout}}.get(why, {})
+    plain = source._get
+
+    async def get(url, params=None, on_activity=None, *, on_page=None):
+        answer = await plain(url, params, on_activity, on_page=on_page)
+        if why.startswith('the count') and url == MAIN + '/M.Calendar' and source.asked[url] == 3:
+            if why == 'the count times out':
+                raise timeout(url)
+            return {**answer, 'id': 'another'}
+        return answer
+    source._get = get
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    lost = {'timeout': 5, 'full listing times out': 3, 'full listing refused': 3}.get(why, 0)
+    if why == 'change listing times out':       # the added question alone proves it
+        assert_complete(result, snapshot, api, source)
+    else:
+        assert ran(result, snapshot, api, source) == ('PARTIAL', lost, [])
+
+
+async def test_an_added_question_that_is_throttled_costs_two_turns_and_no_verdict(store):
+    from shared import provider_runtime as runtime
+    source = calendar(delta=(0, 1), fails={CALENDAR + TRACKED: lambda url: throttled(60)})
+    ledger = await capture(store)
+    for turn in range(1, 10):
+        try:
+            summary = await resume(store, source, ledger)
+            break
+        except runtime.ProviderTurnDeferred:
+            pass
+    assert turn == 3 and source.asked[CALENDAR + TRACKED] == 2 and source.asked[CALENDAR + '/delta'] == 1
+    assert (summary['folders_failed'], summary['folders_noted'], summary['scopes_pending']) == (0, 1, 0)
+
+
+@pytest.mark.parametrize('by', ['change listing', 'added question', 'both, and the folder is complete'])
+@pytest.mark.parametrize('code,refused', [('ErrorItemNotFound', True), ('ErrorAccessDenied', True), ('ErrorInternalServerError', False), ('ErrorInvalidIdMalformed', False)])
+async def test_an_item_microsoft_names_and_never_hands_out_is_noted_when_it_is_refused(store, monkeypatch, worker_module, by, code, refused):
+    source = calendar(first=(0, 1, 2), delta=(0, 1, 2) if by == 'added question' else (0, 1, 2, 3), tracked=range(5) if by.startswith('both') else (0, 1, 2, 3))
+    source.refuses = {'i.Calendar.3': code}
+    for _run in range(2):
+        result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+        whole = by.startswith('both')
+        gap = [] if whole else [('archive_count_gap', 1, 1, ['/Calendar'])]
+        assert in_calendar(await stored(store, snapshot)) == [0, 1, 2] + [4] * whole
+        if refused:
+            assert ran(result, snapshot, api, source) == ('COMPLETED', 2 - whole, gap + [('archive_item_refused', 1, 1, ['/Calendar'])])
+            note = api['archiveProviderGaps'][-1]
+            assert (note['side'], note['code'], note['reason']) == ('microsoft', code, 'Microsoft names these items in one of its listings but does not hand them out')
+            assert not api.get('archiveItemErrors')
+        else:       # not said to be refused: asked again by the next run
+            assert snapshot.status.value == 'PARTIAL' and code in snapshot.extra_data['failure_reason']
+
+
+async def test_an_item_the_ordinary_listing_names_and_microsoft_refuses_stays_a_cause_for_partial(store, monkeypatch, worker_module):
+    source = calendar(first=(0, 1, 2), delta=(0, 1, 2, 3))
+    source.refuses = {'i.Calendar.1': 'ErrorItemNotFound'}
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert snapshot.status.value == 'PARTIAL' and 'ErrorItemNotFound' in snapshot.extra_data['failure_reason']
+
+
+@pytest.mark.parametrize('other', ['/C', '/D'])         # its key sorts before the calendar's, and after it
+async def test_a_refused_item_that_another_folder_lists_stays_a_cause_for_partial(store, monkeypatch, worker_module, other):
+    """The added question names it in the calendar, an ordinary listing in another folder."""
+    source = calendar(first=(0, 1, 2), delta=(0, 1, 2), tracked=(0, 1, 2, 3))
+    source.tree[other] = (MAIN, 1)
+    plain = source.items_of
+    source.items_of = lambda key, path, listing=0: [{**item, 'id': 'i.Calendar.3'} for item in plain(key, path, listing)] if path == other else plain(key, path, listing)
+    source.refuses = {'i.Calendar.3': 'ErrorItemNotFound'}
+    _, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert snapshot.status.value == 'PARTIAL' and 'ErrorItemNotFound' in snapshot.extra_data['failure_reason'], gaps(api)
+
+
+async def test_an_item_only_the_first_listing_named_and_that_is_gone_is_no_note(store, monkeypatch, worker_module):
+    source = calendar(first=(0, 1, 3), second=(0, 1, 2), delta=(1,))
+    source.refuses = {'i.Calendar.3': 'ErrorItemNotFound'}
+    result, snapshot, api = await finish(store, monkeypatch, worker_module, source)
+    assert ran(result, snapshot, api, source) == ('PARTIAL', 2, []) and result['files_failed'] == 1       # the gap, not the item
+    assert in_calendar(await stored(store, snapshot)) == [0, 1, 2]

@@ -480,7 +480,8 @@ async def publish(db, snapshot):
     p = {'sid': snapshot.id, 'gen': UUID(context['generation']), 'prior': context['prior_snapshot_id']}
     whole, stored, turns, own_notes = False, (0, 0, 0), context.get('turns', {}), snapshot.extra_data.get('archive_provider_gaps')
     # The next backup is compared with the one that has the most of the archive's own items (ArchiveCapture.baseline).
-    lasting = snapshot.delta_tokens_json['files_succeeded'] >= (snapshot.extra_data['archive_capture'].get('baseline_count') or 0)
+    numbers = snapshot.delta_tokens_json
+    lasting = numbers['files_succeeded'] - numbers.get('items_left_out', 0) >= (snapshot.extra_data['archive_capture'].get('baseline_count') or 0)
     await db.execute(text(_LINEAR))
     try:
         async with db.begin_nested():

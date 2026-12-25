@@ -673,6 +673,64 @@ async def test_an_item_seen_in_both_places_in_one_run_is_kept_once_where_the_arc
     assert (b.status, b.gaps, b.stored['i.Inbox.39'], len(b.stored), b.exported.count('i.Inbox.39')) == ('COMPLETED', [], ('/Inbox', None, False), 47, 1)
 
 
+def with_calendar(inbox, first=(0, 1)):
+    """A calendar that counts five items and lists two. ``first``: what its first listing of a run names."""
+    return {'tree': {'/Inbox': (MAIN, inbox), '/Calendar': (MAIN, 5)}, 'calendar': {'/Calendar': (first, (0, 1), (0, 1), (0, 1))}}
+
+
+@pytest.mark.parametrize('inbox,status', [(33, 'COMPLETED'), (31, 'FAILED')], ids=['3 of 38 gone', '5 of 38 gone'])
+async def test_neither_the_tree_nor_items_the_last_listings_left_out_are_the_measure_of_the_next_run(store, monkeypatch, worker_module, inbox, status):
+    b = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(30), **with_calendar(36, first=(0, 1, 8, 9))))
+    assert (len(own(b)), len(dumped(b.stored)), b.count, b.kept['items_recoverable'], b.kept['items_left_out']) == (40, 32, 72, 32, 2)
+    for _run in range(2):
+        b = await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(30), **with_calendar(inbox)))
+        assert b.status == status
+        if status == 'COMPLETED':
+            assert b.extra['archive_capture']['baseline_count'] == 38 and (len(own(b)), len(dumped(b.stored))) == (35, 32)
+
+
+async def test_of_two_equal_backups_the_newer_is_compared_with_whatever_the_tree_held(store, monkeypatch, worker_module):
+    """One mail changed, and the tree got smaller: the next run must not go back to the older backup because that one holds more."""
+    def after():
+        source = Dumpster(recoverable=many(5))
+        source.change_key, source.keys = {('M.Inbox', 39): 'b'}, {'i.Inbox.39': 'b'}
+        return source
+    await go(store, monkeypatch, worker_module, Dumpster(recoverable=many(30)))
+    assert [(await go(store, monkeypatch, worker_module, after())).exported for _ in range(3)] == [['i.Inbox.39'], [], []]
+
+
+@pytest.mark.parametrize('end', ['this', 'a64217d6'])
+async def test_the_ledger_of_the_tree_does_not_count_for_the_archives_own_items(store, monkeypatch, worker_module, end):
+    """A folder of the tree counts more than it lists too, and an item leaves it between two listings. The number of the archive's own
+    is written when they are named, for an older build that ends the run."""
+    folder, asked = MAIN + '/M-ri.Deletions', []
+
+    def gap():
+        source = Dumpster(**with_calendar(36, first=(0, 1, 8, 9)))
+        plain = source._get
+        asked.clear()
+
+        async def get(url, params=None, on_activity=None, *, on_page=None):
+            if url == folder:       # the folder alone, asked again for its count
+                return {**source.folder(MAIN, 'Deletions'), 'totalItemCount': 9}
+
+            async def page(p, link):
+                if url.startswith(folder + '/items'):
+                    asked.append(url)
+                    gone = [{**p['value'][0], 'id': 'd-gone'}] if len(asked) == 1 else []
+                    p = {**p, 'value': p['value'] + gone, **({'@odata.deltaLink': url + '?$deltatoken=end'} if 'delta' in url else {})}
+                else:
+                    p = {**p, 'value': [{**f, 'totalItemCount': 9} if f.get('id') == 'M-ri.Deletions' else f for f in p['value']]}
+                return await on_page(p, link)
+            return await plain(folder + '/items' if url.startswith(folder + '/items/') else url, params, on_activity, on_page=page if on_page else None)
+        source._get = get
+        return source
+    lost = await open_run(store, monkeypatch, worker_module, gap())
+    assert len(asked) > 2
+    b = await go(store, monkeypatch, worker_module, gap(), build=end, resume=lost.parts)
+    assert (b.status, len(own(b)), b.kept['items_left_out']) == ('PARTIAL', 40, 2)
+
+
 # --- what Microsoft does not give is a note, what the share does not reach makes the backup PARTIAL (review 3, 4, 5, 10) ---------
 
 

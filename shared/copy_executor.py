@@ -28,11 +28,13 @@ class CopySourceUnavailable(ValueError):
 # this same predicate, so the prior it reads maps from is one the pin accepts.
 # archive_read_where_listed: a whole archive backup, marked for older builds only (archive_capture._NOT_FOR_OLDER_BUILDS);
 # archive_recoverable likewise (archive_recoverable.publish).
+# archive_items_named_elsewhere likewise (_BEYOND_OLDER_BUILDS).
 COPY_SOURCE_ELIGIBLE = """s.status::text IN ('COMPLETED','PARTIAL')
            AND s.created_at < (SELECT created_at FROM snapshots WHERE id=:tsid)
            AND s.extra_data->>'cancelled_at' IS NULL
            AND (COALESCE(s.extra_data->>'chat_carry_forward_failed','false') <> 'true'
-                OR s.extra_data->>'archive_read_where_listed' = 'true' OR s.extra_data->>'archive_recoverable' = 'true')
+                OR s.extra_data->>'archive_read_where_listed' = 'true' OR s.extra_data->>'archive_recoverable' = 'true'
+                OR s.extra_data->>'archive_items_named_elsewhere' = 'true')
            AND COALESCE(s.extra_data->>'copy_required_failed','false') <> 'true'
            AND NOT EXISTS (
                SELECT 1 FROM copy_workflows cw WHERE cw.target_snapshot_id=s.id

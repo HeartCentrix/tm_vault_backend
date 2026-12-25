@@ -29,23 +29,24 @@ _ALLOWED_GRAPH_HOSTS = ("graph.microsoft.com", "login.microsoftonline.com")
 _ALLOWED_GRAPH_SUFFIXES = (".sharepoint.com", ".sharepoint.us")
 
 
-_PAGE_SIZE: ContextVar[Optional[int]] = ContextVar("graph_page_size", default=None)
+_PREFER: ContextVar[Optional[str]] = ContextVar("graph_prefer", default=None)
 
 
 @contextmanager
-def prefer_page_size(size: Optional[int]):
+def prefer_page_size(size: Optional[int], *, track_changes: bool = False):
     """The reads within ask for pages of this size in the Prefer header, on every page: a mailbox's list of all folders
-    (learn.microsoft.com/graph/api/mailboxfolder-delta) refuses $top and gives 10 folders a page without it."""
-    token = _PAGE_SIZE.set(size)
+    (learn.microsoft.com/graph/api/mailboxfolder-delta) refuses $top and gives 10 folders a page without it.
+    ``track_changes``: also for items without a received time (learn.microsoft.com/graph/work-with-archive-mailboxes)."""
+    token = _PREFER.set(f"{'odata.track-changes, ' if track_changes else ''}odata.maxpagesize={size}" if size else None)
     try:
         yield
     finally:
-        _PAGE_SIZE.reset(token)
+        _PREFER.reset(token)
 
 
 def _prefer() -> Dict[str, str]:
-    size = _PAGE_SIZE.get()
-    return {"Prefer": f"odata.maxpagesize={size}"} if size else {}
+    value = _PREFER.get()
+    return {"Prefer": value} if value else {}
 
 
 def _assert_graph_target(url: str) -> None:

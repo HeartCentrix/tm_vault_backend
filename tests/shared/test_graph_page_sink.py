@@ -298,7 +298,7 @@ def test_a_page_size_is_asked_for_in_the_header_on_every_page(path, monkeypatch)
     is sent as before."""
     from shared.graph_client import prefer_page_size
     url = 'https://graph.microsoft.com/beta/admin/exchange/mailboxes/MBX:a/folders/delta'
-    g, client, _ = _bare([_Resp({'value': [], '@odata.nextLink': url + '?$skiptoken=b'}), _Resp({'value': []}), _Resp({'value': []})],
+    g, client, _ = _bare([_Resp({'value': [], '@odata.nextLink': url + '?$skiptoken=b'}), _Resp({'value': []}), _Resp({'value': []}), _Resp({'value': []})],
                          monkeypatch)
     plain, sent = client.get, []
 
@@ -311,5 +311,7 @@ def test_a_page_size_is_asked_for_in_the_header_on_every_page(path, monkeypatch)
         pass
     with prefer_page_size(200):
         _run(getattr(g, path)(url, on_page=sink))
+    with prefer_page_size(200, track_changes=True):
+        _run(getattr(g, path)(url, on_page=sink))
     _run(getattr(g, path)(url, on_page=sink))
-    assert sent == ['odata.maxpagesize=200', 'odata.maxpagesize=200', None]
+    assert sent == ['odata.maxpagesize=200', 'odata.maxpagesize=200', 'odata.track-changes, odata.maxpagesize=200', None]
