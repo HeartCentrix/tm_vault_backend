@@ -25288,7 +25288,7 @@ class BackupWorker:
                     new_delta, listed_drives = files.get("@odata.deltaLink"), _listed_drives(items, resource, permissions_owed, delta_token)
                     permissions_in = await self._settle_permissions(
                         graph_client, snapshot, gaps, listed_drives, permissions_owed, resumed=False,
-                        held=() if new_delta and not failed_count else listed_drives)
+                        held=listed_drives if failed_count else ())
                     await self._note_gaps(snapshot, gaps)
                     # Store per-file outcome tracking on snapshot (use delta_tokens_json for JSON storage)
                     snapshot.delta_tokens_json = snapshot.delta_tokens_json or {}

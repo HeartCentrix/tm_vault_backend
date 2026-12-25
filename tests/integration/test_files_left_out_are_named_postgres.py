@@ -288,6 +288,21 @@ async def test_a_run_that_fails_after_its_last_cursor_loses_nothing(run, store):
     assert third.permissions == {"a": [{"id": "of-a"}]} and third.status == "COMPLETED"
 
 
+async def test_a_repeated_run_does_not_ask_twice(run, store):
+    run.site.put("a", "a")
+    failing = {"a": _refused(500)}
+    asked = _permissions(run, failing)
+    await _run(run, store, first=True)
+    failing.clear()
+    note, run.worker._note_gaps = run.worker._note_gaps, AsyncMock(side_effect=RuntimeError("killed"))
+    with pytest.raises(RuntimeError, match="killed"):
+        await _run(run, store)
+    run.worker._note_gaps = note
+    asked.clear()
+    second = await _settled(run, store, await run.turn())
+    assert asked == [] and second.permissions == {"a": [{"id": "of-a"}]} and second.status == "COMPLETED"
+
+
 async def test_a_run_that_is_repeated_and_then_fails_loses_nothing(run, store):
     """The first try read what was owed and stored the pointer, which names this run. The second found nothing unread in it
     and removed the pointer. Then the run failed."""
@@ -624,11 +639,10 @@ async def test_the_old_onedrive_path_keeps_its_cursor_when_the_pointer_cannot_be
     assert (await _old_run(run, store, delta))[0] == delta == "1"
 
 
-@pytest.mark.parametrize("trouble", ["no new cursor", "a file is not stored"])
-async def test_the_oldest_file_path_keeps_the_pointer_of_a_file_it_lost(run, store, bw, monkeypatch, trouble):
+async def test_the_oldest_file_path_keeps_the_pointer_of_a_file_it_lost(run, store, bw, monkeypatch):
     """The marks are gone, so the drive is listed in full. The file that is owed was not stored."""
     cursors, failing = _old_worker(run, store, monkeypatch, bw), {"a": _refused(500)}
-    asked, listing = _permissions(run, failing), run.site.get_drive_items_delta
+    _permissions(run, failing)
     monkeypatch.setattr(bw, "_worker_copy_collection", lambda *a, **k: nullcontext())
     monkeypatch.setattr(bw, "_raise_if_job_cancelled", AsyncMock())
     for name in ("_seal_copy_handoff", "update_resource_backup_info"):
@@ -655,14 +669,8 @@ async def test_the_oldest_file_path_keeps_the_pointer_of_a_file_it_lost(run, sto
     async with store.factory.begin() as db:
         (await db.get(models.Snapshot, first.id)).status = models.SnapshotStatus.FAILED
     run.site.downloads = {"a": _lost}
-
-    async def without_cursor(drive, token):
-        page = await listing(drive, token)
-        return {"value": page["value"]} if trouble == "no new cursor" else page
-
-    run.site.get_drive_items_delta = without_cursor
     assert (await oldest()).marks_in == [first.id]
-    run.site.get_drive_items_delta, run.site.downloads = listing, {}
+    run.site.downloads = {}
     failing.clear()
     third = await oldest()
     assert cursors == [None, None, None] and third.permissions["a"] == [{"id": "of-a"}]

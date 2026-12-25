@@ -111,8 +111,10 @@ async def test_other_reads_get_their_500_at_once(graph):
     assert len(graph.apps) == 1
 
 
-async def test_when_everything_answers_500_nobody_waits_for_each_item(graph):
+@pytest.mark.parametrize("hardened", [True, False])
+async def test_when_everything_answers_500_nobody_waits_for_each_item(graph, monkeypatch, hardened):
     """Thousands of files, each asked three times with a wait between: an outage of one kind of answer took hours."""
+    monkeypatch.setattr(settings, "GRAPH_HARDENING_ENABLED", hardened)
     down = [True]
     graph.answers.append(lambda app, n: httpx.Response(500) if down[0] else httpx.Response(200, json={"value": []}))
     for _ in range(30):
