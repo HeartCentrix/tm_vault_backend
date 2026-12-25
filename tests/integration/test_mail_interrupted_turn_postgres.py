@@ -780,6 +780,26 @@ async def test_new_mail_of_a_backup_with_a_gap_is_deleted_before_the_next(vault,
 
 
 @pytest.mark.parametrize("kind", KINDS)
+async def test_no_backup_is_completed_while_attachments_are_still_caught_up(vault, monkeypatch, kind):
+    """An outage left more gaps than one backup closes. Until the last one is closed, each backup says so."""
+    vault.real_attachments()
+    monkeypatch.setenv("USER_MAIL_FULL_RESCAN_DAYS", "0")
+    monkeypatch.setenv("MAIL_ATTACHMENT_HEAL_MAX", "3")
+    await up_to_the_second_backup(vault, monkeypatch, kind)
+    vault.graph.put("inbox", *[f"a-gap-{n}" for n in range(8)])
+    vault.graph.broken["content"] = refused(500)
+    await vault.run()
+    vault.graph.broken.clear()
+    said = []
+    while "COMPLETED" not in said:
+        point = await vault.run()
+        said.append(point.status)
+        missing = {m for m in vault.graph.live if m.startswith("a")} - point.attachments
+        assert (point.status, point.job) == ("PARTIAL", "PARTIAL") or not missing, f"{point.status} with {len(missing)} missing"
+        assert len(said) < 7
+
+
+@pytest.mark.parametrize("kind", KINDS)
 async def test_a_mailbox_that_is_away_has_not_deleted_its_mail(vault, monkeypatch, kind):
     """While it is moved, or without a licence for a day, Microsoft answers 404 for all of it. That is not "deleted"."""
     vault.real_attachments()

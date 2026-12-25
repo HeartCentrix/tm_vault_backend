@@ -31832,10 +31832,13 @@ class BackupWorker:
         drain_failed = [f for f in failed if f in primary_tree and f not in persist_failed_fids]
         tier_failed = [f for f in failed if f.endswith("_tree__") or "_folder__:" in f]
         real_failed = drain_failed + sorted(persist_failed_fids) + tier_failed
-        if real_failed or carry_failed or unread_msgs:
+        _still_missing = len(_heal) >= _heal_max     # more gaps than one run catches up on: not a complete backup
+        if real_failed or carry_failed or unread_msgs or _still_missing:
             bits: List[str] = []
             if unread_msgs:
                 bits.append(f"attachments of {len(unread_msgs)} message(s) not read")
+            if _still_missing:
+                bits.append(f"attachments of {_heal_max}+ earlier messages still being recaptured")
             if drain_failed:
                 bits.append(f"{len(drain_failed)} of {len(fids)} mail folder drain(s) failed")
             primary_persist_failed = sorted(f for f in persist_failed_fids if f in primary_tree)
