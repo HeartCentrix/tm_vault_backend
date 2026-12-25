@@ -51,6 +51,11 @@ _ALLOWED_OPERATIONS = frozenset(
 )
 
 
+# The storage switch cancelled this job (``j``) and queued it again in the same batch (storage_toggle_worker/drain.py):
+# nobody cancelled the run, and the second job says how it ended.
+_STARTED_AGAIN = "(j.status::text = 'CANCELLED' AND COALESCE(j.retry_reason, '') LIKE 'aborted_by_toggle_%')"
+
+
 @dataclass
 class RollupCounts:
     """Pre-computed rollup counts for one batch.
@@ -139,6 +144,9 @@ class RollupCounts:
     # horizon (48h). Defaults True (conservative: unknown age behaves
     # like a fresh batch and keeps the anti-flicker wedge).
     batch_recent: bool = True
+    # Backups this run was to make: its jobs' resources and the children that never got a job. Only for the text of a
+    # cancelled run (shape_batch_row); its unfinished snapshots are deleted, so snap_total forgets them.
+    planned: int = 0
 
 
 def derive_batch_status(
@@ -155,8 +163,8 @@ def derive_batch_status(
     pruned by the SLA retention policy — a succeeded backup whose restore
     point aged out, NOT a failure.
 
-    ``warnings`` is non-None only when status == "Done" and at least
-    one child snapshot landed in PARTIAL or FAILED. Shape:
+    ``warnings`` is non-None only when status == "Done" or "Canceled" and
+    at least one child snapshot landed in PARTIAL or FAILED. Shape:
 
         {"partial": N, "failed": M}
     """
@@ -192,14 +200,26 @@ def derive_batch_status(
     # arbitrated by any_tier2_jobs below instead: drift is ignored, a
     # genuinely lost fan-out surfaces as a warning — never as a wedge,
     # and never as a silent clean Done.
+    #
+    # A cancelled batch waits for (a) and (b) only: nobody reads the parts of
+    # a stopped snapshot or starts the children that are missing.
     if (
         not r.all_jobs_terminal
         or r.snap_pending > 0
-        or r.parts_pending > 0
-        or (r.missing_t2 > 0 and r.batch_recent)
-        or r.discovery_pending
+        or (not r.any_cancelled and (
+            r.parts_pending > 0
+            or (r.missing_t2 > 0 and r.batch_recent)
+            or r.discovery_pending))
     ):
         return ("In Progress", None)
+
+    # 1.1 Cancelled, whatever had finished before: those backups are kept, and
+    # the row's text says how many and how many resources were not backed up.
+    # "Done" would hide that somebody stopped the run. The chip names only
+    # backups that are partial, or had failed, on their own.
+    if r.any_cancelled:
+        gaps = (r.snap_done or r.snap_partial) and (r.snap_partial or r.snap_failed)
+        return ("Canceled", {"partial": r.snap_partial, "failed": r.snap_failed} if gaps else None)
 
     # Past-horizon fan-out audit: expected children exist but NO Tier-2
     # job ever spawned in this batch — the fan-out trigger was lost
@@ -226,14 +246,8 @@ def derive_batch_status(
             return ("Done", {"skipped_no_license": r.skipped_no_license})
         if r.any_job_completed:
             return ("Done", None)
-        if r.any_cancelled:
-            return ("Canceled", None)
         return ("Failed", None) if r.any_job_failed else ("Expired", None)
 
-    # 2. Cancellation: if operator cancelled and NOTHING got persisted,
-    # show Canceled. If some snapshots completed before the cancel
-    # landed, treat those as a partial-success backup so the operator
-    # can still see (and recover) what we managed to capture.
     # 1.6 Deferred-only: every snapshot in this batch is a
     # `skipped_concurrent` placeholder. Nothing broke and nothing was
     # captured — another run still held the resource's lease. Without
@@ -255,8 +269,6 @@ def derive_batch_status(
         )
 
     has_successes = r.snap_done > 0 or r.snap_partial > 0
-    if r.any_cancelled and not has_successes:
-        return ("Canceled", None)
 
     # 3. No successes at all. Distinguish a genuine failure from a batch whose
     #    snapshots were later pruned by the SLA retention policy:
@@ -281,13 +293,10 @@ def derive_batch_status(
             return ("Expired", None)
         return ("Failed", None)
 
-    # 4. Mixed outcome → Done with warnings chip. Cancellation that
-    # landed AFTER some snapshots completed is also a "not-clean" Done
-    # — we surface a warning so the operator sees the truncation even
-    # if every committed snapshot itself was clean. Missing fan-out counts
+    # 4. Mixed outcome → Done with warnings chip. Missing fan-out counts
     # as failed; license skips remain a separate informational count.
     warnings: Dict[str, int] = {}
-    if r.snap_partial > 0 or r.snap_failed > 0 or r.any_cancelled or missing_unspawned > 0:
+    if r.snap_partial > 0 or r.snap_failed > 0 or missing_unspawned > 0:
         warnings["partial"] = r.snap_partial
         warnings["failed"] = r.snap_failed + missing_unspawned
     if r.skipped_no_license > 0:
@@ -935,7 +944,7 @@ def build_batch_rollup_query(
             MIN(j.created_at)                                      AS started_at,
             MAX(j.completed_at)                                    AS jobs_max_completed_at,
             ARRAY_AGG(j.id ORDER BY j.created_at)                  AS job_ids,
-            BOOL_OR(j.status::text = 'CANCELLED')                  AS any_cancelled,
+            BOOL_OR(j.status::text = 'CANCELLED' AND NOT {_STARTED_AGAIN}) AS any_cancelled,
             BOOL_OR(j.status::text = 'FAILED')                     AS any_job_failed,
             BOOL_OR(j.status::text IN ('COMPLETED','PARTIAL'))     AS any_job_completed,
             BOOL_AND(j.status::text IN ('COMPLETED','PARTIAL','FAILED','CANCELLED'))
@@ -1050,12 +1059,15 @@ def build_batch_rollup_query(
                 WHERE COALESCE(e.doc->>'skipped_concurrent', 'false') = 'true'
             )                                                       AS snap_skipped,
             COUNT(*) FILTER (WHERE s.status::text = 'PARTIAL')      AS snap_partial,
-            COUNT(*) FILTER (WHERE s.status::text = 'FAILED')       AS snap_failed,
+            -- Stopped by a cancel is not failed; what it had stored is deleted.
+            COUNT(*) FILTER (WHERE s.status::text = 'FAILED'
+                               AND e.doc->>'cancelled_at' IS NULL)  AS snap_failed,
             COUNT(*) FILTER (WHERE s.status::text IN ('QUEUED','IN_PROGRESS')
                                   OR NOT ({pending_copy_sql(snapshot_expr='s.id')}))
                                                                     AS snap_pending,
             MAX(s.completed_at)                                     AS snaps_max_completed_at,
-            COALESCE(SUM(s.bytes_added), 0)                         AS bytes_added,
+            COALESCE(SUM(s.bytes_added)
+                FILTER (WHERE e.doc->>'cancelled_at' IS NULL), 0)   AS bytes_added,
             COALESCE(SUM(s.item_count), 0)                          AS items_added,
             COUNT(DISTINCT s.resource_id) FILTER (
                 WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED')
@@ -1529,6 +1541,7 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         tier2_total=int(getattr(row, "tier2_total", 0) or 0),
         tier2_terminal=int(getattr(row, "tier2_terminal", 0) or 0),
         skipped_no_license=int(getattr(row, "skipped_no_license", 0) or 0),
+        planned=int(row.total_resource_count or 0) + int(row.missing_t2 or 0),
     )
     status, warnings = derive_batch_status(counts)
 
@@ -1618,7 +1631,9 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
     #       scale Tier-2 to 100 %.
     # Fall back to ``expected_total`` / ``snap_total`` only when both
     # tier counters are zero (legacy / edge-case batches).
-    if status in ("Done", "Failed", "Canceled"):
+    if status == "Canceled":
+        progress_pct = 100 * _kept(counts) // _planned(counts)
+    elif status in ("Done", "Failed"):
         progress_pct = 100
     elif counts.tier1_total > 0 and counts.tier2_total > 0:
         t1_frac = min(1.0, counts.tier1_terminal / counts.tier1_total)
@@ -1694,7 +1709,7 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         "total_data":     total_data,
         "phase":          phase,
         "counts": {
-            "total":       counts.snap_total,
+            "total":       _planned(counts) if status == "Canceled" else counts.snap_total,
             "done":        counts.snap_done,
             "partial":     counts.snap_partial,
             "failed":      counts.snap_failed,
@@ -1709,6 +1724,14 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         "progress_pct": progress_pct,
         "cancellable":  cancellable,
     }
+
+
+def _kept(counts: RollupCounts) -> int:
+    return counts.snap_done + counts.snap_partial
+
+
+def _planned(counts: RollupCounts) -> int:
+    return max(counts.planned, counts.snap_total, 1)
 
 
 def _format_details(status: str, bytes_added: int, counts: RollupCounts) -> str:
@@ -1729,7 +1752,13 @@ def _format_details(status: str, bytes_added: int, counts: RollupCounts) -> str:
     if status == "Failed":
         return "Failed"
     if status == "Canceled":
-        return "Cancelled"
+        kept = _kept(counts)
+        if not kept:
+            return "Cancelled"
+        missed = _planned(counts) - kept
+        return (f"Cancelled: {kept} finished backup{'' if kept == 1 else 's'} kept"
+                + (f" ({_fmt_bytes(bytes_added)})" if bytes_added > 0 else "")
+                + (f", {missed} not backed up" if missed else ""))
     # In Progress — bytes-only progress hint, no percent.
     if bytes_added > 0:
         return f"{_fmt_bytes(bytes_added)} so far"
@@ -1851,7 +1880,7 @@ async def sweep_batch(session, batch_id, timeout_hours):
 async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
     """Strict 4-condition completion gate for a backup_batches row.
 
-    Returns the new terminal status ('COMPLETED' / 'PARTIAL' / 'FAILED')
+    Returns the new terminal status ('COMPLETED' / 'PARTIAL' / 'CANCELLED')
     when the gate passed AND the row was actually flipped from
     IN_PROGRESS. Returns None when the gate did not pass OR another
     worker already flipped the row (idempotent via ``WHERE status =
@@ -2073,12 +2102,13 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
            AND s.status::text IN ('PARTIAL','FAILED')
          LIMIT 1
     """), binds)).first()
-    failed_job = (await session.execute(text("""
-        SELECT 1 FROM jobs j WHERE j.spec::jsonb->>'batch_id' = :bid AND j.type::text = 'BACKUP'
-          AND j.status::text IN ('PARTIAL','FAILED','CANCELLED') LIMIT 1
-    """), {"bid": str(batch_id)})).first()
+    failed_job = (await session.execute(text(f"""
+        SELECT max(CASE j.status::text WHEN 'CANCELLED' THEN 2 ELSE 1 END) FROM jobs j
+         WHERE j.spec::jsonb->>'batch_id' = :bid AND j.type::text = 'BACKUP'
+           AND j.status::text IN ('PARTIAL','FAILED','CANCELLED') AND NOT {_STARTED_AGAIN}
+    """), {"bid": str(batch_id)})).scalar()
     incomplete = any_partial or never_snapshotted or failed_job or "DISCOVERY_FAILED" in pending_states
-    new_status = "PARTIAL" if incomplete else "COMPLETED"
+    new_status = "CANCELLED" if failed_job == 2 else "PARTIAL" if incomplete else "COMPLETED"
 
     await session.execute(text("""
         UPDATE backup_batches

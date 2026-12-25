@@ -1275,10 +1275,21 @@ async def startup():
     #   C. Worker-self-flipped — IN_PROGRESS snapshots with cancelled_at.
     #      Belt-and-braces with backup-worker's JobCancelledMidFlight
     #      handler (see workers/backup-worker/main.py).
+    #
+    # Finished backups are not torn down. Job-services up to a64217d6 marked
+    # the COMPLETED / PARTIAL snapshots of a cancelled job as well
+    # (cancel_phase='completed_before_cancel'); one that is still COMPLETED or
+    # PARTIAL is whole — the claim below comes before any delete — and later
+    # backups start where it ended, so its mark is taken off again.
     async def _sweep_cancelled_snapshots() -> None:
         from shared.storage.router import router as _storage_router
         from shared.blob_gc import blobs_safe_to_delete, chat_referenced_paths, container_candidates
+        from shared.cursor_rewind import CURSORS_GIVEN_BACK, forget_chat_cursors, give_cursors_back
 
+        # Finished before an older build's cancel: kept. Not when copy and provider work are both off: that build then
+        # deleted files without claiming the run first, so the backup may lack some, and nothing says so.
+        kept = "FALSE" if copy_source_pinned_sql('s.id') == 'TRUE' else (
+            "s.status IN ('COMPLETED', 'PARTIAL') AND (s.extra_data::jsonb ->> 'cancel_phase') = 'completed_before_cancel'")
         try:
             async with async_session_factory() as session:
                 # Find candidates first — keep the destructive work
@@ -1297,7 +1308,10 @@ async def startup():
                            r.type::text   AS resource_type,
                            r.tenant_id::text AS tenant_id,
                            j.status::text   AS job_status,
-                           (s.extra_data::jsonb ->> 'cancelled_at') AS cancelled_at
+                           s.status::text   AS status,
+                           (s.extra_data::jsonb ->> 'cancel_phase') AS cancel_phase,
+                           (s.extra_data::jsonb ->> 'cancelled_at') AS cancelled_at,
+                           ({kept}) AS kept
                       FROM snapshots s
                       LEFT JOIN resources r ON r.id = s.resource_id
                       LEFT JOIN jobs j      ON j.id = s.job_id
@@ -1316,6 +1330,10 @@ async def startup():
                             s.status = 'PENDING_DELETION'
                           )
                        )
+                       AND ((
+                          -- Kept, so what forbids a deletion does not matter.
+                          {kept}
+                       ) OR (
                        -- NEVER hard-delete under a live lease. A renewing
                        -- lease means a worker is actively walking this
                        -- snapshot; deleting the row out from under it made
@@ -1330,7 +1348,7 @@ async def startup():
                        -- within one lease TTL (~10 min), including
                        -- operator cancels — a deferred teardown beats a
                        -- corrupted live run.
-                       AND {copy_source_pinned_sql('s.id')}
+                           {copy_source_pinned_sql('s.id')}
                        AND (s.lease_expires_at IS NULL OR s.lease_expires_at < NOW())
                        -- Never tear down a snapshot another one reads: an overlay's
                        -- base or a pointer's target (its blobs are only referenced
@@ -1345,10 +1363,26 @@ async def startup():
                            SELECT 1 FROM snapshot_partitions sp
                             WHERE sp.snapshot_id = s.id
                               AND sp.status IN ('QUEUED','CLAIMED','IN_PROGRESS')
-                       )
+                       )))
                      LIMIT 200
                 """))).all()
 
+            finished = [c.sid for c in candidates if c.kept]
+            if finished:
+                async with async_session_factory() as ds:
+                    await ds.execute(text("""
+                        WITH kept AS (
+                            UPDATE snapshots
+                               SET extra_data = (extra_data::jsonb - CAST('{cancelled_at,cancelled_by_job_id,cancelled_by_batch_cascade,cancel_phase}' AS text[]))::json
+                             WHERE id = ANY(:ids) AND status IN ('COMPLETED', 'PARTIAL')
+                         RETURNING resource_id, job_id, status::text AS status)
+                        UPDATE resources r SET last_backup_status = kept.status
+                          FROM kept WHERE r.id = kept.resource_id AND r.last_backup_job_id = kept.job_id
+                                      AND r.last_backup_status = 'CANCELLED'
+                    """), {"ids": finished})
+                    await ds.commit()
+                print(f"[backup-scheduler] cancelled_sweep: kept {len(finished)} backup(s) that had finished before the cancel")
+            candidates = [c for c in candidates if c.sid not in finished]
             if not candidates:
                 return
 
@@ -1382,6 +1416,13 @@ async def startup():
                 # Population D resumes the teardown if we crash here).
                 # rowcount 0 → someone re-leased or changed state:
                 # skip, next pass reconsiders.
+                #
+                # What goes was in no kept backup, so its cursors go back in
+                # the same transaction — once, or the next backup's would go
+                # with a later pass. An expired backup (retention's
+                # PENDING_DELETION) keeps its cursors: later backups follow it.
+                cursors_owed = row.cancel_phase != CURSORS_GIVEN_BACK and bool(
+                    row.cancelled_at or row.status == 'IN_PROGRESS')
                 try:
                     async with async_session_factory() as ds:
                         claim = await ds.execute(
@@ -1390,7 +1431,9 @@ async def startup():
                                 "   SET status = 'PENDING_DELETION', "
                                 "       lease_owner_id = NULL, "
                                 "       lease_expires_at = NULL, "
-                                "       lease_token = s.lease_token + 1 "
+                                "       lease_token = s.lease_token + 1, "
+                                "       extra_data = CASE WHEN :owed THEN (COALESCE(s.extra_data::jsonb, '{}'::jsonb) "
+                                f"              || jsonb_build_object('cancel_phase', '{CURSORS_GIVEN_BACK}'))::json ELSE s.extra_data END "
                                 "  FROM jobs j "
                                 " WHERE s.id = :sid "
                                 f"   AND {copy_source_pinned_sql('s.id')} "
@@ -1401,8 +1444,13 @@ async def startup():
                                 "             AND j.status IN ('CANCELLED','FAILED')) "
                                 "         OR s.status = 'PENDING_DELETION' )"
                             ),
-                            {"sid": sid},
+                            {"sid": sid, "owed": cursors_owed},
                         )
+                        if claim.rowcount and claim.rowcount > 0:
+                            if cursors_owed:
+                                await give_cursors_back(ds, [sid])
+                            if cursors_owed or row.status != 'PENDING_DELETION':
+                                await forget_chat_cursors(ds, [sid])
                         await ds.commit()
                     if not (claim.rowcount and claim.rowcount > 0):
                         continue

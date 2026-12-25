@@ -84,6 +84,9 @@ def _run(monkeypatch, owned, upload_ok=lambda path: True, snapshot=None):
         async def get(self, *a):
             return None
 
+        async def scalar(self, *a):
+            return True     # the run is not cancelled: it may move its cursor
+
     monkeypatch.setattr(_bw, "async_session_factory", _Sess)
     monkeypatch.setattr(_bw, "upload_blob_with_retry", upload)
     monkeypatch.setattr(_bw, "_persist_entra_snapshot_items", persist)

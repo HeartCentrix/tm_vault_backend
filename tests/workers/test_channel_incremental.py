@@ -106,6 +106,9 @@ class _Sess:
     async def get(self, model, rid, **kwargs):
         return self.stored
 
+    async def scalar(self, *args):
+        return True         # the run is not cancelled: it may move its cursor
+
 
 def test_drain_rereads_replies_of_changed_chains_only_and_advances_the_watermark(monkeypatch):
     last_backup = datetime(2026, 12, 6, 10, 0, 0)

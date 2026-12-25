@@ -46,6 +46,9 @@ class Session:
     def add(self, row):
         self.added.append(row)
 
+    async def scalar(self, *args):
+        return True         # the run is not cancelled: it may move its cursor
+
     async def execute(self, statement, params=None):
         if params is not None:
             assert "FROM snapshot_partitions" in str(statement)

@@ -16,8 +16,10 @@ from shared.copy_workflow import (
 from shared.copy_observability import copy_work_summaries, copy_work_summary
 
 from sqlalchemy import select, func, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from shared.config import settings
+from shared.cursor_rewind import CURSORS_GIVEN_BACK, give_cursors_back
 from shared.auth_enforcement import require_principal  # Ops/Data Check 17: guard unguarded routes
 from shared.database import get_db, close_db, AsyncSession, engine
 from shared.models import Job, JobLog, JobType, JobStatus, Resource, Snapshot, SnapshotItem, SnapshotStatus, SlaPolicy, ResourceType, ResourceStatus, BackupBatch
@@ -779,10 +781,7 @@ async def lifespan(app: FastAPI):
     await startup_router()
     from shared.database import async_session_factory as _copy_factory
     await initialize_copy_guards(_copy_factory)
-    try:
-        await resume_requested_cancels()
-    except Exception as e:
-        print(f"[JOB] resuming requested cancels failed (non-fatal): {e}")
+    resume_cancels = asyncio.create_task(resume_cancels_forever())
     # At-rest encryption hook so blob downloads decrypt (no-op unless
     # BACKUP_ENCRYPTION_* env is configured).
     try:
@@ -795,6 +794,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        resume_cancels.cancel()
         await shutdown_router()
         await message_bus.disconnect()
         await close_db()
@@ -1170,6 +1170,11 @@ async def _revert_snapshot_storage(db: AsyncSession, snapshot) -> dict:
 # A backup statement can hold its job/snapshot rows for up to ARCHIVE_STATEMENT_TIMEOUT_S (archive classify).
 # The cancel request waits this long for them, then answers 202 and finishes in the background.
 CANCEL_LOCK_WAIT_S = 5.0
+_ROWS_BUSY = ("55P03", "40P01")     # lock timeout, deadlock: this attempt cancelled nothing, a later one will
+RESUME_CANCELS_EVERY_S = 60.0
+_finishing: set = set()             # jobs this process is finishing the cancel of
+# So many of them at work at a time: the others wait without a connection, which the API needs too.
+_finishers = asyncio.Semaphore(max(1, (settings.DB_POOL_SIZE + settings.DB_MAX_OVERFLOW) // 10))
 
 
 def cancel_session_factory():
@@ -1182,24 +1187,45 @@ def _cancel_requested(job) -> bool:
 
 
 async def _finish_cancel(jid: UUID) -> None:
-    """Retry the full cancel until the rows are free. Each attempt waits at most CANCEL_LOCK_WAIT_S, so it
-    never holds the batch advisory lock for long (sibling cancels of the batch wait on it)."""
+    """Retry the full cancel until it is done: the user was told so. An attempt waits only a fifth of CANCEL_LOCK_WAIT_S for
+    a lock: sibling cancels wait for the batch's lock meanwhile, and other jobs for their turn (``_finishers``). A lock is
+    looked at again after CANCEL_LOCK_WAIT_S; after any other error the wait doubles, up to RESUME_CANCELS_EVERY_S."""
     from shared.db_retry import first_db_sqlstate
+    if jid in _finishing:
+        return
+    _finishing.add(jid)
+    wait = 0.0
+    try:
+        while True:
+            try:
+                async with _finishers, cancel_session_factory()() as db:
+                    await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S / 5)
+                    await db.commit()
+                return
+            except HTTPException:       # the job is gone
+                return
+            except Exception as exc:
+                if first_db_sqlstate(exc) in _ROWS_BUSY:
+                    wait = CANCEL_LOCK_WAIT_S
+                else:
+                    wait = min(2 * wait, RESUME_CANCELS_EVERY_S) or CANCEL_LOCK_WAIT_S
+                    print(f"[JOB_SERVICE] cancel finish job={jid} failed, trying again in {wait:.0f} s: {type(exc).__name__}: {exc}", flush=True)
+            await asyncio.sleep(wait)
+    finally:
+        _finishing.discard(jid)
+
+
+async def resume_cancels_forever() -> None:
     while True:
         try:
-            async with cancel_session_factory()() as db:
-                await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S)
-                await db.commit()
-            return
-        except Exception as exc:
-            if first_db_sqlstate(exc) != "55P03":
-                print(f"[JOB_SERVICE] cancel finish job={jid} failed: {type(exc).__name__}: {exc}", flush=True)
-                return
-        await asyncio.sleep(CANCEL_LOCK_WAIT_S)
+            await resume_requested_cancels()
+        except Exception as e:
+            print(f"[JOB] resuming requested cancels failed (non-fatal): {e}")
+        await asyncio.sleep(RESUME_CANCELS_EVERY_S)
 
 
 async def resume_requested_cancels() -> None:
-    """A cancel answered 202 whose finisher died with its process: finish it (startup)."""
+    """A cancel answered 202 whose finisher died with its process, this one or another replica: finish it."""
     async with cancel_session_factory()() as db:
         ids = (await db.scalars(select(Job.id).where(Job.status == JobStatus.CANCELLING,
                                                      Job.result["cancel_requested_at"].isnot(None)))).all()
@@ -1219,7 +1245,7 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
         await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S)
         return None
     except Exception as exc:
-        if first_db_sqlstate(exc) != "55P03":
+        if first_db_sqlstate(exc) not in _ROWS_BUSY:
             raise
     await db.rollback()
     jid = _parse_uuid(job_id, "job_id")
@@ -1233,8 +1259,31 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
     return Response(status_code=202)
 
 
+async def _stop_running_snapshots(db: AsyncSession, job_ids: list, marks: dict) -> None:
+    """Take what still runs in these jobs out of IN_PROGRESS and give its cursors back, in the caller's transaction.
+
+    FAILED + ``cancelled_at``: the backup-scheduler's ``_sweep_cancelled_snapshots`` deletes the rows and files. A
+    snapshot that is already COMPLETED or PARTIAL stays a backup: later backups start where it ended, so deleting it
+    lost its changes for good (rollout rehearsal 2026-12-24, F5)."""
+    stopped = (await db.execute(
+        text(
+            "UPDATE snapshots SET "
+            "  status = 'FAILED'::snapshotstatus, "
+            "  completed_at = NOW(), "
+            "  duration_secs = EXTRACT(EPOCH FROM (NOW() - started_at))::int, "
+            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) || CAST(:marks AS jsonb) "
+            "               || jsonb_build_object('cancelled_at', NOW(), "
+            f"                                     'cancel_phase', '{CURSORS_GIVEN_BACK}'))::json "
+            " WHERE job_id = ANY(:ids) AND status = 'IN_PROGRESS' "
+            " RETURNING id"
+        ),
+        {"ids": job_ids, "marks": json.dumps(marks)},
+    )).scalars().all()
+    await give_cursors_back(db, stopped)
+
+
 async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[float] = None):
-    """Cancel a job and fully revert any partial work.
+    """Cancel a job and revert the work that still runs; what had finished is kept.
 
     Concurrency model: the UI fires Cancel POSTs for every sibling job
     in a batch via Promise.all. Without serialization, three concurrent
@@ -1251,9 +1300,12 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
     SeaweedFS / Azure. See `_revert_snapshot_storage` for the per-
     snapshot cleanup. After this call:
       * `jobs.status` = CANCELLED, `completed_at` stamped.
-      * Every resource touched has `last_backup_status='CANCELLED'`.
+      * Every resource touched has `last_backup_status='CANCELLED'`,
+        except one whose backup of this job had already finished.
       * Every IN_PROGRESS snapshot this job owned is **deleted** —
-        along with its `snapshot_items` rows and underlying blobs.
+        along with its `snapshot_items` rows and underlying blobs —
+        and its cursors are given back (`_stop_running_snapshots`).
+      * A COMPLETED or PARTIAL snapshot of this job stays a backup.
       * Audit event BACKUP_CANCELLED / RESTORE_CANCELLED emitted with
         a summary of what was reverted.
 
@@ -1282,21 +1334,16 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
         _lock_key = job.spec.get("batch_id")
     if not _lock_key:
         _lock_key = str(job.id)
-    try:
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
-            {"k": str(_lock_key)},
-        )
-    except Exception as _le:
-        # Lock acquisition is best-effort — falling through without it
-        # is safer than 500-ing the cancel button.
-        print(f"[JOB_SERVICE] cancel advisory_xact_lock failed (continuing): {_le}")
-
-    # FOR UPDATE: in-flight writers hold KEY SHARE on the parent, so cancellation
-    # waits for their commit instead of racing it (at most lock_wait_s, for this
-    # and every later row lock of the cancel).
+    # At most lock_wait_s for this lock and for every row lock of the cancel.
     if lock_wait_s:
         await db.execute(text("SELECT set_config('lock_timeout', :t, true)"), {"t": f"{int(lock_wait_s * 1000)}ms"})
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+        {"k": str(_lock_key)},
+    )
+
+    # FOR UPDATE: in-flight writers hold KEY SHARE on the parent, so cancellation
+    # waits for their commit instead of racing it.
     job = (await db.execute(select(Job).where(Job.id == job.id).with_for_update()
                             .execution_options(populate_existing=True))).scalar_one_or_none()
     if not job:
@@ -1341,49 +1388,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                         ),
                         {"ids": sib_ids},
                     )
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  status = 'FAILED'::snapshotstatus, "
-                            "  completed_at = NOW(), "
-                            "  duration_secs = EXTRACT(EPOCH FROM "
-                            "                  (NOW() - started_at))::int, "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'flip_pending_sweep'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status = 'IN_PROGRESS'"
-                        ),
-                        {"ids": sib_ids},
-                    )
-                    # Full-revert semantics: also mark sibling
-                    # COMPLETED/PARTIAL snapshots so the sweep at
-                    # backup-scheduler:1019 deletes blobs+items+rows for
-                    # work that finished in the race window between
-                    # "user clicked cancel" and "this UPDATE ran." Status
-                    # stays as-is (the data was genuinely walked); the
-                    # cancelled_at marker is enough for the sweep to
-                    # pick it up. Previous successful snapshots for the
-                    # same resource have a different job_id and are
-                    # untouched.
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'completed_before_cancel'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status IN ('COMPLETED', 'PARTIAL') "
-                            "   AND (extra_data::jsonb ->> 'cancelled_at') IS NULL"
-                        ),
-                        {"ids": sib_ids},
-                    )
+                    await _stop_running_snapshots(db, sib_ids, {"cancelled_by_batch_cascade": True})
                     print(
                         f"[JOB_SERVICE] cancel-on-terminal cascaded to "
                         f"{len(sib_ids)} sibling job(s) in batch "
@@ -1405,6 +1410,8 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                     f"{batch_id_t} -> CANCELLED (job {job.id} was already "
                     f"{job.status.value if hasattr(job.status, 'value') else job.status})"
                 )
+        except (SQLAlchemyError, OSError):
+            raise       # the transaction is gone and with it the cancel
         except Exception as _be:
             print(
                 f"[JOB_SERVICE] cancel-on-terminal batch flip for "
@@ -1433,17 +1440,6 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                      "snapshots_reverted": 0}
 
     if resource_ids:
-        # Only BACKUP jobs own the resource's backup bookkeeping. For a
-        # RESTORE/EXPORT job, job.resource_id is the SOURCE resource whose
-        # last backup is intact — stamping CANCELLED here dropped it out
-        # of the protection report (report-service counts
-        # last_backup_status == 'COMPLETED') and pointed
-        # last_backup_job_id at a restore job.
-        if job.type == JobType.BACKUP:
-            await db.execute(
-                text("UPDATE resources SET last_backup_status = 'CANCELLED', last_backup_job_id = :jid WHERE id = ANY(:ids)"),
-                {"jid": job.id, "ids": resource_ids},
-            )
         # Atomic flip — was destructive delete, caused two real prod
         # incidents:
         #
@@ -1484,67 +1480,23 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
         revert_totals["snapshots_reverted"] = int(agg.n_snaps or 0) if agg else 0
         revert_totals["items_reverted"] = int(agg.n_items or 0) if agg else 0
         revert_totals["bytes_reverted"] = int(agg.n_bytes or 0) if agg else 0
-        # The atomic flip itself — single UPDATE, no per-row Python.
-        # status=FAILED so the UI's IN_PROGRESS filter stops showing
-        # the row immediately. extra_data.cancelled_at is the durable
-        # marker the reaper keys on; extra_data.cancelled_by_job_id
-        # gives operators a clean trail back to the cancel event.
-        #
-        # Cast through ::jsonb so the `||` concat operator works even
-        # though the column is plain JSON in the model
-        # (shared/models.py:216). The trailing ::json coerces the
-        # jsonb result back to the column type so UPDATE doesn't trip
-        # an implicit-cast warning. Same idea is used by the reaper
-        # SQL in backup-scheduler.
-        # IN_PROGRESS branch — race-safe flip to FAILED + cancelled_at
-        # marker so the sweep at backup-scheduler:1019 reaps blobs + items
-        # + snapshot row. Worker self-flips on its next _is_job_cancelled
-        # check would also reach this state, but doing it here closes the
-        # window where the worker is still inside a Graph page.
-        await db.execute(
-            text(
-                "UPDATE snapshots SET "
-                "  status = 'FAILED'::snapshotstatus, "
-                "  completed_at = NOW(), "
-                "  duration_secs = EXTRACT(EPOCH FROM (NOW() - started_at))::int, "
-                "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                "               || jsonb_build_object( "
-                "                   'cancelled_at', NOW(), "
-                "                   'cancelled_by_job_id', cast(:jid AS text), "
-                "                   'cancel_phase', 'flip_pending_sweep'))::json "
-                " WHERE job_id = cast(:jid AS uuid) AND status = 'IN_PROGRESS'"
-            ),
-            {"jid": str(job.id)},
-        )
-        # COMPLETED / PARTIAL branch — the snapshot already stamped a
-        # terminal state in the milliseconds before cancel landed (race
-        # observed 2026-05-17: Gajraj USER_CHATS 18:59:44 COMPLETED, then
-        # batch cancel at 19:04:47). Per operator requirement, a cancelled
-        # backup must leave NO durable artifacts — its blobs and rows
-        # must be purged so the next incremental anchors against the
-        # PREVIOUS successful snapshot, not the cancelled one. We keep
-        # snapshot.status here (don't downgrade COMPLETED to FAILED — it
-        # genuinely walked the data) but stamp the cancelled_at marker so
-        # the sweep picks it up. The sweep's WHERE-clause already accepts
-        # "cancelled_at IS NOT NULL" as sufficient for revert regardless
-        # of snapshot.status, so blob teardown + row delete will follow.
-        # Previous successful snapshots for the same resource have a
-        # different job_id and are untouched.
-        await db.execute(
-            text(
-                "UPDATE snapshots SET "
-                "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                "               || jsonb_build_object( "
-                "                   'cancelled_at', NOW(), "
-                "                   'cancelled_by_job_id', cast(:jid AS text), "
-                "                   'cancel_phase', "
-                "                   'completed_before_cancel'))::json "
-                " WHERE job_id = cast(:jid AS uuid) "
-                "   AND status IN ('COMPLETED', 'PARTIAL') "
-                "   AND (extra_data::jsonb ->> 'cancelled_at') IS NULL"
-            ),
-            {"jid": str(job.id)},
-        )
+        # The flip itself. Before the resources are touched: a worker's cursor
+        # write locks its snapshot first, then the resource.
+        await _stop_running_snapshots(db, [job.id], {"cancelled_by_job_id": str(job.id)})
+        # Only BACKUP jobs own the resource's backup bookkeeping. For a
+        # RESTORE/EXPORT job, job.resource_id is the SOURCE resource whose
+        # last backup is intact — stamping CANCELLED here dropped it out
+        # of the protection report (report-service counts
+        # last_backup_status == 'COMPLETED') and pointed
+        # last_backup_job_id at a restore job. A resource whose backup of
+        # this job had finished keeps that backup, and says so.
+        if job.type == JobType.BACKUP:
+            await db.execute(
+                text("UPDATE resources SET last_backup_status = 'CANCELLED', last_backup_job_id = :jid WHERE id = ANY(:ids) "
+                     "AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.job_id = :jid AND s.resource_id = resources.id "
+                     "AND s.status IN ('COMPLETED', 'PARTIAL') AND s.extra_data->>'cancelled_at' IS NULL)"),
+                {"jid": job.id, "ids": resource_ids},
+            )
 
     await db.flush()
 
@@ -1609,49 +1561,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                         ),
                         {"ids": sib_ids},
                     )
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  status = 'FAILED'::snapshotstatus, "
-                            "  completed_at = NOW(), "
-                            "  duration_secs = EXTRACT(EPOCH FROM "
-                            "                  (NOW() - started_at))::int, "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'flip_pending_sweep'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status = 'IN_PROGRESS'"
-                        ),
-                        {"ids": sib_ids},
-                    )
-                    # Full-revert semantics: also mark sibling
-                    # COMPLETED/PARTIAL snapshots so the sweep at
-                    # backup-scheduler:1019 deletes blobs+items+rows for
-                    # work that finished in the race window between
-                    # "user clicked cancel" and "this UPDATE ran." Status
-                    # stays as-is (the data was genuinely walked); the
-                    # cancelled_at marker is enough for the sweep to
-                    # pick it up. Previous successful snapshots for the
-                    # same resource have a different job_id and are
-                    # untouched.
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'completed_before_cancel'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status IN ('COMPLETED', 'PARTIAL') "
-                            "   AND (extra_data::jsonb ->> 'cancelled_at') IS NULL"
-                        ),
-                        {"ids": sib_ids},
-                    )
+                    await _stop_running_snapshots(db, sib_ids, {"cancelled_by_batch_cascade": True})
                     print(
                         f"[JOB_SERVICE] cancel cascaded to "
                         f"{len(sib_ids)} sibling job(s) in batch "
@@ -1676,6 +1586,8 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                     f"[JOB_SERVICE] cancel force-flipped batch "
                     f"{batch_id} -> CANCELLED (user-initiated cascade)"
                 )
+    except (SQLAlchemyError, OSError):
+        raise       # the transaction is gone and with it the whole cancel, the job's own part too
     except Exception as _be:
         print(
             f"[JOB_SERVICE] cancel batch finalize for job={job.id} "

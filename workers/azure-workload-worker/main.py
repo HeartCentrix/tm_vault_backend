@@ -412,6 +412,17 @@ class AzureWorkloadWorker:
                                    self.worker_id, resource_type, resource_id)
                     result = {"success": False, "error": f"Unsupported type: {resource_type}"}
 
+                # A cancel that came meanwhile stands: its snapshot is deleted,
+                # so last_backup_at below (from where the next database export
+                # reads) must not move. The lock keeps a cancel out until this
+                # outcome is committed. The job first, as the cancel does: what
+                # the handler changed on the snapshot is not sent before that.
+                with session.no_autoflush:
+                    await session.refresh(job, with_for_update=True)
+                if job.status == JobStatus.CANCELLED:
+                    logger.info("[%s] Azure backup job %s was cancelled; outcome dropped", self.worker_id, job_id)
+                    return
+
                 # Update snapshot. VM/SQL/PG handlers report the captured
                 # blob size as `total_size_bytes`; VM also reports per-disk
                 # `size_bytes`. Fall back gracefully so no backend change

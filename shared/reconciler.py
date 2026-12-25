@@ -1036,6 +1036,9 @@ async def sweep_orphans(session) -> SweepStats:
                    AND s.status IN ('COMPLETED'::snapshotstatus,
                                     'PARTIAL'::snapshotstatus,
                                     'FAILED'::snapshotstatus)
+                   -- A cancelled run stays cancelled, however its parts ended: its
+                   -- rows and files are being deleted and its cursors were given back.
+                   AND s.extra_data ->> 'cancelled_at' IS NULL
                    AND s.status != (CASE
                            WHEN pa.all_failed    THEN 'FAILED'::snapshotstatus
                            -- Handler-declared degradation. `degraded_reason`

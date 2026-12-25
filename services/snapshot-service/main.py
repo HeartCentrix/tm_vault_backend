@@ -761,6 +761,7 @@ async def list_snapshots(
         filters.append(
             Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL])
         )
+        filters.append(Snapshot.extra_data["cancelled_at"].as_string().is_(None))  # being deleted
     if not include_empty:
         filters.append(Snapshot.item_count > 0)
 
@@ -1747,6 +1748,9 @@ def _real_restore_point():
             func.json_extract_path_text(Snapshot.extra_data, "skipped_concurrent"),
             "false",
         ).notin_(("true", "t", "1")),
+        # A cancelled run is being deleted. No build writes such a row any more
+        # (older ones did); a backup that had finished before the cancel has no mark.
+        func.json_extract_path_text(Snapshot.extra_data, "cancelled_at").is_(None),
     )
 
 

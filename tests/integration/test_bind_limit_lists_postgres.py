@@ -127,13 +127,15 @@ async def test_legacy_user_level_skip_over_more_chats_than_the_bind_limit(db, mo
 async def test_cancel_teardown_of_a_job_with_more_snapshots_than_the_bind_limit(db):
     """A cancelled whole-tenant manual job holds one snapshot per resource (TM: ~36.7k)."""
     from shared.backup_cleanup import cleanup_cancelled_snapshots
-    job, rid = uuid4(), await db.resource()
+    job, rids = uuid4(), [uuid4() for _ in range(N)]
     async with db.factory.begin() as session:
         session.add(models.Job(id=job, type=models.JobType.BACKUP, tenant_id=db.tenant,
                                status=models.JobStatus.CANCELLED))
         await session.flush()
+        await session.execute(insert(models.Resource), [dict(id=rid, tenant_id=db.tenant, type=models.ResourceType.MAILBOX,
+                              external_id=str(rid), display_name="m") for rid in rids])
         await session.execute(insert(models.Snapshot), [dict(resource_id=rid, job_id=job, backend_id=db.backend,
-                              status=models.SnapshotStatus.COMPLETED) for _ in range(N)])
+                              status=models.SnapshotStatus.IN_PROGRESS) for rid in rids])
     stats = await cleanup_cancelled_snapshots(job_id=job, session_factory=db.factory, shard=None,
                                               container_resolver=None)
     async with db.factory() as session:

@@ -103,8 +103,19 @@ _REAL_RESTORE_POINT_SQL = (
     "(s.status IN ('COMPLETED', 'PARTIAL')"
     " AND COALESCE("
     "json_extract_path_text(s.extra_data, 'skipped_concurrent'), 'false'"
-    ") NOT IN ('true', 't', '1'))"
+    ") NOT IN ('true', 't', '1')"
+    " AND json_extract_path_text(s.extra_data, 'cancelled_at') IS NULL)"
 )
+
+# A resource's ``last_backup_status`` in the lists, beside the lateral ``latest_job``. A cancelled job keeps the backups
+# that had finished before the cancel: such a resource shows its backup, the others of the job show CANCELLED.
+_LAST_BACKUP_STATUS_SQL = f"""COALESCE(
+                   CASE WHEN latest_job.status::text = 'CANCELLED' THEN (
+                       SELECT s.status::text FROM snapshots s
+                        WHERE s.job_id = latest_job.id AND s.resource_id = r.id AND {_REAL_RESTORE_POINT_SQL}
+                          AND s.extra_data->>'cancelled_at' IS NULL
+                        LIMIT 1) END,
+                   latest_job.status::text, r.last_backup_status) AS last_backup_status"""
 
 
 # ── Canonical Protection-universe scope ───────────────────────────────────
@@ -803,11 +814,11 @@ async def list_resources(
     list_query = text(f"""
         SELECT r.id, r.tenant_id, r.type, r.external_id, r.display_name, r.email, r.metadata, r.sla_policy_id,
                r.status, r.storage_bytes, r.last_backup_at,
-               COALESCE(latest_job.status::text, r.last_backup_status) AS last_backup_status,
+               {_LAST_BACKUP_STATUS_SQL},
                r.azure_region, r.azure_subscription_id, r.azure_resource_group, r.created_at
         FROM resources r
         LEFT JOIN LATERAL (
-            SELECT j.status FROM jobs j
+            SELECT j.id, j.status FROM jobs j
             WHERE j.type = 'BACKUP'
               AND (j.resource_id = r.id OR r.id = ANY(j.batch_resource_ids))
             ORDER BY j.created_at DESC
@@ -1264,12 +1275,12 @@ async def get_resources_by_type(
     query = text(f"""
         SELECT r.id, r.tenant_id, r.type, r.external_id, r.display_name, r.email, r.metadata, r.sla_policy_id,
                r.status, r.storage_bytes, r.last_backup_at,
-               COALESCE(latest_job.status::text, r.last_backup_status) AS last_backup_status,
+               {_LAST_BACKUP_STATUS_SQL},
                r.azure_region, r.azure_subscription_id, r.azure_resource_group, r.created_at
                {sp_group_connected_col}
         FROM resources r
         LEFT JOIN LATERAL (
-            SELECT j.status FROM jobs j
+            SELECT j.id, j.status FROM jobs j
             WHERE j.type = 'BACKUP'
               AND (j.resource_id = r.id OR r.id = ANY(j.batch_resource_ids))
             ORDER BY j.created_at DESC
