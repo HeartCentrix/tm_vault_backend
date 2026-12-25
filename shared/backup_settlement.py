@@ -1,9 +1,12 @@
 """Last-resort backup settlement from durable evidence, independent of worker callbacks."""
 import asyncio
+from contextvars import ContextVar
 from datetime import timedelta
 import logging
+import os
 
 from sqlalchemy import exists, func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import defer
 
 from shared import models as m
@@ -12,15 +15,50 @@ from shared.copy_work import TERMINAL_TASKS
 
 logger = logging.getLogger(__name__)
 CALLBACK_LIMIT = 5
+CALLBACK_SECONDS = 60
+RENEW_SECONDS = 10     # of a claim that lasts 120
 _ACTIVE = ('DRAINING', 'WAITING', 'RESUMING')
 _KEY = '_settlement_attempts'
+_PROGRESS = ContextVar('settlement_progress', default=None)
 
 
-async def run_callback(callback, work_id, seconds):
-    """Keep the timeout on the owner. A callback can suppress its own cancellation."""
-    task = asyncio.create_task(callback(work_id))
+async def progressed():
+    """For a closing step whose length depends on the backup (a large mailbox): call it after each finished piece of
+    the work. Its claim is renewed and its time limit starts again. Anywhere else it does nothing."""
+    if (moved := _PROGRESS.get()) is not None:
+        await moved()
+
+
+def was_cut_off():
+    """An error in a task that is being cancelled is part of that: the database driver reports a closed connection."""
+    return bool((task := asyncio.current_task()) and task.cancelling())
+
+
+async def run_callback(callback, work_id, seconds, renew=None):
+    """Keep the timeout on the owner. A callback can suppress its own cancellation.
+    ``seconds`` is all the time a callback has, or, with ``renew``, the time without ``progressed``."""
+    limit, loop = asyncio.timeout(seconds), asyncio.get_running_loop()
+    renewed = loop.time()
+
+    async def moved():
+        nonlocal renewed
+        if loop.time() - renewed > RENEW_SECONDS:
+            try:
+                kept = await renew()
+            except Exception:
+                logger.warning('backup_settlement_renewal_failed work_id=%s', work_id, exc_info=True)
+                kept = False
+            if not kept:    # another worker may be at it: stop as if cut off, not as a failed step
+                raise asyncio.CancelledError('settlement claim lost')
+            renewed = loop.time()
+        limit.reschedule(loop.time() + seconds)
+    token = _PROGRESS.set(moved if renew else None)
     try:
-        async with asyncio.timeout(seconds):
+        task = asyncio.create_task(callback(work_id))
+    finally:
+        _PROGRESS.reset(token)
+    try:
+        async with limit:
             return await asyncio.shield(task)
     finally:
         if not task.done():
@@ -53,6 +91,12 @@ async def reserve_attempt(db, row, phase):
     return count
 
 
+# The receipt that carries the unchanged mail of a mailbox in parts is at it: its lease is live. The mailbox's other
+# receipts wait, however long it takes. Alias s: the snapshot.
+MAIL_CARRY_HELD = ("(s.extra_data->>'mail_carry_forward_pending' = 'true' AND EXISTS (SELECT 1 FROM provider_work w WHERE w.snapshot_id = s.id "
+                   "AND w.id::text || ':' || w.generation = s.extra_data->>'mail_union_carry_by' AND w.lease_expires_at > clock_timestamp()))")
+
+
 async def _busy(db, *, snapshot_id=None, job_id=None):
     """Only active work is a barrier. Other terminal receipts can be waiting for this same parent."""
     provider, copy, part = m.ProviderWork, m.CopyWorkflow, m.SnapshotPartition
@@ -61,6 +105,8 @@ async def _busy(db, *, snapshot_id=None, job_id=None):
     parts = select(part.id).where(part.status.notin_(('COMPLETED', 'FAILED')))
     if snapshot_id:
         provider_query = provider_query.where(provider.snapshot_id == snapshot_id)
+        if await db.scalar(text(f"SELECT EXISTS (SELECT 1 FROM snapshots s WHERE s.id = :s AND {MAIL_CARRY_HELD})"), {"s": snapshot_id}):
+            return True
         copy_query = copy_query.where(copy.target_snapshot_id == snapshot_id)
         parts = parts.where(part.snapshot_id == snapshot_id)
     else:
@@ -122,6 +168,49 @@ async def _roll_up(db, job, now):
     job.lease_owner_id = job.lease_expires_at = None
     job.lease_token += 1
     return True
+
+
+async def _mailbox_carried(db, snap):
+    """Is the unchanged mail of a mailbox backed up in parts in ``snap``? None: not such a mailbox, or its parts noted
+    nothing for a carry (nothing of theirs is stored, or an older build ran them)."""
+    from shared.mail_turn_resume import mail_read_is_over
+    if (os.getenv('MAIL_CARRY_FORWARD_ENABLED') or '').strip().lower() in ('0', 'false', 'no', 'off'):
+        return None
+    if await db.scalar(select(m.Resource.type).where(m.Resource.id == snap.resource_id)) != m.ResourceType.USER_MAIL:
+        return None
+    parts = (await db.execute(select(m.SnapshotPartition.status, m.SnapshotPartition.payload).where(
+        m.SnapshotPartition.snapshot_id == snap.id, m.SnapshotPartition.partition_type == 'MAIL_FOLDERS'))).all()
+    noted = [(p.payload or {}).get('carry_forward') for p in parts]
+    if not any(noted) or not any(p.status == 'COMPLETED' for p in parts):
+        return None
+    extra = snap.extra_data or {}
+    if extra.get('mail_carry_forward_failed') or extra.get('copy_mail_cursor_states'):
+        return False    # or carried, but copy work still holds the cursors: they would stay behind the mail
+    if mail_read_is_over(snap) or (extra.get('mail_union_carry_claimed') and not extra.get('mail_carry_forward_pending')):
+        return True
+    # Every part read its folders from the start: the first backup, there is nothing to carry.
+    return all(n and not n.get('resumed_any') and n.get('excluded_paths') is not None for n in noted)
+
+
+async def _close_by_parts(db, snap):
+    """Everything is stored and only the closing was cut off: the status its parts give it, as the finalizer's."""
+    from shared.snapshot_reuse import inventory_totals
+    parts = (await db.execute(select(m.SnapshotPartition.status, m.SnapshotPartition.failure_state).where(
+        m.SnapshotPartition.snapshot_id == snap.id))).all()
+    lost = any(p.status == 'FAILED' or int((p.failure_state or {}).get('files_failed') or 0) > 0 for p in parts)
+    try:
+        async with db.begin_nested():
+            if counted := (snap.extra_data or {}).get('mail_totals'):
+                snap.item_count, snap.bytes_total, snap.new_item_count, snap.bytes_added = counted
+            else:
+                snap.item_count, snap.bytes_total = await inventory_totals(
+                    db, snap.id, ('CHAT_ATTACHMENT', 'EMAIL_ATTACHMENT', 'CHAT_HOSTED_CONTENT'))
+    except DBAPIError:
+        logger.warning('backup_settlement_totals_skipped snapshot_id=%s', snap.id)
+    extra = snap.extra_data or {}
+    snap.status = m.SnapshotStatus.PARTIAL if lost or extra.get('degraded_reason') else m.SnapshotStatus.COMPLETED
+    # Claimed: a source for the next run, whose cursors are past this one's mail.
+    snap.extra_data = {**extra, 'mail_union_carry_claimed': True, 'mail_carry_forward_pending': False}
 
 
 async def recover(db, model, work_id, owner, generation):
@@ -209,15 +298,27 @@ async def recover(db, model, work_id, owner, generation):
             if copy:
                 await release_copy_inputs(db, work_id)
             return True
-        # A finished partition alone cannot certify that final checks or publication succeeded.
-        snap.status, snap.completed_at = m.SnapshotStatus.FAILED, now
-        snap.extra_data = {**(snap.extra_data or {}), 'copy_required_failed': True,
-                           'failure_reason': 'Snapshot finalization exhausted before publication'}
-        if snap.extra_data.get('mail_carry_forward_pending'):
-            # The shards' cursors moved on and the mailbox's unchanged mail was not carried over: never COMPLETED
-            # (reconciler STEP D), and the next run gives those cursors back first, however soon it starts.
-            snap.extra_data = {**snap.extra_data, 'mail_carry_forward_failed': True}
+        snap.completed_at = now
+        carried = await _mailbox_carried(db, snap)
+        if carried and not (snap.extra_data or {}).get('copy_required_failed'):
+            await _close_by_parts(db, snap)
+        else:
+            # A finished partition alone cannot certify that final checks or publication succeeded.
+            snap.status = m.SnapshotStatus.FAILED
+            snap.extra_data = {**(snap.extra_data or {}), 'copy_required_failed': True,
+                               'failure_reason': 'Snapshot finalization exhausted before publication'}
+            if carried is False or snap.extra_data.get('mail_carry_forward_pending'):
+                # The shards' cursors moved on and the mailbox's unchanged mail was not carried over: never COMPLETED
+                # (reconciler STEP D), and the next run gives those cursors back first, however soon it starts.
+                snap.extra_data = {**snap.extra_data, 'mail_carry_forward_failed': True}
         snap.lease_owner_id = snap.lease_expires_at = None
+        await db.flush()
+    elif (snap.status == m.SnapshotStatus.COMPLETED and not (snap.extra_data or {}).get('mail_carry_forward_failed')
+            and await _mailbox_carried(db, snap) is False):
+        # An older build writes the status before it carries the unchanged mail over.
+        snap.status = m.SnapshotStatus.FAILED
+        snap.extra_data = {**(snap.extra_data or {}), 'copy_required_failed': True, 'mail_carry_forward_failed': True,
+                           'failure_reason': 'Snapshot finalization exhausted before publication'}
         await db.flush()
 
     if not await _roll_up(db, job, now):

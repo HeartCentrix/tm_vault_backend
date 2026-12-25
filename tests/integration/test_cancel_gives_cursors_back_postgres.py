@@ -583,6 +583,9 @@ def after_the_status_is_written(worker, action):
     carry = worker._carry_forward_partitioned_user_mail
 
     async def first(snapshot_id):
+        async with sys.modules[type(worker).__module__].async_session_factory() as db:
+            if (await db.get(models.Snapshot, snapshot_id)).status == SnapshotStatus.IN_PROGRESS:
+                return await carry(snapshot_id)     # a mailbox is carried before its status is written
         worker._carry_forward_partitioned_user_mail = carry
         await action()
         return await carry(snapshot_id)

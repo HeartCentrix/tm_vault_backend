@@ -95,6 +95,12 @@ def current_claim():
     return _CURRENT.get()
 
 
+def settlement_claim():
+    """The receipt whose closing step this is, if one is running."""
+    claim = _SETTLING.get()
+    return claim if isinstance(claim, ProviderClaim) else None
+
+
 def _uuid(value):
     return UUID(str(value)) if value is not None else None
 
@@ -755,6 +761,15 @@ async def release_parent_settlement(session, claim, *, retry_seconds=30):
     result = await session.execute(update(ProviderWork).where(ProviderWork.id == owned.scalar_subquery())
         .values(lease_owner_id=None, lease_expires_at=None,
             next_eligible_at=func.clock_timestamp() + timedelta(seconds=retry_seconds))
+        .execution_options(synchronize_session=False))
+    return result.rowcount == 1
+
+
+async def renew_parent_settlement(session, claim, *, lease_seconds=120):
+    """A closing step that makes progress keeps its claim. False: somebody else has it."""
+    now = func.clock_timestamp()
+    result = await session.execute(update(ProviderWork).where(*_claim_matches(claim), ProviderWork.parent_settle_pending,
+        ProviderWork.lease_expires_at > now).values(lease_expires_at=now + timedelta(seconds=lease_seconds))
         .execution_options(synchronize_session=False))
     return result.rowcount == 1
 
