@@ -38,12 +38,28 @@ def _container(item, default: str) -> str:
     return azure_storage_manager.get_container_name(str(item.tenant_id), workload)
 
 
+def listed_without_content(item) -> bool:
+    """A file of SharePoint's own template (_catalogs) the backup got no content for (its row has ``ghosted``). Nothing of the
+    customer is missing, because SharePoint says nobody changed it (CustomizedPageStatus 1). Without that it can be a page
+    design of the customer: older builds marked those as well."""
+    extra = getattr(item, "extra_data", None)
+    return (isinstance(extra, dict) and extra.get("ghosted") is True and not getattr(item, "blob_path", None)
+            and (extra.get("file") or {}).get("CustomizedPageStatus") == 1)
+
+
+def without_content_note(names: List[str]) -> str:
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return (f"{len(names)} SharePoint template file(s) left out: they are Microsoft's own, nobody changed them on this site, and "
+            f"Microsoft gave the backup no usable content for them ({', '.join(str(n) for n in names[:5])}{more}).")
+
+
 @dataclass
 class FileFolderExportResult:
     folder_name: str
     produced_members: List[tuple] = field(default_factory=list)
     exported_count: int = 0
     failed_items: List[dict] = field(default_factory=list)
+    without_content: List[str] = field(default_factory=list)
 
     @property
     def failed_count(self) -> int:
@@ -169,6 +185,11 @@ class FileFolderExportTask:
                 getattr(item, "item_type", None) == "SHAREPOINT_LIST_ITEM"
                 and isinstance(extra, dict) and extra.get("typed_list_item") is True
             )
+            if listed_without_content(item):
+                result.without_content.append(name)
+                if self.manifest:
+                    self.manifest.record_no_content(item_id=ext_id, name=name, folder=self.folder_name)
+                continue
             # These rows deliberately have no file bytes. Don't search storage for an old pseudo-file.
             blob_path = None if typed_list_row else await self._resolve_blob_path(item)
             if not blob_path:
@@ -242,6 +263,7 @@ class FileFolderExportTask:
                     "id": ext_id, "name": name, "folder": self.folder_name,
                     "status": "skipped", "reason": reason,
                 })
+                item_failed(getattr(item, "id", ext_id), ext_id, name, "its content is not in the backup")
                 if self.manifest:
                     self.manifest.record_failure(
                         item_id=ext_id, name=name, folder=self.folder_name,
@@ -466,6 +488,7 @@ class FileExportOrchestrator:
 
         exported = sum(fr.exported_count for _, _, fr in per_group)
         failed = sum(fr.failed_count for _, _, fr in per_group)
+        without_content = [name for _, _, fr in per_group for name in fr.without_content]
 
         return {
             "output_mode": "zip",
@@ -475,6 +498,7 @@ class FileExportOrchestrator:
             "exported_count": exported,
             "failed_count": failed,
             "folder_count": len(groups),
+            "manual_actions": [without_content_note(without_content)] if without_content else [],
             "manifest": json.loads(self.manifest.to_json().decode("utf-8")) if self.manifest else None,
             "checkpoint": dict(self.checkpoint),
         }

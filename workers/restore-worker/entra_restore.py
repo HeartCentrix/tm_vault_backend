@@ -24,7 +24,7 @@ from uuid import UUID
 from shared.config import settings
 from shared.graph_client import GraphClient
 from shared._graph_retry import _is_retryable, _retry_after_seconds
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done
+from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed
 from shared.graph_entra import SECTION_SPECS, SectionSpec
 
 
@@ -146,6 +146,7 @@ class EntraRestoreEngine:
         self._done: Dict[str, str] = {}
         self._pending: set = set()
         self._claimed: set = set()
+        self._member_targets: Dict[str, Optional[str]] = {}
 
     @staticmethod
     def build_plan(items: List[Any], sections: Optional[List[str]]) -> EntraPlan:
@@ -446,6 +447,7 @@ class EntraRestoreEngine:
         summary = {"unchanged": 0, "updated": 0, "created": 0, "failed": 0, "skipped": plan.export_only}
         all_outcomes: List[EntraOutcome] = []
 
+        self._member_targets.clear()
         if self.receipts is not None:
             try:
                 rows = await self.receipts.load()
@@ -505,9 +507,13 @@ class EntraRestoreEngine:
                     outcomes[job[0]] = o
                     if exc is not None and not passes.retry_later(job, exc):
                         item_done()
-            for o in outcomes:
+            for it, o in zip(section_items, outcomes):
                 summary[o.outcome] = summary.get(o.outcome, 0) + 1
                 all_outcomes.append(o)
+                if o.outcome == "failed":
+                    item_failed(o.item_id, o.external_id, getattr(it, "name", None), o.reason)
+                if item_type in ("ENTRA_DIR_USER", "ENTRA_DIR_GROUP"):
+                    self._remember_member_target(o, found=sieve[it.external_id][0])
 
             if item_type == "ENTRA_DIR_GROUP" and self.include_group_membership:
                 rb = await self._reconcile_group_memberships(outcomes, section_items)
@@ -524,13 +530,58 @@ class EntraRestoreEngine:
 
     # ---- phase 6: membership rebind ----
 
+    def _remember_member_target(self, outcome: EntraOutcome, *, found: bool) -> None:
+        """Membership rows reference original IDs, including nested groups. ``found``: the object is there, also when
+        Microsoft lets nobody change it (administrators, users of the customer's own directory)."""
+        try:
+            source = str(UUID(str(outcome.external_id)))
+        except ValueError:
+            return  # _membership_ids rejects non-UUID references
+        target = None
+        if found:
+            target = source
+        elif outcome.outcome == "created":
+            try:
+                target = str(UUID(str(outcome.graph_id)))
+            except ValueError:
+                pass
+        if self._member_targets.get(source, target) != target:
+            target = None  # conflicting targets from multiple recovery points
+        self._member_targets[source] = target
+
     async def _reconcile_group_memberships(
         self, group_outcomes: List[EntraOutcome], snap_items: List[Any],
     ) -> Dict[str, int]:
         from shared.graph_entra import set_group_members
-        return await self._replay_memberships(
+        totals = await self._replay_memberships(
             group_outcomes, snap_items, "/groups", set_group_members, "group_id",
         )
+        # A group made anew has no owner. One that was not deleted keeps the owners it has now.
+        captured = {s.external_id for s in snap_items
+                    if isinstance(raw := (s.extra_data or {}).get("raw"), dict) and raw.get("_owners")}
+        owners = await self._replay_memberships(
+            [o for o in group_outcomes if o.outcome == "created" and o.external_id in captured], snap_items,
+            "/groups", self._add_group_owners, "group_id", relation="owners",
+        )
+        for key in ("added", "failed", "skipped"):
+            totals[key] += owners[key]
+        return totals
+
+    @staticmethod
+    async def _add_group_owners(graph, *, group_id: str, desired_member_ids: List[str], live_member_ids: List[str]) -> Dict[str, int]:
+        from shared.graph_entra import may_appear
+        result = {"added": 0, "failed": 0, "refused": set(), "retry_after": 0.0}
+        for owner in set(desired_member_ids) - set(live_member_ids):
+            try:
+                await graph._post(f"{graph.GRAPH_URL}/groups/{group_id}/owners/$ref",
+                                  {"@odata.id": f"{graph.GRAPH_URL}/directoryObjects/{owner}"})
+                result["added"] += 1
+            except Exception as exc:
+                result["failed"] += 1
+                result["retry_after"] = max(result["retry_after"], _retry_after_seconds(exc) or 0)
+                if not may_appear(exc):
+                    result["refused"].add(owner)
+        return result
 
     async def _reconcile_au_memberships(
         self, au_outcomes: List[EntraOutcome], snap_items: List[Any],
@@ -542,7 +593,7 @@ class EntraRestoreEngine:
 
     async def _replay_memberships(
         self, outcomes: List[EntraOutcome], snap_items: List[Any], collection: str,
-        set_members, id_arg: str,
+        set_members, id_arg: str, relation: str = "members",
     ) -> Dict[str, int]:
         """Add captured missing members after verifying both inventories.
 
@@ -553,6 +604,7 @@ class EntraRestoreEngine:
         """
         totals = {"added": 0, "removed": 0, "failed": 0, "skipped": 0, "preserved": 0,
                   "legacy_additive": 0, "not_captured": 0}
+        work = []
         snap_by_ext = {s.external_id: s for s in snap_items}
         for outcome in outcomes:
             if outcome.outcome in ("failed", "skipped"):
@@ -561,8 +613,8 @@ class EntraRestoreEngine:
             raw = (getattr(snap, "extra_data", None) or {}).get("raw")
             desired = None
             legacy = False
-            if isinstance(raw, dict) and "_members" in raw:
-                desired = self._membership_ids(raw.get("_members"))
+            if isinstance(raw, dict) and f"_{relation}" in raw:
+                desired = self._membership_ids(raw.get(f"_{relation}"))
                 legacy = raw.get("_members_complete") is not True
             if desired is None:
                 not_captured = (collection == "/directory/administrativeUnits"
@@ -570,37 +622,64 @@ class EntraRestoreEngine:
                                 and "_members_complete" not in raw)
                 totals["not_captured" if not_captured else "skipped"] += 1
                 continue
-            try:
-                object_id = str(UUID(outcome.graph_id or outcome.external_id))
-                url = f"{self.graph.GRAPH_URL}{collection}/{object_id}/members"
-                live: set[str] = set()
-                next_links: set[str] = set()
-                complete = False
-                async for page in self.graph._iter_pages(url, params={"$select": "id"}):
-                    member_ids = self._membership_ids(page.get("value"))
-                    if complete or member_ids is None:
-                        raise ValueError("invalid membership page")
-                    live.update(member_ids)
-                    complete = "@odata.nextLink" not in page
+            resolved = set()
+            for original in desired:
+                target = self._member_targets.get(original, original)
+                if target is None:
+                    totals["skipped"] += 1
+                else:
+                    resolved.add(target)
+            work.append((outcome, resolved, legacy, outcome.outcome == "created" or bool(resolved - desired)))
+        # Microsoft answers 404 for a user or group it created seconds ago (3-6 s measured), so a recreated group lost
+        # its members in every restore. Adding again is safe: each pass reads the live members first.
+        from shared.graph_entra import may_appear
+        for wait in (1, 2, 4, 8, 16, 0):
+            again, asked_to_wait = [], 0.0
+            for outcome, desired, legacy, created in work:
+                failed = 1
+                try:
+                    object_id = str(UUID(outcome.graph_id or outcome.external_id))
+                    url = f"{self.graph.GRAPH_URL}{collection}/{object_id}/{relation}"
+                    live: set[str] = set()
+                    next_links: set[str] = set()
+                    complete = False
+                    async for page in self.graph._iter_pages(url, params={"$select": "id"}):
+                        member_ids = self._membership_ids(page.get("value"))
+                        if complete or member_ids is None:
+                            raise ValueError("invalid membership page")
+                        live.update(member_ids)
+                        complete = "@odata.nextLink" not in page
+                        if not complete:
+                            link = page["@odata.nextLink"]
+                            if not isinstance(link, str) or not link or link in next_links:
+                                raise ValueError("invalid membership continuation")
+                            next_links.add(link)
                     if not complete:
-                        link = page["@odata.nextLink"]
-                        if not isinstance(link, str) or not link or link in next_links:
-                            raise ValueError("invalid membership continuation")
-                        next_links.add(link)
-                if not complete:
-                    raise ValueError("membership inventory ended before its final page")
-                # The v1.0 group endpoint may omit service-principal members.
-                # Keep every live link and add only proven missing captured links.
-                result = await set_members(
-                    self.graph, desired_member_ids=sorted(desired | live),
-                    live_member_ids=sorted(live), **{id_arg: object_id},
-                )
-                totals["added"] += result["added"]
-                totals["failed"] += result["failed"]
-                totals["preserved"] += len(live - desired)
-                totals["legacy_additive"] += legacy
-            except Exception:
-                totals["failed"] += 1
+                        raise ValueError("membership inventory ended before its final page")
+                    # The v1.0 group endpoint may omit service-principal members.
+                    # Keep every live link and add only proven missing captured links.
+                    result = await set_members(
+                        self.graph, desired_member_ids=sorted(desired | live),
+                        live_member_ids=sorted(live), **{id_arg: object_id},
+                    )
+                    totals["added"] += result["added"]
+                    asked_to_wait = max(asked_to_wait, result["retry_after"])
+                    totals["failed"] += len(result["refused"])      # Microsoft's last word: not asked again
+                    failed, desired = result["failed"] - len(result["refused"]), desired - result["refused"]
+                    if not (failed and created and wait):
+                        totals["preserved"] += len(live - desired)
+                        totals["legacy_additive"] += legacy
+                except Exception as exc:
+                    created = created and may_appear(exc)
+                    asked_to_wait = max(asked_to_wait, _retry_after_seconds(exc) or 0)
+                if failed and created and wait:
+                    again.append((outcome, desired, legacy, created))
+                else:
+                    totals["failed"] += failed
+            work = again
+            if not work:
+                break
+            await asyncio.sleep(max(wait, min(asked_to_wait, 60)))
         return totals
 
     @staticmethod

@@ -138,3 +138,72 @@ def test_empty_captured_file_still_restores(monkeypatch):
 
     assert len(graph.puts) == 1
     assert graph.puts[0][1] == b""
+
+
+# ── dates: a restored file kept today's date (real tenant, 2026-12-23), the job said COMPLETED ──
+
+CREATED, MODIFIED = "2020-01-02T03:04:05Z", "2021-02-03T04:05:06Z"
+
+
+class _DatedGraph(_FakeGraph):
+    def __init__(self, answers=()):
+        super().__init__()
+        self.answers, self.dates = list(answers), []
+
+    async def _put(self, url, content, headers=None):
+        await super()._put(url, content)
+        return {"id": "new-item", "name": url.split(":/content")[0].rsplit("/", 1)[1], "parentReference": {"driveId": "drive-9"}}
+
+    async def patch_drive_item_file_system_info(self, drive_id, drive_item_id, created_iso=None, modified_iso=None):
+        import httpx
+        status = self.answers.pop(0) if self.answers else 200
+        if status != 200:
+            req = httpx.Request("PATCH", "https://graph.test/v1.0/x")
+            raise httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status, request=req))
+        self.dates.append((drive_id, drive_item_id, created_iso, modified_iso))
+
+
+def _restore_dated(monkeypatch, graph, metadata):
+    from shared import restore_passes
+    main_mod = _load_main()
+    item = _mk_item()
+    item.id, item.extra_data = "row", metadata
+    worker = _mk_worker(main_mod, {item.blob_path: b"bytes"}, monkeypatch)
+
+    async def sleep(_):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    restore_passes.bind_job("job", None)
+    try:
+        failed = asyncio.run(worker._restore_file_to_sharepoint(graph, SimpleNamespace(external_id="site-1"), item))
+        graph.notes = restore_passes.item_notes()
+        return failed, restore_passes.failed_items()
+    finally:
+        restore_passes.bind_job(None, None)
+
+
+@pytest.mark.parametrize("metadata", [
+    {"structured": {"created_at": CREATED, "last_modified_at": MODIFIED}},                   # library files
+    {"file": {"TimeCreated": CREATED, "TimeLastModified": MODIFIED}, "created": "x"},         # files of lists (SharePoint REST)
+    {"raw": {"name": "doc.docx", "createdDateTime": "x", "fileSystemInfo": {"createdDateTime": CREATED, "lastModifiedDateTime": MODIFIED}}},
+])
+def test_a_restored_file_gets_its_original_dates(monkeypatch, metadata):
+    graph = _DatedGraph(answers=[412, 503])
+    failed, named = _restore_dated(monkeypatch, graph, metadata)
+    assert graph.dates == [("drive-9", "new-item", CREATED, MODIFIED)]
+    assert (failed, named) == (0, [])
+
+
+@pytest.mark.parametrize("status", [423, 400])
+def test_a_file_whose_dates_are_refused_is_restored_and_named(monkeypatch, status):
+    """A locked file (423) stays as it is for ever: said in the result, not a failure of the job."""
+    graph = _DatedGraph(answers=[status])
+    failed, named = _restore_dated(monkeypatch, graph, {"structured": {"created_at": CREATED, "last_modified_at": MODIFIED}})
+    assert len(graph.puts) == 1 and failed == (status == 400)
+    assert [(i["name"], i["reason"]) for i in named] == ([("doc.docx", "dates_not_restored: HTTP 400")] if status == 400 else [])
+    assert ["doc.docx (HTTP 423)" in n for n in graph.notes] == ([True] if status == 423 else [])
+
+
+def test_a_backup_without_dates_asks_for_nothing(monkeypatch):
+    graph = _DatedGraph()
+    assert _restore_dated(monkeypatch, graph, {}) == (0, []) and graph.dates == []

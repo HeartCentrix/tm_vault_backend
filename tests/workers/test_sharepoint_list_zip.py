@@ -1,12 +1,16 @@
+import asyncio
 import importlib.util
 import io
 import json
 import os
 import sys
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
+
+import pytest
 
 os.environ.setdefault("ALLOW_DEV_JWT_SECRETS", "true")
 
@@ -141,3 +145,140 @@ async def test_a_single_file_the_storage_does_not_have_is_failed(monkeypatch):
     store = Store(str(uuid4()))
     result, _, _ = await _export(monkeypatch, store, [_file(store, "FILE", "gone.docx", 9)], "ORIGINAL")
     assert (result["exported_count"], result["failed_count"]) == (0, 1)
+
+
+def _template(store, name, **more):
+    """A file of the site definition as the backup stores it: Microsoft lists it and answers 404 for its content."""
+    row = _file(store, "SHAREPOINT_LIST_ITEM", name, 710)
+    row.blob_path, row.extra_data = None, {"list_name": "Web Part Gallery", "ghosted": True,
+                                        "file": {"Length": "710", "CustomizedPageStatus": 1}, **more}
+    return row
+
+
+async def test_a_template_microsoft_hands_out_without_content_is_a_note_not_a_failure(monkeypatch):
+    """VisioWebAccess.dwp made every download of a site PARTIAL, with "Item failure reason unavailable" (2026-12-23)."""
+    from shared.restore_passes import failed_items
+    store = Store(str(uuid4()))
+    store.put("files", "b/Plan.docx", b"PLAN")
+    result, files, manifest = await _export(monkeypatch, store, [
+        _file(store, "FILE", "Plan.docx", 4), _template(store, "VisioWebAccess.dwp")])
+    assert files == {"Site/Plan.docx": b"PLAN"}
+    assert (result["exported_count"], result["failed_count"], failed_items()) == (1, 0, [])
+    [note] = result["manual_actions"]
+    assert "VisioWebAccess.dwp" in note and "Microsoft" in note
+    assert {i["name"]: i["status"] for i in manifest["items"]} == {"Plan.docx": "success", "VisioWebAccess.dwp": "no_content"}
+
+
+@pytest.mark.parametrize("row", [
+    pytest.param({"ghosted": False}, id="not marked"),
+    pytest.param({"file": {"Length": "710", "CustomizedPageStatus": 2}}, id="customized"),      # rows of older builds
+    pytest.param({"file": {"Length": "710"}}, id="not said"),
+    pytest.param({"file": None}, id="no metadata"),
+])
+async def test_a_file_that_was_never_stored_is_failed_and_named_with_its_reason(monkeypatch, row):
+    from shared.restore_passes import failed_items
+    store = Store(str(uuid4()))
+    store.put("files", "b/Plan.docx", b"PLAN")
+    result, _, _ = await _export(monkeypatch, store, [
+        _file(store, "FILE", "Plan.docx", 4), _template(store, "Missing.docx", **row)])
+    assert (result["exported_count"], result["failed_count"], result["manual_actions"]) == (1, 1, [])
+    assert [(i["name"], i["reason"]) for i in failed_items()] == [("Missing.docx", "its content is not in the backup")]
+
+
+async def test_a_template_the_backup_has_content_for_is_handed_out(monkeypatch):
+    store = Store(str(uuid4()))
+    row = _template(store, "VisioWebAccess.dwp")
+    row.blob_path = "b/VisioWebAccess.dwp"
+    store.put("sharepoint", row.blob_path, b"x" * 710)
+    result, files, _ = await _export(monkeypatch, store, [row])
+    assert files == {"Site/VisioWebAccess.dwp": b"x" * 710} and result["manual_actions"] == []
+
+
+def _restore_main(monkeypatch):
+    path = Path(__file__).resolve().parents[2] / "workers" / "restore-worker" / "main.py"
+    monkeypatch.syspath_prepend(str(path.parent))
+    spec = importlib.util.spec_from_file_location("rw_templates", path)
+    main = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, main)
+    spec.loader.exec_module(main)
+    return main
+
+
+async def test_the_download_job_says_which_templates_it_left_out(monkeypatch):
+    main = _restore_main(monkeypatch)
+    import group_post_export
+    from shared.azure_storage import azure_storage_manager
+    store = Store(str(uuid4()))
+    store.put("files", "b/Plan.docx", b"PLAN")
+
+    async def same(session, items):
+        return items
+
+    async def ensure_container(_):
+        pass
+    monkeypatch.setattr(group_post_export, "with_attachments", same)
+    store.ensure_container = ensure_container
+    for name in ("get_default_shard", "get_shard_by_index", "get_shard_for_resource"):
+        monkeypatch.setattr(azure_storage_manager, name, lambda *_: store)
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id, worker._export_semaphore, worker._export_wait_marker = "test", asyncio.Semaphore(1), lambda _: None
+    result = await worker.export_as_zip(None, [_file(store, "FILE", "Plan.docx", 4), _template(store, "VisioWebAccess.dwp")],
+                                        {"jobId": "job", "snapshotIds": ["snapshot"]}, {"exportFormat": "ZIP"})
+    assert (result["exported_count"], result["failed_count"]) == (1, 0)
+    assert "VisioWebAccess.dwp" in result["manual_actions"][0]
+
+
+@pytest.mark.parametrize("kind", ["IN_PLACE", "CROSS_RESOURCE", "only templates"])
+async def test_a_restore_leaves_templates_without_content_out_and_says_so(monkeypatch, kind):
+    main = _restore_main(monkeypatch)
+    store = Store(str(uuid4()))
+    rows = [_template(store, "VisioWebAccess.dwp")] + ([] if kind == "only templates" else [_file(store, "FILE", "Plan.docx", 4)])
+    job = SimpleNamespace(status=main.JobStatus.QUEUED, progress_pct=0, created_at=None)
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def get(self, *_):
+            return job
+
+        async def commit(self):
+            pass
+        rollback = commit
+    worker = main.RestoreWorker.__new__(main.RestoreWorker)
+    worker.worker_id, worker.semaphore = "test", asyncio.Semaphore(1)
+    seen, ended = [], []
+
+    async def fetch(*_, **__):
+        return rows
+
+    async def restore(session, items, message, spec):
+        seen.extend(i.name for i in items)
+        main.item_noted("file(s) of a kind", "a.txt")
+        return {"restored_count": len(items), "failed_count": 0}
+
+    async def status(session, job_id, state, result=None, error_message=None):
+        ended.append((state.value, (result or {}).get("manual_actions"), error_message))
+
+    async def quiet(*_, **__):
+        return None
+    monkeypatch.setattr(main, "async_session_factory", Session)
+    worker.fetch_snapshot_items, worker.update_job_status, worker.log_audit_event = fetch, status, quiet
+    worker.restore_in_place = worker.restore_cross_resource = restore
+
+    async def failure(session, job_id, error, **_):
+        ended.append(("FAILED", None, str(error)))
+        return True
+    worker.handle_restore_failure = failure
+    with pytest.raises(ValueError) if kind == "only templates" else nullcontext():      # the job is saved, then raised to the log
+        await worker.process_restore_message({"jobId": str(uuid4()), "restoreType": "IN_PLACE" if kind == "only templates" else kind})
+    state, notes, error = ended[-1]
+    if kind == "only templates":      # nothing to restore: the reason is the note
+        assert (seen, state) == ([], "FAILED") and "VisioWebAccess.dwp" in error
+    else:
+        assert (seen, state) == (["Plan.docx"], "COMPLETED")
+        assert "VisioWebAccess.dwp" in notes[0] and "Microsoft" in notes[0]
+        assert notes[1:] == ["1 file(s) of a kind: a.txt."]      # what a handler left out without a failure

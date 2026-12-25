@@ -52,6 +52,7 @@ except ImportError:
 
 from shared.worker_logging import ensure_worker_stdout_logging  # noqa: E402
 from shared import provider_error, resource_progress  # noqa: E402
+from shared.capture_gaps import CaptureGaps, KEY as CAPTURE_GAPS_KEY, merged as merged_gaps, persistent  # noqa: E402
 from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
 from shared.cursor_rewind import may_move_cursor
 
@@ -4472,7 +4473,7 @@ async def _unseen_contact_tombstones(snapshot, seen_ids) -> List[tuple]:
             if not deleted and ext not in seen_ids and folder not in ("Deleted Items", "Recoverable Items")]
 
 
-async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapshot_id, rows, win_start, win_end):
+async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapshot_id, rows, win_start, win_end, listed=None):
     """Deletion rows for occurrences a recurring series no longer has, and for a deleted series.
 
     Deleting one occurrence can reach the delta only as the re-expanded series (Railway 2026-11-06: 131
@@ -4480,8 +4481,10 @@ async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapsh
     For every series this run's rows touch (live occurrences, or @removed ids whose stored row names one),
     the series' /instances over the view window is its authoritative occurrence list: a stored live
     occurrence inside the window it omits is deleted; a 404 on the master means the whole series (master and
-    every occurrence) is. Any other Graph error leaves that series alone."""
-    run_ids = {r[2] for r in rows}
+    every occurrence) is. Any other Graph error leaves that series alone.
+    ``listed``: every id of a view this run read completely. Only a series with a stored day missing there is asked for, and
+    a 404 leaves it alone too: the view shows it, so it is there (a calendar somebody shared, say)."""
+    run_ids = listed or {r[2] for r in rows}
     series = {r[3].get("seriesMasterId") for r in rows if r[3].get("seriesMasterId") and not r[3].get("is_deleted")}
     removed = [r[2] for r in rows if r[3].get("is_deleted")]
     if not series and not removed:
@@ -4510,8 +4513,13 @@ async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapsh
                AND si.external_id IN (SELECT external_id FROM members)
              ORDER BY si.external_id, si.created_at DESC"""),
             {"r": resource_id, "cur": snapshot_id, "series": sorted(series), "removed": removed})).all()
+
+    def unlisted(s):
+        # occurrences only, strictly inside the window by date (start is in the event's own time zone)
+        return (not s.is_deleted and s.external_id != s.series and s.external_id not in run_ids
+                and win_start[:10] < (s.start or "")[:10] < win_end[:10])
     out = []
-    for sid in sorted({s.series for s in stored if not s.is_deleted}):
+    for sid in sorted({s.series for s in stored if (unlisted(s) if listed else not s.is_deleted)}):
         try:
             instances = {i.get("id") async for page in graph_client._iter_pages(
                 f"{graph_client.GRAPH_URL}/users/{user_id}/events/{sid}/instances"
@@ -4519,15 +4527,13 @@ async def _calendar_series_tombstones(graph_client, user_id, resource_id, snapsh
                 for i in page.get("value", []) or []}
             gone = False
         except Exception as e:
-            if getattr(getattr(e, "response", None), "status_code", None) != 404:
+            if listed or getattr(getattr(e, "response", None), "status_code", None) != 404:
                 continue
             instances, gone = set(), True
         for s in stored:
             if s.series != sid or s.is_deleted or s.external_id in run_ids:
                 continue
-            # occurrences only, strictly inside the window by date (start is in the event's own time zone)
-            in_window = s.external_id != sid and win_start[:10] < (s.start or "")[:10] < win_end[:10]
-            if gone or (in_window and s.external_id not in instances):
+            if gone or (unlisted(s) and s.external_id not in instances):
                 out.append(("CALENDAR_EVENT", s.name, s.external_id,
                             {"raw": {"id": s.external_id, "@removed": {"reason": "deleted"}},
                              "removed": True, "is_deleted": True, "removed_reason": "series"},
@@ -5262,14 +5268,11 @@ _SHAREPOINT_CATALOG_MARKER = "/_catalogs/"
 
 
 def is_ghosted_catalog_file(
-    server_relative_url: Optional[str], exc: BaseException,
+    server_relative_url: Optional[str], exc: BaseException, file_info: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Classify a possible template-backed catalog file for diagnostics only.
-
-    A catalog path and404cannot distinguish unavailable content from a
-    template-backed file. This classification never proves backup coverage.
-    """
-    if _SHAREPOINT_CATALOG_MARKER not in (server_relative_url or ""):
+    """A template file of SharePoint itself: under _catalogs, no usable content, and SharePoint says nobody changed it
+    (CustomizedPageStatus 1). Customers keep page designs of their own there (2, or 0): those are failures."""
+    if _SHAREPOINT_CATALOG_MARKER not in (server_relative_url or "") or (file_info or {}).get("CustomizedPageStatus") != 1:
         return False
     response = getattr(exc, "response", None)
     # Template-served gallery files 404, or stream a body whose length differs from the
@@ -5280,16 +5283,19 @@ def is_ghosted_catalog_file(
 
 def record_sp_rest_failure(
     stats: Dict[str, Any], server_relative_url: Optional[str],
-    exc: BaseException,
+    exc: BaseException, file_info: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Count missing required bytes, separating possible catalog templates.
+    """Count missing required bytes, separating catalog templates and catalog files Microsoft does not have.
 
     Both buckets count toward incomplete coverage; neither advances a drive
     delta cursor because this is the independent REST list traversal.
     """
-    if is_ghosted_catalog_file(server_relative_url, exc):
+    if is_ghosted_catalog_file(server_relative_url, exc, file_info):
         stats["rest_ghosted"] = int(stats.get("rest_ghosted", 0) or 0) + 1
         return "ghosted"
+    if (_SHAREPOINT_CATALOG_MARKER in (server_relative_url or "")
+            and getattr(getattr(exc, "response", None), "status_code", None) == 404):
+        return "refused"   # listed, and Microsoft says it is not there: its last word, named on the run
     stats["rest_fail"] = int(stats.get("rest_fail", 0) or 0) + 1
     return "failed"
 
@@ -6219,12 +6225,14 @@ def _sp_content_key(file_info: Any) -> Optional[tuple]:
 
 def _reusable_sp_copy(previous: Optional[Dict[str, Any]], version: Optional[str], file_info: Any = None) -> bool:
     """Reuse the previous restore point's copy of the same version: stored bytes, or a ghosted file that has
-    no content stream (retried 28,660 times in TM's 30 days). A copy that failed before is tried again.
+    no content stream (retried 28,660 times in TM's 30 days). A copy that failed before is tried again, and so is a
+    file older builds called ghosted without SharePoint saying it is untouched.
     Stored bytes are also reused when only the item version moved and the content did not (SharePoint
     re-stamped Site Assets' __siteIcon__ on 6 sites in one second, Railway 2026-11-06)."""
     if not previous:
         return False
-    if version and previous.get("row_version") == version and (previous.get("blob_path") or previous.get("ghosted")):
+    ghosted = previous.get("ghosted") and (previous.get("file") or {}).get("CustomizedPageStatus") == 1
+    if version and previous.get("row_version") == version and (previous.get("blob_path") or ghosted):
         return True
     key = _sp_content_key(file_info)
     return bool(key and previous.get("blob_path") and _sp_content_key(previous.get("file")) == key)
@@ -11106,6 +11114,7 @@ class BackupWorker:
                         calendar_state.get("calendar_events_swept_at") or {}
                     )
                     new_swept_map: Dict[str, str] = {}
+                    _whole_views: Set[str] = set()     # calendars read completely, without a cursor
 
                     # 1) Enumerate calendars owned by the user.
                     try:
@@ -11280,6 +11289,8 @@ class BackupWorker:
                         # this run missed.
                         if cal_delta_link and not cal_stream_failed:
                             new_delta_map[cal_id] = cal_delta_link
+                        if not (saved_delta and is_default) and not cal_stream_failed:
+                            _whole_views.add(cal_id)
 
                         # A resumed delta reports a deleted occurrence as its re-expanded series and a
                         # deleted series as bare @removed ids: tombstone what the series no longer has.
@@ -11348,6 +11359,7 @@ class BackupWorker:
 
                     # Unchanged events already stored need no new row (sub-calendar re-pulls,
                     # events sweep). A failed lookup stores everything, as before.
+                    _listed = {r[2] for r in out_rows}
                     _keyed = [r[2] for r in out_rows if ((r[3] or {}).get("raw") or {}).get("changeKey")]
                     if _keyed and not full_calendar:
                         try:
@@ -11360,6 +11372,23 @@ class BackupWorker:
                         except Exception as _ue:
                             print(f"[{self.worker_id}]   [USER_CALENDAR] unchanged-event check failed: "
                                   f"{type(_ue).__name__}: {_ue}")
+
+                    # A calendar read without a cursor does not say which days a changed series lost (moved as a
+                    # whole, one day deleted): they stayed in every later restore point.
+                    _changed_series = [
+                        (*r[:3], {"seriesMasterId": r[3].get("seriesMasterId") or r[2]}) for r in out_rows
+                        if r[3].get("calendarId") in _whole_views and not r[3].get("is_deleted")
+                        and (r[3].get("seriesMasterId") or r[3].get("type") == "seriesMaster")
+                    ]
+                    if _changed_series and snapshot is not None and _records_deletion("CALENDAR_EVENT", {"is_deleted": True}):
+                        try:
+                            out_rows.extend(await _calendar_series_tombstones(
+                                graph_client, user_id, resource.id, snapshot.id, _changed_series, win_start, win_end,
+                                listed=_listed,
+                            ))
+                        except Exception as _ste:
+                            print(f"[{self.worker_id}]   [USER_CALENDAR] series deletion check failed: "
+                                  f"{type(_ste).__name__}: {_ste}")
 
                     _cal_retry = await _capture_calendar_cancellations(graph_client, user_id, out_rows)
                     if _cal_retry and snapshot is not None:
@@ -19452,6 +19481,40 @@ class BackupWorker:
         snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), **note}
         return True
 
+    async def _note_gaps(self, snapshot, gaps, scope: str = "") -> None:
+        """Name ``gaps`` (shared/capture_gaps) on the snapshot; what is owed settles it PARTIAL. ``scope``: the shard or step
+        that found them, whose repeated note replaces its first one, also with nothing. The row is locked: shards add to
+        one note."""
+        if snapshot is None or not (gaps.note() or scope in ((getattr(snapshot, "extra_data", None) or {}).get("capture_gap_scopes") or {})):
+            return
+        async with async_session_factory() as s:
+            from shared.copy_workflow import verify_copy_resume
+            if not await verify_copy_resume(s):
+                raise ChatCatalogueWorkLeaseMoved("copy resume ownership moved before the note of a gap")
+            stored = await s.scalar(text("SELECT extra_data FROM snapshots WHERE id = :sid FOR NO KEY UPDATE"), {"sid": str(snapshot.id)})
+            stored = (json.loads(stored) if isinstance(stored, str) else stored) or {}
+            scopes, owed = dict(stored.get("capture_gap_scopes") or {}), dict(stored.get("capture_gap_owed") or {})
+            # A partial reason of somebody else stays in front of ours. (By scope: jsonb keeps no order.)
+            ours = "; ".join(owed[key] for key in sorted(owed))
+            known = stored.get(SNAPSHOT_DEGRADED_REASON_KEY) or (getattr(snapshot, "extra_data", None) or {}).get(SNAPSHOT_DEGRADED_REASON_KEY)
+            reason = str(known or "").removesuffix(ours).removesuffix("; ")
+            scopes.pop(scope, None), owed.pop(scope, None)
+            if gaps.note():
+                scopes[scope] = gaps.note()[CAPTURE_GAPS_KEY]
+            if gaps.owed:
+                names = [name for row in scopes[scope].values() for name in row["names"]]
+                owed[scope] = f"{gaps.owed} part(s) not captured, asked for again by the next backup: {', '.join(names)}"[:300]
+            note = {"capture_gap_scopes": scopes, CAPTURE_GAPS_KEY: merged_gaps(scopes.values()), "capture_gap_owed": owed,
+                    SNAPSHOT_DEGRADED_REASON_KEY: "; ".join(filter(None, [reason, *(owed[key] for key in sorted(owed))]))}
+            gone = [key for key, value in note.items() if not value]
+            note = {key: value for key, value in note.items() if value}
+            await s.execute(text("UPDATE snapshots SET extra_data = ((COALESCE(extra_data::jsonb, '{}'::jsonb) - CAST(:gone AS text[])) "
+                                 "|| CAST(:note AS jsonb))::json WHERE id = :sid"),
+                            {"sid": str(snapshot.id), "note": json.dumps(note), "gone": gone})
+            await s.commit()
+        # The terminal write persists the in-memory extra_data, not row-only keys.
+        snapshot.extra_data = {**{k: v for k, v in (getattr(snapshot, "extra_data", None) or {}).items() if k not in gone}, **note}
+
     async def _refused_hidden_folder(self, graph_client, user_id, snapshot, folder_tree, fid, exc) -> bool:
         """True, and named in the snapshot's details, when Microsoft refuses to read a hidden folder: ``exc``, and the
         same answer when the folder is asked again from its start (so a dead cursor is not a refusal). Such a folder was
@@ -23769,6 +23832,9 @@ class BackupWorker:
                         .where(current.id == snapshot.id).scalar_subquery(),
                     Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL,
                                          SnapshotStatus.FAILED]))
+                # Plan each call with its real names: the general plan PostgreSQL may take from the sixth call on compares
+                # every row with each of the 10,000 names (15-38 s a call instead of 0.1-0.5 s, no table statistics yet).
+                await session.execute(text("SET LOCAL plan_cache_mode = force_custom_plan"))
                 for id_chunk in iter_hydration_chunks(wanted):
                     priors = (await session.execute(select(
                         SnapshotItem.external_id, SnapshotItem.blob_path,
@@ -32409,6 +32475,7 @@ class BackupWorker:
         # (site id, list id) whose REST read or a row failed this run: not marked complete, so a PARTIAL
         # snapshot's next run re-reads only these lists (_previous_sp_lists).
         sp_lists_incomplete: Set[Tuple[str, str]] = set()
+        refused_files = CaptureGaps()
         # Files whose last occurrence in this turn's listing is a deletion (_replace_older_file_row).
         snapshot._listed_deleted = set()
         _sp_earlier_files = await _stored_by_an_earlier_turn(snapshot.id, "FILE")
@@ -32949,6 +33016,8 @@ class BackupWorker:
                       f"{type(exc).__name__}: {exc}")
             if work.get("failed"):
                 sp_lists_incomplete.add((work["site_id"], work["lst_id"]))
+            if work.get("refused"):
+                refused_files.add(work["refused"], kind="part_not_read_404")
 
         # --- Orchestrate --------------------------------------------------
         # Drive consumers: big pool — each one blocks on self.backup_semaphore
@@ -32977,6 +33046,7 @@ class BackupWorker:
             if isinstance(result, BaseException):
                 stats["enum_fail"] += 1
                 logger.warning("SharePoint producer failed: %s", type(result).__name__)
+        await self._note_gaps(snapshot, refused_files, f"{(_PARTITION_LEASE_CTX.get() or {}).get('partition_id') or 'site'} lists")
         if _sp_owns_inventory:
             try:
                 await self._mark_sp_lists_complete(snapshot.id, sp_lists_incomplete)
@@ -33355,13 +33425,17 @@ class BackupWorker:
                     content_hash = None
                     # Record possible template-backed files separately; missing
                     # required bytes still leave incomplete coverage.
-                    if record_sp_rest_failure(stats, srv_rel, exc) == "ghosted":
+                    kind = record_sp_rest_failure(stats, srv_rel, exc, file_info)
+                    if kind == "ghosted":
                         ghosted = True
                         print(f"[{self.worker_id}]   [SP_LIST_GHOSTED] "
                               f"{site_label}/{display}/{name}: no content "
                               f"stream — metadata captured; required "
                               f"content remains unavailable")
+                    elif kind == "refused":
+                        work["refused"] = srv_rel
                     else:
+                        work["failed"] = True   # the list is incomplete: re-read next run
                         print(f"[{self.worker_id}]   [SP_LIST_STREAM FAIL] "
                               f"{site_label}/{display}/{name}: "
                               f"{type(exc).__name__}: {exc}")

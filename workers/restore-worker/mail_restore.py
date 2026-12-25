@@ -900,6 +900,7 @@ class MailRestoreEngine:
         (rehearsal 2026-12). Re-raises the last HTTP error when spent."""
         budget = ProviderReadBudget(max_attempts=settings.MAIL_RESTORE_MAX_RETRIES,
                                     max_wait=900.0, max_elapsed=1800.0, max_throttle_attempts=64)
+        conflicts = 0
         while True:
             try:
                 return await call()
@@ -907,13 +908,17 @@ class MailRestoreEngine:
                 if not _resendable(e, idempotent=resend_5xx):
                     raise
                 status = getattr(getattr(e, "response", None), "status_code", None)
+                if status == 412:   # it overlapped one short write of Exchange, not load: throttling uses up none of its tries
+                    if conflicts == settings.MAIL_RESTORE_MAX_RETRIES:
+                        raise
+                    conflicts += 1
+                    await asyncio.sleep(0.5 * conflicts)
+                    continue
                 try:
                     delay = budget.retry_delay(ProviderReadError(
                         "mail_restore", status=status, retry_after=_retry_after_seconds(e)))
                 except ProviderReadError:
                     raise e from None
-                if status == 412:   # it overlapped one short write of Exchange, not load
-                    delay = 0.5 * (budget.attempts + 1)
                 budget.attempts += 1
                 await asyncio.sleep(delay)
 

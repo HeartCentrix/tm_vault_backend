@@ -134,6 +134,26 @@ async def test_metadata_only_etag_bump_reuses_the_stored_copy(store, bw, monkeyp
     assert row.extra_data["raw"]["eTag"] == '"{A},3"'
 
 
+async def test_the_search_for_stored_copies_is_planned_with_its_real_names(store, bw, monkeypatch):
+    """Without it PostgreSQL may take one general plan from the sixth call on, which compares every row with each of the
+    10,000 names of a call: 15 to 38 s a call instead of 0.1 to 0.5 s (100,000 files, database without statistics)."""
+    from sqlalchemy import event, text
+    engine, seen = store.engine.sync_engine, []
+
+    def look(conn, cursor, statement, *_):
+        if "FROM snapshot_items" in statement and "ORDER BY snapshot_items.created_at DESC" in statement:
+            seen.append(conn.exec_driver_sql("SHOW plan_cache_mode").scalar())
+    event.listen(engine, "before_cursor_execute", look)
+    try:
+        streamed, row = await _full_after_prior_backup(store, bw, monkeypatch)
+    finally:
+        event.remove(engine, "before_cursor_execute", look)
+    assert seen == ["force_custom_plan"]
+    assert streamed == [] and (row.blob_path, row.content_checksum) == ("previous/file-1", "sha-previous")
+    async with store.factory() as session:      # the connection goes back to the pool as it was
+        assert await session.scalar(text("SHOW plan_cache_mode")) == "auto"
+
+
 async def test_renamed_and_moved_file_reuses_bytes_under_its_new_name_and_path(store, bw, monkeypatch):
     new_parent = {"driveId": "drive-A", "path": "/drives/drive-A/root:/New"}
     streamed, row = await _full_after_prior_backup(store, bw, monkeypatch, eTag='"{A},4"', name="new.txt",
@@ -357,6 +377,10 @@ async def test_full_backup_reuses_files_stored_by_more_earlier_runs_than_the_bin
             "WHERE resource_id = :r) s, LATERAL json_build_object('id', 'f-' || s.rn, 'name', 'f-' || s.rn, "
             "'size', 1024, 'eTag', 'version-1', 'parentReference', json_build_object('driveId', 'drive-A')) src"),
             {"t": store.tenant, "b": store.backend, "r": store.resource})
+        # A real database counts its rows by itself, but once a minute. Whenever that came late here, PostgreSQL took the
+        # tables for empty and one search needed 22 s: the test ran 13 or 103 s, on a busy machine into its limit of 120 s.
+        await session.execute(text("ANALYZE snapshots"))
+        await session.execute(text("ANALYZE snapshot_items"))
     env = await setup_worker(store, bw, monkeypatch, [file_item(f"f-{g}") for g in range(1, n + 1)])
     streamed = []
 

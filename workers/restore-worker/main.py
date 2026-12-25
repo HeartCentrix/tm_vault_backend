@@ -18,10 +18,11 @@ import hashlib
 import tempfile
 from datetime import datetime, timedelta, timezone
 from collections import Counter
-from typing import Dict, List, Any, Optional, Tuple, NamedTuple
+from typing import Dict, List, Any, Optional, Sequence, Tuple, NamedTuple
 from pathlib import Path
 from time import monotonic
 from contextlib import asynccontextmanager, suppress
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aio_pika
 from aio_pika import Message, IncomingMessage
 import httpx
@@ -46,7 +47,8 @@ from shared.graph_client import GraphClient
 from shared.worker_logging import ensure_worker_stdout_logging
 from shared.multi_app_manager import multi_app_manager
 from shared.restore_passes import (ThrottlePasses, bind_job, current_job_id, failed_items, item_done, item_failed,
-                                   job_resumed, report_progress, restore_day, restore_key, resumed_since, with_restore_key)
+                                   item_noted, item_notes, job_resumed, report_progress, restore_day, restore_key,
+                                   resumed_since, with_restore_key)
 from shared.power_bi_client import PowerBIClient
 from shared.power_platform_client import PowerPlatformClient
 from shared.azure_storage import azure_storage_manager, with_item_resource
@@ -609,6 +611,97 @@ def _series_children_restored_by_master(items, raw_of):
                if it.item_type == "CALENDAR_EVENT" and (raw_of(it) or {}).get("type") == "seriesMaster"}
     return {it.id for it in items
             if it.item_type == "CALENDAR_EVENT" and (raw_of(it) or {}).get("seriesMasterId") in masters}
+
+
+def _all_day_in_series_zone(series: dict, payload: dict) -> dict:
+    """``payload`` of an all-day series, or of an all-day day of it, with its midnights in the time zone the series repeats
+    in. Microsoft answers them as midnight UTC; sent back like that with another zone in the recurrence, every day of the
+    series became two or three days long (real tenant, 2026-12-24)."""
+    zone = ((series.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
+    if not zone or "://" in zone or not payload.get("isAllDay"):    # tzone://...: a zone only Outlook knows
+        return payload
+    return {**payload, **{k: {**payload[k], "timeZone": zone} for k in ("start", "end") if payload.get(k)}}
+
+
+# A time zone somebody made himself. Microsoft hands it out like this and refuses it back (400, real tenant 2026-12-25).
+_LOST_ZONE = "tzone://Microsoft/Custom"
+
+# Windows' names (Microsoft 365 uses them) of the zones that changed their clock at any time since 2015, after Unicode's
+# windowsZones list. Present names only: the image has no zone files for old ones (Europe/Kiev).
+_CLOCK_CHANGING_ZONES = {
+    "AUS Eastern Standard Time": "Australia/Sydney", "Alaskan Standard Time": "America/Anchorage", "Alberta Standard Time": "America/Edmonton",
+    "Aleutian Standard Time": "America/Adak", "Altai Standard Time": "Asia/Barnaul", "Astrakhan Standard Time": "Europe/Astrakhan",
+    "Atlantic Standard Time": "America/Halifax", "Azerbaijan Standard Time": "Asia/Baku", "Azores Standard Time": "Atlantic/Azores",
+    "British Columbia Standard Time": "America/Vancouver", "Cen. Australia Standard Time": "Australia/Adelaide",
+    "Central Brazilian Standard Time": "America/Cuiaba", "Central Europe Standard Time": "Europe/Budapest",
+    "Central European Standard Time": "Europe/Warsaw", "Central Standard Time": "America/Chicago",
+    "Central Standard Time (Mexico)": "America/Mexico_City", "Chatham Islands Standard Time": "Pacific/Chatham",
+    "Cuba Standard Time": "America/Havana", "E. Europe Standard Time": "Europe/Chisinau", "E. South America Standard Time": "America/Sao_Paulo",
+    "Easter Island Standard Time": "Pacific/Easter", "Eastern Standard Time": "America/New_York", "Eastern Standard Time (Mexico)": "America/Cancun",
+    "Egypt Standard Time": "Africa/Cairo", "FLE Standard Time": "Europe/Kyiv", "Fiji Standard Time": "Pacific/Fiji",
+    "GMT Standard Time": "Europe/London", "GTB Standard Time": "Europe/Bucharest", "Greenland Standard Time": "America/Nuuk",
+    "Haiti Standard Time": "America/Port-au-Prince", "Iran Standard Time": "Asia/Tehran", "Israel Standard Time": "Asia/Jerusalem",
+    "Jordan Standard Time": "Asia/Amman", "Lord Howe Standard Time": "Australia/Lord_Howe", "Magadan Standard Time": "Asia/Magadan",
+    "Magallanes Standard Time": "America/Punta_Arenas", "Manitoba Standard Time": "America/Winnipeg", "Middle East Standard Time": "Asia/Beirut",
+    "Montevideo Standard Time": "America/Montevideo", "Morocco Standard Time": "Africa/Casablanca", "Mountain Standard Time": "America/Denver",
+    "Mountain Standard Time (Mexico)": "America/Mazatlan", "N. Central Asia Standard Time": "Asia/Novosibirsk",
+    "Namibia Standard Time": "Africa/Windhoek", "New Zealand Standard Time": "Pacific/Auckland", "Newfoundland Standard Time": "America/St_Johns",
+    "Norfolk Standard Time": "Pacific/Norfolk", "North Korea Standard Time": "Asia/Pyongyang", "Pacific SA Standard Time": "America/Santiago",
+    "Pacific Standard Time": "America/Los_Angeles", "Pacific Standard Time (Mexico)": "America/Tijuana", "Paraguay Standard Time": "America/Asuncion",
+    "Qyzylorda Standard Time": "Asia/Qyzylorda", "Romance Standard Time": "Europe/Paris", "Saint Pierre Standard Time": "America/Miquelon",
+    "Sakhalin Standard Time": "Asia/Sakhalin", "Samoa Standard Time": "Pacific/Apia", "Sao Tome Standard Time": "Africa/Sao_Tome",
+    "Saratov Standard Time": "Europe/Saratov", "South Sudan Standard Time": "Africa/Juba", "Sudan Standard Time": "Africa/Khartoum",
+    "Syria Standard Time": "Asia/Damascus", "Tasmania Standard Time": "Australia/Hobart", "Tomsk Standard Time": "Asia/Tomsk",
+    "Tonga Standard Time": "Pacific/Tongatapu", "Transbaikal Standard Time": "Asia/Chita", "Turkey Standard Time": "Europe/Istanbul",
+    "Turks And Caicos Standard Time": "America/Grand_Turk", "US Eastern Standard Time": "America/Indiana/Indianapolis",
+    "Ulaanbaatar Standard Time": "Asia/Ulaanbaatar", "Venezuela Standard Time": "America/Caracas", "Volgograd Standard Time": "Europe/Volgograd",
+    "W. Europe Standard Time": "Europe/Berlin", "W. Mongolia Standard Time": "Asia/Hovd", "West Bank Standard Time": "Asia/Hebron",
+    "Yukon Standard Time": "America/Whitehorse",
+}
+
+
+def _series_zone(event: dict) -> str:
+    return ((event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone") or ""
+
+
+def _zone_that_fits(series: dict, starts: List[dict], zones: List[str]) -> Optional[str]:
+    """The first of ``zones`` (Windows names) that explains the days of a series whose own zone is lost: on its first day's
+    date, every day at the same time of day, also right before and after a clock change. Without a clock change between
+    its days nothing tells the zones apart: None."""
+    starts = [series.get("start"), *starts]
+    if not all(at and at.get("dateTime") and at.get("timeZone") == "UTC" for at in starts):     # Microsoft's answer to the backup
+        return None
+    days = [datetime.fromisoformat(at["dateTime"][:19]).replace(tzinfo=timezone.utc) for at in starts]
+    for name in zones:
+        try:
+            zone = ZoneInfo(_CLOCK_CHANGING_ZONES.get(name, name))
+        except (ZoneInfoNotFoundError, ValueError, OSError):     # not in the list, or no zone data on this machine
+            continue
+        local = [day.astimezone(zone) for day in sorted(days)]
+        if (len({day.time() for day in local}) == 1 and str(days[0].astimezone(zone).date()) == series["recurrence"]["range"].get("startDate")
+                and any(a.utcoffset() != b.utcoffset() and (b - a).days <= 14 for a, b in zip(local, local[1:]))):
+            return name
+    return None
+
+
+def _occurrence_day(event: dict) -> Optional[str]:
+    """The date a day of a series was first planned for, however it was moved: the end of its occurrenceId."""
+    found = re.fullmatch(r"OID\..+\.(\d{4}-\d\d-\d\d)", event.get("occurrenceId") or "", re.S)
+    return found[1] if found else None
+
+
+# What a changed day can have of its own. Attendees are left out as for every restored event: they would be invited.
+_CHANGED_DAY_FIELDS = ("subject", "body", "location", "locations", "isAllDay", "showAs", "importance", "sensitivity",
+                       "categories", "isReminderOn", "reminderMinutesBeforeStart")
+
+
+def _changed_day_payload(day: dict, series: dict) -> dict:
+    """The PATCH that makes an occurrence of the restored series the changed ``day`` of the backup."""
+    payload = _all_day_in_series_zone(series, _afi_transform_event_for_restore(day))
+    changes = {k: payload[k] for k in _CHANGED_DAY_FIELDS if k in day and day[k] != series.get(k)}
+    if "body" in day and any(day.get(k) != series.get(k) for k in ("attendees", "organizer")):
+        changes["body"] = payload["body"]   # its text names who was invited to this day
+    return {**changes, "start": payload["start"], "end": payload["end"]}
 
 
 def _ics_recurrence_rule(event: dict, start_ics: str, start_tz: str) -> Optional[str]:
@@ -1612,6 +1705,15 @@ class RestoreWorker:
                         if not items_to_restore:
                             raise ValueError("No snapshot items found to restore")
 
+                    from file_export import listed_without_content, without_content_note
+                    templates = []
+                    if restore_type in ("IN_PLACE", "CROSS_USER", "CROSS_RESOURCE"):   # a download names them in its manifest too
+                        templates = [it for it in items_to_restore if listed_without_content(it)]
+                        if templates:
+                            items_to_restore = [it for it in items_to_restore if not listed_without_content(it)]
+                            if not items_to_restore:
+                                raise ValueError(without_content_note([it.name for it in templates]))
+
                     # Route to appropriate restore handler
                     handlers = {
                         "IN_PLACE": self.restore_in_place,
@@ -1645,6 +1747,9 @@ class RestoreWorker:
                     # computed `failed` was never read. Partial runs now carry
                     # done_with_errors on job.result; the download endpoint
                     # serves a partial export file as before.
+                    notes = [*([without_content_note([it.name for it in templates])] if templates else []), *item_notes()]
+                    if notes and isinstance(result, dict):
+                        result["manual_actions"] = [*(result.get("manual_actions") or []), *notes]
                     if failed_items() and isinstance(result, dict):
                         result["failed_items"] = failed_items()   # the first FAILED_ITEMS_CAP, named
                     if provider_error.noted(job_id) and isinstance(result, dict):
@@ -2601,6 +2706,7 @@ class RestoreWorker:
             # Re-run after a worker restart: events its first run created carry their restore key.
             events_done = await self._restored_event_keys(graph_client, resource) if job_resumed() and any(
                 it.item_type == "CALENDAR_EVENT" for it in resource_items) else {}
+            changed_days = await self._changed_days_by_series(session, resource, resource_items, message, spec)
             passes = ThrottlePasses(resource_items)
             async for item in passes:
                 try:
@@ -2610,39 +2716,44 @@ class RestoreWorker:
                             failed_count += 1
                             mail_attachment_failures += att_failed
                     elif self._is_sharepoint_file(resource, item):
-                        await self._restore_file_to_sharepoint(
+                        failed_count += await self._restore_file_to_sharepoint(
                             graph_client, resource, item,
                             conflict_mode=conflict_mode,
                             target_site_id=sp_target_site_id,
                             session=session,
-                        )
+                        ) or 0
                     elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
-                        await self._restore_file_to_onedrive(graph_client, resource, item, conflict_mode=conflict_mode)
+                        failed_count += await self._restore_file_to_onedrive(graph_client, resource, item, conflict_mode=conflict_mode) or 0
                     elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
                         column_skips = await self._restore_sharepoint_list_item(
                             graph_client, resource, item, target_site_id=sp_target_site_id)
                         sp_list_skips.update(column_skips)
                         failed_count += _sp_list_row_partially_restored(column_skips)
                     elif item.item_type in ("SHAREPOINT_FILE", "SHAREPOINT_LIST_ITEM"):
-                        await self._restore_file_to_sharepoint(
+                        failed_count += await self._restore_file_to_sharepoint(
                             graph_client, resource, item,
                             conflict_mode=conflict_mode,
                             target_site_id=sp_target_site_id,
                             session=session,
-                        )
+                        ) or 0
                     elif item.item_type == "CALENDAR_EVENT":
                         if item.id in series_children:
-                            continue  # its series master recreates this occurrence
+                            continue  # its series master recreates this occurrence, changed or not
                         existing = events_done.get(restore_key(item.id))
+                        changed = changed_days.get(item.external_id, [])
                         if existing:
-                            cancellation_failed = 0
+                            user_id = _calendar_graph_user_id(resource)
+                            cancellation_failed = await self._replay_event_cancellations(
+                                graph_client, user_id, existing, self._get_item_metadata(item).get("raw") or {},
+                                check_existing=True)
                             attachment_failures = await self._replay_event_attachments(
-                                session, graph_client, _calendar_graph_user_id(resource),
-                                item, existing, check_existing=True,
+                                session, graph_client, user_id, item, existing, check_existing=True,
                             )
+                            attachment_failures += await self._replay_changed_days(
+                                session, graph_client, user_id, existing, item, changed)
                         else:
                             cancellation_failed, attachment_failures = await self._restore_event_to_calendar(
-                                session, graph_client, resource, item,
+                                session, graph_client, resource, item, changed,
                             )
                         failed_count += attachment_failures
                         if cancellation_failed:
@@ -2933,11 +3044,11 @@ class RestoreWorker:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif self._is_sharepoint_file(target_resource, item):
-                    await self._restore_file_to_sharepoint(
+                    failed_count += await self._restore_file_to_sharepoint(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
-                        source_site_id=await self._item_source_site_id(session, item), session=session)
+                        source_site_id=await self._item_source_site_id(session, item), session=session) or 0
                 elif item.item_type in ("FILE", "ONEDRIVE_FILE"):
-                    await self._restore_file_to_onedrive(graph_client, target_resource, item)
+                    failed_count += await self._restore_file_to_onedrive(graph_client, target_resource, item) or 0
                 elif item.item_type == "SHAREPOINT_LIST_ITEM" and self._is_sharepoint_list_row(item):
                     column_skips = await self._restore_sharepoint_list_item(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
@@ -2945,7 +3056,7 @@ class RestoreWorker:
                     sp_list_skips.update(column_skips)
                     failed_count += _sp_list_row_partially_restored(column_skips)
                 elif item.item_type in ("SHAREPOINT_FILE",):
-                    await self._restore_file_to_sharepoint(graph_client, target_resource, item, session=session)
+                    failed_count += await self._restore_file_to_sharepoint(graph_client, target_resource, item, session=session) or 0
                 else:
                     print(f"[{self.worker_id}] Cross-user restore not supported for: {item.item_type}")
                     failed_count += 1
@@ -3015,7 +3126,7 @@ class RestoreWorker:
                         failed_count += 1
                         mail_attachment_failures += att_failed
                 elif target_resource.type.value == "ONEDRIVE":
-                    await self._restore_file_to_onedrive(graph_client, target_resource, item)
+                    failed_count += await self._restore_file_to_onedrive(graph_client, target_resource, item) or 0
                 elif (target_resource.type.value == "SHAREPOINT_SITE" and item.item_type == "SHAREPOINT_LIST_ITEM"
                       and self._is_sharepoint_list_row(item)):
                     column_skips = await self._restore_sharepoint_list_item(
@@ -3024,9 +3135,9 @@ class RestoreWorker:
                     sp_list_skips.update(column_skips)
                     failed_count += _sp_list_row_partially_restored(column_skips)
                 elif target_resource.type.value == "SHAREPOINT_SITE":
-                    await self._restore_file_to_sharepoint(
+                    failed_count += await self._restore_file_to_sharepoint(
                         graph_client, target_resource, item, target_site_id=target_resource.external_id,
-                        source_site_id=await self._item_source_site_id(session, item), session=session)
+                        source_site_id=await self._item_source_site_id(session, item), session=session) or 0
                 else:
                     failed_count += 1
                     continue
@@ -3842,6 +3953,7 @@ class RestoreWorker:
                 "content_type": result.get("content_type"),
                 "size_bytes": result.get("size_bytes"),
                 "manifest": result.get("manifest"),
+                **({"manual_actions": result["manual_actions"]} if result.get("manual_actions") else {}),
             }
 
         zip_buffer = _catalogue_archive if _catalogue_read_lease is not None else io.BytesIO()
@@ -4450,18 +4562,18 @@ class RestoreWorker:
                     if not isinstance(inner, dict) or not inner:
                         att_failed += 1
                         continue
-                    await graph_client.post_small_attachment(user_id, new_id, {
+                    await MailRestoreEngine._throttled(lambda: graph_client.post_small_attachment(user_id, new_id, {
                         "@odata.type": "#microsoft.graph.itemAttachment",
                         "name": att.name or "attachment",
                         "item": inner,
-                    })
+                    }))
                 elif "referenceattachment" in kind:
                     source_url = ed.get("source_url")
                     if not source_url:
                         att_failed += 1
                         continue
-                    await graph_client.post_link_attachment(
-                        user_id, new_id, att.name or "attachment", source_url, ed.get("link"))
+                    await MailRestoreEngine._throttled(lambda: graph_client.post_link_attachment(
+                        user_id, new_id, att.name or "attachment", source_url, ed.get("link")))
                 else:
                     import base64 as _b64
                     att_payload = {
@@ -4474,7 +4586,8 @@ class RestoreWorker:
                     cid = ed.get("content_id") or ed.get("contentId")
                     if cid:
                         att_payload["contentId"] = cid.strip("<>")
-                    await graph_client.post_small_attachment(user_id, new_id, att_payload)
+                    await MailRestoreEngine._throttled(
+                        lambda: graph_client.post_small_attachment(user_id, new_id, att_payload))
             except Exception as e:
                 print(f"[{self.worker_id}] attachment replay failed {att.name}: {type(e).__name__}: {e}")
                 provider_error.note(e, "restore_mail_attachment", item=getattr(att, "id", None))
@@ -4562,6 +4675,9 @@ class RestoreWorker:
         # not-restored file as success.
         if outcome.outcome in ("failed", "skipped"):
             raise RuntimeError(outcome.reason or "onedrive restore failed")
+        if outcome.reason:   # there, without its dates
+            item_failed(outcome.item_id, outcome.external_id, outcome.name, outcome.reason)
+        return int(bool(outcome.reason))
 
     async def _read_sharepoint_file_bytes(self, item: SnapshotItem) -> Optional[bytes]:
         """Fetch a SharePoint item's captured bytes from object storage.
@@ -5038,6 +5154,7 @@ class RestoreWorker:
     async def _upload_sharepoint_file_stream(
         self, graph_client, item, site_id, target_path, file_name, stream_plan, drive_id=None,
     ):
+        from onedrive_restore import captured_times
         container, total_size = stream_plan
         drive_id = drive_id or await self._sharepoint_default_drive_id(graph_client, site_id)
         print(
@@ -5058,6 +5175,7 @@ class RestoreWorker:
                 total_size=total_size,
                 chunk_size=settings.SHAREPOINT_RESTORE_CHUNK_BYTES,
                 conflict_behavior="replace",
+                file_system_info=captured_times(self._get_item_metadata(item)),
             )
         if not result:
             # A final chunk that resolved through the 416/409
@@ -5085,8 +5203,8 @@ class RestoreWorker:
         target_site_id: Optional[str] = None,
         source_site_id: Optional[str] = None,
         session=None,
-    ):
-        """Restore file to SharePoint site via Graph API.
+    ) -> int:
+        """Restore file to SharePoint site via Graph API. Returns 1 when the file came back without its dates.
 
         Preserves the captured folder structure (``item.folder_path``) so
         restored files land in their original location instead of the drive
@@ -5165,6 +5283,12 @@ class RestoreWorker:
 
         # Round 1.1 — replay captured ACLs onto the restored item.
         await self._replay_file_permissions(graph_client, item, result)
+        from onedrive_restore import restore_file_times
+        dates_lost = await restore_file_times(
+            graph_client, ((result or {}).get("parentReference") or {}).get("driveId") or drive_id, result, metadata)
+        if dates_lost:   # the file is there without its dates: restored AND failed, like a mail without its dates
+            item_failed(item.id, item.external_id, item.name, dates_lost)
+        return int(bool(dates_lost))
 
     async def _resolve_sharepoint_target_site(
         self,
@@ -5350,10 +5474,11 @@ class RestoreWorker:
         graph_client: GraphClient,
         resource: Resource,
         event_item: SnapshotItem,
+        changed_days: Sequence[SnapshotItem] = (),
     ) -> Tuple[int, int]:
-        """Create an event, then replay its cancellations and attachments against the new ID.
+        """Create an event, then replay its cancellations, attachments and changed days against the new ID.
 
-        Return separate counts of failed cancellations and failed attachments.
+        Return separate counts of failed cancellations, and of failed attachments and changed days.
         """
         meta = self._get_item_metadata(event_item)
         raw_event = meta.get("raw") or {}
@@ -5370,7 +5495,8 @@ class RestoreWorker:
         # fields so Graph accepts the POST, and prevent an invitation
         # storm to every original attendee. See
         # _afi_transform_event_for_restore for the full rationale.
-        restore_payload = with_restore_key(_afi_transform_event_for_restore(raw_event), event_item.id)
+        restore_payload = with_restore_key(
+            _all_day_in_series_zone(raw_event, _afi_transform_event_for_restore(raw_event)), event_item.id)
         # One transactionId per (job, item, target): Graph dedupes a resent create carrying it, so a
         # 5xx / lost answer can be resent without a duplicate event (also on a re-run of this job).
         tx_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
@@ -5407,31 +5533,148 @@ class RestoreWorker:
                 f"{raw_event.get('subject', event_item.id)}"
             )
 
-        cancellation_failures = 0
-        if raw_event.get("type") == "seriesMaster" and raw_event.get("cancelledOccurrences") is not None:
-            cancelled_dates = _calendar_cancelled_dates(raw_event)
-            series_zone = (
-                ((raw_event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
-                or raw_event.get("originalStartTimeZone")
-                or (raw_event.get("start") or {}).get("timeZone")
-            )
-            if cancelled_dates is None:
-                cancellation_failures = 1
-            for day in sorted(set(cancelled_dates or [])):
-                try:
-                    if await graph_client.cancel_restored_calendar_occurrence(
-                        graph_user_id, new_event_id, day, series_zone,
-                    ):
-                        continue
-                except Exception as exc:
-                    print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
-                cancellation_failures += 1
-
+        cancellation_failures = await self._replay_event_cancellations(
+            graph_client, graph_user_id, new_event_id, raw_event, check_existing=job_resumed())
         missing = await self._replay_event_attachments(
             session, graph_client, graph_user_id, event_item, new_event_id,
             check_existing=job_resumed(),
         )
+        missing += await self._replay_changed_days(
+            session, graph_client, graph_user_id, new_event_id, event_item, changed_days)
         return cancellation_failures, missing
+
+    async def _replay_event_cancellations(self, graph, user_id, master_id, raw_event, *, check_existing):
+        if raw_event.get("type") != "seriesMaster" or raw_event.get("cancelledOccurrences") is None:
+            return 0
+        dates = _calendar_cancelled_dates(raw_event)
+        if dates is None:
+            return 1
+        pending = set(dates)
+        if pending and check_existing:
+            # A worker can stop after any single deletion. Never infer that a
+            # missing instance was cancelled from an empty instances page.
+            try:
+                current = await graph.get_restored_series(user_id, master_id)
+            except Exception as exc:
+                print(f"[{self.worker_id}] calendar series lookup failed: {type(exc).__name__}")
+                return 1
+            if (not isinstance(current, dict) or current.get("id") != master_id
+                    or current.get("type") != "seriesMaster"):
+                return 1
+            applied = _calendar_cancelled_dates(current)
+            if applied is None:
+                return 1
+            pending.difference_update(applied)
+
+        series_zone = (
+            ((raw_event.get("recurrence") or {}).get("range") or {}).get("recurrenceTimeZone")
+            or raw_event.get("originalStartTimeZone")
+            or (raw_event.get("start") or {}).get("timeZone")
+        )
+        failures = 0
+        for day in sorted(pending):
+            try:
+                if await graph.cancel_restored_calendar_occurrence(user_id, master_id, day, series_zone):
+                    continue
+            except Exception as exc:
+                print(f"[{self.worker_id}] calendar cancellation replay failed: {type(exc).__name__}")
+            failures += 1
+        return failures
+
+    async def _changed_days_by_series(self, session, resource, items, message, spec) -> Dict[str, List[SnapshotItem]]:
+        """{external id of a series in ``items``: its moved and edited days (Graph: exceptions)}. They are rows of their own,
+        so a series picked by hand comes without them: they are read from the restore point it was picked in. A series
+        whose time zone is lost gets the zone its days fit, of those the other series of the calendar have."""
+        def event_of(item):
+            found = self._get_item_metadata(item).get("raw") if item.item_type == "CALENDAR_EVENT" else None
+            return found if isinstance(found, dict) else {}
+        days: Dict[str, List[SnapshotItem]] = {it.external_id: [] for it in items if event_of(it).get("type") == "seriesMaster"}
+        if not days:
+            return days
+        held, plain, zones = set(), set(), Counter()
+        lost = {it.external_id: (event_of(it), []) for it in items if _series_zone(event_of(it)) == _LOST_ZONE}
+
+        def keep(rows):
+            for row in rows:
+                event = event_of(row)
+                if event.get("type") == "occurrence":
+                    plain.add(row.external_id)
+                    if event.get("seriesMasterId") in lost:
+                        lost[event["seriesMasterId"]][1].append(event.get("start"))
+                zones[_series_zone(event)] += 1
+                if event.get("type") == "exception" and event.get("seriesMasterId") in days and row.id not in held:
+                    held.add(row.id)
+                    days[event["seriesMasterId"]].append(row)
+        keep(items)
+        if message.get("itemIds") and message.get("snapshotIds"):
+            points = (await session.execute(select(Snapshot.id).where(
+                Snapshot.id.in_([uuid.UUID(str(i)) for i in message["snapshotIds"]]), Snapshot.resource_id == resource.id,
+            ))).scalars().all()
+            if points:
+                async for batch in self.stream_snapshot_items_by_group(
+                    async_session_factory, snapshot_ids=[str(p) for p in points], item_ids=[],
+                    item_types={"CALENDAR_EVENT"}, excluded_item_ids=spec.get("excludedItemIds"),
+                ):
+                    keep(batch)
+        for series, starts in lost.values():     # from here on it repeats in a zone Microsoft takes; no zone: it is refused, and named
+            zone = "UTC" if series.get("isAllDay") else _zone_that_fits(series, starts, [z for z, _ in zones.most_common() if z])
+            if zone:
+                series["recurrence"]["range"]["recurrenceTimeZone"] = zone      # the row in memory only
+                for key in ("originalStartTimeZone", "originalEndTimeZone"):
+                    series.pop(key, None)
+        # Moving a whole series makes its changed days plain again, under the same id.
+        return {series: [row for row in rows if row.external_id not in plain] for series, rows in days.items()}
+
+    async def _replay_changed_days(self, session, graph, user_id, series_id, series_item, days) -> int:
+        """Put the moved and edited days of a series back on the restored one. Returns how many could not be; each is named.
+        A day cannot be moved past its neighbour (400), and the neighbour may have moved as well: tried again after it."""
+        series = self._get_item_metadata(series_item).get("raw") or {}
+        # A day moved first and cancelled later can still be in the backup as moved.
+        cancelled = {str(day) for day in _calendar_cancelled_dates(series) or ()}
+        failed = 0
+        waiting = [d for d in days if _occurrence_day(self._get_item_metadata(d).get("raw") or {}) not in cancelled]
+        while waiting:
+            refused = []
+            for item in waiting:
+                try:
+                    failed += await self._replay_changed_day(session, graph, user_id, series_id, series, item)
+                except Exception as exc:
+                    refused.append((item, exc))
+            again = [item for item, exc in refused if getattr(getattr(exc, "response", None), "status_code", None) == 400]
+            last = len(refused) == len(waiting)   # none moved out of the way
+            for item, exc in refused:
+                if last or item not in again:
+                    failed += 1
+                    planned = _occurrence_day(self._get_item_metadata(item).get("raw") or {}) or "day unknown"
+                    item_failed(item.id, item.external_id, item.name,
+                                f"changed day of a series not restored ({planned}): {_graph_reason(exc)}",
+                                error=provider_error.note(exc, "restore_changed_day", item=item.id))
+            waiting = [] if last else again[::-1]   # each waits for the one after it: the last one first
+        return failed
+
+    async def _replay_changed_day(self, session, graph, user_id, series_id, series, item) -> int:
+        """Returns how many of the day's own files could not be attached (each is named)."""
+        from mail_restore import MailRestoreEngine
+        day = self._get_item_metadata(item).get("raw") or {}
+        planned = _occurrence_day(day)
+        if not planned:
+            raise ValueError("the backup does not say which day it was")
+
+        async def find(around):
+            around = datetime.fromisoformat(around[:10]).replace(tzinfo=timezone.utc)   # its date in any time zone
+            rows = await MailRestoreEngine._throttled(lambda: graph.list_series_days(
+                user_id, series_id, around - timedelta(hours=14), around + timedelta(hours=38)), resend_5xx=True)
+            return next((r["id"] for r in rows if r.get("id") and _occurrence_day(r) == planned), None)
+        # A resumed job may have moved it already: then it is at its new time.
+        found = await find(planned) or await find(day["start"]["dateTime"])
+        if not found:   # the series was moved to other days after this one was changed: Microsoft then forgets the change
+            item_noted("changed day(s) of a series left out, because the restored series has no such day", f"{item.name}, {planned}")
+            return 0
+        changes = _changed_day_payload(day, series)
+        await MailRestoreEngine._throttled(lambda: graph.update_event(user_id, found, changes), resend_5xx=True)
+        if self._get_item_metadata(item).get("event_attachment_ids") == []:   # None: a row of an older build, look for its files
+            return 0
+        return await self._replay_event_attachments(session, graph, user_id, item, found, check_existing=True)
 
     @staticmethod
     async def _existing_event_files(graph, user_id, event_id):
@@ -5491,8 +5734,8 @@ class RestoreWorker:
                 return
             if not meta.get("source_url"):
                 raise ValueError("link attachment not restored: the backup has no address for it")
-            await graph.post_link_attachment(
-                user_id, event_id, row.name or "attachment", meta["source_url"], meta.get("link"), parent="events")
+            await MailRestoreEngine._throttled(lambda: graph.post_link_attachment(
+                user_id, event_id, row.name or "attachment", meta["source_url"], meta.get("link"), parent="events"))
             return
         content = await self._download_blob_content(row)
         if content is None:
@@ -5508,13 +5751,13 @@ class RestoreWorker:
         if meta.get("content_id"):
             options["content_id"] = meta["content_id"]
         if len(content) >= 3 * 1024 * 1024:
-            await graph.upload_large_attachment(
+            await MailRestoreEngine._throttled(lambda: graph.upload_large_attachment(
                 user_id, event_id, name, len(content), content, parent="events", **options,
-            )
+            ))
             return
-        result = await graph.attach_file_to_event(
+        result = await MailRestoreEngine._throttled(lambda: graph.attach_file_to_event(
             user_id=user_id, event_id=event_id, name=name, content_bytes=content, **options,
-        )
+        ))
         if result is None:
             raise RuntimeError("Microsoft refused the attachment upload")
 
@@ -6547,11 +6790,15 @@ class RestoreWorker:
                 if raw.get(key) is not None:
                     patch_payload[key] = raw[key]
             # Checklist / references are maps keyed by id / encoded url; drop read-only fields per entry.
-            for key, keep in (("checklist", ("@odata.type", "title", "isChecked", "orderHint")),
-                              ("references", ("@odata.type", "alias", "type", "previewPriority"))):
+            for key, order, keep in (("checklist", "orderHint", ("@odata.type", "title", "isChecked")),
+                                     ("references", "previewPriority", ("@odata.type", "alias", "type"))):
                 if raw.get(key):
-                    patch_payload[key] = {k: {f: v[f] for f in keep if f in v} for k, v in raw[key].items()
-                                          if isinstance(v, dict)}
+                    # Microsoft refuses the order hints it calculated itself (400). "<hint before> !" puts an entry
+                    # after the one before (learn.microsoft.com/graph/api/resources/planner-order-hint-format).
+                    entries = sorted(((k, v) for k, v in raw[key].items() if isinstance(v, dict)),
+                                     key=lambda entry: str(entry[1].get(order) or ""))
+                    patch_payload[key] = {k: {**{f: v[f] for f in keep if f in v}, order: " !" * n}
+                                          for n, (k, v) in enumerate(entries, 1)}
             if not patch_payload:
                 continue
             url = f"{graph_client.GRAPH_URL}/planner/tasks/{new_task_id}/details"

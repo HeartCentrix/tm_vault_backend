@@ -31,7 +31,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from shared.chat_catalogue_identity import EXCLUSION_EXAMPLES, EXCLUSION_LABEL, exclusion_text
 from shared.copy_workflow import pending_copy_sql
-from shared.exclusion_side import (BACKUP, UNCLASSIFIED, by_side, by_unit, chat_gap_side, chat_gap_text, count_key, exclusion_side,
+from shared.exclusion_side import (BACKUP, MICROSOFT, UNCLASSIFIED, by_side, by_unit, chat_gap_side, chat_gap_text, count_key, exclusion_side,
                                    reason_label, status_in, summary_sentence, with_full_answers)
 
 from sqlalchemy import text
@@ -367,7 +367,7 @@ SNAPSHOT_ISSUE_SQL = (
     "'source_exclusions', x->'chat_source_exclusions', 'archive_provider_gaps', x->'archive_provider_gaps', "
     "'mail_source_exclusions', x->'mail_source_exclusions', 'archive_items', x->'archive_folder_diagnostics'->'items', "
     "'attachment_links', x->'attachment_links', 'group_post_attachments', x->'group_post_attachments', "
-    "'no_mailbox', x->'no_mailbox', 'mail_folder_gaps', x->'mail_folder_gaps', 'chats', (SELECT jsonb_agg(jsonb_build_object("
+    "'no_mailbox', x->'no_mailbox', 'mail_folder_gaps', x->'mail_folder_gaps', 'capture_gaps', x->'capture_gaps', 'chats', (SELECT jsonb_agg(jsonb_build_object("
     "'incomplete', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chats' END, "
     "'incomplete_count', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chat_count' END, "
     "'inaccessible', v->'inaccessible_chats', 'fallback', v->'export_fallback_chats', "
@@ -400,7 +400,7 @@ def _issue_of(status: str, extra: Dict[str, Any]) -> Dict[str, Any]:
             "source_exclusions": extra.get("chat_source_exclusions"),
             "archive_items": diagnostics.get("items") if isinstance(diagnostics, dict) else None, "chats": chats or None,
             **{key: extra.get(key) for key in ("archive_provider_gaps", "mail_source_exclusions", "attachment_links",
-                                               "group_post_attachments", "no_mailbox", "mail_folder_gaps")}}
+                                               "group_post_attachments", "no_mailbox", "mail_folder_gaps", "capture_gaps")}}
 
 
 def left_out_sql(doc: str) -> str:
@@ -408,7 +408,7 @@ def left_out_sql(doc: str) -> str:
     backup (snapshot_issue_details; a kept link and a chat saved from the Teams export are in it). Never an error."""
     return f"""jsonb_path_exists({doc}, '$ ? (@.chat_source_exclusions > 0
         || exists(@.archive_provider_gaps.*) || exists(@.mail_source_exclusions.*)
-        || exists(@.mail_attachments_skipped.* ? (@ > 0)) || exists(@.no_mailbox)
+        || exists(@.mail_attachments_skipped.* ? (@ > 0)) || exists(@.no_mailbox) || exists(@.capture_gaps.*)
         || exists(@.archive_folder_diagnostics.items[*]) || exists(@.group_post_attachments.refused[*])
         || exists(@.attachment_links.keyvalue() ? (@.key <> "stored" && @.key <> "left"))
         || exists(@.chat_catalogue_scopes.*.inaccessible_chats[*])
@@ -609,6 +609,32 @@ def _archive_item_rows(items, breakdown):
                    paths=folders.get(i.get("kind"), ()), **_provider_error(i)) for i in items or () if isinstance(i, dict)]
 
 
+_PART_REASON = {BACKUP: "Not read or not stored by this run; the next backup asks for these parts again",
+                MICROSOFT: "Microsoft refuses these parts, or no longer has them; later backups ask for them again"}
+
+
+# Reasons that say more than their side. A drive file is asked for when Microsoft lists it as changed, not by every backup.
+_PART_SAYS = {
+    "malware": "Microsoft flagged these files as malware and does not let them be downloaded; asked for again when they change",
+    "permissions_unreadable": "The files are stored. Microsoft answered for their sharing permissions with the same server error on several "
+                              "backups over at least two days; asked for again when they change",
+    "too_large": "Larger than the limit of this backup (CHAT_HOSTED_CONTENT_MAX_BYTES); not stored",
+    "not_supported": "This backup does not store this kind of content",
+    "permission_missing": "The backup app has no permission for these parts. An administrator can grant it; later backups then read them",
+    "power_bi_admin_setting": "Microsoft gives permissions and lineage only through its admin API, which is closed to the backup app. A Power BI "
+                              "administrator can open it with the tenant setting \"Service principals can access read-only admin APIs\"",
+    "no_download": "Microsoft lists these files but offers no download for them; asked for again when they change",
+}
+
+
+def _part_rows(gaps):
+    """shared/capture_gaps: parts of a workload, by name."""
+    rows = [_noted(kind, None, g.get("count"), missing=g.get("count"), examples=(g.get("names") or ())[:EXCLUSION_EXAMPLES],
+                   **_provider_error(g)) for kind, g in sorted(gaps.items()) if isinstance(g, dict)] if isinstance(gaps, dict) else []
+    return [{**row, "reason": _PART_SAYS.get(row["kind"]) or _PART_REASON.get(row["side"], "Microsoft's answer for these parts does not prove a cause; later backups ask for them again")}
+            for row in rows]
+
+
 def _archive_gaps(breakdown, counts):
     """ArchiveCapture.failure_breakdown as stored, each entry with its side: ours unless Microsoft refused the read."""
     def sided(entry, unit, status=None):
@@ -626,7 +652,8 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any, provider_errors
     archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
     10 folder groups). archiveProviderGaps: archive folders recorded as Microsoft's, any status.
     mailSourceExclusions: mailbox folders left out on purpose (Teams' copies of chats), same row form, any status.
-    archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status.
+    archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status. archiveItemErrors also
+    has what capture_gaps names, of any workload: the screen shows that field for any workload.
     chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when the run recorded them; refused chats and
     chats of another organization on any status. chatSourceExclusions counts published metadata without file bytes
     (_excluded_files). attachmentsSkipped counts missing mail attachments by reason for any status;
@@ -687,7 +714,7 @@ def _issue_details(issue, attachments_skipped, counts):
         if isinstance(attachments_skipped, dict) else {}
     lost = issue.get("mail_folder_gaps")
     noted_rows = {shown: rows for shown, rows in (
-        ("archiveItemErrors", _archive_item_rows(issue.get("archive_items"), archive)),
+        ("archiveItemErrors", _archive_item_rows(issue.get("archive_items"), archive) + _part_rows(issue.get("capture_gaps"))),
         ("mailFolderGaps", [_noted(kind, g.get("reason"), g.get("count"), paths=g.get("paths") or (), **_provider_error(g))
                             for kind, g in lost.items() if isinstance(g, dict)] if isinstance(lost, dict) else []),
         ("attachmentsSkippedReasons", [_noted(why, reason_label(why), n, missing=n) for why, n in sorted(skipped.items())]),

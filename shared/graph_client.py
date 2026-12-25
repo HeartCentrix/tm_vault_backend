@@ -3650,14 +3650,17 @@ class GraphClient:
                 return None
             raise
 
-    async def list_drive_folder_files(self, drive_id: str, folder_path: str) -> Dict[str, Dict[str, Any]]:
+    async def list_drive_folder_files(self, drive_id: str, folder_path: str, name: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """Files directly in a drive folder ('' = root): lower-cased name -> driveItem (name, size,
-        file.hashes). A missing folder is empty. All pages."""
+        file.hashes). A missing folder is empty. All pages. ``name``: only that file, if it is there. An upload that was
+        never finished is not listed; asked for by its path it looks like an empty file (real tenant, 2026-12-25)."""
         from urllib.parse import quote as _qseg
         quoted = "/".join(_qseg(seg, safe="") for seg in folder_path.split("/") if seg)
         url = f"{self.GRAPH_URL}/drives/{drive_id}/root" + (f":/{quoted}:" if quoted else "") + "/children"
         try:
-            resp = await self._get(url, params={"$select": "name,size,file", "$top": "1000"})
+            resp = await self._get(url, params={
+                "$select": "id,name,size,file,fileSystemInfo", "$top": "1000",
+                **({"$filter": "name eq '" + name.replace("'", "''") + "'"} if name else {})})
         except Exception as exc:
             if getattr(getattr(exc, "response", None), "status_code", 0) == 404 or "itemnotfound" in str(exc).lower():
                 return {}
@@ -6389,6 +6392,26 @@ class GraphClient:
                     raise
                 await asyncio.sleep(retry_wait(status, None, attempt))
 
+    async def get_restored_series(self, user_id: str, master_id: str) -> dict:
+        """Read the destination master's cancellation evidence before resuming."""
+        return await self._get(
+            f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}",
+            params={"$select": "id,type,cancelledOccurrences"},
+        )
+
+    async def list_series_days(self, user_id: str, master_id: str, start: datetime, end: datetime) -> List[Dict[str, Any]]:
+        """The occurrences of a series between two instants, changed ones too. No $select: with one, Microsoft leaves out
+        occurrenceId even when it is asked for (2026-12-24)."""
+        url = f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(master_id, safe='')}/instances"
+        rows: List[Dict[str, Any]] = []
+        async for page in self._iter_pages(url, params={
+                "startDateTime": start.isoformat(), "endDateTime": end.isoformat()}):
+            rows += page.get("value") or []
+        return rows
+
+    async def update_event(self, user_id: str, event_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._patch(f"{self.GRAPH_URL}/users/{quote(user_id, safe='')}/events/{quote(event_id, safe='')}", changes)
+
     async def cancel_restored_calendar_occurrence(
         self, user_id: str, master_id: str, day: date, series_zone: Optional[str],
     ) -> bool:
@@ -7295,6 +7318,18 @@ class GraphClient:
         except Exception:
             return None
 
+    @staticmethod
+    async def _open_upload_session(c, url, headers, payload, file_system_info):
+        """``file_system_info``: the file's own dates (Graph's fileSystemInfo). Set after the upload they are a second
+        version of the file. A date Microsoft does not take must not cost the file: then without. It answers 400, or
+        404 for one long ago (1899), as if the place were missing (real tenant, 2026-12-25)."""
+        if file_system_info:
+            dated = {"item": {**payload["item"], "fileSystemInfo": file_system_info}}
+            resp = await resend_on_429(lambda: c.post(url, headers=headers, json=dated))
+            if resp.status_code == 429 or not 400 <= resp.status_code < 500:
+                return resp
+        return await resend_on_429(lambda: c.post(url, headers=headers, json=payload))
+
     async def upload_large_file_to_drive(
         self,
         drive_id: str,
@@ -7303,6 +7338,7 @@ class GraphClient:
         total_size: int,
         chunk_size: int = 10 * 1024 * 1024,
         conflict_behavior: str = "rename",
+        file_system_info: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Resumable upload for files >= 4 MB via Graph's uploadSession.
 
@@ -7332,7 +7368,7 @@ class GraphClient:
             }
         }
         async with self._http_session() as c:
-            session_resp = await resend_on_429(lambda: c.post(create_url, headers=create_headers, json=create_payload))
+            session_resp = await self._open_upload_session(c, create_url, create_headers, create_payload, file_system_info)
             if session_resp.status_code == 429:
                 raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:
@@ -7403,6 +7439,7 @@ class GraphClient:
         total_size: int,
         chunk_size: int = 10 * 1024 * 1024,
         conflict_behavior: str = "rename",
+        file_system_info: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Streaming analogue of upload_large_file_to_drive: takes an
         async byte iterator instead of a fully-buffered `bytes`.
@@ -7447,9 +7484,7 @@ class GraphClient:
         aligned = max(CHUNK_ALIGN, (chunk_size // CHUNK_ALIGN) * CHUNK_ALIGN)
 
         async with self._http_session() as c:
-            session_resp = await resend_on_429(lambda: c.post(
-                create_url, headers=create_headers, json=create_payload,
-            ))
+            session_resp = await self._open_upload_session(c, create_url, create_headers, create_payload, file_system_info)
             if session_resp.status_code == 429:
                 raise _still_throttled(session_resp, "create_upload_session")
             if session_resp.status_code >= 400:
@@ -7846,6 +7881,10 @@ class GraphClient:
                         nxt = await self._upload_session_next_offset(client, upload_url)
                         if nxt is not None and nxt >= end + 1:
                             break
+                    if r.status_code == 412:
+                        # It overlapped a write of Exchange itself on the new message, as other writes do. Nothing
+                        # was attached: the caller sends the attachment again, in a new session.
+                        r.raise_for_status()
                     if r.status_code not in (200, 201, 202):
                         raise RuntimeError(
                             f"uploadSession chunk failed at {start}-{end}: HTTP {r.status_code}"

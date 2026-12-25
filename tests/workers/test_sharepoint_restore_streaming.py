@@ -79,7 +79,7 @@ class _FakeGraph:
 
     async def upload_large_file_stream_to_drive(
         self, drive_id, drive_path, byte_iter, total_size,
-        chunk_size, conflict_behavior="rename",
+        chunk_size, conflict_behavior="rename", file_system_info=None,
     ):
         body = bytearray()
         async for piece in byte_iter:
@@ -90,6 +90,7 @@ class _FakeGraph:
             "total_size": total_size,
             "chunk_size": chunk_size,
             "conflict_behavior": conflict_behavior,
+            "file_system_info": file_system_info,
             "body": bytes(body),
         })
         return self._stream_result
@@ -200,6 +201,19 @@ def test_large_blob_streams_via_upload_session(monkeypatch):
     assert up["conflict_behavior"] == "replace"
     # ACL replay got the streamed driveItem.
     assert worker._acl_replays == [{"id": "streamed-item"}]
+
+
+def test_a_streamed_file_brings_its_dates_with_the_upload(monkeypatch):
+    """Set afterwards they are a second version of the file (real tenant, 2026-12-24)."""
+    main_mod = _load_main()
+    item = _mk_item()
+    dates = {"createdDateTime": "2020-01-02T03:04:05Z", "lastModifiedDateTime": "2021-02-03T04:05:06Z"}
+    item.extra_data = {"file": {"TimeCreated": dates["createdDateTime"], "TimeLastModified": dates["lastModifiedDateTime"]}}
+    shard = _FakeShard({(_containers(main_mod)[0], item.blob_path): b"x" * (THRESHOLD + 100)})
+    graph = _FakeGraph(stream_result={"id": "streamed-item", "fileSystemInfo": dates})     # no second request: it would fail here
+    failed = asyncio.run(_mk_worker(main_mod, shard, monkeypatch)._restore_file_to_sharepoint(
+        graph, SimpleNamespace(external_id="site-1"), item, conflict_mode="OVERWRITE"))
+    assert graph.stream_uploads[0]["file_system_info"] == dates and failed == 0
 
 
 def test_stream_reads_from_the_container_the_probe_hit(monkeypatch):

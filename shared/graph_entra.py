@@ -11,6 +11,7 @@ import string
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from shared._graph_retry import _is_retryable, _retry_after_seconds
 from shared.entra_fingerprint import MUTABLE_FIELDS
 from shared.graph_batch import BatchRequest, batch_requests
 
@@ -186,8 +187,18 @@ async def create_group(graph_client: Any, raw: Dict[str, Any]) -> Optional[str]:
     payload.setdefault("mailEnabled", False)
     payload.setdefault("securityEnabled", True)
     payload.setdefault("mailNickname", raw.get("mailNickname") or f"restored-{raw.get('id', 'grp')[-8:]}")
+    if "Unified" in (raw.get("groupTypes") or ()):
+        # Else every member the restore puts back gets a welcome mail; this can be said only when the group is made.
+        payload["resourceBehaviorOptions"] = ["WelcomeEmailDisabled"]
     resp = await graph_client._post(f"{graph_client.GRAPH_URL}/groups", payload)
     return resp.get("id") if isinstance(resp, dict) else None
+
+
+def may_appear(exc: BaseException) -> bool:
+    """A link worth asking for again: Microsoft answers 404 or 400 until it knows an object made seconds ago, and 429 or a
+    server error when it is busy. Anything else is a refusal."""
+    status = getattr(getattr(exc, "response", None), "status_code", 404)
+    return status in (400, 404) or _is_retryable(exc)
 
 
 async def set_group_members(
@@ -198,7 +209,8 @@ async def set_group_members(
     live_member_ids: List[str],
 ) -> Dict[str, int]:
     """Reconcile membership: add missing, remove extras. Returns
-    `{added, removed, failed}` counters."""
+    `{added, removed, failed}` counters, in `refused` the ids asking again is no use for, and Microsoft's own
+    waiting time in `retry_after`."""
     desired: Set[str] = set(desired_member_ids)
     live: Set[str] = set(live_member_ids)
 
@@ -206,6 +218,8 @@ async def set_group_members(
     to_remove = live - desired
 
     added = removed = failed = 0
+    refused: Set[str] = set()
+    retry_after = 0.0
     for mid in to_add:
         try:
             await graph_client._post(
@@ -213,8 +227,11 @@ async def set_group_members(
                 {"@odata.id": f"{graph_client.GRAPH_URL}/directoryObjects/{mid}"},
             )
             added += 1
-        except Exception:
+        except Exception as exc:
             failed += 1
+            retry_after = max(retry_after, _retry_after_seconds(exc) or 0)
+            if not may_appear(exc):
+                refused.add(mid)
     for mid in to_remove:
         try:
             await graph_client._delete(
@@ -223,7 +240,7 @@ async def set_group_members(
             removed += 1
         except Exception:
             failed += 1
-    return {"added": added, "removed": removed, "failed": failed}
+    return {"added": added, "removed": removed, "failed": failed, "refused": refused, "retry_after": retry_after}
 
 
 # ---- Admin Units ----
@@ -257,6 +274,8 @@ async def set_admin_unit_members(
     desired = set(desired_member_ids)
     live = set(live_member_ids)
     added = removed = failed = 0
+    refused: Set[str] = set()
+    retry_after = 0.0
     for mid in desired - live:
         try:
             await graph_client._post(
@@ -264,8 +283,11 @@ async def set_admin_unit_members(
                 {"@odata.id": f"{graph_client.GRAPH_URL}/directoryObjects/{mid}"},
             )
             added += 1
-        except Exception:
+        except Exception as exc:
             failed += 1
+            retry_after = max(retry_after, _retry_after_seconds(exc) or 0)
+            if not may_appear(exc):
+                refused.add(mid)
     for mid in live - desired:
         try:
             await graph_client._delete(
@@ -274,7 +296,7 @@ async def set_admin_unit_members(
             removed += 1
         except Exception:
             failed += 1
-    return {"added": added, "removed": removed, "failed": failed}
+    return {"added": added, "removed": removed, "failed": failed, "refused": refused, "retry_after": retry_after}
 
 
 # ---- Applications / Service Principals ----
