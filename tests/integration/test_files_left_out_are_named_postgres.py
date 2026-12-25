@@ -1,5 +1,6 @@
 """Files Microsoft lists but does not hand out, and sharing permissions nobody could read: named on the run."""
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -148,6 +149,32 @@ async def test_several_days_alone_or_several_runs_alone_do_not_settle_it(run, st
     assert (await _run(run, store)).permissions == {"a": [{"id": "of-a"}]}
 
 
+async def test_a_settled_file_is_not_asked_for_with_the_others(run, store):
+    for key in ("a", "b"):
+        run.site.put(key, key)
+    failing = {"a": _refused(500), "b": _refused(500)}
+    asked = _permissions(run, failing)
+    await _run(run, store, first=True)
+    await _run(run, store)
+    async with store.factory.begin() as db:   # "a" is owed for three days, "b" for an hour
+        await db.execute(text("""UPDATE snapshot_items SET metadata = jsonb_set(metadata::jsonb, '{structured,permissions_unread,since}',
+            to_jsonb((now() - interval '3 days')::text))::json WHERE external_id = 'a'"""))
+    third = await _run(run, store)
+    assert third.gaps == {"permissions_unreadable": (1, ["Sharing permissions of a.bin"]), "part_not_read_500": (1, ["Sharing permissions of b.bin"])}
+    del asked[:]
+    fourth = await _run(run, store)
+    assert asked == ["b"] and list(fourth.rows) == ["b"] and fourth.gaps == {"part_not_read_500": (1, ["Sharing permissions of b.bin"])}
+
+
+@pytest.mark.parametrize("error", [_refused(429), OSError("reset")], ids=["throttled", "connection"])
+def test_only_a_server_error_settles(bw, error):
+    """A throttle or a lost connection says nothing about the file, however often it comes."""
+    before = {"status": getattr(getattr(error, "response", None), "status_code", None), "runs": 9, "since": "2026-01-01T00:00:00+00:00", "run": "x"}
+    mark = bw._unread_mark(error, before, "run-10")
+    assert mark["runs"] == 10 and "settled" not in mark
+    assert bw._unread_mark(_refused(500), {**before, "status": 500}, "run-10")["settled"] is True
+
+
 def test_the_turns_of_one_run_count_once(bw):
     one = bw._unread_mark(_refused(500), None, "run-1")
     again = bw._unread_mark(_refused(500), one, "run-1")
@@ -165,12 +192,130 @@ async def test_permissions_read_by_a_later_run_are_in_its_restore_point(run, sto
     failing.clear()
     second = await _run(run, store)
     assert asked[2:] == ["a"] and second.permissions == {"a": [{"id": "of-a"}]} and (second.status, second.gaps) == ("COMPLETED", {})
-    assert second.rows["a"].blob_path == first.rows["a"].blob_path and second.marks_in == []
-    await _run(run, store)
-    assert len(asked) == 3
+    assert second.rows["a"].blob_path == first.rows["a"].blob_path and second.marks_in == [second.id]
+    del asked[:]
+    third = await _run(run, store)   # it finds nothing owed
+    assert (third.status, third.gaps, third.rows, third.marks_in, asked) == ("COMPLETED", {}, {}, [], [])
 
 
-@pytest.mark.parametrize("happened", ["changed", "deleted", "stored by an older worker"])
+async def _lost():
+    raise OSError("reset")
+
+
+@pytest.mark.parametrize("held", ["another file fails", "the lists fail"])
+async def test_what_stays_unread_in_a_run_that_keeps_the_cursor_is_asked_for_by_the_next(run, store, held):
+    """The new mark was in this run's restore point, the pointer named the one before: the next run found "a newer row",
+    asked for nothing and ended COMPLETED."""
+    for key in ("a", "g"):
+        run.site.put(key, key)
+    failing, lists = {"a": _refused(500)}, run.site.get_sharepoint_site_lists
+    asked = _permissions(run, failing)
+    await _run(run, store, first=True)
+    run.site.put("g", "g2")
+    if held == "another file fails":
+        run.site.downloads = {"g": _lost}
+    else:
+        run.site.get_sharepoint_site_lists = AsyncMock(side_effect=_refused(503))
+    second = await _run(run, store)
+    assert (second.status, second.marks_in, await run.cursor()) == ("PARTIAL", [second.id], "2") and second.permissions["a"] is None
+    run.site.downloads, run.site.get_sharepoint_site_lists = {}, lists
+    failing.clear(), asked.clear()
+    third = await _run(run, store)
+    assert "a" in asked and third.permissions["a"] == [{"id": "of-a"}] and (third.status, third.gaps, third.marks_in) == ("COMPLETED", {}, [third.id])
+
+
+@pytest.mark.parametrize("owed_before", [True, False])
+async def test_a_full_run_that_keeps_the_cursor_forgets_no_file(run, store, owed_before):
+    """It asked for every file's permissions again. "b" got none, "a" was not stored at all: the cursor stays, so the next
+    run lists neither of them."""
+    for key in ("a", "b"):
+        run.site.put(key, key)
+    failing = {"a": _refused(500)} if owed_before else {}
+    asked = _permissions(run, failing)
+    first = await _run(run, store, first=True)
+    failing.clear()
+    failing["b"] = _refused(500)
+    run.site.downloads = {"a": _lost}
+    second = await _run(run, store, message={"forceFullBackup": True})
+    assert (second.status, await run.cursor()) == ("PARTIAL", "2") and second.permissions == {"b": None}
+    assert second.marks_in == [first.id if owed_before else second.id]
+    run.site.downloads = {}
+    failing.clear(), asked.clear()
+    third = await _run(run, store)
+    assert sorted(asked) == (["a", "b"] if owed_before else ["b"]) and set(third.permissions) == set(asked)
+    assert all(third.permissions.values()) and (third.status, third.marks_in) == ("COMPLETED", [third.id])
+
+
+@pytest.mark.parametrize("ended,read,asked_again", [
+    ("FAILED", True, True), ("PENDING_DELETION", True, True), ("IN_PROGRESS", True, True), ("PARTIAL", True, False), ("PARTIAL", False, True)])
+async def test_only_a_row_of_a_restore_point_with_its_permissions_ends_the_asking(run, store, ended, read, asked_again):
+    """The run that asked again ended before it stored where its marks are. Nobody can restore from a run that failed, was
+    cancelled, or was left behind by its worker. Of a divided site the other parts make a restore point (PARTIAL)."""
+    for key in ("a", "g"):
+        run.site.put(key, key)
+    failing = {"a": _refused(500)}
+    asked = _permissions(run, failing)
+    await _run(run, store, first=True)
+    if read:
+        failing.clear()
+    run.site.put("g", "g2")
+    note, run.worker._note_gaps = run.worker._note_gaps, AsyncMock(side_effect=RuntimeError("the database went away"))
+    with pytest.raises(RuntimeError, match="went away"):
+        await _run(run, store)
+    run.worker._note_gaps = note
+    async with store.factory.begin() as db:
+        (await db.get(models.Snapshot, run.scope.snapshot_id)).status = models.SnapshotStatus[ended]
+    failing.clear(), asked.clear()
+    third = await _run(run, store)
+    assert ("a" in asked) == asked_again and (third.status, third.gaps, third.marks_in) == ("COMPLETED", {}, [third.id])
+    assert third.permissions.get("a") == ([{"id": "of-a"}] if asked_again else None)
+
+
+async def test_a_run_that_fails_after_its_last_cursor_loses_nothing(run, store):
+    """It read what was owed and moved the cursor. Then it failed: its rows are in no restore point."""
+    run.site.put("a", "a")
+    failing = {"a": _refused(500)}
+    _permissions(run, failing)
+    await _run(run, store, first=True)
+    failing.clear()
+    second = await _run(run, store)
+    async with store.factory.begin() as db:
+        (await db.get(models.Snapshot, second.id)).status = models.SnapshotStatus.FAILED
+    third = await _run(run, store)
+    assert third.permissions == {"a": [{"id": "of-a"}]} and third.status == "COMPLETED"
+
+
+async def test_marks_are_not_forgotten_by_a_run_that_could_not_load_the_cursors(run, store):
+    run.site.put("a", "a")
+    failing = {"a": _refused(500), "b": _refused(500)}
+    asked = _permissions(run, failing)
+    first = await _run(run, store, first=True)
+    run.site.put("b", "b")
+    load, run.worker._load_sharepoint_drive_deltas = run.worker._load_sharepoint_drive_deltas, AsyncMock(return_value={})
+    second = await _run(run, store)
+    assert second.permissions == {"b": None} and second.marks_in == [first.id]
+    run.worker._load_sharepoint_drive_deltas = load
+    failing.clear(), asked.clear()
+    third = await _run(run, store)
+    assert sorted(asked) == ["a", "b"] and third.permissions == {"a": [{"id": "of-a"}], "b": [{"id": "of-b"}]} and third.marks_in == [third.id]
+
+
+async def test_a_library_asks_only_for_its_own_files(run, store):
+    """The parts of a divided site store their files in one restore point."""
+    run.site.put("a", "a")
+    asked = _permissions(run, {"a": _refused(500), "z": _refused(500)})
+    first = await _run(run, store, first=True)
+    async with store.factory.begin() as db:
+        await db.execute(text("""INSERT INTO snapshot_items (id, snapshot_id, tenant_id, backend_id, external_id, item_type, name, folder_path,
+                content_size, blob_path, is_deleted, metadata, created_at)
+            SELECT gen_random_uuid(), snapshot_id, tenant_id, backend_id, 'z', item_type, 'z.bin', folder_path, content_size, blob_path, false,
+                jsonb_set(metadata::jsonb, '{structured,drive_id}', '"another-library"')::json, created_at
+              FROM snapshot_items WHERE snapshot_id = :sid"""), {"sid": first.id})
+    asked.clear()
+    assert list((await _run(run, store)).rows) == ["a"] and asked == ["a"]
+
+
+@pytest.mark.parametrize("happened", ["changed", "deleted", "stored by an older worker", "stored by a worker that has not ended"])
 async def test_a_file_that_changed_since_is_not_put_back(run, store, happened):
     run.site.put("a", "a-v1")
     failing = {"a": _refused(503)}
@@ -184,26 +329,25 @@ async def test_a_file_that_changed_since_is_not_put_back(run, store, happened):
     else:   # it does not know the marks: the newer version is stored, the cursor is past it
         fresh = await store.new_scope()
         await run.seed(fresh.snapshot_id, "a")
+        if happened == "stored by an older worker":
+            async with store.factory.begin() as db:
+                (await db.get(models.Snapshot, fresh.snapshot_id)).status = models.SnapshotStatus.COMPLETED
     done = await _run(run, store)
     assert await run.files() == {"changed": {"a": "a-v2"}, "deleted": {"a": None}}.get(happened, {})
-    assert len(asked) == (2 if happened == "changed" else 1) and done.marks_in == []
+    assert len(asked) == (2 if happened == "changed" else 1) and done.marks_in == [done.id]
 
 
 async def test_a_newer_version_that_was_not_stored_is_not_covered_by_the_old_row(run, store):
     run.site.put("a", "a-v1")
     failing = {"a": _refused(503)}
     asked = _permissions(run, failing)
-    first = await _run(run, store, first=True)
+    await _run(run, store, first=True)
     failing.clear()
     run.site.put("a", "a-v2")
-
-    async def lost():
-        raise OSError("reset")
-
-    run.site.downloads = {"a": lost}
+    run.site.downloads = {"a": _lost}
     done = await _run(run, store)
     assert (done.status, done.rows, len(asked)) == ("PARTIAL", {}, 1)
-    assert await run.cursor() == "1" and done.marks_in == [first.id]   # all of it is left to the next run
+    assert await run.cursor() == "1" and done.marks_in == [done.id]   # the new version is left to the next run
     run.site.downloads = {}
     done = await _run(run, store)
     assert await run.files() == {"a": "a-v2"} and done.permissions == {"a": [{"id": "of-a"}]} and done.marks_in == []
@@ -250,7 +394,7 @@ async def test_the_library_is_listed_in_full_when_the_marks_are_gone(run, store)
         (await db.get(models.Snapshot, first.id)).status = models.SnapshotStatus.FAILED
     failing.clear()
     done = await _run(run, store)
-    assert sorted(asked[2:]) == ["a", "b"] and done.permissions["a"] and done.marks_in == []
+    assert sorted(asked[2:]) == ["a", "b"] and done.permissions["a"] and done.marks_in == [done.id]
 
 
 async def test_the_cursor_stays_when_the_owed_files_cannot_be_remembered(run, store):
@@ -275,7 +419,7 @@ async def test_a_full_backup_forgets_older_marks(run, store):
     await _run(run, store, first=True)
     failing.clear()
     done = await _run(run, store, message={"forceFullBackup": True})
-    assert done.permissions == {"a": [{"id": "of-a"}], "b": [{"id": "of-b"}]} and done.marks_in == []
+    assert done.permissions == {"a": [{"id": "of-a"}], "b": [{"id": "of-b"}]} and done.marks_in == [done.id]
 
 
 async def test_a_missing_right_of_the_app_is_not_a_refusal_of_the_file(run, store):
@@ -299,27 +443,47 @@ def _old_worker(run, store, monkeypatch, bw):
     return cursors
 
 
+async def _old_run(run, store, delta, first=False):
+    if not first:
+        object.__setattr__(run.scope, "snapshot_id", (await store.new_scope()).snapshot_id)
+    async with store.factory() as db:
+        args = [await db.get(model, key) for model, key in (
+            (models.Resource, store.resource), (models.Snapshot, run.scope.snapshot_id), (models.Tenant, store.tenant))]
+        args[0].external_id, args[0].extra_data = DRIVE, {"delta_token": delta}
+        db.expunge_all()
+    result = await run.worker.backup_onedrive(run.site, *args, {})
+    failed = (getattr(args[1], "delta_tokens_json", None) or {}).get("files_failed", 0)
+    return result["new_delta_token"] or delta, await _settled(run, store, {"files_failed": failed})
+
+
 async def test_the_old_onedrive_path_remembers_owed_permissions_too(run, store, bw, monkeypatch):
     cursors, failing = _old_worker(run, store, monkeypatch, bw), {"a": _refused(500)}
     asked, delta = _permissions(run, failing), None
     for key in ("a", "b"):
         run.site.put(key, key)
     for n in range(3):
-        if n:
-            fresh = await store.new_scope()
-            object.__setattr__(run.scope, "snapshot_id", fresh.snapshot_id)
         if n == 2:
             failing.clear()
-        async with store.factory() as db:
-            args = [await db.get(model, key) for model, key in (
-                (models.Resource, store.resource), (models.Snapshot, run.scope.snapshot_id), (models.Tenant, store.tenant))]
-            args[0].external_id, args[0].extra_data = DRIVE, {"delta_token": delta}
-            db.expunge_all()
-        result = await run.worker.backup_onedrive(run.site, *args, {})
-        delta = result["new_delta_token"]
-        done = await _settled(run, store, {"files_failed": 0})
+        delta, done = await _old_run(run, store, delta, first=not n)
         assert delta == "2" and done.status == ("COMPLETED" if n == 2 else "PARTIAL")
     assert cursors == [None, "2", "2"] and asked == ["a", "b", "a", "a"] and done.permissions == {"a": [{"id": "of-a"}]}
+
+
+async def test_the_old_onedrive_path_asks_again_after_a_run_that_kept_the_cursor(run, store, bw, monkeypatch):
+    _old_worker(run, store, monkeypatch, bw)
+    failing = {"a": _refused(500)}
+    asked = _permissions(run, failing)
+    for key in ("a", "g"):
+        run.site.put(key, key)
+    delta, _ = await _old_run(run, store, None, first=True)
+    run.site.put("g", "g2")
+    run.site.downloads = {"g": _lost}
+    held, second = await _old_run(run, store, delta)
+    assert held == delta == "2" and (second.status, second.marks_in) == ("PARTIAL", [second.id])
+    run.site.downloads = {}
+    failing.clear(), asked.clear()
+    delta, third = await _old_run(run, store, held)
+    assert delta == "3" and "a" in asked and third.permissions["a"] == [{"id": "of-a"}] and (third.status, third.marks_in) == ("COMPLETED", [third.id])
 
 
 async def test_a_run_that_reads_everything_notes_nothing(run, store):

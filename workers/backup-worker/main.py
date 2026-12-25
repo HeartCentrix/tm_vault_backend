@@ -25224,9 +25224,9 @@ class BackupWorker:
                     # BACKUP_STARTED emitted once at the outer entry
                     # (_process_single_backup); see comment in
                     # _backup_user_content_parallel for the rationale.
-                    permissions_owed, relist = await self._permissions_owed(
+                    permissions_owed = await self._permissions_owed(
                         resource.id, snapshot, await self._load_sharepoint_drive_deltas(resource.id))
-                    delta_token = None if relist else (resource.extra_data or {}).get("delta_token")
+                    delta_token = None if None in permissions_owed.values() else (resource.extra_data or {}).get("delta_token")
 
                     if resource_type == "ONEDRIVE":
                         files = await graph_client.get_drive_items_delta(resource.external_id, delta_token)
@@ -25283,9 +25283,9 @@ class BackupWorker:
                                       f"method={r.get('method','?')} reason={r.get('reason','no reason')}")
                             res_bytes += r.get("size", 0)
 
+                    new_delta, listed_drives = files.get("@odata.deltaLink"), _listed_drives(items, resource, permissions_owed, delta_token)
                     permissions_in = await self._settle_permissions(
-                        graph_client, snapshot, gaps, _listed_drives(items, resource, permissions_owed, delta_token),
-                        permissions_owed, resumed=False)
+                        graph_client, snapshot, gaps, listed_drives, permissions_owed, held=() if new_delta else listed_drives, resumed=False)
                     await self._note_gaps(snapshot, gaps)
                     # Store per-file outcome tracking on snapshot (use delta_tokens_json for JSON storage)
                     snapshot.delta_tokens_json = snapshot.delta_tokens_json or {}
@@ -25301,9 +25301,8 @@ class BackupWorker:
                         await sess.commit()
 
                     # Update delta token
-                    new_delta = files.get("@odata.deltaLink")
                     for drive, sid in permissions_in.items():
-                        if not await self._keep_permissions_owed(resource.id, drive, sid):
+                        if not await self._keep_permissions_owed(resource.id, snapshot, drive, sid):
                             new_delta = None
                     if new_delta:
                         resource.extra_data = resource.extra_data or {}
@@ -25999,31 +25998,42 @@ class BackupWorker:
                     return
         await session.execute(sa_update(table).where(*this_file).values(**row, is_deleted=False))
 
-    async def _permissions_owed(self, resource_id, snapshot, cursors: Dict[str, str]) -> Tuple[Dict[str, str], Set[str]]:
-        """({library: the snapshot whose rows have marks}, those whose snapshot is no restore point (any more): to be listed
-        in full), taken out of ``cursors`` (the rows of sharepoint_drive_delta)."""
-        owed = {key[len(_UNREAD_IN):]: cursors.pop(key) for key in [k for k in cursors if k.startswith(_UNREAD_IN)]}
-        if not owed:
-            return {}, set()
+    async def _permissions_owed(self, resource_id, snapshot, cursors: Dict[str, str]) -> Dict[str, Optional[List[str]]]:
+        """{library: the restore points that can have marks of it, oldest first}, taken out of ``cursors`` (the rows of
+        sharepoint_drive_delta). The pointer names the first; every later one counts too, because a run may have ended before
+        it moved the pointer. []: none of them owes anything. None: the first is no restore point (any more), so the library
+        has to be listed in full."""
+        pointers = snapshot._permission_pointers = {
+            key[len(_UNREAD_IN):]: cursors.pop(key) for key in [k for k in cursors if k.startswith(_UNREAD_IN)]}
+        if not pointers:
+            return {}
         async with async_session_factory() as session:
-            there = {str(i) for i in await session.scalars(select(Snapshot.id).where(
-                Snapshot.resource_id == resource_id, Snapshot.id.in_([uuid.UUID(i) for i in owed.values()]),
-                or_(Snapshot.id == snapshot.id, Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]))))}
+            since = [str(i) for i in await session.scalars(select(Snapshot.id).where(
+                Snapshot.resource_id == resource_id,
+                Snapshot.created_at >= select(func.min(Snapshot.created_at)).where(
+                    Snapshot.id.in_([uuid.UUID(i) for i in pointers.values()])).scalar_subquery(),
+                or_(Snapshot.id == snapshot.id, Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL])),
+            ).order_by(Snapshot.created_at, Snapshot.id))]
             marks = await session.execute(text(
-                f"SELECT external_id, metadata->'structured'->'{_UNREAD}' FROM snapshot_items WHERE snapshot_id = ANY(CAST(:ids AS uuid[])) "
-                f"AND item_type = 'FILE' AND metadata->'structured'->'{_UNREAD}' IS NOT NULL"), {"ids": sorted(there)})
-            snapshot._permissions_owed = {i: json.loads(m) if isinstance(m, str) else m for i, m in marks}
-        return owed, {d for d, i in owed.items() if i not in there}
+                f"SELECT i.external_id, i.metadata->'structured'->'{_UNREAD}', i.metadata->'structured'->>'drive_id' "
+                "FROM snapshot_items i JOIN snapshots s ON s.id = i.snapshot_id "
+                f"WHERE i.snapshot_id = ANY(CAST(:ids AS uuid[])) AND i.item_type = 'FILE' AND i.metadata->'structured'->'{_UNREAD}' IS NOT NULL "
+                "ORDER BY s.created_at, s.id"), {"ids": since})
+            marks = [(i, json.loads(m) if isinstance(m, str) else m, d) for i, m, d in marks]
+        snapshot._permissions_owed = {i: m for i, m, _ in marks}
+        owing = {d for _, m, d in marks if not m.get("settled")}
+        return {d: None if i not in since else since[since.index(i):] if d in owing else [] for d, i in pointers.items()}
 
-    async def _settle_permissions(self, graph_client, snapshot, gaps, listed, owed, *, resumed) -> Dict[str, Optional[str]]:
+    async def _settle_permissions(self, graph_client, snapshot, gaps, listed, owed, *, held, resumed) -> Dict[str, Optional[str]]:
         """After the files. Asks again for the permissions an earlier run could not read, of the files this run's listing did
         not bring (``listed``: {library: ids, None when it was listed in full}), and names every file that still has a mark.
-        Returns {library: the snapshot that now has its marks, None for none} where that changed: to be stored before the
-        library's cursor. ``resumed``: an earlier turn of this run stored files."""
+        Returns {library: the first snapshot that can have marks of it, None for none} where that changed: to be stored before
+        the library's cursor. ``held``: the libraries whose cursor stays. ``resumed``: an earlier turn of this run stored files."""
         from shared.provider_read import ProviderReadError
-        for drive, before in owed.items():
-            if listed.get(drive) is not None:
-                await self._ask_permissions_again(graph_client, snapshot, gaps, drive, before, listed[drive])
+        for drive, points in owed.items():
+            if points and listed.get(drive) is not None:
+                for before in reversed(points):   # this run's own first: what it adds below is not asked for twice
+                    await self._ask_permissions_again(graph_client, snapshot, gaps, drive, before, listed[drive])
         owing = {}
         if resumed or getattr(snapshot, "_permissions_unread", False):
             async with async_session_factory() as session:
@@ -26039,11 +26049,21 @@ class BackupWorker:
                     continue
                 gaps.add(f"Sharing permissions of {name}", ProviderReadError("permissions", status=mark.get("status")))
                 owing[drive] = str(snapshot.id)
-        return {**{drive: None for drive in owed if drive in listed}, **owing}
+        kept = {}
+        for drive in {*owed, *owing} & set(listed):
+            before = owed.get(drive, [])
+            if before != [] and drive in held and listed[drive] is None:
+                continue   # it may have lost a file with an older mark, which the next listing does not bring: the older
+                           # pointer stays, and covers this run's marks too
+            # Also when all was read: should this run fail in the end, the library is listed in full. The next one removes it.
+            kept[drive] = str(snapshot.id) if before != [] or drive in owing else None
+        return kept
 
     async def _ask_permissions_again(self, graph_client, snapshot, gaps, drive, before, listed) -> None:
         """The marked files of ``drive`` in the snapshot ``before``, but for those ``listed`` now or stored again since. Each
-        gets a row in this restore point: its last one, with the permissions or with the mark of one more try."""
+        gets a row in this restore point: its last one, with the permissions or with the mark of one more try.
+        "Stored again" is a row of a later restore point. A failed or cancelled run is none: nobody can restore from it. One
+        that has not ended may still fail, so its row counts only when it has another version: that is not put back."""
         from shared.provider_runtime import check_provider_turn
         from sqlalchemy.dialects.postgresql import insert as _pg_insert
         table, sem, after = SnapshotItem.__table__, asyncio.Semaphore(8), ""
@@ -26052,7 +26072,9 @@ class BackupWorker:
                 SELECT 1 FROM snapshots o JOIN snapshots s ON s.resource_id = o.resource_id AND s.created_at > o.created_at
                   JOIN snapshot_items n ON n.snapshot_id = s.id AND n.external_id = snapshot_items.external_id AND n.item_type = 'FILE'
                  WHERE o.id = snapshot_items.snapshot_id
-                   AND (s.id <> CAST(:now AS uuid) OR n.metadata->'structured'->'{_UNREAD}' IS NULL))""")
+                   AND (s.id = CAST(:now AS uuid) OR s.status IN ('COMPLETED', 'PARTIAL')
+                        OR (s.status = 'IN_PROGRESS' AND n.metadata->'structured'->>'source_etag'
+                            IS DISTINCT FROM snapshot_items.metadata->'structured'->>'source_etag')))""")
 
         async def ask(row):
             structured = dict(row["metadata"]["structured"])
@@ -26091,8 +26113,9 @@ class BackupWorker:
                     where=text(f"snapshot_items.metadata->'structured'->'{_UNREAD}' IS NOT NULL")))
                 await session.commit()
 
-    async def _keep_permissions_owed(self, resource_id, drive, snapshot_id: Optional[str]) -> bool:
-        """Store where the next run finds the marks of a library. False: not stored, so its cursor must not move."""
+    async def _keep_permissions_owed(self, resource_id, snapshot, drive, snapshot_id: Optional[str]) -> bool:
+        """Store where the next run begins to look for the marks of a library. A pointer this run has not seen (the table did
+        not load) stays: it is the older one. False: not stored, so the library's cursor must not move."""
         key = {"rid": str(resource_id), "did": _UNREAD_IN + drive}
         try:
             async with async_session_factory() as session:
@@ -26101,8 +26124,9 @@ class BackupWorker:
                 else:
                     await session.execute(text(
                         "INSERT INTO sharepoint_drive_delta (resource_id, drive_id, delta_token, updated_at) VALUES (:rid, :did, :tok, NOW()) "
-                        "ON CONFLICT (resource_id, drive_id) DO UPDATE SET delta_token = EXCLUDED.delta_token, updated_at = NOW()"),
-                        {**key, "tok": snapshot_id})
+                        "ON CONFLICT (resource_id, drive_id) DO UPDATE SET delta_token = EXCLUDED.delta_token, updated_at = NOW() "
+                        "WHERE sharepoint_drive_delta.delta_token = :seen"),
+                        {**key, "tok": snapshot_id, "seen": snapshot._permission_pointers.get(drive)})
                 await session.commit()
             return True
         except Exception as exc:
@@ -32381,9 +32405,9 @@ class BackupWorker:
         """Backup a single OneDrive with parallel file downloads"""
         print(f"[{self.worker_id}] [ONEDRIVE START] {resource.display_name} (drive: {resource.external_id})")
 
-        permissions_owed, relist = await self._permissions_owed(
+        permissions_owed = await self._permissions_owed(
             resource.id, snapshot, await self._load_sharepoint_drive_deltas(resource.id))
-        delta_token = None if relist else (resource.extra_data or {}).get("delta_token")
+        delta_token = None if None in permissions_owed.values() else (resource.extra_data or {}).get("delta_token")
         print(f"[{self.worker_id}]   [FILES] Fetching drive items (paginated, delta)...")
         try:
             files = await graph_client.get_drive_items_delta(resource.external_id, delta_token)
@@ -32540,13 +32564,13 @@ class BackupWorker:
 
         print(f"[{self.worker_id}]   [FILES] Done — {total_items} uploaded, {failed} failed, {total_bytes} bytes")
 
-        permissions_in = await self._settle_permissions(
-            graph_client, snapshot, gaps, _listed_drives(files.get("value", []), resource, permissions_owed, delta_token),
-            permissions_owed, resumed=False)
-        await self._note_gaps(snapshot, gaps)
         new_delta = files.get("@odata.deltaLink")
+        listed_drives = _listed_drives(files.get("value", []), resource, permissions_owed, delta_token)
+        permissions_in = await self._settle_permissions(
+            graph_client, snapshot, gaps, listed_drives, permissions_owed, held=() if new_delta and not failed else listed_drives, resumed=False)
+        await self._note_gaps(snapshot, gaps)
         for drive, sid in permissions_in.items():
-            if not failed and not await self._keep_permissions_owed(resource.id, drive, sid):
+            if not await self._keep_permissions_owed(resource.id, snapshot, drive, sid):
                 new_delta = None
         if failed:
             # Honest terminal state + cursor gate. Previously this Tier-1
@@ -32620,7 +32644,7 @@ class BackupWorker:
         _new_table_drive_tokens = await self._load_sharepoint_drive_deltas(
             resource.id,
         )
-        permissions_owed, _relist = await self._permissions_owed(resource.id, snapshot, _new_table_drive_tokens)
+        permissions_owed = await self._permissions_owed(resource.id, snapshot, _new_table_drive_tokens)
         if force_full:
             _new_table_drive_tokens = {}
         _legacy_nested = delta_state.get("drive_delta_tokens_by_site") or {}
@@ -32634,7 +32658,7 @@ class BackupWorker:
                         _legacy_flat[str(_did)] = str(_tok)
         # Merge: new table wins on conflict (more recent + atomic).
         _merged_drive_tokens: Dict[str, str] = {
-            **_legacy_flat, **_new_table_drive_tokens, **{d: "" for d in _relist},
+            **_legacy_flat, **_new_table_drive_tokens, **{d: "" for d, points in permissions_owed.items() if points is None},
         }
         drive_delta_tokens_by_site: Dict[str, Dict[str, str]] = _legacy_nested
 
@@ -33357,8 +33381,10 @@ class BackupWorker:
             # After the marks: an own list row identical to its base row is dropped there.
             await self._finish_sp_overlay(snapshot.id, sp_overlay)
 
-        permissions_in = await self._settle_permissions(graph_client, snapshot, gaps, stats["listed"], permissions_owed,
-                                                        resumed=_sp_earlier_files)
+        _sp_advance_tokens = sharepoint_advanceable_drive_tokens(stats)
+        permissions_in = await self._settle_permissions(
+            graph_client, snapshot, gaps, stats["listed"], permissions_owed, resumed=_sp_earlier_files,
+            held=set(stats["listed"]) - {d for per_drive in _sp_advance_tokens.values() for d in per_drive})
         await self._note_gaps(snapshot, gaps, str((_PARTITION_LEASE_CTX.get() or {}).get("partition_id") or "site"))
         total_items = stats["drive_ok"] + stats["list_folders"] + stats["rest_rows"]
         total_bytes = stats["drive_bytes"] + stats["rest_bytes"]
@@ -33462,7 +33488,6 @@ class BackupWorker:
         # demonstrated problem.
         # Per drive (2026-11-06): a drive failure holds back only that drive's cursor; see
         # sharepoint_advanceable_drive_tokens. enum_fail still holds back every drive.
-        _sp_advance_tokens = sharepoint_advanceable_drive_tokens(stats)
         if _sp_cursor_blocking:
             print(f"[{self.worker_id}] [SHAREPOINT] {_sp_cursor_blocking} drive/enumeration "
                   f"failure(s) — NOT advancing the delta cursor of drive(s) "
@@ -33472,12 +33497,12 @@ class BackupWorker:
             print(f"[{self.worker_id}] [SHAREPOINT] {_sp_rest_fail} list/REST file(s) failed "
                   f"but the drive delta is unaffected — "
                   f"advancing drive delta cursors")
+        for _drive_id, _sid in permissions_in.items():
+            if not await self._keep_permissions_owed(resource.id, snapshot, _drive_id, _sid):
+                for _per_drive in _sp_advance_tokens.values():
+                    _per_drive.pop(_drive_id, None)
         for _site_id_key, _per_drive in _sp_advance_tokens.items():
             for _drive_id, _tok in list(_per_drive.items()):
-                if _drive_id in permissions_in and not await self._keep_permissions_owed(
-                        resource.id, _drive_id, permissions_in[_drive_id]):
-                    del _per_drive[_drive_id]
-                    continue
                 await self._upsert_sharepoint_drive_delta(
                     resource.id, str(_drive_id), str(_tok),
                 )
