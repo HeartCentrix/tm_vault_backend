@@ -17,6 +17,7 @@ import re
 import bleach
 
 from shared.metadata_extractor import _build_event_detail
+from workers.chat_export_worker.render.card_text import card_text
 
 
 EventKind = Literal[
@@ -123,6 +124,7 @@ class RenderMessage:
     quoted_parent: Optional[QuotedParent] = None
     web_url: Optional[str] = None
     subject: Optional[str] = None
+    cards: list[dict] = field(default_factory=list)   # card_text of each card in the message
 
 
 def _initials(name: str) -> str:
@@ -346,6 +348,7 @@ def normalize_messages(
             event=_event_from_meta(meta.get("event_detail") or _build_event_detail(raw)),
             web_url=raw.get("webUrl") or meta.get("web_url"),
             subject=raw.get("subject") or meta.get("subject"),
+            cards=[c for c in map(card_text, raw.get("attachments") or []) if c],
         )
         by_ext_id[ext_id] = rm
         result.append(rm)
