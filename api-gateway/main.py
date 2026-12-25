@@ -4,6 +4,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -59,7 +60,9 @@ GATEWAY_LIMITS = httpx.Limits(max_keepalive_connections=20, max_connections=100)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.http_client = httpx.AsyncClient(timeout=GATEWAY_TIMEOUT, limits=GATEWAY_LIMITS)
+    # One client for everybody: it keeps no cookies, they belong to the browser that sends them.
+    app.state.http_client = httpx.AsyncClient(timeout=GATEWAY_TIMEOUT, limits=GATEWAY_LIMITS,
+                                              cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())))
     await startup_router()
     try:
         yield
