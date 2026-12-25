@@ -532,8 +532,12 @@ async def test_a_database_shaped_like_user_cs_gets_the_missing_folders_back(stor
     (lambda: Changing({0, 1, 2, 3, 4}, {'/M.Calendar/items/delta': (1, [], [8])}, {4}), 1)],
     ids=['user C', 'redirects', 'unknown parent', 'no place', 'below one that lives elsewhere', 'through the main archive', 'list unanswered', 'calendar', 'closed by the change listing',
          'closed by the second listing', 'one comes before it and one leaves after it', 'one comes before the change listing'])
-async def test_a_worker_lost_at_any_request_is_resumed_without_a_loss(store, make, lost):
+async def test_a_worker_lost_at_any_request_is_resumed_without_a_loss(store, monkeypatch, make, lost):
     source = make()
+    if isinstance(source, Changing):    # changes by the number of requests: one that is cut off beside the lost one would count too
+        conf = settings()
+        conf.ARCHIVE_FOLDER_CONCURRENCY = 1
+        monkeypatch.setitem(globals(), 'settings', lambda: conf)
     ledger = await capture(store)
     whole = await resume(store, source, ledger)
     assert whole['items_enumerated'] == source.items - lost
