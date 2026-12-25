@@ -353,6 +353,29 @@ def test_owners_of_devices_that_were_not_read_are_a_named_gap(directory_capture,
     assert result["entra_capture_incomplete"] is required
 
 
+@pytest.mark.parametrize("client", ["device-owners"], indirect=True)
+def test_one_passing_500_does_not_make_the_directory_partial(directory_capture, client, monkeypatch):
+    """One request per device and two per group: at 8,000 devices one 500 in 10,000 answers met every second run."""
+    client.owners_of_d2, met, real = 200, set(), client._http_session
+
+    @asynccontextmanager
+    async def session(*a, **k):
+        async with real(*a, **k) as http:
+            async def get(url, **more):
+                if str(url) not in met:
+                    met.add(str(url))
+                    return httpx.Response(500, request=httpx.Request("GET", url))
+                return await http.get(url, **more)
+            yield SimpleNamespace(get=get)
+
+    monkeypatch.setattr(client, "_http_session", session)
+    monkeypatch.setattr("shared.graph_client.asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": AsyncMock()}))
+    rows, result = directory_capture("INTUNE", "GROUPS")
+    assert len(met) > 5 and "entra_coverage_gaps" not in result
+    group, = [r.extra_data["raw"] for r in rows if r.item_type == "ENTRA_DIR_GROUP"]
+    assert len(group["_owners"]) == 60 and len(group["_members"]) == group["_memberCount"] == 120
+
+
 @pytest.mark.parametrize("client", ["intune-unlicensed"], indirect=True)
 def test_unlicensed_intune_alone_does_not_degrade_the_snapshot(directory_capture):
     _, result = directory_capture("INTUNE")

@@ -4632,7 +4632,7 @@ from shared.message_bus import (
     create_onedrive_partition_message,
 )
 from shared.config import settings
-from shared.graph_client import GraphClient, _http_status
+from shared.graph_client import GraphClient, _http_status, repeat_500
 from shared.graph_ratelimit import GraphRetryExhaustedError
 from shared.multi_app_manager import multi_app_manager
 from shared.metadata_extractor import MetadataExtractor
@@ -4888,7 +4888,8 @@ async def _capture_contact_photos(
         pages, listing_exc = 0, None
         try:
             while url and pages < CONTACTS_DELTA_MAX_PAGES:
-                page = await graph_client._get(url, params=params)
+                with repeat_500():
+                    page = await graph_client._get(url, params=params)
                 for c in (page or {}).get("value") or []:
                     if any(str((ep or {}).get("value")).lower() == "true"
                            for ep in c.get("singleValueExtendedProperties") or []):
@@ -30997,7 +30998,7 @@ class BackupWorker:
                               optional_statuses: frozenset = frozenset({403}),
                               singleton: bool = False) -> List[Dict[str, Any]]:
             try:
-                data = await graph_client._get(url, params=params)
+                data = await graph_client._get_again(url, params=params)
                 if singleton:
                     if data.get("id"):
                         return [data]
@@ -31028,7 +31029,7 @@ class BackupWorker:
                 reached_last_page = not page.get("@odata.nextLink")
 
             try:
-                await graph_client._get(f"{base}/groups/{group_id}/{collection}",
+                await graph_client._get_again(f"{base}/groups/{group_id}/{collection}",
                     params={"$top": "999", "$select": "id,displayName,userPrincipalName,mail"}, on_page=collect)
                 if not reached_last_page:
                     raise ValueError("Graph group relation walk did not reach its last page")
@@ -31160,7 +31161,7 @@ class BackupWorker:
             async def _device_owner(device: Dict[str, Any]) -> None:
                 async with _dsem:
                     try:
-                        owners = (await graph_client._get(f"{base}/devices/{device['id']}/registeredOwners", params={
+                        owners = (await graph_client._get_again(f"{base}/devices/{device['id']}/registeredOwners", params={
                             "$top": "1", "$select": "id,displayName,userPrincipalName"})).get("value") or []
                     except (ProviderBudgetExhausted, ProviderTurnDeferred):
                         raise
