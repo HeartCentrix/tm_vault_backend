@@ -78,6 +78,17 @@
       {%- else -%}
       <div class="chat-body">{{ m.body_html | safe }}</div>
       {%- endif -%}
+      {%- for c in m.cards if not m.deleted_at -%}
+      <div class="chat-card">
+        <div class="chat-card-label">Card</div>
+        {%- for line in c.lines %}
+        <div class="chat-card-line">{{ line }}</div>
+        {%- endfor %}
+        {%- for l in c.links %}
+        <div class="chat-card-line">{% if l.label %}[{{ l.label }}]{% endif %}{% if l.url %} <a href="{{ l.url }}" rel="noopener noreferrer">{{ l.url }}</a>{% endif %}</div>
+        {%- endfor %}
+      </div>
+      {%- endfor -%}
       {%- if m.attachments -%}
       <div class="chat-attachments">
         {% for a in m.attachments -%}

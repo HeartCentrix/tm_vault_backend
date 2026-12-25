@@ -155,6 +155,24 @@ html, body {
   word-break: break-word;
 }
 
+.chat-card {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: #334155;
+}
+.chat-card-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+.chat-card-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .chat-deleted {
   font-size: 13px;
   color: #94a3b8;
