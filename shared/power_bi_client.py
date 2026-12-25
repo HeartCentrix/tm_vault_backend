@@ -188,8 +188,6 @@ class PowerBIClient:
                     response = await client.request(method, url, params=params, json=json,
                                                     headers={"Authorization": f"Bearer {token}", **(headers or {})})
                 except httpx.TransportError as exc:
-                    if not reads:
-                        raise   # Microsoft may have done it
                     lost = exc
             if response is not None and response.is_success:
                 return response
@@ -200,6 +198,7 @@ class PowerBIClient:
                 continue
             tries += 1
             wait = retry_wait(status, parse_retry_after(response.headers.get("Retry-After")) if response is not None else None, tries)
+            # A write is sent again after a 429 only: after anything else Microsoft may have done it.
             if tries < _TRIES and wait <= self.wait_left and (status == 429 or (reads and (status is None or status >= 500))):
                 self.wait_left -= wait
                 resource_progress.throttled(wait)
