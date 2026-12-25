@@ -1,11 +1,14 @@
 """A run is cancelled while it finishes. What it read of an earlier run's unread permissions goes with it."""
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from test_chat_catalogue_postgres import store
 from test_copy_worker_handoff_postgres import bw
 from test_files_left_out_are_named_postgres import _lost, _permissions, _refused, _run
 from test_site_run_finished_by_another_turn_postgres import run
+from shared import models
+from shared.chat_catalogue import ChatCatalogueWorkLeaseMoved
+from shared.copy_workflow import cancel_copy_work
 from shared.cursor_rewind import give_cursors_back
 
 pytestmark = pytest.mark.integration
@@ -33,7 +36,10 @@ async def test_a_cancelled_run_leaves_what_was_owed(run, store, bw, monkeypatch,
         result = await step(*args, **more)
         async with store.factory.begin() as db:   # what the job service does
             sid = str(run.scope.snapshot_id)
-            await db.execute(text("UPDATE snapshots SET status = 'PENDING_DELETION', extra_data = (COALESCE(extra_data::jsonb, '{}') || "
+            job = (await db.get(models.Snapshot, sid)).job_id
+            await cancel_copy_work(db, job_id=job, reason="job_cancelled")
+            await db.execute(text("UPDATE jobs SET status = 'CANCELLED' WHERE id = :j"), {"j": job})
+            await db.execute(text("UPDATE snapshots SET status = 'FAILED', extra_data = (COALESCE(extra_data::jsonb, '{}') || "
                                   "jsonb_build_object('cancelled_at', now()::text))::json WHERE id = :s"), {"s": sid})
             await give_cursors_back(db, [sid])
         cancelled.append(sid)
@@ -41,7 +47,10 @@ async def test_a_cancelled_run_leaves_what_was_owed(run, store, bw, monkeypatch,
 
     async def cancelled_run(**turn):
         with bw._cursor_run(run.scope.snapshot_id):   # as the worker sets it around every handler
-            return await turn_of(**turn)
+            try:
+                return await turn_of(**turn)
+            except ChatCatalogueWorkLeaseMoved:       # a write of the cancelled turn was refused: the runner ends it here,
+                assert cancelled                      # and no other turn follows (test_cancel_with_provider_work_postgres)
 
     turn_of = run.turn
     with monkeypatch.context() as patch:
@@ -49,7 +58,11 @@ async def test_a_cancelled_run_leaves_what_was_owed(run, store, bw, monkeypatch,
         patch.setattr(run, "turn", cancelled_run)
         patch.setattr("test_files_left_out_are_named_postgres._settled", lambda *a: _nothing())   # its status stays
         await _run(run, store)
-    assert cancelled
+    async with store.factory() as db:
+        snapshot = await db.get(models.Snapshot, cancelled[0])
+        works = {row.state for row in await db.scalars(select(models.ProviderWork))}
+        assert (snapshot.status.value, (await db.get(models.Job, snapshot.job_id)).status.value, works) == ("FAILED", "CANCELLED", {"CANCELLED"})
+        assert snapshot.extra_data["cancelled_at"]
     run.site.downloads = {}
     asked.clear()
     third = await _run(run, store)
