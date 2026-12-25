@@ -45,11 +45,17 @@ def switched_on():
     return os.getenv('ARCHIVE_RECOVERABLE_ITEMS', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
-async def find_recoverable_items(graph, base, progress):
+async def find_recoverable_items(graph, base, progress, root=None, learned=None):
     """The Recoverable Items folder of the mailbox at ``base`` and the mailbox that named it. No listing of the archive's
     folders shows it. The way to it is Microsoft's (learn.microsoft.com/graph/work-with-archive-mailboxes): a listed folder
     names the top folder, that one the mailbox root, whose child folders hold it. Its well-known name is
-    ``recoverableitemsroot`` there; both archives of our developer tenant answered ``archiverecoverableitemsroot``."""
+    ``recoverableitemsroot`` there; both archives of our developer tenant answered ``archiverecoverableitemsroot``.
+    An auxiliary mailbox can be without a folder of its own at its top: a folder it lists for another mailbox may carry the
+    parent it has here, else ``root`` leads there, the mailbox root an earlier backup found. ``learned`` is told the root before the
+    tree is asked for: it stays the way there whatever the answer is."""
+    from shared.archive_diagnostics import graph_error
+    refused = None
+
     def text_of(folder, name):
         value = folder.get(name) if isinstance(folder, dict) else None
         return value if isinstance(value, str) else ''
@@ -63,14 +69,30 @@ async def find_recoverable_items(graph, base, progress):
             named.extend((page_base(page, base), folder) for folder in page['value'] if text_of(folder, 'id'))
         await graph._get(url, {'$top': '200', 'includeHiddenFolders': 'true'}, on_activity=progress, on_page=keep)
         return named
-    top = next((text_of(f, 'parentFolderId') for at, f in await listing(base) if folder_base(f, at) == base and text_of(f, 'parentFolderId')), None)
-    root = top and text_of(await graph._get(f"{base}/{quote(top, safe='')}", on_activity=progress), 'parentFolderId')
-    beside = await listing(f"{base}/{quote(root, safe='')}/childFolders") if root else []
-    for own in (lambda f: text_of(f, 'wellKnownName').lower().endswith('recoverableitemsroot'),
-                lambda f: text_of(f, 'displayName') == 'Recoverable Items'):
-        if found := next(((at, f) for at, f in beside if own(f)), None):
-            return found
-    raise ArchivePageError('Microsoft does not show the Recoverable Items folder')
+
+    async def answer(question):
+        nonlocal refused
+        try:
+            return await question
+        except Exception as exc:
+            if not _lasting(graph_error(exc)['status']):
+                raise
+            refused = refused or exc
+    folders = sorted(await answer(listing(base)) or [], key=lambda f: folder_base(f[1], f[0]) != base)      # its own first
+    tops, roots = dict.fromkeys(top for _, f in folders if (top := text_of(f, 'parentFolderId'))), set()
+    for top in (*tops, None):
+        at = root if top is None else text_of(await answer(graph._get(f"{base}/{quote(top, safe='')}", on_activity=progress)), 'parentFolderId')
+        if not at or at in roots:
+            continue
+        roots.add(at)
+        if learned and not root:
+            await learned(at)
+        beside = await answer(listing(f"{base}/{quote(at, safe='')}/childFolders")) or []
+        for own in (lambda f: text_of(f, 'wellKnownName').lower().endswith('recoverableitemsroot'),
+                    lambda f: text_of(f, 'displayName') == 'Recoverable Items'):
+            if found := next(((home, f) for home, f in beside if own(f)), None):
+                return found
+    raise refused or ArchivePageError('Microsoft does not show the Recoverable Items folder')
 
 
 class RecoverableCapture(ArchiveCapture):
@@ -97,7 +119,9 @@ class RecoverableCapture(ArchiveCapture):
                     AND i.state IN ('discovered','export_pending','exporting','export_busy'))"""), self.archive.params())
 
     async def begin(self):
-        """One question for each mailbox of the archive; the backup to compare with is the newest that holds the tree."""
+        """One question for each mailbox of the archive; the backup to compare with is the newest that holds the tree. A mailbox that
+        one knew, or a backup whose ledger is still there, is asked although no folder of the archive names it any more: what was
+        deleted there lies in its tree."""
         async with self.factory.begin() as db:
             await _bounded(db, self.fence.snapshot_id, 'recoverable_begin')
             snap = await self.lock(db)
@@ -107,9 +131,15 @@ class RecoverableCapture(ArchiveCapture):
                                 'prior_snapshot_id': await self._last_with_it(db)}
                 snap.extra_data = {**(snap.extra_data or {}), KEY: self.context}
             self.generation = UUID(self.context['generation'])
-            for base in (await db.scalars(select(Folder.base_url).distinct().where(Folder.snapshot_id == self.fence.snapshot_id,
-                    Folder.capture_generation == self.archive.generation, Folder.phase == 'root', Folder.state != 'excluded'))).all():
-                await self._location(db, base)
+            last = self.context['prior_snapshot_id']
+            last = last and await db.scalar(select(Snapshot.extra_data).where(Snapshot.id == UUID(last))) or {}
+            known = last.get(KEY, {}).get('mailboxes', {}) if last.get('archive_capture', {}).get('source', {}).get('base') == self.main else {}
+            named = (await db.scalars(text("""SELECT DISTINCT f.base_url FROM snapshots s JOIN archive_folder_work f ON f.snapshot_id=s.id
+                WHERE s.resource_id=:rid AND f.phase='root' AND f.state<>'excluded' AND s.created_at > now() - interval '7 days'
+                    AND (s.id=:sid OR s.status IN ('COMPLETED','PARTIAL')) AND s.extra_data->'archive_capture'->'source'->>'base'=:main ORDER BY 1"""),
+                {'rid': self.fence.resource_id, 'sid': self.fence.snapshot_id, 'main': self.main})).all()
+            for base in dict.fromkeys((*named, *known)):
+                await self._location(db, base, known.get(base))
         await self.recover()
 
     async def _last_with_it(self, db):
@@ -133,13 +163,20 @@ class RecoverableCapture(ArchiveCapture):
     async def claim_scope(self):
         return await super().claim_scope() if self.listing_seconds() > 0 else None
 
-    async def _location(self, db, base):
+    async def _location(self, db, base, root=None):
         key = (self.fence.snapshot_id, self.generation, digest(base, base, 'tree'))
         if await db.get(Folder, key) is None:
             db.add(Folder(snapshot_id=key[0], capture_generation=key[1], scope_key=key[2], phase='tree', base_url=base, folder_id=base,
-                next_url=base, display_path=RECOVERABLE_PATH, state='pending', evidence={'recoverable': True}))
+                next_url=base, display_path=RECOVERABLE_PATH, state='pending', evidence={'recoverable': True, 'root': root}))
             await db.flush()
         return True
+
+    async def remember(self, scope, root):
+        """The mailbox root, for a backup that finds no folder to start from."""
+        async with self.factory.begin() as db:
+            await self.lock(db)
+            row = await self._scope(db, scope)
+            row.evidence = {**row.evidence, 'root': root}
 
     async def open_recoverable(self, scope, at, folder):
         """Plan the Recoverable Items folder that ``at`` named (find_recoverable_items)."""
@@ -149,6 +186,7 @@ class RecoverableCapture(ArchiveCapture):
             home = folder_base(folder, at)
             await self._location(db, home)
             await self._plan_child(db, row, at, home, folder, path=row.display_path)
+            row.evidence = {**row.evidence, 'root': folder.get('parentFolderId')}
             row.state, row.terminal_page, row.next_url, row.gap_kind = 'complete', True, None, None
 
     async def _plan_child(self, db, row, base, route, child, **path):
@@ -409,6 +447,8 @@ async def publish(db, snapshot):
         extra['chat_carry_forward_failed'] = True
         for mark in ('archive_read_where_listed', 'archive_items_named_elsewhere'):
             extra.pop(mark, None)
+    extra[KEY] = {**context, 'mailboxes': dict((await db.execute(text("""SELECT base_url, evidence->>'root' FROM archive_folder_work
+        WHERE snapshot_id=:sid AND capture_generation=:gen AND phase='tree' AND state<>'excluded'"""), p)).all())}
     snapshot.extra_data = extra
     snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), 'items_recoverable': int(held), 'recoverable_exported': stored[0]}
     logger.info('[ARCHIVE] recoverable_items snapshot_id=%s held=%d stored=%d notes=%s', snapshot.id, held, stored[0],

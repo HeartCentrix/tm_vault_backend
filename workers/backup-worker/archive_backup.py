@@ -1793,7 +1793,8 @@ class _DurableArchiveWalker:
                         asking = False
                     if scope['phase'] == 'tree' and evidence.get('recoverable'):
                         from shared.archive_recoverable import find_recoverable_items
-                        await self.ledger.open_recoverable(scope, *await find_recoverable_items(self.g, scope['base_url'], self.on_progress))
+                        await self.ledger.open_recoverable(scope, *await find_recoverable_items(self.g, scope['base_url'], self.on_progress,
+                            evidence.get('root'), lambda root: self.ledger.remember(scope, root)))
                         continue
                     if scope['phase'] == 'tree' and scope['folder_id']:     # one folder, not a list
                         from shared.provider_http import response_byte_limit

@@ -343,6 +343,60 @@ async def test_every_mailbox_of_an_archive_has_its_own_and_one_without_is_named(
     assert (again.exported, again.stored) == ([], b.stored)
 
 
+async def test_an_auxiliary_mailbox_whose_last_folder_is_deleted_is_still_asked(store, monkeypatch, worker_module):
+    """The deleted mails lie in the Recoverable Items of exactly that mailbox, which no folder of the archive names any more."""
+    first = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40), '/Old': (AUX1, 3)}, {MAIN: RI, AUX1: {'Deletions': [f'aux-{n}' for n in range(20)]}}))
+    assert (len(dumped(first.stored)), first.gaps) == (25, [])
+    left, now = {'/Inbox': (MAIN, 40)}, {MAIN: RI, AUX1: {'Deletions': [f'aux-{n}' for n in range(23)]}}
+    for exported in (3, 0, 0):
+        async with store.factory.begin() as db:     # the ledger of a run is deleted after a day
+            await db.execute(text('TRUNCATE archive_item_work, archive_folder_work'))
+        b = await go(store, monkeypatch, worker_module, Dumpster(left, now))
+        assert (b.status, b.gaps, len(dumped(b.stored)), len(b.exported)) == ('COMPLETED', [], 28, exported)
+    for listing, tree, note in ((timeout, timeout, LEFT), (x.missing, timeout, LEFT), (x.missing, x.missing, NOT_SHOWN)):     # named, and what it held is kept
+        b = await go(store, monkeypatch, worker_module, Dumpster(left, now, fails={AUX1: listing, AUX1 + '/Aux1-root/childFolders': tree}))
+        assert (b.status, b.gaps, len(dumped(b.stored))) == ('COMPLETED', [(note, 1, 0, ['/Recoverable Items'])], 28)
+    for fails in ({AUX1: x.missing}, {}):       # a refused list does not close the way there
+        b = await go(store, monkeypatch, worker_module, Dumpster(left, now, fails=fails))
+        assert (b.status, b.gaps, len(dumped(b.stored)), b.exported) == ('COMPLETED', [], 28, [])
+
+
+@pytest.mark.parametrize('answer', [timeout, http(403)], ids=['timeout', '403'])
+async def test_the_way_to_the_tree_is_kept_although_the_last_question_was_not_answered(store, monkeypatch, worker_module, answer):
+    box, trees = {'/Inbox': (MAIN, 40), '/Old': (AUX1, 3)}, {MAIN: RI, AUX1: {'Deletions': ['a1', 'a2', 'a3']}}
+    b = await go(store, monkeypatch, worker_module, Dumpster(box, trees, fails={AUX1 + '/Aux1-root/childFolders': answer}))
+    assert len(dumped(b.stored)) == 5 and len(b.gaps) == 1
+    b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40)}, trees))       # its last folder is deleted
+    assert (b.status, b.gaps, len(dumped(b.stored))) == ('COMPLETED', [], 8)
+
+
+async def test_a_mailbox_only_the_last_backup_of_an_older_build_knew_is_named(store, monkeypatch, worker_module):
+    """Nothing leads to its tree: the older build did not ask for the way, and now it lists no folder."""
+    trees = {MAIN: RI, AUX1: {'Deletions': ['a1', 'a2', 'a3']}}
+    await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40), '/Old': (AUX1, 3)}, trees), build='a64217d6')
+    for _day in range(2):
+        b = await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40)}, trees))
+        assert (b.status, b.gaps, len(dumped(b.stored))) == ('COMPLETED', [(NOT_SHOWN, 1, 0, ['/Recoverable Items'])], 5)
+
+
+async def test_the_mailboxes_of_an_archive_that_was_replaced_are_not_asked(store, monkeypatch, worker_module):
+    """The user has a new archive mailbox: those of the old one would be named as not shown for ever."""
+    trees = {MAIN: RI, AUX1: {'Deletions': ['a1']}}
+    await go(store, monkeypatch, worker_module, Dumpster({'/Inbox': (MAIN, 40), '/Old': (AUX1, 3)}, trees))
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE snapshots SET extra_data=jsonb_set(extra_data::jsonb, '{archive_capture,source,base}', '\"https://graph/old/folders\"')::json"))
+    source = Dumpster({'/Inbox': (MAIN, 40)}, trees)
+    b = await go(store, monkeypatch, worker_module, source)
+    assert (b.status, b.gaps, len(dumped(b.stored)), source.asked[AUX1]) == ('COMPLETED', [], 5, 0)
+
+
+async def test_an_auxiliary_mailbox_without_a_top_level_folder_of_its_own_is_asked_too(store, monkeypatch, worker_module):
+    """It lists the folder of the main archive that its own one lies in, and that entry carries the parent it has there."""
+    source = Dumpster({'/Inbox': (MAIN, 40), '/P': (MAIN, 2), '/P/K': (AUX1, 3)}, {MAIN: RI, AUX1: {'Deletions': [f'aux-{n}' for n in range(20)]}})
+    b = await go(store, monkeypatch, worker_module, source)
+    assert (b.status, b.gaps, len(dumped(b.stored))) == ('COMPLETED', [], 25)
+
+
 async def test_an_auxiliary_mailbox_that_leads_to_the_main_archive_adds_nothing(store, monkeypatch, worker_module):
     source = Dumpster(SPREAD, {MAIN: RI, AUX1: {'Deletions': []}})
     source.root_answered_by = {AUX2: MAIN}
