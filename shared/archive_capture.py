@@ -1551,6 +1551,9 @@ class ArchiveCapture:
             row.evidence = {**row.evidence, 'added': added}
             await db.flush()
             total, beyond = (await db.execute(text(_BEYOND_SO_FAR), self.params())).one()
+            # Written now, not only by the final gate (which counts them exactly): an older build that publishes this run keeps it.
+            snap = await db.get(Snapshot, self.fence.snapshot_id)
+            snap.delta_tokens_json = {**(snap.delta_tokens_json or {}), 'items_left_out': beyond}
             if beyond * 10 > total:
                 await self.mark_not_for_older_builds(db, _BEYOND_OLDER_BUILDS)
         return living
@@ -2407,7 +2410,7 @@ async def archive_final_gate(db, snapshot, *, generation=None):
         summary['items_left_out'] = left        # no part of the measure for later runs (baseline)
     breakdown = await ledger.failure_breakdown(db, summary) if summary['files_failed'] else None
     summary.update(failure_breakdown=breakdown, failure_reason=failure_reason(breakdown) if breakdown else None)
-    snapshot.delta_tokens_json = {**(snapshot.delta_tokens_json or {}), **summary}
+    snapshot.delta_tokens_json = {**{k: v for k, v in (snapshot.delta_tokens_json or {}).items() if k != 'items_left_out'}, **summary}
     # Recomputed on every gate: re-gating never counts twice, and rows an older build wrote qualify too.
     gaps = await ledger.provider_gaps(db)
     folders = await ledger.folder_diagnostics(db)

@@ -124,3 +124,22 @@ async def test_a_run_with_items_only_this_build_finds_is_marked_before_it_can_be
     for _again in range(2):
         after = await builds.backup(store, monkeypatch, worker_module, make(), name)
         assert after.status == 'PARTIAL' and len(after.stored) == make().items - 3, after.error
+
+
+@pytest.mark.parametrize('elsewhere', [{}, {'/X': (x.AUX1, 1)}], ids=['one mailbox', 'two mailboxes'])
+@pytest.mark.parametrize('inbox', [8, 4], ids=['nothing is deleted', 'four of 18 are deleted'])
+async def test_forward_again_after_a64217d6_published_a_run_with_items_only_this_build_finds(store, monkeypatch, worker_module, elsewhere, inbox):
+    """a64217d6 publishes the run that this build began, with the 3 items of the added question, and does not say how many they
+    are. This build's next run is measured without them on both sides, also when the added question fails that day."""
+    def make(size=8):
+        return builds.with_calendar(size, **elsewhere)
+    result, snapshot, _ = await one_run(store, monkeypatch, worker_module, make, ('this', 'export'), ('a64217d6', None))
+    assert (snapshot.status.value, result['item_count']) == ('COMPLETED', make().items)
+    fails = make(inbox)
+    fails.fails = {x.CALENDAR + x.TRACKED: x.timeout}
+    after = [await builds.backup(store, monkeypatch, worker_module, source, 'this') for source in (fails, make(inbox))]
+    if inbox == 4:
+        assert after[1].status == 'FAILED' and 'absolute coverage baseline' in after[1].error
+        return
+    assert [run.status for run in after] == ['PARTIAL', 'COMPLETED'], [getattr(run, 'error', None) for run in after]
+    assert (len(after[1].stored), after[1].result['new_item_count']) == (make().items, 0)
