@@ -2219,6 +2219,7 @@ class _Until:
         self.graph, self.seconds_left = graph, seconds_left
 
     async def _get(self, url, params=None, on_activity=None, *, on_page=None):
+        from shared.archive_recoverable import ShareUsedUp
         limit, clock = asyncio.timeout(max(0, self.seconds_left())), asyncio.get_running_loop().time
 
         async def stored(page, link):
@@ -2230,7 +2231,7 @@ class _Until:
                 return await self.graph._get(url, params, on_activity, on_page=on_page and stored)
         except Exception as exc:
             if limit.expired():
-                raise TimeoutError('the share of Recoverable Items in this backup is used up') from exc
+                raise ShareUsedUp('the share of Recoverable Items in this backup is used up') from exc
             raise
 
 

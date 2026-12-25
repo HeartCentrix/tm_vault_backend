@@ -402,6 +402,31 @@ async def test_an_auxiliary_mailbox_whose_last_folder_is_deleted_is_still_asked(
         assert (b.status, b.gaps, len(dumped(b.stored)), b.exported) == ('COMPLETED', [], 28, [])
 
 
+@pytest.mark.parametrize('when', ['begin', 'end'])
+@pytest.mark.parametrize('who', ['clean-up', 'a64217d6'])
+async def test_a_mailbox_without_folders_is_still_known_after_a_run_something_else_ended(store, monkeypatch, worker_module, who, when):
+    """That run points at a backup with the tree and says so, but the mailboxes it asked are written by the transaction that ends a run here."""
+    async def lost(*args, **kw):
+        raise asyncio.CancelledError
+    trees = {MAIN: RI, AUX1: {'Deletions': [f'aux-{n}' for n in range(23)]}}
+    left = lambda: Dumpster({'/Inbox': (MAIN, 44)}, trees)
+    for source in (Dumpster({'/Inbox': (MAIN, 40), '/Old': (AUX1, 3)}, trees), left(), left()):
+        await go(store, monkeypatch, worker_module, source)
+    with monkeypatch.context() as patch:
+        patch.setattr(*((recoverable_items.RecoverableCapture, 'begin') if when == 'begin' else (worker_module.BackupWorker, '_complete_archive_snapshot')), lost)
+        run = await go(store, patch, worker_module, left())
+    assert run.status == 'LOST' and len(dumped(run.stored)) == 28
+    if who == 'clean-up':
+        await give_up(store, monkeypatch, worker_module, run)
+    else:
+        assert (await go(store, monkeypatch, worker_module, left(), build=who, resume=run.parts)).status == 'COMPLETED'
+    for _again in range(2):
+        async with store.factory.begin() as db:     # the ledger of a run is deleted after a day
+            await db.execute(text('TRUNCATE archive_item_work, archive_folder_work'))
+        b = await go(store, monkeypatch, worker_module, left())
+        assert (b.status, b.gaps, len(dumped(b.stored))) == ('COMPLETED', [], 28)
+
+
 @pytest.mark.parametrize('answer', [timeout, http(403)], ids=['timeout', '403'])
 async def test_the_way_to_the_tree_is_kept_although_the_last_question_was_not_answered(store, monkeypatch, worker_module, answer):
     box, trees = {'/Inbox': (MAIN, 40), '/Old': (AUX1, 3)}, {MAIN: RI, AUX1: {'Deletions': ['a1', 'a2', 'a3']}}
@@ -972,6 +997,14 @@ async def open_run(store, monkeypatch, worker_module, source):
     return lost
 
 
+async def give_up(store, monkeypatch, worker_module, lost):
+    """The clean-up of the worker ends a run that nobody goes on with."""
+    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
+    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
+    worker.worker_id = 'recoverable'
+    await worker._reap_orphan_snapshots_for_job(str(lost.parts[1].job_id), 'time limit')
+
+
 MORE = {'/Inbox': (MAIN, 41), '/Notes': (MAIN, 4)}
 
 
@@ -980,10 +1013,7 @@ async def test_a_run_the_worker_gives_up_shows_nothing_of_the_tree(store, monkey
     """_reap_orphan_snapshots_for_job ends it with the rows it holds, and the next run is measured by them."""
     await go(store, monkeypatch, worker_module, Dumpster(), build='a64217d6')
     lost = await open_run(store, monkeypatch, worker_module, Dumpster(MORE, many(58)))
-    monkeypatch.setattr(worker_module, 'async_session_factory', store.factory)
-    worker = worker_module.BackupWorker.__new__(worker_module.BackupWorker)
-    worker.worker_id = 'recoverable'
-    await worker._reap_orphan_snapshots_for_job(str(lost.parts[1].job_id), 'time limit')
+    await give_up(store, monkeypatch, worker_module, lost)
     async with store.factory() as db:
         assert tuple((await db.execute(text('SELECT status::text, item_count FROM snapshots WHERE id=:s'), {'s': lost.parts[1].id})).one()) == ('PARTIAL', 45)
     for name in (after, 'this', 'this'):

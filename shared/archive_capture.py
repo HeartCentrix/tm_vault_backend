@@ -530,13 +530,16 @@ class ArchiveCapture:
             await self.lock(db)
             await self._location(db, canonical_base(base))
 
+    def _next_first(self):
+        return Folder.phase.desc(), Folder.scope_key
+
     async def claim_scope(self):
         async with self.factory.begin() as db:
             await self.lock(db)
             row = await db.scalar(select(Folder).where(Folder.snapshot_id == self.fence.snapshot_id,
                 Folder.capture_generation == self.generation, Folder.state == 'pending',
                 Folder.phase.in_(('tree', 'root', 'items', 'children')))
-                .order_by(Folder.phase.desc(), Folder.scope_key).limit(1).with_for_update(skip_locked=True))
+                .order_by(*self._next_first()).limit(1).with_for_update(skip_locked=True))
             if row is None:
                 return None
             row.state = 'reading'
@@ -1475,7 +1478,8 @@ class ArchiveCapture:
             # A PARTIAL prior qualifies only when this run failed on exactly the same folders, same
             # step, same error (TM: the same 4 archive folders return Microsoft HTTP 500 every run).
             gaps = []
-            if census['folders_failed'] or prior.status.value != 'COMPLETED':
+            # One that is PARTIAL for its Recoverable Items only (archive_recoverable.publish) holds all of the archive itself.
+            if census['folders_failed'] or prior.status.value != 'COMPLETED' and not (prior.extra_data or {}).get('archive_recoverable_open'):
                 if prior.status.value != 'PARTIAL':
                     return False
                 gaps = await self._failed_folders(db, self.fence.snapshot_id, self.generation)
@@ -1496,7 +1500,7 @@ class ArchiveCapture:
             if counts.changed or counts.items != prior_items:
                 return False
             if not await point_at(db, target_snapshot_id=self.fence.snapshot_id, prior_snapshot_id=prior_id,
-                                  marker='archive_reused_partial_prior' if gaps else 'archive_reused_prior'):
+                                  marker='archive_reused_partial_prior' if prior.status.value == 'PARTIAL' else 'archive_reused_prior'):
                 return False
             if (prior.extra_data or {}).get('archive_recoverable') and (held := prior.delta_tokens_json.get('items_recoverable')):
                 # From now on it shows that backup's tree, whoever ends the run, so it says so as that one does.

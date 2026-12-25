@@ -129,11 +129,14 @@ class RecoverableCapture(ArchiveCapture):
             if self.context is None:
                 self.context = {'generation': str(uuid4()), 'since': datetime.now(timezone.utc).isoformat(), 'compared': False,
                                 'prior_snapshot_id': await self._last_with_it(db)}
+                # What a run writes at its end: one that something else ended says it holds the tree, but not this.
+                last = await self._last_with_it(db, f" AND s.extra_data->'{KEY}'->>'mailboxes' IS NOT NULL")
+                last = last and await db.scalar(select(Snapshot.extra_data).where(Snapshot.id == UUID(last))) or {}
+                if last.get('archive_capture', {}).get('source', {}).get('base') == self.main:
+                    self.context.update(mailboxes=last[KEY]['mailboxes'])
                 snap.extra_data = {**(snap.extra_data or {}), KEY: self.context}
             self.generation = UUID(self.context['generation'])
-            last = self.context['prior_snapshot_id']
-            last = last and await db.scalar(select(Snapshot.extra_data).where(Snapshot.id == UUID(last))) or {}
-            known = last.get(KEY, {}).get('mailboxes', {}) if last.get('archive_capture', {}).get('source', {}).get('base') == self.main else {}
+            known = self.context.get('mailboxes', {})
             named = (await db.scalars(text("""SELECT DISTINCT f.base_url FROM snapshots s JOIN archive_folder_work f ON f.snapshot_id=s.id
                 WHERE s.resource_id=:rid AND f.phase='root' AND f.state<>'excluded' AND s.created_at > now() - interval '7 days'
                     AND (s.id=:sid OR s.status IN ('COMPLETED','PARTIAL')) AND s.extra_data->'archive_capture'->'source'->>'base'=:main ORDER BY 1"""),
@@ -142,10 +145,10 @@ class RecoverableCapture(ArchiveCapture):
                 await self._location(db, base, known.get(base))
         await self.recover()
 
-    async def _last_with_it(self, db):
+    async def _last_with_it(self, db, more=''):
         from shared.copy_executor import COPY_SOURCE_ELIGIBLE, COPY_SOURCE_WALK, newest_first
         found = await db.scalar(text(newest_first('s.id', COPY_SOURCE_WALK, COPY_SOURCE_ELIGIBLE
-            + " AND s.extra_data->>'archive_recoverable'='true'", 's.created_at DESC')),
+            + " AND s.extra_data->>'archive_recoverable'='true'" + more, 's.created_at DESC')),
             {'rid': self.fence.resource_id, 'tsid': self.fence.snapshot_id})
         return str(found) if found else None
 

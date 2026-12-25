@@ -477,7 +477,8 @@ async def begin_resume(factory, workflow_id, owner_id):
             # As finish_resume: a failed copy is PARTIAL, never a COMPLETED the prune walks forever.
             gaps=await session.scalar(select(exists(select(CopyWorkTask.id).where(CopyWorkTask.workflow_id==workflow.id,
                 CopyWorkTask.capture_attempt==workflow.capture_attempt,CopyWorkTask.state!='COMPLETED'))))
-            workflow.state='COMPLETED' if not gaps and (partition.status=='COMPLETED' if partition else snapshot.status.value in ('COMPLETED','SKIPPED')) else 'PARTIAL'
+            workflow.state='COMPLETED' if not gaps and (partition.status=='COMPLETED' if partition else snapshot.status.value in ('COMPLETED','SKIPPED')
+                or snapshot.status.value=='PARTIAL' and (snapshot.extra_data or {}).get('archive_recoverable_open')) else 'PARTIAL'
             workflow.completed_at=now
             workflow.parent_settle_pending=True
             return None

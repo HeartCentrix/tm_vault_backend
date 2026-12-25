@@ -350,7 +350,9 @@ def _restore_rank(s: Snapshot) -> int:
     """
     if not _is_restorable(s):
         return 1
-    return 3 if _enum_val(getattr(s, "status", None)) == SnapshotStatus.COMPLETED.value else 2
+    # PARTIAL for the archive's Recoverable Items only (archive_recoverable.publish): all of the archive itself is in it.
+    return 3 if (_enum_val(getattr(s, "status", None)) == SnapshotStatus.COMPLETED.value
+                 or (getattr(s, "extra_data", None) or {}).get("archive_recoverable_open")) else 2
 
 
 def _bucket_candidates(snapshots: List[Snapshot]) -> List[Snapshot]:
@@ -1021,8 +1023,10 @@ async def _rehydrate_reuse_heir(
 
     The heir MUST be COMPLETED: step 4 repoints descendants'
     ``reuse_of_snapshot_id`` at it, and validate_snapshot_reuse_target()
-    (shared/database.py) rejects a parent that is not COMPLETED. When no
-    surviving descendant is COMPLETED this returns None and the caller's
+    (shared/database.py) rejects a parent that is not COMPLETED, unless the
+    descendant says so (step 4). PARTIAL for an archive's Recoverable Items
+    only counts as COMPLETED here: its own inventory is whole. When no
+    surviving descendant is either this returns None and the caller's
     DELETE is refused by the reuse self-FK's ON DELETE RESTRICT — loud, and
     the data stays put.
 
@@ -1040,7 +1044,7 @@ async def _rehydrate_reuse_heir(
          WHERE reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:did AS UUID)
            AND id <> ALL(CAST(:doomed AS UUID[]))
-           AND status::text = 'COMPLETED'
+           AND (status::text = 'COMPLETED' OR status::text = 'PARTIAL' AND extra_data->>'archive_recoverable_open' = 'true')
          ORDER BY COALESCE(started_at, created_at) ASC
          LIMIT 1
          FOR UPDATE
@@ -1149,7 +1153,11 @@ async def _rehydrate_reuse_heir(
                    WHEN reuse_of_snapshot_id = CAST(:did AS UUID) THEN CAST(:heir AS UUID)
                    ELSE reuse_of_snapshot_id
                END,
-               reuse_chain_root_id = CAST(:heir AS UUID)
+               reuse_chain_root_id = CAST(:heir AS UUID),
+               -- validate_snapshot_reuse_target() lets a pointer at a PARTIAL snapshot pass only with this marker
+               extra_data = CASE WHEN (SELECT h.status::text FROM snapshots h WHERE h.id = CAST(:heir AS UUID)) = 'PARTIAL'
+                   THEN (COALESCE(extra_data::jsonb, '{}'::jsonb) || jsonb_build_object('archive_reused_partial_prior', CAST(:heir AS TEXT)))::json
+                   ELSE extra_data END
          WHERE reuse_chain_root_id = CAST(:did AS UUID)
            AND id != CAST(:heir AS UUID)
     """), {"did": str(doomed_id), "heir": str(heir_id)})
