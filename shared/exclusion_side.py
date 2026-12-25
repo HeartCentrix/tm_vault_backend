@@ -39,6 +39,7 @@ _SAYS_IT = {
     "chat_refused": (MICROSOFT, "chat", "refused by Microsoft"),
     "chat_external": (MICROSOFT, "chat", "hosted by another organization"),
     # this backup's own unfinished work, done again by the next run
+    "stored_copy_lost": (BACKUP, "file", "lost in the backup storage and not given out by Microsoft again"),
     "chat_incomplete": (BACKUP, "chat", "not read completely"),
     "mail_folder_not_read": (BACKUP, "folder", "of the mailbox not read completely"),
     "group_attachments_left": (BACKUP, "conversation", "of the group still to be read"),
@@ -68,6 +69,7 @@ _WITH_ANSWER = {
     "source_gone": (NONE, "mail", "deleted before the attachments were read"),
     "app_content_denied": (MICROSOFT, "file", "Microsoft shows but does not hand out"),
     "repeated_refusal": (MICROSOFT, "file", "Microsoft refused on every backup"),
+    "loop_unanswered": (MICROSOFT, "file", "of Loop that Microsoft has not handed out"),
     "hidden_folder_refused": (MICROSOFT, "folder", "hidden in the mailbox that Microsoft refuses"),
     "mime_refused": (MICROSOFT, "mail", "whose pictures Microsoft refuses"),
     "archive_folder_gone": (MICROSOFT, "folder", "of the Online Archive that Microsoft lists but cannot open"),
@@ -81,6 +83,7 @@ _WITH_ANSWER = {
     "onedrive_locked": (TENANT, "file", "in a locked OneDrive"),
     "site_locked": (TENANT, "file", "on a locked SharePoint site"),
     "loop_component": (TENANT, "file", "of Loop, in a workspace the backup app has no access to"),
+    "loop_kept": (TENANT, "file", "of Loop kept as last saved, in a workspace that refuses the backup app now"),
     "no_mailbox": (TENANT, "workload", "without an Exchange Online mailbox"),
 }
 _REFUSED = (403, 404, 410, 413, 423, 451)   # not 400: a request Microsoft calls malformed may be ours

@@ -46,6 +46,10 @@ class BlobAttachmentSource(AttachmentSource):
     def __init__(self, *, read_lease=None):
         self.read_lease = read_lease
 
+    async def unreadable(self, captured: dict):
+        from shared.chat_capture_storage import suspect_content
+        await suspect_content(async_session_factory, captured.get("object_id"))
+
     async def open(self, blob_path: str | dict):
         from shared.azure_storage import azure_storage_manager
 

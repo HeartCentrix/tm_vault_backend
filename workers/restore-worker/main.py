@@ -4269,18 +4269,23 @@ class RestoreWorker:
         else:
             if not metadata.get("container") or not item.backend_id:
                 raise ChatCatalogueIntegrityError("captured attachment storage route is incomplete")
-            from shared.chat_capture_storage import open_chat_blob_store
+            from shared.chat_capture_storage import open_chat_blob_store, suspect_content
             source = open_chat_blob_store(router, item.backend_id, tenant_id=item.tenant_id,
                 source_resource_id=metadata.get("source_resource_id")).download_stream(metadata["container"], item.blob_path)
         checksum, size = hashlib.sha256(), 0
-        with archive.open(target, "w", force_zip64=True) as entry:
-            async for chunk in lease.guard(source):
-                await self._check_catalogue_export_active(message, lease)
-                entry.write(chunk)
-                checksum.update(chunk)
-                size += len(chunk)
-        if size != item.content_size or checksum.hexdigest() != metadata.get("sha256"):
-            raise ChatCatalogueIntegrityError("captured attachment checksum or size differs during export")
+        try:
+            with archive.open(target, "w", force_zip64=True) as entry:
+                async for chunk in lease.guard(source):
+                    await self._check_catalogue_export_active(message, lease)
+                    entry.write(chunk)
+                    checksum.update(chunk)
+                    size += len(chunk)
+            if size != item.content_size or checksum.hexdigest() != metadata.get("sha256"):
+                raise ChatCatalogueIntegrityError("captured attachment checksum or size differs during export")
+        except Exception:
+            if inline is None:
+                await suspect_content(async_session_factory, metadata.get("object_id"))
+            raise
 
     async def _export_entra_zip(self, session, items, message, spec) -> Dict:
         """Section-grouped Entra ZIP export. Groups items by UI section

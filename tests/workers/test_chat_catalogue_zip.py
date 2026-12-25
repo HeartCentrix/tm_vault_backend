@@ -110,13 +110,20 @@ async def test_zip_preserves_inline_and_decrypts_explicit_backend_bytes(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_catalogue_export_fails_on_wrong_captured_checksum():
-    bad = descriptor(b"captured", name="bad.bin")
+async def test_catalogue_export_fails_on_wrong_captured_checksum(monkeypatch):
+    from shared import chat_capture_storage
+    noted = []
+
+    async def suspect(factory, object_id):
+        noted.append(object_id)
+    monkeypatch.setattr(chat_capture_storage, "suspect_content", suspect)
+    bad = descriptor(b"captured", name="bad.bin") | {"object_id": "object-1"}
     bad["inline_b64"] = base64.b64encode(b"different").decode()
     with pytest.raises(Exception, match="checksum|integrity|captured"):
         await packager.ThreadPackager("single_thread", "Chat", "chats/Chat", "JSON",
             consumer.BlobAttachmentSource()).write(message(), attachment_map={"message-alpha": [bad]},
                 hosted_map={}, out=io.BytesIO())
+    assert noted == ["object-1"]   # the next chat backup checks these bytes and fetches the file again
 
 
 @pytest.mark.parametrize("layout", ["single_thread", "per_message"])

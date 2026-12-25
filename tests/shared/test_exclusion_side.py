@@ -43,7 +43,7 @@ def test_every_reason_the_code_can_write_has_a_side_and_a_label():
     ("archive_folder_gone", 404, None, MICROSOFT), ("archive_count_gap", None, None, MICROSOFT), ("chat_refused", None, None, MICROSOFT),
     ("export_item_error:ItemNotFound", None, None, MICROSOFT),
     ("onedrive_locked", 423, "notAllowed", TENANT), ("onedrive_owner_left", 423, None, TENANT), ("site_locked", 423, None, TENANT),
-    ("loop_component", 403, "accessDenied", TENANT), ("no_mailbox", 404, "MailboxNotEnabledForRESTAPI", TENANT),
+    ("loop_component", 403, "accessDenied", TENANT), ("loop_kept", 403, "accessDenied", TENANT), ("no_mailbox", 404, "MailboxNotEnabledForRESTAPI", TENANT),
     ("sharepoint_page", 400, "invalidRequest", NONE), ("external_reference", None, None, NONE), ("not_found", 404, "itemNotFound", NONE),
     ("teams_compliance_copies", None, None, NONE), ("source_gone_404", None, None, NONE), ("link_kept", None, None, NONE),
     ("group_attachments_left", None, None, BACKUP), ("upload_failed", None, None, BACKUP), ("chat_incomplete", None, None, BACKUP),
